@@ -1,8 +1,9 @@
 //! What becomes of an install that is asked for (writers `mcp-governance`, `packages-ledger`): [`decide_install`] gives
-//! the page and a chat that ask for the same package the same answer. How a package stands once it is installed is in
-//! [`crate::standing`].
+//! the page and a chat that ask for the same package the same answer, and [`InstallAccount`] binds waiting cards and
+//! in-flight installs to the account that asked so another account never takes them over or shares their result. How a
+//! package stands once it is installed is in [`crate::standing`].
 
-use codepuppy_contracts::entities::{CanonicalDirectory, PackageId};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 /// Project trust for project-scoped packages; global packages need none.
@@ -24,12 +25,81 @@ pub enum McpSkillConsentState {
 }
 
 /// What an install is about: the package as the very definition `digest` names, for `project` or, without
-/// one, for all of them. Two that are about the same are one install, whoever asks for it and wherever.
+/// one, for all of them. Within one account ([`InstallAccount`]), two requests for the same subject are one install.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InstallSubject {
     pub id: PackageId,
     pub digest: Sha256Digest,
     pub project: Option<CanonicalDirectory>,
+}
+
+/// Whether a waiting card or running install still belongs to the active account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountStanding {
+    /// Still owned by the active account and may go on.
+    Current,
+    /// The account changed or another account asked: this waiting card or install is gone.
+    Gone,
+}
+
+/// How a new install request relates to one that is already waiting or running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallRelation {
+    /// Owned by another account (or already ended by an account change): never join, take over,
+    /// or share its result.
+    OtherAccount,
+    /// The same active account asks for the exact same package definition and project.
+    SameInstall,
+    /// A different package, definition, or project for the same active account.
+    Different,
+}
+
+/// Binds waiting install cards and running installs to the account epoch that asked for them.
+/// When the account changes, everything belonging to an earlier account is gone and stays gone even
+/// if that account comes back later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallAccount {
+    current: Option<AccountEpoch>,
+}
+
+impl InstallAccount {
+    /// The active account changed to `epoch`. Returns `true` when earlier accounts' waiting cards
+    /// and running installs must be dropped.
+    pub fn changed(&mut self, epoch: AccountEpoch) -> bool {
+        self.current.replace(epoch) != Some(epoch)
+    }
+
+    /// Whether an operation started under `owner` still counts for the active account.
+    pub const fn standing(&self, owner: AccountEpoch) -> AccountStanding {
+        match self.current {
+            Some(current) if current.get() != owner.get() => AccountStanding::Gone,
+            _ => AccountStanding::Current,
+        }
+    }
+
+    /// Whether `caller` asking for `subject` shares one install with a waiting card or running
+    /// install owned by `(owner, held)`.
+    pub fn relation(
+        &self,
+        caller: AccountEpoch,
+        subject: &InstallSubject,
+        owner: AccountEpoch,
+        held: &InstallSubject,
+    ) -> InstallRelation {
+        if self.standing(owner) == AccountStanding::Gone || caller != owner {
+            return InstallRelation::OtherAccount;
+        }
+        if subject == held { InstallRelation::SameInstall } else { InstallRelation::Different }
+    }
+
+    /// Whether `caller` may confirm or continue a waiting card owned by `owner`.
+    pub const fn may_confirm(&self, caller: AccountEpoch, owner: AccountEpoch) -> AccountStanding {
+        if matches!(self.standing(owner), AccountStanding::Gone) || caller.get() != owner.get() {
+            AccountStanding::Gone
+        } else {
+            AccountStanding::Current
+        }
+    }
 }
 
 /// What the user of this app agreed to of an install.

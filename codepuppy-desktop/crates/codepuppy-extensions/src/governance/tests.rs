@@ -64,3 +64,39 @@ fn one_package_for_two_projects_is_two_installs() {
     let all = [subject(None, "1"), subject(Some("/work/a"), "1"), subject(Some("/work/b"), "1"), subject(None, "2")];
     assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
 }
+
+#[test]
+fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
+    let subject = |digest: &str| InstallSubject {
+        id: PackageId::new("package:notes").unwrap(),
+        digest: sha256(digest.as_bytes()),
+        project: None,
+    };
+    let (a, b, a_back) = (AccountEpoch::new(1), AccountEpoch::new(2), AccountEpoch::new(3));
+    let (one, two) = (subject("1"), subject("2"));
+    let mut accounts = InstallAccount::default();
+
+    assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::SameInstall);
+    assert_eq!(accounts.relation(a, &two, a, &one), InstallRelation::Different);
+    assert_eq!(accounts.relation(b, &one, a, &one), InstallRelation::OtherAccount);
+    assert_eq!(accounts.may_confirm(a, a), AccountStanding::Current);
+    assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
+
+    assert!(accounts.changed(a));
+    assert!(!accounts.changed(a));
+    assert_eq!(accounts.standing(a), AccountStanding::Current);
+
+    // Account changes to B: everything owned by A is gone.
+    assert!(accounts.changed(b));
+    assert_eq!(accounts.standing(a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(a, a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
+    assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::OtherAccount);
+    assert_eq!(accounts.standing(b), AccountStanding::Current);
+
+    // Account A signs back in under a new epoch: its old card from epoch 1 stays gone.
+    assert!(accounts.changed(a_back));
+    assert_eq!(accounts.standing(a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(a_back, a), AccountStanding::Gone);
+    assert_eq!(accounts.standing(a_back), AccountStanding::Current);
+}

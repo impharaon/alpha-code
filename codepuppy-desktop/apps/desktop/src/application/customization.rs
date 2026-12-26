@@ -77,6 +77,8 @@ pub(super) struct ExtensionsScope {
     fetching: usize,
     /// The presses that wait for an install another one began.
     joined: Vec<(Press, AwaitedInstall, Installing)>,
+    /// An account change not yet submitted to the extensions host because the host lane was full.
+    account_due: Option<AccountEpoch>,
     /// How often a window pressed for something that is answered later.
     presses: u64,
 }
@@ -324,6 +326,8 @@ pub(super) enum ExtensionsEffect {
     AnswerJoined,
     /// The user's own configuration may say something else now, and the engines that run are to work by it.
     FollowConfiguration,
+    /// The active account changed: waiting install cards of earlier accounts go at once.
+    AccountChanged(AccountEpoch),
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -431,6 +435,7 @@ impl ExtensionsScope {
             asks_engine: None,
             fetching: 0,
             joined: Vec::new(),
+            account_due: None,
             presses: 0,
         }
     }
@@ -495,6 +500,16 @@ impl ExtensionsScope {
     fn awaits_code_consent(&self, item: &ItemRef) -> bool {
         let is_it = |row: &PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
         self.view.packages.iter().any(|row| is_it(row) && row.awaits_code_consent)
+    }
+
+    /// Clears waiting install cards of earlier accounts right away and records `epoch` for the host lane.
+    fn follow_account(&mut self, epoch: AccountEpoch) {
+        self.view.consents.clear();
+        self.view.requested.clear();
+        if let Ok(mut host) = self.host.try_lock() {
+            host.account_changed(epoch);
+        }
+        self.account_due = Some(epoch);
     }
 
     /// A look at the ledger as it is, for the host lane.
@@ -699,6 +714,14 @@ impl HostCore {
             ExtensionsEffect::FollowConfiguration => {
                 // A lane that is full is asked again when the document is read again.
                 self.submit(self.extensions.view_job(ExtensionsHost::follow_configuration, |_, ()| None))?;
+            }
+            ExtensionsEffect::AccountChanged(epoch) => {
+                self.extensions.follow_account(epoch);
+                let notify = self.extensions.view_job(move |host| host.account_changed(epoch), |_, ()| None);
+                if self.submit(notify).is_ok() {
+                    self.extensions.account_due = None;
+                }
+                self.answer_joined();
             }
         }
         Ok(())
@@ -987,6 +1010,12 @@ impl HostCore {
     /// Keeps up with the connectors as the host's loop turns: settles what their packages left behind,
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
+        if let Some(epoch) = self.extensions.account_due {
+            let notify = self.extensions.view_job(move |host| host.account_changed(epoch), |_, ()| None);
+            if self.submit(notify).is_ok() {
+                self.extensions.account_due = None;
+            }
+        }
         let settled = self.go_by_engine() | self.settle_turned_connectors();
         self.show_open_folders();
         self.ask_about_projects();
@@ -4148,6 +4177,136 @@ mod tests {
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
         assert_eq!((questions(&rt), error(&rt)), ([false; 3], None));
         assert_eq!((generation(&desk, &key), desk.web.times(&offer.address())), (Some(1), 1));
+    }
+
+    /// I-46 / AC-14 / AC-19: an install card waiting for consent belongs to the account that asked for it;
+    /// another account cannot take it over or share its result, and after an account change it is gone and
+    /// says so when that account is back.
+    #[test]
+    fn a_waiting_install_card_belongs_to_its_account_and_is_gone_after_an_account_change() {
+        let desk = Desk::new("install-card-account");
+        let offer = Offer::with_code();
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let other = host(&rt).open_window(Surface::Customization).window();
+        let open = BTreeSet::from([rt.state.window(), other]);
+        let account_a = ACCOUNT;
+        let account_b = AccountEpoch::new(2);
+        let mut req_a = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        req_a.request_id = "install_account_a".to_owned();
+        let mut req_b = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        req_b.request_id = "install_account_b".to_owned();
+
+        // 1. Account A asks from chat -> card waits; Account B cannot confirm it or share its result.
+        let (wait_a, wait_b) = {
+            let host = host(&rt);
+            let core = host.core.borrow();
+            let mut packages = core.extensions_host();
+            let wait_a = packages.request_from_chat(&req_a, account_a).unwrap();
+            assert_eq!(
+                packages.confirm_request(&req_a.request_id, LedgerScope::Global, account_b).err(),
+                Some(CustomizationError::RequestGone),
+                "account B must not take over account A's waiting chat install card"
+            );
+            let wait_b = packages.request_from_chat(&req_b, account_b).unwrap();
+            let step_b = packages.confirm_request(&req_b.request_id, LedgerScope::Global, account_b).unwrap();
+            let InstallStep::Fetch(fetch) = step_b else { panic!("account B begins its own install") };
+            let files = fetch.run().unwrap();
+            packages.install_files(files, UtcTimestamp::from_epoch_millis(NOW)).unwrap();
+            (wait_a, wait_b)
+        };
+        assert_eq!(wait_b.end(), Some(InstallEnd::Installed), "account B's install succeeded");
+        assert_ne!(wait_a.end(), Some(InstallEnd::Installed), "two accounts must never share one install result");
+        assert_eq!(desk.web.times(&offer.address()), 1, "fetched once for account B");
+
+        // Uninstall so we can test page consent card isolation and real account-switch clearing.
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item.clone())).unwrap();
+        settle(&mut rt);
+
+        // 2. Account A opens a page consent card; Account B cannot allow it or steal its answer via chat/page.
+        let consent_wait_a = {
+            let host = host(&rt);
+            let core = host.core.borrow();
+            let mut packages = core.extensions_host();
+            let step = packages.request_install((rt.state.window(), account_a), &open, &key.id, LedgerScope::Global);
+            assert!(matches!(step, Ok(InstallStep::AwaitsConsent)));
+            let digest = packages.view().consents[&rt.state.window()].definition.digest;
+            let wait_a = packages.request_from_chat(&req_a, account_a).unwrap();
+            assert_eq!(
+                packages.allow_consent((rt.state.window(), account_b), &digest).err(),
+                Some(CustomizationError::ConsentChanged),
+                "account B must not confirm account A's page consent card"
+            );
+            let step_b = packages.request_install((other, account_b), &open, &key.id, LedgerScope::Global);
+            assert!(matches!(step_b, Ok(InstallStep::AwaitsConsent)));
+            let step_b = packages.allow_consent((other, account_b), &digest).unwrap();
+            let InstallStep::Fetch(fetch) = step_b else { panic!("account B installs independently") };
+            let files = fetch.run().unwrap();
+            packages.install_files(files, UtcTimestamp::from_epoch_millis(NOW)).unwrap();
+            wait_a
+        };
+        assert_ne!(
+            consent_wait_a.end(),
+            Some(InstallEnd::Installed),
+            "account B opening a consent card must not take over account A's waiting answer"
+        );
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::DismissConsent).unwrap();
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item.clone())).unwrap();
+        settle(&mut rt);
+
+        // 3. Through the real DesktopHost: A opens a waiting card, switches to B, then A comes back -> card is gone and says so.
+        let asking = ask_to_install(&mut rt, req_a.clone());
+        assert!(page(&rt).find("customization/request").is_some(), "account A sees its waiting install card");
+        let service = host(&rt).account_service().unwrap();
+        // Switch away from account A (epoch advances).
+        service.sign_out();
+        host(&rt).account_changed();
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/request").is_none(), "waiting install card is gone after account change");
+        assert_eq!(
+            installed_from_chat(asking),
+            HubInstallReply::refused(HubInstallRefusal::Unavailable),
+            "account A's waiting chat request ended when the account changed"
+        );
+        // Even if the stale confirm action arrives after switching (or when A is back), it is refused and says so.
+        let refused = host(&rt)
+            .customization_action(rt.state.window(), CustomizationAction::ConfirmInstall(req_a.request_id.clone()));
+        assert_eq!(refused, Err(HostError::Customization(CustomizationError::RequestGone)));
+        // When account A comes back later (new epoch, or even returning to its earlier epoch), the old card stays gone.
+        service.sign_out();
+        host(&rt).account_changed();
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/request").is_none(), "old card stays gone when A is back");
+        let refused = host(&rt)
+            .customization_action(rt.state.window(), CustomizationAction::ConfirmInstall(req_a.request_id.clone()));
+        assert_eq!(refused, Err(HostError::Customization(CustomizationError::RequestGone)));
+        // Same for a page consent card: open as current account, switch account -> gone and says so.
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Install(item.clone())).unwrap();
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/consent").is_some());
+        service.sign_out();
+        host(&rt).account_changed();
+        settle(&mut rt);
+        assert!(page(&rt).find("customization/consent").is_none(), "page consent card is gone after account change");
+        let refused =
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::AllowConsent(item.clone()));
+        assert_eq!(refused, Err(HostError::Customization(CustomizationError::ConsentChanged)));
+        // Also verify direct account switch back to the original epoch keeps the dropped card gone.
+        {
+            let host = host(&rt);
+            let core = host.core.borrow();
+            let mut packages = core.extensions_host();
+            packages.account_changed(account_a);
+            assert_eq!(
+                packages.confirm_request(&req_a.request_id, LedgerScope::Global, account_a).err(),
+                Some(CustomizationError::RequestGone)
+            );
+            assert_eq!(
+                packages.allow_consent((rt.state.window(), account_a), &Sha256Digest::hash_bytes(b"any")).err(),
+                Some(CustomizationError::ConsentChanged)
+            );
+        }
     }
 
     #[test]

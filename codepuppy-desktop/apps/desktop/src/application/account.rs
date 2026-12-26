@@ -585,6 +585,7 @@ impl HostCore {
                 self.models.ask_again();
             }
             self.cloud_follows(snapshot.epoch);
+            let _ = self.extensions_effect(ExtensionsEffect::AccountChanged(snapshot.epoch));
             let changed = codepuppy_preview::Command::FenceChanged {
                 account_epoch: snapshot.epoch,
                 engine_generation: self.server.generation(),

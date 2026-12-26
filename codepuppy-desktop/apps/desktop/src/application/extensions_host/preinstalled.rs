@@ -90,6 +90,7 @@ impl ExtensionsHost {
             scope: LedgerScope::Global,
             consent: InstallConsent::Package,
             removals: self.removals.get(&key).copied().unwrap_or_default(),
+            account: None,
             answer: InstallAnswer::default(),
         };
         self.install_files(PackageFiles { definition: Arc::new(definition), files, code: None, set: None, order }, at)

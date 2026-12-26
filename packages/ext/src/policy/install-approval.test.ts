@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { approvedBefore as tries, type CommandEnd, recordInstallApproval, recordInstallOutcome, settleInstall, takeInstallApproval, installedProgramFolders } from "./install-approval"
 import { sameInstall } from "./software-install"
-import { capabilityRulesAllow } from "./store"
+import { capabilityRulesAllow, loadCapabilityRules } from "./store"
 
 const install = "npm i -g x"
 const call = (sessionID: string, callID: string) => ({ sessionID, messageID: "msg_1", callID })
@@ -70,29 +73,53 @@ test("the folder of a program that answers to no name is looked in by the comman
   expect(settleInstall(at, "worked")).toEqual([])
 })
 
-test("a compound install saved per command is recognized as saved so revoking after failure asks again", () => {
-  const line = ["npm i -g cp-third", "cp-third"]
-  let saved = [
-    { action: "shell", resource: "npm i -g cp-third", effect: "allow" as const, match: "exact" as const },
-    { action: "shell", resource: "cp-third", effect: "allow" as const, match: "exact" as const },
-  ]
-  const isSaved = (resources: readonly string[]) =>
-    resources.every((resource) =>
-      capabilityRulesAllow(saved, "shell", [resource])
-      || saved.some((rule) => rule.action === "shell" && sameInstall(rule.resource, resource)),
-    )
+test("a compound install saved per command in capability-rules.json is read by loadCapabilityRules and stops bypassing once revoked", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "cp-ext-cap-rules-"))
+  const file = path.join(dir, "capability-rules.json")
+  const at = "2026-12-25T00:00:00.000Z"
+  const writeDoc = (entries: readonly Record<string, unknown>[]) =>
+    writeFileSync(file, JSON.stringify({ version: 1, partitions: { anonymous: { prj_1: entries } } }, null, 2) + "\n")
 
-  expect(isSaved(line)).toBe(true)
-  expect(isSaved(["npm install --global cp-third"])).toBe(true)
+  try {
+    const line = ["npm i -g cp-third", "cp-third"]
+    writeDoc([
+      { action: "shell", resource: "npm i -g cp-third", effect: "allow", match: "exact", at },
+      { action: "shell", resource: "cp-third", effect: "allow", match: "exact", at },
+      { action: "external_directory_read", resource: "/outside/sub/*", effect: "allow", at },
+    ])
 
-  const at = call("ses_compound", "call_1")
-  recordInstallApproval(at, [["npm", "i", "-g", "cp-third"]], { cwd: "/p", line, installs: [line[0]!], isSaved: () => isSaved([line[0]!]) })
-  takeInstallApproval(at)
-  settleInstall(at, "failed")
+    const readSaved = () => loadCapabilityRules(file, "anonymous", "prj_1", "user-global")
+    const coversInstall = (resources: readonly string[]) => {
+      const saved = readSaved()
+      return resources.every((resource) =>
+        capabilityRulesAllow(saved, "shell", [resource])
+        || saved.some((rule) => rule.action === "shell" && sameInstall(rule.resource, resource)),
+      )
+    }
 
-  // Revoking the saved install rule must not leave a hidden failed-retry bypass.
-  saved = saved.filter((rule) => rule.resource !== "npm i -g cp-third")
-  expect(isSaved(line)).toBe(false)
-  expect(approvedBefore("ses_compound", line)).toBe(false)
-  expect(approvedBefore("ses_compound", [line[0]!])).toBe(false)
+    expect(coversInstall(line)).toBe(true)
+    expect(coversInstall(["npm install --global cp-third"])).toBe(true)
+    // Read-only external_directory_read covers reads of `/outside/sub/*`, never writes (`external_directory`) or wider `/outside/*`.
+    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/sub/*"])).toBe(true)
+    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/other/*"])).toBe(false)
+    expect(capabilityRulesAllow(readSaved(), "external_directory", ["/outside/sub/*"])).toBe(false)
+
+    const callRef = call("ses_compound", "call_1")
+    recordInstallApproval(callRef, [["npm", "i", "-g", "cp-third"]], {
+      cwd: "/p",
+      line,
+      installs: [line[0]!],
+      isSaved: () => coversInstall([line[0]!]),
+    })
+    takeInstallApproval(callRef)
+    settleInstall(callRef, "failed")
+
+    // Revoking the install rule in capability-rules.json must not leave a hidden failed-retry bypass.
+    writeDoc([{ action: "shell", resource: "cp-third", effect: "allow", match: "exact", at }])
+    expect(coversInstall(line)).toBe(false)
+    expect(approvedBefore("ses_compound", line)).toBe(false)
+    expect(approvedBefore("ses_compound", [line[0]!])).toBe(false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

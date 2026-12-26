@@ -347,10 +347,9 @@ fn conversation_approval(run: &Run) -> Acquired {
     host.flush_background();
     // The user sees and answers the card the window shows.
     run.redraw();
-    let shown = host
-        .place(run.window, Place::Approval)
-        .and_then(|node| node.component::<ApprovalTarget>("conversation/approval:target"))
-        .and_then(|asked| asked.target.clone());
+    let shown = host.place(run.window, Place::Approval).and_then(|node| {
+        node.component::<ApprovalTarget>("conversation/approval:target").and_then(|asked| asked.target.clone())
+    });
     ensure(shown.as_deref() == Some("cargo test"), format!("the card was not shown: {shown:?}"))?;
     let decided = host.answer_approval(run.window, ApprovalAnswer::AllowAlways);
     decided.map_err(failed("the decision failed"))?.ok_or("nothing was decided")?;

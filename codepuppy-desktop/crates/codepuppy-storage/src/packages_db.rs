@@ -18,6 +18,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -42,9 +43,13 @@ use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
-pub use files::{PackageCommitError, PackageTree, project_skills, write_tree};
+pub use files::{
+    MissingSkill, MissingSkillReason, PackageCommitError, PackageTree, SkillProjectionReport, project_skills,
+    write_tree,
+};
 pub use ledger::{
-    CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, RecoveredLedger,
+    CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, PublishOutcome,
+    RecoveredLedger,
 };
 pub use ports::{LedgerConsents, LedgerMarks};
 pub use records::{
@@ -321,9 +326,30 @@ impl RecoveryReport {
     }
 }
 
+/// Test-only commit-boundary hooks used by crash-recovery tests to pause inside the real
+/// install path right after staging files/secrets and right after SQLite commits.
+#[cfg(test)]
+pub(super) struct CommitHooks<'a> {
+    pub before_commit: Option<&'a dyn Fn(&[(String, String)])>,
+    pub after_commit: Option<&'a dyn Fn(&CommittedTx)>,
+}
+
+/// Exclusive in-process claim on one `prepared` transaction while it stages files and commits.
+struct PreparedTxClaim<'a> {
+    in_flight: &'a Mutex<HashSet<String>>,
+    tx_id: String,
+}
+
+impl Drop for PreparedTxClaim<'_> {
+    fn drop(&mut self) {
+        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.tx_id);
+    }
+}
+
 /// The open extensions ledger of one data root. The main process owns the only connection.
 pub struct PackagesDb {
     connection: Mutex<Connection>,
+    in_flight_tx: Mutex<HashSet<String>>,
     path: PathBuf,
     staging: PathBuf,
     packages: PathBuf,
@@ -500,6 +526,35 @@ fn write_config(
     Ok(())
 }
 
+fn declared_secret_ids(manifest_json: &str) -> Result<Option<HashSet<String>>, PackagesDbError> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest_json).map_err(|_| PackagesDbError::InvalidInput)?;
+    let Some(secrets) = manifest.get("secrets") else { return Ok(None) };
+    let serde_json::Value::Array(items) = secrets else { return Err(PackagesDbError::InvalidInput) };
+    let mut ids = HashSet::with_capacity(items.len());
+    for item in items {
+        let id = item.get("id").and_then(serde_json::Value::as_str).ok_or(PackagesDbError::InvalidInput)?;
+        require_text(id)?;
+        ids.insert(id.to_owned());
+    }
+    Ok(Some(ids))
+}
+
+fn prune_undeclared_secrets(
+    transaction: &Transaction<'_>,
+    pkg: i64,
+    declared: &HashSet<String>,
+) -> Result<(), PackagesDbError> {
+    let mut statement = transaction.prepare("SELECT DISTINCT secret_id FROM package_secrets WHERE pkg = ?1")?;
+    let stored: Vec<String> = statement.query_map(params![pkg], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    drop(statement);
+    for id in stored {
+        if !declared.contains(&id) {
+            transaction.execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_install(install: &PackageInstall) -> Result<(), PackagesDbError> {
     require_json(&install.manifest_json)?;
     install.install_metadata_json.as_deref().map_or(Ok(()), require_json)?;
@@ -600,6 +655,7 @@ impl PackagesDb {
         migrate(&mut connection, version)?;
         let db = Self {
             connection: Mutex::new(connection),
+            in_flight_tx: Mutex::new(HashSet::new()),
             path,
             staging: layout.path(LayoutKey::Staging).to_path_buf(),
             packages: layout.path(LayoutKey::Packages).to_path_buf(),
@@ -659,6 +715,38 @@ impl PackagesDb {
 
     fn require_recovered(&self) -> Result<(), PackagesDbError> {
         if self.recovered.load(Ordering::SeqCst) { Ok(()) } else { Err(PackagesDbError::NotRecovered) }
+    }
+
+    /// Proof for republishing committed rows from an already-recovered ledger.
+    pub(super) fn recovered_proof(&self) -> Result<LedgerCommit, PackagesDbError> {
+        self.require_recovered()?;
+        Ok(LedgerCommit(()))
+    }
+
+    /// Exclusively claims `prepared` and verifies its `tx_log` row is still `prepared` before any
+    /// file is sealed or written. A concurrent caller or a reused/committed/aborted handle is
+    /// refused with [`PackagesDbError::TransactionState`] without touching the disk.
+    fn claim_prepared(&self, prepared: &PreparedTx) -> Result<PreparedTxClaim<'_>, PackagesDbError> {
+        let tx_id = prepared.tx_id.as_str().to_owned();
+        {
+            let mut active = self.in_flight_tx.lock().unwrap_or_else(PoisonError::into_inner);
+            if !active.insert(tx_id.clone()) {
+                return Err(PackagesDbError::TransactionState);
+            }
+        }
+        let claim = PreparedTxClaim { in_flight: &self.in_flight_tx, tx_id };
+        self.immediate(|transaction| {
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![prepared.tx_id.as_str()], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if state.as_deref() != Some("prepared") {
+                return Err(PackagesDbError::TransactionState);
+            }
+            Ok(())
+        })?;
+        Ok(claim)
     }
 
     /// Runs `change` in one `BEGIN IMMEDIATE` transaction; any error rolls everything back.
@@ -766,10 +854,35 @@ impl PackagesDb {
         config: Option<&PackageConfig>,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        self.install_package_with_config_tx_inner(
+            prepared,
+            install,
+            config,
+            at,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(super) fn install_package_with_config_tx_inner(
+        &self,
+        prepared: &PreparedTx,
+        install: &PackageInstall,
+        config: Option<&PackageConfig>,
+        at: UtcTimestamp,
+        #[cfg(test)] hooks: Option<CommitHooks<'_>>,
+    ) -> Result<CommittedTx, PackagesDbError> {
         self.require_recovered()?;
+        let _claim = self.claim_prepared(prepared)?;
         validate_install(install)?;
+        let declared_secrets = declared_secret_ids(&install.manifest_json)?;
         if let Some(cfg) = config {
             validate_config(cfg)?;
+            if let Some(declared) = &declared_secrets
+                && cfg.secrets.keys().any(|id| !declared.contains(id))
+            {
+                return Err(PackagesDbError::InvalidInput);
+            }
         }
         if install.preinstalled && tombstoned(&self.lock(), &install.package_id)? {
             return Err(PackagesDbError::Tombstoned);
@@ -779,6 +892,10 @@ impl PackagesDb {
             Some(cfg) => self.stage_secrets(prepared, &package_key, cfg)?,
             None => Vec::new(),
         };
+        #[cfg(test)]
+        if let Some(before) = hooks.as_ref().and_then(|hooks| hooks.before_commit) {
+            before(&written);
+        }
         let after = AfterCommit::PACKAGE_CHANGE;
         let after_json = after.encode()?;
         let tx = prepared.tx_id.as_str();
@@ -800,24 +917,35 @@ impl PackagesDb {
             if let Some(cfg) = config {
                 write_config(transaction, pkg, cfg, &written, tx)?;
             }
-            transaction.execute(
+            if let Some(declared) = &declared_secrets {
+                prune_undeclared_secrets(transaction, pkg, declared)?;
+            }
+            let changed = transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
                 params![tx, after_json],
             )?;
+            if changed == 0 {
+                return Err(PackagesDbError::TransactionState);
+            }
             Ok(())
         })?;
-        Ok(CommittedTx {
+        let committed = CommittedTx {
             tx_id: prepared.tx_id.clone(),
             staging: Some(prepared.staging.clone()),
             after,
             proof: LedgerCommit(()),
-        })
+        };
+        #[cfg(test)]
+        if let Some(after_hook) = hooks.as_ref().and_then(|hooks| hooks.after_commit) {
+            after_hook(&committed);
+        }
+        Ok(committed)
     }
 
-    /// Rolls back a prepared transaction: removes its staging directory and marks it `aborted`.
+    /// Rolls back a prepared transaction: marks it `aborted` before removing its staging and
+    /// prepared secret directories, so reusing an already-committed handle touches nothing.
     pub fn abort(&self, prepared: &PreparedTx, at: UtcTimestamp) -> Result<Cleanup, PackagesDbError> {
-        let mut cleanup = Cleanup::default();
-        remove_tree(&prepared.staging, &mut cleanup);
+        let _claim = self.claim_prepared(prepared)?;
         let changed = self.immediate(|transaction| {
             Ok(transaction.execute(
                 "UPDATE tx_log SET state = 'aborted', finished_at = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
@@ -827,6 +955,8 @@ impl PackagesDb {
         if changed == 0 {
             return Err(PackagesDbError::TransactionState);
         }
+        let mut cleanup = Cleanup::default();
+        remove_tree(&prepared.staging, &mut cleanup);
         for dir in self.prepared_secrets(&prepared.tx_id)? {
             remove_tree(&dir, &mut cleanup);
         }
@@ -942,11 +1072,15 @@ impl PackagesDb {
         }
         if !sealed_entries.is_empty() {
             let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
-            self.immediate(|transaction| {
-                transaction
-                    .execute("UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1", params![tx, dirs])?;
-                Ok(())
+            let changed = self.immediate(|transaction| {
+                Ok(transaction.execute(
+                    "UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
+                    params![tx, dirs],
+                )?)
             })?;
+            if changed == 0 {
+                return Err(PackagesDbError::TransactionState);
+            }
         }
         let mut written = Vec::with_capacity(sealed_entries.len());
         for (id, file, content) in &sealed_entries {
@@ -982,6 +1116,7 @@ impl PackagesDb {
         config: &PackageConfig,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        let _claim = self.claim_prepared(prepared)?;
         let tx = prepared.tx_id.as_str();
         let written = self.stage_prepared_config(prepared, package, config)?;
         let after = AfterCommit::PACKAGE_CHANGE;
@@ -1120,13 +1255,20 @@ impl PackagesDb {
             .prepare("SELECT credential_path FROM package_secrets")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        let live_secret_paths: HashSet<&Path> = live_secrets.iter().map(Path::new).collect();
         for package in entries(&self.package_secrets)? {
             if !fs::symlink_metadata(&package).is_ok_and(|found| found.is_dir()) {
                 continue;
             }
             for entry in entries(&package)? {
-                if !live_secrets.iter().any(|path| Path::new(path).starts_with(&entry)) {
+                if !live_secret_paths.iter().any(|path| path.starts_with(&entry)) {
                     remove_tree(&entry, &mut cleanup);
+                } else if fs::symlink_metadata(&entry).is_ok_and(|found| found.is_dir()) {
+                    for file in entries(&entry)? {
+                        if !live_secret_paths.contains(file.as_path()) {
+                            remove_tree(&file, &mut cleanup);
+                        }
+                    }
                 }
             }
         }

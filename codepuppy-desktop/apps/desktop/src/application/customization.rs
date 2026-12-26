@@ -7367,4 +7367,98 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         assert!(records2.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:list" && r["state"] == "ask"));
         assert!(!records2.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:read"));
     }
+
+    #[test]
+    fn an_unreadable_skill_quarantines_only_its_package_and_returns_when_repaired() {
+        let desk = Desk::new("custody-skill-quarantine-host");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-skills");
+
+        let import_skill = |rt: &mut Runtime<WindowShell>, name: &str, body: &[u8]| -> PackageKey {
+            let before = imported(&desk);
+            import_file(rt, &desk.root.join(format!("other-tool/skills/{name}/SKILL.md")), body);
+            assert!(page(rt).find("customization/consent").is_some(), "{name}: {:?}", error(rt));
+            press(rt, "customization/consent:allow");
+            assert_eq!(error(rt), None);
+            let key = imported(&desk).into_iter().find(|key| !before.contains(key)).unwrap();
+            assert_eq!(state(rt, &key), Some(PackageRuntimeState::Active));
+            key
+        };
+
+        let alpha_body = b"---\nname: alpha\ndescription: Alpha skill\n---\n\nAlpha instructions.\n";
+        let beta_body = b"---\nname: beta\ndescription: Beta skill\n---\n\nBeta instructions.\n";
+        let gamma_body = b"---\nname: gamma\ndescription: Gamma skill\n---\n\nGamma instructions.\n";
+        let alpha = import_skill(&mut rt, "alpha", alpha_body);
+        let beta = import_skill(&mut rt, "beta", beta_body);
+        let alpha_root = PathBuf::from(desk.published_package(&alpha).unwrap()["packageRoot"].as_str().unwrap());
+        let alpha_file = alpha_root.join("SKILL.md");
+        let empty_alpha_dir = || {
+            let layout = codepuppy_storage::layout::resolve_data_layout(&DataRootLayout {
+                channel: BuildChannel::Dev,
+                root: DataRoot::new(alpha_root.clone()).unwrap(),
+            })
+            .unwrap();
+            let wiper = codepuppy_storage::DataRootWiper::new(&layout, Arc::new(PlatformWriteHardening));
+            let mut clear = DataClearCoordinator::default();
+            let now = desk.clock.monotonic();
+            let generation = clear.begin(ClearLevel::Data, now, 5_000).unwrap();
+            for subsystem in ClearSubsystem::ALL {
+                clear.report_drained(generation, subsystem, now).unwrap();
+            }
+            let auth = clear.authorize_wipe(generation).unwrap();
+            wiper.wipe(&auth).unwrap();
+        };
+
+        // Remove alpha's skill file: installing gamma still succeeds, snapshot holds beta + gamma,
+        // and alpha is named in the existing Quarantined state (also listed in Problems).
+        empty_alpha_dir();
+        let gamma = import_skill(&mut rt, "gamma", gamma_body);
+        assert!(matches!(state(&rt, &alpha), Some(PackageRuntimeState::Quarantined(_))));
+        assert_eq!(state(&rt, &beta), Some(PackageRuntimeState::Active));
+        assert_eq!(state(&rt, &gamma), Some(PackageRuntimeState::Active));
+        assert_eq!(desk.published_package(&alpha).unwrap()["entries"][0]["tripped"], json!(true));
+        assert_eq!(desk.published_package(&beta).unwrap()["entries"][0]["tripped"], json!(false));
+        assert_eq!(desk.published_package(&gamma).unwrap()["entries"][0]["tripped"], json!(false));
+
+        // Switching beta off succeeds while alpha remains quarantined.
+        let beta_item = ItemRef { id: beta.id.clone(), scope: beta.scope.clone() };
+        host(&rt)
+            .customization_action(
+                rt.state.window(),
+                CustomizationAction::ToggleEnabled { item: beta_item.clone(), enabled: false },
+            )
+            .unwrap();
+        settle(&mut rt);
+        assert_eq!(error(&rt), None);
+        assert_eq!(state(&rt, &beta), Some(PackageRuntimeState::Disabled));
+        assert!(matches!(state(&rt, &alpha), Some(PackageRuntimeState::Quarantined(_))));
+
+        // Restoring alpha's file and clicking Retry brings alpha back into the snapshot and Active.
+        write_durable(&alpha_file, alpha_body, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        let alpha_item = ItemRef { id: alpha.id.clone(), scope: alpha.scope.clone() };
+        host(&rt)
+            .customization_action(rt.state.window(), CustomizationAction::ResetQuarantine(alpha_item.clone()))
+            .unwrap();
+        settle(&mut rt);
+        assert_eq!(error(&rt), None);
+        assert_eq!(state(&rt, &alpha), Some(PackageRuntimeState::Active));
+        assert_eq!(desk.published_package(&alpha).unwrap()["entries"][0]["tripped"], json!(false));
+
+        // Removing alpha while its file is missing again succeeds and leaves beta + gamma clean.
+        empty_alpha_dir();
+        host(&rt)
+            .customization_action(
+                rt.state.window(),
+                CustomizationAction::ToggleEnabled { item: beta_item, enabled: true },
+            )
+            .unwrap();
+        settle(&mut rt);
+        assert!(matches!(state(&rt, &alpha), Some(PackageRuntimeState::Quarantined(_))));
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(alpha_item)).unwrap();
+        settle(&mut rt);
+        assert_eq!(error(&rt), None);
+        assert_eq!(state(&rt, &alpha), None);
+        assert_eq!(state(&rt, &beta), Some(PackageRuntimeState::Active));
+        assert_eq!(state(&rt, &gamma), Some(PackageRuntimeState::Active));
+    }
 }

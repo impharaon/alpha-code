@@ -146,19 +146,30 @@ impl ExtensionsHost {
         self.note_turned();
     }
 
-    /// Lets a quarantined package load again: the ledger clears the trip and the engine reads the
-    /// package from the snapshot republished with it.
+    /// Lets a quarantined package load again: clears host-code quarantine in the ledger or
+    /// republishes committed rows so a repaired skill file returns to the snapshot.
     pub fn reset_quarantine(&mut self, id: &PackageId) -> Result<(), CustomizationError> {
-        if !matches!(self.supervisor.quarantine_state(id), QuarantineState::Tripped { .. }) {
+        let is_supervisor_tripped = matches!(self.supervisor.quarantine_state(id), QuarantineState::Tripped { .. });
+        let is_skill_quarantined = self.store.quarantined_skills().iter().any(|(pkg, _)| pkg == id);
+        if !is_supervisor_tripped && !is_skill_quarantined {
             return Err(SupervisorError::NotQuarantined.into());
         }
         let at = self.last_seen;
-        self.unsaved.retain(|quarantine| &quarantine.package.id != id);
-        for key in self.host_code_keys(id) {
-            let committed = self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
-            self.settle(committed, at)?;
+        if is_supervisor_tripped {
+            self.unsaved.retain(|quarantine| &quarantine.package.id != id);
+            for key in self.host_code_keys(id) {
+                let committed = self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
+                self.settle(committed, at)?;
+            }
+            self.supervisor.reenable(id)?;
+        } else {
+            self.reload()?;
+            if let Some(snapshot) = self.committed.snapshot.clone() {
+                let outcome = self.store.republish(&snapshot)?;
+                self.committed.snapshot = Some(outcome.snapshot);
+                self.load_noted();
+            }
         }
-        self.supervisor.reenable(id)?;
         self.note_turned();
         Ok(())
     }

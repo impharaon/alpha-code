@@ -99,7 +99,9 @@ use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
-use codepuppy_extensions::recovery::{StoredQuarantine, plan_startup_recovery, settle_left_over_attempts};
+use codepuppy_extensions::recovery::{
+    StoredQuarantine, effective_quarantine, plan_startup_recovery, settle_left_over_attempts,
+};
 pub use codepuppy_extensions::secrets::PackageCredential;
 use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
@@ -1578,9 +1580,15 @@ impl ExtensionsHost {
         let runtime = self.committed.runtime(key);
         let live = runtime.iter().flat_map(|runtime| runtime.entries.iter().map(move |entry| (*runtime, entry)));
         let parts = live.filter(|(_, entry)| entry.live()).map(|(runtime, entry)| self.works(key, runtime, entry));
+        let quarantine = effective_quarantine(
+            self.supervisor.quarantine_state(&key.id),
+            (&key.id, &key.scope),
+            self.store.quarantined_skills(),
+            self.last_seen,
+        );
         Standing {
             is_on: package.enabled,
-            allowed: self.committed.allows(package, self.supervisor.quarantine_state(&key.id)),
+            allowed: self.committed.allows(package, quarantine),
             waits: self.unmet(key).iter().map(|(_, needs)| wait_of(needs)).min(),
             is_signed_in: !self.connections_of(key).is_empty(),
             works: Works::of_package(self.loads.read(key, self.present()), parts),
@@ -1793,6 +1801,7 @@ impl ExtensionsHost {
             })
             .collect();
         let disposition = plan_startup_recovery(startup, stored_quarantines, begun);
+        let raw_snapshot = self.committed.snapshot.clone();
         if disposition.publish_snapshot {
             if let Some(plan) = self.plan_secret_opens() {
                 self.apply_secret_opens(plan.run());
@@ -1800,11 +1809,13 @@ impl ExtensionsHost {
             self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(disposition.restore_quarantines);
             self.publish(&proof).ok();
         }
+        if let Some(snapshot) = &raw_snapshot
+            && let Some(outcome) = self.store.finish_pending(pending, snapshot, now)
+        {
+            self.committed.snapshot = Some(outcome.snapshot);
+        }
         let on = self.decide_usable();
         self.turns.starts_with(on);
-        if let Some(snapshot) = &self.committed.snapshot {
-            self.store.finish_pending(pending, snapshot, now);
-        }
         if !disposition.tell_left_under_way.is_empty() {
             let events = settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
             self.attempts.extend(left_attempts.into_iter().map(|load| (load.attempt.clone(), load)));
@@ -1905,9 +1916,11 @@ impl ExtensionsHost {
 
     /// Writes the runtime snapshot the ledger derived from the rows last read, which `proof` shows
     /// are committed.
-    fn publish(&self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
-        let snapshot = self.committed.snapshot.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
-        Ok(self.store.publish(proof, snapshot)?)
+    fn publish(&mut self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
+        let snapshot = self.committed.snapshot.clone().ok_or(CustomizationError::SnapshotUnpublished)?;
+        let outcome = self.store.publish(proof, &snapshot)?;
+        self.committed.snapshot = Some(outcome.snapshot);
+        Ok(())
     }
 
     /// Says to the engine that starts that nothing is installed, where there is no ledger: nothing was published
@@ -1929,7 +1942,10 @@ impl ExtensionsHost {
         committed: CommittedTx,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
-        let outcome = self.reload().and_then(|()| self.publish(committed.proof())).map(|()| self.load_noted());
+        let outcome = self.reload().and_then(|()| self.publish(committed.proof())).map(|()| {
+            self.note_turned();
+            self.load_noted();
+        });
         if let Err(error) = outcome {
             self.unpublished.push((key, committed));
             return Err(error);
@@ -1995,6 +2011,7 @@ impl ExtensionsHost {
         let committed = self.db(at)?.commit_package_files(&record, trees, config, make_executable, at).map_err(
             |error| match error {
                 PackageCommitError::FilesUnwritten(failure) => CustomizationError::FilesUnwritten(failure),
+                PackageCommitError::SkillsUnreadable(_) => CustomizationError::SnapshotUnpublished,
                 PackageCommitError::Ledger(error) => CustomizationError::Ledger(error),
             },
         )?;

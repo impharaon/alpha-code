@@ -1327,10 +1327,6 @@ mod tests {
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// Which engine generation each prompt was submitted to.
         submitted_on: Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>,
-        /// Control calls received by each engine generation.
-        controls: Mutex<Vec<(EngineGeneration, EngineControl)>>,
-        /// Inbox item ids withdrawn via `CancelQueued`.
-        cancelled_inbox: Mutex<BTreeSet<String>>,
         /// How often it was started.
         starts: Mutex<usize>,
         /// Instances up to and including this id have a revoked folder still open.
@@ -1433,22 +1429,13 @@ mod tests {
     }
 
     impl codepuppy_session::PromptReconcilePort for Handle {
-        fn probe_admitted(&self, _: &SessionId, message_id: &MessageId) -> ReconcileOutcome {
-            if self.0.cancelled_inbox.lock().unwrap().contains(message_id.as_str()) {
-                ReconcileOutcome::Absent
-            } else {
-                ReconcileOutcome::StillUnknown
-            }
+        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+            ReconcileOutcome::StillUnknown
         }
     }
 
     impl EngineControlPort for Handle {
-        fn control(&self, control: &EngineControl) -> Result<(), ControlFailure> {
-            let generation = self.0.generation.lock().unwrap().unwrap_or(EngineGeneration::new(1));
-            self.0.controls.lock().unwrap().push((generation, control.clone()));
-            if let EngineControl::CancelQueued { item, .. } = control {
-                self.0.cancelled_inbox.lock().unwrap().insert(item.as_str().to_owned());
-            }
+        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
             Ok(())
         }
 
@@ -3051,13 +3038,12 @@ mod tests {
     }
 
     #[test]
-    fn revoking_folder_moves_queued_messages_to_next_engine_and_keeps_settings_hint_until_engine_replaces() {
-        use codepuppy_contracts::entities::{ApprovalScope, InboxItemId};
+    fn revoking_folder_holds_waiting_sends_for_next_engine_and_keeps_settings_hint_until_engine_replaces() {
+        use codepuppy_contracts::entities::ApprovalScope;
         use codepuppy_contracts::session::PromptDelivery;
         use codepuppy_permissions::directory_fence::folder_rule;
         use codepuppy_permissions::partitions::partitions_of;
         use codepuppy_permissions::rules::SavedAt;
-        use codepuppy_session::{InboxEvent, QueuedPrompt};
         use codepuppy_ui::components::DataTable;
         use codepuppy_ui::{Message, UiIntent};
         use feature_settings::allowed::ALLOWED;
@@ -3065,12 +3051,6 @@ mod tests {
         let engine = Arc::<Engine>::default();
         engine.histories.lock().unwrap().push_back(Ok(history(1)));
         let host = application("folder-revoke-queue", &engine);
-        // Wire control port to the same lazy engine so CancelQueued reaches the running engine.
-        {
-            let mut core = host.core.borrow_mut();
-            let lazy = core.server.engine().cloned().unwrap();
-            core.server.control = Some(lazy);
-        }
         let chat_win = host.open_window(Surface::Conversation).window();
         host.open_chat_session(chat_win, Some(session("ses_1"))).unwrap();
         settle(&host);
@@ -3083,7 +3063,7 @@ mod tests {
         let saved_at = SavedAt::parse("2026-12-25T00:00:00.000Z").unwrap();
         host.core.borrow().approvals.policy().save_rules(&partitions, &[folder_rule(&folder, saved_at)]).unwrap();
 
-        // Turn 1 starts on generation 1 and keeps running (`ExecutionRunning`).
+        // Turn 1 starts on generation 1 and keeps running (`ExecutionStarted`).
         send(&host, &engine, chat_win, "sleep 10");
         settle(&host);
         let gen1 = host.core.borrow().server.generation();
@@ -3092,27 +3072,6 @@ mod tests {
         host.session_live_event(
             session("ses_1"),
             LiveEvent { generation: gen1, seq: EventSeq::new(2), event: TimelineEvent::ExecutionStarted { turn_id: None } },
-        );
-
-        // Turn 2 is queued in generation 1's inbox while Turn 1 is still running.
-        host.conversation_action(chat_win, ConversationAction::EditDraft(String::from("echo after"))).unwrap();
-        host.conversation_action(chat_win, ConversationAction::SendWith(PromptDelivery::Queue)).unwrap();
-        settle(&host);
-        assert_eq!(engine.submitted_on.lock().unwrap().len(), 2);
-        let queued_id = engine.submitted_on.lock().unwrap()[1].1.message_id.clone();
-        host.session_live_event(
-            session("ses_1"),
-            LiveEvent {
-                generation: gen1,
-                seq: EventSeq::new(3),
-                event: TimelineEvent::Inbox(InboxEvent::Enqueued {
-                    item: QueuedPrompt {
-                        id: InboxItemId::new(queued_id.as_str()).unwrap(),
-                        text: String::from("echo after"),
-                        delivery: PromptDelivery::Queue,
-                    },
-                }),
-            },
         );
 
         // Open Settings -> Tools and revoke the last folder rule while Turn 1 still runs on gen1.
@@ -3126,11 +3085,11 @@ mod tests {
         assert_eq!(table_footer(), Some(Message::SettingsFolderRuleHint.into()), "hint shown before revoke");
 
         host.settings_intent(settings_win, UiIntent::Choose { listbox: ALLOWED, index: 0 }).unwrap();
-        // Wait for the decision and control lanes without calling `finish_waiting_sends` (which blocks
-        // waiting for Turn 1 to end while Turn 2 intentionally waits for the next engine).
         for _ in 0..200 {
             host.poll_background();
-            if host.core.borrow().conversation.waiting() > 0 {
+            if host.core.borrow().folder_taken_back()
+                && host.core.borrow().approvals.policy().rules().unwrap().grants_in(&partitions).is_empty()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -3143,26 +3102,25 @@ mod tests {
             "hint must stay while running engine still has the revoked folder open"
         );
 
-        // 2. Turn 2 must be withdrawn from gen1's inbox and waiting for the next engine (NOT run on gen1).
-        let cancelled_on_gen1 = engine.controls.lock().unwrap().iter().any(|(generation, ctrl)| {
-            *generation == gen1
-                && matches!(ctrl, EngineControl::CancelQueued { session: s, item } if *s == session("ses_1") && item.as_str() == queued_id.as_str())
-        });
-        assert!(cancelled_on_gen1, "queued message must be withdrawn from gen1 inbox after folder revoke");
+        // 2. A message not yet handed over waits in `WaitingSend` for the next engine (NOT sent to gen1).
+        host.conversation_action(chat_win, ConversationAction::EditDraft(String::from("echo after"))).unwrap();
+        host.conversation_action(chat_win, ConversationAction::SendWith(PromptDelivery::Queue)).unwrap();
+        host.poll_background();
         assert_eq!(host.core.borrow().conversation.waiting(), 1, "Turn 2 waits for the next engine");
+        assert_eq!(engine.submitted_on.lock().unwrap().len(), 1, "Turn 2 must not be handed to gen1");
         assert_eq!(*engine.starts.lock().unwrap(), 1, "gen1 stays alive to finish Turn 1");
 
         // 3. Turn 1 finishes -> gen1 retires -> gen2 starts -> Turn 2 is sent to gen2 (NOT gen1).
         host.session_live_event(
             session("ses_1"),
-            LiveEvent { generation: gen1, seq: EventSeq::new(4), event: TimelineEvent::ExecutionIdle },
+            LiveEvent { generation: gen1, seq: EventSeq::new(3), event: TimelineEvent::ExecutionIdle },
         );
         host.core.borrow().server.engine().unwrap().turn_ended_in(&session("ses_1"), gen1);
         settle(&host);
 
         let submissions = engine.submitted_on.lock().unwrap().clone();
         let on_gen2 = submissions.iter().find(|(generation, sub)| *generation != gen1 && sub.text == "echo after");
-        assert!(on_gen2.is_some(), "queued message must run on next engine generation, got {submissions:?}");
+        assert!(on_gen2.is_some(), "waiting message must run on next engine generation, got {submissions:?}");
         assert_eq!(*engine.starts.lock().unwrap(), 2, "next engine generation started after Turn 1 ended");
         assert_eq!(table_footer(), None, "hint clears once the next engine generation is running");
     }

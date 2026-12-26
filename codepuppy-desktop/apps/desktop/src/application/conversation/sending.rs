@@ -18,7 +18,6 @@ use codepuppy_models::{ChatChoice, SessionBinding};
 use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
 
 use super::*;
-use crate::application::approvals::{ApprovalHost, ApprovalsEffect};
 use crate::application::begin::NotNow;
 use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
@@ -26,16 +25,6 @@ use crate::application::receipts::nothing;
 use crate::composition::engine::{CONVERSATION_SEND, EngineAnswer, EnginePoll, StartingEngine};
 use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
-
-/// A queued prompt withdrawn from an engine whose folder was taken back so it runs on the next engine.
-pub(in crate::application) struct RequeuedTurn {
-    window: WindowId,
-    workspace: WorkspaceId,
-    session: SessionId,
-    directory: CanonicalDirectory,
-    text: String,
-    delivery: PromptDelivery,
-}
 
 /// A message that waits. It goes out as it was when send was pressed, whatever the window shows by then.
 pub(super) struct WaitingSend {
@@ -486,7 +475,13 @@ impl HostCore {
             let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
             match engine.request(LeaseOwner::Window { id: send.window }, demand) {
                 Ok(EngineAnswer::Ready(held)) => {
-                    held_generation = Some(held.ports().generation);
+                    let generation = held.ports().generation;
+                    if send.is_decided && engine.has_a_folder_taken_back_in(generation) {
+                        engine.give_back(held);
+                        self.conversation.waiting.push(send);
+                        return Ok(());
+                    }
+                    held_generation = Some(generation);
                     hold = Some(EngineHold::new(Arc::clone(engine), held));
                     send.is_answered = true;
                     self.take_over_engine();
@@ -596,110 +591,6 @@ impl HostCore {
             self.windows.redraw(send.window);
         }
         any
-    }
-
-    /// Withdraws queued messages from the running engine's inbox when a folder was taken back so
-    /// they wait for the next engine instead of starting inside the old fence. Only items confirmed
-    /// absent after cancellation are re-queued (never sent twice).
-    pub(in crate::application) fn hold_queued_for_next_engine(&mut self) {
-        if !self.folder_taken_back() {
-            return;
-        }
-        let (Some(control), Some(prompts)) = (self.server.control().cloned(), self.server.prompts().cloned()) else {
-            return;
-        };
-        let fallback_window = self.windows.ids().into_iter().next();
-        let fallback_workspace = self.workspace.snapshot().open.into_iter().next();
-        let mut to_withdraw = Vec::new();
-        for (session, timeline) in &self.conversation.snapshot().timelines {
-            for queued in timeline.dock().queue() {
-                let slot = self.windows.ids().into_iter().find_map(|window| {
-                    let chat = self.windows.get(&window)?.chat.as_ref()?;
-                    (chat.session.as_ref() == Some(session))
-                        .then(|| (window, chat.workspace.clone(), chat.directory.clone()))
-                });
-                let location = slot.or_else(|| {
-                    let window = fallback_window?;
-                    let open = fallback_workspace.as_ref()?;
-                    Some((window, open.id.clone(), open.directory.clone()))
-                });
-                if let Some((window, workspace, directory)) = location {
-                    to_withdraw.push((
-                        queued.id.clone(),
-                        RequeuedTurn {
-                            window,
-                            workspace,
-                            session: session.clone(),
-                            directory,
-                            text: queued.text.clone(),
-                            delivery: queued.delivery,
-                        },
-                    ));
-                }
-            }
-        }
-        for (item, requeued) in to_withdraw {
-            let (control, prompts) = (Arc::clone(&control), Arc::clone(&prompts));
-            let session = requeued.session.clone();
-            let withdraw = move || -> Settle<ApprovalHost> {
-                let cancelled = control.control(&EngineControl::CancelQueued { session: session.clone(), item: item.clone() });
-                let absent = cancelled.is_ok()
-                    && MessageId::new(item.as_str())
-                        .ok()
-                        .is_some_and(|message_id| prompts.probe_admitted(&session, &message_id) == ReconcileOutcome::Absent);
-                let requeue = absent.then_some(requeued);
-                Box::new(move |_, standing, effects| {
-                    if standing.is_current()
-                        && let Some(requeued) = requeue
-                    {
-                        effects.raise(ApprovalsEffect::RequeueForNextEngine(requeued));
-                    }
-                    None
-                })
-            };
-            self.submit(Job::on(LaneName::Control, withdraw).within(&[Scope::Account]).lost_untold()).ok();
-        }
-    }
-
-    /// Re-queues a prompt withdrawn from an outdated engine onto `self.conversation.waiting` so it
-    /// starts on the next engine generation once earlier work finishes.
-    pub(in crate::application) fn requeue_for_next_engine(&mut self, requeued: RequeuedTurn) -> Result<(), HostError> {
-        let key = DraftKey {
-            window: requeued.window,
-            workspace: requeued.workspace,
-            session: Some(requeued.session),
-        };
-        let saved_draft = self.message_written(&key).to_owned();
-        let settings = self.settings.snapshot();
-        let asked = self.chat_choice(&key, &settings);
-        let (model, variant, is_decided) = match self.checked(&key, &asked, &requeued.text) {
-            Some(SendCheck::Ready { model, variant }) => (model, variant, true),
-            _ => (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), false),
-        };
-        self.write_draft(key.clone(), requeued.text)?;
-        let prepared = {
-            let session = &mut self.conversation.session;
-            session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
-            let origin = PromptOrigin::for_followup(requeued.delivery);
-            let ids = self.kernel.ids.as_ref();
-            session.prepare_with_comments(&key, requeued.directory, origin, ids, &|_| false)
-        };
-        if !saved_draft.is_empty() {
-            self.write_draft(key, saved_draft).ok();
-        }
-        let prepared = prepared?;
-        let epoch = self.account.epoch();
-        let send = WaitingSend {
-            window: requeued.window,
-            epoch,
-            prepared,
-            asked,
-            is_decided,
-            starting: None,
-            is_answered: false,
-            follows: false,
-        };
-        self.go_on_with(send, None)
     }
 
     /// Goes on with every message that waits, in the order they were sent.

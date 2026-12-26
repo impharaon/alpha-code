@@ -44,48 +44,46 @@ impl PolicyJsonStores {
     /// it was saved for: in all of them or in none. Returns what is on the disk then, which is looked at
     /// again whatever the write said of itself. The extension of an engine reads the document for each call,
     /// so the next one is asked about. When a shell rule is taken back, its allowed install destinations in
-    /// the same partitions go with it.
+    /// the same partitions are removed first; if that fails, the error is returned and the rule stays so the
+    /// user can retry.
     pub fn take_back_rule(
         &self,
         partitions: &[PolicyPartition],
         action: &str,
         resource: &str,
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
-        let mut aliases = Vec::new();
-        let kept = self.take_back(|document| {
-            aliases = document.sharing_a_name(partitions);
-            document.take_back(partitions, action, resource)
-        })?;
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut document = self.rules().map_err(MutationFailure::definite)?;
         if action == SHELL_ACTION {
-            self.write_locations().change(|known| known.take_back_install(&aliases, resource)).ok();
+            let aliases = document.sharing_a_name(partitions);
+            self.write_locations().update(|known| known.take_back_install(&aliases, resource))?;
         }
-        Ok(kept)
+        let changed = document.take_back(partitions, action, resource);
+        self.commit_taken_back(&document, changed)
     }
 
-    /// [`Self::take_back_rule`] for every rule of `partitions` at once, also removing their allowed installs.
+    /// [`Self::take_back_rule`] for every rule of `partitions` at once, also removing their allowed installs
+    /// first so a failed install removal is reported and repeatable.
     pub fn clear_rules(
         &self,
         partitions: &[PolicyPartition],
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
-        let mut aliases = Vec::new();
-        let kept = self.take_back(|document| {
-            aliases = document.sharing_a_name(partitions);
-            document.clear(partitions)
-        })?;
-        self.write_locations().change(|known| known.clear_installs(&aliases)).ok();
-        Ok(kept)
-    }
-
-    /// Has `take` take something out of the document. It says whether anything was in it.
-    fn take_back(
-        &self,
-        take: impl FnOnce(&mut CapabilityRulesDocument) -> bool,
-    ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut document = self.rules().map_err(MutationFailure::definite)?;
-        let written = if take(&mut document) { self.commit_rules(&document) } else { Ok(()) };
+        let aliases = document.sharing_a_name(partitions);
+        self.write_locations().update(|known| known.clear_installs(&aliases))?;
+        let changed = document.clear(partitions);
+        self.commit_taken_back(&document, changed)
+    }
+
+    fn commit_taken_back(
+        &self,
+        document: &CapabilityRulesDocument,
+        changed: bool,
+    ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
+        let written = if changed { self.commit_rules(document) } else { Ok(()) };
         match self.rules() {
-            Ok(kept) if kept == document => Ok(kept),
+            Ok(kept) if kept == *document => Ok(kept),
             Ok(_) => Err(written.err().unwrap_or(MutationFailure::definite(StorageFailure::Other))),
             Err(unread) => Err(written.err().unwrap_or(MutationFailure::definite(unread))),
         }
@@ -350,5 +348,75 @@ mod tests {
         let after_clear = locations.read().unwrap();
         assert!(!after_clear.is_allowed_for_good(&install_b), "clearing project B rules removes project B install");
         assert!(after_clear.is_allowed_for_good(&install_a_other), "project A unrelated install still stays");
+    }
+
+    #[test]
+    fn failed_install_removal_reports_error_keeps_rule_and_can_be_retried() {
+        use codepuppy_contracts::layout::LayoutKey;
+        use codepuppy_permissions::free_writes::OpenPlace;
+        use codepuppy_permissions::installs::AllowedInstall;
+        use crate::WriteLocationsStore;
+
+        let (_root, layout, hardening) = root("policy-install-remove-fail");
+        let policy = PolicyJsonStores::new(&layout, hardening.clone());
+        let locations = WriteLocationsStore::new(&layout, hardening);
+        let fence_dir = layout.path(LayoutKey::WriteLocations).parent().unwrap().to_path_buf();
+
+        let project = partitions_of(
+            &ApprovalScope::Project { project_id: ProjectId::new("prj_a").unwrap(), workspace_key: "wsp_a".into() },
+            None,
+            Some(ProjectId::new("eng_a").unwrap()),
+        );
+        let yarn_rule = rule("yarn global add cp-yarn");
+        let install = AllowedInstall::new(
+            &project[1],
+            "yarn",
+            &[String::from("cp-yarn")],
+            vec![OpenPlace::Folder(String::from("/u/.yarn/bin"))],
+        )
+        .with_command("yarn global add cp-yarn");
+
+        // 1) take_back_rule: if removing the install grant fails (while capability-rules.json stays writable),
+        // report the error and keep the rule so the user can retry once writable again.
+        policy.save_rules(&project, std::slice::from_ref(&yarn_rule)).unwrap();
+        locations.change(|known| known.allow_for_good(install.clone())).unwrap();
+        let original = std::fs::metadata(&fence_dir).unwrap().permissions();
+        let set_readonly = |readonly: bool| {
+            let mut perms = original.clone();
+            if readonly {
+                perms.set_readonly(true);
+            }
+            std::fs::set_permissions(&fence_dir, perms).unwrap();
+        };
+        struct RestoreWritable(std::path::PathBuf, std::fs::Permissions);
+        impl Drop for RestoreWritable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let _restore = RestoreWritable(fence_dir.clone(), original.clone());
+        set_readonly(true);
+        let err = policy.take_back_rule(&project[..1], "shell", "yarn global add cp-yarn").unwrap_err();
+        assert_eq!(err, MutationFailure::definite(StorageFailure::PermissionDenied));
+        assert_eq!(policy.rules().unwrap().grants_in(&project[..1]).len(), 1, "rule stays while install grant stands");
+        assert!(locations.read().unwrap().is_allowed_for_good(&install), "install grant still stands");
+        set_readonly(false);
+        // Retrying once writable removes both the install grant and the rule.
+        let after = policy.take_back_rule(&project[..1], "shell", "yarn global add cp-yarn").unwrap();
+        assert!(after.grants_in(&project[..1]).is_empty());
+        assert!(!locations.read().unwrap().is_allowed_for_good(&install));
+
+        // 2) clear_rules: same guarantee on full reset.
+        policy.save_rules(&project, std::slice::from_ref(&yarn_rule)).unwrap();
+        locations.change(|known| known.allow_for_good(install.clone())).unwrap();
+        set_readonly(true);
+        let err = policy.clear_rules(&project[..1]).unwrap_err();
+        assert_eq!(err, MutationFailure::definite(StorageFailure::PermissionDenied));
+        assert_eq!(policy.rules().unwrap().grants_in(&project[..1]).len(), 1, "rule stays on failed clear");
+        assert!(locations.read().unwrap().is_allowed_for_good(&install));
+        set_readonly(false);
+        let after = policy.clear_rules(&project[..1]).unwrap();
+        assert!(after.grants_in(&project[..1]).is_empty());
+        assert!(!locations.read().unwrap().is_allowed_for_good(&install));
     }
 }

@@ -168,7 +168,8 @@ mod window;
 mod workspace;
 
 pub(crate) use account::wallet::WalletFrame;
-pub(crate) use customization::{CustomizationWindow, language};
+pub use customization::ForeignSourceEnv;
+pub(crate) use customization::{CustomizationWindow, ForeignFailure, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub(crate) use models::ServiceTest;

@@ -10,6 +10,10 @@ use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS
 use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
+use codepuppy_extensions::foreign::{
+    EntryOutcome, ExistingMatch, ForeignEntry, ForeignKind, ForeignScope, ForeignTool, NameConflict,
+    UnimportableReason, UnmappedField, UnmappedFieldKind,
+};
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
 use codepuppy_storage::packages_db::LedgerPackage;
@@ -18,12 +22,13 @@ use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
     AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
-    CustomizationChannel, InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView,
-    Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    CustomizationChannel, ForeignImportView, ForeignRowStatus, ForeignRowView, InstallPrompt, InstalledPackage,
+    ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView, RuntimeStatus, Shown,
+    SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
-use crate::application::{CustomizationWindow, language};
+use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
 
 /// What `package` is called in `language`; never by its id as it stands, which says where it is from too.
@@ -414,6 +419,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         part,
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
+        foreign: foreign_import_view(&say, known, window),
         options,
         project_trust: project.filter(awaits_trust).cloned(),
         is_not_loaded: view.is_not_loaded,
@@ -423,6 +429,156 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         skills: view.skills.iter().filter_map(prompt).collect(),
         cloud_tasks: Vec::new(),
     }
+}
+
+fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceLabel {
+    match reason {
+        UnimportableReason::FileTooLarge { .. } => Message::CustomizationForeignReasonTooLarge.into(),
+        UnimportableReason::InvalidUtf8 => Message::CustomizationForeignReasonUtf8.into(),
+        UnimportableReason::InvalidJson => Message::CustomizationForeignReasonJson.into(),
+        UnimportableReason::InvalidToml => Message::CustomizationForeignReasonToml.into(),
+        UnimportableReason::InvalidFrontmatter => Message::CustomizationForeignReasonFrontmatter.into(),
+        UnimportableReason::InvalidPath => Message::CustomizationForeignReasonPath.into(),
+        UnimportableReason::EmptyDefinition => Message::CustomizationForeignReasonEmpty.into(),
+        UnimportableReason::MissingInstructions => Message::CustomizationForeignReasonInstructions.into(),
+        UnimportableReason::MissingReferencedFile { path } => {
+            say.filled(Message::CustomizationForeignReasonMissingFile, path).into()
+        }
+        UnimportableReason::UnsupportedTransport { transport } => {
+            say.filled(Message::CustomizationForeignReasonTransport, transport).into()
+        }
+        UnimportableReason::MissingEndpoint => Message::CustomizationForeignReasonMissingEndpoint.into(),
+        UnimportableReason::AmbiguousEndpoint => Message::CustomizationForeignReasonAmbiguousEndpoint.into(),
+        UnimportableReason::InvalidField { field } => {
+            say.filled(Message::CustomizationForeignReasonInvalidField, field).into()
+        }
+        UnimportableReason::RejectedPackage(_) => Message::CustomizationForeignReasonRejected.into(),
+    }
+}
+
+const fn conflict_message(conflict: &NameConflict) -> Message {
+    match conflict {
+        NameConflict::AlreadyInstalled { .. } => Message::CustomizationForeignConflictInstalled,
+        NameConflict::OtherSource { .. } => Message::CustomizationForeignConflictOther,
+        NameConflict::UserAndProject { .. } => Message::CustomizationForeignConflictScope,
+        NameConflict::BuiltinCommand => Message::CustomizationForeignConflictBuiltin,
+    }
+}
+
+fn unmapped_words(say: &I18nCatalog, field: &UnmappedField) -> ChoiceLabel {
+    let message = match field.kind {
+        UnmappedFieldKind::UnsupportedCapability => Message::CustomizationForeignUnmappedCapability,
+        UnmappedFieldKind::UnsupportedSetting => Message::CustomizationForeignUnmappedSetting,
+        UnmappedFieldKind::UnknownField => Message::CustomizationForeignUnmappedField,
+    };
+    say.filled(message, &field.field).into()
+}
+
+const fn foreign_failure_message(failure: ForeignFailure) -> Message {
+    match failure {
+        ForeignFailure::KeyStoreUnavailable => Message::CustomizationForeignFailKeyStore,
+        ForeignFailure::SecretTooLarge => Message::CustomizationForeignFailSecretTooLarge,
+        ForeignFailure::ComponentConflict => Message::CustomizationForeignFailConflict,
+        ForeignFailure::ProjectClosed => Message::CustomizationForeignFailProjectClosed,
+        ForeignFailure::WriteFailed => Message::CustomizationForeignFailWrite,
+        ForeignFailure::InvalidDefinition => Message::CustomizationForeignFailInvalid,
+    }
+}
+
+fn foreign_row(
+    say: &I18nCatalog,
+    known: &Known<'_>,
+    window: &CustomizationWindow,
+    entry: &ForeignEntry,
+    scanned_project: Option<&ProjectId>,
+    missing_env: &[String],
+) -> ForeignRowView {
+    let session = window.foreign();
+    let tool = match entry.tool {
+        ForeignTool::ClaudeCode => Message::CustomizationForeignClaude,
+        ForeignTool::Codex => Message::CustomizationForeignCodex,
+    };
+    let scope = match entry.scope {
+        ForeignScope::User => Message::CustomizationForeignScopeUser,
+        ForeignScope::Project => Message::CustomizationForeignScopeProject,
+    };
+    let kind = match entry.kind {
+        ForeignKind::McpServer => Message::CustomizationForeignKindMcp,
+        ForeignKind::Agent => Message::CustomizationForeignKindAgent,
+        ForeignKind::Command => Message::CustomizationForeignKindCommand,
+    };
+    let (status, disabled_in_source, unmapped) = match &entry.outcome {
+        EntryOutcome::Unimportable(reason) => {
+            (ForeignRowStatus::Unimportable(unimportable_words(say, reason)), false, &[][..])
+        }
+        EntryOutcome::Importable(item) => {
+            let status = match entry.existing {
+                ExistingMatch::Unchanged => ForeignRowStatus::Imported,
+                ExistingMatch::Changed { .. } => ForeignRowStatus::Changed,
+                ExistingMatch::New | ExistingMatch::SameIdentity => ForeignRowStatus::New,
+            };
+            (status, item.disabled_in_source, item.unmapped_fields.as_slice())
+        }
+    };
+    let mut notes: Vec<ChoiceLabel> = Vec::new();
+    let mut seen_conflicts: Vec<Message> = Vec::new();
+    for conflict in &entry.conflicts {
+        let message = conflict_message(conflict);
+        if !seen_conflicts.contains(&message) {
+            seen_conflicts.push(message);
+            notes.push(message.into());
+        }
+    }
+    for var in missing_env {
+        notes.push(say.filled(Message::CustomizationForeignMissingEnv, var).into());
+    }
+    for field in unmapped {
+        notes.push(unmapped_words(say, field));
+    }
+    let install_scope = match entry.scope {
+        ForeignScope::User => Some(InstallScope::Global),
+        ForeignScope::Project => scanned_project.cloned().map(|project_id| InstallScope::Project { project_id }),
+    };
+    let live_status = entry
+        .identity
+        .package_id()
+        .zip(install_scope)
+        .and_then(|(id, scope)| known.view.state_of(&id, &scope))
+        .map(self::status);
+    ForeignRowView {
+        name: entry.name.clone(),
+        install_name: entry.install_name.clone(),
+        tool,
+        scope,
+        kind,
+        source_file: entry.source_file.clone(),
+        status,
+        selected: session.selected.contains(&entry.identity),
+        disabled_in_source,
+        notes,
+        failure: session.failures.get(&entry.identity).copied().map(foreign_failure_message),
+        live_status,
+    }
+}
+
+fn foreign_import_view(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> ForeignImportView {
+    let session = window.foreign();
+    let rows = match &session.scanned {
+        Some(scanned) => {
+            let project = scanned.project.as_ref().map(|(id, _)| id);
+            scanned
+                .report
+                .entries
+                .iter()
+                .map(|entry| {
+                    let missing = scanned.missing_env.get(&entry.identity).map(Vec::as_slice).unwrap_or(&[]);
+                    foreign_row(say, known, window, entry, project, missing)
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    ForeignImportView { phase: session.phase, rows }
 }
 
 #[cfg(test)]

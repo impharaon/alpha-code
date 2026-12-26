@@ -86,6 +86,9 @@ use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
     connector_definitions,
 };
+use codepuppy_extensions::foreign::{
+    self, ExistingEntry, ExtractedSecret, FOREIGN_FINGERPRINT_OPTION, ForeignKind, ForeignScope,
+};
 use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
     ProjectTrustState, decide_install,
@@ -2935,6 +2938,202 @@ impl ExtensionsHost {
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let trees = package.trees(&roots.packages, &roots.runtime);
         self.install_with(&install, &trees, at)?;
+        Ok(true)
+    }
+
+    /// Committed entries active in the global scope and `open_project`, projected for `foreign::scan`.
+    pub fn existing_foreign_entries(&self, open_project: Option<&ProjectId>) -> Vec<ExistingEntry> {
+        let mut out = Vec::new();
+        for package in self.committed.packages.iter().filter(|row| row.key.counts_with(open_project)) {
+            let scope = match &package.key.scope {
+                InstallScope::Global => ForeignScope::User,
+                InstallScope::Project { .. } => ForeignScope::Project,
+            };
+            let fingerprint = self.foreign_fingerprint(package);
+            for component in &package.components {
+                let kind = match component.kind {
+                    LedgerComponentKind::Mcp => ForeignKind::McpServer,
+                    LedgerComponentKind::Agent => ForeignKind::Agent,
+                    LedgerComponentKind::Command => ForeignKind::Command,
+                    _ => continue,
+                };
+                out.push(ExistingEntry {
+                    kind,
+                    name: component.name.clone(),
+                    scope,
+                    package_id: Some(package.key.id.clone()),
+                    fingerprint,
+                });
+            }
+        }
+        out
+    }
+
+    /// Recomputes the content fingerprint of an installed `local:` foreign package from its
+    /// committed `manifest_digest` and opened credentials, falling back to the stored fingerprint
+    /// option when the package is disabled or its key store is temporarily unavailable.
+    fn foreign_fingerprint(&self, package: &LedgerPackage) -> Option<Sha256Digest> {
+        if !package.key.id.as_str().starts_with("local:") {
+            return None;
+        }
+        let runtime = self.committed.runtime(&package.key)?;
+        if runtime.secrets.is_empty() {
+            return Some(foreign::content_fingerprint_of(package.manifest_digest, &[]));
+        }
+        if let Some(readable) = self.committed.readable_secrets_of(&package.key) {
+            let need_ids: Vec<&str> =
+                runtime.secrets.iter().filter_map(|need| need.get("id").and_then(Value::as_str)).collect();
+            if !need_ids.is_empty() && need_ids.iter().all(|id| readable.contains_key(*id)) {
+                let digests: Vec<(&str, Sha256Digest)> = need_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let cred = readable.get(*id)?;
+                        Some((*id, foreign::secret_digest(&cred.value)))
+                    })
+                    .collect();
+                return Some(foreign::content_fingerprint_of(package.manifest_digest, &digests));
+            }
+        }
+        runtime
+            .options
+            .get(FOREIGN_FINGERPRINT_OPTION)
+            .and_then(Value::as_str)
+            .and_then(|hex| Sha256Digest::parse_hex(hex).ok())
+    }
+
+    /// Installs (or updates) one converted foreign entry together with its extracted credentials.
+    /// Returns `Ok(false)` when this exact package, scope, and content fingerprint is already
+    /// committed (idempotent against double presses or concurrent windows).
+    pub fn install_foreign(
+        &mut self,
+        plugin: ConvertedPlugin,
+        secrets: &[ExtractedSecret],
+        scope: LedgerScope,
+        desired_state: DesiredState,
+        content_fingerprint: Sha256Digest,
+        at: UtcTimestamp,
+    ) -> Result<bool, CustomizationError> {
+        self.observe(at);
+        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
+        let definition = &accepted.definition;
+        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
+        let project = match &scope {
+            LedgerScope::Global => None,
+            LedgerScope::Project { project, .. } => Some(project),
+        };
+        let expected_scope = match &scope {
+            LedgerScope::Global => ForeignScope::User,
+            LedgerScope::Project { .. } => ForeignScope::Project,
+        };
+        if self.existing_foreign_entries(project).iter().any(|entry| {
+            entry.scope == expected_scope
+                && entry.package_id.as_ref() == Some(&key.id)
+                && entry.fingerprint == Some(content_fingerprint)
+        }) {
+            return Ok(false);
+        }
+        let mut secret_map = BTreeMap::new();
+        for secret in secrets {
+            if secret.need_id.trim().is_empty()
+                || secret.need_id.chars().any(char::is_control)
+                || secret.value.expose_secret().len() > MAX_SECRET_BYTES
+            {
+                return Err(CustomizationError::Setting(SettingRefusal::Invalid(secret.label.clone())));
+            }
+            secret_map.insert(secret.need_id.clone(), secret.value.to_redacted());
+        }
+        let previous = self.committed.packages.iter().find(|row| row.key == key).cloned();
+        let install = PackageInstall {
+            package_id: definition.id.clone(),
+            manifest_json: definition.json.clone(),
+            manifest_digest: definition.digest,
+            materialization: Materialization::Copy { content: definition.content },
+            desired_state,
+            install_metadata_json: None,
+            preinstalled: false,
+            components: definition
+                .entries
+                .iter()
+                .map(|entry| ComponentRecord {
+                    kind: entry.kind,
+                    name: entry.name.clone(),
+                    entry_id: entry.id.clone(),
+                    component_digest: definition.digest,
+                    enabled: true,
+                    policy_resources_json: None,
+                    runtime: None,
+                })
+                .collect(),
+            grants: Vec::new(),
+            source_key: None,
+            scope,
+        };
+        let record = admit(&install).map_err(CustomizationError::Refused)?;
+        let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
+        let tree_root = roots.packages.join(definition.content.digest().to_hex());
+        let programs = definition
+            .tree
+            .iter()
+            .filter_map(|entry| match &entry.node {
+                ArchiveNode::File { mode, .. } if mode & 0o111 != 0 => Some(entry.path.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tree = Tree { root: tree_root, files: &accepted.files, programs };
+        self.save_quarantines(at).ok();
+        let db = self.db(at)?;
+        if !secret_map.is_empty() {
+            // Probe the sealer before touching `packages` so a locked key store refuses cleanly
+            // without modifying or rolling back any package row.
+            db.sealer().seal(b"codepuppy.foreign.sealer.probe").map_err(|_| {
+                CustomizationError::Ledger(PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable))
+            })?;
+        }
+        let prepared = db.begin(TxOp::Install, at)?;
+        let committed_install =
+            match write_tree(&tree).and_then(|()| Ok(db.install_package_tx(&prepared, &record, at)?)) {
+                Ok(committed) => committed,
+                Err(error) => {
+                    db.abort(&prepared, at).ok();
+                    return Err(error);
+                }
+            };
+        if !secret_map.is_empty() {
+            let options = BTreeMap::from([(
+                FOREIGN_FINGERPRINT_OPTION.to_owned(),
+                json!(content_fingerprint.to_hex()).to_string(),
+            )]);
+            let config = PackageConfig { options, secrets: secret_map };
+            match self.db(at)?.save_package_config(&key, &config, at) {
+                Ok(committed_config) => {
+                    self.supervisor.package_upgraded(&record.package_id);
+                    self.forget_connectors(|own, _| own == &key);
+                    self.reload()?;
+                    self.publish(committed_config.proof())?;
+                    self.load_noted();
+                    let db = self.db(at)?;
+                    db.finish(committed_install, at)?;
+                    db.finish(committed_config, at)?;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    if previous.is_none()
+                        && let Ok(db) = self.db(at)
+                    {
+                        if let Ok(uninstalled) = db.uninstall_package_tx(&key, at) {
+                            db.finish(uninstalled, at).ok();
+                        }
+                        db.finish(committed_install, at).ok();
+                    }
+                    self.reload().ok();
+                    return Err(error.into());
+                }
+            }
+        }
+        self.supervisor.package_upgraded(&record.package_id);
+        self.forget_connectors(|own, _| own == &key);
+        self.settle(committed_install, at)?;
         Ok(true)
     }
 

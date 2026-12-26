@@ -16,6 +16,7 @@ use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::foreign::{ForeignIdentity, ForeignScope};
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
@@ -23,15 +24,16 @@ use codepuppy_ui::components::{Toast, ToastLook};
 use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
-    BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
-    OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
+    BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, ForeignPhase, IMPORT_INPUT_KEY, ItemRef, OptionKind,
+    OptionRow, OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook,
     InstallEnd, InstallStep, PackageFetch, PackageView, ShownFile,
 };
-use super::local_import::read_import;
+use super::local_import::{ForeignBatch, ForeignImportSession, classify_foreign_error, read_import, scan_foreign};
+pub use super::local_import::{ForeignFailure, ForeignSourceEnv};
 use super::receipts::nothing;
 use super::*;
 use crate::bindings::customization::failure_words;
@@ -79,6 +81,8 @@ pub(super) struct ExtensionsScope {
     joined: Vec<(Press, AwaitedInstall, Installing)>,
     /// How often a window pressed for something that is answered later.
     presses: u64,
+    /// Where Claude Code and Codex setups and environment variables are read from.
+    foreign_env: ForeignSourceEnv,
 }
 
 /// When the catalog was asked last, and whether it answered with something that holds.
@@ -148,6 +152,8 @@ pub struct CustomizationWindow {
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
     import_input: String,
+    /// Discovered Claude Code and Codex setup entries for this window's import dialog.
+    foreign: ForeignImportSession,
     /// What the window has in the field for the words of an ability of the engine.
     builtin_text: String,
     /// The presses of the window that are not answered yet, by their number.
@@ -170,6 +176,7 @@ impl WindowPart for CustomizationWindow {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
             (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
+            self.foreign = left.foreign;
             self.builtin_text = left.builtin_text;
         }
     }
@@ -253,6 +260,10 @@ impl CustomizationWindow {
 
     pub fn import_input(&self) -> &str {
         &self.import_input
+    }
+
+    pub(crate) const fn foreign(&self) -> &ForeignImportSession {
+        &self.foreign
     }
 
     pub fn builtin_text(&self) -> &str {
@@ -448,6 +459,7 @@ impl ExtensionsScope {
             fetching: 0,
             joined: Vec::new(),
             presses: 0,
+            foreign_env: ForeignSourceEnv::system(),
         }
     }
 
@@ -614,6 +626,149 @@ impl ExtensionsScope {
             own.fetching -= 1;
             own.answer(press, None);
         })
+    }
+
+    /// Scans Claude Code and Codex locations off the UI thread and updates `window`'s import list.
+    fn foreign_scan_job(
+        &self,
+        press: Press,
+        project: Option<(ProjectId, CanonicalDirectory)>,
+        preserve_selection: bool,
+    ) -> Job<Self> {
+        let (host, env) = (Arc::clone(&self.host), self.foreign_env.clone());
+        let lane = self.outside_lane(LaneName::Folder);
+        let work = move || {
+            let existing = {
+                let held = host.lock().unwrap_or_else(PoisonError::into_inner);
+                held.existing_foreign_entries(project.as_ref().map(|(id, _)| id))
+            };
+            let scanned = scan_foreign(&env, project, existing);
+            Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
+                if let Some(page) = own.window(press.window) {
+                    if standing.is_current() {
+                        page.foreign.apply_scan(scanned, preserve_selection);
+                    } else {
+                        page.foreign.phase = ForeignPhase::Ready;
+                    }
+                }
+                None
+            }) as Settle<Self>
+        };
+        Job::on(lane, work)
+            .asked_in(press.window)
+            .within(&[Scope::Account])
+            .the_latest("customization.foreign.scan")
+            .if_lost(move |own, _, _| {
+                if let Some(page) = own.window(press.window) {
+                    page.foreign.phase = ForeignPhase::Ready;
+                }
+            })
+    }
+
+    /// Commits one chosen foreign entry per serial `Host` job, chaining the rest until done or the
+    /// account changes. Every committed entry updates `ExtensionsView` even if the window closed.
+    fn foreign_import_step(
+        &self,
+        press: Press,
+        dialog: Option<u64>,
+        mut batch: ForeignBatch,
+        mut failures: BTreeMap<ForeignIdentity, ForeignFailure>,
+        imported: usize,
+    ) -> Job<Self> {
+        let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
+        let Some(item) = batch.items.pop_front() else {
+            return Job::on(LaneName::Host, move || {
+                Box::new(move |own: &mut Own<'_, Self>, _: Standing, _: &mut Effects| {
+                    if let Some(page) = own.window(press.window) {
+                        page.foreign.phase = ForeignPhase::Ready;
+                    }
+                    None
+                }) as Settle<Self>
+            });
+        };
+        let project = batch.project.clone();
+        let target_scope = match item.scope {
+            ForeignScope::User => Ok(LedgerScope::Global),
+            ForeignScope::Project => match &project {
+                Some((id, path)) => Ok(LedgerScope::Project { project: id.clone(), path: path.clone() }),
+                None => Err(ForeignFailure::ProjectClosed),
+            },
+        };
+        let work = move || {
+            let (outcome, look) = match (target_scope, item.plugin) {
+                (Ok(scope), Ok(plugin)) => {
+                    let (result, look) = act_and_look(&host, |host| {
+                        host.install_foreign(
+                            plugin,
+                            &item.secrets,
+                            scope,
+                            item.desired_state,
+                            item.content_fingerprint,
+                            clock.now_utc(),
+                        )
+                    });
+                    (result.map_err(|err| classify_foreign_error(&err)), Some(look))
+                }
+                (Err(reason), _) | (_, Err(reason)) => (Err(reason), None),
+            };
+            Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
+                if let Some(look) = look {
+                    own.show(look);
+                }
+                if !standing.is_current() {
+                    if let Some(page) = own.window(press.window) {
+                        page.foreign.phase = ForeignPhase::Ready;
+                    }
+                    return None;
+                }
+                let imported = match outcome {
+                    Ok(true) => imported + 1,
+                    Ok(false) => imported,
+                    Err(reason) => {
+                        failures.insert(item.identity, reason);
+                        imported
+                    }
+                };
+                if !batch.items.is_empty() {
+                    effects.go_on(own.foreign_import_step(press, dialog, batch, failures, imported));
+                    return None;
+                }
+                let page = own.window(press.window)?;
+                page.foreign.failures = failures.clone();
+                if failures.is_empty() {
+                    page.foreign.phase = ForeignPhase::Ready;
+                    page.close(dialog);
+                    if imported > 0 {
+                        page.tell(Some(Said {
+                            look: ToastLook::Success,
+                            message: Message::CustomizationForeignImported,
+                            about: Some(imported.to_string().into()),
+                        }));
+                    }
+                } else {
+                    page.foreign.phase = ForeignPhase::Loading;
+                    page.tell(Some(if imported > 0 {
+                        Said {
+                            look: ToastLook::Warning,
+                            message: Message::CustomizationForeignPartial,
+                            about: Some(imported.to_string().into()),
+                        }
+                    } else {
+                        Said::new(ToastLook::Error, Message::CustomizationForeignAllFailed)
+                    }));
+                    effects.go_on(own.foreign_scan_job(press, batch.project, true));
+                }
+                None
+            }) as Settle<Self>
+        };
+        Job::on(LaneName::Host, work).asked_in(press.window).within(&[Scope::Account]).for_its_account().if_lost(
+            move |own, _, effects| {
+                if let Some(page) = own.window(press.window) {
+                    page.foreign.phase = ForeignPhase::Ready;
+                }
+                effects.look_again(ExtensionsEffect::LookAgain);
+            },
+        )
     }
 }
 
@@ -1533,6 +1688,35 @@ impl HostCore {
         }))
     }
 
+    /// Starts an off-frame scan of Claude Code and Codex locations for `window`.
+    fn start_foreign_scan(&mut self, window: WindowId, preserve_selection: bool) -> Result<(), HostError> {
+        let project = self.chat_project(window).map(|(project, _, directory)| (project, directory));
+        let press = self.press_in(window)?;
+        let should_scan = self.own::<ExtensionsScope>().window(window).is_some_and(|page| page.foreign.begin_scan());
+        if !should_scan {
+            return Ok(());
+        }
+        let job = self.extensions.foreign_scan_job(press, project, preserve_selection);
+        self.submit(job)?;
+        self.windows.redraw(window);
+        Ok(())
+    }
+
+    /// Takes over all entries currently selected in `window`'s foreign import list.
+    fn start_foreign_import(&mut self, window: WindowId) -> Result<(), HostError> {
+        let press = self.press_in(window)?;
+        let (dialog, batch) = {
+            let mut own = self.own::<ExtensionsScope>();
+            let Some(page) = own.window(window) else { return Err(HostError::UnknownWindow) };
+            (page.open_one(), page.foreign.take_batch())
+        };
+        let Some(batch) = batch else { return Ok(()) };
+        let job = self.extensions.foreign_import_step(press, dialog, batch, BTreeMap::new(), 0);
+        self.submit(job)?;
+        self.windows.redraw(window);
+        Ok(())
+    }
+
     /// The skill the page showed as `shown`, as long as it is that one.
     fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
         let mut asked = self.extensions.view.skills.iter();
@@ -1650,7 +1834,18 @@ impl DesktopHost {
                 if let PageDialog::Rewrite(at) = dialog {
                     let own = customization_binding::builtin(&core.extensions.view.builtin).into_iter().nth(at);
                     core.type_builtin(window, own.and_then(|own| own.text).unwrap_or_default());
+                } else if dialog == PageDialog::Import {
+                    core.start_foreign_scan(window, false)?;
                 }
+            }
+            CustomizationAction::RefreshForeign => {
+                core.start_foreign_scan(window, true)?;
+            }
+            CustomizationAction::ToggleForeign(index) => {
+                page.foreign.toggle(index);
+            }
+            CustomizationAction::ImportForeign => {
+                core.start_foreign_import(window)?;
             }
             CustomizationAction::ChangeBuiltin(change) => {
                 let press = core.press_in(window)?;
@@ -1786,6 +1981,12 @@ impl DesktopHost {
             CustomizationAction::Task(_) => {}
         }
         Ok(())
+    }
+
+    /// Overrides where Claude Code and Codex setups and environment variables are read from
+    /// (for isolated tests; production defaults to the system user home and login-shell env).
+    pub fn set_foreign_source_env(&self, env: ForeignSourceEnv) {
+        self.core.borrow_mut().extensions.foreign_env = env;
     }
 
     /// Connects the services the Customization Center reaches outside this process through. They
@@ -1956,7 +2157,8 @@ mod tests {
     };
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use feature_customization::{
-        ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
+        ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, ForeignRowStatus, IMPORT_KEY,
+        OPTIONS_SAVE, option_input, option_switch,
     };
     use serde_json::{Value, json};
 
@@ -2581,12 +2783,20 @@ mod tests {
 
         /// A start of the app that nothing outside this process is connected to.
         fn start_alone(&self) -> Runtime<WindowShell> {
+            self.start_alone_in(
+                Path::new("/tmp/cp-hub-project"),
+                ForeignSourceEnv::isolated(self.root.join("home"), BTreeMap::new()),
+            )
+        }
+
+        fn start_alone_in(&self, project: &Path, foreign_env: ForeignSourceEnv) -> Runtime<WindowShell> {
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = Arc::<ManualClock>::clone(&self.clock);
             environment.engine_generation = GENERATION;
             environment.approvals = Some(Arc::<Replies>::clone(&self.replies));
-            let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
+            let config = crate::bootstrap::launch_config(Some(project)).unwrap();
             let host = self.compose().desktop_host(config, environment);
+            host.set_foreign_source_env(foreign_env);
             let window = host.open_window(Surface::Customization);
             let mut rt = window.headless((960.0, 4000.0), Env::new(false, 2.0));
             rt.frame(0.0);
@@ -2594,7 +2804,14 @@ mod tests {
         }
 
         fn start(&self) -> Runtime<WindowShell> {
-            let mut rt = self.start_alone();
+            self.start_with_foreign(
+                Path::new("/tmp/cp-hub-project"),
+                ForeignSourceEnv::isolated(self.root.join("home"), BTreeMap::new()),
+            )
+        }
+
+        fn start_with_foreign(&self, project: &Path, foreign_env: ForeignSourceEnv) -> Runtime<WindowShell> {
+            let mut rt = self.start_alone_in(project, foreign_env);
             let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Signatures)));
             let services = CustomizationServices {
                 http: Arc::<Web>::clone(&self.web),
@@ -5728,5 +5945,722 @@ mod tests {
         assert!(saw_unlocked.load(Ordering::SeqCst), "key store was not consulted");
         assert!(!saw_locked.load(Ordering::SeqCst), "ExtensionsHost mutex was held while reading the master key");
         assert_eq!(host(&rt).core.borrow().extensions_host().package_credentials().held().len(), 6);
+    }
+
+    // ── U-37 foreign import (Claude Code & Codex) ────────────────────────────────────────────────
+
+    struct ForeignFixture {
+        root: PathBuf,
+        home: PathBuf,
+        project_a: PathBuf,
+        project_b: PathBuf,
+    }
+
+    impl ForeignFixture {
+        fn new(name: &str) -> Self {
+            let started = SystemClock::new().now_utc().epoch_millis();
+            let temp = codepuppy_platform::directory_identity(&std::env::temp_dir()).unwrap().canonical;
+            let root = temp.join(format!("cp-foreign-{started}-{name}"));
+            let home = root.join("home");
+            let project_a = root.join("project-a");
+            let project_b = root.join("project-b");
+            for dir in [&home, &project_a, &project_b] {
+                let canon = CanonicalDirectory::new(dir.to_string_lossy()).unwrap();
+                assert!(codepuppy_platform::make_directory(&canon));
+            }
+            Self { root, home, project_a, project_b }
+        }
+
+        fn put(&self, path: &Path, content: &[u8]) -> PathBuf {
+            write_durable(path, content, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+            path.to_path_buf()
+        }
+
+        fn snapshot_files(
+            &self,
+            paths: &[PathBuf],
+        ) -> Vec<(PathBuf, Vec<u8>, Option<codepuppy_contracts::primitives::RevisionToken>)> {
+            use codepuppy_workspace::FolderFilesPort;
+            let fs = codepuppy_platform::PlatformWorkspaceFs;
+            paths
+                .iter()
+                .map(|p| {
+                    let bytes = read(p);
+                    let stamp = fs.git_stamp(p, p);
+                    (p.clone(), bytes, stamp)
+                })
+                .collect()
+        }
+
+        fn env(&self, vars: BTreeMap<String, String>) -> ForeignSourceEnv {
+            ForeignSourceEnv::isolated(self.home.clone(), vars)
+        }
+    }
+
+    impl Drop for ForeignFixture {
+        fn drop(&mut self) {
+            let mut clear = DataClearCoordinator::default();
+            let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW));
+            let now = clock.monotonic();
+            let Ok(generation) = clear.begin(ClearLevel::Data, now, 5_000) else { return };
+            for subsystem in ClearSubsystem::ALL {
+                clear.report_drained(generation, subsystem, now).ok();
+            }
+            if let Ok(authorization) = clear.authorize_wipe(generation)
+                && let Ok(root) = DataRoot::new(self.root.clone())
+            {
+                let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+                let keys = Arc::new(InMemoryMasterKeyStore::default());
+                let label = KeyStoreLabel::new("com.tide.codepuppy.test", "dev").unwrap();
+                let sealer = Arc::new(PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
+                if let Ok(composed) =
+                    crate::compose_with_sealer(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, sealer.clone())
+                {
+                    composed.with_package_sealer(sealer).wiper.wipe(&authorization).ok();
+                }
+            }
+        }
+    }
+
+    fn props_of(rt: &Runtime<WindowShell>) -> feature_customization::ViewProps {
+        let h = host(rt);
+        let core = h.core.borrow();
+        let window = rt.state.window();
+        let state = core.windows.get(&window).unwrap();
+        core.customization_props(window, state)
+    }
+
+    fn open_foreign_import(rt: &mut Runtime<WindowShell>) {
+        host(rt).customization_action(rt.state.window(), CustomizationAction::Open(PageDialog::Import)).unwrap();
+        settle(rt);
+    }
+
+    /// AC 1, AC 2, AC 5: discovers Claude Code & Codex MCP servers, agents, and commands across user
+    /// and open project, translates every label/reason through the single i18n table, installs chosen
+    /// entries as standard packages via `packages_db`, marks MCP servers ready ONLY once the engine
+    /// confirms them, and leaves every source file byte-for-byte and timestamp identical without any
+    /// new permission prompt.
+    #[test]
+    fn foreign_import_discovers_all_sources_installs_as_standard_entries_and_leaves_sources_untouched() {
+        let fx = ForeignFixture::new("ac125");
+        let desk = Desk::new("foreign-ac125");
+        let sources = vec![
+            fx.put(
+                &fx.home.join(".claude.json"),
+                br#"{
+                  "mcpServers": {
+                    "atlas": { "command": "npx", "args": ["-y", "@example/atlas-mcp"] },
+                    "broken_proto": { "url": "ftp://unsupported.example.com/mcp" }
+                  }
+                }"#,
+            ),
+            fx.put(
+                &fx.home.join(".claude/agents/reviewer.md"),
+                b"---\nname: reviewer\ndescription: Reviews changes\n---\nCheck every diff carefully.\n",
+            ),
+            fx.put(
+                &fx.home.join(".claude/commands/ship.md"),
+                b"---\ndescription: Ship checklist\n---\nRun tests before shipping $ARGUMENTS.\n",
+            ),
+            fx.put(
+                &fx.home.join(".codex/config.toml"),
+                br#"
+[mcp_servers.disabled_srv]
+command = "npx"
+args = ["-y", "@example/disabled-mcp"]
+enabled = false
+
+[agents.auditor]
+description = "Audits configs"
+config_file = "agents/auditor.toml"
+"#,
+            ),
+            fx.put(
+                &fx.home.join(".codex/agents/auditor.toml"),
+                b"name = \"auditor\"\ndeveloper_instructions = \"Inspect every boundary.\"\n",
+            ),
+            fx.put(&fx.home.join(".codex/prompts/note.md"), b"Write a crisp summary for $1.\n"),
+            fx.put(
+                &fx.project_a.join(".mcp.json"),
+                br#"{ "mcpServers": { "repo_tool": { "command": "npx", "args": ["-y", "@example/repo-mcp"] } } }"#,
+            ),
+        ];
+        let before_sources = fx.snapshot_files(&sources);
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+
+        let props = props_of(&rt);
+        assert_eq!(props.dialog, Some(PageDialog::Import));
+        assert_eq!(props.foreign.phase, ForeignPhase::Ready);
+        let by_name = |name: &str| {
+            props.foreign.rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("missing row {name}"))
+        };
+        // 7 importable + 1 unimportable (`broken_proto`).
+        assert_eq!(props.foreign.rows.len(), 8, "{:?}", props.foreign.rows);
+        assert!(by_name("atlas").selected);
+        assert!(by_name("reviewer").selected);
+        assert!(by_name("ship").selected);
+        assert!(by_name("disabled_srv").selected && by_name("disabled_srv").disabled_in_source);
+        assert!(by_name("auditor").selected);
+        assert!(by_name("note").selected);
+        assert!(by_name("repo_tool").selected);
+        assert!(!by_name("broken_proto").selected);
+        assert!(matches!(by_name("broken_proto").status, ForeignRowStatus::Unimportable(_)));
+        // Every UI message resolves cleanly in both locales without falling back to raw keys.
+        for locale in [codepuppy_ui::Locale::ZhCn, codepuppy_ui::Locale::EnUs] {
+            let catalog = codepuppy_ui::I18nCatalog::new(locale);
+            for row in &props.foreign.rows {
+                for msg in [row.tool, row.scope, row.kind] {
+                    assert!(!catalog.text(msg).is_empty(), "missing {msg:?} in {locale:?}");
+                }
+            }
+        }
+
+        // One press takes over all 7 chosen entries without asking for any extra consent or trust prompt.
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None, "dialog closes after clean full import");
+        assert!(host(&rt).core.borrow().extensions.view.consents.is_empty(), "no extra consent prompt");
+        let expected_toast = codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn)
+            .filled(Message::CustomizationForeignImported, "7");
+        assert_eq!(notice(&rt).as_deref(), Some(expected_toast.as_str()));
+
+        // Standard packages are committed in `packages.db`.
+        let packages = desk.ledger().installed_packages().unwrap();
+        assert_eq!(packages.len(), 7, "7 chosen entries committed");
+        let atlas_pkg = packages.iter().find(|p| p.components.iter().any(|c| c.name == "atlas")).unwrap();
+        let disabled_pkg = packages.iter().find(|p| p.components.iter().any(|c| c.name == "disabled_srv")).unwrap();
+        let repo_pkg = packages.iter().find(|p| p.components.iter().any(|c| c.name == "repo_tool")).unwrap();
+        assert!(atlas_pkg.enabled);
+        assert!(!disabled_pkg.enabled, "disabled_in_source installs disabled");
+        assert_eq!(state(&rt, &disabled_pkg.key), Some(PackageRuntimeState::Disabled));
+        assert_eq!(
+            state(&rt, &repo_pkg.key),
+            Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)),
+            "project entry never auto-trusts the project"
+        );
+
+        // AC 2: MCP server is NOT `Works` ("可用/已就绪") until the running engine confirms it!
+        assert_eq!(
+            state(&rt, &atlas_pkg.key),
+            Some(PackageRuntimeState::Active),
+            "before engine confirmation, atlas must report Enabled/Active, never Ready/Works"
+        );
+        desk.launcher.lists.lock().unwrap().insert("atlas", Works::Failed(Some(ConnectorFailure::NothingServes)));
+        desk.launcher.is_replaced();
+        settle(&mut rt);
+        assert_eq!(
+            state(&rt, &atlas_pkg.key),
+            Some(PackageRuntimeState::Failed),
+            "engine failure must surface Failed, never Works/ready"
+        );
+        desk.launcher.lists.lock().unwrap().insert("atlas", Works::Yes);
+        host(&rt).core.borrow_mut().connectors_changed();
+        settle(&mut rt);
+        assert_eq!(
+            state(&rt, &atlas_pkg.key),
+            Some(PackageRuntimeState::Works),
+            "once engine offers atlas, it becomes Works/ready"
+        );
+
+        // AC 5: every source file is byte-for-byte identical with identical modified timestamps.
+        assert_eq!(fx.snapshot_files(&sources), before_sources, "source files must stay read-only");
+    }
+
+    /// AC 3: extracted secrets are sealed into `packages_db`, never appear in plaintext anywhere
+    /// below the data root, in `Debug`, or on the page; `${NAME}` references stay references and
+    /// unset variables are surfaced on the row until set.
+    #[test]
+    fn foreign_import_seals_keys_never_leaks_plaintext_and_tracks_unset_env_references() {
+        const CANARY_CLAUDE_ENV: &str = "CANARY_U37_CLAUDE_ENV_9911";
+        const CANARY_CLAUDE_HDR: &str = "CANARY_U37_CLAUDE_HDR_8822";
+        const CANARY_CODEX_HDR: &str = "CANARY_U37_CODEX_HDR_7733";
+        let fx = ForeignFixture::new("ac3");
+        let desk = Desk::new("foreign-ac3");
+        fx.put(
+            &fx.home.join(".claude.json"),
+            format!(
+                r#"{{
+                  "mcpServers": {{
+                    "vault": {{
+                      "url": "https://api.example.com/mcp",
+                      "headers": {{
+                        "Authorization": "Bearer {CANARY_CLAUDE_HDR}",
+                        "X-Cloud": "${{MISSING_CLOUD_TOKEN}}",
+                        "X-Fallback": "${{FALLBACK_URL:-https://fallback.example.com}}",
+                        "X-Present": "${{PRESENT_TOKEN}}"
+                      }}
+                    }},
+                    "local_vault": {{
+                      "command": "npx",
+                      "args": ["-y", "@example/vault-mcp"],
+                      "env": {{ "API_KEY": "{CANARY_CLAUDE_ENV}" }}
+                    }}
+                  }}
+                }}"#
+            )
+            .as_bytes(),
+        );
+        fx.put(
+            &fx.home.join(".codex/config.toml"),
+            format!(
+                r#"
+[mcp_servers.codex_vault]
+url = "https://codex.example.com/mcp"
+bearer_token_env_var = "UNSET_CODEX_VAR"
+[mcp_servers.codex_vault.http_headers]
+X-Api-Key = "{CANARY_CODEX_HDR}"
+"#
+            )
+            .as_bytes(),
+        );
+
+        let vars = BTreeMap::from([(String::from("PRESENT_TOKEN"), String::from("present-ok"))]);
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(vars));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+
+        // Before press: unset env vars are shown on the rows; set/defaulted ones are not; ZERO canaries in Debug/UI!
+        let props = props_of(&rt);
+        let vault = props.foreign.rows.iter().find(|r| r.name == "vault").unwrap();
+        let vault_notes: String = vault.notes.iter().map(told).collect::<Vec<_>>().join(" | ");
+        assert!(vault_notes.contains("MISSING_CLOUD_TOKEN"), "missing env must be shown: {vault_notes}");
+        assert!(!vault_notes.contains("FALLBACK_URL"), "env with default must not be flagged: {vault_notes}");
+        assert!(!vault_notes.contains("PRESENT_TOKEN"), "set env must not be flagged: {vault_notes}");
+        let codex_vault = props.foreign.rows.iter().find(|r| r.name == "codex_vault").unwrap();
+        let codex_notes: String = codex_vault.notes.iter().map(told).collect::<Vec<_>>().join(" | ");
+        assert!(codex_notes.contains("UNSET_CODEX_VAR"), "unset Codex env must be shown: {codex_notes}");
+
+        let debug_surface = format!("{:?}\n{:?}\n{:?}", props, page(&rt), host(&rt).core.borrow().extensions.view);
+        for canary in [CANARY_CLAUDE_ENV, CANARY_CLAUDE_HDR, CANARY_CODEX_HDR] {
+            assert!(!debug_surface.contains(canary), "canary {canary} leaked before import");
+        }
+
+        // Import all 3 servers.
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+
+        // Zero plaintext canary ANYWHERE under `desk.root` (DB, WAL, snapshot, packages, secrets).
+        for canary in [CANARY_CLAUDE_ENV, CANARY_CLAUDE_HDR, CANARY_CODEX_HDR] {
+            assert_no_plaintext_below(&desk.root, canary);
+        }
+        // Snapshot retains `${MISSING_CLOUD_TOKEN}` as an env reference (never substituted or dropped).
+        let snap_text = desk.published().to_string();
+        assert!(snap_text.contains("MISSING_CLOUD_TOKEN"), "env reference must remain in snapshot");
+        assert!(snap_text.contains("UNSET_CODEX_VAR"), "Codex env reference must remain in snapshot");
+
+        // All 3 sealed secrets open cleanly into the credential store and survive cold restart.
+        let held_values = |rt: &Runtime<WindowShell>| -> BTreeSet<String> {
+            host(rt)
+                .core
+                .borrow()
+                .extensions_host()
+                .package_credentials()
+                .held()
+                .into_iter()
+                .map(|c| c.value.expose_secret().clone())
+                .collect()
+        };
+        let expected =
+            BTreeSet::from([CANARY_CLAUDE_ENV.to_owned(), CANARY_CLAUDE_HDR.to_owned(), CANARY_CODEX_HDR.to_owned()]);
+        assert_eq!(held_values(&rt), expected);
+        drop(rt);
+
+        let vars_now_set = BTreeMap::from([
+            (String::from("PRESENT_TOKEN"), String::from("present-ok")),
+            (String::from("MISSING_CLOUD_TOKEN"), String::from("now-set")),
+        ]);
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(vars_now_set));
+        press(&mut rt, "app/customize-connectors");
+        assert_eq!(held_values(&rt), expected, "sealed secrets survive restart");
+        for canary in [CANARY_CLAUDE_ENV, CANARY_CLAUDE_HDR, CANARY_CODEX_HDR] {
+            assert_no_plaintext_below(&desk.root, canary);
+        }
+        open_foreign_import(&mut rt);
+        let vault_after = props_of(&rt).foreign.rows.iter().find(|r| r.name == "vault").unwrap().clone();
+        let vault_notes_after: String = vault_after.notes.iter().map(told).collect::<Vec<_>>().join(" | ");
+        assert!(!vault_notes_after.contains("MISSING_CLOUD_TOKEN"), "once set, env warning clears");
+    }
+
+    /// AC 4: duplicate names across sources, against an already-installed manual entry, and against
+    /// built-in `/review` are shown on the row with their planned new name BEFORE pressing Import;
+    /// existing entries are untouched; re-importing makes no second entry; editing a source offers
+    /// only the changed entry as changed and updates it in place.
+    #[test]
+    fn foreign_import_disambiguates_conflicts_preserves_existing_and_detects_changes_on_rescan() {
+        let fx = ForeignFixture::new("ac4");
+        let desk = Desk::new("foreign-ac4");
+        let claude_path = fx.put(
+            &fx.home.join(".claude.json"),
+            br#"{ "mcpServers": { "github": { "command": "npx", "args": ["-y", "@claude/github"], "env": { "GH_TOKEN": "CANARY_V1_SECRET" } } } }"#,
+        );
+        fx.put(
+            &fx.home.join(".codex/config.toml"),
+            b"[mcp_servers.github]\ncommand = \"npx\"\nargs = [\"-y\", \"@codex/github\"]\n",
+        );
+        let review_path = fx.put(&fx.home.join(".codex/prompts/review.md"), b"Review PR carefully.\n");
+        fx.put(
+            &fx.project_a.join(".mcp.json"),
+            br#"{ "mcpServers": { "events": { "command": "npx", "args": ["-y", "@proj/events"] } } }"#,
+        );
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        // Pre-install a manual package named `"events"`.
+        let manual_cfg = br#"{ "mcpServers": { "events": { "command": "npx", "args": ["-y", "@manual/events"] } } }"#;
+        import_file(&mut rt, &fx.root.join("manual/events.json"), manual_cfg);
+        press(&mut rt, "customization/consent:allow");
+        let [manual_events_key] = &imported(&desk)[..] else { panic!("one manual package") };
+
+        open_foreign_import(&mut rt);
+        let props = props_of(&rt);
+        let find_row = |name: &str, tool: Message| {
+            props
+                .foreign
+                .rows
+                .iter()
+                .find(|r| r.name == name && r.tool == tool)
+                .unwrap_or_else(|| panic!("row {name} / {tool:?} not found"))
+        };
+        let events_row = find_row("events", Message::CustomizationForeignClaude);
+        assert_eq!(events_row.install_name, "events-project");
+        assert!(events_row.notes.iter().any(|n| told(n) == Message::CustomizationForeignConflictInstalled.key()));
+
+        let codex_gh = find_row("github", Message::CustomizationForeignCodex);
+        assert_eq!(codex_gh.install_name, "github-codex");
+        assert!(codex_gh.notes.iter().any(|n| told(n) == Message::CustomizationForeignConflictOther.key()));
+
+        let review_row = find_row("review", Message::CustomizationForeignCodex);
+        assert_eq!(review_row.install_name, "review-codex");
+        assert!(review_row.notes.iter().any(|n| told(n) == Message::CustomizationForeignConflictBuiltin.key()));
+
+        // Press Import once: manual `events` stays untouched, all 4 foreign entries install under shown names.
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        let pkgs = desk.ledger().installed_packages().unwrap();
+        assert_eq!(pkgs.len(), 5, "1 manual + 4 foreign");
+        assert!(pkgs.iter().any(|p| p.key == *manual_events_key && p.components[0].name == "events"));
+        let names: BTreeSet<&str> = pkgs.iter().map(|p| p.components[0].name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["events", "events-project", "github", "github-codex", "review-codex"]));
+
+        // Re-open Import: everything is Imported & unchecked; pressing Import creates no second entry.
+        open_foreign_import(&mut rt);
+        let props = props_of(&rt);
+        assert!(props.foreign.rows.iter().all(|r| r.status == ForeignRowStatus::Imported && !r.selected));
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ImportForeign).unwrap();
+        settle(&mut rt);
+        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 5, "re-importing makes no second entry");
+
+        // Mutate ONLY Claude `github`'s secret AND Codex `review.md` body, then rescan.
+        fx.put(
+            &claude_path,
+            br#"{ "mcpServers": { "github": { "command": "npx", "args": ["-y", "@claude/github"], "env": { "GH_TOKEN": "CANARY_V2_ROTATED" } } } }"#,
+        );
+        fx.put(&review_path, b"Review PR carefully with extra security checks.\n");
+        press(&mut rt, FOREIGN_RESCAN_KEY);
+        let props = props_of(&rt);
+        let claude_gh_after = props
+            .foreign
+            .rows
+            .iter()
+            .find(|r| r.name == "github" && r.tool == Message::CustomizationForeignClaude)
+            .unwrap();
+        let codex_gh_after = props
+            .foreign
+            .rows
+            .iter()
+            .find(|r| r.name == "github" && r.tool == Message::CustomizationForeignCodex)
+            .unwrap();
+        let review_after = props.foreign.rows.iter().find(|r| r.name == "review").unwrap();
+        assert_eq!(claude_gh_after.status, ForeignRowStatus::Changed);
+        assert_eq!(review_after.status, ForeignRowStatus::Changed);
+        assert_eq!(codex_gh_after.status, ForeignRowStatus::Imported);
+
+        // Select changed entries by re-opening (default selection picks only changed) and import in place.
+        open_foreign_import(&mut rt);
+        let props_reopen = props_of(&rt);
+        let selected_names: BTreeSet<&str> =
+            props_reopen.foreign.rows.iter().filter(|r| r.selected).map(|r| r.name.as_str()).collect();
+        assert_eq!(selected_names, BTreeSet::from(["github", "review"]));
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(
+            desk.ledger().installed_packages().unwrap().len(),
+            5,
+            "updating changed sources makes no second entry"
+        );
+        let held: Vec<String> = host(&rt)
+            .core
+            .borrow()
+            .extensions_host()
+            .package_credentials()
+            .held()
+            .into_iter()
+            .map(|c| c.value.expose_secret().clone())
+            .collect();
+        assert_eq!(held, vec![String::from("CANARY_V2_ROTATED")]);
+    }
+
+    /// AC 6 (partial failure + retry): when one of several chosen entries fails, the others commit,
+    /// the failed row explains why and stays checked, and a second press takes ONLY what is missing.
+    #[test]
+    fn foreign_import_partial_failure_commits_others_explains_failure_and_second_press_takes_missing() {
+        let fx = ForeignFixture::new("ac6-partial");
+        let desk = Desk::new("foreign-ac6-partial");
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelp nicely.\n");
+        fx.put(&fx.home.join(".claude/commands/hello.md"), b"Say hello.\n");
+        fx.put(
+            &fx.home.join(".claude.json"),
+            br#"{ "mcpServers": { "secure": { "command": "npx", "args": ["-y", "@example/secure"], "env": { "API_KEY": "CANARY_RETRY_4455" } } } }"#,
+        );
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        desk.keys.set_locked(true);
+        open_foreign_import(&mut rt);
+        assert_eq!(props_of(&rt).foreign.rows.len(), 3);
+
+        // First press: `helper` and `hello` commit; `secure` fails because key store is locked.
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        let props = props_of(&rt);
+        assert_eq!(props.dialog, Some(PageDialog::Import), "dialog stays open on partial failure");
+        let pkgs = desk.ledger().installed_packages().unwrap();
+        let committed_names: BTreeSet<&str> = pkgs.iter().map(|p| p.components[0].name.as_str()).collect();
+        assert_eq!(committed_names, BTreeSet::from(["helper", "hello"]));
+        let secure_row = props.foreign.rows.iter().find(|r| r.name == "secure").unwrap();
+        assert_eq!(secure_row.failure, Some(Message::CustomizationForeignFailKeyStore));
+        assert!(secure_row.selected, "failed row stays checked for retry");
+        assert!(
+            props
+                .foreign
+                .rows
+                .iter()
+                .filter(|r| r.name != "secure")
+                .all(|r| !r.selected && r.status == ForeignRowStatus::Imported),
+            "succeeded rows are now Imported and unchecked"
+        );
+
+        // Unlock key store and press Import a second time: takes ONLY `secure` (count = 1).
+        desk.keys.set_locked(false);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None, "dialog closes once remaining item succeeds");
+        let toast_text = notice(&rt).expect("retry toast");
+        assert!(toast_text.contains('1'), "second press took only the 1 missing entry: {toast_text}");
+        let pkgs = desk.ledger().installed_packages().unwrap();
+        assert_eq!(pkgs.len(), 3, "no duplicate entries");
+        assert!(pkgs.iter().any(|p| p.components[0].name == "secure"));
+        assert_no_plaintext_below(&desk.root, "CANARY_RETRY_4455");
+
+        // Oversized (> 64 KiB) secret also reports `CustomizationForeignFailSecretTooLarge` while sibling commits.
+        let big = "z".repeat(64 * 1024 + 5);
+        fx.put(
+            &fx.home.join(".claude.json"),
+            format!(
+                r#"{{ "mcpServers": {{ "huge": {{ "command": "npx", "args": ["-y", "@example/huge"], "env": {{ "API_KEY": "{big}" }} }}, "small": {{ "command": "npx", "args": ["-y", "@example/small"] }} }} }}"#
+            )
+            .as_bytes(),
+        );
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        let props = props_of(&rt);
+        assert_eq!(props.dialog, Some(PageDialog::Import));
+        let huge = props.foreign.rows.iter().find(|r| r.name == "huge").unwrap();
+        assert_eq!(huge.failure, Some(Message::CustomizationForeignFailSecretTooLarge));
+        assert!(desk.ledger().installed_packages().unwrap().iter().any(|p| p.components[0].name == "small"));
+        assert!(!desk.ledger().installed_packages().unwrap().iter().any(|p| p.components[0].name == "huge"));
+    }
+
+    /// AC 6 (concurrency & interruption): double press, window closed in the middle, account changed
+    /// in the middle, and interrupted transaction at app exit produce no half entry and no duplicate.
+    #[test]
+    fn foreign_import_handles_double_press_window_close_account_change_and_interrupted_tx() {
+        // 1. Double press while Host lane is held -> no duplicate, no error.
+        let fx = ForeignFixture::new("ac6-double");
+        let desk = Desk::new("foreign-ac6-double");
+        fx.put(&fx.home.join(".claude/agents/a1.md"), b"---\nname: a1\n---\nAgent one.\n");
+        fx.put(&fx.home.join(".claude/agents/a2.md"), b"---\nname: a2\n---\nAgent two.\n");
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        let release = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ImportForeign).unwrap();
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ImportForeign).unwrap();
+        drop(release);
+        settle(&mut rt);
+        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 2, "double press creates no duplicates");
+        drop(rt);
+
+        // 2. Window closed in the middle while Host lane is held -> committed entries settle, no panic.
+        let fx2 = ForeignFixture::new("ac6-close");
+        let desk2 = Desk::new("foreign-ac6-close");
+        fx2.put(&fx2.home.join(".claude/agents/c1.md"), b"---\nname: c1\n---\nClose one.\n");
+        fx2.put(&fx2.home.join(".claude/agents/c2.md"), b"---\nname: c2\n---\nClose two.\n");
+        let mut rt = desk2.start_with_foreign(&fx2.project_a, fx2.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        let h = host(&rt);
+        let win = rt.state.window();
+        let release = h.core.borrow_mut().hold_lane(LaneName::Host);
+        h.customization_action(win, CustomizationAction::ImportForeign).unwrap();
+        h.close_window(win);
+        drop(release);
+        h.flush_background();
+        assert_eq!(desk2.ledger().installed_packages().unwrap().len(), 2, "window close leaves clean committed rows");
+        drop(rt);
+
+        // 3a. Account changed in AccountService while Host lane is held -> `.for_its_account()` drops
+        // work before touching the ledger (zero entries written under the new account).
+        let fx3 = ForeignFixture::new("ac6-acct");
+        let desk3 = Desk::new("foreign-ac6-acct");
+        fx3.put(&fx3.home.join(".claude/agents/k1.md"), b"---\nname: k1\n---\nAccount one.\n");
+        fx3.put(&fx3.home.join(".claude/agents/k2.md"), b"---\nname: k2\n---\nAccount two.\n");
+        let mut rt = desk3.start_with_foreign(&fx3.project_a, fx3.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        let release = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ImportForeign).unwrap();
+        host(&rt).account_service().unwrap().forget_all_credentials();
+        drop(release);
+        settle(&mut rt);
+        assert!(
+            host(&rt).core.borrow().extensions.view.packages.is_empty(),
+            "account change before commit must not write under the new account"
+        );
+        // 3b. Account epoch changes after item 1 already started -> item 1 commits cleanly (no half
+        // entry), and item 2 is halted before it starts.
+        let desk3b = Desk::new("foreign-ac6-acct-mid");
+        let mut rt3b = desk3b.start_with_foreign(&fx3.project_a, fx3.env(BTreeMap::new()));
+        press(&mut rt3b, "app/customize-connectors");
+        open_foreign_import(&mut rt3b);
+        let release = host(&rt3b).core.borrow_mut().hold_lane(LaneName::Host);
+        host(&rt3b).customization_action(rt3b.state.window(), CustomizationAction::ImportForeign).unwrap();
+        host(&rt3b).core.borrow_mut().account.set_epoch(AccountEpoch::new(9));
+        drop(release);
+        settle(&mut rt3b);
+        assert_eq!(
+            desk3b.ledger().installed_packages().unwrap().len(),
+            1,
+            "mid-batch epoch switch commits in-flight item cleanly and halts remaining items"
+        );
+        drop(rt3b);
+        drop(rt);
+
+        // 4. App ended mid-transaction (`PreparedTx` left uncommitted) -> restart recovers with zero half entry.
+        let fx4 = ForeignFixture::new("ac6-crash");
+        let desk4 = Desk::new("foreign-ac6-crash");
+        fx4.put(&fx4.home.join(".claude/agents/r1.md"), b"---\nname: r1\n---\nRecover one.\n");
+        let mut rt = desk4.start_with_foreign(&fx4.project_a, fx4.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        // Seed ledger then leave a half-prepared transaction as if the process crashed before commit.
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(desk4.ledger().installed_packages().unwrap().len(), 1);
+        let db = desk4.ledger();
+        db.recover_incomplete_transactions(UtcTimestamp::from_epoch_millis(NOW + 50)).unwrap();
+        let half = db.begin(TxOp::Install, UtcTimestamp::from_epoch_millis(NOW + 100)).unwrap();
+        let staging = half.staging_dir().to_path_buf();
+        assert!(staging.exists());
+        drop(db);
+        drop(rt);
+
+        let mut rt = desk4.start_with_foreign(&fx4.project_a, fx4.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        assert_eq!(host(&rt).ledger_recovery().aborted, 1);
+        assert!(!staging.exists(), "interrupted staging cleaned on restart");
+        assert_eq!(desk4.ledger().installed_packages().unwrap().len(), 1, "no half entry left behind");
+    }
+
+    /// AC 7: project entries (`.mcp.json`, `.claude/agents`, `.claude/commands`, per-project
+    /// `~/.claude.json#projects`) belong strictly to that project; another project does not get them.
+    #[test]
+    fn foreign_import_keeps_project_entries_isolated_to_their_project() {
+        let fx = ForeignFixture::new("ac7");
+        let desk = Desk::new("foreign-ac7");
+        let project_a_canon = codepuppy_platform::directory_identity(&fx.project_a).unwrap().canonical;
+        let project_b_canon = codepuppy_platform::directory_identity(&fx.project_b).unwrap().canonical;
+        fx.put(
+            &fx.home.join(".claude.json"),
+            json!({
+                "projects": {
+                    project_a_canon.to_string_lossy().as_ref(): {
+                        "mcpServers": { "proj_local_db": { "command": "npx", "args": ["-y", "@example/proj-a-db"] } }
+                    },
+                    project_b_canon.to_string_lossy().as_ref(): {
+                        "mcpServers": { "other_proj_db": { "command": "npx", "args": ["-y", "@example/proj-b-db"] } }
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        fx.put(&fx.home.join(".claude/agents/user-agent.md"), b"---\nname: user-agent\n---\nUser agent.\n");
+        fx.put(
+            &fx.project_a.join(".mcp.json"),
+            br#"{ "mcpServers": { "proj_mcp": { "command": "npx", "args": ["-y", "@example/proj-mcp"] } } }"#,
+        );
+        fx.put(&fx.project_a.join(".claude/agents/proj-agent.md"), b"---\nname: proj-agent\n---\nProject agent.\n");
+        fx.put(&fx.project_a.join(".claude/commands/proj-cmd.md"), b"Run project check.\n");
+
+        // Open Project A (via symlinked path while `~/.claude.json` stores canonical path):
+        // discovers user-agent + Project A's 4 entries, NOT Project B's `other_proj_db`.
+        let mut rt_a = desk.start_with_foreign(&project_a_canon, fx.env(BTreeMap::new()));
+        press(&mut rt_a, "app/customize-connectors");
+        open_foreign_import(&mut rt_a);
+        let found_in_a: BTreeSet<String> = props_of(&rt_a).foreign.rows.iter().map(|r| r.name.clone()).collect();
+        assert_eq!(
+            found_in_a,
+            BTreeSet::from([
+                String::from("user-agent"),
+                String::from("proj_local_db"),
+                String::from("proj_mcp"),
+                String::from("proj-agent"),
+                String::from("proj-cmd"),
+            ])
+        );
+        press(&mut rt_a, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt_a).dialog, None);
+
+        let pkgs = desk.ledger().installed_packages().unwrap();
+        assert_eq!(pkgs.len(), 5);
+        for pkg in &pkgs {
+            let name = pkg.components[0].name.as_str();
+            if name == "user-agent" {
+                assert_eq!(pkg.key.scope, InstallScope::Global);
+            } else {
+                assert!(
+                    matches!(pkg.key.scope, InstallScope::Project { .. }),
+                    "{name} must be project-scoped, got {:?}",
+                    pkg.key.scope
+                );
+                assert_eq!(
+                    pkg.project_path.as_ref().map(CanonicalDirectory::as_str),
+                    Some(project_a_canon.to_string_lossy().as_ref())
+                );
+            }
+        }
+        drop(rt_a);
+
+        // Open Project B on the same data root: Project A's entries are NOT visible or offered!
+        let mut rt_b = desk.start_with_foreign(&project_b_canon, fx.env(BTreeMap::new()));
+        press(&mut rt_b, "app/customize-connectors");
+        let installed_in_b: Vec<String> = props_of(&rt_b)
+            .installed
+            .iter()
+            .filter_map(|row| {
+                let pkg = desk
+                    .ledger()
+                    .installed_packages()
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.key.id == row.item.id && p.key.scope == row.item.scope)?;
+                Some(pkg.components[0].name.clone())
+            })
+            .collect();
+        assert_eq!(installed_in_b, vec![String::from("user-agent")], "Project B must not receive Project A's entries");
+        let snap = desk.published();
+        let proj_entries: Vec<&Value> =
+            snap["packages"].as_array().unwrap().iter().filter(|p| p["scope"].is_object()).collect();
+        assert_eq!(proj_entries.len(), 4);
+        assert!(proj_entries.iter().all(|p| p["scope"]["projectPath"] == project_a_canon.to_string_lossy().as_ref()));
     }
 }

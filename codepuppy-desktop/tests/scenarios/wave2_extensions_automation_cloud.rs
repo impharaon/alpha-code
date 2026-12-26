@@ -1530,7 +1530,7 @@ mod with_the_engine_of_this_repository {
     use codepuppy_ui::host::{Env, Runtime};
     use codepuppy_workspace::{ClearLevel, ClearPhase};
     use feature_conversation::COMPOSER;
-    use feature_customization::{OPTIONS_SAVE, option_input};
+    use feature_customization::{FOREIGN_IMPORT_KEY, OPTIONS_SAVE, option_input};
     use serde_json::json;
 
     use crate::candidate::{ENGINE_PATIENCE, Machine, connector_package, runtime_of, skill_package};
@@ -1954,6 +1954,143 @@ mod with_the_engine_of_this_repository {
         assert_eq!(account_of(&host), None);
         ends((host, rt));
         assert_eq!(sign_ins(), "0", "nor after the next start");
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// U-37 real-engine outcome: discovers Claude Code and Codex MCP server (with literal key),
+    /// agent, and commands from an isolated home, takes them over in one press with sealed key
+    /// storage, offers and calls the server's tool on the very next chat message, leaves every
+    /// source file untouched, and writes zero plaintext secret under the data root.
+    #[test]
+    fn foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model() {
+        const CANARY: &str = "CANARY_U37_REAL_ENGINE_KEY_99";
+        let machine = Machine::new("foreign-u37");
+        let folder = machine.world.directory();
+        let home = Path::new(folder.as_str()).join("home");
+        let tool = Path::new(folder.as_str()).join("foreign-tool");
+        let (program, started, ending) = (tool.join("server.mjs"), tool.join("started"), tool.join("ending"));
+        let ManagedNodeRuntime::Node(node_program) = &machine.install.runtime else { panic!("it runs on Node") };
+        write(&program, PROGRAM.as_bytes());
+
+        let claude_json = home.join(".claude.json");
+        let claude_agent = home.join(".claude/agents/helper.md");
+        let claude_cmd = home.join(".claude/commands/greet.md");
+        let codex_prompt = home.join(".codex/prompts/note.md");
+        let config = json!({
+            "mcpServers": {
+                "notes": {
+                    "command": node_program,
+                    "args": [program, started, "${CLAUDE_PROJECT_DIR}", ending],
+                    "env": { "NOTE": "tuesday", "API_KEY": CANARY },
+                }
+            }
+        });
+        write(&claude_json, config.to_string().as_bytes());
+        write(&claude_agent, b"---\nname: helper\ndescription: Helps neatly\n---\nAnswer briefly.\n");
+        write(&claude_cmd, b"---\ndescription: Greeting\n---\nGreet $ARGUMENTS warmly.\n");
+        write(&codex_prompt, b"Summarize $1 cleanly.\n");
+
+        let source_files = [&claude_json, &claude_agent, &claude_cmd, &codex_prompt];
+        let before_sources: Vec<(Vec<u8>, std::time::SystemTime)> = source_files
+            .iter()
+            .map(|p| (std::fs::read(p).unwrap(), std::fs::metadata(p).unwrap().modified().unwrap()))
+            .collect();
+
+        let (host, activator) = machine.start();
+        let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Account);
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_foreign");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
+        wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
+        choose(&mut rt, platform.0, platform.1);
+        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", folder.as_str());
+        press(&mut rt, "workspace/open-folder");
+        wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
+        machine.gateway.says_next("hello");
+        asks(&mut rt, "hi", "hello");
+
+        // Open Customization -> Import dialog: discovered Claude Code + Codex items appear ready;
+        // ONE press takes them all over with sealed keys (no manual key re-entry).
+        go(&mut rt, Surface::Customization);
+        press(&mut rt, "app/customize-connectors");
+        host.customization_action(
+            id_of(&rt),
+            feature_customization::FeatureAction::Open(feature_customization::PageDialog::Import),
+        )
+        .unwrap();
+        wait(&mut rt, "discovered foreign entries", |rt| element(rt, FOREIGN_IMPORT_KEY).is_some());
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        wait(&mut rt, "foreign import finishes", |rt| element(rt, FOREIGN_IMPORT_KEY).is_none());
+
+        // Real engine immediately connects the imported MCP server using the sealed key.
+        let engine = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        wait(&mut rt, "imported MCP server connects", |_| {
+            engine.connector("notes", Some(&folder)).unwrap().is_some_and(|c| c.state == ConnectorState::Connected)
+        });
+
+        // Next chat message: the real engine offers and calls the imported server's tool with the sealed key.
+        let read_call = json!({ "code": "return await tools.notes.read({})" });
+        machine.gateway.calls_next("call_foreign_notes", "execute", &read_call);
+        machine.gateway.says_next("it is tuesday");
+        asks(&mut rt, "what does the foreign note say?", "it is tuesday");
+        let tool_reply = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+        let expected_note =
+            format!("the note says tuesday with {} letters of a key for {}", CANARY.len(), folder.as_str());
+        assert!(tool_reply.contains(&expected_note), "{tool_reply}");
+
+        // Published runtime snapshot carries the MCP server, agent, and both commands live.
+        let snap = crate::published(&machine.world.root.compose());
+        let live_names: std::collections::BTreeSet<&str> = snap["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["entries"].as_array().into_iter().flatten())
+            .filter(|e| e["enabled"] == true)
+            .filter_map(|e| e["hostName"].as_str())
+            .collect();
+        for expected in ["notes", "helper", "greet", "note"] {
+            assert!(live_names.contains(expected), "expected {expected} live in snapshot: {live_names:?}");
+        }
+
+        // Source files remain byte-for-byte and timestamp identical.
+        let after_sources: Vec<(Vec<u8>, std::time::SystemTime)> = source_files
+            .iter()
+            .map(|p| (std::fs::read(p).unwrap(), std::fs::metadata(p).unwrap().modified().unwrap()))
+            .collect();
+        assert_eq!(after_sources, before_sources, "foreign sources must stay untouched");
+
+        // Zero plaintext canary anywhere under the application data root or engine process output.
+        let mut stack = vec![machine.world.root.path.clone()];
+        let mut checked = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        checked += 1;
+                        let bytes = std::fs::read(&path).unwrap();
+                        assert!(
+                            !bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+                            "plaintext canary leaked into {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+        let engine_logs = activator.process(EnginePurpose::Interactive).unwrap().output().join("\n");
+        assert!(!engine_logs.contains(CANARY), "canary leaked into engine output");
+
+        let report = host.shutdown(PATIENCE);
+        drop((rt, host));
+        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
         machine.world.nothing_left_this_computer();
     }
 }

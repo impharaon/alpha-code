@@ -4,7 +4,9 @@
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_permissions::rules::wildcard_match;
 use codepuppy_session::CallKind;
-use codepuppy_session::composer::{AgentRole, ENGINE_AGENT, FILES_LISTED, FolderAgent, FolderOffers, FolderResource};
+use codepuppy_session::composer::{
+    AgentRole, ENGINE_AGENT, FILES_LISTED, FolderAgent, FolderOffers, FolderResource, PLAN_AGENT,
+};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -18,6 +20,9 @@ fn described(list: Vec<Value>, field: &'static str) -> impl Iterator<Item = (Str
         .filter_map(move |item| Some((text(&item, field)?.to_owned(), text(&item, "description").map(str::to_owned))))
 }
 
+/// Built-in visible agents shipped by the engine when an agent payload omits the `native` flag.
+const BUILTIN_AGENTS: [&str; 4] = [ENGINE_AGENT, PLAN_AGENT, "general", "explore"];
+
 fn agent(item: &Value) -> Option<FolderAgent> {
     if item.get("hidden").and_then(Value::as_bool) == Some(true) {
         return None;
@@ -27,8 +32,10 @@ fn agent(item: &Value) -> Option<FolderAgent> {
         "primary" => AgentRole::Primary,
         _ => AgentRole::Both,
     };
+    let id = text(item, "id")?;
+    let is_builtin = item.get("native").and_then(Value::as_bool).unwrap_or_else(|| BUILTIN_AGENTS.contains(&id));
     let description = text(item, "description").map(str::to_owned);
-    Some(FolderAgent { name: text(item, "id")?.to_owned(), description, role })
+    Some(FolderAgent { name: id.to_owned(), description, role, is_builtin })
 }
 
 /// Whether the user keeps the skill `name` from the agent that works in the folder: of its rules that fit, the

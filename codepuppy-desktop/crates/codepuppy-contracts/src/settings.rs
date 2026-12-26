@@ -108,7 +108,7 @@ impl Default for CodePuppySettings {
             general: GeneralSettings {
                 release_notes: true,
                 followup: PromptDelivery::Queue,
-                show_custom_agents: false,
+                show_custom_agents: true,
                 open_files_with: String::new(),
             },
             appearance: AppearanceSettings { font_size: 14, color_scheme: ColorScheme::System },

@@ -402,9 +402,9 @@ mod tests {
 
     #[test]
     fn partial_sections_take_defaults() {
-        let decoded = decode_ui(&json!({ "general": { "showCustomAgents": true } })).unwrap();
+        let decoded = decode_ui(&json!({ "general": { "showCustomAgents": false } })).unwrap();
         let mut expected = valid();
-        expected.general.show_custom_agents = true;
+        expected.general.show_custom_agents = false;
         assert_eq!(decoded, expected);
         assert_eq!(decode_ui(&json!({})).unwrap(), valid());
         assert_eq!(decode_ui(&json!({ "appearance": { "fontSize": 16.0 } })).unwrap().appearance.font_size, 16);

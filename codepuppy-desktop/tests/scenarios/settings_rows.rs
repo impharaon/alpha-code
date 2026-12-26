@@ -437,6 +437,7 @@ fn the_settings_of_the_released_client_are_read_and_the_next_change_leaves_the_r
     let mut expected = CodePuppySettings::default();
     expected.appearance.font_size = 18;
     expected.general.followup = PromptDelivery::Steer;
+    expected.general.show_custom_agents = false;
     expected.memory.max_items = 8;
     expected.keybinds.insert(String::from("session.new"), String::from("mod+shift+n"));
     assert_eq!(settings(&host), expected);

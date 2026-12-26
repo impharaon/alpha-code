@@ -11,6 +11,9 @@ use serde_json::Value;
 use super::*;
 
 const EXAMPLE: &str = include_str!("../../../../../scripts/native-architecture/baseline/settings.example.json");
+fn default_example() -> String {
+    EXAMPLE.replacen("\"showCustomAgents\": false", "\"showCustomAgents\": true", 1)
+}
 /// Stored by the released client 0.3.10: `createSettingsAdapter(file).write` of the sources at its tag, with a
 /// changed size, shortcut, delivery, memory limit and three fields only that client has. It keeps the theme
 /// elsewhere, and refuses one here.
@@ -144,7 +147,7 @@ fn the_first_commit_on_an_empty_root_writes_the_example_layout() {
     let seen = settings.read_ui().unwrap();
     let saved = settings.submit_ui(Some(&seen.value), &seen.revision, with_font(&seen.value, 16)).unwrap();
     assert!(saved.changed);
-    let mut expected: Value = serde_json::from_str(EXAMPLE).unwrap();
+    let mut expected: Value = serde_json::from_str(&default_example()).unwrap();
     expected["ui"]["appearance"]["fontSize"] = Value::from(16);
     assert_eq!(settings.ports.json(), expected);
     assert_eq!(saved.authority.revision, ui_revision(&with_font(&CodePuppySettings::default(), 16)));
@@ -260,6 +263,7 @@ fn the_file_of_the_released_client_is_read_and_a_save_leaves_what_nobody_knows_o
     let mut expected = CodePuppySettings::default();
     expected.appearance.font_size = 18;
     expected.general.followup = PromptDelivery::Steer;
+    expected.general.show_custom_agents = false;
     expected.memory.max_items = 8;
     expected.keybinds.insert(String::from("session.new"), String::from("mod+shift+n"));
     assert_eq!(seen.value, expected);
@@ -352,7 +356,7 @@ fn repair_replaces_a_corrupt_document_with_defaults_after_quarantine() {
     let repaired = settings.repair(None).unwrap();
     assert_eq!(repaired.authority.value, CodePuppySettings::default());
     assert_eq!(*settings.ports.quarantined.lock().unwrap(), [b"{not json".to_vec()]);
-    assert_eq!(settings.ports.text(), Some(EXAMPLE.to_owned()));
+    assert_eq!(settings.ports.text(), Some(default_example()));
 }
 
 #[test]
@@ -375,7 +379,7 @@ fn repair_refuses_when_the_bytes_cannot_be_kept_or_the_replacement_is_invalid() 
 
 #[test]
 fn repairing_a_healthy_document_is_a_plain_replacement_or_nothing() {
-    let settings = service(Memory::with(EXAMPLE));
+    let settings = service(Memory::with(&default_example()));
     assert!(!settings.repair(None).unwrap().changed);
     assert_eq!(settings.ports.commits(), 0);
     let replaced = settings.repair(Some(with_font(&CodePuppySettings::default(), 30))).unwrap();

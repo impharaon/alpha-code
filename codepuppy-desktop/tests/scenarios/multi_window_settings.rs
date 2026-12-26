@@ -20,11 +20,10 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
-use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
 use codepuppy_desktop::{Place, Surface, WindowShell};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
+use codepuppy_settings::DocumentState;
 use codepuppy_settings::runtimes::{FetchEnd, OnDisk, RuntimeFailure, RuntimeId, RuntimeState};
-use codepuppy_settings::{Command as SettingsCommand, DocumentState};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{Locale, Node, ThemeChoice};
@@ -38,8 +37,8 @@ fn seeded_document() -> Vec<u8> {
     let document = serde_json::json!({
         "v": 1,
         "ui": {},
-        "desktop": {},
-        "updater": {},
+        "desktop": { "pinchZoomEnabled": false },
+        "updater": { "ready": { "version": "0.3.7" } },
         "endpoints": { "platform": PLATFORM_PIN },
     });
     serde_json::to_vec_pretty(&document).unwrap()
@@ -77,17 +76,11 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     assert_eq!(host.presented(id2).unwrap().settings.unwrap().revision, base.revision);
     assert_eq!((base.value.general.followup, base.value.appearance.font_size), (PromptDelivery::Queue, 14));
 
-    // Background requesters patch their own sections on another thread meanwhile.
+    // A concurrent reader reloads on another thread while both windows commit.
     let queue = host.settings_service();
     let background = thread::spawn(move || {
-        for round in 0..8u32 {
-            let ready = UpdaterReadyRecord { version: format!("0.3.{round}") };
-            queue.patch_updater(UpdaterPersistentStateV1 { ready: Some(ready) }).unwrap();
-            let desktop = DesktopSettingsSection {
-                pinch_zoom_enabled: Some(round % 2 == 0),
-                ..DesktopSettingsSection::default()
-            };
-            queue.handle(SettingsCommand::PatchDesktop(desktop)).unwrap();
+        for _ in 0..8u32 {
+            queue.reload().unwrap();
         }
     });
     // Window 1: follow-up Queue → Steer. Window 2, still showing the old revision: font 14 → 16.
@@ -166,7 +159,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let settings_path = composition.layout.path(LayoutKey::Settings).to_path_buf();
     let invalid_ui = r#"{ "appearance": { "fontSize": 99 } }"#;
     let text = format!(
-        r#"{{"v":1,"ui":{invalid_ui},"desktop":{{}},"updater":{{}},"endpoints":{{"web":"https://pinned.test"}}}}"#
+        r#"{{"v":1,"ui":{invalid_ui},"desktop":{{}},"updater":{{"ready":{{"version":"0.3.3"}}}},"endpoints":{{"web":"https://pinned.test"}}}}"#
     );
     write(&settings_path, text.as_bytes());
 
@@ -180,13 +173,13 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     assert_eq!(selected_choice(&page, "settings/followup"), Some(0), "the defaults stand in for what is not valid");
     assert!(!element(&rt, "settings/repair").unwrap().disabled);
 
-    // A background requester keeps the invalid ui byte-exact.
-    let ready = UpdaterReadyRecord { version: String::from("0.3.3") };
-    host.settings_service().patch_updater(UpdaterPersistentStateV1 { ready: Some(ready) }).unwrap();
-    let patched = fs::read(&settings_path).unwrap();
-    let patched_text = String::from_utf8(patched.clone()).unwrap();
-    assert!(patched_text.contains(invalid_ui), "the invalid ui is kept verbatim: {patched_text}");
-    assert_eq!(read_json(&settings_path)["updater"]["ready"]["version"], "0.3.3");
+    // Reloading or switching tabs keeps the invalid ui byte-exact and keeps repair reachable until explicit repair.
+    codepuppy_settings::SettingsService::reload(&host.settings_service()).unwrap();
+    let before_repair = fs::read(&settings_path).unwrap();
+    assert_eq!(before_repair, text.as_bytes());
+    press(&mut rt, "settings/tab-appearance");
+    assert!(!element(&rt, "settings/repair").unwrap().disabled);
+    press(&mut rt, "settings/tab-general");
     refresh(&mut rt);
     assert_eq!(host.settings_snapshot().state, DocumentState::UiInvalid);
 
@@ -196,7 +189,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let kept: Vec<_> = fs::read_dir(backups).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(kept[0].file_name().unwrap().to_string_lossy().ends_with(".corrupt-1.bak"));
-    assert_eq!(fs::read(&kept[0]).unwrap(), patched);
+    assert_eq!(fs::read(&kept[0]).unwrap(), before_repair);
     let repaired = host.settings_snapshot();
     assert_eq!(repaired.state, DocumentState::Valid);
     assert_eq!(repaired.ui.unwrap().value.appearance.font_size, 14);
@@ -329,8 +322,7 @@ fn what_is_found_in_the_settings_is_shown_in_every_window() {
     let mut document = read_json(&path);
     document["ui"] = serde_json::json!({ "appearance": { "fontSize": 17 } });
     write(&path, &serde_json::to_vec(&document).unwrap());
-    let ready = UpdaterReadyRecord { version: String::from("0.3.3") };
-    host.settings_service().patch_updater(UpdaterPersistentStateV1 { ready: Some(ready) }).unwrap();
+    host.settings_service().reload().unwrap();
     for rt in &mut drawn {
         rt.frame(1.0 / 60.0);
         assert_eq!(a11y_node(rt, "settings/font-size").and_then(|node| node.numeric_value()), Some(17.0));

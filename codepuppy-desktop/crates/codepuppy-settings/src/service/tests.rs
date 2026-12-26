@@ -4,10 +4,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{
-    ColorScheme, DesktopSettingsSection, EndpointOverridesV1, SettingsDocumentVersion, UpdaterReadyRecord,
-    UserSettingsV1,
-};
+use codepuppy_contracts::settings::{ColorScheme, EndpointOverridesV1, SettingsDocumentVersion, UserSettingsV1};
 use codepuppy_contracts::storage::StorageFailure;
 use serde_json::Value;
 
@@ -308,70 +305,30 @@ fn reading_a_corrupt_document_has_no_side_effects() {
     assert_eq!(error, SettingsReadError::AuthorityInvalid { revision: crate::sha256::revision_of(b"{not json") });
     assert_eq!(settings.snapshot(), Snapshot { state: DocumentState::Corrupt, ui: None, endpoints: None });
     assert_eq!(settings.reload().unwrap().state, DocumentState::Corrupt);
-    assert_eq!(settings.patch_updater(UpdaterPersistentStateV1::default()), Err(DomainError::DocumentCorrupt));
-    assert_eq!(
-        settings.patch_desktop_window(Some(true)),
-        Err(DomainError::DocumentCorrupt),
-        "a background requester cannot rebuild a corrupt document"
-    );
     assert_eq!(settings.ports.text().as_deref(), Some("{not json"));
     assert_eq!(settings.ports.commits(), 0);
     assert!(settings.ports.quarantined.lock().unwrap().is_empty());
 }
 
 #[test]
-fn background_patches_keep_an_invalid_ui_byte_exact() {
-    let settings = service(Memory::with(&ui_invalid_document()));
-    let SettingsReadError::AuthorityInvalid { revision } = settings.read_ui().unwrap_err() else {
-        panic!("expected ui-invalid")
-    };
-    let ready = UpdaterPersistentStateV1 { ready: Some(UpdaterReadyRecord { version: String::from("0.4.0") }) };
-    assert_eq!(settings.patch_updater(ready.clone()).unwrap().state, DocumentState::UiInvalid);
-    settings.patch_desktop_window(Some(true)).unwrap();
-    settings.patch_desktop_server(Some(String::from("http://127.0.0.1:4096"))).unwrap();
-    settings.patch_desktop_wsl(Some(vec![WslServerConfigV1 { id: "w".into(), distro: "Ubuntu".into() }])).unwrap();
-
-    let text = settings.ports.text().unwrap();
-    assert!(text.contains(INVALID_UI), "the invalid ui text must survive untouched:\n{text}");
-    let stored = settings.ports.json();
-    assert_eq!(stored["endpoints"]["platform"], "https://pinned.test");
-    assert_eq!(stored["updater"]["ready"]["version"], "0.4.0");
-    assert_eq!(stored["desktop"]["pinchZoomEnabled"], true);
-    assert_eq!(stored["desktop"]["defaultServerUrl"], "http://127.0.0.1:4096");
-    assert_eq!(stored["desktop"]["wslServers"][0]["distro"], "Ubuntu");
-    assert_eq!(settings.read_ui(), Err(SettingsReadError::AuthorityInvalid { revision }));
-    assert_eq!(settings.ports.commits(), 4);
-}
-
-#[test]
-fn background_patches_never_touch_the_ui_or_pinned_endpoints() {
+fn ui_commits_never_touch_other_sections_or_pinned_endpoints() {
     let mut document: UserSettingsV1 = serde_json::from_str(EXAMPLE).unwrap();
     document.ui.appearance.font_size = 20;
+    document.desktop.pinch_zoom_enabled = Some(true);
     document.endpoints =
         EndpointOverridesV1 { web: Some("https://pinned.test".into()), ..EndpointOverridesV1::default() };
     let settings = service(Memory::with(&serde_json::to_string(&document).unwrap()));
     let before = settings.read_ui().unwrap();
-    settings.patch_desktop_window(Some(true)).unwrap();
-    let ready = UpdaterPersistentStateV1 { ready: Some(UpdaterReadyRecord { version: String::from("1.0.0") }) };
-    let snapshot = settings.patch_updater(ready).unwrap();
-    assert_eq!(snapshot.ui.as_ref(), Some(&before), "the ui revision is unchanged by section patches");
+    settings
+        .submit_ui(Some(&before.value), &before.revision, with_followup(&before.value, PromptDelivery::Steer))
+        .unwrap();
     let stored: UserSettingsV1 = serde_json::from_value(settings.ports.json()).unwrap();
     assert_eq!(stored.v, SettingsDocumentVersion);
     assert_eq!(stored.endpoints, document.endpoints);
-    assert_eq!(stored.ui, document.ui);
     assert_eq!(stored.desktop.pinch_zoom_enabled, Some(true));
-    // An unchanged patch commits nothing.
-    settings.patch_desktop_window(Some(true)).unwrap();
-    assert_eq!(settings.ports.commits(), 2);
-}
-
-#[test]
-fn a_background_patch_on_an_empty_root_writes_defaults_plus_its_field() {
-    let settings = service(Memory::default());
-    settings.patch_desktop_window(Some(false)).unwrap();
-    let mut expected: Value = serde_json::from_str(EXAMPLE).unwrap();
-    expected["desktop"]["pinchZoomEnabled"] = Value::Bool(false);
-    assert_eq!(settings.ports.json(), expected);
+    assert_eq!(stored.ui.appearance.font_size, 20);
+    assert_eq!(stored.ui.general.followup, PromptDelivery::Steer);
+    assert_eq!(settings.ports.commits(), 1);
 }
 
 #[test]
@@ -461,16 +418,12 @@ fn a_commit_whose_bytes_do_not_persist_is_write_failed() {
     assert_eq!(definite.authoritative, Some(seen.clone()));
     let full = DomainError::Unwritten(MutationFailure::definite(StorageFailure::StorageFull));
     assert_eq!(DomainError::from(definite), full);
-    assert_eq!(settings.patch_desktop_window(Some(true)), Err(full));
 
     *settings.ports.fault.lock().unwrap() = Fault::CommitAmbiguous;
     let ambiguous = settings.submit_ui(None, &seen.revision, with_font(&seen.value, 16)).unwrap_err();
     assert_eq!(ambiguous.code, SettingsWriteError::WriteFailed, "unconfirmed durability is never success");
     assert_eq!(ambiguous.authoritative.as_ref().unwrap().value.appearance.font_size, 16);
     assert!(matches!(DomainError::from(ambiguous), DomainError::Unwritten(failure) if failure.is_ambiguous()));
-
-    *settings.ports.fault.lock().unwrap() = Fault::CommitLosesBytes;
-    assert_eq!(settings.patch_desktop_window(Some(true)), Err(DomainError::Write(SettingsWriteError::WriteFailed)));
 }
 
 #[test]
@@ -488,7 +441,6 @@ fn read_failures_surface_as_read_failed_everywhere() {
     for refused in [refused, unread, settings.repair(None).unwrap_err()] {
         assert_eq!((refused.code, DomainError::from(refused)), (SettingsWriteError::ReadFailed, closed()));
     }
-    assert_eq!(settings.patch_updater(UpdaterPersistentStateV1::default()), Err(closed()));
     assert_eq!(settings.snapshot(), Snapshot::unread());
     assert_eq!(settings.ports.commits(), 0);
 }
@@ -504,20 +456,6 @@ fn queued_ui_commands_rebase_on_the_value_behind_their_revision() {
     assert_eq!((merged.value.general.followup, merged.value.appearance.font_size), (PromptDelivery::Steer, 16));
     let conflict = settings.handle(submit(with_font(&seen.value, 12)));
     assert_eq!(conflict, Err(DomainError::Write(SettingsWriteError::RevisionConflict)));
-}
-
-#[test]
-fn queued_desktop_patches_replace_only_the_fields_they_carry() {
-    let settings = service(Memory::with(EXAMPLE));
-    settings.patch_desktop_server(Some(String::from("http://127.0.0.1:4096"))).unwrap();
-    let patch = DesktopSettingsSection { pinch_zoom_enabled: Some(true), ..DesktopSettingsSection::default() };
-    settings.handle(Command::PatchDesktop(patch)).unwrap();
-    let ready = UpdaterPersistentStateV1 { ready: Some(UpdaterReadyRecord { version: String::from("2.0.0") }) };
-    settings.handle(Command::PatchUpdater(ready)).unwrap();
-    let stored: UserSettingsV1 = serde_json::from_value(settings.ports.json()).unwrap();
-    assert_eq!(stored.desktop.default_server_url.as_deref(), Some("http://127.0.0.1:4096"));
-    assert_eq!(stored.desktop.pinch_zoom_enabled, Some(true));
-    assert_eq!(stored.updater.ready.map(|ready| ready.version).as_deref(), Some("2.0.0"));
 }
 
 /// A store whose commit announces itself and then waits to be released, like a slow fsync.
@@ -577,41 +515,57 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
     assert_eq!(settings.shared_snapshot().ui.as_ref().unwrap().value.appearance.font_size, 18);
 }
 
-/// A document with every kind of section, an invalid `ui` and an unknown member.
-fn full_ui_invalid_document() -> String {
-    format!(
-        r#"{{"v":1,"ui":{INVALID_UI},"desktop":{{"defaultServerUrl":"http://127.0.0.1:4096","pinchZoomEnabled":true,"wslServers":[{{"id":"w","distro":"Ubuntu"}}]}},"updater":{{"ready":{{"version":"0.9.0"}}}},"endpoints":{{"web":"https://web.test","account":"https://account.test"}},"later":{{"keep":[1,2]}}}}"#
-    )
-}
-
 #[test]
-fn a_desktop_field_patch_changes_one_field_and_never_its_siblings() {
-    let settings = service(Memory::with(&full_ui_invalid_document()));
-    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::DefaultServerUrl(None))).unwrap();
-    let stored = settings.ports.json();
-    assert!(stored["desktop"].get("defaultServerUrl").is_none(), "the field itself can be cleared");
-    assert_eq!(stored["desktop"]["pinchZoomEnabled"], true);
-    assert_eq!(stored["desktop"]["wslServers"][0]["id"], "w");
+fn a_window_showing_damaged_settings_decides_under_lock_against_disk() {
+    let window = WindowId::new(1);
+    let broken = ui_invalid_document();
+    let settings = service(Memory::with(&broken));
+    assert_eq!(settings.reload().unwrap().state, DocumentState::UiInvalid);
 
-    let debian = WslServerConfigV1 { id: String::from("d"), distro: String::from("Debian") };
-    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::WslServers(vec![debian]))).unwrap();
-    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::PinchZoomEnabled(Some(false)))).unwrap();
-    let stored = settings.ports.json();
-    assert_eq!(stored["desktop"]["wslServers"], serde_json::json!([{ "id": "d", "distro": "Debian" }]));
-    assert_eq!(stored["desktop"]["pinchZoomEnabled"], false);
-    assert_eq!(stored["endpoints"]["account"], "https://account.test");
-    assert_eq!(stored["updater"]["ready"]["version"], "0.9.0");
-    assert!(stored.get("later").is_none(), "what nobody knows is not written again");
-    assert!(settings.ports.text().unwrap().contains(INVALID_UI));
+    // Still damaged on disk: refuses with DocumentCorrupt without touching the file or quarantining.
+    let refused = settings
+        .shown_to(window, None)
+        .edit_ui(|ui| {
+            ui.general.followup = PromptDelivery::Steer;
+            true
+        })
+        .unwrap_err();
+    assert_eq!(DomainError::from(refused), DomainError::DocumentCorrupt);
+    assert_eq!(settings.ports.text().as_deref(), Some(broken.as_str()));
+    assert_eq!(settings.ports.commits(), 0);
+    assert!(settings.ports.quarantined.lock().unwrap().is_empty());
 
-    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::WslServers(Vec::new()))).unwrap();
-    let stored = settings.ports.json();
-    assert!(stored["desktop"].get("wslServers").is_none(), "an empty list clears the field");
-    assert_eq!(stored["desktop"]["pinchZoomEnabled"], false);
-    // An unchanged field commits nothing.
-    let commits = settings.ports.commits();
-    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::PinchZoomEnabled(Some(false)))).unwrap();
-    assert_eq!(settings.ports.commits(), commits);
+    // User externally mends the file without reloading the window first.
+    let mut mended: UserSettingsV1 = serde_json::from_str(EXAMPLE).unwrap();
+    mended.ui.appearance.font_size = 16;
+    mended.ui.keybinds.insert(String::from("session.new"), String::from("mod+shift+n"));
+    mended.endpoints.platform = Some(String::from("https://pinned.test"));
+    *settings.ports.file.lock().unwrap() = Some(serde_json::to_vec(&mended).unwrap());
+
+    // Pressing a row keeps all mended preferences and applies only the edit.
+    let saved = settings
+        .shown_to(window, None)
+        .edit_ui(|ui| {
+            ui.general.followup = PromptDelivery::Steer;
+            true
+        })
+        .unwrap();
+    assert!(saved.changed);
+    assert_eq!(saved.authority.value.appearance.font_size, 16);
+    assert_eq!(saved.authority.value.general.followup, PromptDelivery::Steer);
+    assert_eq!(saved.authority.value.keybinds.get("session.new").map(String::as_str), Some("mod+shift+n"));
+    assert!(settings.ports.quarantined.lock().unwrap().is_empty());
+
+    // A second edit queued before the window saw the first chains onto it.
+    let second = settings
+        .shown_to(window, None)
+        .edit_ui(|ui| {
+            ui.appearance.font_size = 17;
+            true
+        })
+        .unwrap();
+    assert_eq!(second.authority.value.appearance.font_size, 17);
+    assert_eq!(second.authority.value.general.followup, PromptDelivery::Steer);
 }
 
 #[test]

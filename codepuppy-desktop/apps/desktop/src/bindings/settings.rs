@@ -200,7 +200,7 @@ fn editors(mut found: Vec<EditorChoice>, chosen: &str) -> Vec<EditorChoice> {
 }
 
 /// Full page props from the published snapshot and the window's own state. While the settings are damaged the
-/// rows show the defaults, which is what a change makes them anew from.
+/// rows show the defaults; only an explicit repair replaces the file.
 pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsProps {
     let health = health(settings.state);
     let stored = settings.ui.as_ref().map(|authority| authority.value.clone());
@@ -249,15 +249,9 @@ const fn is_damaged(state: DocumentState) -> bool {
     matches!(state, DocumentState::UiInvalid | DocumentState::Corrupt)
 }
 
-/// The defaults with the change of `action`, when that rebuilds a damaged document: a row that is changed does,
-/// after a copy of what was there is kept. A scheme that is picked holds in its window instead.
-fn rebuilt(action: &SettingsAction) -> Option<CodePuppySettings> {
-    let mut anew = CodePuppySettings::default();
-    (action.saving_row().is_some() && action.edit_ui(&mut anew)).then_some(anew)
-}
-
 /// Forwards a written settings action of the window to the serial queue, for the settings as `shown` there. Only a
-/// repair takes the place of a document nothing can be read from.
+/// repair takes the place of a document nothing can be read from; the service decides under its lock against the
+/// file on disk.
 pub fn apply(
     service: &DesktopSettings,
     shown: ShownTo<'_, SettingsPortsBox>,
@@ -270,10 +264,7 @@ pub fn apply(
             service.reload().ok();
             SettingsEffect::Read
         }
-        _ => match rebuilt(action).filter(|_| is_damaged(service.shared_snapshot().state)) {
-            Some(anew) => committed(shown.repair(Some(anew))),
-            None => committed(shown.edit_ui(|ui| action.edit_ui(ui))),
-        },
+        _ => committed(shown.edit_ui(|ui| action.edit_ui(ui))),
     }
 }
 

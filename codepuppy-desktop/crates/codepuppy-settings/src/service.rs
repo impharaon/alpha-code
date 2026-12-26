@@ -20,17 +20,17 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
     CodePuppySettings, SettingsAuthority, SettingsWriteError, SettingsWriteRejection, SettingsWriteResult,
-    SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
+    SettingsWriteSuccess,
 };
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::document::{
-    RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
+    Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
 use crate::merge::rebase;
 use crate::sha256::revision_of;
 use crate::validate::{checked_ui, validate_ui};
-use crate::{Command, DesktopFieldPatch, DocumentState, DomainError, Ports, Snapshot};
+use crate::{Command, DocumentState, DomainError, Ports, Snapshot};
 
 /// Authorities remembered so a revision-only submission can still rebase on its base.
 const SEEN_CAPACITY: usize = 32;
@@ -63,13 +63,15 @@ impl Inner {
     /// Remembers the document's authority and returns the view to publish.
     fn observe(&mut self, document: &SettingsDocument) -> Snapshot {
         let ui = document.authority();
-        if let Some(authority) = &ui
-            && !self.seen.iter().any(|seen| seen.revision == authority.revision)
-        {
-            if self.seen.len() == SEEN_CAPACITY {
-                self.seen.pop_front();
+        if let Some(authority) = &ui {
+            if !self.seen.iter().any(|seen| seen.revision == authority.revision) {
+                if self.seen.len() == SEEN_CAPACITY {
+                    self.seen.pop_front();
+                }
+                self.seen.push_back(authority.clone());
             }
-            self.seen.push_back(authority.clone());
+        } else {
+            self.made.clear();
         }
         let (state, endpoints) = match document {
             SettingsDocument::Missing { document, .. } => (DocumentState::Missing, Some(document.endpoints.clone())),
@@ -93,7 +95,7 @@ struct Loaded {
 /// The parent document split into what a commit may change.
 enum Parent {
     Typed { ui: Box<CodePuppySettings>, revision: RevisionToken, sections: Sections },
-    Raw { raw_ui: RawUiJson, revision: RevisionToken, sections: Sections },
+    Raw { revision: RevisionToken, sections: Sections },
     Corrupt { raw_bytes: Vec<u8> },
 }
 
@@ -112,11 +114,9 @@ impl From<SettingsDocument> for Parent {
                     endpoints: document.endpoints,
                 },
             },
-            SettingsDocument::UiInvalid { raw_ui_json, desktop, updater, endpoints, raw_revision } => Self::Raw {
-                raw_ui: raw_ui_json,
-                revision: raw_revision,
-                sections: Sections { desktop, updater, endpoints },
-            },
+            SettingsDocument::UiInvalid { desktop, updater, endpoints, raw_revision, .. } => {
+                Self::Raw { revision: raw_revision, sections: Sections { desktop, updater, endpoints } }
+            }
             SettingsDocument::Corrupt { raw_bytes } => Self::Corrupt { raw_bytes },
         }
     }
@@ -265,6 +265,39 @@ impl<P: Ports> SettingsService<P> {
             .ok_or_else(|| SettingsReadError::AuthorityInvalid { revision: loaded.document.revision() })
     }
 
+    fn commit_typed(
+        &self,
+        inner: &mut Inner,
+        current: CodePuppySettings,
+        revision: RevisionToken,
+        sections: &Sections,
+        expected: Option<(&RevisionToken, Option<&CodePuppySettings>)>,
+        candidate: CodePuppySettings,
+    ) -> SettingsWriteResult {
+        let authority = SettingsAuthority { value: current.clone(), revision: revision.clone() };
+        if candidate == current {
+            return success(authority, false);
+        }
+        let next = match expected {
+            None => candidate,
+            Some((expected, _)) if revision == *expected => candidate,
+            Some((expected, base_ui)) => {
+                let merged = base_ui
+                    .filter(|base| ui_revision(base) == *expected)
+                    .and_then(|base| rebase(base, &candidate, &current))
+                    .filter(|merged| validate_ui(merged).is_ok());
+                match merged {
+                    Some(merged) => merged,
+                    None => return reject(SettingsWriteError::RevisionConflict, Some(authority), Some(revision)),
+                }
+            }
+        };
+        if next == current {
+            return success(authority, false);
+        }
+        self.commit_ui(inner, &next, sections)
+    }
+
     /// Submits `candidate_ui` against `expected_revision`. A stale submission with its `base_ui`
     /// rebases when its changed fields do not conflict with the concurrent commit.
     pub fn submit_ui(
@@ -289,26 +322,7 @@ impl<P: Ports> SettingsService<P> {
                 return reject(SettingsWriteError::ReadFailed, None, Some(revision_of(&raw_bytes)));
             }
         };
-        let authority = SettingsAuthority { value: ui.clone(), revision: revision.clone() };
-        if candidate == ui {
-            return success(authority, false);
-        }
-        let next = if revision == *expected_revision {
-            candidate
-        } else {
-            let merged = base_ui
-                .filter(|base| ui_revision(base) == *expected_revision)
-                .and_then(|base| rebase(base, &candidate, &ui))
-                .filter(|merged| validate_ui(merged).is_ok());
-            match merged {
-                Some(merged) => merged,
-                None => return reject(SettingsWriteError::RevisionConflict, Some(authority), Some(revision)),
-            }
-        };
-        if next == ui {
-            return success(authority, false);
-        }
-        self.commit_ui(&mut inner, &next, &sections)
+        self.commit_typed(&mut inner, ui, revision, &sections, Some((expected_revision, base_ui)), candidate)
     }
 
     /// Edits the preferences a window shows and submits them against the revision it shows. `edit`
@@ -338,63 +352,6 @@ impl<P: Ports> SettingsService<P> {
     /// The settings for a change of `window`, which was `shown` them.
     pub const fn shown_to(&self, window: WindowId, shown: Option<SettingsAuthority>) -> ShownTo<'_, P> {
         ShownTo { service: self, window, shown }
-    }
-
-    /// Background requesters change only their own fields; `v`, `endpoints` and `ui` are
-    /// carried over, an invalid `ui` byte-exact.
-    fn patch_sections(&self, edit: impl FnOnce(&mut Sections)) -> Result<Snapshot, DomainError> {
-        let mut inner = self.lock();
-        let current = self.load(&mut inner).map_err(DomainError::Unread)?;
-        let (owned_ui, mut sections) = match Parent::from(current.document) {
-            Parent::Typed { ui, sections, .. } => (Ok(*ui), sections),
-            Parent::Raw { raw_ui, sections, .. } => (Err(raw_ui), sections),
-            Parent::Corrupt { .. } => return Err(DomainError::DocumentCorrupt),
-        };
-        let before = sections.clone();
-        edit(&mut sections);
-        if sections == before {
-            return Ok(self.snapshot());
-        }
-        let payload = match &owned_ui {
-            Ok(ui) => UiPayload::Typed(ui),
-            Err(raw) => UiPayload::Raw(raw),
-        };
-        match self.commit(&mut inner, payload, &sections) {
-            Ok(_) => Ok(self.snapshot()),
-            Err(NotCommitted { failure: Some(failure), .. }) => Err(DomainError::Unwritten(failure)),
-            Err(NotCommitted { failure: None, .. }) => Err(DomainError::Write(SettingsWriteError::WriteFailed)),
-        }
-    }
-
-    /// Window requester: pinch zoom.
-    pub fn patch_desktop_window(&self, pinch_zoom_enabled: Option<bool>) -> Result<Snapshot, DomainError> {
-        self.patch_sections(|sections| sections.desktop.pinch_zoom_enabled = pinch_zoom_enabled)
-    }
-
-    /// Server requester: default server URL.
-    pub fn patch_desktop_server(&self, default_server_url: Option<String>) -> Result<Snapshot, DomainError> {
-        self.patch_sections(|sections| sections.desktop.default_server_url = default_server_url)
-    }
-
-    /// WSL requester: configured WSL servers.
-    pub fn patch_desktop_wsl(&self, wsl_servers: Option<Vec<WslServerConfigV1>>) -> Result<Snapshot, DomainError> {
-        self.patch_sections(|sections| sections.desktop.wsl_servers = wsl_servers)
-    }
-
-    /// Background updater: its persistent state.
-    pub fn patch_updater(&self, updater: UpdaterPersistentStateV1) -> Result<Snapshot, DomainError> {
-        self.patch_sections(|sections| sections.updater = updater)
-    }
-
-    /// One `desktop` field; its siblings are carried over as stored.
-    pub fn patch_desktop_field(&self, patch: DesktopFieldPatch) -> Result<Snapshot, DomainError> {
-        match patch {
-            DesktopFieldPatch::DefaultServerUrl(url) => self.patch_desktop_server(url),
-            DesktopFieldPatch::WslServers(servers) => {
-                self.patch_desktop_wsl(if servers.is_empty() { None } else { Some(servers) })
-            }
-            DesktopFieldPatch::PinchZoomEnabled(enabled) => self.patch_desktop_window(enabled),
-        }
     }
 
     /// Explicit repair. An invalid or corrupt document is first preserved through
@@ -443,21 +400,6 @@ impl<P: Ports> SettingsService<P> {
                 let base = self.lock().seen_value(&expected);
                 self.submit_ui(base.as_ref(), &expected, *value).map(|_| self.snapshot()).map_err(DomainError::from)
             }
-            Command::PatchDesktop(patch) => self.patch_sections(|sections| {
-                // Each present field replaces its requester's field; absent fields are kept.
-                let desktop = &mut sections.desktop;
-                if patch.default_server_url.is_some() {
-                    desktop.default_server_url = patch.default_server_url;
-                }
-                if patch.wsl_servers.is_some() {
-                    desktop.wsl_servers = patch.wsl_servers;
-                }
-                if patch.pinch_zoom_enabled.is_some() {
-                    desktop.pinch_zoom_enabled = patch.pinch_zoom_enabled;
-                }
-            }),
-            Command::PatchDesktopField(patch) => self.patch_desktop_field(patch),
-            Command::PatchUpdater(updater) => self.patch_updater(updater),
         }
     }
 }
@@ -467,18 +409,6 @@ impl<P: Ports> ShownTo<'_, P> {
         self.shown.as_ref().map(|shown| shown.revision.clone())
     }
 
-    /// What the change is made to: what the window was shown. Until it is shown its own last change that is what this
-    /// made, so of two changes of the same setting the later one holds. What it was shown may be what is stored once
-    /// more, as after a clear: then that change is gone. A window that showed the defaults, of a document that is whole
-    /// by now, changes what is stored.
-    fn base(&self) -> Option<SettingsAuthority> {
-        let (named, stored) = (self.named(), self.service.shared_snapshot().ui.clone());
-        let is_stored = stored.as_ref().map(|stored| &stored.revision) == named.as_ref();
-        let inner = self.service.lock();
-        let made = inner.made.get(&self.window).filter(|(over, _)| !is_stored && *over == named);
-        made.map(|(_, made)| made.clone()).or_else(|| self.shown.clone()).or(stored)
-    }
-
     fn made(self, result: SettingsWriteResult) -> SettingsWriteResult {
         if let Ok(success) = &result {
             self.service.lock().made.insert(self.window, (self.named(), success.authority.clone()));
@@ -486,10 +416,47 @@ impl<P: Ports> ShownTo<'_, P> {
         result
     }
 
-    /// [`SettingsService::edit_ui`] of what the window sees.
+    /// Edits what the window sees under the service lock against what is on disk now.
+    ///
+    /// - If the disk document is invalid or corrupt, refuses without overwriting (explicit repair only).
+    /// - If the window still showed a damaged view (`shown` is `None`) while the user already mended the file on disk,
+    ///   applies `edit` on top of the freshly loaded disk preferences and keeps every mended field.
+    /// - Otherwise rebases from the window's own unshown previous edit (or `shown`) so rapid sequential presses from
+    ///   one window chain cleanly without losing concurrent edits.
     pub fn edit_ui(self, edit: impl FnOnce(&mut CodePuppySettings) -> bool) -> SettingsWriteResult {
-        let edited = self.service.edit_ui(self.base().as_ref(), edit);
-        self.made(edited)
+        let mut inner = self.service.lock();
+        let current = match self.service.load(&mut inner) {
+            Ok(loaded) => loaded.document,
+            Err(failure) => return unread(failure),
+        };
+        let (ui, revision, sections) = match Parent::from(current) {
+            Parent::Typed { ui, revision, sections } => (*ui, revision, sections),
+            Parent::Raw { revision, .. } => return reject(SettingsWriteError::ReadFailed, None, Some(revision)),
+            Parent::Corrupt { raw_bytes } => {
+                return reject(SettingsWriteError::ReadFailed, None, Some(revision_of(&raw_bytes)));
+            }
+        };
+        let named = self.named();
+        let is_stored = Some(&revision) == named.as_ref();
+        let base = inner
+            .made
+            .get(&self.window)
+            .filter(|(over, _)| !is_stored && *over == named)
+            .map(|(_, made)| made.clone())
+            .or_else(|| self.shown.clone());
+        let mut candidate = base.as_ref().map_or_else(|| ui.clone(), |base| base.value.clone());
+        if !edit(&mut candidate) {
+            return reject(SettingsWriteError::InvalidInput, None, None);
+        }
+        let Ok(candidate) = checked_ui(candidate) else {
+            return reject(SettingsWriteError::InvalidInput, None, None);
+        };
+        let expected = base.as_ref().map(|base| (&base.revision, Some(&base.value)));
+        let result = self.service.commit_typed(&mut inner, ui, revision, &sections, expected, candidate);
+        if let Ok(success) = &result {
+            inner.made.insert(self.window, (named, success.authority.clone()));
+        }
+        result
     }
 
     /// [`SettingsService::repair`], pressed in the window.

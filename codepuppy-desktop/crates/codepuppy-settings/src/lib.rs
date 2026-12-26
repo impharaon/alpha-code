@@ -34,8 +34,7 @@ pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, deco
 
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
-    CodePuppySettings, DesktopSettingsSection, EndpointOverridesV1, SettingsAuthority, SettingsWriteError,
-    SettingsWriteRejection, UpdaterPersistentStateV1, WslServerConfigV1,
+    CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError, SettingsWriteRejection,
 };
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
@@ -68,31 +67,11 @@ impl Snapshot {
     }
 }
 
-/// One field of the `desktop` section, committed by its own requester. Changing one never
-/// touches its siblings, whatever they currently hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DesktopFieldPatch {
-    /// Server requester; `None` clears the field.
-    DefaultServerUrl(Option<String>),
-    /// WSL requester; an empty list clears the field.
-    WslServers(Vec<WslServerConfigV1>),
-    /// Window requester; `None` clears the field.
-    PinchZoomEnabled(Option<bool>),
-}
-
-/// Requests accepted by the serial queue. Each variant names the only section it may touch.
+/// Requests accepted by the serial queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Reload,
-    SubmitUi {
-        expected: RevisionToken,
-        value: Box<CodePuppySettings>,
-    },
-    /// Present fields replace their requester's field; absent fields are kept.
-    PatchDesktop(DesktopSettingsSection),
-    /// Exactly one `desktop` field.
-    PatchDesktopField(DesktopFieldPatch),
-    PatchUpdater(UpdaterPersistentStateV1),
+    SubmitUi { expected: RevisionToken, value: Box<CodePuppySettings> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

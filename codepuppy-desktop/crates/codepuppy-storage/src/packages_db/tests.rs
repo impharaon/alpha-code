@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use codepuppy_account::{
     AccessToken, AccountIdentity, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialTable, Edition,
@@ -21,15 +21,20 @@ use crate::test_support::{Counting, Root, root};
 struct TaggedSealer {
     mask: u8,
     unavailable: AtomicBool,
+    open_many_calls: AtomicUsize,
 }
 
 impl TaggedSealer {
     fn new(mask: u8) -> Arc<Self> {
-        Arc::new(Self { mask, unavailable: AtomicBool::new(false) })
+        Arc::new(Self { mask, unavailable: AtomicBool::new(false), open_many_calls: AtomicUsize::new(0) })
     }
 
     fn set_unavailable(&self, unavailable: bool) {
         self.unavailable.store(unavailable, Ordering::SeqCst);
+    }
+
+    fn open_many_calls(&self) -> usize {
+        self.open_many_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -53,6 +58,14 @@ impl CredentialSealer for TaggedSealer {
             return Err(SealError::Unreadable);
         }
         Ok(body.iter().map(|byte| byte ^ self.mask).collect())
+    }
+
+    fn open_many(&self, sealed_items: &[Vec<u8>]) -> Result<Vec<Result<Vec<u8>, SealError>>, SealError> {
+        self.open_many_calls.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(SealError::Unavailable);
+        }
+        Ok(sealed_items.iter().map(|item| self.open(item)).collect())
     }
 }
 
@@ -1211,4 +1224,62 @@ fn a_package_secret_limit_is_enforced_on_raw_bytes_at_save_time() {
     assert_eq!(credential_files(&layout), 1);
     assert_eq!(saved(&db).1, vec![(String::from("token"), exact_max)]);
     drop(hardening);
+}
+
+#[test]
+fn open_package_secrets_enforces_spelling_cap_outage_and_single_batch_open() {
+    let (_root, layout, hardening) = root("db-open-batch");
+    let sealer = TaggedSealer::new(0x5A);
+    let db = PackagesDb::open_with_sealer(&layout, hardening, sealer.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let committed = db.save_package_config(&alpha, &config(&[], &[("a", "FAKE-a"), ("b", "FAKE-b")]), AT).unwrap();
+    db.finish(committed, AT).unwrap();
+
+    let store = layout.path(LayoutKey::PackageSecrets);
+    let ref_of = |id: &str| -> String {
+        let path: String = db.with_connection(|conn| {
+            conn.query_row("SELECT credential_path FROM package_secrets WHERE secret_id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        });
+        format!("{{file:{path}}}")
+    };
+    let ref_a = ref_of("a");
+    let ref_b = ref_of("b");
+    let path_a = ref_a.strip_prefix("{file:").unwrap().strip_suffix('}').unwrap();
+    let tx_dir = Path::new(path_a).parent().unwrap();
+    let oversized = tx_dir.join("oversized");
+    fs::write(&oversized, vec![b'x'; usize::try_from(CREDENTIAL_CAP).unwrap() + 1]).unwrap();
+    let dotted = format!("{{file:{}/./a}}", tx_dir.display());
+    let outside = format!("{{file:{}}}", layout.path(LayoutKey::PackagesDb).display());
+    let oversized_ref = format!("{{file:{}}}", oversized.display());
+
+    let need = |id: &str, reference: String| SecretNeed { key: alpha.clone(), entry: id.to_owned(), reference };
+    let items = vec![
+        need("a", ref_a.clone()),
+        need("b", ref_b.clone()),
+        need("dotted", dotted),
+        need("outside", outside),
+        need("oversized", oversized_ref),
+    ];
+
+    // Single open_many pass opens both valid secrets and rejects forbidden/oversized paths first.
+    let outcome = open_package_secrets(store, sealer.as_ref(), &items);
+    assert_eq!(sealer.open_many_calls(), 1);
+    let SecretOutcome::Completed { opened, unreadable } = outcome else { panic!("expected completed") };
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[0].1.value.expose_secret(), "FAKE-a");
+    assert_eq!(opened[1].1.value.expose_secret(), "FAKE-b");
+    assert_eq!(unreadable.len(), 3);
+
+    // Key-store outage keeps invalid paths unreadable and puts valid sealed files in waiting.
+    sealer.set_unavailable(true);
+    let outcome = open_package_secrets(store, sealer.as_ref(), &items);
+    assert_eq!(sealer.open_many_calls(), 2);
+    let SecretOutcome::KeyStoreUnavailable { waiting, unreadable } = outcome else { panic!("expected unavailable") };
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(unreadable.len(), 3);
 }

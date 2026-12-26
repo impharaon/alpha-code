@@ -178,6 +178,9 @@ pub fn read_entered(
             }
             Kept::Secret { id, option } => {
                 let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+                if value.len() > crate::secrets::MAX_SECRET_BYTES {
+                    return Err(invalid());
+                }
                 if let Some(option) = option {
                     entered.options.insert(option.clone(), json!({ "secret": id }));
                 }
@@ -257,5 +260,9 @@ mod tests {
             assert_eq!(refused, Err(SettingRefusal::Invalid("Limit".to_owned())), "{wrong}");
         }
         assert_eq!(read(&[("option:gone", "x")]), Err(SettingRefusal::Unknown));
+        let exact_max = "k".repeat(crate::secrets::MAX_SECRET_BYTES);
+        assert!(read(&[("option:key", &exact_max)]).is_ok());
+        let too_large = "k".repeat(crate::secrets::MAX_SECRET_BYTES + 1);
+        assert_eq!(read(&[("option:key", &too_large)]), Err(SettingRefusal::Invalid("Key".to_owned())));
     }
 }

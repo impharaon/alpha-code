@@ -722,7 +722,7 @@ fn compound_shell_command_saves_one_exact_rule_per_command_matching_ext_store() 
 
     // Revoking the install rule stops covering the compound call immediately.
     let mut revoked = decoded;
-    assert!(revoked.take_back(&[mine.clone()], "shell", "npm i -g cp-third"));
+    assert!(revoked.take_back(std::slice::from_ref(&mine), "shell", "npm i -g cp-third"));
     assert!(!revoked.remembers(&mine, &compound));
     let left_rules = revoked.rules_for(&mine);
     let case = Case { project: LayerView::Rules(&left_rules), ..Case::new(TierMode::RequestApproval) };

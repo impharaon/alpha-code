@@ -431,7 +431,7 @@ mod tests {
         let mut unknown = EngineSessions::default();
         unknown.prompted(&fresh, Some("reviewer"), Some(&message("msg_unknown")));
         let unknown_origin = WorkOrigin { lineage: vec![fresh.clone()], agent: "reviewer".into(), is_driven: true };
-        assert_eq!(unknown.tier(&[fresh.clone()]), Some(PermissionTier::Ask));
+        assert_eq!(unknown.tier(std::slice::from_ref(&fresh)), Some(PermissionTier::Ask));
         assert_eq!(unknown.tier_of(&unknown_origin), Some(PermissionTier::Ask));
         assert_eq!(unknown.may_step_leave_fence("write", &unknown_origin), Err(UnfenceRefusal::Undeclared));
         assert_eq!(unknown.may_step_leave_fence("shell", &unknown_origin), Err(UnfenceRefusal::Undeclared));

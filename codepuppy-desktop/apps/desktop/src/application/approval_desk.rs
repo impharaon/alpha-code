@@ -1225,11 +1225,6 @@ pub struct EgressDesk {
     writing: Mutex<()>,
 }
 
-/// The identity a proxy's fence stands for. A proxy knows no workspace.
-const fn identity(fence: ProxyFence) -> EpochFence {
-    EpochFence { account_epoch: fence.account_epoch, engine_generation: fence.engine_generation, workspace_id: None }
-}
-
 /// The account-scoped fence for "for this run" egress leases (SPEC-tool-network-egress BR-04/BR-14/AC-18):
 /// leases survive engine generation replacements and clear only on account change, explicit revoke, or quit.
 const fn account_identity(fence: ProxyFence) -> EpochFence {
@@ -1785,6 +1780,14 @@ mod tests {
     const T1: ProxyFence =
         ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
     const T2: ProxyFence = ProxyFence { engine_generation: EngineGeneration::new(2), ..T1 };
+
+    const fn identity(fence: ProxyFence) -> EpochFence {
+        EpochFence {
+            account_epoch: fence.account_epoch,
+            engine_generation: fence.engine_generation,
+            workspace_id: None,
+        }
+    }
 
     fn host_fence() -> EpochFence {
         identity(T1)

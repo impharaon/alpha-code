@@ -30,8 +30,8 @@ use codepuppy_workspace::{
 };
 
 use crate::fs_identity::{
-    ContainedFile, ContainmentError, canonical_path, digest_if_stamp_matches, directory_identity, open_contained_file,
-    resolve_contained_file, stat_revision,
+    ContainedFile, ContainmentError, canonical_path, contained_file, digest_if_stamp_matches, directory_identity,
+    open_contained_file, resolve_contained_file, stat_revision,
 };
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
@@ -301,6 +301,31 @@ pub fn plan_directory(requested_path: &str) -> Result<DirectoryStat, DirectorySt
         }
     }
     Err(DirectoryStatFailure::Unreadable)
+}
+
+/// The real path of `path` with every symlink of what exists resolved; non-existent plain trailing
+/// components keep their names. Returns `None` when `path` is relative or cannot be resolved safely.
+pub fn planned_path(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let real = path.ancestors().find_map(|ancestor| {
+        let directory = directory_identity(ancestor).ok()?.canonical;
+        let rest = path.strip_prefix(ancestor).ok()?;
+        if rest.as_os_str().is_empty() {
+            return Some(Some(directory));
+        }
+        Some(match contained_file(&directory, rest) {
+            Ok(file) => Some(file.file),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let plain = rest.components().all(|part| matches!(part, Component::Normal(_)));
+                plain.then(|| directory.join(rest))
+            }
+            Err(_) => None,
+        })
+    })??;
+    Some(real.to_str()?.to_owned())
 }
 
 /// Makes the directory `real`, a real path, where it is not there yet. Returns whether it is there now as itself: what

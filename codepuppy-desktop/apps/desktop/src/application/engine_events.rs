@@ -1021,10 +1021,10 @@ impl HostCore {
                 // The card names what it opens, also where the engine asks for the whole home.
                 asked.resources = targets.card_resources();
             } else if asked.action == EXTERNAL_DIRECTORY_ACTION {
-                asked.resources = codepuppy_permissions::directory_fence::canonical_folder_resources(
-                    &asked.resources,
-                    |path| look_at(path).ok().map(|found| found.canonical_dir),
-                );
+                asked.resources =
+                    codepuppy_permissions::directory_fence::canonical_folder_resources(&asked.resources, |path| {
+                        look_at(path).ok().map(|found| found.canonical_dir)
+                    });
             }
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
@@ -3876,16 +3876,8 @@ mod tests {
         use codepuppy_ui::components::ApprovalTarget;
 
         let (host, engine, window) = chat("folder-symlink");
-        let root_path = engine
-            .tool_policy_dir
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .ancestors()
-            .nth(3)
-            .unwrap()
-            .to_path_buf();
+        let root_path =
+            engine.tool_policy_dir.lock().unwrap().as_ref().unwrap().ancestors().nth(3).unwrap().to_path_buf();
         let project = host.core.borrow().workspace.snapshot().open[0].directory.clone();
         let real_folder = folder_beside(&host, "linked-real");
         let link_folder = format!("{}-linked-way", project.as_str());
@@ -3894,9 +3886,8 @@ mod tests {
 
         ask_to_write(&host, &engine, "per_link_1", "write", (&[&whole], &[(&file, &link_folder)]));
         let page = host.page(window).expect("conversation page");
-        let shown_on_card = page
-            .component::<ApprovalTarget>("conversation/approval:target")
-            .and_then(|asked| asked.target.clone());
+        let shown_on_card =
+            page.component::<ApprovalTarget>("conversation/approval:target").and_then(|asked| asked.target.clone());
         assert_eq!(
             shown_on_card.as_deref(),
             Some(real_folder.as_str()),

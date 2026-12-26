@@ -13,9 +13,7 @@ use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, UtcTimestamp};
 
 use crate::egress_cua::{EgressDestination, EgressError, EgressPolicy, PassBasis};
-use crate::egress_documents::{
-    EgressLogRecord, EgressPassBasis, EgressPassRecord, EgressSitesDocument,
-};
+use crate::egress_documents::{EgressLogRecord, EgressPassBasis, EgressPassRecord, EgressSitesDocument};
 use crate::egress_notice::{EgressNotice, EgressTold, EgressWord};
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 use crate::network_activity::RunningWork;
@@ -161,9 +159,7 @@ impl Hearer {
         told: &mut EgressTold,
         word: EgressWord,
     ) -> Option<EgressNotice> {
-        ((proxy, fence.engine_generation) == (self.proxy, self.engine))
-            .then(|| told.say(word, &self.running))
-            .flatten()
+        ((proxy, fence.engine_generation) == (self.proxy, self.engine)).then(|| told.say(word, &self.running)).flatten()
     }
 }
 
@@ -210,12 +206,8 @@ impl EgressState {
 
     /// Registers a new served proxy slot under `fence`, seeded with any adopted site rules.
     pub fn register_proxy(&mut self, fence: EgressProxyIdentity) -> Result<usize, EgressError> {
-        let rules: Vec<_> = self
-            .sites
-            .iter()
-            .flat_map(|sites| sites.sites())
-            .filter_map(|record| record.site.rule().ok())
-            .collect();
+        let rules: Vec<_> =
+            self.sites.iter().flat_map(|sites| sites.sites()).filter_map(|record| record.site.rule().ok()).collect();
         let policy = EgressPolicy::new(fence.account_fence(), rules, u32::MAX)?;
         let index = self.served.len();
         self.served.push(ServedProxy { seen_fence: fence, policy });
@@ -517,7 +509,7 @@ impl EgressState {
         destination: &EgressDestination,
         open_fences: &[EgressProxyIdentity],
         mint_request: impl FnOnce() -> Option<ApprovalRequestId>,
-    ) -> Result<(ApprovalRequestId, Vec<EgressNotice>), ()> {
+    ) -> Option<(ApprovalRequestId, Vec<EgressNotice>)> {
         let same = |question: &Question| {
             question.proxy == proxy && question.fence == fence && question.held.destination == *destination
         };
@@ -526,7 +518,7 @@ impl EgressState {
             question.waiting += 1;
             question.held.request.clone()
         } else {
-            let request = mint_request().ok_or(())?;
+            let request = mint_request()?;
             let held = HeldConnection {
                 request: request.clone(),
                 destination: destination.clone(),
@@ -546,13 +538,16 @@ impl EgressState {
             request
         };
         let notices = self.say(&request, EgressWord::Waiting);
-        Ok((request, notices))
+        Some((request, notices))
     }
 
     /// Evaluates one step of a waiting connection at `now` (`started` + 45 s deadline, client `wanted`,
     /// user answer and current policy). Returns `None` while the connection must keep waiting; when settled,
     /// leaves the question and returns `(verdict, notices)`.
-    #[allow(clippy::too_many_arguments, reason = "one poll step compares request, proxy identity, destination and time")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one poll step compares request, proxy identity, destination and time"
+    )]
     pub fn poll_hold(
         &mut self,
         request: &ApprovalRequestId,
@@ -720,7 +715,7 @@ mod tests {
                 Some((HeldGateVerdict::Approved, Vec::new()))
             );
         }
-        assert!( matches!(state.judge(0, F1, &dest("api.example.com", 80)), HeldGateVerdict::NeedsApproval { .. }) );
+        assert!(matches!(state.judge(0, F1, &dest("api.example.com", 80)), HeldGateVerdict::NeedsApproval { .. }));
         assert_eq!(state.judge(0, F2, &api), HeldGateVerdict::Approved, "ThisRun survives engine replacement");
         assert_eq!(state.judge(0, F1, &api), HeldGateVerdict::DenyUnregistered, "stale engine refused");
         assert_eq!(state.this_run_grants(&[F2]).len(), 1);
@@ -748,7 +743,8 @@ mod tests {
 
         // 1) Seen card stays open after 45s timeout and after short client disconnect; unseen card leaves.
         let t0 = clock.monotonic();
-        let (r_unseen, _) = state.begin_hold(0, F1, &dest("unseen.example.com", 443), &open, || Some(req("net_u"))).unwrap();
+        let (r_unseen, _) =
+            state.begin_hold(0, F1, &dest("unseen.example.com", 443), &open, || Some(req("net_u"))).unwrap();
         assert_eq!(
             state.poll_hold(&r_unseen, 0, F1, &dest("unseen.example.com", 443), t0, t0, false, &open),
             Some((HeldGateVerdict::DenyUnregistered, Vec::new()))
@@ -799,12 +795,15 @@ mod tests {
         // Client disconnects early (`wanted == false`) -> waiterless seen card stays open.
         assert_eq!(
             state.poll_hold(&ra, 0, F1, &a, t0, t0, false, &open),
-            Some((HeldGateVerdict::DenyUnregistered, vec![EgressNotice {
-                request: ra.clone(),
-                destination: a.clone(),
-                word: EgressWord::TimedOut,
-                to: joined[0].to.clone(),
-            }]))
+            Some((
+                HeldGateVerdict::DenyUnregistered,
+                vec![EgressNotice {
+                    request: ra.clone(),
+                    destination: a.clone(),
+                    word: EgressWord::TimedOut,
+                    to: joined[0].to.clone(),
+                }]
+            ))
         );
         assert_eq!(state.held(&open).len(), 1, "waiterless seen card stays open");
 
@@ -818,10 +817,7 @@ mod tests {
 
         // Terminal proxy (slot 1) emits no engine notice; engine proxy (slot 0) emits NonPublic/ThisComputer.
         assert_eq!(state.leads_astray(1, F1, req("net_t"), a.clone(), false), None);
-        assert_eq!(
-            state.leads_astray(0, F1, req("net_e"), a, true).map(|n| n.word),
-            Some(EgressWord::ThisComputer)
-        );
+        assert_eq!(state.leads_astray(0, F1, req("net_e"), a, true).map(|n| n.word), Some(EgressWord::ThisComputer));
     }
 
     #[test]

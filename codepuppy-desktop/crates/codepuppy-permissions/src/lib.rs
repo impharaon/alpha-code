@@ -489,9 +489,7 @@ impl PermissionsService {
                 None => return Err(DomainError::UnknownRequest),
             },
         };
-        if !replaying
-            && let Some(scope) = self.snapshot.unsettled_policies.get(request).cloned()
-        {
+        if !replaying && let Some(scope) = self.snapshot.unsettled_policies.get(request).cloned() {
             ports.rollback_persisted_policy(&scope, &candidate.fingerprint).map_err(|_| DomainError::SaveFailed)?;
             self.snapshot.unsettled_policies.remove(request);
         }

@@ -1665,7 +1665,7 @@ mod approvals {
             (around.clone(), true),
             (String::from("relative/A.app"), true),
         ] {
-            assert_eq!(fence.reaches(std::path::Path::new(&path)), reached, "{path}");
+            assert_eq!(fence.reaches(std::path::Path::new(&path), codepuppy_platform::planned_path), reached, "{path}");
         }
         let granted = WriteFence {
             revision: 4,

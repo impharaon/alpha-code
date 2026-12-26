@@ -16,7 +16,7 @@
 //! permissions domain; both are re-exported here for their callers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -31,12 +31,9 @@ use codepuppy_engine::sidecar_wire::{
     WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteApprovalKind, WriteProbeOutcome, WriteScopeOutcome,
     WriteScopeReply, WriteScopeRequest, WriteScopeResult, WriteScopeTarget,
 };
-use codepuppy_permissions::directory_fence::{
-    DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots, WriteStanding,
-};
+use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots};
 use codepuppy_permissions::egress_cua::{
-    ComputerUseError, ComputerUseGrantKind, ComputerUsePolicy, ComputerUseScope, EgressDestination,
-    InteractiveConfirmation, MAX_COMPUTER_USE_SESSION_MILLIS, ScreenSignal,
+    ComputerUseError, ComputerUseGrants, EgressDestination, InteractiveConfirmation, ScreenSignal,
 };
 use codepuppy_permissions::egress_documents::{
     EgressDialRecord, EgressDialResult, EgressGrantRecord, EgressLogRecord, EgressPassBasis, EgressSite,
@@ -45,16 +42,17 @@ use codepuppy_permissions::egress_documents::{
 use codepuppy_permissions::egress_held::{EgressProxyIdentity, EgressState, HeldGateVerdict};
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
-use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
+use codepuppy_permissions::free_writes::{WriteProbeVerdict, WriteScopeVerdict};
 use codepuppy_permissions::network_activity::RunningWork;
 use codepuppy_permissions::partitions::partitions_of;
-use codepuppy_permissions::rules::{ExecutionContext, SavedAt};
+use codepuppy_permissions::rules::SavedAt;
 use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_permissions::{
     Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RememberBasis,
     RememberPlan, RequestKind, remember_plan,
 };
 use codepuppy_platform::package_managers::{Destination, may_write};
+use codepuppy_platform::planned_path;
 use codepuppy_platform::proxy::{
     DialFailure, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
     EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
@@ -65,6 +63,7 @@ use codepuppy_storage::{
 };
 
 pub use codepuppy_permissions::egress_held::{HELD_CONNECTION_MILLIS, HeldConnection};
+pub use codepuppy_permissions::free_writes::WriteFence;
 pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
@@ -943,54 +942,35 @@ impl codepuppy_permissions::Ports for JournalOnly {
 
 // ── computer use ─────────────────────────────────────────────────────────────────────────────
 
-/// What the user allowed the computer-use driver, chat by chat. It is never written down: a restart,
-/// another account or engine, a locked screen and [`Self::stop`] end all of it. Cloning shares it, so
-/// the driver and whatever stops it each keep a handle that never waits for the approval desk.
+/// Thread-safe handle over [`ComputerUseGrants`] shared by the driver, emergency stop and the desk.
 #[derive(Clone)]
 pub struct ComputerUse(Arc<Mutex<ComputerUseGrants>>);
 
-struct ComputerUseGrants {
-    policy: ComputerUsePolicy,
-    sessions: BTreeMap<LeaseId, SessionId>,
-    next: u64,
-}
-
 impl ComputerUse {
     fn new(fence: EpochFence) -> Self {
-        let policy = ComputerUsePolicy::new(fence);
-        Self(Arc::new(Mutex::new(ComputerUseGrants { policy, sessions: BTreeMap::new(), next: 0 })))
+        Self(Arc::new(Mutex::new(ComputerUseGrants::new(fence))))
     }
 
-    /// Authorizes one call of the driver for `session`. A single approval is used up by it.
     pub fn authorize(&self, session: &SessionId, clock: &dyn ClockPort) -> Result<(), ComputerUseError> {
-        let mut grants = lock(&self.0);
-        let (lease, fence) = grants.of(session, clock).ok_or(ComputerUseError::NoGrant)?;
-        grants.policy.authorize(lease, &fence, clock)
+        lock(&self.0).authorize(session, clock)
     }
 
-    /// Ends everything the user allowed, at once. Returns how many approvals that ended.
     pub fn stop(&self) -> usize {
-        lock(&self.0).policy.revoke_all_computer_use().len()
+        lock(&self.0).stop()
     }
 
-    /// Whether the user can see what the driver does. Out of sight every approval ends and none can be
-    /// given. Returns how many that ended.
     pub fn screen(&self, signal: ScreenSignal) -> usize {
-        lock(&self.0).policy.on_screen_signal(signal).len()
+        lock(&self.0).screen(signal)
     }
 
     pub(super) fn fence_changed(&self, fence: &EpochFence) {
-        lock(&self.0).policy.on_fence_changed(fence.clone());
+        lock(&self.0).fence_changed(fence);
     }
 
-    /// Whether the user allowed `session` more than one call.
     fn session_allowed(&self, session: &SessionId, clock: &dyn ClockPort) -> bool {
-        let mut grants = lock(&self.0);
-        let lease = grants.of(session, clock).map(|(lease, _)| lease);
-        grants.policy.grants().any(|grant| Some(grant.lease) == lease && grant.scope != ComputerUseScope::Once)
+        lock(&self.0).session_allowed(session, clock)
     }
 
-    /// Allows `session` what the user answered; `None` when it is allowed for the session already.
     fn grant(
         &self,
         session: &SessionId,
@@ -999,104 +979,21 @@ impl ComputerUse {
         fence: &EpochFence,
         clock: &dyn ClockPort,
     ) -> Result<Option<LeaseId>, ComputerUseError> {
-        if self.session_allowed(session, clock) {
-            return Ok(None);
-        }
-        let kind = match scope {
-            ApprovalScope::Session => {
-                ComputerUseGrantKind::Session { lifetime_millis: MAX_COMPUTER_USE_SESSION_MILLIS }
-            }
-            _ => ComputerUseGrantKind::Once,
-        };
-        let mut grants = lock(&self.0);
-        grants.next += 1;
-        let lease = LeaseId::new(grants.next);
-        grants.policy.grant(lease, kind, confirmation, &ExecutionContext::Interactive, fence, clock)?;
-        grants.sessions.insert(lease, session.clone());
-        Ok(Some(lease))
+        lock(&self.0).grant(session, scope, confirmation, fence, clock)
     }
 
     fn revoke(&self, lease: LeaseId) {
-        lock(&self.0).policy.revoke(lease);
-    }
-}
-
-impl ComputerUseGrants {
-    /// The approval of `session` its next call is made under: one for the session before a single one.
-    fn of(&mut self, session: &SessionId, clock: &dyn ClockPort) -> Option<(LeaseId, EpochFence)> {
-        self.policy.expire(clock);
-        let held: BTreeSet<LeaseId> = self.policy.grants().map(|grant| grant.lease).collect();
-        self.sessions.retain(|lease, _| held.contains(lease));
-        let own = self.policy.grants().filter(|grant| self.sessions.get(&grant.lease) == Some(session));
-        own.min_by_key(|grant| grant.scope == ComputerUseScope::Once).map(|grant| (grant.lease, grant.fence.clone()))
+        lock(&self.0).revoke(lease);
     }
 }
 
 // ── writes outside the workspace, as a running engine asks about them ────────────────────────────
 
-/// The fence a running engine writes under: the roots its profile opens, and how often that changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WriteFence {
-    pub revision: u64,
-    pub writable: Vec<CanonicalDirectory>,
-    /// What it writes beside them without a question.
-    pub free: Vec<OpenPlace>,
-}
-
-impl WriteFence {
-    /// What it leaves open.
-    pub fn open(&self) -> OpenWrites<'_> {
-        OpenWrites { writable: &self.writable, free: &self.free }
-    }
-
-    /// Whether `real` is one of the places nobody is asked about.
-    fn is_free(&self, real: &str) -> bool {
-        self.free.iter().any(|place| place.holds(real))
-    }
-
-    /// Whether what runs in it may have a part in what is at `place`: it writes there, in it, or at a folder above
-    /// it, which can be exchanged for another then. So it is with a place that cannot be told, too.
-    pub fn reaches(&self, place: &Path) -> bool {
-        // What is there may be a link, which counts as itself here.
-        let folder = place.parent().and_then(Path::to_str).and_then(planned_path);
-        let Some((folder, name)) = folder.zip(place.file_name().and_then(|name| name.to_str())) else { return true };
-        let real = format!("{}/{name}", folder.trim_end_matches('/'));
-        let roots = self.writable.iter().map(|root| OpenPlace::Folder(root.as_str().to_owned()));
-        roots.chain(self.free.iter().cloned()).any(|place| place.reaches(&real))
-    }
-}
-
-/// Answers what a running engine asks about writing somewhere. The answer is what its fence and the
-/// protected locations make of the real path. Nothing is written to find out: this process runs
-/// outside the fence, so a write of its own would prove nothing. Runs on the engine's threads.
+/// Answers what a running engine asks about writing somewhere by passing [`planned_path`] and OS write
+/// facts into [`WriteFence`] and [`ProtectedRoots`]. Runs on the engine's threads.
 #[derive(Clone)]
 pub struct SidecarWrites {
     protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
-}
-
-/// The real path of `path` with every link of what exists resolved; what does not exist yet keeps its
-/// name. `None` when it cannot be told.
-fn planned_path(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    if !path.is_absolute() {
-        return None;
-    }
-    let real = path.ancestors().find_map(|ancestor| {
-        let directory = codepuppy_platform::directory_identity(ancestor).ok()?.canonical;
-        let rest = path.strip_prefix(ancestor).ok()?;
-        if rest.as_os_str().is_empty() {
-            return Some(Some(directory));
-        }
-        Some(match codepuppy_platform::contained_file(&directory, rest) {
-            Ok(file) => Some(file.file),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let plain = rest.components().all(|part| matches!(part, Component::Normal(_)));
-                plain.then(|| directory.join(rest))
-            }
-            Err(_) => None,
-        })
-    })??;
-    Some(real.to_str()?.to_owned())
 }
 
 impl SidecarWrites {
@@ -1104,61 +1001,48 @@ impl SidecarWrites {
         Self { protected }
     }
 
-    /// Whether the engine may write `target_path`. `fence` is what the engine that asks runs under;
-    /// without one only the write itself can tell.
     pub fn write_probe(&self, probe: &WorkspaceWriteProbe, fence: Option<&WriteFence>) -> WorkspaceWriteProbeReply {
-        let known = fence.zip(planned_path(&probe.target_path));
-        let standing = known.map(|(fence, real)| match (self.protected)().standing(&real, &fence.writable) {
-            WriteStanding::Protected => WriteStanding::Protected,
-            _ if fence.is_free(&real) => WriteStanding::Writable,
-            other => other,
-        });
-        let (outcome, detail) = match standing {
-            Some(WriteStanding::Writable) => (WriteProbeOutcome::Writable, None),
-            Some(WriteStanding::Protected) => (WriteProbeOutcome::Denied, Some("a protected location")),
-            Some(WriteStanding::AroundProtected | WriteStanding::Outside) => {
-                (WriteProbeOutcome::Denied, Some("outside the writable folders"))
-            }
-            None => (WriteProbeOutcome::Unknown, None),
+        let real = planned_path(&probe.target_path);
+        let (outcome, detail) = match WriteFence::probe_verdict(fence, real.as_deref(), &(self.protected)()) {
+            WriteProbeVerdict::Writable => (WriteProbeOutcome::Writable, None),
+            WriteProbeVerdict::DeniedProtected => (WriteProbeOutcome::Denied, Some("a protected location")),
+            WriteProbeVerdict::DeniedOutside => (WriteProbeOutcome::Denied, Some("outside the writable folders")),
+            WriteProbeVerdict::Unknown => (WriteProbeOutcome::Unknown, None),
         };
         WorkspaceWriteProbeReply { outcome, detail: detail.map(str::to_owned) }
     }
 
-    /// What it takes to write each target. `real_directory` is what an approval would open: the folder, or what is
-    /// new right in the home.
     pub fn write_scope(&self, request: &WriteScopeRequest, fence: Option<&WriteFence>) -> WriteScopeReply {
         let protected = (self.protected)();
-        let targets = request.targets.iter().map(|target| {
-            let (real, directory) = (planned_path(&target.absolute), planned_path(&target.directory));
-            let is_there = |real: &String| Path::new(real).symlink_metadata().is_ok();
-            let is_new = real.as_ref().is_some_and(|real| protected.opens_alone(real, is_there(real)));
-            let opened = if is_new { real.clone() } else { directory };
-            let outcome = match (fence, real, &opened) {
-                (None, ..) => WriteScopeOutcome::NoFence,
-                (Some(fence), Some(real), Some(directory)) => match protected.standing(&real, &fence.writable) {
-                    WriteStanding::Protected => WriteScopeOutcome::Protected,
-                    _ if fence.is_free(&real) => WriteScopeOutcome::Fixed,
-                    WriteStanding::Writable => WriteScopeOutcome::Writable,
-                    // Where the user may not write themselves nothing is opened by their word. A file of theirs in the
-                    // folder of somebody else is one they may.
-                    _ if ![directory, &real].map(Path::new).into_iter().any(may_write) => WriteScopeOutcome::NoRight,
-                    // The card opens it. A folder that holds a protected location opens without that.
-                    WriteStanding::AroundProtected | WriteStanding::Outside if protected.may_open(directory) => {
-                        WriteScopeOutcome::NeedsApproval
-                    }
-                    WriteStanding::AroundProtected | WriteStanding::Outside => WriteScopeOutcome::Ineligible,
-                },
-                // A path that cannot be resolved cannot be granted either.
-                (Some(_), ..) => WriteScopeOutcome::Ineligible,
-            };
-            WriteScopeTarget {
-                absolute: target.absolute.clone(),
-                outcome,
-                real_directory: opened.unwrap_or_else(|| target.directory.clone()),
-                kind: if is_new { WriteApprovalKind::NewPath } else { WriteApprovalKind::Directory },
-            }
-        });
-        let targets = targets.collect();
+        let targets = request
+            .targets
+            .iter()
+            .map(|target| {
+                let resolved = WriteFence::scope_verdict(
+                    fence,
+                    planned_path(&target.absolute),
+                    planned_path(&target.directory),
+                    |real| Path::new(real).symlink_metadata().is_ok(),
+                    &protected,
+                    |directory, real| [directory, real].map(Path::new).into_iter().any(may_write),
+                );
+                let outcome = match resolved.verdict {
+                    WriteScopeVerdict::NoFence => WriteScopeOutcome::NoFence,
+                    WriteScopeVerdict::Protected => WriteScopeOutcome::Protected,
+                    WriteScopeVerdict::Fixed => WriteScopeOutcome::Fixed,
+                    WriteScopeVerdict::Writable => WriteScopeOutcome::Writable,
+                    WriteScopeVerdict::NoRight => WriteScopeOutcome::NoRight,
+                    WriteScopeVerdict::NeedsApproval => WriteScopeOutcome::NeedsApproval,
+                    WriteScopeVerdict::Ineligible => WriteScopeOutcome::Ineligible,
+                };
+                WriteScopeTarget {
+                    absolute: target.absolute.clone(),
+                    outcome,
+                    real_directory: resolved.opened.unwrap_or_else(|| target.directory.clone()),
+                    kind: if resolved.is_new_path { WriteApprovalKind::NewPath } else { WriteApprovalKind::Directory },
+                }
+            })
+            .collect();
         WriteScopeReply {
             result: WriteScopeResult::Resolved { revision: fence.map_or(0, |fence| fence.revision), targets },
         }
@@ -1323,14 +1207,16 @@ impl EgressDesk {
         let bytes = sites.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         let saved = match self.documents.commit(PolicyDocument::EgressSites, &bytes) {
             Ok(()) => Ok(()),
-            Err(failure @ MutationFailure::Ambiguous { .. }) => match self.documents.read(PolicyDocument::EgressSites) {
-                Ok(RawReadOutcome::Bytes(kept))
-                    if EgressSitesDocument::decode(&kept).ok().as_ref() == Some(sites) =>
-                {
-                    Ok(())
+            Err(failure @ MutationFailure::Ambiguous { .. }) => {
+                match self.documents.read(PolicyDocument::EgressSites) {
+                    Ok(RawReadOutcome::Bytes(kept))
+                        if EgressSitesDocument::decode(&kept).ok().as_ref() == Some(sites) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(failure),
                 }
-                _ => Err(failure),
-            },
+            }
             Err(definite) => Err(definite),
         };
         let mut state = lock(&self.state);
@@ -1465,13 +1351,13 @@ impl EgressDesk {
         let request = {
             let mut state = lock(&self.state);
             let open = state.open_fences();
-            match state.policy.begin_hold(proxy, id, destination, &open, || self.mint_request()) {
-                Ok((request, notices)) => {
-                    state.deliver(notices);
-                    request
-                }
-                Err(()) => return denied(EgressDenyReason::ApprovalUnavailable),
-            }
+            let Some((request, notices)) =
+                state.policy.begin_hold(proxy, id, destination, &open, || self.mint_request())
+            else {
+                return denied(EgressDenyReason::ApprovalUnavailable);
+            };
+            state.deliver(notices);
+            request
         };
         loop {
             // Asks the proxy and the socket, so not under the lock.
@@ -1593,7 +1479,8 @@ impl EgressDecisionPort for EgressGate {
         let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
             return denied(EgressDenyReason::Unregistered);
         };
-        let decision = decision_of(lock(&desk.state).policy.judge(self.proxy, proxy_identity(context.fence), &destination));
+        let decision =
+            decision_of(lock(&desk.state).policy.judge(self.proxy, proxy_identity(context.fence), &destination));
         // What is known is looked up in documents, so not under the lock.
         let is_denied = matches!(decision, EgressDecision::Deny { .. });
         let known = || desk.known.get().is_some_and(|known| known.knows(&destination));
@@ -1630,7 +1517,9 @@ impl EgressDecisionPort for EgressGate {
         let Some(request) = desk.mint_request() else { return };
         let is_this = failure == DialFailure::ThisComputer;
         let state = lock(&desk.state);
-        if let Some(notice) = state.policy.leads_astray(self.proxy, proxy_identity(context.fence), request, destination, is_this) {
+        if let Some(notice) =
+            state.policy.leads_astray(self.proxy, proxy_identity(context.fence), request, destination, is_this)
+        {
             state.deliver(vec![notice]);
         }
     }
@@ -1663,7 +1552,7 @@ mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::UtcTimestamp;
-    use codepuppy_permissions::egress_cua::ComputerUseClass;
+    use codepuppy_permissions::egress_cua::{ComputerUseClass, MAX_COMPUTER_USE_SESSION_MILLIS};
     use codepuppy_permissions::egress_documents::EgressSessionRef;
     use codepuppy_permissions::egress_notice::EgressWord;
     use codepuppy_permissions::network_activity::WorkKind;

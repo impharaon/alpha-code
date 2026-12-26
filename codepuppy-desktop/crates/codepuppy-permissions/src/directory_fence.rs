@@ -368,10 +368,7 @@ impl OpenedDirectories {
                 }
                 continue;
             }
-            if directories
-                .iter()
-                .any(|existing| is_writable(existing) && directory_covers(existing, directory))
-            {
+            if directories.iter().any(|existing| is_writable(existing) && directory_covers(existing, directory)) {
                 continue;
             }
             directories.retain(|existing| self.counts.contains_key(existing) || !directory_covers(directory, existing));

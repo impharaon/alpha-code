@@ -12,9 +12,9 @@
 //! or a bounded session, lives in memory only (a restart starts with none), and is revoked at once
 //! on an emergency stop, an identity change, a locked screen or an occluded window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{ApprovalRequestId, DecisionId};
+use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, DecisionId, SessionId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, UtcTimestamp};
 
@@ -614,6 +614,92 @@ impl ComputerUsePolicy {
             self.grants.remove(lease);
         }
         expired
+    }
+}
+
+/// Session-indexed in-memory computer-use grants over [`ComputerUsePolicy`].
+///
+/// Tracks which chat session holds each lease, prefers a session-wide grant over a single-use
+/// grant, and revokes all grants on emergency stop, screen occlusion/lock, or fence change.
+#[derive(Clone, Debug)]
+pub struct ComputerUseGrants {
+    policy: ComputerUsePolicy,
+    sessions: BTreeMap<LeaseId, SessionId>,
+    next: u64,
+}
+
+impl ComputerUseGrants {
+    pub const fn new(fence: EpochFence) -> Self {
+        Self { policy: ComputerUsePolicy::new(fence), sessions: BTreeMap::new(), next: 0 }
+    }
+
+    /// The approval of `session` its next call is made under: one for the session before a single one.
+    fn of(&mut self, session: &SessionId, clock: &dyn ClockPort) -> Option<(LeaseId, EpochFence)> {
+        self.policy.expire(clock);
+        let held: BTreeSet<LeaseId> = self.policy.grants().map(|grant| grant.lease).collect();
+        self.sessions.retain(|lease, _| held.contains(lease));
+        let own = self.policy.grants().filter(|grant| self.sessions.get(&grant.lease) == Some(session));
+        own.min_by_key(|grant| grant.scope == ComputerUseScope::Once).map(|grant| (grant.lease, grant.fence.clone()))
+    }
+
+    /// Authorizes one driver call for `session`. A single-use grant is consumed.
+    pub fn authorize(&mut self, session: &SessionId, clock: &dyn ClockPort) -> Result<(), ComputerUseError> {
+        let (lease, fence) = self.of(session, clock).ok_or(ComputerUseError::NoGrant)?;
+        self.policy.authorize(lease, &fence, clock)
+    }
+
+    /// Emergency stop: revokes every active grant across all sessions and returns how many ended.
+    pub fn stop(&mut self) -> usize {
+        let ended = self.policy.revoke_all_computer_use().len();
+        self.sessions.clear();
+        ended
+    }
+
+    /// Screen visibility signal: out of sight revokes every grant and returns how many ended.
+    pub fn screen(&mut self, signal: ScreenSignal) -> usize {
+        self.policy.on_screen_signal(signal).len()
+    }
+
+    /// Fence change: revokes grants of the previous account, workspace or engine generation.
+    pub fn fence_changed(&mut self, fence: &EpochFence) -> usize {
+        self.policy.on_fence_changed(fence.clone()).len()
+    }
+
+    /// Whether `session` currently holds an unexpired session-scoped computer-use grant.
+    pub fn session_allowed(&mut self, session: &SessionId, clock: &dyn ClockPort) -> bool {
+        let lease = self.of(session, clock).map(|(lease, _)| lease);
+        self.policy.grants().any(|grant| Some(grant.lease) == lease && grant.scope != ComputerUseScope::Once)
+    }
+
+    /// Grants `session` computer use for `scope`; returns `Ok(None)` when `session` already has a session grant.
+    pub fn grant(
+        &mut self,
+        session: &SessionId,
+        scope: &ApprovalScope,
+        confirmation: InteractiveConfirmation,
+        fence: &EpochFence,
+        clock: &dyn ClockPort,
+    ) -> Result<Option<LeaseId>, ComputerUseError> {
+        if self.session_allowed(session, clock) {
+            return Ok(None);
+        }
+        let kind = match scope {
+            ApprovalScope::Session => {
+                ComputerUseGrantKind::Session { lifetime_millis: MAX_COMPUTER_USE_SESSION_MILLIS }
+            }
+            _ => ComputerUseGrantKind::Once,
+        };
+        self.next += 1;
+        let lease = LeaseId::new(self.next);
+        self.policy.grant(lease, kind, confirmation, &ExecutionContext::Interactive, fence, clock)?;
+        self.sessions.insert(lease, session.clone());
+        Ok(Some(lease))
+    }
+
+    /// Revokes one minted lease (e.g. when replying to the engine failed).
+    pub fn revoke(&mut self, lease: LeaseId) -> bool {
+        self.sessions.remove(&lease);
+        self.policy.revoke(lease)
     }
 }
 

@@ -567,7 +567,7 @@ impl KnownEngine {
 
     /// Whether its commands may have a part in what is at `place`. Without a fence they are the user's own.
     fn reaches(&self, place: &Path) -> bool {
-        lock(&self.fence).as_ref().is_some_and(|fence| fence.reaches(place))
+        lock(&self.fence).as_ref().is_some_and(|fence| fence.reaches(place, codepuppy_platform::planned_path))
     }
 
     /// A stream to it. Its connectors start as it does, and one may be ready before it is known to run.
@@ -1387,14 +1387,11 @@ impl LiveFence {
         if !wanted.iter().all(|directory| check_writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        let pending = match opened.plan_open(
-            wanted,
-            |dirs| is_open(dirs, in_force),
-            |dir| check_writes.writable.contains(dir),
-        ) {
-            OpenFencePlan::AlreadyOpen => return DirectoryOpened::Opened,
-            OpenFencePlan::Revise(pending) => pending,
-        };
+        let pending =
+            match opened.plan_open(wanted, |dirs| is_open(dirs, in_force), |dir| check_writes.writable.contains(dir)) {
+                OpenFencePlan::AlreadyOpen => return DirectoryOpened::Opened,
+                OpenFencePlan::Revise(pending) => pending,
+            };
         let Some((profile, writes)) = self.inputs.compile(pending.minimal()) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| writes.writable.iter().any(|root| directory_covers(root, directory))) {
             return DirectoryOpened::Refused;
@@ -1402,12 +1399,8 @@ impl LiveFence {
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
         let revision = opened.next_revision();
         // One that is not there now is kept, and open again in the next fence that finds it.
-        let granted = pending
-            .minimal()
-            .iter()
-            .filter(|directory| writes.writable.contains(directory))
-            .cloned()
-            .collect();
+        let granted =
+            pending.minimal().iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.finish_open(pending, FenceRevisionOutcome::Applied);
@@ -1446,12 +1439,8 @@ impl LiveFence {
             return DirectoryOpened::Refused;
         };
         let revision = opened.next_revision();
-        let granted = pending
-            .minimal()
-            .iter()
-            .filter(|directory| writes.writable.contains(directory))
-            .cloned()
-            .collect();
+        let granted =
+            pending.minimal().iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.finish_close(pending, FenceRevisionOutcome::Applied);

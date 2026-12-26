@@ -703,7 +703,7 @@ impl WorkspaceGit {
             return Err(GitError::Changed);
         }
         let stamp_before = stat_revision(&place, &fstat_before).map_err(|_| GitError::Changed)?;
-        let mode = if cfg!(unix) {
+        let mode = if self.respects_file_mode() {
             if is_executable(&fstat_before) { "100755" } else { "100644" }
         } else if self.read(&["ls-files", "-s", "-z", "--", &path]).is_ok_and(|s| s.starts_with(b"100755 ")) {
             "100755"
@@ -726,6 +726,15 @@ impl WorkspaceGit {
         }
 
         self.update_index_entry(mode, &oid, &repo_path, &path)
+    }
+
+    fn respects_file_mode(&self) -> bool {
+        cfg!(unix)
+            && self
+                .run(&["config", "--type=bool", "--get", "core.fileMode"], GIT_READ_TIMEOUT)
+                .ok()
+                .filter(|(status, _)| status.success())
+                .is_none_or(|(_, out)| out.starts_with(b"true"))
     }
 
     fn update_index_entry(&self, mode: &str, oid: &str, repo_path: &str, relative_path: &str) -> Result<(), GitError> {

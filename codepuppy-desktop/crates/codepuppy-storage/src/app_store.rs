@@ -4,13 +4,15 @@
 //! deferred silent changes forward into the next successful commit.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError as MutexTryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, AppStateV1, CommitKind, CommitOutcome, CommitSource, ExpectedTarget,
@@ -24,6 +26,26 @@ use crate::workspace_files::{NoPlatformFacts, WorkspaceFileStore};
 /// Maximum times an update re-reads when an unlocked external editor changes the file during the commit.
 const EXTERNAL_ATTEMPTS: usize = 64;
 const APP_STATE_LOCK_FILE: &str = "app-state.lock";
+const DOCUMENT_LOCK_TIMEOUT_NANOS: u64 = 5_000_000_000;
+const DOCUMENT_LOCK_POLL: Duration = Duration::from_millis(10);
+
+struct SteadyClock(Instant);
+
+impl ClockPort for SteadyClock {
+    fn now_utc(&self) -> UtcTimestamp {
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        UtcTimestamp::from_epoch_millis(i64::try_from(millis).unwrap_or(i64::MAX))
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        MonotonicInstant::from_nanos(u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX))
+    }
+}
+
+enum LockError {
+    Busy,
+    Io(StorageFailure),
+}
 
 static APP_DOC_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -75,6 +97,7 @@ pub struct AppStateFileStore {
     path: PathBuf,
     lock_path: PathBuf,
     commits: WorkspaceFileStore,
+    clock: Arc<dyn ClockPort>,
     doc_lock: Arc<Mutex<()>>,
     /// Holds silent changes whose earlier write failed so the next successful write commits them together.
     queue: Arc<Mutex<Vec<AppStateCommand>>>,
@@ -114,18 +137,62 @@ impl AppStateFileStore {
         let lock_path = layout.path(LayoutKey::Cache).join(APP_STATE_LOCK_FILE);
         let commits = WorkspaceFileStore::new(layout, hardening, |_, _| Ok(()));
         let doc_lock = shared_doc_lock(&path);
-        Self { path, lock_path, commits, doc_lock, queue: Arc::new(Mutex::new(Vec::new())) }
+        Self {
+            path,
+            lock_path,
+            commits,
+            clock: Arc::new(SteadyClock(Instant::now())),
+            doc_lock,
+            queue: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Injects the monotonic clock used to bound waiting on the cross-process document lock.
+    pub fn with_clock(mut self, clock: Arc<dyn ClockPort>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn lock_document(&self, create_os_lock: bool) -> Result<DocumentHold<'_>, StorageFailure> {
-        let in_process = self.doc_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    fn acquire_in_process_lock(&self, started: MonotonicInstant) -> Result<MutexGuard<'_, ()>, LockError> {
+        loop {
+            match self.doc_lock.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(MutexTryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(MutexTryLockError::WouldBlock) => {
+                    if self.clock.monotonic().saturating_elapsed_since(started) >= DOCUMENT_LOCK_TIMEOUT_NANOS {
+                        return Err(LockError::Busy);
+                    }
+                    std::thread::sleep(DOCUMENT_LOCK_POLL);
+                }
+            }
+        }
+    }
+
+    fn acquire_os_lock(&self, file: &File, started: MonotonicInstant) -> Result<(), LockError> {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => {
+                    if self.clock.monotonic().saturating_elapsed_since(started) >= DOCUMENT_LOCK_TIMEOUT_NANOS {
+                        return Err(LockError::Busy);
+                    }
+                    std::thread::sleep(DOCUMENT_LOCK_POLL);
+                }
+                Err(TryLockError::Error(err)) => return Err(LockError::Io(classify(&err))),
+            }
+        }
+    }
+
+    fn lock_document(&self, create_os_lock: bool) -> Result<DocumentHold<'_>, LockError> {
+        let started = self.clock.monotonic();
+        let in_process = self.acquire_in_process_lock(started)?;
         let os_file = if create_os_lock {
             if let Some(parent) = self.lock_path.parent() {
-                fs::create_dir_all(parent).map_err(|err| classify(&err))?;
+                fs::create_dir_all(parent).map_err(|err| LockError::Io(classify(&err)))?;
             }
             let file = OpenOptions::new()
                 .read(true)
@@ -133,17 +200,17 @@ impl AppStateFileStore {
                 .create(true)
                 .truncate(false)
                 .open(&self.lock_path)
-                .map_err(|err| classify(&err))?;
-            file.lock().map_err(|err| classify(&err))?;
+                .map_err(|err| LockError::Io(classify(&err)))?;
+            self.acquire_os_lock(&file, started)?;
             Some(file)
         } else if self.lock_path.exists() {
             match OpenOptions::new().read(true).write(true).open(&self.lock_path) {
                 Ok(file) => {
-                    file.lock().map_err(|err| classify(&err))?;
+                    self.acquire_os_lock(&file, started)?;
                     Some(file)
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => return Err(classify(&err)),
+                Err(err) => return Err(LockError::Io(classify(&err))),
             }
         } else {
             None
@@ -183,7 +250,10 @@ impl AppStateFileStore {
     /// Reads and classifies the file under the shared document lock, recovering any interrupted
     /// data-root commit record for `app.json` first. On a fresh data root nothing is created.
     pub fn read(&self) -> Result<AppStateDocument, StorageFailure> {
-        let _hold = self.lock_document(false)?;
+        let _hold = self.lock_document(false).map_err(|err| match err {
+            LockError::Busy => StorageFailure::Interrupted,
+            LockError::Io(failure) => failure,
+        })?;
         self.recover_if_pending()?;
         read_raw(&self.path).map(|raw| decode_app_state(&raw))
     }
@@ -222,10 +292,16 @@ impl AppStateFileStore {
         commands: &[AppStateCommand],
         defer_on_failure: bool,
     ) -> Result<AppStateV1, AppStateWriteError> {
-        let _hold = self.lock_document(true).map_err(AppStateWriteError::Read)?;
-        self.recover_if_pending().map_err(AppStateWriteError::Read)?;
         let mut pending = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.commit_with_pending(&pending, commands) {
+        let result = (|| -> Result<AppStateV1, AppStateWriteError> {
+            let _hold = self.lock_document(true).map_err(|err| match err {
+                LockError::Busy => AppStateWriteError::Conflict,
+                LockError::Io(failure) => AppStateWriteError::Read(failure),
+            })?;
+            self.recover_if_pending().map_err(AppStateWriteError::Read)?;
+            self.commit_with_pending(&pending, commands)
+        })();
+        match result {
             Ok(state) => {
                 pending.clear();
                 Ok(state)
@@ -1071,5 +1147,90 @@ mod tests {
             fs::read(&reported_place).ok().as_deref() == Some(original_bytes.as_slice()),
             "Finding 3: reported place must hold the displaced original bytes, got path: {reported_place}"
         );
+    }
+
+    #[test]
+    fn repro_gap_1_stuck_other_process_lock_times_out_defers_and_retries() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct LockedChild(Child);
+        impl Drop for LockedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let (_root, layout, hardening) = root("app-gap-1-lock-timeout");
+        let seed = AppStateFileStore::new(&layout, hardening.clone());
+        seed.update(AppStateCommand::CompleteOnboarding).unwrap();
+        let before_bytes = fs::read(seed.path()).unwrap();
+        let lock_path = layout.path(LayoutKey::Cache).join(APP_STATE_LOCK_FILE);
+        assert!(lock_path.exists());
+
+        // Real second OS process acquires exclusive flock on app-state.lock and stands still.
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, sys, time; f = open(sys.argv[1], 'r+b'); fcntl.flock(f, fcntl.LOCK_EX); sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); time.sleep(30)",
+            ])
+            .arg(&lock_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn python3 lock holder");
+        let stdout = child.stdout.take().unwrap();
+        let mut holder = Some(LockedChild(child));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = ready_tx.send(line);
+        });
+        let ready = ready_rx.recv_timeout(Duration::from_secs(5)).expect("lock holder did not acquire lock in time");
+        assert_eq!(ready.trim(), "LOCKED");
+
+        let clock = Arc::new(codepuppy_contracts::ports::ManualClock::default());
+        let store = AppStateFileStore::new(&layout, hardening).with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
+        let store_bg = store.clone();
+        let clock_bg = Arc::clone(&clock);
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = store_bg.update_or_defer(AppStateCommand::ChangeSidebar(LayoutChange::CloseSidebar(true)));
+            let _ = tx.send(res);
+        });
+        // Before 5 seconds elapse on the injected clock, the store keeps polling; once 5 seconds elapse it returns Conflict.
+        std::thread::sleep(Duration::from_millis(30));
+        clock_bg.advance_millis(4_900);
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout)));
+        clock_bg.advance_millis(200);
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        // Startup `read()` also respects the 5-second bound and never hangs.
+        let store_read = store.clone();
+        let clock_read = Arc::clone(&clock);
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = read_tx.send(store_read.read());
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        clock_read.advance_millis(5_100);
+        let read_got = read_rx.recv_timeout(Duration::from_secs(2));
+        // Always release the second process before asserting so workers never leak on failure.
+        holder.take();
+        let _ = worker.join();
+        let _ = reader.join();
+        let err = got.expect("update_or_defer must not hang indefinitely when another process holds the lock");
+        assert_eq!(err, Err(AppStateWriteError::Conflict));
+        assert_eq!(read_got.expect("read must not hang indefinitely"), Err(StorageFailure::Interrupted));
+        assert_eq!(fs::read(seed.path()).unwrap(), before_bytes, "nothing may be written while locked");
+
+        // Once the other process is gone, the deferred change lands with the next update.
+        let after = store.update(AppStateCommand::SetLanguage(InterfaceLanguage::English)).unwrap();
+        assert!(after.sidebar.is_closed, "deferred change must stay waiting and land on retry");
+        assert_eq!(after.language, Some(InterfaceLanguage::English));
     }
 }

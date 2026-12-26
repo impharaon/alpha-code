@@ -1049,3 +1049,42 @@ fn repro_codex_4_stage_conflict_never_puts_unseen_content_into_git_index() {
     sub_git.stage("sub.txt", sub_seen.as_ref()).unwrap();
     assert_eq!(index_bytes("sub/sub.txt"), b"sub-seen\n");
 }
+
+/// With `core.fileMode=false`, Git ignores the working-tree executable bit and keeps the existing index mode;
+/// `stage` must do the same so `git diff --cached --summary` stays empty.
+#[cfg(unix)]
+#[test]
+fn repro_gap_2_stage_respects_core_filemode_false() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (scratch, git) = repository("core-filemode-false", &[("plain.sh", "one\n"), ("exec.sh", "exec1\n")]);
+    let set_mode = |path: &str, mode: u32| {
+        std::fs::set_permissions(scratch.path().join(path), PermissionsExt::from_mode(mode)).unwrap();
+    };
+    // Commit `exec.sh` as 100755 while fileMode is still enabled, then turn `core.fileMode` off.
+    set_mode("exec.sh", 0o755);
+    assert!(git.run(&["add", "exec.sh"], GIT_READ_TIMEOUT).unwrap().0.success());
+    assert!(
+        git.run(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "exec"], GIT_READ_TIMEOUT)
+            .unwrap()
+            .0
+            .success()
+    );
+    assert!(git.run(&["config", "core.fileMode", "false"], GIT_READ_TIMEOUT).unwrap().0.success());
+
+    // Flip executable bits on disk AND edit content so both files are staged with `core.fileMode=false`.
+    set_mode("plain.sh", 0o755);
+    put(&scratch, "plain.sh", "two\n");
+    set_mode("exec.sh", 0o644);
+    put(&scratch, "exec.sh", "exec2\n");
+
+    let listed = git.changes().unwrap();
+    let seen = |path: &str| listed.iter().find(|c| c.path == path).unwrap().seen.clone();
+    git.stage("plain.sh", seen("plain.sh").as_ref()).unwrap();
+    git.stage("exec.sh", seen("exec.sh").as_ref()).unwrap();
+
+    let summary = git.run(&["diff", "--cached", "--summary"], GIT_READ_TIMEOUT).unwrap().1;
+    assert_eq!(String::from_utf8_lossy(&summary), "", "with core.fileMode=false, stage must keep existing index modes");
+    assert_eq!(git.run(&["show", ":plain.sh"], GIT_READ_TIMEOUT).unwrap().1, b"two\n");
+    assert_eq!(git.run(&["show", ":exec.sh"], GIT_READ_TIMEOUT).unwrap().1, b"exec2\n");
+}

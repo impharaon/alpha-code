@@ -23,6 +23,15 @@ export type SnapshotDiagnostic = {
   /** Only an ID that passed the format check; never a bad entry's body. */
   packageId?: string
 }
+export const FOREIGN_TOOL_FILTER_OPTION = "_codepuppy_foreign_tool_filter"
+
+export type IndexedMcpToolFilter = {
+  name: string
+  projectPath?: string
+  enabledTools?: ReadonlySet<string>
+  disabledTools: ReadonlySet<string>
+}
+
 export type IndexedSkill = { packageKey: string; path: string; directory: string; entry: SkillEntry }
 /** DESIGN-desktop-sole-authority-and-ux §4.2.2: one revision, built once per file identity; lookups are O(1). */
 export type SnapshotIndex = {
@@ -41,6 +50,8 @@ export type SnapshotIndex = {
   withheldMcp: ReadonlySet<string>
   /** An isolated package whose entries cannot be read: which MCP names it claims is unknown. */
   withheldUnnamed: boolean
+  /** Package-declared MCP tool limits (`enabled_tools` / `disabled_tools`) for accepted live connectors. */
+  mcpToolFilters: readonly IndexedMcpToolFilter[]
 }
 export interface RuntimeSnapshotCache {
   get(root: string): SnapshotIndex | undefined
@@ -71,6 +82,11 @@ export function readRuntimeSnapshot(root: string): ExtensionRuntimeSnapshotV1 | 
 /** One shared directory watcher per snapshot file; each consumer hears only revisions newer than it has seen. */
 export function watchRuntimeSnapshot(root: string, changed: () => void, log: (line: string) => void = console.warn) {
   return runtimeSnapshotCache().subscribe(root, () => changed(), log)
+}
+
+/** Whether the snapshot file at `root` exists on disk and failed validation on the last read. */
+export function runtimeSnapshotFailed(root: string): boolean {
+  return shared.entries.get(runtimeSnapshotPath(root))?.outcome === "failed"
 }
 
 /** Sidecar side of `codepuppy.runtime-snapshot.changed`: the message never carries a path, only this process's own root. */
@@ -333,6 +349,16 @@ function buildIndex(value: Envelope): SnapshotIndex {
         ? [{ kind: item.entry.kind, name: item.hostName, projectPath: (pkg.scope as { projectPath: string }).projectPath }] : [])]),
     mcp: kept.filter(({ pkg }) => pkg.scope === "global").flatMap(({ pkg }) => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [{ name: item.hostName, enabled: live(item) }] : [])),
   }
+  const mcpToolFilters: IndexedMcpToolFilter[] = kept.flatMap(({ pkg }) => {
+    const parsed = decodeForeignToolFilter(pkg.options[FOREIGN_TOOL_FILTER_OPTION])
+    if (!parsed || parsed === "invalid") return []
+    const projectPath = pkg.scope === "global" ? undefined : pkg.scope.projectPath
+    return pkg.entries.flatMap(item =>
+      item.entry.kind === "mcp" && live(item) && item.hostName
+        ? [{ name: item.hostName, ...(projectPath ? { projectPath } : {}), ...parsed }]
+        : [],
+    )
+  })
   const index: SnapshotIndex = {
     revision: value.revision,
     packageByKey,
@@ -344,6 +370,7 @@ function buildIndex(value: Envelope): SnapshotIndex {
     diagnostics,
     withheldMcp,
     withheldUnnamed,
+    mcpToolFilters,
   }
   shared.views.set(index, { v: 1, revision: value.revision, projectTrust, enabledSkillDirs, packages: [...index.packagesList] })
   return index
@@ -361,11 +388,31 @@ function validSkillDir(entry: unknown): entry is RuntimeSnapshot["enabledSkillDi
 function validTrust(entry: unknown): entry is RuntimeSnapshot["projectTrust"][number] {
   return record(entry) && typeof entry.scopeKey === "string" && typeof entry.projectPath === "string" && ["trusted", "denied"].includes(String(entry.decision))
 }
+function decodeForeignToolFilter(
+  raw: unknown,
+): { enabledTools?: ReadonlySet<string>; disabledTools: ReadonlySet<string> } | null | "invalid" {
+  if (raw === undefined || raw === null || raw === "") return null
+  if (typeof raw !== "string") return "invalid"
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!record(parsed) || Object.keys(parsed).some(k => k !== "enabled_tools" && k !== "disabled_tools")) return "invalid"
+    const validList = (v: unknown): v is string[] =>
+      Array.isArray(v) && v.every(item => typeof item === "string" && item.trim() !== "" && !/[\x00-\x1f\x7f]/.test(item))
+    if (parsed.enabled_tools !== undefined && !validList(parsed.enabled_tools)) return "invalid"
+    if (parsed.disabled_tools !== undefined && !validList(parsed.disabled_tools)) return "invalid"
+    const enabledTools = parsed.enabled_tools !== undefined ? new Set(parsed.enabled_tools) : undefined
+    const disabledTools = new Set(parsed.disabled_tools ?? [])
+    if (enabledTools === undefined && disabledTools.size === 0) return "invalid"
+    return { ...(enabledTools ? { enabledTools } : {}), disabledTools }
+  } catch {
+    return "invalid"
+  }
+}
 function validPackage(pkg: unknown): pkg is RuntimePackage {
   return record(pkg) && typeof pkg.packageId === "string" && typeof pkg.name === "string" && typeof pkg.provider === "string" && typeof pkg.packageRoot === "string" && typeof pkg.pluginData === "string" && typeof pkg.manifestDigest === "string" && typeof pkg.hostCode === "boolean" &&
     (pkg.executables === undefined || record(pkg.executables) && Object.entries(pkg.executables).every(([name, path]) => pluginExecutableName(name) && pluginRelativePath(path))) &&
     (pkg.scope === "global" || record(pkg.scope) && typeof pkg.scope.scopeKey === "string" && typeof pkg.scope.projectPath === "string") &&
     Array.isArray(pkg.entries) && pkg.entries.every((item) => record(item) && validatePluginStructure(item.entry, "entry").valid && typeof item.enabled === "boolean" && typeof item.tripped === "boolean" && (item.hostName === undefined || typeof item.hostName === "string")) &&
-    Array.isArray(pkg.secrets) && record(pkg.options) && record(pkg.secretRefs) && Object.values(pkg.secretRefs).every((ref) => typeof ref === "string" && /^\{file:[^}]+\}$/.test(ref)) && Array.isArray(pkg.grants) && pkg.grants.every((grant) => typeof grant === "string") &&
+    Array.isArray(pkg.secrets) && record(pkg.options) && decodeForeignToolFilter(pkg.options[FOREIGN_TOOL_FILTER_OPTION]) !== "invalid" && record(pkg.secretRefs) && Object.values(pkg.secretRefs).every((ref) => typeof ref === "string" && /^\{file:[^}]+\}$/.test(ref)) && Array.isArray(pkg.grants) && pkg.grants.every((grant) => typeof grant === "string") &&
     (!pkg.hostCode || pkg.grants.includes("host-code")) && (pkg.mcpVersions === undefined || validMcpVersions(pkg.mcpVersions)) && (pkg.defaults === undefined || record(pkg.defaults) && (pkg.defaults.agent === undefined || typeof pkg.defaults.agent === "string"))
 }

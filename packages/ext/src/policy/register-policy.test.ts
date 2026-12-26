@@ -39,6 +39,7 @@ import {
   publishPolicyAccount,
   ReadTool,
   ROOT,
+  Rpc,
   seedProject,
   SchemaTool,
   Session,
@@ -60,7 +61,7 @@ import { randomUUID } from "node:crypto"
 import { layoutPaths } from "../../host/main/user-data-layout"
 import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../host/shared/tool-policy-wire"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
-import { runtimeSnapshotPath } from "../../host/shared/extension-runtime-snapshot-read"
+import { notifyRuntimeSnapshot, runtimeSnapshotCache, runtimeSnapshotPath } from "../../host/shared/extension-runtime-snapshot-read"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createStreamEventPublisher } from "../../../core/src/session/runner/publish-stream-event"
@@ -4139,6 +4140,190 @@ describe("computer use: a server that only borrows the bundled name gets no read
       yield* permission.reply({ requestID: request!.id, reply: "reject" })
       yield* E.Fiber.await(fiber)
       expect(runs).toBe(0)
+    }),
+  )
+})
+
+describe("package tool limits from runtime snapshot (U-37 P0)", () => {
+  const AUTO_TIER: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }]
+  const ASK_TIER: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "ask" }]
+  const writeSnapshot = (revision: number, filterValue?: unknown) => {
+    const root = codepuppyBootstrap().paths.globalRoot
+    const snapshotFile = runtimeSnapshotPath(root)
+    fs.mkdirSync(path.dirname(snapshotFile), { recursive: true })
+    const entry = {
+      id: "mcp:policy",
+      kind: "mcp",
+      sourcePath: "mcp.json",
+      sourceName: "policy",
+      transport: "http",
+      url: [POLICY_URL],
+      headers: {},
+    }
+    const options: Record<string, unknown> =
+      filterValue === undefined ? {} : { _codepuppy_foreign_tool_filter: filterValue }
+    fs.writeFileSync(
+      snapshotFile,
+      JSON.stringify({
+        v: 1,
+        revision,
+        projectTrust: [],
+        enabledSkillDirs: [],
+        packages: [
+          {
+            packageId: "local:codex-user-mcp-policy",
+            provider: "local",
+            name: "policy",
+            scope: "global",
+            manifestDigest: `sha256:${"4".repeat(64)}`,
+            packageRoot: ROOT,
+            pluginData: ROOT,
+            hostCode: false,
+            entries: [{ entry, hostName: "policy", enabled: true, tripped: false }],
+            secrets: [],
+            options,
+            secretRefs: {},
+            grants: [],
+          },
+        ],
+      }),
+    )
+    notifyRuntimeSnapshot(revision)
+    return snapshotFile
+  }
+
+  it.live("package disabled_tools hold after sign-in and in 自动 tier without any user rule file, and inventory shows the effective state", () =>
+    Effect.gen(function* () {
+      counts.paid = 0
+      counts.free = 0
+      // Imported while signed out (`anonymous`), then the user signs in under a fresh account with no policy file.
+      const snapshotFile = writeSnapshot(901, JSON.stringify({ disabled_tools: ["paid_action"] }))
+      account = publishPolicyAccount("signed-in-u37")
+      try {
+        const { session } = yield* setup({
+          rules: AUTO_TIER,
+          mcp: { policy: { type: "remote", url: POLICY_URL } },
+        })
+        const listed = yield* catalog(session.id)
+        expect(listed.codeMode).not.toContain("policy.paid_action")
+        expect(listed.codeMode).toContain("policy.free_action")
+
+        const paidExit = yield* callRaw(session.id, ALIAS_PAID)
+        expect(Exit.isFailure(paidExit)).toBe(true)
+        expect(counts.paid).toBe(0)
+
+        const freeExit = yield* callRaw(session.id, ALIAS_FREE)
+        expect(Exit.isSuccess(freeExit)).toBe(true)
+        expect(counts.free).toBe(1)
+
+        const inventory = (yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})) as any
+        const service = inventory.services.find((s: any) => s.source === "mcp" && s.origin === "policy")
+        const paidRow = service.tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        const freeRow = service.tools.find((t: any) => t.canonical === "mcp:policy:free_action")
+        expect(paidRow.effective.state).toBe("disabled")
+        expect(paidRow.defaultState).toBe("disabled")
+        expect(paidRow.record).toBeUndefined()
+        expect(freeRow.effective.state).toBe("ask")
+      } finally {
+        fs.rmSync(snapshotFile, { force: true })
+      }
+    }),
+  )
+
+  it.live("user choice on the tools page overrides package limits and survives re-import in both directions", () =>
+    Effect.gen(function* () {
+      counts.paid = 0
+      counts.free = 0
+      account = publishPolicyAccount("override-u37")
+      // Direction A: package comes with enabled_tools = ["free_action", "paid_action"]; user switches paid_action off;
+      // re-importing the package with a changed variable publishes a new snapshot revision without touching user rules.
+      const snapshotFile = writeSnapshot(902, JSON.stringify({ enabled_tools: ["free_action", "paid_action"] }))
+      try {
+        const { session } = yield* setup({
+          rules: ASK_TIER,
+          mcp: { policy: { type: "remote", url: POLICY_URL } },
+        })
+        const rpc = yield* Rpc.Service
+        yield* rpc.call("codepuppy.tool-policy", "setRecord", {
+          record: { selector: { level: "tool", canonical: ID_MCP_PAID }, state: "disabled" },
+        })
+        // Re-import updates snapshot revision (e.g. env var changed in source).
+        writeSnapshot(903, JSON.stringify({ enabled_tools: ["free_action", "paid_action"] }))
+
+        const invAfterDisable = (yield* rpc.call("codepuppy.tool-policy", "inventory", {})) as any
+        const paidAfterDisable = invAfterDisable.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        expect(paidAfterDisable.effective.state).toBe("disabled")
+        expect(paidAfterDisable.effective.reason).toEqual({ kind: "user", level: "tool" })
+        expect(Exit.isFailure(yield* callRaw(session.id, ALIAS_PAID))).toBe(true)
+        expect(counts.paid).toBe(0)
+
+        // Direction B (the other way round): package disables paid_action; user switches paid_action on;
+        // re-importing with a changed variable keeps paid_action enabled and runnable without asking.
+        yield* rpc.call("codepuppy.tool-policy", "removeRecord", {
+          selector: { level: "tool", canonical: ID_MCP_PAID },
+        })
+        writeSnapshot(904, JSON.stringify({ disabled_tools: ["paid_action"] }))
+        const invPackageDisabled = (yield* rpc.call("codepuppy.tool-policy", "inventory", {})) as any
+        const paidPkgDisabled = invPackageDisabled.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        expect(paidPkgDisabled.effective.state).toBe("disabled")
+
+        yield* rpc.call("codepuppy.tool-policy", "setRecord", {
+          record: {
+            selector: { level: "tool", canonical: ID_MCP_PAID },
+            state: "enabled",
+            bindingDigest: POLICY_DIGEST,
+          },
+        })
+        // Re-import with changed variable (bindingDigest of remote/local MCP ignores env/headers).
+        writeSnapshot(905, JSON.stringify({ disabled_tools: ["paid_action"] }))
+        const invAfterEnable = (yield* rpc.call("codepuppy.tool-policy", "inventory", {})) as any
+        const paidAfterEnable = invAfterEnable.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        expect(paidAfterEnable.effective.state).toBe("enabled")
+        expect(paidAfterEnable.effective.reason).toEqual({ kind: "user", level: "tool" })
+        expect(paidAfterEnable.defaultState).toBe("disabled")
+        expect(Exit.isSuccess(yield* callRaw(session.id, ALIAS_PAID))).toBe(true)
+        expect(counts.paid).toBe(1)
+      } finally {
+        fs.rmSync(snapshotFile, { force: true })
+      }
+    }),
+  )
+
+  it.live("a connector whose package limits cannot be read is withheld from the model and its tool rows say why", () =>
+    Effect.gen(function* () {
+      counts.paid = 0
+      counts.free = 0
+      account = publishPolicyAccount("corrupt-limits-u37")
+      const snapshotFile = writeSnapshot(906, "{corrupt-tool-filter")
+      try {
+        expect(runtimeSnapshotCache().get(codepuppyBootstrap().paths.globalRoot)?.withheldMcp.has("policy")).toBe(true)
+        const { session } = yield* setup({
+          rules: AUTO_TIER,
+          mcp: { policy: { type: "remote", url: POLICY_URL } },
+        })
+        const listed = yield* catalog(session.id)
+        expect(listed.codeMode).not.toContain("policy.paid_action")
+        expect(listed.codeMode).not.toContain("policy.free_action")
+
+        const freeExit = yield* callRaw(session.id, ALIAS_FREE)
+        expect(Exit.isFailure(freeExit)).toBe(true)
+        expect(counts.free).toBe(0)
+
+        const inv = (yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})) as any
+        const freeRow = inv.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === "mcp:policy:free_action")
+        expect(freeRow.effective.state).toBe("disabled")
+        expect(freeRow.effective.reason.kind).toBe("quarantine")
+      } finally {
+        fs.rmSync(snapshotFile, { force: true })
+      }
     }),
   )
 })

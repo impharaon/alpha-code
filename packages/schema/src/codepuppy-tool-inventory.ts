@@ -63,6 +63,8 @@ export const ToolPolicyInventoryToolV1 = Schema.Struct({
   effective: EffectiveToolPolicyV1,
   /** 该工具自己的 tool 层用户记录(radiogroup 的「用户 override」;无记录 = 无选中)。 */
   record: Schema.optional(ToolPolicyRecord),
+  /** 包自带的工具默认状态(如外部导入连接器的 `enabled_tools` / `disabled_tools`);缺席 = 类默认。 */
+  defaultState: Schema.optional(ToolPolicyState),
   /** §3:没有适用 broad override 的新**动态**工具(mcp/plugin 类)⇒ Settings 标「新发现」。 */
   newlyDiscovered: Schema.Boolean,
   /**

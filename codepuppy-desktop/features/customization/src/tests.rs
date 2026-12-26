@@ -1061,6 +1061,7 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
                 status: ForeignRowStatus::New,
                 selected: true,
                 disabled_in_source: false,
+                allowed_tools: Vec::new(),
                 notes: vec![
                     Message::CustomizationForeignConflictInstalled.into(),
                     ChoiceLabel::Text(String::from("环境变量未设置：ORG_SLUG")),
@@ -1078,6 +1079,7 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
                 status: ForeignRowStatus::Changed,
                 selected: false,
                 disabled_in_source: false,
+                allowed_tools: vec![String::from("Bash(git:*)"), String::from("Read")],
                 notes: vec![Message::CustomizationForeignConflictBuiltin.into()],
                 failure: Some(Message::CustomizationForeignFailKeyStore),
                 live_status: Some(RuntimeStatus::Enabled),
@@ -1092,6 +1094,7 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
                 status: ForeignRowStatus::Imported,
                 selected: false,
                 disabled_in_source: false,
+                allowed_tools: Vec::new(),
                 notes: Vec::new(),
                 failure: None,
                 live_status: Some(RuntimeStatus::Ready),
@@ -1106,6 +1109,7 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
                 status: ForeignRowStatus::Unimportable(Message::CustomizationForeignReasonMissingEndpoint.into()),
                 selected: false,
                 disabled_in_source: true,
+                allowed_tools: Vec::new(),
                 notes: Vec::new(),
                 failure: None,
                 live_status: None,
@@ -1151,6 +1155,10 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
             says(&rt, &format!("{}:status", foreign_row_key(1))).1,
             say.text(Message::CustomizationForeignStatusChanged)
         );
+        assert_eq!(
+            says(&rt, &format!("{}:allowed", foreign_row_key(1))).1,
+            say.filled(Message::CustomizationForeignAllowedTools, "Bash(git:*), Read")
+        );
         assert_eq!(says(&rt, &format!("{}:live", foreign_row_key(1))).1, say.text(Message::CustomizationStatusEnabled));
     }
 
@@ -1177,6 +1185,7 @@ fn changed_row_shows_both_source_status_and_live_status_and_loading_blocks_actio
         status: ForeignRowStatus::Changed,
         selected: true,
         disabled_in_source: false,
+        allowed_tools: Vec::new(),
         notes: Vec::new(),
         failure: None,
         live_status: Some(RuntimeStatus::Ready),

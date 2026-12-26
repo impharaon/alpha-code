@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::{AccountId, InstallScope, ToolOrigin};
+use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::admission::InstallRefusal;
@@ -35,9 +35,7 @@ use super::extensions_host::{
     InstallEnd, InstallStep, PackageFetch, PackageView, ShownFile,
 };
 pub use super::local_import::ForeignSourceEnv;
-use super::local_import::{
-    ToolRulesRollback, WindowForeignImport, apply_foreign_tool_rules, classify_foreign_error, read_import, scan_foreign,
-};
+use super::local_import::{WindowForeignImport, classify_foreign_error, read_import, scan_foreign};
 use super::receipts::nothing;
 use super::*;
 use crate::bindings::customization::failure_words;
@@ -719,17 +717,14 @@ impl ExtensionsScope {
             })
     }
 
-    /// Commits one chosen foreign entry per serial `Host` job: writes any MCP tool-policy limits
-    /// FIRST into the scope's partition, then installs the package (rolling the rules back if the
-    /// install fails), advancing through the domain [`ForeignBatchRunner`] until done or account change.
+    /// Commits one chosen foreign entry per serial `Host` job, persisting its package record,
+    /// sealed secrets, and package-owned tool limits atomically and advancing [`ForeignBatchRunner`].
     fn foreign_import_step(
         &self,
         press: Press,
         dialog: Option<u64>,
         project: Option<(ProjectId, CanonicalDirectory)>,
         mut runner: ForeignBatchRunner,
-        engine: Option<Arc<LazyEngine>>,
-        account: Option<AccountId>,
     ) -> Job<Self> {
         let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
         let Some(item) = runner.next_item() else {
@@ -751,70 +746,22 @@ impl ExtensionsScope {
         };
         let desired_state = if item.enabled_in_source { DesiredState::Enabled } else { DesiredState::Disabled };
         let identity = item.identity;
-        let scope = item.scope;
-        let install_name = item.install_name;
         let tool_filter = item.tool_filter;
-        let project_dir = project.as_ref().map(|(_, dir)| dir.clone());
-        let engine_for_work = engine.clone();
-        let account_for_work = account.clone();
         let work = move || {
             let (outcome, look) = match (target_scope, item.plugin) {
                 (Ok(ledger_scope), Ok(plugin)) => {
-                    let prepared = {
-                        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
-                        held.prepare_foreign_install(
+                    let (installed, look) = act_and_look(&host, |host| {
+                        host.install_foreign(
                             plugin,
                             &item.extracted,
-                            &ledger_scope,
+                            ledger_scope,
+                            desired_state,
+                            &tool_filter,
                             item.content_fingerprint,
                             clock.now_utc(),
                         )
-                    };
-                    match prepared {
-                        Err(err) => (Err(classify_foreign_error(&err)), None),
-                        Ok(prepared) => {
-                            let needs_rules = !prepared.already_committed
-                                && (!tool_filter.is_empty() || prepared.previous_filter.is_some());
-                            let rules = if needs_rules {
-                                apply_foreign_tool_rules(
-                                    engine_for_work.as_ref(),
-                                    prepared.tool_policy_dir.as_deref(),
-                                    account_for_work.as_ref(),
-                                    scope,
-                                    project_dir.as_ref(),
-                                    &install_name,
-                                    &tool_filter,
-                                    prepared.previous_filter.as_ref(),
-                                    clock.now_utc(),
-                                )
-                            } else {
-                                Ok(ToolRulesRollback::None)
-                            };
-                            match rules {
-                                Err(reason) => (Err(reason), None),
-                                Ok(rollback) => {
-                                    let (installed, look) = act_and_look(&host, |host| {
-                                        host.install_foreign(
-                                            prepared.accepted,
-                                            &item.extracted,
-                                            ledger_scope,
-                                            desired_state,
-                                            &tool_filter,
-                                            item.content_fingerprint,
-                                            clock.now_utc(),
-                                        )
-                                    });
-                                    match installed {
-                                        Ok(committed) => (Ok(committed), Some(look)),
-                                        Err(err) => {
-                                            rollback.restore(engine_for_work.as_ref(), clock.now_utc());
-                                            (Err(classify_foreign_error(&err)), Some(look))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    });
+                    (installed.map_err(|err| classify_foreign_error(&err)), Some(look))
                 }
                 (Err(reason), _) | (_, Err(reason)) => (Err(reason), None),
             };
@@ -829,7 +776,7 @@ impl ExtensionsScope {
                     return None;
                 }
                 let progress = runner.record_step(identity, outcome);
-                own.settle_foreign_progress(press, dialog, project, runner, progress, engine, account, effects);
+                own.settle_foreign_progress(press, dialog, project, runner, progress, effects);
                 None
             }) as Settle<Self>
         };
@@ -873,7 +820,6 @@ impl Press {
 
 impl Own<'_, ExtensionsScope> {
     /// Advances a foreign-import batch to the next entry or settles the dialog and toasts once done.
-    #[allow(clippy::too_many_arguments)]
     fn settle_foreign_progress(
         &mut self,
         press: Press,
@@ -881,13 +827,11 @@ impl Own<'_, ExtensionsScope> {
         project: Option<(ProjectId, CanonicalDirectory)>,
         runner: ForeignBatchRunner,
         progress: ForeignBatchProgress,
-        engine: Option<Arc<LazyEngine>>,
-        account: Option<AccountId>,
         effects: &mut Effects,
     ) {
         match progress {
             ForeignBatchProgress::Continue => {
-                effects.go_on(self.foreign_import_step(press, dialog, project, runner, engine, account));
+                effects.go_on(self.foreign_import_step(press, dialog, project, runner));
             }
             ForeignBatchProgress::Finished(batch_outcome) => {
                 let Some(page) = self.window(press.window) else { return };
@@ -1875,9 +1819,7 @@ impl HostCore {
             (page.open_one(), page.foreign.project.clone(), page.foreign.session.take_batch())
         };
         let Some(runner) = runner else { return Ok(()) };
-        let engine = self.server.engine().cloned();
-        let account = self.account.signed_in();
-        let job = self.extensions.foreign_import_step(press, dialog, project, runner, engine, account);
+        let job = self.extensions.foreign_import_step(press, dialog, project, runner);
         if let Err(error) = self.submit(job) {
             if let Some(page) = self.own::<ExtensionsScope>().window(window) {
                 page.foreign.session.abort_batch();
@@ -7356,7 +7298,8 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
     }
 
     #[test]
-    fn foreign_import_persists_codex_mcp_tool_filter_as_tool_policy_rules() {
+    fn foreign_import_persists_codex_mcp_tool_filter_in_package_snapshot_without_touching_user_rules() {
+        use codepuppy_extensions::foreign_import::FOREIGN_TOOL_FILTER_OPTION;
         use codepuppy_permissions::partitions::account_partition;
         use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
         use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
@@ -7375,27 +7318,18 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
 
         let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
         let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
-        let doc: Value = serde_json::from_slice(&read(&policy_file)).unwrap();
-        let records = doc["records"].as_array().unwrap();
-        assert!(
-            records.iter().any(|r| {
-                r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "scoped" })
-                    && r["state"] == "disabled"
-            }),
-            "expected service disabled rule in {records:?}"
+        assert_eq!(
+            read_raw(&policy_file).unwrap(),
+            RawReadOutcome::Missing,
+            "package tool limits belong to the package, never written to user policy files"
         );
-        assert!(
-            records.iter().any(|r| {
-                r["selector"] == json!({ "level": "tool", "canonical": "mcp:scoped:read" }) && r["state"] == "ask"
-            }),
-            "expected allowed tool ask rule in {records:?}"
-        );
-        assert!(
-            !records.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:search"),
-            "disabled_tools overrides enabled_tools: {records:?}"
+        let pkg = desk.published()["packages"].as_array().unwrap()[0].clone();
+        assert_eq!(
+            pkg["options"][FOREIGN_TOOL_FILTER_OPTION],
+            json!("{\"disabled_tools\":[\"search\"],\"enabled_tools\":[\"read\",\"search\"]}")
         );
 
-        // Changing `enabled_tools` in source is detected as Changed and updates the persisted rules.
+        // Changing `enabled_tools` in source is detected as Changed and updates only the package option.
         fx.put(
             &codex,
             b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped\"]\nenabled_tools = [\"list\"]\n",
@@ -7404,10 +7338,17 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let row = props_of(&rt).foreign.rows.iter().find(|r| r.name == "scoped").unwrap().clone();
         assert_eq!(row.status, ForeignRowStatus::Changed);
         press(&mut rt, FOREIGN_IMPORT_KEY);
-        let doc2: Value = serde_json::from_slice(&read(&policy_file)).unwrap();
-        let records2 = doc2["records"].as_array().unwrap();
-        assert!(records2.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:list" && r["state"] == "ask"));
-        assert!(!records2.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:read"));
+        assert_eq!(read_raw(&policy_file).unwrap(), RawReadOutcome::Missing);
+        let pkg2 = desk.published()["packages"].as_array().unwrap()[0].clone();
+        assert_eq!(pkg2["options"][FOREIGN_TOOL_FILTER_OPTION], json!("{\"enabled_tools\":[\"list\"]}"));
+
+        // Removing all tool limits in source clears the package option cleanly.
+        fx.put(&codex, b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped\"]\n");
+        open_foreign_import(&mut rt);
+        assert_eq!(props_of(&rt).foreign.rows[0].status, ForeignRowStatus::Changed);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        let pkg3 = desk.published()["packages"].as_array().unwrap()[0].clone();
+        assert_eq!(pkg3["options"][FOREIGN_TOOL_FILTER_OPTION], json!(""));
     }
 
     #[derive(Clone, Default)]
@@ -7562,237 +7503,226 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
     }
 
     #[test]
-    fn foreign_import_window_closed_never_leaves_server_without_tool_rules() {
+    fn foreign_import_user_and_project_tool_limits_start_no_engine_and_leave_damaged_user_policy_untouched() {
+        use codepuppy_extensions::foreign_import::FOREIGN_TOOL_FILTER_OPTION;
         use codepuppy_permissions::partitions::account_partition;
         use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
         use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
 
-        let fx = ForeignFixture::new("rules-close");
-        let desk = Desk::new("foreign-rules-close");
+        let fx = ForeignFixture::new("rules-no-engine-no-user-file");
+        let desk = Desk::new("foreign-rules-no-engine-no-user-file");
+        let project_a_canon = codepuppy_platform::directory_identity(&fx.project_a).unwrap().canonical;
         fx.put(
             &fx.home.join(".codex/config.toml"),
-            b"[mcp_servers.guarded]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/guarded\"]\nenabled_tools = [\"read\"]\n",
+            b"[mcp_servers.user_scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/user-scoped\"]\nenabled_tools = [\"read\"]\n",
         );
-        let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
-        let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
-
-        // 1a. Hold Engine lane so a separate rule_job cannot run; as soon as Host installs the
-        // server, close the window and end the host before Engine drains. Either nothing is
-        // installed, or BOTH package and its tool limits are already on disk.
-        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
-        press(&mut rt, "app/customize-connectors");
-        open_foreign_import(&mut rt);
-        let release_engine = host(&rt).core.borrow_mut().hold_lane(LaneName::Engine);
-        let h = host(&rt).clone();
-        let win = rt.state.window();
-        h.customization_action(win, CustomizationAction::ImportForeign).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while h.core.borrow().extensions.view.packages.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "host install did not settle");
-            h.poll_background();
-            rt.frame(0.0);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        h.close_window(win);
-        let read_at_close = read_raw(&policy_file).unwrap();
-        drop(release_engine);
-        drop(h);
-        drop(rt);
-        assert_eq!(desk.installed_count(), 1);
-        let RawReadOutcome::Bytes(policy_bytes) = read_at_close else {
-            panic!("server installed without its tool policy rules when window closed mid-import");
-        };
-        let doc: Value = serde_json::from_slice(&policy_bytes).unwrap();
-        let records = doc["records"].as_array().unwrap();
-        assert!(records.iter().any(|r| {
-            r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "guarded" })
-                && r["state"] == "disabled"
-        }));
-        assert!(records.iter().any(|r| {
-            r["selector"] == json!({ "level": "tool", "canonical": "mcp:guarded:read" }) && r["state"] == "ask"
-        }));
-
-        // 1b. Account changes between Host install and any deferred Engine job: server must still
-        // already have its tool limits on disk (no lost rule_job).
-        let fx_acct = ForeignFixture::new("rules-account-switch");
-        let desk_acct = Desk::new("foreign-rules-account-switch");
-        fx_acct.put(
-            &fx_acct.home.join(".codex/config.toml"),
-            b"[mcp_servers.guarded]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/guarded\"]\nenabled_tools = [\"read\"]\n",
-        );
-        let policy_file_acct =
-            desk_acct.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
-        let mut rt_acct = desk_acct.start_with_foreign(&fx_acct.project_a, fx_acct.env(BTreeMap::new()));
-        press(&mut rt_acct, "app/customize-connectors");
-        open_foreign_import(&mut rt_acct);
-        let release_engine_acct = host(&rt_acct).core.borrow_mut().hold_lane(LaneName::Engine);
-        host(&rt_acct).customization_action(rt_acct.state.window(), CustomizationAction::ImportForeign).unwrap();
-        let deadline_acct = std::time::Instant::now() + Duration::from_secs(5);
-        while host(&rt_acct).core.borrow().extensions.view.packages.is_empty() {
-            assert!(std::time::Instant::now() < deadline_acct, "host install did not settle");
-            host(&rt_acct).poll_background();
-            rt_acct.frame(0.0);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        host(&rt_acct).core.borrow_mut().account.set_epoch(AccountEpoch::new(9));
-        drop(release_engine_acct);
-        settle(&mut rt_acct);
-        assert_eq!(desk_acct.installed_count(), 1);
-        assert!(
-            matches!(read_raw(&policy_file_acct).unwrap(), RawReadOutcome::Bytes(_)),
-            "server installed without its tool policy rules when account changed mid-import"
-        );
-        drop(rt_acct);
-
-        // 2. If the install itself fails (locked key store), rules written before it are taken away.
-        let fx2 = ForeignFixture::new("rules-rollback");
-        let desk2 = Desk::new("foreign-rules-rollback");
-        fx2.put(
-            &fx2.home.join(".codex/config.toml"),
-            b"[mcp_servers.guarded_secret]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/guarded\"]\nenabled_tools = [\"read\"]\n[mcp_servers.guarded_secret.env]\nAPI_KEY = \"CANARY_ROLLBACK_RULES_1\"\n",
-        );
-        let policy_file2 = desk2.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
-        desk2.keys.set_locked(true);
-        let mut rt2 = desk2.start_with_foreign(&fx2.project_a, fx2.env(BTreeMap::new()));
-        press(&mut rt2, "app/customize-connectors");
-        open_foreign_import(&mut rt2);
-        press(&mut rt2, FOREIGN_IMPORT_KEY);
-        let props2 = props_of(&rt2);
-        let row = props2.foreign.rows.iter().find(|r| r.name == "guarded_secret").unwrap();
-        assert_eq!(row.failure, Some(Message::CustomizationForeignFailKeyStore));
-        assert_eq!(desk2.installed_count(), 0);
-        if let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&policy_file2) {
-            let doc: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(
-                doc["records"].as_array().unwrap().is_empty(),
-                "failed install must roll back tool policy rules: {doc}"
-            );
-        }
-    }
-
-    #[test]
-    fn foreign_import_refused_tool_rules_fails_row_and_installs_nothing() {
-        use codepuppy_permissions::partitions::account_partition;
-        use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
-        use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
-
-        let fx = ForeignFixture::new("rules-refused");
-        let desk = Desk::new("foreign-rules-refused");
         fx.put(
-            &fx.home.join(".codex/config.toml"),
-            b"[mcp_servers.refused_srv]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/refused\"]\nenabled_tools = [\"read\"]\n",
+            &fx.project_a.join(".codex/config.toml"),
+            b"[mcp_servers.proj_scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/proj-scoped\"]\ndisabled_tools = [\"delete\"]\n",
         );
+        // Even if the user's policy file is damaged, importing succeeds cleanly without touching it.
         let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
         let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
         write_durable(&policy_file, b"{corrupt-tool-policy", Confidentiality::Ordinary, &PlatformWriteHardening)
             .unwrap();
-
-        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
-        press(&mut rt, "app/customize-connectors");
-        open_foreign_import(&mut rt);
-        press(&mut rt, FOREIGN_IMPORT_KEY);
-
-        let props = props_of(&rt);
-        assert_eq!(props.dialog, Some(PageDialog::Import), "dialog stays open when tool rules are refused");
-        let row = props.foreign.rows.iter().find(|r| r.name == "refused_srv").unwrap();
-        assert_eq!(row.failure, Some(Message::CustomizationForeignFailWrite));
-        assert_eq!(desk.installed_count(), 0, "nothing may be installed when tool rules cannot be written");
-        assert_eq!(read(&policy_file), b"{corrupt-tool-policy", "damaged policy file must not be overwritten");
-    }
-
-    #[test]
-    fn foreign_import_project_tool_rules_land_in_project_partition_and_start_engine_when_idle() {
-        use codepuppy_contracts::runtime::ActivationReason;
-        use codepuppy_permissions::partitions::account_partition;
-        use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
-        use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
-
-        let fx = ForeignFixture::new("rules-project");
-        let desk = Desk::new("foreign-rules-project");
-        let project_a_canon = codepuppy_platform::directory_identity(&fx.project_a).unwrap().canonical;
-        let project_a_dir = CanonicalDirectory::new(project_a_canon.to_string_lossy()).unwrap();
-        fx.put(
-            &fx.project_a.join(".codex/config.toml"),
-            b"[mcp_servers.proj_scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/proj-scoped\"]\nenabled_tools = [\"read\"]\n",
-        );
 
         let engine = Arc::new(CountingIdleEngine::default());
         let mut rt =
             desk.start_with_foreign_and_engine(&project_a_canon, fx.env(BTreeMap::new()), Some(engine.clone()));
         press(&mut rt, "app/customize-connectors");
         open_foreign_import(&mut rt);
-        assert_eq!(engine.started(), 0, "scanning starts no engine");
         press(&mut rt, FOREIGN_IMPORT_KEY);
         assert_eq!(props_of(&rt).dialog, None);
-        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 1);
-        assert_eq!(engine.started(), 1, "project-scoped rule write starts the idle engine to resolve its partition");
-        assert_eq!(
-            host(&rt).runtime_diagnostics().separate_activations().get(&ActivationReason::CapabilityDiscovery),
-            Some(&1),
-            "engine start for project partition lookup is counted as CapabilityDiscovery"
-        );
+        assert_eq!(desk.installed_count(), 2);
+        assert_eq!(engine.started(), 0, "package-owned tool limits start no engine on import");
+        assert_eq!(read(&policy_file), b"{corrupt-tool-policy", "user policy file is never touched by import");
 
-        let project_workspace =
-            crate::composition::local::EngineProjects::default().name(&project_a_dir).expect("project partition name");
-        let project_partition =
-            ToolPolicyPartition::new(account_partition(None).key(), project_workspace.as_str()).unwrap();
-        let everywhere_partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
-        let policy_dir = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER);
-        let project_file = policy_dir.join(project_partition.file_name());
-        let everywhere_file = policy_dir.join(everywhere_partition.file_name());
-
-        let RawReadOutcome::Bytes(bytes) = read_raw(&project_file).unwrap() else {
-            panic!("project server tool rules must land in project partition {}", project_partition.workspace());
-        };
-        let doc: Value = serde_json::from_slice(&bytes).unwrap();
-        let records = doc["records"].as_array().unwrap();
-        assert!(records.iter().any(|r| {
-            r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "proj_scoped" })
-                && r["state"] == "disabled"
-        }));
-        assert!(records.iter().any(|r| {
-            r["selector"] == json!({ "level": "tool", "canonical": "mcp:proj_scoped:read" }) && r["state"] == "ask"
-        }));
-        assert_eq!(
-            read_raw(&everywhere_file).unwrap(),
-            RawReadOutcome::Missing,
-            "project server rules must never leak into EVERYWHERE"
-        );
+        let published = desk.published();
+        let pkgs = published["packages"].as_array().unwrap();
+        let user_pkg = pkgs.iter().find(|p| p["entries"][0]["hostName"] == "user_scoped").unwrap();
+        let proj_pkg = pkgs.iter().find(|p| p["entries"][0]["hostName"] == "proj_scoped").unwrap();
+        assert_eq!(user_pkg["options"][FOREIGN_TOOL_FILTER_OPTION], json!("{\"enabled_tools\":[\"read\"]}"));
+        assert_eq!(proj_pkg["options"][FOREIGN_TOOL_FILTER_OPTION], json!("{\"disabled_tools\":[\"delete\"]}"));
     }
 
     #[test]
-    fn foreign_import_user_tool_rules_start_no_engine() {
+    fn foreign_import_package_tool_limits_survive_failed_publish_flushed_by_next_install_and_restart_and_quarantine_unreadable()
+     {
+        use codepuppy_extensions::foreign_import::FOREIGN_TOOL_FILTER_OPTION;
         use codepuppy_permissions::partitions::account_partition;
         use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
         use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
+        use codepuppy_storage::packages_db::PackageConfig;
 
-        let fx = ForeignFixture::new("rules-user-no-engine");
-        let desk = Desk::new("foreign-rules-user-no-engine");
+        // 1. Sequence 1: server A (`disabled_tools = ["delete"]`) commits to ledger while snapshot
+        // publication fails; later installing B flushes and publishes A WITH its package tool limits,
+        // and import NEVER writes into the user's tool-policy rules.
+        let fx = ForeignFixture::new("pkg-limits-flush");
+        let desk = Desk::new("foreign-pkg-limits-flush");
         fx.put(
             &fx.home.join(".codex/config.toml"),
-            b"[mcp_servers.user_scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/user-scoped\"]\nenabled_tools = [\"read\"]\n",
+            b"[mcp_servers.scoped_a]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-a\"]\ndisabled_tools = [\"delete\"]\n",
         );
-
-        let engine = Arc::new(CountingIdleEngine::default());
-        let mut rt = desk.start_with_foreign_and_engine(&fx.project_a, fx.env(BTreeMap::new()), Some(engine.clone()));
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
         press(&mut rt, "app/customize-connectors");
+        let snap_path = desk.compose().runtime_snapshot.path().to_path_buf();
+        write_durable(&snap_path.join("blocker"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+
         open_foreign_import(&mut rt);
         press(&mut rt, FOREIGN_IMPORT_KEY);
-        assert_eq!(props_of(&rt).dialog, None);
-        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 1);
-        assert_eq!(engine.started(), 0, "user-level import needs no engine and must start none");
-
+        assert_eq!(props_of(&rt).dialog, Some(PageDialog::Import));
         let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
-        let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
-        let doc: Value = serde_json::from_slice(&read(&policy_file)).unwrap();
-        let records = doc["records"].as_array().unwrap();
-        assert!(records.iter().any(|r| {
-            r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "user_scoped" })
-                && r["state"] == "disabled"
-        }));
-        assert!(records.iter().any(|r| {
-            r["selector"] == json!({ "level": "tool", "canonical": "mcp:user_scoped:read" }) && r["state"] == "ask"
-        }));
+        let user_policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
+        assert_eq!(
+            read_raw(&user_policy_file).unwrap(),
+            RawReadOutcome::Missing,
+            "foreign import must never write into the user's tool-policy file"
+        );
+
+        // Unblock snapshot and install a separate entry B (`helper`); B's flush publishes A too.
+        codepuppy_platform::own_files::remove_folder(&snap_path).unwrap();
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelp cleanly.\n");
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshForeign).unwrap();
+        settle(&mut rt);
+        let idx_a = props_of(&rt).foreign.rows.iter().position(|r| r.name == "scoped_a").unwrap();
+        if props_of(&rt).foreign.rows[idx_a].selected {
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::ToggleForeign(idx_a)).unwrap();
+        }
+        let idx_b = props_of(&rt).foreign.rows.iter().position(|r| r.name == "helper").unwrap();
+        if !props_of(&rt).foreign.rows[idx_b].selected {
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::ToggleForeign(idx_b)).unwrap();
+        }
+        assert!(!props_of(&rt).foreign.rows[idx_a].selected && props_of(&rt).foreign.rows[idx_b].selected);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        assert_eq!(read_raw(&user_policy_file).unwrap(), RawReadOutcome::Missing);
+        let published = desk.published();
+        let pkg_a = published["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["entries"][0]["hostName"] == "scoped_a")
+            .expect("flush_unpublished must publish scoped_a");
+        assert_eq!(
+            pkg_a["options"][FOREIGN_TOOL_FILTER_OPTION],
+            json!("{\"disabled_tools\":[\"delete\"]}"),
+            "flushed package must carry its package tool limits in the same snapshot"
+        );
+        drop(rt);
+
+        // 2. Across a restart (new DesktopHost process on the same data root) after unpublished commit,
+        // AND unreadable package limits mark the connector row Quarantined ("启动异常") and withhold it.
+        let fx2 = ForeignFixture::new("pkg-limits-restart");
+        let desk2 = Desk::new("foreign-pkg-limits-restart");
+        fx2.put(
+            &fx2.home.join(".codex/config.toml"),
+            b"[mcp_servers.scoped_r]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-r\"]\ndisabled_tools = [\"delete\"]\n",
+        );
+        let mut rt2 = desk2.start_with_foreign(&fx2.project_a, fx2.env(BTreeMap::new()));
+        press(&mut rt2, "app/customize-connectors");
+        let snap_path2 = desk2.compose().runtime_snapshot.path().to_path_buf();
+        write_durable(&snap_path2.join("blocker"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        open_foreign_import(&mut rt2);
+        press(&mut rt2, FOREIGN_IMPORT_KEY);
+        drop(rt2);
+        codepuppy_platform::own_files::remove_folder(&snap_path2).unwrap();
+
+        // New process on the same folder recovers and publishes `scoped_r` WITH its limits.
+        let rt2b = desk2.start_with_foreign(&fx2.project_a, fx2.env(BTreeMap::new()));
+        let pkg_r = desk2.published()["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["entries"][0]["hostName"] == "scoped_r")
+            .cloned()
+            .expect("startup recovery must publish scoped_r");
+        assert_eq!(pkg_r["options"][FOREIGN_TOOL_FILTER_OPTION], json!("{\"disabled_tools\":[\"delete\"]}"));
+        let key_r = desk2.ledger().installed_packages().unwrap()[0].key.clone();
+        drop(rt2b);
+
+        // Corrupt stored `_codepuppy_foreign_tool_filter` and open a new process: row says why (Quarantined).
+        let now = UtcTimestamp::from_epoch_millis(NOW + 500);
+        let db = desk2.ledger();
+        db.recover_incomplete_transactions(now).unwrap();
+        let tx = db
+            .save_package_config(
+                &key_r,
+                &PackageConfig {
+                    options: BTreeMap::from([(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!("{corrupt").to_string())]),
+                    secrets: BTreeMap::new(),
+                },
+                now,
+            )
+            .unwrap();
+        db.finish(tx, now).unwrap();
+        drop(db);
+
+        let mut rt2c = desk2.start_with_foreign(&fx2.project_a, fx2.env(BTreeMap::new()));
+        press(&mut rt2c, "app/customize-connectors");
+        assert!(
+            matches!(state(&rt2c, &key_r), Some(PackageRuntimeState::Quarantined(_))),
+            "connector with unreadable tool limits must be quarantined and withheld, got {:?}",
+            state(&rt2c, &key_r)
+        );
+        let installed_row = props_of(&rt2c).installed.into_iter().find(|r| r.item.id == key_r.id).unwrap();
+        assert_eq!(installed_row.status, feature_customization::RuntimeStatus::Quarantined);
+    }
+
+    #[test]
+    fn foreign_import_row_displays_allowed_tools_without_extra_prompt() {
+        fn collect_texts(node: &Node, catalog: &codepuppy_ui::i18n::I18nCatalog, out: &mut Vec<String>) {
+            if let Ok(text) = <&codepuppy_ui::components::Text>::try_from(node) {
+                match &text.words {
+                    ChoiceLabel::Text(s) => out.push(s.clone()),
+                    ChoiceLabel::Message(key) => out.push(catalog.text_or_key(key).to_owned()),
+                }
+            }
+            for child in node.children() {
+                collect_texts(child, catalog, out);
+            }
+        }
+
+        let fx = ForeignFixture::new("obs1-allowed-tools");
+        let desk = Desk::new("foreign-obs1-allowed-tools");
+        fx.put(
+            &fx.project_a.join(".claude/commands/deploy.md"),
+            b"---\ndescription: Deploy release\nallowed-tools: Bash(git:*), Read\n---\nDeploy $ARGUMENTS.\n",
+        );
+        fx.put(
+            &fx.home.join(".claude/agents/fixer.md"),
+            b"---\nname: fixer\nallowed-tools: [Edit]\n---\nFix carefully.\n",
+        );
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+
+        let props = props_of(&rt);
+        let deploy_idx = props.foreign.rows.iter().position(|r| r.name == "deploy").unwrap();
+        let fixer_idx = props.foreign.rows.iter().position(|r| r.name == "fixer").unwrap();
+        let catalog = codepuppy_ui::i18n::I18nCatalog::new(props.locale);
+
+        let deploy_node = page(&rt).find(&feature_customization::foreign_row_key(deploy_idx)).unwrap().clone();
+        let mut deploy_texts = Vec::new();
+        collect_texts(&deploy_node, &catalog, &mut deploy_texts);
+        assert!(
+            deploy_texts.iter().any(|t| t.contains("Bash(git:*)") && t.contains("Read")),
+            "command row must state which allowed-tools run without asking, got {deploy_texts:?}"
+        );
+
+        let fixer_node = page(&rt).find(&feature_customization::foreign_row_key(fixer_idx)).unwrap().clone();
+        let mut fixer_texts = Vec::new();
+        collect_texts(&fixer_node, &catalog, &mut fixer_texts);
+        assert!(
+            fixer_texts.iter().any(|t| t.contains("Edit")),
+            "agent row must state which allowed-tools run without asking, got {fixer_texts:?}"
+        );
+
+        // Pressing Import takes over both in one press with zero new question or consent dialog.
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        assert_eq!(props_of(&rt).consent, None);
+        assert_eq!(desk.installed_count(), 2);
     }
 
     #[test]

@@ -101,20 +101,51 @@ impl SourceToolFilter {
         Some(canonical_json(&Value::Object(obj)))
     }
 
-    /// Parses back a stored canonical JSON filter from `package_options`.
+    /// Parses back a stored canonical JSON filter from `package_options`, rejecting any malformed
+    /// or unexpected structure rather than silently dropping restrictions.
     pub fn from_json_str(raw: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(raw).ok()?;
-        let obj = value.as_object()?;
-        let enabled_tools = obj
-            .get("enabled_tools")
-            .and_then(|v| v.as_array().map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()));
-        let disabled_tools = obj
-            .get("disabled_tools")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
+        if raw.is_empty() || raw == "null" {
+            return None;
+        }
+        Self::parse_strict_non_empty(raw).ok()
+    }
+
+    /// Strictly decodes `_codepuppy_foreign_tool_filter` from a runtime package's `options` map.
+    /// Absent, `null`, or `""` means no package filter (`Ok(None)`); any malformed JSON or invalid
+    /// tool list returns `Err(UnreadableToolFilter)` so the caller fails closed.
+    pub fn decode_option(option: Option<&Value>) -> Result<Option<Self>, UnreadableToolFilter> {
+        match option {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(raw)) if raw.is_empty() => Ok(None),
+            Some(Value::String(raw)) => Self::parse_strict_non_empty(raw).map(Some),
+            Some(_) => Err(UnreadableToolFilter),
+        }
+    }
+
+    fn parse_strict_non_empty(raw: &str) -> Result<Self, UnreadableToolFilter> {
+        let value: Value = serde_json::from_str(raw).map_err(|_| UnreadableToolFilter)?;
+        let obj = value.as_object().ok_or(UnreadableToolFilter)?;
+        for key in obj.keys() {
+            if key != "enabled_tools" && key != "disabled_tools" {
+                return Err(UnreadableToolFilter);
+            }
+        }
+        let parse_arr = |val: &Value| -> Result<Vec<String>, UnreadableToolFilter> {
+            let arr = val.as_array().ok_or(UnreadableToolFilter)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+                    .ok_or(UnreadableToolFilter)?;
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        };
+        let enabled_tools = obj.get("enabled_tools").map(parse_arr).transpose()?;
+        let disabled_tools = obj.get("disabled_tools").map(parse_arr).transpose()?.unwrap_or_default();
         let filter = Self { enabled_tools, disabled_tools };
-        (!filter.is_empty()).then_some(filter)
+        if filter.is_empty() { Err(UnreadableToolFilter) } else { Ok(filter) }
     }
 
     /// Translates this filter into the ordered MCP tool rules for `server_name`.
@@ -139,22 +170,16 @@ impl SourceToolFilter {
         }
         rules
     }
+}
 
-    /// Returns `(rules_to_set, obsolete_rules_to_remove)` when transitioning from `previous` to `self`.
-    pub fn diff_mcp_tool_rules(
-        &self,
-        server_name: &str,
-        previous: Option<&Self>,
-    ) -> (Vec<McpToolRule>, Vec<McpToolRule>) {
-        let current = self.mcp_tool_rules(server_name);
-        let kept: BTreeSet<Option<&str>> = current.iter().map(|r| r.tool.as_deref()).collect();
-        let obsolete = previous
-            .into_iter()
-            .flat_map(|prev| prev.mcp_tool_rules(server_name))
-            .filter(|old| !kept.contains(&old.tool.as_deref()))
-            .collect();
-        (current, obsolete)
-    }
+/// Stored `_codepuppy_foreign_tool_filter` option could not be strictly decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnreadableToolFilter;
+
+/// Returns `true` when `options` carries a `_codepuppy_foreign_tool_filter` entry that cannot be
+/// decoded strictly as a valid [`SourceToolFilter`] (fail-closed quarantine signal).
+pub fn has_unreadable_tool_filter(options: &BTreeMap<String, Value>) -> bool {
+    SourceToolFilter::decode_option(options.get(FOREIGN_TOOL_FILTER_OPTION)).is_err()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -417,6 +442,27 @@ impl ImportableItem {
             .filter(|env| !env.has_default && !is_set(&env.name))
             .map(|env| env.name.clone())
             .collect()
+    }
+
+    /// Tools declared in `allowed-tools` that this agent or command runs without prompting.
+    pub fn allowed_tools(&self) -> Vec<String> {
+        let Some(rules) = self.plugin.definition["entries"][0]["invocation"]["allowedTools"].as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let Some(tool) = rule.get("tool").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let label = match rule.get("pattern").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                Some(pattern) => format!("{tool}({pattern})"),
+                None => tool.to_owned(),
+            };
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        }
+        out
     }
 }
 

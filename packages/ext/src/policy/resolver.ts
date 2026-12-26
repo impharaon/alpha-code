@@ -117,6 +117,18 @@ function userVerdict(layer: ToolPolicyUserLayer, subject: ToolPolicySubject): Ef
   return effective("enabled", { kind: "user", level })
 }
 
+export type PackageToolLimitVerdict = "allow" | "disabled" | "unreadable"
+
+export type ToolPolicyPackageLayer = (subject: ToolPolicySubject) => PackageToolLimitVerdict
+
+export function defaultToolState(
+  cls: ToolClass,
+  subject: ToolPolicySubject,
+  packageLimits?: ToolPolicyPackageLayer,
+): ToolPolicyState {
+  return packageLimits?.(subject) === "disabled" ? "disabled" : classDefaultState(cls)
+}
+
 /** Pure composition core (§4): every fact is an input, no IO. */
 export function resolveToolPolicy(input: {
   readonly subject: ToolPolicySubject
@@ -127,6 +139,8 @@ export function resolveToolPolicy(input: {
    * wins, and only a tool the project has no record for reads the user-global one (`project > user-global > default`).
    */
   readonly fallback?: ToolPolicyUserLayer
+  /** Package-declared MCP tool limits (`user > package > class default`; unreadable limits fail closed). */
+  readonly packageLimits?: ToolPolicyPackageLayer
 }): EffectiveToolPolicy {
   // 0. Missing / invalid identity or a contradictory classification ⇒ disabled, never advertised.
   let canonical: string
@@ -147,12 +161,19 @@ export function resolveToolPolicy(input: {
   if (input.caps.hardDeny !== undefined && input.caps.hardDeny.length > 0)
     return effective("disabled", { kind: "cap-hard-deny", sources: input.caps.hardDeny })
 
+  const pkgVerdict = input.packageLimits?.(input.subject) ?? "allow"
+  if (pkgVerdict === "unreadable")
+    return effective("disabled", { kind: "quarantine", detail: "connector tool limits cannot be read" })
+
   // 2. User layers: the project's, then the user-global fallback. A quarantined layer that is consulted disables every
   //    user-configurable tool (caps above still apply); the fallback is consulted only when the project has no verdict.
   const own = userVerdict(input.user, input.subject)
   if (own) return own
   const inherited = input.fallback ? userVerdict(input.fallback, input.subject) : undefined
   if (inherited) return inherited
+
+  // 2.5. Package-owned connector tool limits (`enabled_tools` / `disabled_tools`), when the user chose none.
+  if (pkgVerdict === "disabled") return effective("disabled", { kind: "default", class: cls })
 
   // 3. The four class defaults (§2): local tools enabled, everything else ask.
   return effective(classDefaultState(cls), { kind: "default", class: cls })
@@ -176,6 +197,8 @@ export interface ToolPolicySnapshot {
   readonly user: ToolPolicyUserLayer
   /** #1994: the user-global partition's layer when this snapshot is a git project's; absent for the user-global partition itself. */
   readonly fallback?: ToolPolicyUserLayer
+  /** Package-declared MCP tool limits from the runtime snapshot. */
+  readonly packageLimits?: ToolPolicyPackageLayer
   readonly load: PolicyLoadResult
   /** Revision of the user document(s); identity-axis saved approvals bind to it (`<bindingDigest>@<revision>`). */
   readonly revision: string
@@ -237,6 +260,8 @@ export interface ToolPolicyStoreOptions {
    * extension cannot write. Absent: `savePolicyDocument` / `resetPolicyDocument` directly (CLI, unit tests). Reads stay here.
    */
   readonly write?: ToolPolicyWriter
+  /** Optional reader of package-declared MCP tool limits from the runtime snapshot. */
+  readonly packageLimits?: () => { readonly revision: string; readonly judge: ToolPolicyPackageLayer }
 }
 
 /** The document writer behind `setRecord` / `removeRecord` / `reset` (DESIGN-engine-config-fence §4.5). */
@@ -302,9 +327,18 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
     const managed = await managedRead()
     const part = partition(scope)
     const loaded = loadPolicyDocument(options.baseDir, part)
+    const pkg = options.packageLimits?.()
+    const pkgSuffix = pkg && pkg.revision !== "pkg:absent" ? `+${pkg.revision}` : ""
     report(loaded)
     if (part.workspace === USER_GLOBAL_WORKSPACE)
-      return { partition: part, managed, user: userLayerFrom(loaded), load: loaded, revision: policyRevision(loaded) }
+      return {
+        partition: part,
+        managed,
+        user: userLayerFrom(loaded),
+        ...(pkg ? { packageLimits: pkg.judge } : {}),
+        load: loaded,
+        revision: `${policyRevision(loaded)}${pkgSuffix}`,
+      }
     const inherited = loadPolicyDocument(options.baseDir, { account: part.account, workspace: USER_GLOBAL_WORKSPACE })
     report(inherited)
     return {
@@ -312,9 +346,10 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
       managed,
       user: userLayerFrom(loaded),
       fallback: userLayerFrom(inherited),
+      ...(pkg ? { packageLimits: pkg.judge } : {}),
       load: loaded,
-      // A write to either document re-asks the saved identity approvals of this project.
-      revision: `${policyRevision(loaded)}+${policyRevision(inherited)}`,
+      // A write to either document (or package limits) re-asks the saved identity approvals of this project.
+      revision: `${policyRevision(loaded)}+${policyRevision(inherited)}${pkgSuffix}`,
     }
   }
 

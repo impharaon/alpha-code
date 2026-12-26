@@ -80,14 +80,14 @@ use codepuppy_extensions::connection::{
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
-use codepuppy_extensions::conversion::{
-    AcceptedConversion, ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files,
-};
+use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
     connector_definitions,
 };
-use codepuppy_extensions::foreign::{ExistingEntry, ExtractedSecret, ForeignScope, SourceToolFilter};
+use codepuppy_extensions::foreign::{
+    ExistingEntry, ExtractedSecret, ForeignScope, SourceToolFilter, has_unreadable_tool_filter,
+};
 use codepuppy_extensions::foreign_import::{
     CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, ForeignInstallDecision,
     decide_foreign_install, prepare_foreign_secrets, project_existing_entries,
@@ -119,7 +119,6 @@ use codepuppy_extensions::supervisor::{
     TripReason,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
-use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
     make_executable,
@@ -268,14 +267,6 @@ impl From<PublishError> for CustomizationError {
             PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
         }
     }
-}
-
-/// Validated foreign entry ready for tool-policy rule persistence and atomic ledger install.
-pub(super) struct PreparedForeignInstall {
-    pub(super) accepted: AcceptedConversion,
-    pub(super) tool_policy_dir: Option<PathBuf>,
-    pub(super) previous_filter: Option<SourceToolFilter>,
-    pub(super) already_committed: bool,
 }
 
 /// One installed package as pages and readers see it.
@@ -1135,7 +1126,6 @@ struct PackageRoots {
     video_cuts: PathBuf,
     /// The publication of the last refresh.
     catalog: PathBuf,
-    tool_policy: PathBuf,
     data_root: PathBuf,
 }
 
@@ -1408,7 +1398,6 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<(PackageRoo
             runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
             video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
             catalog: layout.path(LayoutKey::CatalogChannels).to_path_buf(),
-            tool_policy: paths.data.join(TOOL_POLICY_FOLDER),
             data_root: root.to_path_buf(),
         },
         paths.data_home,
@@ -1590,10 +1579,12 @@ impl ExtensionsHost {
         let runtime = self.committed.runtime(key);
         let live = runtime.iter().flat_map(|runtime| runtime.entries.iter().map(move |entry| (*runtime, entry)));
         let parts = live.filter(|(_, entry)| entry.live()).map(|(runtime, entry)| self.works(key, runtime, entry));
+        let unreadable_limits = runtime.is_some_and(|rt| has_unreadable_tool_filter(&rt.options));
         let quarantine = effective_quarantine(
             self.supervisor.quarantine_state(&key.id),
             (&key.id, &key.scope),
             self.store.quarantined_skills(),
+            unreadable_limits,
             self.last_seen,
         );
         Standing {
@@ -1982,11 +1973,6 @@ impl ExtensionsHost {
             }
         }
         Ok(published)
-    }
-
-    /// Where the engine's tool policy documents live in this data root.
-    pub(super) fn tool_policy_dir(&self) -> Option<PathBuf> {
-        self.roots.as_ref().map(|roots| roots.tool_policy.clone())
     }
 
     /// Installs (or updates) one package in a single transaction. The package is admitted first:
@@ -2726,51 +2712,13 @@ impl ExtensionsHost {
         project_existing_entries(&projected)
     }
 
-    /// Validates a converted foreign entry and its extracted secrets before tool-policy rules are
-    /// written, returning the tool-policy directory, prior tool filter, and idempotency status.
-    pub(super) fn prepare_foreign_install(
-        &mut self,
-        plugin: ConvertedPlugin,
-        secrets: &[ExtractedSecret],
-        scope: &LedgerScope,
-        content_fingerprint: Sha256Digest,
-        at: UtcTimestamp,
-    ) -> Result<PreparedForeignInstall, CustomizationError> {
-        self.observe(at);
-        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
-        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
-        let key = PackageKey { id: accepted.definition.id.clone(), scope: scope.install_scope() };
-        let (project, expected_scope) = match scope {
-            LedgerScope::Global => (None, ForeignScope::User),
-            LedgerScope::Project { project, .. } => (Some(project), ForeignScope::Project),
-        };
-        let previous_filter = self
-            .committed
-            .runtime(&key)
-            .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
-            .and_then(Value::as_str)
-            .and_then(SourceToolFilter::from_json_str);
-        let existing = self.existing_foreign_entries(project);
-        let already_committed = decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
-            == ForeignInstallDecision::AlreadyCommitted;
-        if !already_committed {
-            let _ = prepare_foreign_secrets(secrets).map_err(CustomizationError::Setting)?;
-        }
-        Ok(PreparedForeignInstall {
-            accepted,
-            tool_policy_dir: self.tool_policy_dir(),
-            previous_filter,
-            already_committed,
-        })
-    }
-
-    /// Installs (or updates) one validated foreign entry and its sealed credentials through the
-    /// single ordinary `install_with` transaction, preserving user-disabled state on update and
-    /// retrying any previously unpublished commit without duplicating it.
+    /// Installs (or updates) one converted foreign entry, its sealed credentials, and its package
+    /// tool limits (`FOREIGN_TOOL_FILTER_OPTION`) through the single ordinary `install_with`
+    /// transaction, preserving user-disabled state on update and retrying unpublished commits.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn install_foreign(
         &mut self,
-        accepted: AcceptedConversion,
+        plugin: ConvertedPlugin,
         secrets: &[ExtractedSecret],
         scope: LedgerScope,
         desired_state: DesiredState,
@@ -2780,18 +2728,19 @@ impl ExtensionsHost {
     ) -> Result<bool, CustomizationError> {
         self.observe(at);
         let published = self.flush_unpublished(at)?;
+        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = &accepted.definition;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let (project, expected_scope) = match &scope {
             LedgerScope::Global => (None, ForeignScope::User),
             LedgerScope::Project { project, .. } => (Some(project), ForeignScope::Project),
         };
-        let previous_filter = self
+        let had_stored_filter = self
             .committed
             .runtime(&key)
             .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
-            .and_then(Value::as_str)
-            .and_then(SourceToolFilter::from_json_str);
+            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
         let existing = self.existing_foreign_entries(project);
         if decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
             == ForeignInstallDecision::AlreadyCommitted
@@ -2810,8 +2759,8 @@ impl ExtensionsHost {
         }
         if let Some(filter_json) = tool_filter.canonical_json_opt() {
             options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!(filter_json).to_string());
-        } else if previous_filter.is_some() {
-            options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), String::from("null"));
+        } else if had_stored_filter {
+            options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!("").to_string());
         }
         let config =
             (!secret_map.is_empty() || !options.is_empty()).then_some(PackageConfig { options, secrets: secret_map });

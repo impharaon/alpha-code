@@ -81,6 +81,8 @@ pub struct ForeignRowView {
     pub selected: bool,
     /// True when the entry was switched off in its source tool.
     pub disabled_in_source: bool,
+    /// Tools declared in `allowed-tools` that an imported agent or command uses without asking.
+    pub allowed_tools: Vec<String>,
     /// Conflicts, unset `${NAME}` environment references, and unmapped field notices.
     pub notes: Vec<ChoiceLabel>,
     /// Failure message from the last import attempt on this row, if any.
@@ -166,6 +168,12 @@ fn row_node(props: &ViewProps, index: usize, row: &ForeignRowView) -> Node {
                 .size(TextSize::Caption)
                 .muted()
                 .into(),
+        );
+    }
+    if !row.allowed_tools.is_empty() {
+        let allowed = say.filled(Message::CustomizationForeignAllowedTools, &row.allowed_tools.join(", "));
+        below.push(
+            Text::new(format!("{key}:allowed"), allowed).size(TextSize::Caption).ink(Ink::Tone(Tone::Warning)).into(),
         );
     }
     if let ForeignRowStatus::Unimportable(reason) = &row.status {

@@ -2011,6 +2011,10 @@ messages! {
         zh: "保留原有项，新项以「{}」导入",
         en: "Existing item kept; will import as “{}”"
     }
+    CustomizationForeignAllowedTools = "customization.foreign.allowed-tools" {
+        zh: "免问运行工具：{}",
+        en: "Uses without asking: {}"
+    }
     CustomizationForeignConflictInstalled = "customization.foreign.conflict.installed" {
         zh: "已有同名项",
         en: "Already installed with this name"

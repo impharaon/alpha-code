@@ -747,6 +747,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let protected = ProtectedRoots::default();
     let stores = DecisionStores {
         policy: &composition.policy,
+        tools: None,
         replies: Some(&port),
         directory: &directory,
         protected: &protected,

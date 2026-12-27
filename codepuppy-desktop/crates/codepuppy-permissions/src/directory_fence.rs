@@ -3,8 +3,8 @@
 //! The card shows one directory or several, each with the `(device, inode)` it had at that moment; both
 //! are part of the fingerprint. At decision time the coordinator re-stats every requested path and
 //! refuses with [`DomainError::FingerprintMismatch`] when the canonical directory or its identity
-//! changed — before the fence, the policy or the engine is touched. Only then does it grant the fence
-//! for all of them at once, persist their folder rules (persistent scopes), record the decision and send
+//! changed — before the fence, the policy or the engine is touched. Only then does it record the decision,
+//! grant the fence for all of them at once, persist their folder rules (persistent scopes) and send
 //! one `once` reply. A directory is only ever opened as itself, never through a parent it shares with
 //! another one, and none is while any of them may not be.
 //! Protected locations ([`crate::protected`]) are refused whatever the scope; a folder that only holds
@@ -24,7 +24,7 @@ use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
     PolicyPartition, SavedAt,
 };
-use crate::{Admission, DecisionState, DomainError, PermissionsService, Ports, is_persistent};
+use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown. It may have to be made yet: then it is told
 /// by its path and by the folder it will be made in.
@@ -289,25 +289,6 @@ pub struct PendingFenceClose {
 impl PendingFenceClose {
     pub fn minimal(&self) -> &[CanonicalDirectory] {
         &self.minimal
-    }
-}
-
-/// Unsettled live-fence state for one pending directory-write request before its reply settles.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UnsettledFence {
-    /// `grant_fence_directories` succeeded (this request owns one hold on `0` in [`OpenedDirectories`]),
-    /// and either the request has not settled yet or rolling back that hold failed.
-    Held(Vec<CanonicalDirectory>),
-    /// `grant_fence_directories` was unconfirmed (zero confirmed holds, engine fence unconfirmed),
-    /// and rolling back the unconfirmed revision failed.
-    Unconfirmed(Vec<CanonicalDirectory>),
-}
-
-impl UnsettledFence {
-    pub fn directories(&self) -> &[CanonicalDirectory] {
-        match self {
-            Self::Held(directories) | Self::Unconfirmed(directories) => directories,
-        }
     }
 }
 
@@ -591,8 +572,8 @@ fn verify_identity(
 
 impl PermissionsService {
     /// Decides a directory-write request: replay, admission and the protected-location check,
-    /// then the identity re-stat, each of every target, then one fence grant, the folder rules, the
-    /// decision record and one `once` reply. A replay of an unconfirmed reply re-checks the identities
+    /// then the identity re-stat, each of every target, then the decision record, one fence grant, the
+    /// folder rules and one `once` reply. A replay of an unconfirmed reply re-checks the identities
     /// and only replies again.
     pub fn decide_directory_write(
         &mut self,
@@ -602,17 +583,18 @@ impl PermissionsService {
         directory: &dyn DirectoryApprovalPorts,
         clock: &dyn ClockPort,
     ) -> Result<ApprovalReceipt, DomainError> {
+        let DirectoryWriteDecision { request, scope, fence, .. } = *decision;
         let fingerprint = canonical_permission_fingerprint(decision.facts);
-        let candidate =
-            match self.admit(decision.request, decision.decision, &fingerprint, decision.scope, decision.fence)? {
-                Admission::Settled(receipt) => return Ok(receipt),
-                Admission::Fresh(candidate) => (candidate, false),
-                Admission::Reconciling(candidate) => (candidate, true),
-            };
+        let (candidate, is_again) = match self.admit(request, decision.decision, &fingerprint, scope, fence)? {
+            Admission::Settled(receipt) => return Ok(receipt),
+            Admission::Fresh(_) if self.is_over(request) => return Err(self.end(request, ports, Some(directory))),
+            Admission::Fresh(candidate) => (candidate, false),
+            Admission::Reconciling(candidate) => (candidate, true),
+        };
         let Some(shown) = decision.facts.target_identity.as_ref() else {
             return Err(DomainError::NotADirectoryTarget);
         };
-        if !self.snapshot.directory_writes.contains(decision.request) {
+        if !self.snapshot.directory_writes.contains(request) {
             // Asked as a generic request: the card never showed a directory to re-check.
             return Err(DomainError::NotADirectoryTarget);
         }
@@ -620,120 +602,57 @@ impl PermissionsService {
             return Err(DomainError::ProtectedTarget);
         }
         shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
-        let (candidate, replaying) = candidate;
-        if !replaying {
-            if let Some((prev_scope, prev_added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
-                && (!is_persistent(decision.scope) || &prev_scope != decision.scope)
-            {
-                if !prev_added.is_empty() {
-                    directory.rollback_folder_rules(&prev_added).map_err(|_| DomainError::SaveFailed)?;
-                }
-                self.snapshot.unsettled_folder_rules.remove(decision.request);
-            }
-            // Write-ahead: the decision is durable before the fence opens or rules are saved.
-            if ports
-                .record_decision_state(decision.request, &DecisionState::AwaitingReconciliation(candidate.clone()))
-                .is_err()
-            {
-                return Err(DomainError::SaveFailed);
-            }
-            let directories = shown.directories();
-            let already_held =
-                matches!(self.snapshot.open_unsettled_fences.get(decision.request), Some(UnsettledFence::Held(_)));
-            let to_grant: &[CanonicalDirectory] = if already_held { &[] } else { &directories };
-            match directory.grant_fence_directories(to_grant, decision.fence) {
-                Ok(()) => {
-                    self.snapshot
-                        .open_unsettled_fences
-                        .insert(decision.request.clone(), UnsettledFence::Held(directories.clone()));
-                }
-                Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
-                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
-                    return Err(DomainError::NoFence);
-                }
-                Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
-                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
-                    return Err(DomainError::FenceGrantFailed);
-                }
-                Err(MutationFailure::Ambiguous { .. }) => {
-                    // Close any unconfirmed fence opening before clearing the journal so a subsequent Deny
-                    // never leaves the folder writable.
-                    match directory.revoke_fence_directories(&directories, decision.fence) {
-                        Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
-                            self.snapshot.open_unsettled_fences.remove(decision.request);
-                            ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
-                        }
-                        Err(_) => {
-                            let state = if already_held {
-                                UnsettledFence::Held(directories)
-                            } else {
-                                UnsettledFence::Unconfirmed(directories)
-                            };
-                            self.snapshot.open_unsettled_fences.insert(decision.request.clone(), state);
-                        }
-                    }
-                    return Err(DomainError::FenceGrantUnconfirmed);
-                }
-            }
-            if is_persistent(decision.scope) {
-                let saved_at = SavedAt::from_utc(clock.now_utc());
-                let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
-                match directory.persist_folder_rules(decision.scope, &rules) {
-                    Ok(added) => {
-                        self.record_unsettled_folder_rules(decision.request, decision.scope.clone(), added);
-                    }
-                    Err(failure) => {
-                        if let PersistRulesFailure::Unconfirmed { added, .. } = failure {
-                            self.record_unsettled_folder_rules(decision.request, decision.scope.clone(), added);
-                        }
-                        // Close the opened folder in the live fence before clearing the decision record so the
-                        // answer that counts and the fence that stands remain the same.
-                        match directory.revoke_fence_directories(&directories, decision.fence) {
-                            Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
-                                self.snapshot.open_unsettled_fences.remove(decision.request);
-                                ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
-                            }
-                            Err(_) => {
-                                self.snapshot
-                                    .open_unsettled_fences
-                                    .insert(decision.request.clone(), UnsettledFence::Held(directories));
-                            }
-                        }
-                        return Err(DomainError::SaveFailed);
-                    }
-                }
+        if !is_again {
+            self.begin(request, &candidate, ports, Some(directory))?;
+            if let Err(error) = self.open_and_remember(decision, &shown.directories(), directory, clock) {
+                self.give_up(request, ports, Some(directory));
+                return Err(error);
             }
         }
-        let settled = self.reply_and_settle(decision.request, candidate, true, ports, clock);
-        if replaying && matches!(settled, Err(DomainError::UnknownRequest)) {
-            // Most likely the first reply arrived: the folder the user opened with it stays open.
-            self.withdraw(decision.request);
-            return settled;
-        }
-        if matches!(settled, Err(DomainError::ReplyRefused | DomainError::UnknownRequest)) {
-            if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
-                && (added.is_empty() || directory.rollback_folder_rules(&added).is_ok())
-            {
-                self.snapshot.unsettled_folder_rules.remove(decision.request);
-            }
-            if let Some(UnsettledFence::Held(opened)) =
-                self.snapshot.open_unsettled_fences.get(decision.request).cloned()
-                && matches!(
-                    directory.revoke_fence_directories(&opened, decision.fence),
-                    Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence })
-                )
-            {
-                self.snapshot.open_unsettled_fences.remove(decision.request);
-            }
-        }
-        match settled {
-            Err(DomainError::UnknownRequest) => Err(self.found_nobody(decision.request)),
-            settled => settled,
-        }
+        self.reply_and_settle(request, candidate, ports, Some(directory), clock)
     }
 
-    /// Rejects a directory-write request, closing any unsettled fence directories opened by an earlier
-    /// failed persistent grant before recording or sending the rejection.
+    /// Opens `directories` in the fence, and remembers them when the answer is for good. What of it was done is on the
+    /// record of the request, also when the rest failed.
+    fn open_and_remember(
+        &mut self,
+        decision: &DirectoryWriteDecision<'_>,
+        directories: &[CanonicalDirectory],
+        directory: &dyn DirectoryApprovalPorts,
+        clock: &dyn ClockPort,
+    ) -> Result<(), DomainError> {
+        let DirectoryWriteDecision { request, scope, fence, .. } = *decision;
+        let change = self.change_for(request, scope);
+        let is_held = change.opened.as_ref().is_some_and(|(held, _)| !held.is_empty());
+        match directory.grant_fence_directories(if is_held { &[] } else { directories }, fence) {
+            Ok(()) => change.opened = Some((directories.to_vec(), fence.clone())),
+            Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => return Err(DomainError::NoFence),
+            Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
+                return Err(DomainError::FenceGrantFailed);
+            }
+            Err(MutationFailure::Ambiguous { .. }) => {
+                change.opened.get_or_insert((Vec::new(), fence.clone()));
+                return Err(DomainError::FenceGrantUnconfirmed);
+            }
+        }
+        if !is_persistent(scope) {
+            return Ok(());
+        }
+        let saved_at = SavedAt::from_utc(clock.now_utc());
+        let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
+        match directory.persist_folder_rules(scope, &rules) {
+            Ok(added) => change.folder_rules.merge(added),
+            Err(failure) => {
+                if let PersistRulesFailure::Unconfirmed { added, .. } = failure {
+                    change.folder_rules.merge(added);
+                }
+                return Err(DomainError::SaveFailed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects a directory-write request. What an earlier answer to it opened is closed before the engine hears of it.
     pub fn reject_directory_write(
         &mut self,
         request: &ApprovalRequestId,
@@ -741,32 +660,7 @@ impl PermissionsService {
         ports: &dyn Ports,
         directory: &dyn DirectoryApprovalPorts,
     ) -> Result<(), DomainError> {
-        if !fence.admits(&self.fence) {
-            return Err(DomainError::StaleFence);
-        }
-        if self.snapshot.awaiting.contains_key(request) {
-            return Err(DomainError::DecisionPendingReconciliation);
-        }
-        if let Some(unsettled) = self.snapshot.open_unsettled_fences.get(request).cloned() {
-            match directory.revoke_fence_directories(unsettled.directories(), fence) {
-                Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
-                    self.snapshot.open_unsettled_fences.remove(request);
-                }
-                Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
-                    return Err(DomainError::FenceGrantFailed);
-                }
-                Err(MutationFailure::Ambiguous { .. }) => {
-                    return Err(DomainError::FenceGrantUnconfirmed);
-                }
-            }
-        }
-        if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
-            if !added.is_empty() {
-                directory.rollback_folder_rules(&added).map_err(|_| DomainError::SaveFailed)?;
-            }
-            self.snapshot.unsettled_folder_rules.remove(request);
-        }
-        self.reject(request, fence, ports)
+        self.reject(request, fence, ports, Some(directory))
     }
 }
 

@@ -267,7 +267,7 @@ pub struct LastModel {
 }
 
 /// The model the user picked for one draft or session, with the reasoning variant asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelPick {
     pub model: ModelKey,
     pub variant: Option<ReasoningVariantId>,
@@ -320,7 +320,7 @@ pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
     /// What was written on lines of the changes and goes along with the next message, by the draft of that.
     comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
-    /// What was typed in each chat and is not sent, as it outlives the application.
+    /// Every draft and every message on its way, as they outlive the application ([`SessionService::keep_drafts`]).
     pub unsent: UnsentTexts,
     /// The drafts whose place the text of an old message took.
     aside: BTreeMap<DraftKey, unsent::Aside>,

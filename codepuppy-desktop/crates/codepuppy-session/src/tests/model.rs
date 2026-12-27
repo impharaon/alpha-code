@@ -1,8 +1,6 @@
 //! The model of a chat: a pick is for the draft or the session it was made in, a session goes on with the
 //! model of its last message, and a new chat that becomes a session takes along all it had.
 
-use std::collections::BTreeSet;
-
 use codepuppy_contracts::entities::{EngineGeneration, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::{PermissionTier, READONLY_AGENT};
@@ -274,13 +272,9 @@ fn a_message_that_waits_is_given_its_model_and_leaves_the_next_draft_alone() {
 
 /// What is not sent after all is a draft again and nothing written since is lost over it.
 #[test]
-fn a_message_that_comes_back_is_in_the_draft_before_what_was_written_since() {
+fn a_message_that_comes_back_leaves_what_was_written_since_alone() {
     let file = |name: &str| AttachmentRef { mime: String::new(), url: format!("file:///{name}"), filename: None };
-    for (since, left) in [
-        ("", "as pressed"),
-        ("as pressed", "as pressed\n\nas pressed"),
-        ("something else", "as pressed\n\nsomething else"),
-    ] {
+    for since in ["", "as pressed", "something else"] {
         let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
         let new = key(1, None);
         let put = |sessions: &mut SessionService, text: &str, attachments: Vec<AttachmentRef>| {
@@ -291,9 +285,14 @@ fn a_message_that_comes_back_is_in_the_draft_before_what_was_written_since() {
         let waits = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
         put(&mut sessions, since, vec![file("b")]);
         sessions.give_back(waits);
-        let draft = &sessions.snapshot().drafts[&new];
-        assert_eq!(draft.text, left);
-        let files: BTreeSet<_> = draft.attachments.iter().map(|kept| kept.url.as_str()).collect();
-        assert_eq!(files, ["file:///a", "file:///b"].into());
+        let there = |sessions: &SessionService| {
+            let draft = &sessions.snapshot().drafts[&new];
+            (draft.text.clone(), draft.attachments.clone())
+        };
+        assert_eq!(there(&sessions), (since.to_owned(), vec![file("b")]));
+        // There is room for it now.
+        put(&mut sessions, "", Vec::new());
+        sessions.keep_drafts();
+        assert_eq!(there(&sessions), (String::from("as pressed"), vec![file("a")]));
     }
 }

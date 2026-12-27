@@ -82,8 +82,40 @@ fn what_is_typed_after_the_press_is_the_next_message() {
     }
 }
 
+/// A message that comes back into a new chat whose window is closed is in the next new chat, and in none that another
+/// window has already: that one does not begin with it, and nobody looks for it there.
 #[test]
-fn what_does_not_arrive_is_in_the_composer_before_what_was_typed_since() {
+fn what_comes_back_into_a_closed_new_chat_is_in_the_next_one() {
+    let ids = SequentialIdMint::default();
+    let (mut sessions, chat, other) = (SessionService::new(), key(1, None), key(2, None));
+    sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+    types(&mut sessions, &chat, "said");
+    let sent = press(&mut sessions, &chat, &ids);
+    let message = sent.submission().message_id.clone();
+    sessions.begin_prompt_submission(sent);
+    sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
+    let unknown = PromptReceipt::from(ambiguous(AmbiguousCause::Transport));
+    let unknown = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..unknown };
+    sessions.settle_prompt_submission(&message, unknown).unwrap();
+    sessions.keep_drafts();
+    assert_eq!(shown(&sessions, &other), "");
+    assert_eq!(sessions.snapshot().submissions[&message].key, chat, "it is given up with its window");
+    let next = key(3, None);
+    sessions.apply(Command::ChatShown { key: next.clone() }).unwrap();
+    assert_eq!((shown(&sessions, &other), shown(&sessions, &next)), (String::new(), String::from("said")));
+    assert_eq!(sessions.snapshot().submissions[&message].key, next);
+}
+
+/// The user takes everything out of the composer of `key`, which is looked after as the host does it.
+fn empties(sessions: &mut SessionService, key: &DraftKey) {
+    says(sessions, key, "");
+    sessions.apply(Command::SetDraftAttachments { key: key.clone(), attachments: Vec::new() }).unwrap();
+    sessions.keep_drafts();
+}
+
+/// What was typed since stays as it is. The message is beside it, whole, and in the composer once that is empty.
+#[test]
+fn what_does_not_arrive_waits_beside_what_was_typed_since() {
     let ids = SequentialIdMint::default();
     let refused = || Some(PromptReceipt::from(definite(DefiniteSendError::Conflict)));
     let unknown = || {
@@ -103,15 +135,19 @@ fn what_does_not_arrive_is_in_the_composer_before_what_was_typed_since() {
             Some(receipt) => drop(sessions.settle_prompt_submission(&message, receipt).unwrap()),
             None => sessions.prompt_not_sent(&message),
         }
-        assert_eq!(shown(&sessions, &chat), "said\n\nnext");
-        assert_eq!(files(&sessions, &chat), ["file:///a", "file:///b"]);
+        sessions.keep_drafts();
+        assert_eq!((shown(&sessions, &chat).as_str(), files(&sessions, &chat)), ("next", vec!["file:///b".into()]));
+        empties(&mut sessions, &chat);
+        assert_eq!((shown(&sessions, &chat).as_str(), files(&sessions, &chat)), ("said", vec!["file:///a".into()]));
     }
     let (mut sessions, chat) = (SessionService::new(), key(1, None));
     types(&mut sessions, &chat, "said");
     let sent = press(&mut sessions, &chat, &ids);
     types(&mut sessions, &chat, "next");
     sessions.give_back(sent);
-    assert_eq!(shown(&sessions, &chat), "said\n\nnext", "no engine came up for it");
+    assert_eq!(shown(&sessions, &chat), "next", "no engine came up for it");
+    empties(&mut sessions, &chat);
+    assert_eq!(shown(&sessions, &chat), "said");
 }
 
 /// The chat shows what left the composer until the engine reports it: one that is not handed over yet waits, and so
@@ -225,8 +261,8 @@ fn a_draft_is_written_by_adding_taking_away_and_replacing() {
     assert!(!sessions.snapshot().drafts.contains_key(&chat), "nothing is written there");
 }
 
-/// Two messages are on their way, and neither arrives. They are in the order they were said in, whichever is known
-/// first.
+/// Two messages are on their way, and neither arrives. They come back one by one in the order they were said in,
+/// whichever is known first.
 #[test]
 fn what_comes_back_is_in_the_order_it_was_said() {
     for order in [[0, 1], [1, 0]] {
@@ -248,7 +284,10 @@ fn what_comes_back_is_in_the_order_it_was_said() {
             let conflict = definite(DefiniteSendError::Conflict).into();
             sessions.settle_prompt_submission(&sent[refused], conflict).unwrap();
         }
-        assert_eq!((shown(&sessions, &chat).as_str(), on_its_way(&sessions).len()), ("one\n\ntwo\n\nthree", 0));
+        for left in ["three", "one", "two", ""] {
+            assert_eq!((shown(&sessions, &chat).as_str(), on_its_way(&sessions).len()), (left, 0));
+            empties(&mut sessions, &chat);
+        }
     }
 }
 
@@ -281,7 +320,8 @@ impl PromptReconcilePort for Keeping {
     }
 }
 
-/// "one" with a file went out and nobody heard what became of it, while "two" with another was written.
+/// "one" with a file went out and nobody heard what became of it. It is in the composer again, and "two" with another
+/// was written behind it.
 fn unclear(arrives: bool) -> (SessionService, Keeping, SequentialIdMint, MessageId) {
     let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
     let engine = Keeping { is_deaf: (!arrives).into(), is_mute: true.into(), ..Keeping::default() };
@@ -290,11 +330,11 @@ fn unclear(arrives: bool) -> (SessionService, Keeping, SequentialIdMint, Message
     let sent = press(&mut sessions, &chat, &ids);
     let submission = sent.submission().clone();
     sessions.begin_prompt_submission(sent);
-    types(&mut sessions, &chat, "two");
-    attach(&mut sessions, &chat, "b");
     let receipt = crate::service::send_prepared(&engine, &submission, None);
     let outcome = sessions.settle_prompt_submission(&submission.message_id, receipt).unwrap();
     assert!(matches!(outcome, SubmitOutcome::Unconfirmed { .. }), "{outcome:?}");
+    types(&mut sessions, &chat, "\n\ntwo");
+    attach(&mut sessions, &chat, "b");
     assert_eq!(shown(&sessions, &chat), "one\n\ntwo");
     (*engine.is_deaf.lock().unwrap(), *engine.is_mute.lock().unwrap()) = (false, false);
     (sessions, engine, ids, submission.message_id)
@@ -414,7 +454,7 @@ fn a_late_answer_takes_only_what_came_back() {
 #[test]
 fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
     let (chat, other) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
-    for (is_closed, here, there) in [(false, "said", "mine"), (true, "", "said\n\nmine")] {
+    for is_closed in [false, true] {
         let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
         types(&mut sessions, &chat, "said");
         let sent = press(&mut sessions, &chat, &ids);
@@ -424,7 +464,10 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
             sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
         }
         sessions.give_back(sent);
-        assert_eq!((shown(&sessions, &chat).as_str(), shown(&sessions, &other).as_str()), (here, there));
+        let here = if is_closed { "" } else { "said" };
+        assert_eq!((shown(&sessions, &chat).as_str(), shown(&sessions, &other).as_str()), (here, "mine"));
+        empties(&mut sessions, &other);
+        assert_eq!(shown(&sessions, &other), if is_closed { "said" } else { "" });
     }
     // Nowhere else is it open: it is the unsent text of its chat.
     let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());

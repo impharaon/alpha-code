@@ -169,6 +169,37 @@ fn a_message_that_did_not_go_out_is_a_text_that_was_not_sent() {
     quit(host, vec![rt]);
 }
 
+/// Full access was chosen for what is written, and taken back before it was sent, without another word. After a
+/// restart it is sent as it was left.
+#[test]
+fn access_that_was_taken_back_stays_taken_back_after_a_restart() {
+    let world = World::new("chat-drafts-access");
+    let kept = kept_texts(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "the first message");
+    choose_tier(&mut rt, PermissionTier::FullUnsandboxed);
+    fill(&mut rt, COMPOSER, "tidy up");
+    until(&mut rt, "the text on the disk", |rt| {
+        std::fs::read_to_string(&kept).is_ok_and(|kept| kept.contains("tidy up"))
+            && host_of(rt).pending_background_jobs() == 0
+    });
+    choose_tier(&mut rt, PermissionTier::ReadOnly);
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    let shown = (value(&rt, COMPOSER), tier(&rt));
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message", |_| world.engine.prompts_of("tidy up") == 1);
+    let went = world.engine.state().chats[&session].agent.as_str().map(str::to_owned);
+    let read_only = PermissionTier::ReadOnly;
+    assert_eq!((shown.0.as_str(), shown.1, went.as_deref()), ("tidy up", Some(read_only), read_only.agent_name()));
+    quit(host, vec![rt]);
+}
+
 /// A text the disk did not take is not taken for kept: it is written once the disk takes it, without another key.
 /// The end of the application does not wait for a disk that takes nothing.
 #[test]
@@ -786,7 +817,7 @@ fn a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed()
 }
 
 /// What is written while a command is at work waits for it, and goes out behind it by itself. The stop of the
-/// command takes it back.
+/// command takes it back, and the command as well.
 #[test]
 fn a_message_behind_a_command_goes_out_after_it() {
     let world = World::new("chat-commands-behind");
@@ -812,7 +843,11 @@ fn a_message_behind_a_command_goes_out_after_it() {
     follow(&mut rt, "per_stopped");
     press(&mut rt, STOP);
     until(&mut rt, "the end of the command", |rt| node(rt, STOP).is_none());
-    assert_eq!((node(&rt, HELD).is_none(), value(&rt, COMPOSER).contains("and tell me")), (true, true));
+    // Neither of the two went out: one is in the composer, and once that is empty the other one.
+    assert_eq!((node(&rt, HELD).is_none(), value(&rt, COMPOSER).as_str()), (true, "and tell me"));
+    press(&mut rt, COMPOSER);
+    "and tell me".chars().for_each(|_| key(&mut rt, Key::Backspace, Mods::NONE));
+    until(&mut rt, "the command in the composer", |rt| value(rt, COMPOSER) == "/deploy to staging");
     empty(&mut rt, COMPOSER);
     until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
 

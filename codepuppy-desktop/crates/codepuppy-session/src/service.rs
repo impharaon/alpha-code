@@ -362,25 +362,18 @@ impl SessionService {
             Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.agent = agent),
             Command::PickOffer { key, picked } => self.offer_picked(key, picked),
             Command::SelectTier { key, tier } => {
-                self.snapshot.chosen_tiers.insert(key, tier);
+                self.snapshot.chosen_tiers.insert(key.clone(), tier);
+                self.keep_draft(&key);
             }
             Command::PickModel { key, pick } => {
-                self.snapshot.picked_models.insert(key, pick);
+                self.snapshot.picked_models.insert(key.clone(), pick);
+                self.keep_draft(&key);
             }
             Command::WindowClosed { window } => self.window_closed(window),
             Command::UnsentRead { texts } => self.unsent_read(texts),
             Command::ChatShown { key } => {
-                if let Some((text, aside)) = self.snapshot.unsent_for(&key, &mut self.shown) {
-                    self.apply_restored_unsent(&key, text);
-                    if let Some(aside) = aside {
-                        self.snapshot.aside.insert(key.clone(), aside);
-                    }
-                    let session = key.session.clone();
-                    // It is the text that was typed there, and no newer one.
-                    self.typed.given(key.clone());
-                    session.iter().for_each(|session| self.settle_undone(session));
-                }
-                self.restore_closed_chat_draft(&key);
+                self.chat_shown(&key);
+                key.session.iter().for_each(|session| self.settle_undone(session));
             }
             Command::NewChatMoved { from, to } => self.move_new_chat(&from, &to),
             Command::CheckpointAnswered { session, result } => self.checkpoint_answered(&session, result),
@@ -1180,16 +1173,22 @@ impl SessionService {
         if self.snapshot.drafts.get(to).is_none_or(Draft::is_blank) {
             // The files of a message that was sent from there go along as well.
             self.snapshot.media.rebind(from, to);
-            self.typed.moved(from, to);
+            self.typed.moved(from, to, &mut self.snapshot.unsent);
             if let Some(back) = self.back.remove(from) {
                 self.back.insert(to.clone(), back);
             }
             if let Some(draft) = self.snapshot.drafts.remove(from) {
                 self.snapshot.drafts.insert(to.clone(), draft);
             }
+            if let Some(comments) = self.snapshot.comments.remove(from) {
+                self.snapshot.change_comments(to, |now| drop(now.splice(..0, comments)));
+            }
+            if let Some(aside) = self.snapshot.aside.remove(from) {
+                self.snapshot.aside.entry(to.clone()).or_insert(aside);
+            }
         }
-        self.snapshot.keep_unsent(from, &mut self.typed);
-        self.snapshot.keep_unsent(to, &mut self.typed);
+        self.keep_draft(from);
+        self.keep_draft(to);
     }
 
     /// Builds the `Compact` control for the chat of `key` in `directory` using the tier currently shown to
@@ -1366,7 +1365,7 @@ impl SessionService {
             (draft.text, draft.attachments, draft.mentions, draft.revisions) = (text, attachments, mentions, revisions);
         });
         // Also when the message says what was there.
-        self.snapshot.keep_unsent(&key, &mut self.typed);
+        self.keep_draft(&key);
     }
 
     /// Sends a waiting `Revert` wish once more after the engine reported the turn of `session` ended.
@@ -1530,6 +1529,7 @@ impl SessionService {
                 now.splice(..0, back);
             });
         }
+        self.keep_draft(key);
     }
 
     /// The user took an edit back and nobody heard what became of it: the chat `session` says it.
@@ -1545,7 +1545,7 @@ impl SessionService {
     /// are behind those it had and its files beside them, with their transcripts under way. What was picked
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, since: SessionService) {
-        let SessionService { snapshot: since, effects, started, closed, .. } = since;
+        let SessionService { snapshot: since, effects, started, closed, typed, .. } = since;
         self.snapshot.aside.extend(since.aside);
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
@@ -1578,7 +1578,10 @@ impl SessionService {
         self.snapshot.viewports.extend(since.viewports);
         self.snapshot.chats_used_since(since.chats);
         self.started.extend(started);
+        self.drafts_join(&since.unsent, &typed);
         closed.into_iter().for_each(|window| self.window_closed(window));
+        self.composers(|_| true).iter().for_each(|key| self.keep_draft(key));
+        self.keep_drafts();
     }
 
     fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {
@@ -1594,8 +1597,8 @@ impl SessionService {
             let text = self.snapshot.drafts.get(&key).map(|draft| draft.text.clone()).unwrap_or_default();
             self.text_changed(&key, &text);
             self.typed.typed(&key);
-            self.snapshot.keep_unsent(&key, &mut self.typed);
         }
+        self.keep_draft(&key);
         self.release_attachments(&key);
     }
 
@@ -1648,13 +1651,14 @@ impl SessionService {
             draft.revisions.insert(url.to_owned(), digest);
             media
         };
+        self.keep_draft(key);
         if let Some(kind) = media {
             let effects = self.snapshot.media.attach(key, url, kind, digest);
             self.effects.extend(effects.into_iter().map(SessionEffect::Prefetch));
         }
     }
 
-    /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in the one put aside, nor in a
+    /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in one put aside, nor in a
     /// message that did not arrive yet.
     pub(crate) fn release_attachments(&mut self, key: &DraftKey) {
         let kept: BTreeSet<String> = self
@@ -1664,6 +1668,7 @@ impl SessionService {
             .into_iter()
             .chain(self.snapshot.aside.get(key).map(|aside| &aside.draft))
             .chain(self.snapshot.sent_from(key))
+            .chain(self.snapshot.unsent.waiting_for(key))
             .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
             .collect();
         let cancelled = self.snapshot.media.release(key, &kept);

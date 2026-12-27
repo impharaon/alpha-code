@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::steps::{ClearedDomains, ClearedRoot, Running, Shown, run_quiesce, run_wipe};
 use super::{
@@ -68,12 +68,18 @@ impl HostCore {
         Ok(())
     }
 
-    fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
+    /// Clears `level` as the user of `window` pressed for it at `pressed`.
+    pub(super) fn press_clear(
+        &mut self,
+        window: WindowId,
+        level: ClearLevel,
+        pressed: Instant,
+    ) -> Result<(), HostError> {
         self.kernel.lanes.engine.has_room()?;
         if ClearWriterKind::Download.applies_to(level) {
             self.runtimes.stop();
         }
-        let (running, now) = (self.running(level), (self.kernel.clock.monotonic(), Instant::now()));
+        let (running, now) = (self.running(level), (self.kernel.clock.monotonic(), pressed));
         let step = self.data_clear.clear.press(window, level, running, now)?;
         self.take_back_sends(|_| true);
         self.kernel.redraw();
@@ -102,7 +108,6 @@ impl HostCore {
 
     fn clear_may_be_over(&mut self) {
         if !self.data_clear.is_running() {
-            self.data_clear.direct = None;
             self.models_known();
             self.register_when_due();
         }
@@ -294,78 +299,10 @@ impl DesktopHost {
     pub fn clear_as_asked(&self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         core.own::<ClearScope>().clear_nothing(window)?;
-        core.press_clear(window, level)
+        core.press_clear(window, level, Instant::now())
     }
 
     pub fn clear_phase(&self) -> ClearPhase {
         self.core.borrow().data_clear.clear.phase().clone()
-    }
-
-    pub fn begin_clear(&self, level: ClearLevel, deadline_ms: u64) -> Result<ClearGeneration, HostError> {
-        let until = Instant::now() + Duration::from_millis(deadline_ms);
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let now = core.kernel.clock.monotonic();
-        let generation = core.data_clear.clear.begin_direct(level, now, deadline_ms, until)?;
-        let running = core.running(level);
-        // Whoever began it reports the engine.
-        let beside = ClearWriterKind::ended_by(level)
-            .filter(|kind| matches!(kind, ClearWriterKind::Download | ClearWriterKind::Shell));
-        let writing: BTreeSet<_> = beside.filter(|kind| !running.ends(*kind, until)).collect();
-        let held_up = if !writing.is_empty() {
-            Some((ClearSubsystem::BackgroundWriters, writing))
-        } else if !running.has_answered(until) {
-            Some((ClearSubsystem::EngineSidecars, BTreeSet::from([ClearWriterKind::Engine])))
-        } else {
-            None
-        };
-        let now = core.kernel.clock.monotonic();
-        core.kernel.redraw();
-        if let Some((subsystem, writing)) = held_up {
-            core.data_clear.clear.report_direct(generation, subsystem, false, now)?;
-            return Err(HostError::ClearNotStopped(writing));
-        }
-        core.data_clear.direct = Some(Arc::new(running));
-        core.finish_settings();
-        core.stop_calls();
-        core.finish_all();
-        let now = core.kernel.clock.monotonic();
-        let reported = core.data_clear.clear.report_direct(generation, ClearSubsystem::BackgroundWriters, true, now);
-        core.data_clear.answer_again();
-        reported?;
-        Ok(generation)
-    }
-
-    pub fn report_clear(
-        &self,
-        generation: ClearGeneration,
-        subsystem: ClearSubsystem,
-        drained: bool,
-    ) -> Result<ClearPhase, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let now = core.kernel.clock.monotonic();
-        let reported = core.data_clear.clear.report_direct(generation, subsystem, drained, now)?;
-        core.data_clear.answer_again();
-        core.kernel.redraw();
-        Ok(reported)
-    }
-
-    pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let running = core.data_clear.direct.clone().ok_or(ClearError::WrongPhase)?;
-        let (now, mut effects) = ((core.kernel.clock.monotonic(), Instant::now()), Vec::new());
-        let begun = core.data_clear.clear.wipe_direct(generation, running, now, &mut effects);
-        core.data_clear.answer_again();
-        begun?;
-        if core.data_clear.running_level() == Some(ClearLevel::Data) {
-            core.finish_settings();
-            core.stop_calls();
-            core.finish_all();
-        }
-        core.do_for_clear(effects);
-        core.clear_may_be_over();
-        Ok(core.data_clear.clear.phase().clone())
     }
 }

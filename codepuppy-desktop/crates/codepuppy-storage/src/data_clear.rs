@@ -1,6 +1,6 @@
 //! Unified state and scoped writer gate for one-click data and credentials clear.
 //!
-//! [`DataClearState`] holds a clear from the user's press (or programmatic `begin_direct`) until a
+//! [`DataClearState`] holds a clear from the user's press until a
 //! settings window has shown its outcome: the clear's [`ClearLevel`] scope, the [`ClearGate`] where
 //! every background writer registers its [`ClearWriterKind`] and scope, one deadline for stopping
 //! them, the [`ClearPart`]s not yet confirmed gone across retry passes, and any unshown
@@ -292,10 +292,10 @@ pub enum ClearFailure<Err> {
     Other(Err),
 }
 
-/// Ticket identifying one clear attempt; no window pressed for one that was begun directly.
+/// Ticket identifying one clear attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClearTicket {
-    pub window: Option<WindowId>,
+    pub window: WindowId,
     pub generation: ClearGeneration,
 }
 
@@ -441,7 +441,6 @@ pub struct DataClearState<R, D, Err> {
     coordinator: DataClearCoordinator,
     gate: Arc<ClearGate>,
     active: Option<ActiveClear<R, Err>>,
-    direct_until: Option<Instant>,
     unshown: Option<ClearFailure<Err>>,
     _phantom: std::marker::PhantomData<D>,
 }
@@ -458,7 +457,6 @@ impl<R, D, Err> DataClearState<R, D, Err> {
             coordinator: DataClearCoordinator::default(),
             gate: ClearGate::new(),
             active: None,
-            direct_until: None,
             unshown: None,
             _phantom: std::marker::PhantomData,
         }
@@ -491,64 +489,8 @@ impl<R, D, Err> DataClearState<R, D, Err> {
 
     fn sync_gate_end(&mut self) {
         if !self.is_running() {
-            self.direct_until = None;
             self.gate.end_scope();
         }
-    }
-
-    pub fn begin_direct(
-        &mut self,
-        level: ClearLevel,
-        now: MonotonicInstant,
-        deadline_ms: u64,
-        until: Instant,
-    ) -> Result<ClearGeneration, ClearError> {
-        let generation = self.coordinator.begin(level, now, deadline_ms)?;
-        self.gate.begin_scope(level);
-        self.direct_until = Some(until);
-        self.unshown = None;
-        Ok(generation)
-    }
-
-    pub fn report_direct(
-        &mut self,
-        generation: ClearGeneration,
-        subsystem: ClearSubsystem,
-        drained: bool,
-        now: MonotonicInstant,
-    ) -> Result<ClearPhase, ClearError> {
-        let reported = if drained {
-            self.coordinator.report_drained(generation, subsystem, now)
-        } else {
-            self.coordinator.report_failed(generation, subsystem)
-        }
-        .cloned();
-        self.sync_gate_end();
-        reported
-    }
-
-    /// Goes on with the clear [`Self::begin_direct`] began, once every subsystem has reported: its one pass is
-    /// carried out where this is called and settled like that of a pressed clear.
-    pub fn wipe_direct(
-        &mut self,
-        generation: ClearGeneration,
-        running: Arc<R>,
-        (now, at): (MonotonicInstant, Instant),
-        effects: &mut Vec<ClearEffect<R, D>>,
-    ) -> Result<(), ClearError> {
-        self.coordinator.check_deadline(now);
-        let authorized = self.coordinator.authorize_wipe(generation);
-        let until = self.direct_until.unwrap_or(at);
-        self.sync_gate_end();
-        let leave = authorized?;
-        let ticket = ClearTicket { window: None, generation };
-        let mut active = ActiveClear::begin(ticket, leave.level(), until, running);
-        active.is_here = true;
-        let (leaves, step) = active.first_wipe(leave);
-        effects.extend(leaves);
-        effects.push(ClearEffect::WipeHere(step));
-        self.active = Some(active);
-        Ok(())
     }
 
     fn finish(&mut self, held: &HeldWipe, done: Result<(), ClearAbortReason>) -> bool {
@@ -572,7 +514,7 @@ impl<R, D, Err> DataClearState<R, D, Err> {
 
     fn tell(&mut self, ticket: ClearTicket, failure: ClearFailure<Err>, effects: &mut Vec<ClearEffect<R, D>>) {
         self.unshown = Some(failure);
-        effects.push(ClearEffect::DeliverOutcome { asked_window: ticket.window });
+        effects.push(ClearEffect::DeliverOutcome { asked_window: Some(ticket.window) });
     }
 
     /// Starts the clear of `level` pressed in `window`. Closes scoped admission immediately.
@@ -587,7 +529,7 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         let generation = self.coordinator.begin(level, now, within)?;
         self.gate.begin_scope(level);
         self.unshown = None;
-        let ticket = ClearTicket { window: Some(window), generation };
+        let ticket = ClearTicket { window, generation };
         let active = self.active.insert(ActiveClear::begin(ticket, level, at + CLEAR_WITHIN, Arc::new(running)));
         Ok(ClearEffect::Quiesce(active.quiesce(Duration::ZERO)))
     }

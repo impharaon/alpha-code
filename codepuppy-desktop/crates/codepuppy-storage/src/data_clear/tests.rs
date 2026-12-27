@@ -399,36 +399,6 @@ fn a_retry_wipe_that_cannot_begin_keeps_earlier_stayed_parts() {
     assert_eq!(clearing.take_told(&effects), Some(expected), "earlier stayed wakes must not be lost");
 }
 
-/// A clear that is begun without a press ends like a pressed one: one pass, and what stays is named.
-#[test]
-fn a_clear_begun_directly_is_wiped_where_it_is_asked_for() {
-    let mut clearing = Clearing::new();
-    let (now, at) = (clearing.around.now, clearing.around.at);
-    let until = at + Duration::from_millis(150);
-    let generation = clearing.clear.begin_direct(ClearLevel::Data, now, 150, until).unwrap();
-    let mut effects = Vec::new();
-    let too_early = clearing.clear.wipe_direct(generation, Arc::default(), (now, at), &mut effects);
-    assert_eq!((too_early, effects.len()), (Err(ClearError::WrongPhase), 0));
-    for subsystem in ClearSubsystem::ALL {
-        clearing.clear.report_direct(generation, subsystem, true, now).unwrap();
-    }
-    clearing.clear.wipe_direct(generation, Arc::default(), (now, at), &mut effects).unwrap();
-    let [ClearEffect::Leave { again: false }, ClearEffect::WipeHere(step)] = &effects[..] else {
-        panic!("the windows leave first")
-    };
-    assert_eq!((step.pass.until(), step.pass.level()), (until, ClearLevel::Data));
-    let ticket = step.ticket;
-    clearing.around.host_unstopped.insert(ClearWriterKind::Storage);
-    let wallet = ClearLeftBehind { wallet: true, ..ClearLeftBehind::default() };
-    let effects = clearing.settle(ticket, passed(wallet));
-    assert!(matches!(
-        &effects[..],
-        [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { asked_window: None }]
-    ));
-    assert_eq!(clearing.clear.take_unshown(), Some(ClearFailure::Stayed(wallet)));
-    assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
-}
-
 #[test]
 fn a_clear_ends_the_writers_of_its_level_and_the_log_last() {
     let of = |level| ClearWriterKind::ended_by(level).collect::<Vec<_>>();

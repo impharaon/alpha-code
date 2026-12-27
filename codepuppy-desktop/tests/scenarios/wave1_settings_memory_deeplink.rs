@@ -23,15 +23,13 @@ use std::sync::Arc;
 use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_desktop::{Composition, DesktopHost, HostError, LinkOutcome, Surface};
+use codepuppy_desktop::{Composition, DesktopHost, LinkOutcome, Surface};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{CapabilityEdit, CapabilityEditError, CapabilityKey};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Ime, Key, Mods};
 use codepuppy_ui::{ChoiceLabel, Locale, Node};
-use codepuppy_workspace::{
-    ClearAbortReason, ClearError, ClearLevel, ClearPhase, ClearSubsystem, InterfaceLanguage, MemoryScope,
-};
+use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase, InterfaceLanguage, MemoryScope};
 use feature_conversation::COMPOSER;
 use feature_models::DRAFT_KEY;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
@@ -301,11 +299,10 @@ fn a_credentials_clear_wipes_only_after_every_writer_drained() {
     assert!(auth.exists());
     let signed_in_epoch = host.account_snapshot().unwrap().epoch;
 
-    // An engine that never reports holds the wipe; past the deadline the clear aborts.
-    let first = host.begin_clear(ClearLevel::Credentials, 5_000).unwrap();
-    assert!(matches!(host.complete_clear(first), Err(HostError::Clear(ClearError::WrongPhase))));
-    clock.advance_millis(6_000);
-    assert!(matches!(host.complete_clear(first), Err(HostError::Clear(_))));
+    // What it waits for is only heard of past the deadline: the clear aborts.
+    host.clear_as_asked(settings_id, ClearLevel::Credentials).unwrap();
+    clock.advance_millis(30_000);
+    host.flush_background();
     assert!(
         matches!(host.clear_phase(), ClearPhase::Aborted { reason: ClearAbortReason::QuiesceTimedOut { .. }, .. }),
         "{:?}",
@@ -316,22 +313,15 @@ fn a_credentials_clear_wipes_only_after_every_writer_drained() {
     // A settings edit queued before the clear lands before the writers count as drained.
     press_only(&mut settings_rt, "settings/tab-appearance");
     host.settings_action(settings_id, SettingsAction::SetFontSize(18)).unwrap();
-    let second = host.begin_clear(ClearLevel::Credentials, 5_000).unwrap();
-    assert_ne!(second, first);
+    host.clear_as_asked(settings_id, ClearLevel::Credentials).unwrap();
+    assert!(auth.exists() && matches!(host.clear_phase(), ClearPhase::Quiescing { .. }), "{:?}", host.clear_phase());
+    while matches!(host.clear_phase(), ClearPhase::Quiescing { .. }) {
+        host.poll_background();
+    }
     assert_eq!(host.pending_settings_writes(), 0);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 18);
-    assert!(matches!(
-        host.clear_phase(),
-        ClearPhase::Quiescing { pending_subsystems, .. }
-            if pending_subsystems.iter().copied().collect::<Vec<_>>() == [ClearSubsystem::EngineSidecars, ClearSubsystem::PackageStore]
-    ));
-    // A report of the earlier attempt does not count.
-    assert!(host.report_clear(first, ClearSubsystem::EngineSidecars, true).is_err());
-    host.report_clear(second, ClearSubsystem::EngineSidecars, true).unwrap();
-    assert!(matches!(host.complete_clear(second), Err(HostError::Clear(ClearError::WrongPhase))), "one still writes");
-    assert!(auth.exists());
-    host.report_clear(second, ClearSubsystem::PackageStore, true).unwrap();
-    let done = host.complete_clear(second).unwrap();
+    host.flush_background();
+    let done = host.clear_phase();
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Credentials, .. }), "{done:?}");
     assert!(!auth.exists(), "the stored login is gone");
     let snapshot = host.account_snapshot().unwrap();
@@ -628,12 +618,11 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
 
     // A settings edit and a memory save queued after the clear began still land before the wipe,
     // and go with it: nothing written for the old data reappears after the clear.
-    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+    host.clear_as_asked(settings_id, ClearLevel::Data).unwrap();
     host.settings_action(settings_id, SettingsAction::SetFontSize(20)).unwrap();
     host.settings_action(settings_id, SettingsAction::SaveMemory(String::from("- saved while clearing"))).unwrap();
-    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
-    let done = host.complete_clear(generation).unwrap();
+    host.flush_background();
+    let done = host.clear_phase();
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
     assert_eq!(host.pending_settings_writes(), 0);
     host.flush_background();

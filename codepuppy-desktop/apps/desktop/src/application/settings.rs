@@ -745,16 +745,7 @@ impl HostCore {
         self.absorb_memory(jobs) | written
     }
 
-    /// [`Self::absorb_settings`], waiting for all of them. Off the frame only.
-    pub(super) fn finish_settings(&mut self) {
-        let writes = self.settings.writer.finish();
-        self.absorb(writes);
-        self.follow_memory();
-        let jobs = self.settings.memory.finish();
-        self.absorb_memory(jobs);
-    }
-
-    /// [`Self::finish_settings`] until `deadline`.
+    /// [`Self::absorb_settings`], waiting for all of them until `deadline`.
     pub(super) fn finish_settings_until(&mut self, deadline: Instant) {
         let writes = self.settings.writer.finish_until(deadline);
         self.absorb(writes);
@@ -1305,11 +1296,9 @@ mod tests {
 
         fn empty(&self) {
             let host = crate::desktop_host(&self.0, None).unwrap();
-            let generation = host.begin_clear(ClearLevel::Data, 60_000).unwrap();
-            for subsystem in [ClearSubsystem::EngineSidecars, ClearSubsystem::PackageStore] {
-                host.report_clear(generation, subsystem, true).unwrap();
-            }
-            host.complete_clear(generation).unwrap();
+            host.clear_as_asked(host.open_window(Surface::Settings).window(), ClearLevel::Data).unwrap();
+            host.flush_background();
+            assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
         }
 
         /// Puts what a clear has to take into the data root.

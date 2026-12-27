@@ -54,14 +54,13 @@ impl Drop for ScheduleTicker {
 }
 
 impl HostCore {
-    /// Waits for every prompt on its way, then for every other queued job and for what the start
-    /// still restores. For a data clear, tests and shutdown: engine events use
-    /// [`Self::finish_jobs`], so a slow prompt never holds them up.
+    #[cfg(test)]
     pub(super) fn finish_all(&mut self) {
         self.finish_awaited(|_| true);
     }
 
-    /// [`Self::finish_all`] for the lanes that are `awaited`.
+    /// Waits for every prompt on its way in a lane that is `awaited`, then for every other queued job and for what
+    /// the start still restores. Engine events use [`Self::finish_jobs`], so a slow prompt never holds them up.
     fn finish_awaited(&mut self, awaited: fn(&LaneName) -> bool) {
         self.finish_folders();
         // Sends that wait for the stored models go out before the ones on their way are waited for.

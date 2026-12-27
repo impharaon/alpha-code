@@ -1,9 +1,27 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use codepuppy_storage::data_clear::PassEnd;
+use codepuppy_storage::data_clear::{CLEAR_WITHIN, PassEnd};
 
 use super::*;
+
+impl DesktopHost {
+    /// Clears `level` as `window` asks for it, with no more than `within` to end what runs, and returns how it ended.
+    pub(crate) fn clear_within(&self, window: WindowId, level: ClearLevel, within: Duration) -> ClearPhase {
+        let pressed = Instant::now() + within - CLEAR_WITHIN;
+        let taken = self.core.borrow_mut().press_clear(window, level, pressed);
+        taken.unwrap();
+        self.flush_background();
+        self.clear_phase()
+    }
+
+    /// A clear of `level` is under way from now on, and no step of it is taken.
+    pub(crate) fn begins_to_clear(&self, window: WindowId, level: ClearLevel) {
+        let mut core = self.core.borrow_mut();
+        let (running, now) = (core.running(level), (core.kernel.clock.monotonic(), Instant::now()));
+        core.data_clear.clear.press(window, level, running, now).map(drop).unwrap();
+    }
+}
 
 /// Which parts stayed is said by the state of the clear (its cases are in `codepuppy-storage`); here every one of
 /// them has a word of its own in the window.
@@ -169,11 +187,10 @@ fn a_stuck_log_writer_does_not_hang_clear_beyond_its_deadline() {
     let (_release_tx, release_rx) = mpsc::channel();
     host.runtime_diagnostics().write_to(Arc::new(StuckLog { release: Mutex::new(release_rx) }));
 
+    let window = host.open_window(Surface::Settings).window();
+
     let since = Instant::now();
-    let generation = host.begin_clear(ClearLevel::Data, 150).unwrap();
-    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
-    let phase = host.complete_clear(generation).unwrap();
+    let phase = host.clear_within(window, ClearLevel::Data, Duration::from_millis(150));
     let elapsed = since.elapsed();
     assert!(elapsed < Duration::from_secs(2), "stuck log writer ignored clear deadline: {elapsed:?}");
     assert!(

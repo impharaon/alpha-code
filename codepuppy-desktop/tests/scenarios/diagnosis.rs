@@ -36,7 +36,7 @@ use codepuppy_ui::components::{Button, SettingRow};
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{FileDialogKind, Runtime};
 use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, Locale, Message};
-use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use production::{CountingEngine, Outside, after_the_warm_up, open_drawn, poll_until, press_send, sign_in};
 use support::{TempRoot, press_only};
 
@@ -391,10 +391,9 @@ fn a_clear_of_the_data_leaves_nothing_of_the_logs_and_the_log_goes_on_after_it()
     assert!(desktop.log(&host, "main.log").contains("UpdateUnsupported"));
     after_the_warm_up(&host, &desktop.outside);
 
-    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
-    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
-    let done = host.complete_clear(generation).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
+    host.flush_background();
+    let done = host.clear_phase();
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
     host.flush_background();
     host.restart_engine(window);

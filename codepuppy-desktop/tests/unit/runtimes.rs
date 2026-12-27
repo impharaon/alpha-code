@@ -279,7 +279,7 @@ fn a_data_clear_waits_for_real_pinned_runtime_fetch_mid_write_and_aborts_if_stuc
     use std::sync::mpsc;
 
     use codepuppy_contracts::layout::EngineStorageRoots;
-    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
 
     struct StuckMidWrite {
         entered: Mutex<Option<mpsc::Sender<()>>>,
@@ -318,22 +318,17 @@ fn a_data_clear_waits_for_real_pinned_runtime_fetch_mid_write_and_aborts_if_stuc
     assert!(host.fetch_runtime(window, RuntimeId::Speech));
     entered_rx.recv_timeout(Duration::from_secs(5)).expect("real PinnedFiles fetch entered mid-write");
 
-    let begun = host.begin_clear(ClearLevel::Data, 150);
-    let completed = begun.clone().ok().and_then(|generation| {
-        let _ = host.report_clear(generation, ClearSubsystem::EngineSidecars, true);
-        let _ = host.report_clear(generation, ClearSubsystem::PackageStore, true);
-        host.complete_clear(generation).ok()
-    });
+    let ended = host.clear_within(window, ClearLevel::Data, Duration::from_millis(150));
     let _ = release_tx.send(());
     assert!(
         files.stop_and_wait(Instant::now() + Duration::from_secs(5)),
         "released download thread must exit before test cleanup"
     );
     assert!(
-        !matches!(completed, Some(ClearPhase::Completed { .. })),
-        "data clear must not report Completed while real PinnedFiles thread is mid-write: {completed:?}"
+        !matches!(ended, ClearPhase::Completed { .. }),
+        "data clear must not report Completed while real PinnedFiles thread is mid-write: {ended:?}"
     );
-    let err = begun.expect_err("stuck download must fail begin_clear");
+    let err = host.job_error(window).expect("stuck download must fail the clear");
     let words =
         crate::bindings::status::failure_words(&err, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn));
     assert!(
@@ -425,7 +420,7 @@ fn a_data_clear_stops_and_drains_real_pinned_runtime_fetch_before_wiping() {
     use std::sync::mpsc;
 
     use codepuppy_contracts::layout::EngineStorageRoots;
-    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
 
     struct MidWriteCancellable {
         entered: Mutex<Option<mpsc::Sender<()>>>,
@@ -473,11 +468,13 @@ fn a_data_clear_stops_and_drains_real_pinned_runtime_fetch_before_wiping() {
     assert!(host.fetch_runtime(window, RuntimeId::Speech));
     entered_rx.recv_timeout(Duration::from_secs(5)).expect("real PinnedFiles fetch entered mid-write");
 
-    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
-    assert!(exited.load(Ordering::SeqCst), "begin_clear must wait until the real download thread exits");
-    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
-    let done = host.complete_clear(generation).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
+    while matches!(host.clear_phase(), ClearPhase::Quiescing { .. }) {
+        host.poll_background();
+    }
+    assert!(exited.load(Ordering::SeqCst), "a clear must wait until the real download thread exits");
+    host.flush_background();
+    let done = host.clear_phase();
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
     assert!(bench.files().is_empty(), "wiped data root must contain no resurrected pinned files: {:?}", bench.files());
 }
@@ -487,7 +484,7 @@ fn a_slow_worker_finishing_after_clear_sign_out_and_restart_resurrects_nothing()
     use std::sync::mpsc;
 
     use codepuppy_contracts::layout::EngineStorageRoots;
-    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
     use feature_settings::FeatureAction as SettingsAction;
 
     /// Slow fetcher that ignores `goes_on` and returns valid bytes only after `release`, simulating a
@@ -532,14 +529,12 @@ fn a_slow_worker_finishing_after_clear_sign_out_and_restart_resurrects_nothing()
     entered_rx.recv_timeout(Duration::from_secs(5)).expect("slow fetch entered");
 
     // Sign-out (`Credentials` clear) completes while the download is still parked.
-    let cred_gen = host.begin_clear(ClearLevel::Credentials, 1_000).unwrap();
-    host.report_clear(cred_gen, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(cred_gen, ClearSubsystem::PackageStore, true).unwrap();
-    assert!(matches!(host.complete_clear(cred_gen).unwrap(), ClearPhase::Completed { .. }));
+    let clear = |level, within| host.clear_within(window, level, Duration::from_millis(within));
+    assert!(matches!(clear(ClearLevel::Credentials, 1_000), ClearPhase::Completed { .. }));
 
     // A `Data` clear begins, invalidating the slow download's epoch; it times out at 100ms, then the slow worker
     // wakes up and returns `Ok(...)` — `PinnedFiles` must drop the late result and place nothing!
-    assert!(host.begin_clear(ClearLevel::Data, 100).is_err());
+    assert!(matches!(clear(ClearLevel::Data, 100), ClearPhase::Aborted { .. }));
     release_tx.send(()).unwrap();
     assert!(files.stop_and_wait(Instant::now() + Duration::from_secs(5)));
     assert!(
@@ -549,10 +544,7 @@ fn a_slow_worker_finishing_after_clear_sign_out_and_restart_resurrects_nothing()
     );
 
     // Now the full data clear completes, and after a fresh host restart on the same data root nothing comes back.
-    let data_gen = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
-    host.report_clear(data_gen, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(data_gen, ClearSubsystem::PackageStore, true).unwrap();
-    assert!(matches!(host.complete_clear(data_gen).unwrap(), ClearPhase::Completed { .. }));
+    assert!(matches!(clear(ClearLevel::Data, 5_000), ClearPhase::Completed { .. }));
     drop(host);
 
     let restarted =

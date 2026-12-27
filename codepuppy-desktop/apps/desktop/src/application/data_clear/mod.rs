@@ -31,8 +31,6 @@ type DesktopClearFailure = ClearFailure<HostError>;
 pub(super) struct ClearScope {
     wiper: DataRootWiper,
     clear: DesktopClearState,
-    /// What a clear that was begun without a press ends once it is completed.
-    direct: Option<Arc<Running>>,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
     /// A clear closed the ledger of the packages and came to nothing: the data root was not there any more.
@@ -81,7 +79,7 @@ impl ClearScope {
         let wiper = wiper.with_engine_database(engine_database);
         let clear = DesktopClearState::new();
         let gate_reg = crate::composition::local::register_clear_gate(wiper.root(), Arc::clone(clear.gate()));
-        Self { wiper, clear, direct: None, left: None, is_ledger_closed: false, _gate_reg: gate_reg }
+        Self { wiper, clear, left: None, is_ledger_closed: false, _gate_reg: gate_reg }
     }
 
     /// The folder a clear empties.
@@ -107,12 +105,6 @@ impl ClearScope {
     /// Takes any unshown clear failure waiting to be displayed on a settings window.
     pub(in crate::application) fn take_unshown_error(&mut self) -> Option<HostError> {
         self.clear.take_unshown().map(failure_to_host)
-    }
-
-    fn answer_again(&mut self) {
-        if !self.clear.is_running() {
-            self.direct = None;
-        }
     }
 }
 

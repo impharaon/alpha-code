@@ -351,19 +351,15 @@ impl Written {
         has_content(&self.draft, &self.comments)
     }
 
-    /// Nothing is written in it, and no message is edited in it: at most something is chosen.
+    /// Nothing is written in it, and no message is edited in it: at most something is chosen. That is no draft. It
+    /// belongs to its window and ends with it: a new chat begins as the settings say, any other goes on as its last
+    /// message says.
     fn is_choice(&self) -> bool {
         !self.has_content() && self.before_edit.is_none()
     }
 
     fn is_blank(&self) -> bool {
         self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
-    }
-
-    /// Whether this is a draft in the composer of `key`. A new chat begins as the settings say: what was only chosen in
-    /// one belongs to its window and ends with that.
-    fn is_draft_of(&self, key: &DraftKey) -> bool {
-        !(self.is_blank() || key.session.is_none() && self.is_choice())
     }
 
     /// Whether `now` is this, whatever model either goes out on and whatever became of the messages in it.
@@ -618,12 +614,12 @@ impl TypedTexts {
             }
             return;
         }
-        let (mut shown, is_draft) = (kept.shown_in(composer), now.is_draft_of(key));
-        if !is_draft || composer.was.has_content() && !now.has_content() {
+        let mut shown = kept.shown_in(composer);
+        if now.is_choice() || composer.was.has_content() && !now.has_content() {
             shown.take().map(|id| kept.drafts.remove(&id));
         }
         composer.was.clone_from(&now);
-        if !is_draft {
+        if now.is_choice() {
             composer.id = None;
             return;
         }
@@ -849,7 +845,6 @@ impl SessionService {
             self.snapshot.keep_unsent_with_back(&key, back, &mut self.typed);
         }
         self.snapshot.sync_outgoing_to_unsent();
-        self.choices_are_over();
         let waiting = self.snapshot.unsent.drafts.iter().filter(|(_, kept)| kept.waits);
         let waiting = waiting.filter_map(|(id, kept)| Some((&kept.written.back.last()?.message, *id, &kept.key)));
         // The one that was sent first comes first.
@@ -940,17 +935,6 @@ impl SessionService {
         self.keep_drafts();
     }
 
-    /// What was only chosen, in a window that is no more, counts until somebody sends a message in that chat.
-    fn choices_are_over(&mut self) {
-        let is_over = |id: DraftId, kept: &KeptDraft| {
-            let is_older = kept.after < self.snapshot.last_pressed(&kept.key);
-            is_older && kept.written.is_choice() && !self.is_open(id)
-        };
-        let over = self.snapshot.unsent.drafts.iter().filter(|(id, kept)| is_over(**id, kept));
-        let over: Vec<DraftId> = over.map(|(id, _)| *id).collect();
-        self.snapshot.unsent.drafts.retain(|id, _| !over.contains(id));
-    }
-
     /// The draft for a window that shows the chat of `key` for the first time.
     fn draft_for(&self, key: &DraftKey) -> Option<DraftId> {
         // What was written behind the message that begins a chat goes along with that.
@@ -963,10 +947,10 @@ impl SessionService {
         let (open, left): (Vec<_>, Vec<_>) = of_chat.partition(|(id, _)| self.is_open(**id));
         let newest = |(id, kept): &(&DraftId, &KeptDraft)| {
             let is_near = kept.key.workspace == key.workspace;
-            (!kept.is_left, !kept.written.is_choice(), is_near, kept.typed, **id)
+            (!kept.is_left, is_near, kept.typed, **id)
         };
         let left = left.into_iter().filter(|(_, kept)| !kept.waits && !begins(&kept.key)).max_by_key(newest);
-        let open = open.into_iter().filter(|(_, kept)| key.session.is_some() && !kept.written.is_choice());
+        let open = open.into_iter().filter(|_| key.session.is_some());
         left.or_else(|| open.max_by_key(newest)).map(|(id, _)| *id)
     }
 
@@ -977,12 +961,7 @@ impl SessionService {
         let Some(kept) = self.snapshot.unsent.drafts.get(&id).cloned() else { return };
         let KeptDraft { revision, key: from, typed, after, waits: is_as_sent, written, .. } = kept;
         if is_as_sent {
-            // It comes alone, behind what was chosen where it was sent.
-            let is_choice = |(of, kept): &(&DraftId, &KeptDraft)| {
-                kept.key == from && &from != to && kept.written.is_choice() && !self.is_open(**of)
-            };
-            let choice = self.snapshot.unsent.drafts.iter().find(is_choice).map(|(id, _)| *id);
-            choice.into_iter().for_each(|choice| self.take(choice, to));
+            // It comes alone.
             self.is_sent_from(&from, to, |message| written.back.iter().any(|repeated| &repeated.message == message));
         } else if &from != to && self.closed.contains(&from.window) {
             // The composer goes on in this one, with whatever was sent from it or waits for it.
@@ -1039,19 +1018,16 @@ impl SessionService {
         self.composing.remove(key);
     }
 
-    /// The draft of `key`, whose window is closed, stays in the window that has it as well. What was only chosen goes
-    /// with the window when another one shows that chat.
+    /// The draft of `key`, whose window is closed, stays in the window that has it as well.
     pub(crate) fn leaves_draft(&mut self, key: &DraftKey) {
         let is_open = |of: &DraftKey| of.session == key.session && !self.closed.contains(&of.window);
         let composer = self.typed.composers.get(key);
         let Some(id) = composer.and_then(|composer| self.snapshot.unsent.shown_in(composer)) else { return };
         let has_it = |of: &DraftKey| self.snapshot.unsent.shown_in(&self.typed.composers[of]) == Some(id);
         let other = self.typed.last_typed(|of| is_open(of) && has_it(of)).cloned();
-        let has_another = key.session.is_some() && self.typed.last_typed(is_open).is_some();
         let drafts = &mut self.snapshot.unsent.drafts;
         match (other, drafts.get_mut(&id)) {
             (Some(other), Some(kept)) => kept.key = other,
-            (None, Some(kept)) if has_another && kept.written.is_choice() => drop(drafts.remove(&id)),
             (None, Some(kept)) => kept.is_left = true,
             _ => {}
         }

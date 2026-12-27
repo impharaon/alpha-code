@@ -66,11 +66,11 @@ fn a_text_is_there_again_the_first_time_its_chat_is_shown() {
     assert_eq!(kept(&sessions).of(Some(&session("ses_1"))), None, "none has it any more");
 }
 
-/// A new chat begins as the settings say. What was only chosen in one, with nothing written, is of its window and ends
-/// with it: neither the next run nor another window has it. What was chosen for words stays with them, and a chat that
-/// exists keeps what was chosen there.
+/// A new chat begins as the settings say, and one that exists as its last message does. What was only chosen, with
+/// nothing written, is of its window and ends with it: neither the next run nor another window has it. What was chosen
+/// for words stays with them.
 #[test]
-fn what_is_only_chosen_in_a_new_chat_ends_with_its_window() {
+fn what_is_only_chosen_ends_with_its_window() {
     let model = ModelKey {
         source: ModelSource::Platform,
         provider_id: ProviderId::new("codepuppy").unwrap(),
@@ -86,7 +86,9 @@ fn what_is_only_chosen_in_a_new_chat_ends_with_its_window() {
         (None, "a new idea", all),
         // Written and taken away again.
         (None, "\0", nothing),
-        (Some("ses_1"), "", all),
+        (Some("ses_1"), "", nothing),
+        (Some("ses_1"), "a new idea", all),
+        (Some("ses_1"), "\0", nothing),
     ] {
         let (mut before, first) = (run_with(UnsentTexts::default()), key(1, chat));
         shown(&mut before, &first);
@@ -620,27 +622,10 @@ struct There {
 }
 
 impl There {
-    /// Whether `next` has the same. A message that waits may be in a composer there in which something was chosen, but
-    /// nothing written: what is chosen counts then.
+    /// Whether `next`, the run after it, has the same. What was only chosen is of a window of this one.
     fn is_kept_in(&self, next: &Self) -> bool {
-        let comes_into = |choice: &Said, waits: &Said| Said {
-            agent: choice.agent.clone().or(waits.agent.clone()),
-            tier: choice.tier.clone().or(waits.tier.clone()),
-            model: choice.model.clone().or(waits.model.clone()),
-            ..waits.clone()
-        };
-        let has_come = || {
-            let choices = self.drafts.iter().filter(|choice| !choice.has_content());
-            let waiting = || self.drafts.iter().filter(|waits| !waits.back.is_empty());
-            let mut both = choices.flat_map(|choice| waiting().map(move |waits| (choice, waits)));
-            both.any(|(choice, waits)| {
-                let mut drafts = without(&self.drafts, &[choice.clone(), waits.clone()]);
-                drafts.push(comes_into(choice, waits));
-                drafts.sort();
-                drafts == next.drafts
-            })
-        };
-        self.messages == next.messages && (self.drafts == next.drafts || has_come())
+        let drafts = self.drafts.iter().filter(|said| said.has_content());
+        self.messages == next.messages && drafts.eq(&next.drafts)
     }
 
     fn contents(&self) -> Vec<(String, Vec<String>, Vec<String>)> {

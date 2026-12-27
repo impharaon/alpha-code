@@ -186,7 +186,12 @@ impl HostCore {
                 return Ok(());
             }
             None | Some(SendCheck::Blocked(_)) => {
-                (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), false)
+                let goes_on_with = || match &asked.session {
+                    Some(SessionBinding::Model(model)) => Some(model.clone()),
+                    _ => None,
+                };
+                let model = asked.explicit.as_ref().map(ModelKey::engine_ref).or_else(goes_on_with);
+                (model, asked.variant.clone(), false)
             }
         };
         if choice.2
@@ -230,18 +235,24 @@ impl HostCore {
         (!open).then_some(checked)
     }
 
+    /// Whether `rec` can go out, and with what. Where nobody picked the model it was sent with and that one is gone,
+    /// it goes to what new chats run on by now, but only with the same one who pays.
     fn checked_outgoing(&self, rec: &OutgoingRecord, asked: &ChatChoice) -> Option<SendCheck> {
         let words = submission_words(&rec.submission);
         if let Some(m) = rec.submission.model.clone().filter(|_| rec.is_model_decided()) {
+            let pays = m.provider_id.clone();
             let c = ChatChoice {
                 session: Some(SessionBinding::Model(m)),
                 variant: rec.submission.variant.clone(),
                 ..Default::default()
             };
-            let res = self.checked(&rec.key, &c, words);
-            if !matches!(res, Some(SendCheck::Blocked(_))) {
-                return res;
+            let decided = self.checked(&rec.key, &c, words);
+            if !matches!(decided, Some(SendCheck::Blocked(_))) {
+                return decided;
             }
+            let by_now = self.checked(&rec.key, asked, words);
+            let is_paid_alike = |check: &SendCheck| matches!(check, SendCheck::Ready { model: Some(model), .. } if model.provider_id == pays);
+            return by_now.filter(is_paid_alike).or(decided);
         }
         self.checked(&rec.key, asked, words)
     }

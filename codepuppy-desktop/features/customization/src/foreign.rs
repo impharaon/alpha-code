@@ -86,7 +86,7 @@ pub struct ForeignRowView {
     /// Conflicts, unset `${NAME}` environment references, and unmapped field notices.
     pub notes: Vec<ChoiceLabel>,
     /// Failure message from the last import attempt on this row, if any.
-    pub failure: Option<Message>,
+    pub failure: Option<ChoiceLabel>,
     /// Live runtime status from `standing.rs` once installed ("已就绪" only when the engine offers it).
     pub live_status: Option<RuntimeStatus>,
 }
@@ -189,8 +189,8 @@ fn row_node(props: &ViewProps, index: usize, row: &ForeignRowView) -> Node {
     }
     let mut setting =
         SettingRow::new(key, row.name.clone()).description(source).lead(nodes![checkbox]).badge(badges).below(below);
-    if let Some(failure) = row.failure {
-        setting = setting.status(SaveStatus::Error).error(failure).alert(true);
+    if let Some(failure) = &row.failure {
+        setting = setting.status(SaveStatus::Error).error(failure.clone()).alert(true);
     }
     setting.into()
 }

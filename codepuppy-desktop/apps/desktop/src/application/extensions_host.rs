@@ -93,7 +93,7 @@ use codepuppy_extensions::foreign_import::{
 };
 use codepuppy_extensions::governance::{
     AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
-    InstallSubject, McpSkillConsentState, ProjectTrustState, decide_install,
+    InstallSubject, McpSkillConsentState, ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
@@ -779,7 +779,7 @@ struct InstallOrder {
     scope: LedgerScope,
     consent: InstallConsent,
     /// How often the user had removed the package when they agreed.
-    removals: u32,
+    removals: RemovalStamp,
     /// The account epoch this install belongs to; `None` for the app's own preinstalled seed.
     account: Option<AccountEpoch>,
     answer: InstallAnswer,
@@ -1170,7 +1170,7 @@ pub struct ExtensionsHost {
     requested: Vec<RequestedInstall>,
     running: Vec<RunningInstall>,
     /// How often the user removed each package since this host is here.
-    removals: HashMap<PackageKey, u32>,
+    removals: RemovalTracker,
     skills: SkillConsents,
     /// The skills that wait for the user, as the ledger had it when that last changed.
     asked_skills: Vec<AskedSkill>,
@@ -1452,7 +1452,7 @@ impl ExtensionsHost {
             consents: BTreeMap::new(),
             requested: Vec::new(),
             running: Vec::new(),
-            removals: HashMap::new(),
+            removals: RemovalTracker::default(),
             skills: SkillConsents::default(),
             asked_skills: Vec::new(),
             usable: HashSet::new(),
@@ -2124,7 +2124,7 @@ impl ExtensionsHost {
         self.save_quarantines(at).ok();
         let committed = self.db(at)?.uninstall_package_tx(key, at)?;
         // Of what they agreed to before, nothing may bring it back.
-        *self.removals.entry(key.clone()).or_default() += 1;
+        self.removals.record_removal(key.clone());
         self.end_connectors(|own, _| own == key);
         self.settle(committed, at)
     }
@@ -2491,7 +2491,7 @@ impl ExtensionsHost {
         self.db(self.last_seen)?;
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
-        let removals = self.removals.get(&key).copied().unwrap_or_default();
+        let removals = self.removals.stamp(&key);
         self.running.push(RunningInstall { subject, account, install: answer.awaited() });
         Ok(InstallStep::Fetch(Box::new(PackageFetch {
             http: Arc::clone(&self.services.http),
@@ -2641,7 +2641,7 @@ impl ExtensionsHost {
         if !is_offered && set.as_ref().is_some_and(|set| self.is_taken_back(set, at)) {
             return Err(CustomizationError::Withdrawn);
         }
-        let removed_since = self.removals.get(&key).copied().unwrap_or_default() != *removals;
+        let removed_since = self.removals.removed_since(&key, *removals);
         match self.decide(definition, project_in(scope), *consent, removed_since) {
             // A deny-list may have arrived while the files were on their way.
             InstallDecision::Withdrawn => return Err(CustomizationError::Withdrawn),
@@ -2681,6 +2681,11 @@ impl ExtensionsHost {
         let trees = package.trees(&roots.packages, &roots.runtime);
         self.install_with(&install, &trees, None, at)?;
         Ok(true)
+    }
+
+    /// Current removal-generation snapshot shared with foreign-import scans under one lock.
+    pub(super) fn removals(&self) -> RemovalTracker {
+        self.removals.clone()
     }
 
     /// Committed entries active in the global scope and `open_project`, projected by
@@ -2742,10 +2747,17 @@ impl ExtensionsHost {
         let definition = &accepted.definition;
         let key = PackageKey { id: definition.id.clone(), scope: target.install_scope() };
         let existing = self.existing_foreign_entries(target.project_id());
-        if decide_foreign_install(&existing, target.foreign_scope(), &key.id, item.content_fingerprint)
-            == ForeignInstallDecision::AlreadyCommitted
-        {
-            return Ok(published.contains(&key));
+        let removed_since = self.removals.removed_since(&key, item.removal_stamp);
+        match decide_foreign_install(
+            &existing,
+            target.foreign_scope(),
+            &key.id,
+            item.content_fingerprint,
+            removed_since,
+        ) {
+            ForeignInstallDecision::AlreadyCommitted => return Ok(published.contains(&key)),
+            ForeignInstallDecision::RemovedSinceAsked => return Err(ForeignFailure::Removed),
+            ForeignInstallDecision::Commit => {}
         }
         let existing_enabled = self.committed.packages.iter().find(|row| row.key == key).map(|row| row.enabled);
         let had_stored_filter = self

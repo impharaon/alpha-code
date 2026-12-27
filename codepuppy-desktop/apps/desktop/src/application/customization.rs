@@ -838,15 +838,15 @@ impl ExtensionsScope {
     ) -> Job<Self> {
         let (host, env) = (Arc::clone(&self.host), self.foreign_env.clone());
         let work = move || {
-            let existing = host
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .existing_foreign_entries(project.as_ref().map(|(id, _)| id));
+            let (existing, removals) = {
+                let held = host.lock().unwrap_or_else(PoisonError::into_inner);
+                (held.existing_foreign_entries(project.as_ref().map(|(id, _)| id)), held.removals())
+            };
             let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing.clone());
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
                 if let Some(page) = own.window(window) {
                     if standing.is_current() {
-                        page.foreign.apply_scan(project, scanned, &existing, preserve_selection);
+                        page.foreign.apply_scan(project, scanned, &existing, removals, preserve_selection);
                     } else {
                         page.foreign.cancel_scan();
                     }
@@ -6742,7 +6742,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let committed_names: BTreeSet<&str> = pkgs.iter().map(|p| p.components[0].name.as_str()).collect();
         assert_eq!(committed_names, BTreeSet::from(["helper", "hello"]));
         let secure_row = props.foreign.rows.iter().find(|r| r.name == "secure").unwrap();
-        assert_eq!(secure_row.failure, Some(Message::CustomizationForeignFailKeyStore));
+        assert_eq!(secure_row.failure, Some(Message::CustomizationForeignFailKeyStore.into()));
         assert!(secure_row.selected, "failed row stays checked for retry");
         assert!(
             props
@@ -6779,7 +6779,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let props = props_of(&rt);
         assert_eq!(props.dialog, Some(PageDialog::Import));
         let huge = props.foreign.rows.iter().find(|r| r.name == "huge").unwrap();
-        assert_eq!(huge.failure, Some(Message::CustomizationForeignFailSecretTooLarge));
+        assert_eq!(huge.failure, Some(Message::CustomizationForeignFailSecretTooLarge.into()));
         assert!(desk.ledger().installed_packages().unwrap().iter().any(|p| p.components[0].name == "small"));
         assert!(!desk.ledger().installed_packages().unwrap().iter().any(|p| p.components[0].name == "huge"));
     }
@@ -7009,7 +7009,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         press(&mut rt, FOREIGN_IMPORT_KEY);
         let props = props_of(&rt);
         let row = props.foreign.rows.iter().find(|r| r.name == "vault").unwrap();
-        assert_eq!(row.failure, Some(Message::CustomizationForeignFailKeyStore));
+        assert_eq!(row.failure, Some(Message::CustomizationForeignFailKeyStore.into()));
         assert_eq!(desk.published()["revision"].as_u64(), Some(1), "failed atomic update commits no half transaction");
         assert_eq!(desk.ledger().installed_packages().unwrap()[0].manifest_digest, v1_digest);
         desk.keys.set_locked(false);
@@ -7118,7 +7118,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let props = props_of(&rt);
         assert_eq!(props.dialog, Some(PageDialog::Import), "dialog stays open when publish fails");
         let row = props.foreign.rows.iter().find(|r| r.name == "helper").unwrap();
-        assert_eq!(row.failure, Some(Message::CustomizationForeignFailWrite));
+        assert_eq!(row.failure, Some(Message::CustomizationForeignFailWrite.into()));
         assert!(row.status.is_selectable() && row.selected, "unpublished entry must remain selectable for retry");
 
         // Unblock publication and press Import a second time: publishes without creating a duplicate tx/row.
@@ -7612,6 +7612,48 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         assert_eq!(props_of(&rt).dialog, None);
         assert_eq!(props_of(&rt).consent, None);
         assert_eq!(desk.installed_count(), 2);
+    }
+
+    #[test]
+    fn foreign_import_removed_in_other_window_stays_removed_and_row_says_so() {
+        let fx = ForeignFixture::new("audit-a-removed");
+        let desk = Desk::new("foreign-audit-a-removed");
+        let agent_b = fx.put(&fx.home.join(".claude/agents/agent_b.md"), b"---\nname: agent_b\n---\nVersion 1.\n");
+
+        let mut rt1 = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt1, "app/customize-connectors");
+        open_foreign_import(&mut rt1);
+        press(&mut rt1, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt1).dialog, None);
+        let pkg_b = desk.ledger().installed_packages().unwrap().pop().unwrap();
+        let item_b = ItemRef { id: pkg_b.key.id.clone(), scope: pkg_b.key.scope.clone() };
+
+        // Source for B changes and A is added; Window 1 opens Import seeing A (New) and B (Changed).
+        fx.put(&fx.home.join(".claude/agents/agent_a.md"), b"---\nname: agent_a\n---\nAgent A.\n");
+        fx.put(&agent_b, b"---\nname: agent_b\n---\nVersion 2.\n");
+        open_foreign_import(&mut rt1);
+        assert_eq!(props_of(&rt1).foreign.rows.len(), 2);
+
+        // Open Window 2 on the same DesktopHost; while A runs in Window 1's batch, Window 2 uninstalls B.
+        let mut rt2 = host(&rt1).open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
+        rt2.frame(0.0);
+        let release = host(&rt1).core.borrow_mut().hold_lane(LaneName::Host);
+        host(&rt1).customization_action(rt1.state.window(), CustomizationAction::ImportForeign).unwrap();
+        host(&rt2).customization_action(rt2.state.window(), CustomizationAction::Uninstall(item_b)).unwrap();
+        release.send(()).unwrap();
+        settle(&mut rt1);
+        settle(&mut rt2);
+
+        let installed_names: Vec<String> =
+            desk.ledger().installed_packages().unwrap().into_iter().map(|p| p.components[0].name.clone()).collect();
+        assert_eq!(installed_names, vec![String::from("agent_a")], "uninstalled B must stay removed");
+        let props = props_of(&rt1);
+        assert_eq!(props.dialog, Some(PageDialog::Import));
+        let row_b = props.foreign.rows.iter().find(|r| r.name == "agent_b").unwrap();
+        assert!(!row_b.selected, "removed item must not auto-reselect for retry");
+        let expected_words =
+            codepuppy_ui::i18n::I18nCatalog::new(props.locale).filled(Message::CustomizationRemoved, "agent_b");
+        assert_eq!(row_b.failure, Some(expected_words.into()), "removed row must tell the user what happened");
     }
 
     #[test]

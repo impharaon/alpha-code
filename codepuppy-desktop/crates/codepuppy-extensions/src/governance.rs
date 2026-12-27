@@ -3,10 +3,12 @@
 //! in-flight installs to the account that asked so another account never takes them over or shares their result. How a
 //! package stands once it is installed is in [`crate::standing`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
+
+use crate::key::PackageKey;
 
 /// Project trust for project-scoped packages; global packages need none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -131,6 +133,35 @@ impl InstallAccount {
         } else {
             AccountStanding::Current
         }
+    }
+}
+
+/// Generation counter of how many times a package has been removed in this host session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RemovalStamp(u32);
+
+/// Records removals per package so both ordinary installs/updates and foreign imports decide
+/// "was this package removed since this install was asked?" from one place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemovalTracker {
+    generations: HashMap<PackageKey, RemovalStamp>,
+}
+
+impl RemovalTracker {
+    /// Records that the user removed `key`.
+    pub fn record_removal(&mut self, key: PackageKey) {
+        let entry = self.generations.entry(key).or_default();
+        entry.0 = entry.0.wrapping_add(1);
+    }
+
+    /// Captures `key`'s removal generation when an install or update is asked for.
+    pub fn stamp(&self, key: &PackageKey) -> RemovalStamp {
+        self.generations.get(key).copied().unwrap_or_default()
+    }
+
+    /// Whether the user removed `key` after `asked_at` was captured.
+    pub fn removed_since(&self, key: &PackageKey, asked_at: RemovalStamp) -> bool {
+        self.stamp(key) != asked_at
     }
 }
 

@@ -1081,7 +1081,7 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
                 disabled_in_source: false,
                 allowed_tools: vec![String::from("Bash(git:*)"), String::from("Read")],
                 notes: vec![Message::CustomizationForeignConflictBuiltin.into()],
-                failure: Some(Message::CustomizationForeignFailKeyStore),
+                failure: Some(Message::CustomizationForeignFailKeyStore.into()),
                 live_status: Some(RuntimeStatus::Enabled),
             },
             ForeignRowView {

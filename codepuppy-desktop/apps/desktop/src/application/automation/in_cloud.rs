@@ -3,7 +3,6 @@
 //! while the application is open, and the files it made are saved in the project.
 
 use std::path::Path;
-use std::time::Duration;
 
 use codepuppy_automation::{
     AutomationContext, AutomationService, AutomationTask, BeginCloudWish, CloudJobState, CloudLedgerRecord,
@@ -29,8 +28,6 @@ use crate::application::cloud::runs::{SavedFiles, save_answer, save_listed};
 use crate::bindings::account::account_name;
 use crate::bindings::automation::cloud_schedule_refusal as refusal;
 
-const LOOK_EVERY: Duration = Duration::from_secs(60);
-const LOOK_SELDOM: Duration = Duration::from_secs(900);
 type Said<T> = Result<T, CloudError>;
 
 fn of_another(name: String) -> HostError {
@@ -791,8 +788,8 @@ impl HostCore {
         let Some(on_record) = service.cloud_ledger_record(owner, now, in_flight) else {
             return false;
         };
-        let pause = if self.windows.on_page(Surface::Automations).is_empty() { LOOK_SELDOM } else { LOOK_EVERY };
-        let Some(turn) = view.take_schedule_look(self.kernel.clock.as_ref(), self.account.epoch(), pause) else {
+        let on_page = !self.windows.on_page(Surface::Automations).is_empty();
+        let Some(turn) = view.take_schedule_look(self.kernel.clock.as_ref(), self.account.epoch(), on_page) else {
             return false;
         };
         let Ok(desk) = self.free_cloud_desk() else { return false };

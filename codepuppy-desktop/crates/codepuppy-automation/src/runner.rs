@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
-    AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, IdError, PreviewResourceRef, SessionId,
-    StagedPromptRef, TurnId,
+    AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, IdError,
+    PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
@@ -59,6 +59,201 @@ pub const MAX_HISTORY_PER_AUTOMATION: usize = 100;
 /// The minutes one run may work, unless its task says otherwise, and the most a task may say.
 pub const DEFAULT_LIMIT_MINUTES: u16 = 15;
 pub const MAX_LIMIT_MINUTES: u16 = 120;
+/// How often unfinished local runs are probed while the schedule polls.
+pub const SCHEDULE_FOLLOW_EVERY: Duration = Duration::from_secs(5);
+/// Backoff before retrying a failed start or recording a prolonged prerequisite wait as [`RunFailureReason::NotStarted`].
+pub const SCHEDULE_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How often linked cloud jobs of unfinished local runs are queried.
+pub const CLOUD_JOB_POLL_EVERY: Duration = Duration::from_secs(15);
+/// How often the local wall-clock timezone is re-read while a wall-clock schedule is due later.
+pub const ZONE_REFRESH_EVERY: Duration = Duration::from_secs(600);
+/// How often cloud schedules are polled while an Automations page is shown vs in the background.
+pub const CLOUD_SCHEDULE_LOOK_EVERY: Duration = Duration::from_secs(60);
+pub const CLOUD_SCHEDULE_LOOK_SELDOM: Duration = Duration::from_secs(900);
+
+fn cadence_rested(now: MonotonicInstant, since: Option<MonotonicInstant>, pause: Duration) -> bool {
+    since.is_none_or(|since| u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos())
+}
+
+/// Concrete action the host executes for one schedule poll turn, with wait escalation decided in the domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulePollStep {
+    ReadZone,
+    AwaitAccount { record_not_started: bool },
+    AwaitBalance { record_not_started: bool, refresh_balance: bool },
+    AwaitModels { record_not_started: bool },
+    RunLedger,
+    LookUpRuns,
+    StartDueRuns,
+}
+
+/// Monotonic cadence and prerequisite-wait tracker for local and cloud schedule polling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScheduleCadence {
+    pub under_way: bool,
+    pub followed: Option<MonotonicInstant>,
+    pub failed: Option<MonotonicInstant>,
+    pub asking_cloud: bool,
+    pub asked_cloud: Option<MonotonicInstant>,
+    pub zone_read: Option<MonotonicInstant>,
+    pub waits_since: Option<MonotonicInstant>,
+    pub looking_schedules: bool,
+    pub looked_schedules: Option<(AccountEpoch, MonotonicInstant)>,
+}
+
+impl ScheduleCadence {
+    pub const fn on_wake(&mut self) {
+        self.followed = None;
+        self.failed = None;
+        self.zone_read = None;
+    }
+
+    fn advance_wait(&mut self, now: MonotonicInstant) -> (bool, bool) {
+        let is_first = self.waits_since.is_none();
+        let since = *self.waits_since.get_or_insert(now);
+        let is_long = cadence_rested(now, Some(since), SCHEDULE_RETRY_AFTER);
+        if is_long {
+            self.waits_since = Some(now);
+        }
+        (is_first, is_long)
+    }
+
+    /// Evaluates whether a schedule poll turn starts now and which step the host should carry out.
+    pub fn begin_turn(
+        &mut self,
+        service: &AutomationService,
+        zone: Option<&LocalZone>,
+        clock: &dyn ClockPort,
+        woke: bool,
+        facts: &StartFacts,
+    ) -> Option<SchedulePollStep> {
+        if woke {
+            self.on_wake();
+        }
+        let now = clock.monotonic();
+        if self.under_way || !cadence_rested(now, self.failed, SCHEDULE_RETRY_AFTER) {
+            return None;
+        }
+        let Some(zone) = zone else {
+            self.under_way = true;
+            return Some(SchedulePollStep::ReadZone);
+        };
+        let looks_again = cadence_rested(now, self.followed, SCHEDULE_FOLLOW_EVERY);
+        let zone_rested = cadence_rested(now, self.zone_read, ZONE_REFRESH_EVERY);
+        let decision = service.decide_schedule(clock, zone, looks_again, zone_rested, facts)?;
+        self.under_way = true;
+        Some(match decision {
+            ScheduleDecision::Zone => SchedulePollStep::ReadZone,
+            ScheduleDecision::AwaitAccount { for_start } => {
+                let (_, is_long) = self.advance_wait(now);
+                SchedulePollStep::AwaitAccount { record_not_started: for_start && is_long }
+            }
+            ScheduleDecision::AwaitBalance => {
+                let (is_first, is_long) = self.advance_wait(now);
+                SchedulePollStep::AwaitBalance { record_not_started: is_long, refresh_balance: is_first || is_long }
+            }
+            ScheduleDecision::AwaitModels => {
+                let (_, is_long) = self.advance_wait(now);
+                SchedulePollStep::AwaitModels { record_not_started: is_long }
+            }
+            ScheduleDecision::Start => {
+                self.waits_since = None;
+                SchedulePollStep::StartDueRuns
+            }
+            ScheduleDecision::Ledger => SchedulePollStep::RunLedger,
+            ScheduleDecision::LookUp => SchedulePollStep::LookUpRuns,
+        })
+    }
+
+    pub const fn end_turn(&mut self) {
+        self.under_way = false;
+    }
+
+    pub const fn note_turn_failed(&mut self, now: MonotonicInstant) {
+        self.failed = Some(now);
+    }
+
+    pub const fn note_zone_read(&mut self, now: MonotonicInstant) {
+        self.zone_read = Some(now);
+    }
+
+    pub const fn note_followed(&mut self, now: MonotonicInstant) {
+        self.followed = Some(now);
+    }
+
+    pub const fn follow_immediately(&mut self, clear_failed: bool) {
+        self.followed = None;
+        if clear_failed {
+            self.failed = None;
+        }
+    }
+
+    pub fn begin_cloud_job_poll(&mut self, now: MonotonicInstant) -> bool {
+        if self.asking_cloud || !cadence_rested(now, self.asked_cloud, CLOUD_JOB_POLL_EVERY) {
+            return false;
+        }
+        (self.asking_cloud, self.asked_cloud) = (true, Some(now));
+        true
+    }
+
+    pub const fn end_cloud_job_poll(&mut self) {
+        self.asking_cloud = false;
+    }
+
+    pub fn begin_schedule_look(
+        &mut self,
+        now: MonotonicInstant,
+        epoch: AccountEpoch,
+        on_automations_page: bool,
+    ) -> bool {
+        let pause = if on_automations_page { CLOUD_SCHEDULE_LOOK_EVERY } else { CLOUD_SCHEDULE_LOOK_SELDOM };
+        let last = self.looked_schedules.filter(|(of, _)| *of == epoch).map(|(_, at)| at);
+        if self.looking_schedules || !cadence_rested(now, last, pause) {
+            return false;
+        }
+        (self.looking_schedules, self.looked_schedules) = (true, Some((epoch, now)));
+        true
+    }
+
+    pub const fn end_schedule_look(&mut self) {
+        self.looking_schedules = false;
+    }
+
+    pub const fn note_schedule_attempt(&mut self, now: MonotonicInstant, epoch: AccountEpoch) {
+        self.looked_schedules = Some((epoch, now));
+    }
+
+    pub const fn look_schedules_now(&mut self) {
+        self.looked_schedules = None;
+    }
+}
+
+/// Remembers the last unattended session list published to a running engine instance `K` so identical
+/// acknowledged lists are not re-sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnattendedToldCache<K> {
+    last: Option<(K, Vec<UnattendedRun>, bool)>,
+}
+
+impl<K> Default for UnattendedToldCache<K> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<K: PartialEq> UnattendedToldCache<K> {
+    pub fn already_told(&self, engine: &K, runs: &[UnattendedRun], zero_limit: bool) -> Option<bool> {
+        let last = self.last.as_ref().filter(|(k, ..)| k == engine);
+        let (same, confirmed) = last.map_or((runs.is_empty(), true), |(_, prev, ok)| (prev == runs, *ok));
+        (same && (confirmed || zero_limit)).then_some(confirmed)
+    }
+
+    pub fn record(&mut self, engine: K, runs: Vec<UnattendedRun>, delivered: bool, confirmed: bool) {
+        if delivered {
+            self.last = Some((engine, runs, confirmed));
+        }
+    }
+}
 /// Characters kept of the first line a run answered.
 const SUMMARY_CHARS: usize = 120;
 /// Wall-clock setbacks larger than this mark future-dated runs as belonging to another clock so
@@ -609,6 +804,84 @@ impl AutomationService {
     /// The model `id` would run on right now: its own explicit choice, or `default_model` when left on `自动`.
     pub fn effective_model(&self, id: &AutomationId, default_model: Option<&EngineModelRef>) -> Option<EngineModelRef> {
         self.entry(id).and_then(|entry| entry.options.model.clone()).or_else(|| default_model.cloned())
+    }
+
+    /// Whether `self` holds any local task or recorded run (avoiding unnecessary engine-outdated probes when empty).
+    pub const fn has_local_work(&self) -> bool {
+        !self.document.tasks.is_empty() || !self.document.runs.is_empty()
+    }
+
+    /// Whether an enabled local schedule or an open cloud wish requires background schedule supervision.
+    pub fn has_active_local_or_wish_schedule(&self) -> bool {
+        self.has_open_cloud_wishes()
+            || self.document.tasks.iter().any(|entry| entry.cloud.is_none() && entry.task.enabled)
+    }
+
+    /// Whether a synchronous `tick` must acquire/warm an engine first (`!engine_ready_with_models` and a slot is due to start).
+    pub fn needs_engine_for_sync_tick(
+        &self,
+        clock: &dyn ClockPort,
+        zone: Option<&LocalZone>,
+        account: Option<&AccountId>,
+        engine_ready_with_models: bool,
+    ) -> bool {
+        !engine_ready_with_models && zone.is_some_and(|z| self.due_at_for(clock, z, account) == DueWork::Start)
+    }
+
+    /// Whether a failed `StartDueRuns` turn should record an unstarted run (storage failures cannot write one).
+    pub const fn should_record_unstarted_error(error: &DomainError) -> bool {
+        !matches!(error, DomainError::Storage(_) | DomainError::StorageUnconfirmed)
+    }
+
+    /// Engine sessions in `held` whose runs no longer hold the engine: terminal runs, plus `Staged`
+    /// runs whose turn has not begun when `engine_outdated` requires retiring the engine.
+    pub fn sessions_freeing_engine(&self, held: &[SessionId], engine_outdated: bool) -> Vec<SessionId> {
+        if held.is_empty() {
+            return Vec::new();
+        }
+        self.document
+            .runs
+            .iter()
+            .filter(|run| run.phase.is_terminal() || (engine_outdated && run.phase == RunPhase::Staged))
+            .map(|run| &run.staged.session_id)
+            .filter(|session| held.contains(*session))
+            .cloned()
+            .collect()
+    }
+
+    /// Splits awaited linked cloud jobs against `tracked` (`None` while cloud runs are not loaded yet,
+    /// or `Some` pairs of `(job, owner_account)`):
+    /// - `abandoned`: jobs absent for ALL accounts (safe to stop waiting for);
+    /// - `follow_now`: jobs tracked under `signed_in` (or all awaited jobs while `tracked` is `None`).
+    pub fn partition_awaited_cloud_jobs(
+        &self,
+        tracked: Option<&[(CloudJobId, AccountId)]>,
+        signed_in: Option<&AccountId>,
+    ) -> (BTreeSet<CloudJobId>, Vec<CloudJobId>) {
+        let mut abandoned = BTreeSet::new();
+        let mut follow_now = Vec::new();
+        for job in self.awaited_cloud_jobs() {
+            match tracked {
+                None => follow_now.push(job.clone()),
+                Some(known) => {
+                    if !known.iter().any(|(k, _)| k == job) {
+                        abandoned.insert(job.clone());
+                    } else if known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in) {
+                        follow_now.push(job.clone());
+                    }
+                }
+            }
+        }
+        (abandoned, follow_now)
+    }
+
+    /// Whether a linked cloud `job` can still receive updates under `signed_in` given `tracked` (`None` before restore).
+    pub fn is_cloud_job_followed(
+        tracked: Option<&[(CloudJobId, AccountId)]>,
+        job: &CloudJobId,
+        signed_in: Option<&AccountId>,
+    ) -> bool {
+        tracked.is_none_or(|known| known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in))
     }
 
     /// Single domain rule deciding whether a run of `automation` (claimed by `claimant` if already on record,

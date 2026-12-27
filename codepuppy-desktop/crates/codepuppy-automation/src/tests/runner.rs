@@ -2043,3 +2043,84 @@ fn c2_7_domain_run_with_cloud_job_stays_undecided_when_other_account_cannot_ask_
     service.follow(&BTreeSet::new(), &harness.ctx());
     assert_eq!(service.run(&run_id).unwrap().phase, RunPhase::Succeeded { report: report() });
 }
+
+#[test]
+fn domain_cadence_engine_release_and_cloud_job_partition_follow_exact_rules() {
+    use crate::{SCHEDULE_RETRY_AFTER, ScheduleCadence, SchedulePollStep, StartFacts};
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId};
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_a1", CatchUpPolicy::SkipMissed));
+
+    // 1. ScheduleCadence wait escalation: first balance wait triggers refresh without NotStarted; after RETRY_AFTER both fire.
+    harness.clock.advance_millis(HOUR);
+    let mut cadence = ScheduleCadence::default();
+    let facts = StartFacts {
+        account_known: true,
+        account: Some(acct_a.clone()),
+        balance_known: false,
+        models_known: true,
+        ..StartFacts::default()
+    };
+    let zone = crate::LocalZone::default();
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &facts),
+        Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: true })
+    );
+    cadence.end_turn();
+    harness.clock.advance_millis(1_000);
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &facts),
+        Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: false })
+    );
+    cadence.end_turn();
+    harness.clock.advance_millis(SCHEDULE_RETRY_AFTER.as_millis() as u32);
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &facts),
+        Some(SchedulePollStep::AwaitBalance { record_not_started: true, refresh_balance: true })
+    );
+    cadence.end_turn();
+
+    // 2. Schedule look rhythm distinguishes Automations page (60s) vs background (900s) per AccountEpoch.
+    let epoch1 = AccountEpoch::new(1);
+    assert!(cadence.begin_schedule_look(harness.clock.monotonic(), epoch1, false));
+    cadence.end_schedule_look();
+    harness.clock.advance_millis(61_000);
+    assert!(!cadence.begin_schedule_look(harness.clock.monotonic(), epoch1, false), "background waits 900s");
+    assert!(cadence.begin_schedule_look(harness.clock.monotonic(), epoch1, true), "Automations page polls after 60s");
+    cadence.end_schedule_look();
+
+    // 3. sessions_freeing_engine & partition_awaited_cloud_jobs: Staged frees only when engine_outdated; other account's job is never abandoned.
+    harness.engine.end_before_next_steer(1);
+    let run_id = started(&service.run_now(&automation("auto_a1"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run_id).unwrap().staged.clone();
+    assert_eq!(service.run(&run_id).unwrap().phase, RunPhase::Staged);
+    let held = [staged.session_id.clone()];
+    assert!(service.sessions_freeing_engine(&held, false).is_empty(), "current engine keeps Staged run");
+    assert_eq!(service.sessions_freeing_engine(&held, true), vec![staged.session_id.clone()]);
+
+    let job_a = CloudJobId::new("job_a").unwrap();
+    let job_gone = CloudJobId::new("job_gone").unwrap();
+    service
+        .record_cloud_job(
+            &staged.session_id,
+            LinkedCloudJob { job: job_a.clone(), state: CloudJobState::Running, steps: None },
+            &harness.ctx(),
+        )
+        .unwrap();
+    service
+        .record_cloud_job(
+            &staged.session_id,
+            LinkedCloudJob { job: job_gone.clone(), state: CloudJobState::Queued, steps: None },
+            &harness.ctx(),
+        )
+        .unwrap();
+    let tracked = [(job_a.clone(), acct_a.clone())];
+    let (abandoned_b, follow_b) = service.partition_awaited_cloud_jobs(Some(&tracked), Some(&acct_b));
+    assert_eq!((abandoned_b, follow_b), (BTreeSet::from([job_gone.clone()]), Vec::new()));
+    let (abandoned_a, follow_a) = service.partition_awaited_cloud_jobs(Some(&tracked), Some(&acct_a));
+    assert_eq!((abandoned_a, follow_a), (BTreeSet::from([job_gone]), vec![job_a]));
+}

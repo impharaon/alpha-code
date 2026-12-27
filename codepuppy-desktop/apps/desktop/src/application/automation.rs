@@ -7,13 +7,11 @@
 //! with every other ledger change. The application holds the engine, never a window: closing the
 //! window a run was started from changes nothing.
 
-use std::collections::BTreeSet;
 use std::sync::Weak;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    DomainError as LedgerError, DueWork, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, ScheduleDecision,
-    StartFacts,
+    AutomationService, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, SchedulePollStep, StartFacts,
 };
 use codepuppy_cloud::{CloudJobService, JobStatus};
 use codepuppy_contracts::entities::{AccountId, AutomationId, CloudJobId, EnginePurpose, StagedPromptRef};
@@ -575,8 +573,7 @@ impl HostCore {
     fn sync_automation_context_with(&self, settings: &SettingsSnapshot, on_frame: bool) {
         let saved = saved_default(settings);
         let default_model = resolved_automation_model(&self.models, settings);
-        let has_local_work =
-            self.automation.view.service().is_some_and(|s| s.tasks().next().is_some() || !s.snapshot().runs.is_empty());
+        let has_local_work = self.automation.view.service().is_some_and(AutomationService::has_local_work);
         let engine_takes_runs = if on_frame {
             self.automation.view.engine_takes_runs()
         } else if !has_local_work {
@@ -721,12 +718,12 @@ impl HostCore {
     fn poll_schedule(&mut self, woke: bool) -> bool {
         // What is due is the business of the one process of the data root.
         let Some(owner) = self.kernel.root_ownership() else { return false };
-        let Some((turn, decision)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else {
+        let Some((turn, step)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else {
             return false;
         };
         let at = self.kernel.clock.now_utc();
-        match decision {
-            ScheduleDecision::Zone => {
+        match step {
+            SchedulePollStep::ReadZone => {
                 let mut look = AutomationJob::unasked(AutomationHost::read_zone);
                 look.settled = Box::new(move |_, _, _| {
                     drop(turn);
@@ -734,51 +731,50 @@ impl HostCore {
                 });
                 return self.automation_job(look).is_ok();
             }
-            ScheduleDecision::AwaitAccount { for_start } => {
-                if for_start && turn.wait_state(self.kernel.clock.monotonic()).1 {
+            SchedulePollStep::AwaitAccount { record_not_started } => {
+                if record_not_started {
                     self.record_unstarted(at, RunFailureReason::NotStarted);
                 }
                 return self.look_who_is_signed_in();
             }
-            ScheduleDecision::AwaitBalance => {
-                let (is_first, is_long) = turn.wait_state(self.kernel.clock.monotonic());
-                if is_long {
+            SchedulePollStep::AwaitBalance { record_not_started, refresh_balance } => {
+                if record_not_started {
                     self.record_unstarted(at, RunFailureReason::NotStarted);
                 }
-                return if (is_first || is_long) && !self.is_reading_account_status() {
+                return if refresh_balance && !self.is_reading_account_status() {
                     self.look_at_account();
                     true
                 } else {
                     false
                 };
             }
-            ScheduleDecision::AwaitModels => {
-                if turn.wait_state(self.kernel.clock.monotonic()).1 {
+            SchedulePollStep::AwaitModels { record_not_started } => {
+                if record_not_started {
                     self.record_unstarted(at, RunFailureReason::NotStarted);
                 }
                 return self.look_which_models_there_are();
             }
-            ScheduleDecision::Start => turn.asks(),
-            ScheduleDecision::Ledger | ScheduleDecision::LookUp => {}
+            SchedulePollStep::RunLedger | SchedulePollStep::LookUpRuns | SchedulePollStep::StartDueRuns => {}
         }
-        let starts = decision == ScheduleDecision::Start;
-        let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
-        let jobs = self.cloud.host().read();
-        let abandoned: BTreeSet<CloudJobId> =
-            awaited.filter(|job| !cloud_job_tracked(jobs.as_ref(), job, None)).collect();
+        let starts = step == SchedulePollStep::StartDueRuns;
+        let tracked = tracked_cloud_jobs(self.cloud.host().read().as_ref());
+        let (abandoned, _) = self
+            .automation
+            .view
+            .service()
+            .map(|s| s.partition_awaited_cloud_jobs(tracked.as_deref(), None))
+            .unwrap_or_default();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.run_schedule(&owner, &abandoned, ids, clock)
         };
         let settled = move |own: &mut Own<'_, AutomationScope>, effects: &mut Effects, result| {
             if let Err(error) = result {
                 turn.failed(own.clock.monotonic());
-                // What cannot be written now is no news of the engine, and could not be put on record either.
-                if starts
-                    && !matches!(
-                        error,
-                        AutomationError::Domain(LedgerError::Storage(_) | LedgerError::StorageUnconfirmed)
-                    )
-                {
+                let records = match &error {
+                    AutomationError::Domain(err) => AutomationService::should_record_unstarted_error(err),
+                    AutomationError::EngineOffline | AutomationError::LedgerUnreadable(_) => true,
+                };
+                if starts && records {
                     effects.look_again(AutomationEffect::NotStarted(at, unstarted_because(&error)));
                 }
                 // Nobody pressed anything, so every window that shows the automations says why none runs.
@@ -790,18 +786,18 @@ impl HostCore {
             None
         };
         let job = AutomationJob { window: None, press: None, change: Box::new(change), settled: Box::new(settled) };
-        let queued = match decision {
-            ScheduleDecision::Ledger => self.automation_job(job),
-            ScheduleDecision::LookUp => self
+        let queued = match step {
+            SchedulePollStep::RunLedger => self.automation_job(job),
+            SchedulePollStep::LookUpRuns => self
                 .automation_engine_job(job, EngineAsk::AtWork(ActivationPolicy::OnEvent, ActivationReason::Recovery)),
-            ScheduleDecision::Start => {
+            SchedulePollStep::StartDueRuns => {
                 let ask = EngineAsk::Start(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
                 self.automation_engine_job(job, ask)
             }
-            ScheduleDecision::Zone
-            | ScheduleDecision::AwaitAccount { .. }
-            | ScheduleDecision::AwaitBalance
-            | ScheduleDecision::AwaitModels => unreachable!(),
+            SchedulePollStep::ReadZone
+            | SchedulePollStep::AwaitAccount { .. }
+            | SchedulePollStep::AwaitBalance { .. }
+            | SchedulePollStep::AwaitModels { .. } => unreachable!(),
         };
         queued.is_ok()
     }
@@ -822,9 +818,14 @@ impl HostCore {
     /// Asks the cloud about the jobs unfinished runs wait for, away from the frame, so a run ends when
     /// its last job has, whether or not anybody looks. Returns whether it handed anything over.
     fn follow_awaited_jobs(&mut self) -> bool {
-        let mut awaited = self.automation.view.awaited_cloud_jobs();
-        let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
-        awaited.retain(|job| cloud_job_tracked(jobs.as_ref(), job, Some(&account)));
+        let tracked = tracked_cloud_jobs(self.cloud.host().read().as_ref());
+        let account = self.cloud_account();
+        let (_, awaited) = self
+            .automation
+            .view
+            .service()
+            .map(|s| s.partition_awaited_cloud_jobs(tracked.as_deref(), account.as_ref()))
+            .unwrap_or_default();
         if awaited.is_empty() {
             return false;
         }
@@ -865,7 +866,8 @@ impl HostCore {
         state: &WindowState,
         settings: &SettingsSnapshot,
     ) -> feature_automation::ViewProps {
-        self.shown_automations(state, settings, self.resolved_automation_model(settings), automation_binding::props)
+        let model = resolved_automation_model(&self.models, settings);
+        self.shown_automations(state, settings, model, automation_binding::props)
     }
 
     /// The automations as the sidebar of `state` lists them under `settings`.
@@ -882,12 +884,12 @@ impl HostCore {
         word: impl Fn(&automation_binding::Shown<'_>) -> T,
     ) -> T {
         self.sync_automation_context_with(settings, true);
-        let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
+        let (tracked, account) = (tracked_cloud_jobs(self.cloud.host().read().as_ref()), self.cloud_account());
         word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
-            followed: &|job| cloud_job_tracked(jobs.as_ref(), job, Some(&account)),
+            followed: &|job| AutomationService::is_cloud_job_followed(tracked.as_deref(), job, account.as_ref()),
             account: self.account.signed_in(),
             model,
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
@@ -904,17 +906,8 @@ fn resolved_automation_model(models: &ModelsScope, settings: &SettingsSnapshot) 
     resolved.chat_model().map(ModelKey::engine_ref)
 }
 
-/// Whether `job` is still tracked in `PendingRuns`: for `Some(current)` (can be queried right now under
-/// `current`), or for `None` (tracked for any account, so never treated as abandoned across sign-in changes).
-fn cloud_job_tracked(
-    jobs: Option<&CloudJobService>,
-    job: &CloudJobId,
-    for_account: Option<&Option<AccountId>>,
-) -> bool {
-    let Some(jobs) = jobs else { return true };
-    jobs.runs()
-        .iter()
-        .any(|run| run.job() == Some(job) && for_account.is_none_or(|current| Some(&run.account) == current.as_ref()))
+fn tracked_cloud_jobs(jobs: Option<&CloudJobService>) -> Option<Vec<(CloudJobId, AccountId)>> {
+    Some(jobs?.runs().iter().filter_map(|run| Some((run.job()?.clone(), run.account.clone()))).collect())
 }
 
 /// What a run that `error` kept from starting is on record with.
@@ -1067,16 +1060,16 @@ impl DesktopHost {
         let Some(owner) = core.kernel.root_ownership() else { return Ok(0) };
         let needs_engine = core.server.engine().cloned().filter(|engine| {
             let ask = EngineAsk::Start(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
-            if ask.demand(engine).is_none() && core.models.is_known() {
-                return false;
-            }
-            let clock = core.kernel.clock.as_ref();
+            let ready = ask.demand(engine).is_none() && core.models.is_known();
             let account = core.account.signed_in();
-            core.automation
-                .view
-                .zone()
-                .and_then(|zone| Some(core.automation.view.service()?.due_at_for(clock, zone, account.as_ref())))
-                == Some(DueWork::Start)
+            core.automation.view.service().is_some_and(|service| {
+                service.needs_engine_for_sync_tick(
+                    core.kernel.clock.as_ref(),
+                    core.automation.view.zone(),
+                    account.as_ref(),
+                    ready,
+                )
+            })
         });
         let held = match needs_engine {
             Some(engine) => {
@@ -1121,7 +1114,7 @@ impl DesktopHost {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
@@ -1166,7 +1159,6 @@ mod tests {
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_ui::system::{LoginItemPort, LoginItemState, PowerChange};
 
-    use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
     use super::automation_wakes::tests::Jobs;
     use super::input::tests::system_ended;
     use super::login::tests::Entry;
@@ -1182,6 +1174,10 @@ mod tests {
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
+    use codepuppy_automation::{
+        CLOUD_JOB_POLL_EVERY as CLOUD_EVERY, SCHEDULE_FOLLOW_EVERY as FOLLOW_EVERY,
+        SCHEDULE_RETRY_AFTER as RETRY_AFTER, ZONE_REFRESH_EVERY as ZONE_EVERY,
+    };
 
     /// Something a case holds back until it says so.
     type Gate = Arc<(Mutex<bool>, Condvar)>;

@@ -259,3 +259,70 @@ fn a_note_that_a_sign_in_is_over_goes_with_it_or_with_the_next_one() {
     store.clear(CredentialSlot::Auth).unwrap();
     assert_eq!((noted(), note.exists()), (None, false));
 }
+
+#[test]
+fn an_unreadable_credential_noted_over_at_lower_or_equal_epoch_stays_ended_after_unlock_while_later_sign_in_restores() {
+    use std::sync::atomic::AtomicBool;
+
+    struct LockableSealer(AtomicBool);
+    impl CredentialSealer for LockableSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            FlipSealer.seal(plaintext)
+        }
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            FlipSealer.open(sealed)
+        }
+    }
+
+    let sealer = Arc::new(LockableSealer(AtomicBool::new(true)));
+    let (store, _, root) = store("locked-clear", sealer.clone());
+    let (table, old_id) = (table(), identity());
+    store
+        .store(CredentialRecord::Auth {
+            epoch: AccountEpoch::new(2),
+            identity: Some(&old_id),
+            edition: Some(Edition::Cn),
+            table: &table,
+        })
+        .unwrap();
+
+    // Key store locked: cold start cannot decrypt auth.json, clear notes epoch 2 over before crashing prior to unlinking auth.json.
+    sealer.0.store(false, Ordering::SeqCst);
+    let locked_read = store.read_restored();
+    assert_eq!((locked_read.restored.auth, locked_read.unreadable), (None, vec![LayoutKey::Auth]));
+    store.note_sign_in_over(AccountEpoch::new(2)).unwrap();
+    assert!(root.0.join("credentials").join("auth.json").exists());
+
+    // Key store unlocked: auth.json (epoch 2 == over_before 2) MUST be marked auth_is_over!
+    sealer.0.store(true, Ordering::SeqCst);
+    let unlocked_read = store.read_restored().restored;
+    assert_eq!(
+        (unlocked_read.auth.is_some(), unlocked_read.over_before, unlocked_read.auth_is_over),
+        (true, Some(AccountEpoch::new(2)), true)
+    );
+
+    // A later active sign-in stored at epoch 2 (even if signed-out.json stayed on disk) is NOT covered by that old end.
+    let old_note = fs::read(root.0.join("state").join("signed-out.json")).unwrap();
+    let new_id = AccountIdentity {
+        account_id: AccountId::new("acct-2").unwrap(),
+        display_name: String::from("Bob"),
+        masked_phone_or_email: String::from("b***@example.com"),
+    };
+    store
+        .store(CredentialRecord::Auth {
+            epoch: AccountEpoch::new(2),
+            identity: Some(&new_id),
+            edition: Some(Edition::Intl),
+            table: &table,
+        })
+        .unwrap();
+    fs::write(root.0.join("state").join("signed-out.json"), old_note).unwrap();
+    let later_read = store.read_restored().restored;
+    assert_eq!((later_read.auth.map(|a| a.identity), later_read.auth_is_over), (Some(new_id), false));
+}

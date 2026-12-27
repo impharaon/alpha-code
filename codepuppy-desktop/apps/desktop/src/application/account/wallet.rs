@@ -5,6 +5,7 @@
 //! meanwhile, and what it or the disk refuses is said in the window, with the way on. The window goes with
 //! its account; what the user may have paid for there is read again after every page of it, and at its end.
 
+use codepuppy_account::wallet_flow::{WalletAttemptId, WalletDesk, WalletEntry, WalletFlow, WalletFollow, WalletIssue};
 use codepuppy_platform::web_surface::{SurfaceBounds, ViewContainer, application_draws};
 use codepuppy_ui::NativeSlots;
 use feature_account::wallet::{WALLET_VIEW_KEY, WalletProps, WalletTrouble, intent_action, view};
@@ -12,18 +13,17 @@ use feature_account::wallet::{WALLET_VIEW_KEY, WalletProps, WalletTrouble, inten
 use super::*;
 use crate::shell::WalletShell;
 
-/// The window that is open.
-pub(in crate::application) struct WalletWindow {
-    id: WindowId,
+/// Window-shell presentation metadata of the open wallet window.
+pub(in crate::application) struct WalletMeta {
     locale: Locale,
-    /// How many were asked for. Only the answer to the last one is about what the window shows.
-    asked: u32,
-    shown: WalletProps,
     /// It was asked for since it was last in front.
     comes_forward: bool,
     /// It has not drawn yet what it shows.
     is_changed: bool,
 }
+
+pub(in crate::application) type AccountWalletDesk = WalletDesk<WindowId, WebPage, Message, WalletMeta>;
+type OpenWallet = WalletEntry<WindowId, WebPage, Message, WalletMeta>;
 
 /// What one frame of the window draws.
 pub(crate) struct WalletFrame {
@@ -33,39 +33,56 @@ pub(crate) struct WalletFrame {
     pub(crate) page: Option<Node>,
 }
 
-impl WalletWindow {
-    fn show(&mut self, shown: WalletProps) {
-        self.is_changed |= shown != self.shown;
-        self.shown = shown;
-    }
-
-    /// Says what keeps its page away.
-    fn tell(&mut self, trouble: WalletTrouble) {
-        let needs_sign_in = self.shown.needs_sign_in || trouble == WalletTrouble::SignInOver;
-        self.show(WalletProps { trouble: Some(trouble), needs_sign_in, ..self.shown });
+fn props_of(flow: &WalletFlow<WebPage, Message>, shown_epoch: AccountEpoch) -> WalletProps {
+    let view = flow.view_for(shown_epoch);
+    let trouble = view.trouble.map(|issue| match issue {
+        WalletIssue::SignInOver => WalletTrouble::SignInOver,
+        WalletIssue::Failed(reason) => WalletTrouble::Failed(reason),
+    });
+    WalletProps {
+        page: view.page,
+        epoch: view.epoch,
+        trouble,
+        has_page: view.has_page,
+        needs_sign_in: view.needs_sign_in,
     }
 }
 
 impl AccountScope {
-    fn wallet_in(&mut self, window: WindowId) -> Option<&mut WalletWindow> {
-        self.wallet.as_mut().filter(|wallet| wallet.id == window)
+    fn wallet_in(&mut self, window: WindowId) -> Option<&mut OpenWallet> {
+        self.wallet.in_window_mut(window)
+    }
+
+    fn wallet_props(&mut self, window: WindowId) -> Option<WalletProps> {
+        let epoch = self.live_epoch();
+        self.wallet_in(window).map(|wallet| props_of(&wallet.flow, epoch))
     }
 
     pub(super) fn is_wallet(&self, window: WindowId) -> bool {
-        self.wallet.as_ref().is_some_and(|wallet| wallet.id == window)
+        self.wallet.is_window(window)
     }
 
-    /// The page asked for as number `asked` did not come.
-    fn wallet_refused(&mut self, asked: u32, trouble: WalletTrouble) {
-        if let Some(wallet) = self.wallet.as_mut().filter(|wallet| wallet.asked == asked) {
-            wallet.tell(trouble);
-        }
+    /// The page asked for in `window` under `attempt` did not come.
+    fn wallet_refused(&mut self, window: WindowId, attempt: WalletAttemptId, issue: WalletIssue<Message>) {
+        self.wallet.refuse(window, attempt, issue, |meta| meta.is_changed = true);
     }
 
     /// Closes the page the window has, or is to have.
     fn close_wallet_page(&self) {
-        if let (Some(wallet), Some(pages)) = (&self.wallet, &self.wallet_page) {
-            pages.close_wallet_page(wallet.id);
+        if let (Some(window), Some(pages)) = (self.wallet.window(), &self.wallet_page) {
+            pages.close_wallet_page(window);
+        }
+    }
+
+    /// Says why what `window` asked of the account failed. A callback belongs to no window: the newest one
+    /// says why the sign-in failed.
+    pub(super) fn tell_asker(&mut self, windows: &mut WindowManager, window: Option<WindowId>, error: HostError) {
+        if let Some(wallet) = window.and_then(|window| self.wallet_in(window)) {
+            wallet.meta.is_changed |= wallet.flow.tell(WalletIssue::Failed(status::window_error(&error)));
+            return;
+        }
+        if let Some(window) = window.or_else(|| windows.newest()) {
+            windows.tell(window, error);
         }
     }
 }
@@ -73,31 +90,28 @@ impl AccountScope {
 impl HostCore {
     /// Opens `page` of the signed-in account's website, for a press of `window`.
     pub(in crate::application) fn open_web(&mut self, window: WindowId, page: WebPage) -> Result<(), HostError> {
-        let own = self.account.wallet_in(window).map(|wallet| wallet.locale);
+        let own = self.account.wallet_in(window).map(|wallet| wallet.meta.locale);
         let locale = self.windows.get(&window).map(|state| state.summary.locale).or(own);
         self.open_page(page, locale.unwrap_or(self.kernel.locale))
     }
 
     fn open_page(&mut self, page: WebPage, locale: Locale) -> Result<(), HostError> {
-        let AccountSeams { service, gateway, .. } = self.account_seams()?;
+        let (service, gateway) = self.account.connection().ok_or(HostError::AccountUnavailable)?;
         let snapshot = service.snapshot();
         let account = snapshot.account.ok_or(HostError::Account(AccountError::NotSignedIn))?;
         let cannot = || HostError::OperationRefused(Message::AccountWalletUnavailable);
         let pages = self.account.wallet_page.clone().ok_or_else(cannot)?;
         let surfaces = self.account.web_surfaces.clone();
-        let (epoch, held) = (self.account.published_epoch, snapshot.credential_generation);
-        let (window, asked, has_page) = match &self.account.wallet {
-            Some(open) => (open.id, open.asked + 1, open.shown.has_page),
-            None => (self.kernel.ids.mint_window_id(), 0, false),
-        };
-        let shown = WalletProps { page, epoch, trouble: None, has_page, needs_sign_in: false };
-        let open = WalletWindow { id: window, locale, asked, shown, comes_forward: true, is_changed: true };
-        self.account.wallet = Some(open);
-        self.account.reads.may_have_paid = true;
+        let (epoch, held) = (snapshot.epoch, snapshot.credential_generation);
+        let ids = Arc::clone(&self.kernel.ids);
+        let meta = WalletMeta { locale, comes_forward: true, is_changed: true };
+        let (window, attempt) =
+            self.account.wallet.begin_open(account.clone(), epoch, page, meta, || ids.mint_window_id());
+        self.account.reads.note_wallet_activity();
         pages.await_wallet_page(window);
         let path = account_binding::web_path(page);
         let ask = move || -> Settle<AccountScope> {
-            let failed = |reason| Some(WalletTrouble::Failed(reason));
+            let failed = |reason| Some(WalletIssue::Failed(reason));
             let (opened, trouble) = match service.wallet_session(gateway.as_ref(), epoch) {
                 Ok(_) if !pages.is_awaited_in(window) => (None, None),
                 Ok(session) => {
@@ -110,7 +124,7 @@ impl HostCore {
                 }
                 Err(AccountError::StaleEpoch) => (None, None),
                 Err(AccountError::Gateway(GatewayError::Refused) | AccountError::ReauthRequired) => {
-                    (None, Some(WalletTrouble::SignInOver))
+                    (None, Some(WalletIssue::SignInOver))
                 }
                 Err(refused) => (None, failed(status::window_error(&refused.into()))),
             };
@@ -123,51 +137,38 @@ impl HostCore {
                         current.wiped.wallet = opened.wallet;
                     }
                     if let Some(trouble) = trouble {
-                        own.wallet_refused(asked, trouble);
+                        own.wallet_refused(window, attempt, trouble);
                     }
                 }
                 None
             })
         };
-        let lost = WalletTrouble::Failed(Message::AccountUnreachable);
+        let lost = WalletIssue::Failed(Message::AccountUnreachable);
         let job = Job::on(LaneName::Cloud, ask).within(&[Scope::Account]);
-        if self.submit(job.if_lost(move |own, _, _| own.wallet_refused(asked, lost))).is_err() {
-            self.account.wallet_refused(asked, lost);
+        if self.submit(job.if_lost(move |own, _, _| own.wallet_refused(window, attempt, lost))).is_err() {
+            self.account.wallet_refused(window, attempt, lost);
         }
         Ok(())
     }
-}
 
-impl HostCore {
     /// Another account is there, or none: the window of the one before goes with it. Where only the sign-in
     /// of the account is over the window stays without its page and says so, and it goes on with the page
-    /// that was asked for once somebody signed in.
-    pub(super) fn wallet_follows(&mut self, epoch: AccountEpoch, now: AuthState) {
+    /// that was asked for once that same account signed in again.
+    pub(super) fn wallet_follows(&mut self, epoch: AccountEpoch, account: Option<&AccountId>, now: AuthState) {
         self.account.close_wallet_page();
-        let Some(mut wallet) = self.account.wallet.take() else { return };
-        match now {
-            AuthState::ReauthRequired => {
-                wallet.shown = WalletProps { epoch, has_page: false, ..wallet.shown };
-                wallet.tell(WalletTrouble::SignInOver);
-                self.account.wallet = Some(wallet);
+        let Some(mut wallet) = self.account.wallet.take_open() else { return };
+        match wallet.flow.follow_account(epoch, account, now) {
+            WalletFollow::StayForReauth => {
+                wallet.meta.is_changed = true;
+                self.account.wallet.put_open(wallet);
+                self.account.reads.note_wallet_activity();
             }
-            AuthState::SignedIn if wallet.shown.needs_sign_in => {
-                let (page, locale) = (wallet.shown.page, wallet.locale);
-                self.account.wallet = Some(wallet);
+            WalletFollow::Reopen(page) => {
+                let locale = wallet.meta.locale;
+                self.account.wallet.put_open(wallet);
                 self.open_page(page, locale).ok();
             }
-            _ => {}
-        }
-    }
-
-    /// Says why what `window` asked of the account failed. A callback belongs to no window: the newest one
-    /// says why the sign-in failed.
-    pub(super) fn tell_asker(&mut self, window: Option<WindowId>, error: HostError) {
-        if let Some(wallet) = window.and_then(|window| self.account.wallet_in(window)) {
-            return wallet.tell(WalletTrouble::Failed(status::window_error(&error)));
-        }
-        if let Some(window) = window.or_else(|| self.windows.newest()) {
-            self.windows.tell(window, error);
+            WalletFollow::Close => {}
         }
     }
 }
@@ -179,12 +180,12 @@ impl DesktopHost {
     }
 
     pub(crate) fn wallet_window(&self) -> Option<WindowId> {
-        self.core.borrow().account.wallet.as_ref().map(|wallet| wallet.id)
+        self.core.borrow().account.wallet.window()
     }
 
     /// What the window of the website's pages shows, if `window` is that and it is open.
     pub fn wallet_page(&self, window: WindowId) -> Option<Node> {
-        self.core.borrow_mut().account.wallet_in(window).map(|wallet| view(&wallet.shown))
+        self.core.borrow_mut().account.wallet_props(window).map(|props| view(&props))
     }
 
     /// What one frame of `window`, that of the website's pages, draws. It is white in every look, as the
@@ -195,8 +196,8 @@ impl DesktopHost {
         let theme = DesktopTheme::resolve(ThemeChoice::Light, false, look.font_size);
         let mut locale = core.kernel.locale;
         if let Some(wallet) = core.account.wallet_in(window) {
-            wallet.is_changed = false;
-            locale = wallet.locale;
+            wallet.meta.is_changed = false;
+            locale = wallet.meta.locale;
         }
         drop(core);
         WalletFrame { theme, locale, page: self.wallet_page(window) }
@@ -204,20 +205,26 @@ impl DesktopHost {
 
     /// Whether the window of the website's pages has not drawn yet what it shows.
     pub(crate) fn is_wallet_stale(&self, window: WindowId) -> bool {
-        self.core.borrow_mut().account.wallet_in(window).is_some_and(|wallet| wallet.is_changed)
+        self.core.borrow_mut().account.wallet_in(window).is_some_and(|wallet| wallet.meta.is_changed)
     }
 
     /// Whether the window of the website's pages is to come in front of the others. Said once.
     pub(crate) fn take_wallet_forward(&self, window: WindowId) -> bool {
-        self.core.borrow_mut().account.wallet_in(window).is_some_and(|wallet| std::mem::take(&mut wallet.comes_forward))
+        self.core
+            .borrow_mut()
+            .account
+            .wallet_in(window)
+            .is_some_and(|wallet| std::mem::take(&mut wallet.meta.comes_forward))
     }
 
     /// Takes a press in the window of the website's pages. What is in the way of what it asks for is said there.
     pub fn wallet_intent(&self, window: WindowId, intent: UiIntent) {
-        let shown = self.core.borrow_mut().account.wallet_in(window).map(|wallet| wallet.shown);
+        let shown = self.core.borrow_mut().account.wallet_props(window);
         let Some(action) = shown.and_then(|shown| intent_action(&shown, intent)) else { return };
         if let Err(error) = self.account_action(window, action) {
-            self.core.borrow_mut().tell_asker(Some(window), error);
+            let mut core = self.core.borrow_mut();
+            let core = &mut *core;
+            core.account.tell_asker(&mut core.windows, Some(window), error);
         }
     }
 
@@ -227,7 +234,8 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         if core.account.wallet_in(window).is_some() {
             core.account.close_wallet_page();
-            core.account.wallet = None;
+            let _ = core.account.wallet.take_open();
+            core.account.reads.note_wallet_closed();
             core.look_at_account();
         }
     }
@@ -238,8 +246,9 @@ impl DesktopHost {
         application_draws();
         let (pages, has_place) = {
             let mut core = self.core.borrow_mut();
-            let shown = core.account.wallet_in(window)?.shown;
-            (core.account.wallet_page.clone()?, shown.trouble.is_none() || shown.has_page)
+            let epoch = core.account.live_epoch();
+            let has_place = core.account.wallet_in(window)?.flow.has_slot_place_for(epoch);
+            (core.account.wallet_page.clone()?, has_place)
         };
         let slot = slots.of(WALLET_VIEW_KEY).filter(|_| has_place);
         let place = slot.as_ref().and_then(|slot| match slot.placed {
@@ -252,15 +261,12 @@ impl DesktopHost {
         let has_failed = pages.take_failure_in(window);
         let mut core = self.core.borrow_mut();
         if let Some(wallet) = core.account.wallet_in(window) {
-            if is_loaded {
-                wallet.show(WalletProps { trouble: None, has_page: true, ..wallet.shown });
-            }
-            if has_failed {
-                wallet.tell(WalletTrouble::Failed(Message::AccountUnreachable));
-            }
+            wallet.meta.is_changed |=
+                wallet.flow.note_draw(is_loaded, has_failed.then_some(Message::AccountUnreachable));
         }
         if is_loaded {
             // Something may have been paid for there.
+            core.account.reads.note_wallet_activity();
             core.look_at_account();
         }
         pages.take_title_in(window)

@@ -18,7 +18,11 @@
 
 use std::time::Instant;
 
-use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration, ServiceAt, SignInLeft};
+use codepuppy_account::wallet_flow::EpochWipePlan;
+use codepuppy_account::{
+    AccountOrigin, AccountStatusV1, AuthState, CredentialGeneration, Edition, ServiceAt, SignInChange, SignInLeft,
+    SignInOutcome,
+};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
 use codepuppy_contracts::primitives::MutationFailure;
@@ -43,10 +47,6 @@ struct AccountHost {
     gateway: Arc<dyn AccountGateway>,
     secrets: Arc<dyn SecretSource>,
     process: codepuppy_account::ProcessEndpointOverrides,
-    /// The region the next sign-in uses.
-    edition: AccountEditionChoice,
-    /// The public nonce of the pending sign-in, for the short code the page shows.
-    pending_nonce: Option<String>,
     unreadable: Vec<LayoutKey>,
 }
 
@@ -57,21 +57,15 @@ pub(super) struct AccountScope {
     published_epoch: AccountEpoch,
     published_account: Option<AccountId>,
     epoch_log: Vec<EpochPropagation>,
-    /// The epoch the stored sign-in was restored under. Any later one is of a sign-in of this run.
-    restored_epoch: Option<AccountEpoch>,
-    /// The epoch whose membership and balance are being read.
-    status_due: Option<AccountEpoch>,
-    /// The credentials are being renewed ahead of their end.
-    is_renewing: bool,
+    /// Epoch whose credentials are currently being renewed ahead of their end.
+    renewing_epoch: Option<AccountEpoch>,
     /// What the account service said to the account of `published_epoch`.
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    wipe: EpochWipe,
-    /// How many times in a row something could not be removed since the account changed last.
-    refused_wipes: usize,
+    wipe: EpochWipePlan,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     /// The window of the website's pages about the account, while it is open.
-    wallet: Option<wallet::WalletWindow>,
+    wallet: wallet::AccountWalletDesk,
     egress: Option<Arc<EngineEgress>>,
 }
 
@@ -107,28 +101,11 @@ pub(super) enum AccountEffect {
     Lost,
 }
 
-/// How far the wipe of what ended account epochs left on the disk is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EpochWipe {
-    /// Everything known of is wiped, or the account lane has it.
-    Settled,
-    /// The account lane is still to be asked.
-    Due,
-    /// Something could not be removed then. It is tried again after each pause of [`WIPE_AGAIN_AFTER`], at the
-    /// next account change, at the end of the host and by the next start.
-    Failed(MonotonicInstant),
-}
-
-/// How many seconds pass before what could not be removed is tried again: whatever holds it has ended soon, or
-/// not for a long while.
-const WIPE_AGAIN_AFTER: [u64; 6] = [10, 30, 120, 600, 3_600, 3_600];
-
 impl AccountScope {
     /// The persisted identity is restored first: every other domain starts at the account epoch it settles
     /// on, so nothing is built for an account that is already gone.
     pub(super) fn start(parts: AccountStart) -> Self {
         let AccountStart { restored, unreadable, settings, process, tier, link, gateway, secrets, .. } = parts;
-        let pending_nonce = restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
         let mut published_epoch = parts.epoch;
         let mut published_account = None;
         let (credentials, clock) = (parts.credentials, parts.clock);
@@ -142,30 +119,19 @@ impl AccountScope {
                 let service = Arc::clone(&service);
                 link.bind(AccountFactsSource { service, settings, registry, tier, process: process.clone() });
             }
-            AccountHost {
-                service,
-                gateway,
-                secrets,
-                process,
-                edition: snapshot.edition.map_or_else(AccountEditionChoice::default, account_binding::choice_of),
-                pending_nonce: pending_nonce.filter(|_| snapshot.sign_in_pending),
-                unreadable,
-            }
+            AccountHost { service, gateway, secrets, process, unreadable }
         });
         Self {
             host,
             published_epoch,
             published_account,
             epoch_log: Vec::new(),
-            restored_epoch: None,
-            status_due: None,
-            is_renewing: false,
-            reads: AccountReads::default(),
+            renewing_epoch: None,
+            reads: AccountReads::for_epoch(published_epoch),
             web_surfaces: parts.web_surfaces,
-            wipe: EpochWipe::Settled,
-            refused_wipes: 0,
+            wipe: EpochWipePlan::default(),
             wallet_page: parts.wallet_page,
-            wallet: None,
+            wallet: wallet::AccountWalletDesk::default(),
             egress: parts.egress,
         }
     }
@@ -175,15 +141,32 @@ impl AccountScope {
         self.published_epoch
     }
 
+    /// Live epoch of the account domain; falls back to `published_epoch` in builds without one.
+    pub(super) fn live_epoch(&self) -> AccountEpoch {
+        self.service().map_or(self.published_epoch, |service| service.current_epoch())
+    }
+
+    /// Snapshot and epoch-verified readings in one place: anything not read for this snapshot's epoch is loading.
+    pub(super) fn shown(&self, known: bool) -> (Option<AccountSnapshot>, &AccountReads) {
+        let snapshot = self.service().filter(|_| known).map(|service| service.snapshot());
+        let reads = self.reads.shown(snapshot.as_ref().map(|s| s.epoch));
+        (snapshot, reads)
+    }
+
     /// Whether what was asked under `epoch` is for whoever is signed in now. What was asked before the stored
     /// sign-in was read is.
     pub(super) fn is_still(&self, epoch: AccountEpoch) -> bool {
-        epoch == self.published_epoch || self.restored_epoch == Some(self.published_epoch)
+        self.service()
+            .map_or(epoch == self.published_epoch, |service| service.continues_epoch(epoch, self.published_epoch))
     }
 
     /// The account domain; `None` in a build without one.
     pub(super) fn service(&self) -> Option<&Arc<AccountService>> {
         self.host.as_ref().map(|account| &account.service)
+    }
+
+    pub(super) fn is_signed_in(&self) -> bool {
+        self.service().is_some_and(|service| service.is_signed_in())
     }
 
     /// Whether the turns on models of the platform wait for new credentials that do not come.
@@ -209,7 +192,56 @@ impl AccountScope {
 
     /// The region the next sign-in uses.
     pub(super) fn edition(&self) -> Option<AccountEditionChoice> {
-        self.host.as_ref().map(|account| account.edition)
+        self.service().map(|service| account_binding::choice_of(service.chosen_edition()))
+    }
+
+    pub(super) fn resolve(&self, settings: &SettingsSnapshot) -> Result<RouteSelection, HostError> {
+        let account = self.host.as_ref().ok_or(HostError::AccountUnavailable)?;
+        let manual = settings.endpoints.clone().unwrap_or_default();
+        Ok(account.service.resolve_endpoints(&account.process, &manual)?)
+    }
+
+    fn wallet_owner(&self, snapshot: &AccountSnapshot) -> WalletOwner {
+        let Some(service) = self.service() else { return WalletOwner::Nobody };
+        match service.account_origin(snapshot) {
+            AccountOrigin::Nobody => WalletOwner::Nobody,
+            AccountOrigin::Restored(account) => WalletOwner::Restored(account),
+            AccountOrigin::SignedIn(account) => WalletOwner::SignedIn(account),
+        }
+    }
+
+    pub(super) fn keyed_services(&self) -> BTreeSet<ServiceAt> {
+        self.service().map(|service| service.keyed_services()).unwrap_or_default()
+    }
+
+    fn sign_in_runner(
+        &self,
+        change: AccountChange,
+    ) -> Result<impl FnOnce() -> Result<AccountDone, HostError> + Send + 'static, HostError> {
+        let account = self.host.as_ref().ok_or(HostError::AccountUnavailable)?;
+        let (service, gateway, secrets) =
+            (Arc::clone(&account.service), Arc::clone(&account.gateway), Arc::clone(&account.secrets));
+        Ok(move || {
+            let step = match change {
+                AccountChange::Start(edition) => {
+                    let mut verifier_bytes = [0u8; VERIFIER_BYTES];
+                    let mut nonce_bytes = [0u8; NONCE_BYTES];
+                    secrets.fill(&mut verifier_bytes).map_err(|_| HostError::RandomSource)?;
+                    secrets.fill(&mut nonce_bytes).map_err(|_| HostError::RandomSource)?;
+                    SignInChange::Start { edition, verifier_bytes, nonce_bytes, lifetime_ms: PKCE_LIFETIME_MS }
+                }
+                AccountChange::Step(step) => step,
+            };
+            match service.change_sign_in(gateway.as_ref(), step) {
+                Ok(SignInOutcome::Started { .. } | SignInOutcome::Cancelled) => Ok(AccountDone::Pending),
+                Ok(SignInOutcome::SignedOut { left }) => Ok(AccountDone::SignedOut { left }),
+                Ok(SignInOutcome::SignedIn { persisted, .. }) => {
+                    Ok(AccountDone::SignedIn { not_kept: persisted.err() })
+                }
+                Err(AccountError::Gateway(error)) => Err(HostError::Gateway(error)),
+                Err(error) => Err(HostError::Account(error)),
+            }
+        })
     }
 
     pub(super) const fn egress(&self) -> Option<&Arc<EngineEgress>> {
@@ -241,112 +273,26 @@ impl AccountScope {
     /// Notes with the change to `epoch` what the wipe that followed it removed.
     fn epochs_wiped(&mut self, epoch: AccountEpoch, (report, left): (EpochWipeReport, bool), now: MonotonicInstant) {
         if left || !report.failures.is_empty() {
-            self.wipe_failed(now);
+            self.wipe.note_failed(now);
         }
         if let Some(change) = self.epoch_log.iter_mut().rfind(|change| change.epoch == epoch) {
             change.wiped.wiped.extend(report.wiped);
             change.wiped.failures.extend(report.failures);
         }
     }
-
-    /// Something of an ended epoch may still be there. One that is due again since is not put off.
-    fn wipe_failed(&mut self, now: MonotonicInstant) {
-        if self.wipe == EpochWipe::Settled {
-            self.wipe = EpochWipe::Failed(now);
-            self.refused_wipes += 1;
-        }
-    }
-
-    /// Whether the account lane is to be asked for the wipe now.
-    fn wipes_now(&self, now: impl FnOnce() -> MonotonicInstant) -> bool {
-        match self.wipe {
-            EpochWipe::Settled => false,
-            EpochWipe::Due => true,
-            EpochWipe::Failed(at) => WIPE_AGAIN_AFTER
-                .get(self.refused_wipes.saturating_sub(1))
-                .is_some_and(|pause| now().saturating_elapsed_since(at) >= pause * 1_000_000_000),
-        }
-    }
 }
 
-/// A change of the sign-in.
 enum AccountChange {
-    Start(AccountEditionChoice),
-    Cancel,
-    /// Signs out the account of this epoch; another one is left alone.
-    SignOut(AccountEpoch),
-    Callback(PkceCallback),
+    Start(Edition),
+    Step(SignInChange),
 }
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored {
-        unreadable: Vec<LayoutKey>,
-        pending_nonce: Option<String>,
-        epoch: AccountEpoch,
-    },
-    Started {
-        edition: AccountEditionChoice,
-        nonce: String,
-    },
-    Cancelled,
-    /// What of the sign-in could not be removed is still stored.
-    SignedOut {
-        left: Option<SignInLeft>,
-    },
-    SignedIn {
-        not_kept: Option<MutationFailure<StorageFailure>>,
-    },
-}
-
-/// What a change of the sign-in works with, on whichever thread it runs.
-struct AccountSeams {
-    service: Arc<AccountService>,
-    gateway: Arc<dyn AccountGateway>,
-    secrets: Arc<dyn SecretSource>,
-}
-
-impl AccountSeams {
-    fn run(self, change: AccountChange) -> Result<AccountDone, HostError> {
-        match change {
-            AccountChange::Start(edition) => self.start(edition),
-            AccountChange::Cancel => {
-                // Removing the stored challenge is best effort; the in-memory one is gone.
-                let _ = self.service.cancel_pkce_sign_in();
-                Ok(AccountDone::Cancelled)
-            }
-            AccountChange::SignOut(shown) => {
-                let is_shown = shown == self.service.snapshot().epoch;
-                if is_shown {
-                    self.service.sign_out();
-                }
-                Ok(AccountDone::SignedOut { left: self.service.sign_in_left().filter(|_| is_shown) })
-            }
-            AccountChange::Callback(callback) => {
-                let exchange = self.service.accept_pkce_callback(callback)?;
-                let grant = self.gateway.exchange(&exchange)?;
-                let applied = self.service.complete_sign_in(exchange.expected_epoch, grant)?;
-                Ok(AccountDone::SignedIn { not_kept: applied.persisted.err() })
-            }
-        }
-    }
-
-    fn start(self, edition: AccountEditionChoice) -> Result<AccountDone, HostError> {
-        let mut verifier = [0u8; VERIFIER_BYTES];
-        let mut nonce = [0u8; NONCE_BYTES];
-        self.secrets.fill(&mut verifier).map_err(|_| HostError::RandomSource)?;
-        self.secrets.fill(&mut nonce).map_err(|_| HostError::RandomSource)?;
-        let verifier = account_binding::base64url(&verifier);
-        let nonce = account_binding::base64url(&nonce);
-        let challenge = account_binding::code_challenge(&verifier);
-        self.service.begin_pkce_sign_in(nonce.clone(), Redacted::new(verifier), PKCE_LIFETIME_MS)?;
-        if let Err(error) = self.gateway.open_authorize(account_binding::edition_of(edition), &nonce, &challenge) {
-            // Nothing waits for a browser that never opened.
-            let _ = self.service.cancel_pkce_sign_in();
-            return Err(error.into());
-        }
-        Ok(AccountDone::Started { edition, nonce })
-    }
+    Restored { unreadable: Vec<LayoutKey> },
+    Pending,
+    SignedOut { left: Option<SignInLeft> },
+    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
 }
 
 impl HostCore {
@@ -354,7 +300,7 @@ impl HostCore {
         match effect {
             AccountEffect::CredentialsUsed(held) => self.credentials_used(held),
             AccountEffect::StatusFound { epoch, found } => {
-                self.account.status_due.take_if(|due| *due == epoch);
+                self.account.reads.end_status(epoch, found.is_ok());
                 if let Ok(status) = found {
                     self.account_status_arrived(epoch, status);
                 }
@@ -363,7 +309,7 @@ impl HostCore {
             AccountEffect::Ended { window, ended } => {
                 self.start.account_restored();
                 if let Err(error) = self.account_ended(ended) {
-                    self.tell_asker(window, error);
+                    self.account.tell_asker(&mut self.windows, window, error);
                 }
                 self.restore_cloud();
                 self.look_up_registration();
@@ -377,12 +323,8 @@ impl HostCore {
         Ok(())
     }
 
-    /// The data root was emptied: no sign-in waits for its browser any more.
-    pub(super) fn sign_in_cleared(&mut self) {
-        if let Some(account) = self.account.host.as_mut() {
-            account.pending_nonce = None;
-        }
-    }
+    /// The data root was emptied: `AccountService::forget_all_credentials_by` already cleared the pending challenge.
+    pub(super) fn sign_in_cleared(&mut self) {}
 
     /// A call may have renewed the credentials, or learned that the sign-in is over: subscribers
     /// hear of it here, on the host's thread.
@@ -407,15 +349,6 @@ impl HostCore {
         }
     }
 
-    fn account_seams(&self) -> Result<AccountSeams, HostError> {
-        let account = self.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
-        Ok(AccountSeams {
-            service: Arc::clone(&account.service),
-            gateway: Arc::clone(&account.gateway),
-            secrets: Arc::clone(&account.secrets),
-        })
-    }
-
     /// Queues the restore of the stored sign-in on the account lane, once.
     pub(super) fn restore_account(&mut self) -> Result<(), TaskSubmitError> {
         let Some(files) = self.start.take_account() else { return Ok(()) };
@@ -428,9 +361,8 @@ impl HostCore {
         let source = files.clone();
         let queued = self.queue(AccountScope::change_job(None, move || {
             let report = source.read_restored();
-            let pending_nonce = report.restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
-            let epoch = service.restore_signed_in(report.restored).epoch;
-            Ok(AccountDone::Restored { unreadable: report.unreadable, pending_nonce, epoch })
+            service.restore_signed_in(report.restored);
+            Ok(AccountDone::Restored { unreadable: report.unreadable })
         }));
         if queued.is_err() {
             self.start.account_due(files);
@@ -446,44 +378,23 @@ impl HostCore {
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
         let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
-            Ok(AccountDone::Started { edition, nonce }) => {
-                account.edition = edition;
-                account.pending_nonce = Some(nonce);
-                return Ok(None);
-            }
-            Ok(AccountDone::Restored { unreadable, pending_nonce, epoch }) => {
+            Ok(AccountDone::Pending) => return Ok(None),
+            Ok(AccountDone::Restored { unreadable }) => {
                 account.unreadable = unreadable;
-                account.pending_nonce = pending_nonce;
-                self.account.restored_epoch = Some(epoch);
                 // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
-                self.account.wipe = EpochWipe::Due;
+                self.account.wipe.mark_due();
                 None
             }
             Ok(AccountDone::SignedIn { not_kept: failure }) => {
                 not_kept = failure;
                 Some(LinkOutcome::SignedIn { stored: not_kept.is_none() })
             }
-            Ok(AccountDone::Cancelled) => {
-                account.pending_nonce = None;
-                return Ok(None);
-            }
             Ok(AccountDone::SignedOut { left: still_there }) => {
                 left = still_there;
                 None
             }
-            Err(error) => {
-                if !snapshot.sign_in_pending {
-                    account.pending_nonce = None;
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
-        if !snapshot.sign_in_pending {
-            account.pending_nonce = None;
-        }
-        if let Some(edition) = snapshot.edition {
-            account.edition = account_binding::choice_of(edition);
-        }
         self.publish_account();
         if restored {
             self.restore_stored_models();
@@ -510,22 +421,14 @@ impl HostCore {
 
     fn ask_account_status(&mut self) -> Result<(), HostError> {
         self.read_account_status()?;
-        self.account.status_due = Some(self.account.published_epoch);
+        self.account.reads.begin_status(self.account.epoch());
         Ok(())
     }
 
     /// Whether the platform is being asked what the account has. Without the lane that asks nothing is.
     pub(super) fn is_reading_account_status(&self) -> bool {
-        self.account.status_due == Some(self.account.published_epoch) && self.kernel.lanes.cloud.pending() > 0
-    }
-
-    fn require_sign_in(&self) -> Result<(), HostError> {
-        let account = self.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
-        match account.service.snapshot().auth_state {
-            AuthState::SignedIn => Ok(()),
-            AuthState::ReauthRequired => Err(HostError::OperationRefused(Message::AccountReauthRequired)),
-            AuthState::SignedOut => Err(HostError::Account(AccountError::NotSignedIn)),
-        }
+        self.account.reads.shown(Some(self.account.live_epoch())).is_reading_status()
+            && self.kernel.lanes.cloud.pending() > 0
     }
 
     /// The account page of `window`.
@@ -534,21 +437,14 @@ impl HostCore {
     }
 
     fn account_props(&self, locale: Locale) -> feature_account::ViewProps {
-        let host = self.account.host.as_ref();
-        let sign_in = host.filter(|_| self.start.account_known()).map(|account| account.service.snapshot());
-        let state = if host.is_some() && sign_in.is_none() {
+        let (sign_in, reads) = self.account.shown(self.start.account_known());
+        let state = if self.account.host.is_some() && sign_in.is_none() {
             feature_account::AccountViewState::Reading
         } else {
-            let nonce = host.and_then(|account| account.pending_nonce.as_deref());
-            account_binding::state(sign_in.as_ref(), nonce, &self.account.reads, locale)
+            let nonce = sign_in.as_ref().and_then(|_| self.account.service()?.pending_state_nonce());
+            account_binding::state(sign_in.as_ref(), nonce.as_deref(), reads, locale)
         };
         feature_account::ViewProps { state, edition: self.account.edition().unwrap_or_default() }
-    }
-
-    pub(super) fn resolve(&self, settings: &SettingsSnapshot) -> Result<RouteSelection, HostError> {
-        let account = self.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
-        let manual = settings.endpoints.clone().unwrap_or_default();
-        Ok(account.service.resolve_endpoints(&account.process, &manual)?)
     }
 
     /// Tells every subscriber about the account domain's current state: the models domain its
@@ -560,18 +456,19 @@ impl HostCore {
         // Facts of the account domain's current epoch are never older than the models domain's.
         self.take_account_facts(facts).ok();
         if snapshot.epoch != self.account.published_epoch {
+            let owner = self.account.wallet_owner(&snapshot);
             let wiped = self
                 .account
                 .web_surfaces
                 .as_ref()
-                .map(|sink| sink.account_epoch_changed(snapshot.epoch, self.wallet_owner(&snapshot)))
+                .map(|sink| sink.account_epoch_changed(snapshot.epoch, owner))
                 .unwrap_or_default();
-            self.account.wipe = EpochWipe::Due;
+            self.account.wipe.mark_due();
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
             let previous_account = std::mem::replace(&mut self.account.published_account, snapshot.account.clone());
-            self.account.reads = AccountReads::default();
+            self.account.reads = AccountReads::for_epoch(snapshot.epoch);
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view().pending.len();
@@ -609,7 +506,7 @@ impl HostCore {
                 waiting_cloud_runs: self.cloud_waiting(),
                 preview_effects,
             });
-            self.wallet_follows(snapshot.epoch, snapshot.auth_state);
+            self.wallet_follows(snapshot.epoch, snapshot.account.as_ref(), snapshot.auth_state);
         }
         self.wipe_ended_epochs();
         self.sync_provider_keys();
@@ -625,26 +522,13 @@ impl HostCore {
         self.kernel.redraw();
     }
 
-    /// Whose wallet the epoch of `snapshot` opens.
-    fn wallet_owner(&self, snapshot: &AccountSnapshot) -> WalletOwner {
-        match snapshot.account.clone() {
-            None => WalletOwner::Nobody,
-            Some(account) if self.account.restored_epoch == Some(snapshot.epoch) => WalletOwner::Restored(account),
-            Some(account) => WalletOwner::SignedIn(account),
-        }
-    }
-
     /// Hands the wipe that is due to the account lane of a staged start, else does it here. A lane that
     /// refuses it is asked again by the next poll and at the end of the host, and so is a disk, after a while.
     pub(super) fn wipe_ended_epochs(&mut self) {
         let clock = Arc::clone(&self.kernel.clock);
-        if !self.account.wipes_now(|| clock.monotonic()) {
+        if !self.account.wipe.take_if_due(|| clock.monotonic()) {
             return;
         }
-        if self.account.wipe == EpochWipe::Due {
-            self.account.refused_wipes = 0;
-        }
-        self.account.wipe = EpochWipe::Settled;
         let left = self.account.service().filter(|service| service.sign_in_left().is_some()).cloned();
         let sink = self.account.web_surfaces.clone();
         if left.is_none() && sink.is_none() {
@@ -667,27 +551,25 @@ impl HostCore {
                 None
             })
         };
-        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe_failed(begun));
+        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe.note_failed(begun));
         if self.submit(wipe).is_err() {
-            self.account.wipe = EpochWipe::Due;
+            self.account.wipe.requeue();
         }
     }
 
     /// Tries what is still to be wiped once more and waits for it until `deadline`: no session of an
     /// ended epoch outlives the host. Returns whether something is left on the disk.
     pub(super) fn finish_epoch_wipe(&mut self, deadline: Instant) -> bool {
-        if matches!(self.account.wipe, EpochWipe::Failed(_)) {
-            self.account.wipe = EpochWipe::Due;
-        }
+        self.account.wipe.promote_failed_for_shutdown();
         self.wipe_ended_epochs();
         let ended = self.kernel.lanes.account.finish_until(deadline);
         self.absorb_jobs(ended);
-        self.account.wipe != EpochWipe::Settled
+        !self.account.wipe.is_settled()
     }
 
     /// The services the user added that have a key, each at the address it is for.
     pub(super) fn keyed_services(&self) -> BTreeSet<ServiceAt> {
-        self.account.service().map(|service| service.byok_status().services.into_keys().collect()).unwrap_or_default()
+        self.account.keyed_services()
     }
 }
 
@@ -736,7 +618,7 @@ impl DesktopHost {
     pub fn resolve_endpoints(&self) -> Result<RouteSelection, HostError> {
         let core = self.core.borrow();
         let settings = core.settings.shared_snapshot();
-        core.resolve(&settings)
+        core.account.resolve(&settings)
     }
 
     /// A press on the account page. The press carries the account epoch the window showed, not
@@ -774,11 +656,15 @@ impl DesktopHost {
                 return Err(HostError::UnknownWindow);
             }
             core.mark(StartupMilestone::InputReady);
-            let account = core.account.host.as_mut().ok_or(HostError::AccountUnavailable)?;
-            let epoch = account.service.snapshot().epoch;
+            let account = core.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
+            let epoch = account.service.current_epoch();
             match action {
-                AccountAction::CancelSignIn => AccountChange::Cancel,
-                AccountAction::SignIn(edition) => AccountChange::Start(edition),
+                AccountAction::CancelSignIn => {
+                    let revoked = account.service.revoke_pending_sign_in();
+                    core.kernel.redraw();
+                    AccountChange::Step(SignInChange::ClearCancelled(revoked))
+                }
+                AccountAction::SignIn(edition) => AccountChange::Start(account_binding::edition_of(edition)),
                 // A press of a window drawn for an earlier account is dropped.
                 AccountAction::SignOut { epoch: shown }
                 | AccountAction::Reauthenticate { epoch: shown }
@@ -798,8 +684,8 @@ impl DesktopHost {
                     return Ok(());
                 }
                 AccountAction::OpenWeb { page, .. } => return core.open_web(window, page),
-                AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
-                AccountAction::Reauthenticate { .. } => AccountChange::Start(account.edition),
+                AccountAction::SignOut { epoch: shown } => AccountChange::Step(SignInChange::SignOut(shown)),
+                AccountAction::Reauthenticate { .. } => AccountChange::Start(account.service.chosen_edition()),
             }
         };
         self.change_account(Some(window), change).map(|_| ())
@@ -812,16 +698,16 @@ impl DesktopHost {
         window: Option<WindowId>,
         change: AccountChange,
     ) -> Result<Option<LinkOutcome>, HostError> {
-        let seams = {
+        let run = {
             let mut core = self.core.borrow_mut();
-            let seams = core.account_seams()?;
+            let run = core.account.sign_in_runner(change)?;
             if core.start.is_staged() {
-                core.submit(AccountScope::change_job(window, move || seams.run(change)))?;
+                core.submit(AccountScope::change_job(window, run))?;
                 return Ok(None);
             }
-            seams
+            run
         };
-        let ended = seams.run(change);
+        let ended = run();
         self.core.borrow_mut().account_ended(ended)
     }
 
@@ -829,7 +715,7 @@ impl DesktopHost {
         let DeepLinkRoute::AuthCallback { state, code } = route else {
             return Err(HostError::DeepLink(DeepLinkError::UnknownRoute));
         };
-        let callback = AccountChange::Callback(PkceCallback { state_nonce: state, code });
+        let callback = AccountChange::Step(SignInChange::Callback(PkceCallback { state_nonce: state, code }));
         Ok(self.change_account(None, callback)?.unwrap_or(LinkOutcome::SigningIn))
     }
 }
@@ -948,9 +834,12 @@ mod tests {
     struct Website {
         nonce: Mutex<String>,
         next: Mutex<String>,
+        exchanges: Mutex<usize>,
+        exchange_held: Mutex<Option<mpsc::Receiver<()>>>,
         /// The refresh credentials a wallet session was asked for with.
         wallets: Mutex<Vec<String>>,
         refuses: Mutex<Option<GatewayError>>,
+        refuse_next: Mutex<Option<GatewayError>>,
         /// The next session is answered only once this says so.
         held: Mutex<Option<mpsc::Receiver<()>>>,
     }
@@ -962,6 +851,10 @@ mod tests {
         }
 
         fn exchange(&self, _: &PkceExchange) -> Result<SignInGrant, GatewayError> {
+            *self.exchanges.lock().unwrap() += 1;
+            if let Some(held) = self.exchange_held.lock().unwrap().take() {
+                held.recv().unwrap();
+            }
             let name = self.next.lock().unwrap().clone();
             let issued_at = UtcTimestamp::from_epoch_millis(0);
             let expires_at = UtcTimestamp::from_epoch_millis(i64::MAX / 2);
@@ -990,7 +883,8 @@ mod tests {
             if let Some(held) = self.held.lock().unwrap().take() {
                 held.recv().unwrap();
             }
-            match *self.refuses.lock().unwrap() {
+            let refusal = self.refuse_next.lock().unwrap().take().or(*self.refuses.lock().unwrap());
+            match refusal {
                 Some(refusal) => Err(refusal),
                 None => Ok(WalletSession {
                     ticket: Redacted::new(format!("ticket-of-{}", refresh_token.expose_secret())),
@@ -1399,5 +1293,219 @@ mod tests {
                 "restarted process must recover pre-recorded orphan and delete it once (signed_out_first={signs_out_first})"
             );
         }
+    }
+
+    #[test]
+    fn cancelling_in_desktop_host_while_callback_exchange_is_in_flight_prevents_sign_in() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        let win2 = desktop.host.open_window(Surface::Account).window();
+        "ada".clone_into(&mut desktop.website.next.lock().unwrap());
+        desktop.act(AccountAction::SignIn(AccountEditionChoice::default()));
+        let nonce = desktop.website.nonce.lock().unwrap().clone();
+
+        let (release, held) = mpsc::channel();
+        *desktop.website.exchange_held.lock().unwrap() = Some(held);
+        desktop.host.ingest_deep_link(&format!("codepuppy://auth/callback?state={nonce}&code=granted")).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while *desktop.website.exchanges.lock().unwrap() == 0 {
+            assert!(Instant::now() < deadline);
+            desktop.host.poll_background();
+            std::thread::yield_now();
+        }
+
+        // Another window cancels while the token exchange is blocked on the Account lane.
+        desktop.host.account_action(win2, AccountAction::CancelSignIn).unwrap();
+        release.send(()).unwrap();
+        desktop.settle();
+        let snap = desktop.host.account_snapshot().unwrap();
+        assert_eq!((snap.auth_state, snap.account), (AuthState::SignedOut, None));
+    }
+
+    #[test]
+    fn a_closed_wallet_windows_late_failure_never_pollutes_a_newly_opened_wallet_window() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        desktop.sign_in("a");
+        let epoch = desktop.epoch();
+
+        // W1 opens TopUp; its session exchange is held and configured to fail once.
+        let (release_w1, held_w1) = mpsc::channel();
+        *desktop.website.held.lock().unwrap() = Some(held_w1);
+        *desktop.website.refuse_next.lock().unwrap() = Some(GatewayError::Unreachable);
+        desktop.host.account_action(desktop.window, AccountAction::OpenWeb { page: WebPage::TopUp, epoch }).unwrap();
+        let w1 = desktop.host.wallet_window().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while desktop.website.wallets.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            desktop.host.poll_background();
+            std::thread::yield_now();
+        }
+
+        // User closes W1 and immediately opens W2 (Plans) whose session succeeds once W1 releases the Cloud lane.
+        desktop.host.close_wallet_window(w1);
+        desktop.host.account_action(desktop.window, AccountAction::OpenWeb { page: WebPage::Plans, epoch }).unwrap();
+        let w2 = desktop.host.wallet_window().unwrap();
+        assert_ne!(w1, w2);
+
+        // W1 finishes with Unreachable, then W2 finishes cleanly: W1's failure must never pollute W2.
+        release_w1.send(()).unwrap();
+        desktop.settle();
+        let w2_page = desktop.wallet_says().unwrap();
+        assert_eq!(
+            w2_page.contains("account.unreachable"),
+            false,
+            "W1's failure receipt must never pollute W2: {w2_page}"
+        );
+    }
+
+    #[test]
+    fn switching_accounts_before_receipt_absorbs_shows_loading_instead_of_previous_accounts_data() {
+        use codepuppy_account::AccountOverview;
+        use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor};
+        use feature_account::{AccountViewState, Loaded};
+
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        desktop.sign_in("a");
+        desktop.open_wallet();
+        let wallet_win = desktop.host.wallet_window().unwrap();
+        let epoch_a = desktop.epoch();
+        {
+            let mut core = desktop.host.core.borrow_mut();
+            let clock = crate::bindings::wall_time::WallClock::read(core.kernel.clock.as_ref(), Vec::new());
+            let money = MoneyMinor::new(8_800, CurrencyCode::parse("CNY").unwrap());
+            let overview = AccountOverview { balance: money, plan: None, today_tokens: 42, daily_tokens: vec![20, 42] };
+            let said = crate::application::account::overview::Said {
+                what: overview,
+                at: UtcTimestamp::from_epoch_millis(0),
+                clock,
+            };
+            let now = core.kernel.clock.monotonic();
+            core.account.reads.begin_overview(epoch_a, now);
+            core.account.reads.settle_overview(epoch_a, Ok(said), false);
+            if let Some(w) = core.account.wallet.in_window_mut(wallet_win) {
+                w.flow.note_draw(false, Some(Message::AccountUnreachable));
+            }
+        }
+
+        // Background Account worker commits B in AccountService before the main thread absorbs AccountEffect::Ended.
+        let service = desktop.host.account_service().unwrap();
+        service
+            .begin_pkce_sign_in(
+                String::from("nb"),
+                Redacted::new(String::from("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")),
+                None,
+            )
+            .unwrap();
+        let ex = service
+            .accept_pkce_callback(PkceCallback {
+                state_nonce: String::from("nb"),
+                code: Redacted::new(String::from("c")),
+            })
+            .unwrap();
+        "b".clone_into(&mut desktop.website.next.lock().unwrap());
+        let grant_b = desktop.website.exchange(&ex).unwrap();
+        service.complete_pkce_exchange(&ex, grant_b).unwrap();
+        assert_ne!(service.current_epoch(), epoch_a);
+
+        // Before `poll_background` / `publish_account` runs, page, menu and wallet must ALREADY show loading for B, never A's ¥88.00 or trouble!
+        {
+            let core = desktop.host.core.borrow();
+            let AccountViewState::SignedIn(view) = core.account_page(desktop.window).state else { panic!() };
+            assert_eq!(view.overview, Loaded::Loading, "B's page must not show A's ¥88.00 balance");
+            let settings = core.settings.shared_snapshot();
+            let menu = core.account_menu(core.windows.get(&desktop.window).unwrap(), &settings);
+            assert_eq!(menu.summary, None, "B's menu must not show A's summary");
+        }
+        let wallet_node = format!("{:?}", desktop.host.wallet_page(wallet_win).unwrap());
+        assert_eq!(wallet_node.contains("account.unreachable"), false, "wallet must not show A's trouble under B");
+    }
+
+    #[test]
+    fn initial_wallet_load_read_does_not_consume_top_up_focus_refresh_on_return_to_main_window() {
+        use codepuppy_platform::web_surface::{SurfaceBounds, ViewContainer};
+        use codepuppy_ui::NativeSlots;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LoadedOnceWalletPage(AtomicBool);
+        impl WalletPagePort for LoadedOnceWalletPage {
+            fn await_wallet_page(&self, _: WindowId) {}
+            fn is_awaited_in(&self, _: WindowId) -> bool {
+                true
+            }
+            fn open_wallet_page(&self, _: WindowId) -> Result<(), GatewayError> {
+                Ok(())
+            }
+            fn draw_in(&self, _: WindowId, _: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
+                self.0.swap(false, Ordering::SeqCst)
+            }
+            fn close_wallet_page(&self, _: WindowId) {}
+        }
+
+        struct SummaryCloud(AtomicUsize);
+        impl CloudTransportPort for SummaryCloud {
+            fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+                let body = match request.route() {
+                    CloudRoute::AccountOverview => {
+                        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "balanceFen": n * 10_000,
+                            "walletUsedFen": 0,
+                            "plan": { "id": "none", "status": "none" },
+                            "usage": { "todayTokens": 0, "weekTokens": 0, "tasksThisMonth": 0 },
+                            "usageSeries": [],
+                        })
+                    }
+                    CloudRoute::AccountStatus => serde_json::json!({
+                        "schema_version": 1,
+                        "account": {
+                            "suspended": false,
+                            "plan": { "status": "none", "tier": "free" },
+                            "wallet": { "balance_fen": 10_000, "available_fen": 10_000 },
+                            "admission": { "ok": true },
+                        },
+                    }),
+                    CloudRoute::Schedules => serde_json::json!({ "schedules": [] }),
+                    CloudRoute::FiredJobs => serde_json::json!({ "jobs": [] }),
+                    _ => return Err(MutationFailure::definite(CloudFailure::NotFound)),
+                };
+                Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+            }
+            fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+                Some(Redacted::new(format!("{route:?} of {}", epoch.get())))
+            }
+            fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
+                ReconcileFinding::NotReceived
+            }
+        }
+
+        let root = Root::new();
+        let cloud = Arc::new(SummaryCloud(AtomicUsize::new(0)));
+        let desktop = Desktop::with(&root, Some(cloud.clone()));
+        desktop.host.core.borrow_mut().account.wallet_page =
+            Some(Arc::new(LoadedOnceWalletPage(AtomicBool::new(true))));
+        desktop.sign_in("a");
+        let after_sign_in = cloud.0.load(Ordering::SeqCst);
+        assert!(after_sign_in >= 1);
+
+        // Open Top-Up and let `draw_wallet` report `is_loaded = true`, triggering the pre-payment initial-load read.
+        desktop.open_wallet();
+        let wallet_win = desktop.host.wallet_window().unwrap();
+        desktop.host.draw_wallet(wallet_win, &NativeSlots::default());
+        desktop.settle();
+        let after_wallet_load = cloud.0.load(Ordering::SeqCst);
+        assert_eq!(after_wallet_load, after_sign_in + 1, "initial wallet load triggered pre-payment read");
+
+        // External payment completes without closing wallet; user returns focus to main window within 30s.
+        desktop.host.window_focused(desktop.window);
+        desktop.settle();
+        assert_eq!(cloud.0.load(Ordering::SeqCst), after_wallet_load + 1, "focus return must re-read paid balance");
+
+        // Immediate second focus without new wallet load stays quiet.
+        desktop.host.window_focused(desktop.window);
+        desktop.settle();
+        assert_eq!(cloud.0.load(Ordering::SeqCst), after_wallet_load + 1);
     }
 }

@@ -17,8 +17,9 @@ use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySou
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
-    ModelAccess, PkceCallback, PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement,
-    RenewalTicketId, RestoredAccount, SignInGrant, SignInLeft, StoredAuth,
+    AccountOrigin, ModelAccess, PkceCallback, PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome,
+    RenewalSettlement, RenewalTicketId, RestoredAccount, SignInChange, SignInGrant, SignInLeft, SignInOutcome,
+    StoredAuth,
 };
 use crate::{AuthState, Command, CredentialSlot, CredentialTable, CredentialWriter, DomainError};
 
@@ -352,6 +353,7 @@ fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
     let restored = RestoredAccount {
         auth: Some(auth),
         over_before: None,
+        auth_is_over: false,
         pending_sign_in: None,
         byok,
         env_secrets: AllowedEnvSecrets::default(),
@@ -1179,4 +1181,560 @@ fn a_noted_sign_in_is_not_taken_up_again_and_every_later_one_is() {
         assert_eq!((restored.auth_state, restored.epoch), (AuthState::SignedIn, stored), "{over:?}");
         assert_eq!(h.service.sign_in_left(), None);
     }
+}
+
+#[test]
+fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_tracks_origin() {
+    let pre_read = || {
+        let table = CredentialTable::from_issued(issued("a", at(900_000), true), at(0)).unwrap();
+        let auth =
+            StoredAuth { epoch: AccountEpoch::new(4), identity: identity("a"), edition: Some(Edition::Intl), table };
+        let pending = crate::PkceChallengeState::new(String::from("nonce-old"), secret(VERIFIER), at(0), None).unwrap();
+        let mut byok = ByokKeyTable::default();
+        byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-old")).unwrap();
+        let mut env_secrets = AllowedEnvSecrets::default();
+        env_secrets.set(EnvSecretName::parse("EXA_API_KEY").unwrap(), secret("exa-old"));
+        RestoredAccount {
+            auth: Some(auth),
+            over_before: None,
+            auth_is_over: false,
+            pending_sign_in: Some(pending),
+            byok,
+            env_secrets,
+            discovery: Some(found("https://cleared-discovery.test")),
+        }
+    };
+
+    // 1. Data clear before late disk read arrives: nothing (auth, pkce, keys, env, discovery) may come back.
+    let cleared = harness();
+    cleared.service.forget_all_credentials();
+    cleared.service.forget_discovery();
+    let after_clear = cleared.service.restore_signed_in(pre_read());
+    let late_pending =
+        crate::PkceChallengeState::new(String::from("nonce-late"), secret(VERIFIER), at(0), None).unwrap();
+    let after_pending = cleared.service.restore_pending_sign_in(late_pending);
+    assert_eq!((after_clear.auth_state, after_clear.account), (AuthState::SignedOut, None));
+    assert!(!after_pending.sign_in_pending && cleared.service.pending_state_nonce().is_none());
+    assert!(after_clear.byok_providers.is_empty() && after_clear.env_variable_names.is_empty());
+    assert_eq!(cleared.service.restored_epoch(), None);
+    let route = cleared
+        .service
+        .resolve_endpoints(&ProcessEndpointOverrides::default(), &EndpointOverridesV1::default())
+        .unwrap();
+    assert_ne!(route.preferred.platform.as_str(), "https://cleared-discovery.test");
+
+    // 2. Staged start empty restore decides nothing, then actual restore records Restored origin & continues startup epoch.
+    let h = harness();
+    let initial = h.service.restore_signed_in(RestoredAccount::default());
+    assert_eq!((h.service.restored_epoch(), h.service.account_origin(&initial)), (None, AccountOrigin::Nobody));
+    let restored = h.service.restore_signed_in(pre_read());
+    assert_eq!(restored.epoch, AccountEpoch::new(4));
+    assert_eq!(h.service.restored_epoch(), Some(AccountEpoch::new(4)));
+    assert_eq!(h.service.account_origin(&restored), AccountOrigin::Restored(identity("a").account_id));
+    assert!(h.service.continues_epoch(AccountEpoch::new(0), restored.epoch));
+    assert_eq!(h.service.chosen_edition(), Edition::Intl);
+
+    // 3. Explicit sign-out revokes any in-flight browser sign-in in memory and on disk (without manual cancel),
+    // and neither signed-out auth nor revoked PKCE resurrects from a late disk read.
+    let signed_out = harness();
+    let first = signed_out.sign_in("b", Some(Edition::Intl));
+    assert_eq!(
+        signed_out.service.account_origin(&signed_out.service.snapshot()),
+        AccountOrigin::SignedIn(identity("b").account_id)
+    );
+    assert!(!signed_out.service.continues_epoch(AccountEpoch::new(0), first));
+    signed_out.service.begin_pkce_sign_in(String::from("nonce-reauth"), secret(VERIFIER), None).unwrap();
+    assert!(signed_out.service.snapshot().sign_in_pending);
+    signed_out.service.sign_out();
+    assert_eq!(
+        (signed_out.service.snapshot().sign_in_pending, signed_out.service.pending_state_nonce()),
+        (false, None),
+        "sign_out alone must revoke pending PKCE without manual cancel"
+    );
+    assert_eq!(signed_out.service.accept_pkce_callback(callback("nonce-reauth")), Err(DomainError::PkceMissing));
+    assert!(signed_out.store.events().contains(&StoreEvent::Cleared(CredentialSlot::Pkce)));
+    let after_sign_out = signed_out.service.restore_signed_in(pre_read());
+    assert_eq!((after_sign_out.auth_state, after_sign_out.account), (AuthState::SignedOut, None));
+    assert!(!after_sign_out.sign_in_pending);
+    assert_eq!(signed_out.service.chosen_edition(), Edition::Intl, "last chosen region stays for next sign-in");
+
+    // 4. Switching accounts ends the old stored identity on disk FIRST even when the new account cannot be sealed,
+    // and an unreadable credential covered by auth_is_over stays ended on restart.
+    let sw = harness();
+    sw.sign_in("a", None);
+    sw.service.begin_pkce_sign_in(String::from("switch-b"), secret(VERIFIER), None).unwrap();
+    let exchange = sw.service.accept_pkce_callback(callback("switch-b")).unwrap();
+    sw.store.fail_with(Some(MutationFailure::definite(StorageFailure::KeyStoreUnavailable)));
+    let switched = sw.service.complete_pkce_exchange(&exchange, grant("b", None)).unwrap();
+    assert_eq!(switched.persisted, Err(MutationFailure::definite(StorageFailure::KeyStoreUnavailable)));
+    assert_eq!(
+        (switched.snapshot.auth_state, switched.snapshot.account),
+        (AuthState::SignedIn, Some(identity("b").account_id))
+    );
+    assert_eq!(sw.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
+
+    let locked_cleared = harness();
+    let mut covered = left_of("a", AccountEpoch::new(2), Some(AccountEpoch::new(2)));
+    covered.auth_is_over = true;
+    let restarted = locked_cleared.service.restore_signed_in(covered);
+    assert_eq!((restarted.auth_state, restarted.account), (AuthState::SignedOut, None));
+    assert_eq!(locked_cleared.service.sign_in_left(), Some(SignInLeft::Noted));
+}
+
+#[test]
+fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange() {
+    struct RacingGateway<F: Fn(&str, &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> + Send + Sync> {
+        open_fails_for: Option<Edition>,
+        on_exchange: F,
+    }
+    impl<F: Fn(&str, &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> + Send + Sync>
+        crate::AccountGateway for RacingGateway<F>
+    {
+        fn open_authorize(&self, edition: Edition, _nonce: &str, _challenge: &str) -> Result<(), crate::GatewayError> {
+            if self.open_fails_for == Some(edition) {
+                return Err(crate::GatewayError::BrowserFailed);
+            }
+            Ok(())
+        }
+        fn exchange(&self, exchange: &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> {
+            (self.on_exchange)(exchange.code.expose_secret(), exchange)
+        }
+    }
+
+    // 1. Window 1 starts sign-in, its browser open fails AFTER Window 2 already started sign-in #2: Window 2's pending nonce survives.
+    let h = harness();
+    struct InterleavedOpen<'a>(&'a crate::AccountService);
+    impl crate::AccountGateway for InterleavedOpen<'_> {
+        fn open_authorize(&self, edition: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+            if edition == Edition::Cn {
+                // Window 2 starts Intl sign-in before Window 1's failed browser launch returns.
+                let ok_gateway =
+                    RacingGateway { open_fails_for: None, on_exchange: |_, _| Err(crate::GatewayError::Refused) };
+                self.0
+                    .change_sign_in(
+                        &ok_gateway,
+                        SignInChange::Start {
+                            edition: Edition::Intl,
+                            verifier_bytes: [2u8; crate::VERIFIER_BYTES],
+                            nonce_bytes: [2u8; crate::NONCE_BYTES],
+                            lifetime_ms: None,
+                        },
+                    )
+                    .unwrap();
+                return Err(crate::GatewayError::BrowserFailed);
+            }
+            Ok(())
+        }
+        fn exchange(&self, _: &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> {
+            Ok(grant("win2", None))
+        }
+    }
+    let res = h.service.change_sign_in(
+        &InterleavedOpen(&h.service),
+        SignInChange::Start {
+            edition: Edition::Cn,
+            verifier_bytes: [1u8; crate::VERIFIER_BYTES],
+            nonce_bytes: [1u8; crate::NONCE_BYTES],
+            lifetime_ms: None,
+        },
+    );
+    assert_eq!(res, Err(DomainError::Gateway(crate::GatewayError::BrowserFailed)));
+    let expected_nonce_2 = crate::base64url(&[2u8; crate::NONCE_BYTES]);
+    assert_eq!(h.service.pending_state_nonce().as_deref(), Some(expected_nonce_2.as_str()));
+    assert_eq!(h.service.chosen_edition(), Edition::Intl);
+
+    // 2. Callback #1 is exchanging at the token endpoint while Window 2 starts a new sign-in: callback #1 must NOT commit!
+    let h2 = harness();
+    let ok_open = RacingGateway { open_fails_for: None, on_exchange: |_, _| Ok(grant("unused", None)) };
+    let SignInOutcome::Started { nonce: nonce_1 } = h2
+        .service
+        .change_sign_in(
+            &ok_open,
+            SignInChange::Start {
+                edition: Edition::Cn,
+                verifier_bytes: [3u8; crate::VERIFIER_BYTES],
+                nonce_bytes: [3u8; crate::NONCE_BYTES],
+                lifetime_ms: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let superseded = RacingGateway {
+        open_fails_for: None,
+        on_exchange: |_, _| {
+            // While exchange #1 is in flight, Window 2 presses Sign In.
+            h2.service
+                .change_sign_in(
+                    &ok_open,
+                    SignInChange::Start {
+                        edition: Edition::Intl,
+                        verifier_bytes: [4u8; crate::VERIFIER_BYTES],
+                        nonce_bytes: [4u8; crate::NONCE_BYTES],
+                        lifetime_ms: None,
+                    },
+                )
+                .unwrap();
+            Ok(grant("win1", None))
+        },
+    };
+    let out = h2.service.change_sign_in(&superseded, SignInChange::Callback(callback(&nonce_1)));
+    assert_eq!(out, Err(DomainError::PkceMissing), "superseded callback exchange must not sign in win1");
+    assert_eq!(h2.service.snapshot().account, None);
+    let nonce_2 = h2.service.pending_state_nonce().unwrap();
+    let win2_ok = RacingGateway { open_fails_for: None, on_exchange: |_, _| Ok(grant("win2", None)) };
+    let committed = h2.service.change_sign_in(&win2_ok, SignInChange::Callback(callback(&nonce_2))).unwrap();
+    assert!(matches!(committed, SignInOutcome::SignedIn { .. }));
+    assert_eq!(h2.service.snapshot().account, Some(identity("win2").account_id));
+
+    // 3. User cancels sign-in on another thread while callback token exchange is blocked in flight,
+    // and deferred ClearCancelled(revoked) never deletes a newer challenge started after the cancel.
+    let h3 = harness();
+    let SignInOutcome::Started { nonce: nonce_3 } = h3
+        .service
+        .change_sign_in(
+            &ok_open,
+            SignInChange::Start {
+                edition: Edition::Cn,
+                verifier_bytes: [5u8; crate::VERIFIER_BYTES],
+                nonce_bytes: [5u8; crate::NONCE_BYTES],
+                lifetime_ms: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let entered = Barrier::new(2);
+    let release = Barrier::new(2);
+    struct BlockingExchange<'a>(&'a Barrier, &'a Barrier);
+    impl crate::AccountGateway for BlockingExchange<'_> {
+        fn open_authorize(&self, _: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+            Ok(())
+        }
+        fn exchange(&self, _: &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> {
+            self.0.wait();
+            self.1.wait();
+            Ok(grant("ghost", None))
+        }
+    }
+    let blocking = BlockingExchange(&entered, &release);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| h3.service.change_sign_in(&blocking, SignInChange::Callback(callback(&nonce_3))));
+        entered.wait();
+        let revoked = h3.service.revoke_pending_sign_in();
+        assert_eq!(h3.service.pending_state_nonce(), None);
+        // A newer attempt starts before the deferred disk clear for `revoked` runs: its stored PKCE slot stays intact.
+        let SignInOutcome::Started { nonce: nonce_4 } = h3
+            .service
+            .change_sign_in(
+                &ok_open,
+                SignInChange::Start {
+                    edition: Edition::Intl,
+                    verifier_bytes: [6u8; crate::VERIFIER_BYTES],
+                    nonce_bytes: [6u8; crate::NONCE_BYTES],
+                    lifetime_ms: None,
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        release.wait();
+        assert_eq!(worker.join().unwrap(), Err(DomainError::PkceMissing));
+        let events_before = h3.store.events();
+        h3.service.change_sign_in(&ok_open, SignInChange::ClearCancelled(revoked)).unwrap();
+        assert_eq!(h3.store.events(), events_before, "deferred cancel disk cleanup must not clear newer PKCE");
+        assert_eq!(h3.service.pending_state_nonce().as_deref(), Some(nonce_4.as_str()));
+    });
+    assert_eq!(h3.service.snapshot().account, None);
+}
+
+#[test]
+fn every_order_up_to_five_acts_never_revives_an_ended_identity_or_throws_away_a_finished_sign_in() {
+    use codepuppy_contracts::entities::AccountId;
+    use codepuppy_contracts::ports::ManualClock;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct DiskState {
+        next_blob_id: u64,
+        auth_file: Option<(u64, StoredAuth)>,
+        over_note: Option<(AccountEpoch, Option<u64>)>,
+        pkce_file: Option<crate::PkceChallengeState>,
+        keystore_unlocked: bool,
+        unlink_blocked: bool,
+    }
+
+    struct SimDisk(Arc<Mutex<DiskState>>);
+
+    impl crate::Ports for SimDisk {
+        fn store(&self, record: crate::CredentialRecord<'_>) -> crate::Persisted {
+            let mut d = self.0.lock().unwrap();
+            match record {
+                crate::CredentialRecord::Auth { epoch, identity, edition, table } => {
+                    if !d.keystore_unlocked {
+                        return Err(MutationFailure::definite(StorageFailure::KeyStoreUnavailable));
+                    }
+                    d.next_blob_id += 1;
+                    let id = d.next_blob_id;
+                    d.auth_file = Some((
+                        id,
+                        StoredAuth { epoch, identity: identity.cloned().unwrap(), edition, table: table.clone() },
+                    ));
+                    d.over_note = None;
+                    Ok(())
+                }
+                crate::CredentialRecord::Pkce(pending) => {
+                    d.pkce_file = Some(pending.clone());
+                    Ok(())
+                }
+                crate::CredentialRecord::ByokKeys(_) => Ok(()),
+            }
+        }
+
+        fn clear(&self, slot: CredentialSlot) -> crate::Persisted {
+            let mut d = self.0.lock().unwrap();
+            match slot {
+                CredentialSlot::Auth => {
+                    if d.unlink_blocked {
+                        return Err(MutationFailure::definite(StorageFailure::PermissionDenied));
+                    }
+                    d.auth_file = None;
+                    d.over_note = None;
+                    Ok(())
+                }
+                CredentialSlot::Pkce => {
+                    d.pkce_file = None;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn note_sign_in_over(&self, epoch: AccountEpoch) -> crate::Persisted {
+            let mut d = self.0.lock().unwrap();
+            let covered_blob = d.auth_file.as_ref().and_then(|(blob_id, stored)| {
+                let already = d.keystore_unlocked && stored.epoch < epoch;
+                (!already).then_some(*blob_id)
+            });
+            d.over_note = Some((epoch, covered_blob));
+            Ok(())
+        }
+
+        fn store_discovery(&self, _: &DiscoveredEndpoints) -> crate::Persisted {
+            Ok(())
+        }
+    }
+
+    impl DiskState {
+        fn read_restored(&self) -> RestoredAccount {
+            let over_before = self.over_note.map(|(e, _)| e);
+            let auth_is_over = match (&self.auth_file, &self.over_note) {
+                (Some((blob_id, _)), Some((_, Some(noted_blob)))) => blob_id == noted_blob,
+                _ => false,
+            };
+            let auth = self.keystore_unlocked.then(|| self.auth_file.as_ref().map(|(_, s)| s.clone())).flatten();
+            RestoredAccount {
+                auth,
+                over_before,
+                auth_is_over,
+                pending_sign_in: self.pkce_file.clone(),
+                ..RestoredAccount::default()
+            }
+        }
+    }
+
+    struct TagGateway(&'static str);
+    impl crate::AccountGateway for TagGateway {
+        fn open_authorize(&self, _: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+            Ok(())
+        }
+        fn exchange(&self, _: &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> {
+            Ok(grant(self.0, None))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Act {
+        BeginWin1A,
+        BeginWin2B,
+        FinishCurrent,
+        LateCallback,
+        Cancel,
+        SignOut,
+        Clear,
+        FlipKeystoreOrHold,
+        RestartUnlocked,
+    }
+
+    const ACTS: [Act; 9] = [
+        Act::BeginWin1A,
+        Act::BeginWin2B,
+        Act::FinishCurrent,
+        Act::LateCallback,
+        Act::Cancel,
+        Act::SignOut,
+        Act::Clear,
+        Act::FlipKeystoreOrHold,
+        Act::RestartUnlocked,
+    ];
+
+    fn make_service(disk: &Arc<Mutex<DiskState>>) -> crate::AccountService {
+        let clock = Arc::new(ManualClock::starting_at(at(0)));
+        crate::AccountService::new(
+            Box::new(SimDisk(Arc::clone(disk))),
+            Box::new(super::SharedClock(clock)),
+            super::test_registry(),
+            crate::EnvironmentTier::Staging,
+            AccountEpoch::new(1),
+        )
+    }
+
+    fn run_sequence(seq: &[Act]) {
+        let disk = Arc::new(Mutex::new(DiskState { keystore_unlocked: true, ..DiskState::default() }));
+        let mut service = make_service(&disk);
+        service.restore_signed_in(disk.lock().unwrap().read_restored());
+
+        let mut expected_active: Option<AccountId> = None;
+        let mut expected_persisted: Option<AccountId> = None;
+        let mut active_pending: Option<(String, &'static str)> = None;
+        let mut stale_callbacks: Vec<(String, &'static str)> = Vec::new();
+
+        for (idx, act) in seq.iter().copied().enumerate() {
+            let byte = u8::try_from(idx + 1).unwrap();
+            match act {
+                Act::BeginWin1A | Act::BeginWin2B => {
+                    let who = if act == Act::BeginWin1A { "a" } else { "b" };
+                    let seed = if act == Act::BeginWin1A { byte } else { byte + 64 };
+                    if let Some(prev) = active_pending.take() {
+                        stale_callbacks.push(prev);
+                    }
+                    let out = service
+                        .change_sign_in(
+                            &TagGateway(who),
+                            SignInChange::Start {
+                                edition: Edition::Cn,
+                                verifier_bytes: [seed; crate::VERIFIER_BYTES],
+                                nonce_bytes: [seed; crate::NONCE_BYTES],
+                                lifetime_ms: None,
+                            },
+                        )
+                        .unwrap();
+                    let SignInOutcome::Started { nonce } = out else { panic!() };
+                    active_pending = Some((nonce, who));
+                }
+                Act::FinishCurrent => {
+                    if let Some((nonce, who)) = active_pending.take() {
+                        let out = service
+                            .change_sign_in(&TagGateway(who), SignInChange::Callback(callback(&nonce)))
+                            .expect("valid active sign-in must never be thrown away");
+                        let SignInOutcome::SignedIn { persisted, .. } = out else { panic!() };
+                        let id = identity(who).account_id;
+                        expected_active = Some(id.clone());
+                        let d = disk.lock().unwrap();
+                        if d.keystore_unlocked {
+                            assert!(persisted.is_ok(), "{seq:?}");
+                            expected_persisted = Some(id);
+                        } else {
+                            assert!(persisted.is_err(), "{seq:?}");
+                            expected_persisted = None;
+                        }
+                        stale_callbacks.push((nonce, who));
+                    }
+                }
+                Act::LateCallback => {
+                    if let Some((nonce, who)) = stale_callbacks.last().cloned() {
+                        assert!(
+                            service.change_sign_in(&TagGateway(who), SignInChange::Callback(callback(&nonce))).is_err(),
+                            "stale/ended callback must be rejected in {seq:?}"
+                        );
+                    }
+                }
+                Act::Cancel => {
+                    if let Some(prev) = active_pending.take() {
+                        stale_callbacks.push(prev);
+                    }
+                    let revoked = service.revoke_pending_sign_in();
+                    service.change_sign_in(&TagGateway("a"), SignInChange::ClearCancelled(revoked)).unwrap();
+                }
+                Act::SignOut => {
+                    if let Some(prev) = active_pending.take() {
+                        stale_callbacks.push(prev);
+                    }
+                    service.sign_out();
+                    expected_active = None;
+                    expected_persisted = None;
+                }
+                Act::Clear => {
+                    if let Some(prev) = active_pending.take() {
+                        stale_callbacks.push(prev);
+                    }
+                    service.forget_all_credentials();
+                    expected_active = None;
+                    expected_persisted = None;
+                }
+                Act::FlipKeystoreOrHold => {
+                    let mut d = disk.lock().unwrap();
+                    d.keystore_unlocked = !d.keystore_unlocked;
+                    if !d.keystore_unlocked {
+                        d.unlink_blocked = !d.unlink_blocked;
+                    }
+                }
+                Act::RestartUnlocked => {
+                    let restored = {
+                        let mut d = disk.lock().unwrap();
+                        d.keystore_unlocked = true;
+                        d.unlink_blocked = false;
+                        d.read_restored()
+                    };
+                    service = make_service(&disk);
+                    service.restore_signed_in(restored);
+                    expected_active = expected_persisted.clone();
+                }
+            }
+            assert_eq!(service.snapshot().account, expected_active, "after step {idx} ({act:?}) in {seq:?}");
+        }
+
+        // Final unlock + restart check: never signed in as an ended identity, never lost a persisted sign-in.
+        let final_restored = {
+            let mut d = disk.lock().unwrap();
+            d.keystore_unlocked = true;
+            d.unlink_blocked = false;
+            d.read_restored()
+        };
+        let restarted = make_service(&disk);
+        let snap = restarted.restore_signed_in(final_restored);
+        assert_eq!(snap.account, expected_persisted, "after final restart of {seq:?}");
+    }
+
+    fn walk(prefix: &mut Vec<Act>, max_len: usize) {
+        if !prefix.is_empty() {
+            run_sequence(prefix);
+        }
+        if prefix.len() == max_len {
+            return;
+        }
+        let last = prefix.last().copied();
+        for next in ACTS {
+            // Skip consecutive identical idempotent state resets to keep all 5-act transitions fast and dense.
+            if matches!(
+                (last, next),
+                (Some(Act::Cancel), Act::Cancel)
+                    | (Some(Act::SignOut), Act::SignOut)
+                    | (Some(Act::Clear), Act::Clear)
+                    | (Some(Act::RestartUnlocked), Act::RestartUnlocked)
+                    | (Some(Act::LateCallback), Act::LateCallback)
+            ) {
+                continue;
+            }
+            prefix.push(next);
+            walk(prefix, max_len);
+            prefix.pop();
+        }
+    }
+
+    let mut seq = Vec::with_capacity(5);
+    walk(&mut seq, 5);
 }

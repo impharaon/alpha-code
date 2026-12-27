@@ -16,9 +16,11 @@ pub mod credentials;
 pub mod environments;
 pub mod gateway;
 pub mod overview;
+pub mod reads;
 mod renewal;
 pub mod sealing;
 pub mod service;
+pub mod wallet_flow;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,9 +52,9 @@ pub use gateway::{
 pub use overview::{AccountOverview, ActivePlan, QuotaWindow};
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
-    AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels, RefreshFailure,
-    RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, SignInLeft,
-    StoredAuth, StoredKeysReader,
+    AccountOrigin, AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels,
+    RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInChange,
+    SignInGrant, SignInLeft, SignInOutcome, StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.

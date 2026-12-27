@@ -144,3 +144,39 @@ fn a_clock_that_was_set_back_puts_no_renewal_off() {
     assert!(!plan.is_due(at(620_000), at(900_000)), "it was just tried");
     assert!(plan.is_due(at(320_000), at(600_000)), "that try is five minutes ahead");
 }
+
+#[test]
+fn a_queued_proactive_renewal_respects_the_backoff_of_an_on_demand_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingIssuer(AtomicUsize);
+    impl crate::AccountGateway for CountingIssuer {
+        fn open_authorize(&self, _: crate::Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+            Err(crate::GatewayError::Unavailable)
+        }
+        fn exchange(&self, _: &crate::PkceExchange) -> Result<crate::SignInGrant, crate::GatewayError> {
+            Err(crate::GatewayError::Unavailable)
+        }
+        fn refresh(
+            &self,
+            _: &codepuppy_contracts::primitives::Redacted<String>,
+        ) -> Result<RenewalOutcome, crate::GatewayError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(crate::GatewayError::Unreachable)
+        }
+    }
+
+    let h = due();
+    let (epoch, held) = h.service.renewal_due().expect("proactive renewal queued while due");
+    let issuer = CountingIssuer(AtomicUsize::new(0));
+
+    // Before the queued Renewal lane worker runs, an on-demand 401 calls `renew` and fails (entering 30s backoff).
+    assert_eq!(h.service.renew(&issuer, epoch, held), Err(crate::DomainError::RenewalFailed));
+    assert_eq!(issuer.0.load(Ordering::SeqCst), 1);
+    assert_eq!(h.service.renewal_due(), None, "within 30s failure backoff");
+
+    // 1 second later (< 30s), the queued proactive job runs `renew_if_due`: it must NOT send a second request!
+    h.clock.advance_millis(SECOND);
+    assert_eq!(h.service.renew_if_due(&issuer, epoch, held), Ok(None));
+    assert_eq!(issuer.0.load(Ordering::SeqCst), 1, "proactive renewal must honour the active failure backoff");
+}

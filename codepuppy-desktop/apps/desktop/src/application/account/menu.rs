@@ -45,14 +45,13 @@ impl HostCore {
     /// What the picture of `state`'s window and its menu show.
     pub(in crate::application) fn account_menu(&self, state: &WindowState, settings: &SettingsSnapshot) -> MenuProps {
         let locale = state.summary.locale;
-        let service = self.account.service();
-        let snapshot = service.filter(|_| self.start.account_known()).map(|account| account.snapshot());
+        let (snapshot, reads) = self.account.shown(self.start.account_known());
         let account = match &snapshot {
-            None if service.is_some() => MenuAccount::Reading,
+            None if self.account.service().is_some() => MenuAccount::Reading,
             Some(snapshot) if snapshot.summary.is_some() => MenuAccount::SignedIn,
             _ => MenuAccount::SignedOut,
         };
-        let said = self.account.reads.overview.said.as_ref();
+        let said = reads.overview.said.as_ref();
         MenuProps {
             is_open: state.parts.account().is_menu_open,
             account,

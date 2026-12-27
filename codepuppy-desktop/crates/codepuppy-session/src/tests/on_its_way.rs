@@ -614,7 +614,7 @@ fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() 
 /// first. That the engine has all the later one says is nothing then: it goes out once the first is out of it.
 #[test]
 fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
-    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, plan_outgoing_steps};
+    use crate::outgoing::{LiveEngine, OutgoingWorld, plan_outgoing_steps};
 
     let chat = key(1, Some("ses_1"));
     let engine = EngineGeneration::new(1);
@@ -641,8 +641,8 @@ fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
         let world = OutgoingWorld {
             now_ms: 0,
             current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
-            retiring_fences: &BTreeSet::new(),
-            engine_of: &|_| EnginePresence::Running { fence_taken_back: false },
+            engines: &sessions.snapshot().engines,
+            may_start: true,
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
@@ -772,7 +772,7 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
 /// an engine says what became of it, that counts.
 #[test]
 fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
-    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+    use crate::outgoing::{LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 
     let on = EngineGeneration::new(1);
     let went = [None, Some(QueuedProbe::Delivered), Some(QueuedProbe::Absent)].map(|found| (true, found));
@@ -820,8 +820,8 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
         let world = OutgoingWorld {
             now_ms: 0,
             current_engine: engine,
-            retiring_fences: &BTreeSet::new(),
-            engine_of: &|_| EnginePresence::Gone,
+            engines: &next.snapshot().engines,
+            may_start: false,
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
@@ -1267,4 +1267,82 @@ fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
         .iter()
         .map(|&(is_beside, is_next_sent, is_next_run, ..)| (is_beside, is_next_sent, is_next_run, true, false, true));
     assert_eq!(seen, same.collect::<Vec<_>>());
+}
+
+/// Whoever tells of an engine tells the one place that knows of them, and that alone says whether the first one is gone
+/// and whether what it had waits for the next one. One that was lost is gone as one that was replaced is, but nobody has
+/// its queue yet.
+#[test]
+fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
+    use crate::{EnginePresence, LiveEngine};
+
+    type Tells = fn(&mut SessionService);
+    const ONE: EngineGeneration = EngineGeneration::new(1);
+    const TWO: EngineGeneration = EngineGeneration::new(2);
+    fn runs(sessions: &mut SessionService, generation: EngineGeneration, fence_taken_back: bool) {
+        sessions.note_engines(ONE, Some(LiveEngine { generation, fence_taken_back }));
+    }
+    let answers = |sessions: &mut SessionService| {
+        sessions.apply(Command::StreamReconnected { generation: TWO }).unwrap();
+    };
+    let is_another_account = |sessions: &mut SessionService| {
+        runs(sessions, ONE, true);
+        sessions.apply(Command::AccountChanged).unwrap();
+    };
+    let goes_on_after_a_loss = |sessions: &mut SessionService| {
+        let mut since = SessionService::new();
+        since.engine_lost(ONE);
+        sessions.go_on_after(since);
+    };
+    let goes_on_after_another = |sessions: &mut SessionService| {
+        let mut since = SessionService::new();
+        since.note_engines(TWO, None);
+        sessions.go_on_after(since);
+    };
+    let goes_on_after_a_folder = |sessions: &mut SessionService| {
+        let mut since = SessionService::new();
+        runs(&mut since, ONE, true);
+        sessions.go_on_after(since);
+    };
+    let rows: [(&str, Tells, bool, EnginePresence); 11] = [
+        ("it stopped for want of use", |_| {}, false, EnginePresence::Dormant),
+        ("it was lost", |sessions| sessions.engine_lost(ONE), true, EnginePresence::Dormant),
+        ("the host asks under another one", |sessions| sessions.note_engines(TWO, None), true, EnginePresence::Gone),
+        ("another one runs", |sessions| runs(sessions, TWO, false), true, EnginePresence::Gone),
+        ("another one answers", answers, true, EnginePresence::Gone),
+        ("a folder was taken back from it", |sessions| runs(sessions, ONE, true), false, EnginePresence::Gone),
+        (
+            "that folder is there again",
+            |sessions| [true, false].into_iter().for_each(|is_taken_back| runs(sessions, ONE, is_taken_back)),
+            false,
+            EnginePresence::Dormant,
+        ),
+        ("and then another account came", is_another_account, false, EnginePresence::Dormant),
+        ("it was lost while this was put aside", goes_on_after_a_loss, true, EnginePresence::Dormant),
+        ("another one came while this was put aside", goes_on_after_another, true, EnginePresence::Gone),
+        ("a folder was taken back meanwhile", goes_on_after_a_folder, false, EnginePresence::Gone),
+    ];
+    for (what, tells, is_gone, presence) in rows {
+        let mut sessions = SessionService::new();
+        runs(&mut sessions, ONE, false);
+        tells(&mut sessions);
+        sessions.note_engines(ONE, None);
+        let engines = &sessions.snapshot().engines;
+        let seen = [true, false].map(|may_start| EnginePresence::classify(engines, None, may_start, ONE));
+        assert_eq!((engines.is_gone(ONE), seen), (is_gone, [presence, EnginePresence::Gone]), "{what}");
+    }
+    // What an engine with a folder that was taken back had is asked for at the next one once that answers.
+    let mut sessions = SessionService::new();
+    runs(&mut sessions, ONE, true);
+    let was_revoked = sessions.snapshot().engines.is_revoked(ONE);
+    answers(&mut sessions);
+    assert_eq!((was_revoked, sessions.snapshot().engines.is_revoked(ONE)), (true, false));
+    // The one after a loss is there.
+    let mut sessions = SessionService::new();
+    sessions.engine_lost(ONE);
+    runs(&mut sessions, TWO, false);
+    let engines = &sessions.snapshot().engines;
+    let live = Some(LiveEngine { generation: TWO, fence_taken_back: false });
+    assert_eq!([ONE, TWO].map(|engine| engines.is_gone(engine)), [true, false]);
+    assert_eq!(EnginePresence::classify(engines, live, true, TWO), EnginePresence::Running { fence_taken_back: false });
 }

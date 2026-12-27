@@ -179,40 +179,95 @@ pub struct LiveEngine {
     pub fence_taken_back: bool,
 }
 
+/// What this run knows of the engines. It alone says of one that it is gone, replaced or lost, and what it can have
+/// still. One runs at a time, and each has a higher generation than the one before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Engines {
+    /// The last one there was. It took the place of every one before it, with what those had in their queues.
+    newest: Option<EngineGeneration>,
+    /// That one ended by itself.
+    ended_by_itself: bool,
+    /// The ones a folder was taken back from: whatever such a one has is to leave it.
+    revoked: BTreeSet<EngineGeneration>,
+}
+
+impl Engines {
+    /// The engine of `generation` is or was there.
+    fn there_is(&mut self, generation: EngineGeneration) {
+        if self.newest < Some(generation) {
+            (self.newest, self.ended_by_itself) = (Some(generation), false);
+        }
+    }
+
+    /// The engine of `generation` ended by itself.
+    fn lose(&mut self, generation: EngineGeneration) {
+        self.there_is(generation);
+        self.ended_by_itself |= self.newest == Some(generation);
+    }
+
+    fn is_replaced(&self, generation: EngineGeneration) -> bool {
+        self.newest > Some(generation)
+    }
+
+    /// Whether the engine of `generation` is no more, replaced or lost: nobody knows whether what it had is there still.
+    pub(crate) fn is_gone(&self, generation: EngineGeneration) -> bool {
+        self.is_replaced(generation) || (self.ended_by_itself && self.newest == Some(generation))
+    }
+
+    /// Whether what the engine of `generation` had in its queue waits for the next one that starts. The one that took its
+    /// place has that by now, and one a folder was taken back from had to let go of it.
+    fn leaves_its_queue(&self, generation: EngineGeneration) -> bool {
+        !self.is_replaced(generation) && !self.is_revoked(generation)
+    }
+
+    /// Whether a folder was taken back from the engine of `generation`.
+    pub fn is_revoked(&self, generation: EngineGeneration) -> bool {
+        self.revoked.contains(&generation)
+    }
+
+    /// The engine of `generation` answers: what was in the queue of one before it is asked for there.
+    pub(crate) fn answers(&mut self, generation: EngineGeneration) {
+        self.there_is(generation);
+        self.revoked.retain(|had| *had >= generation);
+    }
+
+    /// Another account is there, whose folders are others.
+    pub(crate) fn folders_are_others(&mut self) {
+        self.revoked.clear();
+    }
+
+    /// Goes on with what `since` knows.
+    pub(crate) fn go_on_after(&mut self, since: Self) {
+        since.newest.into_iter().for_each(|generation| self.there_is(generation));
+        self.ended_by_itself |= since.ended_by_itself && self.newest == since.newest;
+        self.revoked.extend(since.revoked);
+    }
+}
+
 /// Presence of a specific engine generation referenced by an [`OutgoingRecord`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnginePresence {
     /// Currently running, with whether a folder was taken back from its fence.
     Running { fence_taken_back: bool },
-    /// Cleanly dormant for want of use (no crash, fence not taken back); persisted inbox holds queued items.
+    /// None runs in its place: what it had in its queue waits there for the next one that starts. It stopped for want of
+    /// use, or was lost.
     Dormant,
-    /// Stopped after crash, retirement, or replacement by a newer generation.
+    /// Another one took its place, what it had was to leave it, or none is to start.
     Gone,
 }
 
 impl EnginePresence {
+    /// What the engine of `generation` is while `running` runs. `may_start` says whether one starts when it is needed.
     pub fn classify(
+        engines: &Engines,
         running: Option<LiveEngine>,
-        retiring_fences: &BTreeSet<EngineGeneration>,
-        server_gen: EngineGeneration,
-        has_lazy: bool,
-        stays_down: bool,
-        has_direct_prompts: bool,
-        g: EngineGeneration,
+        may_start: bool,
+        generation: EngineGeneration,
     ) -> Self {
-        match (has_lazy, running) {
-            (true, Some(cur)) if cur.generation == g => Self::Running { fence_taken_back: cur.fence_taken_back },
-            (true, cur)
-                if retiring_fences.contains(&g)
-                    || cur.is_some_and(|c| c.generation > g)
-                    || server_gen > g
-                    || stays_down =>
-            {
-                Self::Gone
-            }
-            (true, _) => Self::Dormant,
-            (false, _) if has_direct_prompts => Self::Running { fence_taken_back: false },
-            (false, _) => Self::Gone,
+        match running {
+            Some(live) if live.generation == generation => Self::Running { fence_taken_back: live.fence_taken_back },
+            _ if may_start && engines.leaves_its_queue(generation) => Self::Dormant,
+            _ => Self::Gone,
         }
     }
 }
@@ -281,19 +336,23 @@ pub enum OutgoingStep {
 pub struct OutgoingWorld<'a> {
     pub now_ms: u64,
     pub current_engine: Option<LiveEngine>,
-    pub retiring_fences: &'a BTreeSet<EngineGeneration>,
-    pub engine_of: &'a dyn Fn(EngineGeneration) -> EnginePresence,
+    pub engines: &'a Engines,
+    /// Whether an engine starts when one is needed.
+    pub may_start: bool,
     pub blocked_by_call: &'a dyn Fn(&MessageId, &OutgoingRecord) -> bool,
 }
 
 impl OutgoingWorld<'_> {
+    fn presence(&self, g: EngineGeneration) -> EnginePresence {
+        EnginePresence::classify(self.engines, self.current_engine, self.may_start, g)
+    }
+
     fn is_running(&self, g: EngineGeneration) -> bool {
-        matches!((self.engine_of)(g), EnginePresence::Running { .. })
+        matches!(self.presence(g), EnginePresence::Running { .. })
     }
 
     fn is_revoked(&self, g: EngineGeneration) -> bool {
-        self.retiring_fences.contains(&g)
-            || matches!((self.engine_of)(g), EnginePresence::Running { fence_taken_back: true })
+        self.engines.is_revoked(g) || matches!(self.presence(g), EnginePresence::Running { fence_taken_back: true })
     }
 
     fn next_valid_engine(&self, old: EngineGeneration) -> Option<EngineGeneration> {
@@ -748,7 +807,7 @@ fn plan_there(
 ) -> Option<OutgoingStep> {
     let revoked = world.is_revoked(engine);
     let must_leave = matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft) || revoked;
-    match (world.engine_of)(engine) {
+    match world.presence(engine) {
         EnginePresence::Running { .. } => {
             if must_leave {
                 rec.session_and_item(id).map(|(session, item)| OutgoingStep::Withdraw {
@@ -961,7 +1020,7 @@ impl SessionService {
     /// what waits here, or would wait here again because of it, rests until the user goes on in its chat. An engine
     /// the host replaced is no loss.
     pub fn engine_lost(&mut self, generation: EngineGeneration) {
-        self.snapshot.lost_engines.insert(generation);
+        self.snapshot.engines.lose(generation);
         self.nothing_goes_on_by_itself();
         self.snapshot.outgoing.values_mut().for_each(OutgoingRecord::rests);
     }
@@ -1077,13 +1136,17 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// Marks which engine generations currently have a folder taken back from their fence, so
-    /// [`crate::Snapshot::stays_in_old_fence`] reflects untracked or failed-withdraw items accurately.
-    pub fn note_retiring_fence(&mut self, generation: EngineGeneration, fence_taken_back: bool) {
-        if fence_taken_back {
-            self.snapshot.retiring_fences.insert(generation);
-        } else {
-            self.snapshot.retiring_fences.remove(&generation);
+    /// The host asks everything under the engine of `generation` now, and `running` is the one that runs.
+    pub fn note_engines(&mut self, generation: EngineGeneration, running: Option<LiveEngine>) {
+        let engines = &mut self.snapshot.engines;
+        engines.there_is(generation);
+        if let Some(LiveEngine { generation, fence_taken_back }) = running {
+            engines.there_is(generation);
+            if fence_taken_back {
+                engines.revoked.insert(generation);
+            } else {
+                engines.revoked.remove(&generation);
+            }
         }
     }
 
@@ -1827,7 +1890,7 @@ impl SessionService {
                 self.settle_outgoing_withdraw(&id, engine, result);
             }
             StepOutcome::Asked { id, engine, probe, fence_revoked } => {
-                let revoked = fence_revoked || self.snapshot.is_fence_retiring(engine);
+                let revoked = fence_revoked || self.snapshot.engines.is_revoked(engine);
                 self.settle_outgoing_ask(&id, engine, probe, revoked, now_ms);
             }
         }
@@ -1939,7 +2002,7 @@ impl crate::Snapshot {
     pub fn is_moving(&self, item: &InboxItemId) -> bool {
         let rec = MessageId::new(item.as_str()).ok().and_then(|id| self.outgoing.get(&id));
         rec.filter(|rec| rec.wish == OutgoingWish::Now).is_some_and(|rec| match rec.place {
-            OutgoingPlace::There { engine } => self.retiring_fences.contains(&engine),
+            OutgoingPlace::There { engine } => self.engines.is_revoked(engine),
             place => !matches!(place, OutgoingPlace::Unknown { .. }),
         })
     }

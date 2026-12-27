@@ -134,7 +134,7 @@ struct CommandKey {
     commands: Vec<Option<CommandOf>>,
     is_to_be_sent: [bool; 2],
     is_at_work: bool,
-    lost: usize,
+    is_lost: bool,
 }
 
 impl Commands {
@@ -228,7 +228,7 @@ impl Commands {
     }
 
     fn plan(&self) -> Vec<OutgoingStep> {
-        planned(&self.sessions, self.now_ms, self.engine_runs.then(|| self.generation()))
+        planned(&self.sessions, self.now_ms, self.engine_runs.then(|| self.generation()), true)
     }
 
     fn begins(&mut self, steps: &[OutgoingStep], fx: &Fixture) {
@@ -418,7 +418,7 @@ impl Walked for Commands {
             commands: self.pressed.iter().map(command).collect(),
             is_to_be_sent: [0, 1].map(|call| self.is_to_be_sent(call, fx)),
             is_at_work: snapshot.timeline(&fx.session_id).is_some_and(|chat| chat.is_at_work()),
-            lost: self.sessions.snapshot().lost_engines.len(),
+            is_lost: self.sessions.snapshot().engines.is_gone(self.generation()),
         }
     }
 
@@ -488,6 +488,7 @@ impl Walked for Commands {
                 messages: messages.collect(),
                 ..nothing_said(next.generation(), EventSeq::new(next.seq))
             };
+            next.sessions.note_engines(next.generation(), None);
             next.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
             out.push((CommandEvent::EngineStarts, true, next));
             return Ok(out);

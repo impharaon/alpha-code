@@ -14,7 +14,7 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    EnginePresence, Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
+    Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
     plan_outgoing_steps, probe_outgoing,
 };
 
@@ -423,22 +423,15 @@ impl HostCore {
         }
         for _ in 0..3 {
             let (now_ms, cur) = (self.kernel.clock.monotonic().nanos() / 1_000_000, self.server.live());
-            if let Some(e) = cur.filter(|_| self.server.engine().is_some()) {
-                self.conversation.session.note_retiring_fence(e.generation, e.fence_taken_back);
-            }
+            self.conversation.session.note_engines(self.server.generation(), cur);
             let steps = {
-                let (snap, s_gen, l) = (self.conversation.snapshot(), self.server.generation(), self.server.engine());
-                let (has_l, down, dir) =
-                    (l.is_some(), l.is_some_and(|e| e.stays_down()), self.server.prompts().is_some());
-                let presence =
-                    |g| EnginePresence::classify(cur, snap.retiring_fences_set(), s_gen, has_l, down, dir, g);
-                let starting = self.conversation.is_starting();
+                let (snap, starting) = (self.conversation.snapshot(), self.conversation.is_starting());
                 let blocked = |_: &MessageId, r: &OutgoingRecord| starting || self.record_has_to_follow(&r.submission);
                 let w = OutgoingWorld {
                     now_ms,
                     current_engine: cur,
-                    retiring_fences: snap.retiring_fences_set(),
-                    engine_of: &presence,
+                    engines: &snap.engines,
+                    may_start: self.server.engine().is_some_and(|engine| !engine.stays_down()),
                     blocked_by_call: &blocked,
                 };
                 plan_outgoing_steps(&snap.outgoing, &w)
@@ -525,7 +518,7 @@ impl HostCore {
                 let Some(l) = self.server.engine().cloned() else {
                     let ports = self.server.prompts();
                     let out = ports.map_or(QueuedProbe::StillUnknown, |p| probe_outgoing(p.as_ref(), &asked));
-                    let rev = self.conversation.snapshot().is_fence_retiring(g);
+                    let rev = self.conversation.snapshot().engines.is_revoked(g);
                     self.conversation.session.settle_outgoing_ask(id, g, out, rev, now_ms);
                     return true;
                 };

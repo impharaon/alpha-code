@@ -873,10 +873,9 @@ impl Snapshot {
         self.is_admitted(id) && !self.outgoing.get(id).is_some_and(|rec| self.may_be_out(rec))
     }
 
-    /// Whether no engine may have `rec` any more: it is on its way out, or that engine was lost, which may have it still
-    /// or not.
+    /// Whether no engine may have `rec` any more: it is on its way out, or that engine is gone.
     pub(crate) fn may_be_out(&self, rec: &OutgoingRecord) -> bool {
-        rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.lost_engines.contains(&engine))
+        rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.engines.is_gone(engine))
     }
 
     /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as

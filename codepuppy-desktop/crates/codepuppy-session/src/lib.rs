@@ -53,8 +53,8 @@ pub use media_prefetch::{
 };
 pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
 pub use outgoing::{
-    ActiveStep, EnginePresence, LeavingStep, LiveEngine, MAX_BACKOFF_MS, OutgoingPlace, OutgoingRecord, OutgoingStep,
-    OutgoingWish, OutgoingWorld, QueuedProbe, UnknownFence, backoff_ms, plan_outgoing_steps,
+    ActiveStep, EnginePresence, Engines, LeavingStep, LiveEngine, MAX_BACKOFF_MS, OutgoingPlace, OutgoingRecord,
+    OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, UnknownFence, backoff_ms, plan_outgoing_steps,
 };
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
@@ -449,8 +449,8 @@ pub struct Snapshot {
     aside: BTreeMap<DraftKey, unsent::Aside>,
     /// One record per outgoing message from press until it ends (`Delivered`, back in draft, or dropped).
     pub outgoing: BTreeMap<MessageId, OutgoingRecord>,
-    /// Engine generations whose directory fence had a folder taken back.
-    pub(crate) retiring_fences: BTreeSet<EngineGeneration>,
+    /// What is known of the engines the messages went to.
+    pub engines: Engines,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; a message that came back is sent again under its own id.
@@ -467,8 +467,6 @@ pub struct Snapshot {
     tier_seq: u64,
     /// The last press whose tier each chat got, in whatever tier the engine is since.
     last_press: BTreeMap<SessionId, LastPress>,
-    /// The engines that ended by themselves.
-    pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     /// When the latest confirmed tier of each session went there (admitted tier-naming prompt, confirmed `SendNow`, or
     /// confirmed `Compact`). Unanswered sends at or before that are superseded.
     confirmed_tier_seq: BTreeMap<SessionId, HandOver>,
@@ -533,21 +531,11 @@ impl Snapshot {
         self.admitted_in(message_id).is_some()
     }
 
-    /// Engine generations whose directory fence had a folder taken back.
-    pub fn retiring_fences_set(&self) -> &BTreeSet<EngineGeneration> {
-        &self.retiring_fences
-    }
-
-    /// Whether `generation`'s directory fence had a folder taken back.
-    pub fn is_fence_retiring(&self, generation: EngineGeneration) -> bool {
-        self.retiring_fences.contains(&generation)
-    }
-
     /// Whether `item` in `session` remains in a retiring engine fence (either because it entered without a
     /// local submission record, or because a withdrawal attempt failed and is still being retried).
     pub fn stays_in_old_fence(&self, session: &SessionId, item: &InboxItemId) -> bool {
         let Some(timeline) = self.timelines.get(session) else { return false };
-        let Some(generation) = timeline.generation().filter(|g| self.retiring_fences.contains(g)) else {
+        let Some(generation) = timeline.generation().filter(|g| self.engines.is_revoked(*g)) else {
             return false;
         };
         if !timeline.dock().queue().iter().any(|q| &q.id == item) {

@@ -463,7 +463,7 @@ impl SessionService {
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
                 self.snapshot.elicitations_of(generation);
-                self.snapshot.retiring_fences.retain(|had| *had >= generation);
+                self.snapshot.engines.answers(generation);
                 self.drop_waiting_reverts(
                     |moving| {
                         moving.phase != MovingPhase::InFlight && moving.generation.is_some_and(|had| had != generation)
@@ -532,9 +532,8 @@ impl SessionService {
                     // One that is taken back is not sent: that goes on with the next engine.
                     let is_sent = |rec: &&OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
                     let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_sent) else { continue };
-                    let is_gone = |engine| {
-                        self.snapshot.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine)
-                    };
+                    let engines = &self.snapshot.engines;
+                    let is_gone = |engine| engines.is_gone(engine) || engines.is_revoked(engine);
                     if rec.is_looked_for(is_gone) || rec.place.is_here() {
                         self.returned_queued.push(rec.key.clone());
                         self.finish_outgoing_return_to_draft(&id);
@@ -543,7 +542,7 @@ impl SessionService {
                     }
                 }
                 self.nothing_goes_on_by_itself();
-                self.snapshot.retiring_fences.clear();
+                self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
                 self.snapshot.tiers_asked.clear();
                 self.snapshot.sync_outgoing_to_unsent();
@@ -631,7 +630,7 @@ impl SessionService {
                     let externally_cancelled = self.snapshot.outgoing.get(&message_id).is_some_and(|rec| {
                         matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
                             && matches!(rec.active_step, None | Some(ActiveStep::Save { .. }))
-                            && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.retiring_fences.contains(&engine))
+                            && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.engines.is_revoked(engine))
                     });
                     if externally_cancelled {
                         self.snapshot.outgoing.remove(&message_id);
@@ -1650,6 +1649,7 @@ impl SessionService {
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
         }
+        self.snapshot.engines.go_on_after(since.engines);
         self.snapshot.commands.extend(since.commands);
         self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {

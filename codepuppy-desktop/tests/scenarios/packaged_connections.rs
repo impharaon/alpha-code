@@ -202,7 +202,8 @@ fn a_command_without_a_sandbox_goes_through_the_proxy_of_the_user() {
         for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
             again.env(name, &proxy);
         }
-        assert!(again.env("NO_PROXY", "localhost,127.0.0.1").status().unwrap().success());
+        again.env("NO_PROXY", "localhost,127.0.0.1");
+        plays_alone(again, scene);
         let asked = services.asked.lock().unwrap().clone();
         let facts = json!({
             "userProxy.connects": asked.iter().filter(|one| *one == "by way of the proxy: site.example:80").count(),
@@ -1169,7 +1170,15 @@ fn spawn_with_proxy(scene: &str, envs: &[(&str, &str)], clear: &[&str]) {
     }
     // Override any wildcard NO_PROXY/no_proxy from the test runner so UserRoutes uses the configured local proxy.
     again.env("NO_PROXY", "localhost,127.0.0.1").env("no_proxy", "localhost,127.0.0.1");
-    assert!(again.status().unwrap().success(), "{scene} child process failed");
+    plays_alone(again, scene);
+}
+
+/// Waits for `scene` in the program of its own that `again` is. What that one says is shown only where it fails: said
+/// in between, it tears the line that tells how this scene ended, and whoever reads the results finds none for it.
+fn plays_alone(mut again: Command, scene: &str) {
+    let said = again.output().unwrap();
+    let text = [said.stdout, said.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
+    assert!(said.status.success(), "{scene} in a program of its own:\n{text}");
 }
 
 /// `proxyHttp`: an approved enterprise site is reached through the user's system HTTP proxy on initial use and reuse

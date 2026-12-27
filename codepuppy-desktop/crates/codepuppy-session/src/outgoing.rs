@@ -897,9 +897,16 @@ impl SessionService {
         }
     }
 
-    /// Records what the files of `id` were as it was sent.
-    pub fn note_files_at_press(&mut self, id: &MessageId, files: BTreeMap<String, Sha256Digest>) {
-        if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(|_| !files.is_empty()) {
+    /// Records what the files of `id` were as it was sent, where `known` is what is known of them so far: what another
+    /// press of it found is none of this one.
+    pub fn note_files_at_press(
+        &mut self,
+        id: &MessageId,
+        known: &BTreeMap<String, Sha256Digest>,
+        files: BTreeMap<String, Sha256Digest>,
+    ) {
+        let is_of_press = |rec: &&mut OutgoingRecord| !files.is_empty() && rec.files_at_press == *known;
+        if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(is_of_press) {
             (rec.files_at_press, rec.disk_dirty) = (files, true);
             self.snapshot.sync_outgoing_to_unsent();
         }

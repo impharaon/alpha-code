@@ -682,6 +682,28 @@ fn a_file_that_changes_while_its_message_waits_does_not_go_out_for_the_one_that_
     run.ends();
 }
 
+/// The file is what the folder said of it at the press, however long it takes to read what is sent before it.
+#[test]
+fn a_file_that_changes_right_after_the_press_does_not_go_out_for_the_one_that_was_sent() {
+    let root = TempRoot::new("send-changed-at-once", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (run, gate) = begin_with_slow_models(&outside, &root);
+    poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
+    run.attach(&root.path, "long.txt");
+    std::fs::File::options().write(true).open(root.path.join("long.txt")).unwrap().set_len(19 * 1024 * 1024).unwrap();
+    run.attach(&root.path, "report.md");
+    press_send(&run.host, run.window, "read this");
+    std::fs::write(root.path.join("report.md"), "something else").unwrap();
+    gate.open();
+    poll_until(&run.host, "the message, sent or as a draft", |_| {
+        run.draft() == "read this" || !outside.engine.prompts.submitted().is_empty()
+    });
+    let names = draft_attachment_names(&run.host, run.window);
+    let both = vec![String::from("long.txt"), String::from("report.md")];
+    assert_eq!((outside.engine.prompts.submitted().len(), names), (0, both));
+    run.ends();
+}
+
 /// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
 /// writes then is the next message there, and the other window keeps its own. A message that does not arrive is seen
 /// beside what was typed since, and in the composer when the chat is shown again with nothing there.

@@ -1446,7 +1446,13 @@ fn what_the_files_were_at_the_press_is_kept_with_the_message() {
     let files = BTreeMap::from([(String::from("file:///a.pdf"), Sha256Digest::hash_bytes(b"a"))]);
     let of = |sessions: &SessionService| sessions.snapshot().outgoing[&id].files_at_press.clone();
     assert_eq!(of(&sessions), BTreeMap::new());
-    sessions.note_files_at_press(&id, files.clone());
+    sessions.note_files_at_press(&id, &BTreeMap::new(), files.clone());
+    // What is known of an earlier press of it comes late.
+    sessions.note_files_at_press(
+        &id,
+        &BTreeMap::new(),
+        BTreeMap::from([(String::from("file:///a"), Sha256Digest::hash_bytes(b"of another press"))]),
+    );
     assert_eq!((of(&sessions), of(&run_with(kept(&sessions)))), (files.clone(), files));
 }
 

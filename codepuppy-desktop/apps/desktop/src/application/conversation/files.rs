@@ -4,7 +4,7 @@
 use std::io::ErrorKind;
 
 use codepuppy_contracts::session::PromptPartSnapshotV1;
-use codepuppy_engine::{is_copied, revision_at, revisions_of};
+use codepuppy_engine::{copy_as_pressed, is_at, is_copied, read_as_pressed, versions_of};
 use codepuppy_permissions::protected::ProtectedRoots;
 use codepuppy_platform::network::cloud::attachment::attachment_path;
 use codepuppy_session::outgoing::OutgoingRecord;
@@ -21,14 +21,19 @@ impl HostCore {
         FileCheck(Arc::clone(self.approvals.protected()))
     }
 
-    /// Notes what the files of `id`, which was just sent, are now: one that changes while it waits does not go along.
+    /// The files of `id`, which was just sent, are what they are now: what is in them is read off the frame, and one that
+    /// changes before or since does not go along.
     pub(super) fn note_files(&mut self, id: &MessageId) {
-        let sent = self.conversation.snapshot().outgoing.get(id).map(|rec| rec.submission.clone());
-        let Some(sent) = sent.filter(|sent| !sent.parts.is_empty()) else { return };
+        let Some(sent) = self.conversation.snapshot().outgoing.get(id) else { return };
+        let (id, at_press) = (id.clone(), versions_of(&sent.submission));
+        if at_press.is_empty() {
+            return;
+        }
+        self.conversation.session.note_files_at_press(&id, &BTreeMap::new(), at_press.clone());
         let read = Job::on(LaneName::Folder, move || -> Settle<ConversationScope> {
-            let files = revisions_of(&sent);
+            let files = read_as_pressed(&at_press);
             Box::new(move |own, _, _| {
-                own.session.note_files_at_press(&sent.message_id, files);
+                own.session.note_files_at_press(&id, &at_press, files);
                 None
             })
         });
@@ -61,14 +66,24 @@ impl FileCheck {
     }
 
     /// Why `rec` does not go out: the first of its files that does not go along, or is another one than at the press. The
-    /// copy that is there of one goes along whatever became of the file.
+    /// copy of one goes along whatever became of the file, and is made of the one that was sent.
     pub(super) fn holds_back(&self, rec: &OutgoingRecord) -> Option<HeldBack> {
-        rec.submission.parts.iter().enumerate().find_map(|(index, part)| {
+        let refused = self.refuses(rec);
+        refused.or_else(|| {
+            let changed = copy_as_pressed(&rec.submission, &rec.files_at_press)?;
+            let PromptPartSnapshotV1::File { url, filename, .. } = changed else { return None };
+            let name = filename.clone().or_else(|| Some(name_of(&attachment_path(url)?)))?;
+            Some(HeldBack::File(RefusedFile { name, why: FileRefusal::Unread }))
+        })
+    }
+
+    fn refuses(&self, rec: &OutgoingRecord) -> Option<HeldBack> {
+        rec.submission.parts.iter().find_map(|part| {
             let PromptPartSnapshotV1::File { mime, url, filename } = part else { return None };
             // A picture that was pasted is in no file.
-            let path = attachment_path(url).filter(|_| !is_copied(&rec.submission, index))?;
+            let path = attachment_path(url).filter(|_| !is_copied(&rec.submission, part))?;
             let name = filename.clone().unwrap_or_else(|| name_of(&path));
-            let is_another = || rec.files_at_press.get(url).is_some_and(|was| revision_at(&path).as_ref() != Some(was));
+            let is_another = || rec.files_at_press.get(url).is_some_and(|was| !is_at(&path, was));
             let refused = self.look_at(&path, !is_clip(&name, mime)).err();
             let why = refused.or_else(|| is_another().then_some(FileRefusal::Unread))?;
             Some(HeldBack::File(RefusedFile { name, why }))

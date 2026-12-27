@@ -724,14 +724,16 @@ impl KnownEngine {
     /// first connection of that is decided by its own tier already.
     fn confirm(&self, NetworkActivityReport { seq, work }: NetworkActivityReport) -> NetworkActivityReply {
         // One whose end nobody heard of. What the engine does not say counts as running.
-        let shell_runs = |work: &RunningWork| {
+        let is_over = |work: &RunningWork| {
             let session = work.session();
             let shell = work.shell().zip(self.running.get());
-            shell
-                .and_then(|(shell, (_, connection))| connection.shell_runs(&session.session, &session.directory, shell))
+            let runs = shell.and_then(|(shell, (_, connection))| {
+                connection.shell_runs(&session.session, &session.directory, shell)
+            });
+            runs == Some(false)
         };
         // Asks the engine, so not under the lock.
-        let work = work.checked(shell_runs).traced(|work| self.running.get()?.1.origin_of(work));
+        let work = work.without(is_over).traced(|work| self.running.get()?.1.origin_of(work));
         let ok = lock(&self.work).take(self.generation.get(), seq, work);
         self.vouch();
         NetworkActivityReply { seq, ok }

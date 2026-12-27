@@ -60,21 +60,6 @@ impl RunningWork {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CheckedKind {
-    Began(RunningWork),
-    Ended(RunningWork),
-    All(Vec<RunningWork>),
-}
-
-/// Shell liveness annotations attached to a [`WorkReport`] by [`WorkReport::checked`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckedReport {
-    kind: CheckedKind,
-    proven_running: BTreeSet<(CanonicalDirectory, String)>,
-    proven_over: BTreeSet<String>,
-}
-
 /// What the engine's extension reports, one after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkReport {
@@ -83,66 +68,26 @@ pub enum WorkReport {
     Ended(RunningWork),
     /// Everything that runs, and nothing else does.
     All(Vec<RunningWork>),
-    /// A report whose shell liveness was checked against the engine.
-    #[doc(hidden)]
-    Checked(CheckedReport),
 }
 
 impl WorkReport {
     /// What is said to run.
     pub fn running(&self) -> &[RunningWork] {
         match self {
-            Self::Began(work) | Self::Checked(CheckedReport { kind: CheckedKind::Began(work), .. }) => {
-                std::slice::from_ref(work)
-            }
-            Self::Ended(_) | Self::Checked(CheckedReport { kind: CheckedKind::Ended(_), .. }) => &[],
-            Self::All(all) | Self::Checked(CheckedReport { kind: CheckedKind::All(all), .. }) => all,
+            Self::Began(work) => std::slice::from_ref(work),
+            Self::Ended(_) => &[],
+            Self::All(all) => all,
         }
-    }
-
-    /// Annotates shell reports with what the engine answered at their location:
-    /// `Some(true)` = proven running, `Some(false)` = proven ended by the engine's own terminal status,
-    /// `None` = unknown (404 at another location, error, or no answer — keeps running as unknown).
-    #[must_use]
-    pub fn checked(self, shell_runs: impl Fn(&RunningWork) -> Option<bool>) -> Self {
-        let (inner, mut proven_running, mut proven_over) = match self {
-            Self::Checked(CheckedReport { kind, proven_running, proven_over }) => (kind, proven_running, proven_over),
-            Self::Began(work) => (CheckedKind::Began(work), BTreeSet::new(), BTreeSet::new()),
-            Self::Ended(work) => (CheckedKind::Ended(work), BTreeSet::new(), BTreeSet::new()),
-            Self::All(all) => (CheckedKind::All(all), BTreeSet::new(), BTreeSet::new()),
-        };
-        let mut record = |work: &RunningWork| -> bool {
-            let Some(shell) = work.shell() else { return true };
-            match shell_runs(work) {
-                Some(true) => {
-                    proven_running.insert((work.session.directory.clone(), shell.to_owned()));
-                    true
-                }
-                Some(false) => {
-                    proven_over.insert(shell.to_owned());
-                    false
-                }
-                None => true,
-            }
-        };
-        let kind = match inner {
-            CheckedKind::Began(work) => {
-                if record(&work) {
-                    CheckedKind::Began(work)
-                } else {
-                    CheckedKind::Ended(work)
-                }
-            }
-            CheckedKind::Ended(work) => CheckedKind::Ended(work),
-            CheckedKind::All(all) => CheckedKind::All(all.into_iter().filter(|work| record(work)).collect()),
-        };
-        Self::Checked(CheckedReport { kind, proven_running, proven_over })
     }
 
     /// The same without the shells that `is_over` is true of: they ended before the report was sent.
     #[must_use]
     pub fn without(self, is_over: impl Fn(&RunningWork) -> bool) -> Self {
-        self.checked(|work| is_over(work).then_some(false))
+        match self {
+            Self::Began(work) if is_over(&work) => Self::Ended(work),
+            Self::Began(_) | Self::Ended(_) => self,
+            Self::All(all) => Self::All(all.into_iter().filter(|work| !is_over(work)).collect()),
+        }
     }
 
     /// The same with what `origin` finds that each thing it says is running goes back to.
@@ -153,14 +98,6 @@ impl WorkReport {
             Self::Began(work) => Self::Began(traced(work)),
             Self::Ended(_) => self,
             Self::All(all) => Self::All(all.into_iter().map(traced).collect()),
-            Self::Checked(CheckedReport { kind, proven_running, proven_over }) => {
-                let kind = match kind {
-                    CheckedKind::Began(work) => CheckedKind::Began(traced(work)),
-                    CheckedKind::Ended(work) => CheckedKind::Ended(work),
-                    CheckedKind::All(all) => CheckedKind::All(all.into_iter().map(traced).collect()),
-                };
-                Self::Checked(CheckedReport { kind, proven_running, proven_over })
-            }
         }
     }
 }
@@ -168,8 +105,7 @@ impl WorkReport {
 /// What runs in the engine of one generation, as far as its extension said.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineWork {
-    running: BTreeMap<(bool, String), RunningWork>,
-    proven_owners: BTreeMap<String, CanonicalDirectory>,
+    running: BTreeMap<(bool, String), BTreeMap<CanonicalDirectory, RunningWork>>,
     ended_shells: BTreeSet<(CanonicalDirectory, String)>,
     seq: u64,
     /// Every report since the last whole one was heard.
@@ -182,19 +118,11 @@ impl EngineWork {
     /// Takes report `seq` of the engine `generation`. `false` when one before it is missing or it speaks of
     /// another engine: what runs is not known then, until the extension says everything once more.
     pub fn take(&mut self, generation: u64, seq: u64, report: WorkReport) -> bool {
-        let (kind, proven_running, proven_over) = match report {
-            WorkReport::Checked(CheckedReport { kind, proven_running, proven_over }) => {
-                (kind, proven_running, proven_over)
-            }
-            WorkReport::Began(work) => (CheckedKind::Began(work), BTreeSet::new(), BTreeSet::new()),
-            WorkReport::Ended(work) => (CheckedKind::Ended(work), BTreeSet::new(), BTreeSet::new()),
-            WorkReport::All(all) => (CheckedKind::All(all), BTreeSet::new(), BTreeSet::new()),
-        };
-        let is_whole = matches!(kind, CheckedKind::All(_));
+        let is_whole = matches!(report, WorkReport::All(_));
         let of_this = |work: &RunningWork| work.session().generation == generation;
-        let speaks_of_this = match &kind {
-            CheckedKind::Began(work) | CheckedKind::Ended(work) => of_this(work),
-            CheckedKind::All(all) => all.iter().all(of_this),
+        let speaks_of_this = match &report {
+            WorkReport::Began(work) | WorkReport::Ended(work) => of_this(work),
+            WorkReport::All(all) => all.iter().all(of_this),
         };
         if speaks_of_this && seq <= self.seq {
             // Heard already.
@@ -207,65 +135,53 @@ impl EngineWork {
         }
         self.seq = seq;
         self.is_known |= is_whole;
-        match kind {
-            CheckedKind::Began(work) => self.begin(work, &proven_running),
-            CheckedKind::Ended(work) => self.end(work, &proven_over),
-            CheckedKind::All(all) => {
-                for shell in &proven_over {
-                    if let Some(owner) = self.proven_owners.remove(shell) {
-                        self.ended_shells.insert((owner, shell.clone()));
-                    }
-                }
+        match report {
+            WorkReport::Began(work) => self.begin(work),
+            WorkReport::Ended(work) => self.end(work),
+            WorkReport::All(all) => {
                 self.running.clear();
-                all.into_iter().for_each(|work| self.begin(work, &proven_running));
+                all.into_iter().for_each(|work| self.begin(work));
             }
         }
         true
     }
 
     pub fn running(&self) -> impl Iterator<Item = &RunningWork> {
-        self.running.values()
+        self.running.values().flat_map(BTreeMap::values)
     }
 
-    /// The end of a shell may have overtaken an unverified beginning at the same location, but an
-    /// ended mark never swallows a start later proven running by the engine, nor does an unverified
-    /// report from another location overwrite a proven running owner.
-    fn begin(&mut self, work: RunningWork, proven_running: &BTreeSet<(CanonicalDirectory, String)>) {
-        if let Some(shell) = work.shell().map(str::to_owned) {
-            let pair = (work.session.directory.clone(), shell.clone());
-            if proven_running.contains(&pair) {
-                self.ended_shells.retain(|(_, id)| id != &shell);
-                self.proven_owners.insert(shell.clone(), work.session.directory.clone());
-                self.running.insert((true, shell), work);
-                return;
-            }
-            if self.ended_shells.contains(&pair) {
-                return;
-            }
-            if self.proven_owners.get(&shell).is_some_and(|owner| owner != &work.session.directory) {
-                return;
-            }
-            self.running.insert((true, shell), work);
+    /// The end of a shell at a location may have overtaken its beginning there, and a traced owner
+    /// supersedes any untraced report from another location.
+    fn begin(&mut self, work: RunningWork) {
+        if work
+            .shell()
+            .is_some_and(|shell| self.ended_shells.contains(&(work.session.directory.clone(), shell.to_owned())))
+        {
             return;
         }
-        self.running.insert(owned(work.key()), work);
+        let at = self.running.entry(owned(work.key())).or_default();
+        if work.origin.is_some() {
+            at.clear();
+        } else if at
+            .values()
+            .any(|running| running.origin.is_some() && running.session.directory != work.session.directory)
+        {
+            return;
+        }
+        at.insert(work.session.directory.clone(), work);
     }
 
-    fn end(&mut self, work: RunningWork, proven_over: &BTreeSet<String>) {
+    /// An end takes away only what runs under the same directory.
+    fn end(&mut self, work: RunningWork) {
         let key = owned(work.key());
-        let Some(shell) = work.shell().map(str::to_owned) else {
-            self.running.remove(&key);
-            return;
-        };
-        self.ended_shells.insert((work.session.directory.clone(), shell.clone()));
-        let by_engine = proven_over.contains(&shell);
-        let foreign_to_proven =
-            !by_engine && self.proven_owners.get(&shell).is_some_and(|owner| owner != &work.session.directory);
-        if !foreign_to_proven {
-            self.proven_owners.remove(&shell);
-            if let Some(removed) = self.running.remove(&key) {
-                self.ended_shells.insert((removed.session.directory, shell));
+        if let Some(at) = self.running.get_mut(&key) {
+            at.remove(&work.session.directory);
+            if at.is_empty() {
+                self.running.remove(&key);
             }
+        }
+        if let WorkKind::Shell(shell) = work.kind {
+            self.ended_shells.insert((work.session.directory, shell));
         }
     }
 
@@ -463,18 +379,18 @@ mod tests {
         let mut work = EngineWork::default();
         assert!(work.take(1, 1, WorkReport::All(Vec::new())));
 
-        // 1) Wrong Location (`/default`) reports `sh_1`; engine answers 404 (`None` = unknown, never over):
+        // 1) Wrong Location (`/default`) reports `sh_1`; engine answers 404 (`is_over = false`):
         // unknown keeps the stricter (asking) tier alive.
         let wrong_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/default"));
-        assert!(work.take(1, 2, WorkReport::Began(wrong_shell.clone()).checked(|_| None)));
+        assert!(work.take(1, 2, WorkReport::Began(wrong_shell.clone()).without(|_| false)));
         assert_eq!(work.basis_by_step(&sessions), None, "404/unknown keeps asking");
         // Even an explicit `Ended` at the wrong Location cannot blacklist `/project`'s shell.
         assert!(work.take(1, 3, WorkReport::Ended(wrong_shell)));
 
-        // 2) Owning Location (`/project`) reports the true running `sh_1` started in `Ask` tier (`Some(true)`).
+        // 2) Owning Location (`/project`) reports the true running `sh_1` started in `Ask` tier (`is_over = false`).
         let mut true_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/project"));
-        true_shell.origin = origin_ask.clone();
-        assert!(work.take(1, 4, WorkReport::Began(true_shell.clone()).checked(|_| Some(true))));
+        true_shell.origin = origin_ask;
+        assert!(work.take(1, 4, WorkReport::Began(true_shell.clone()).without(|_| false)));
 
         // 3) Second window on the same root chat switches to `Auto` and starts a tool call.
         sessions.prompted(&chat, Some(PermissionTier::Auto), None, Some(&msg_auto));
@@ -496,15 +412,71 @@ mod tests {
             "while Ask background shell still runs in /project, concurrent Auto step in same chat must still ask"
         );
 
-        // 4) Even a same-location `Ended` mark never swallows a later start proven `Some(true)` by the engine,
-        // and once the true owner reports `Ended`, the finished command stops counting at once.
-        assert!(work.take(1, 6, WorkReport::Ended(true_shell.clone())));
+        // 4) Once the true owner reports `Ended`, the finished command stops counting at once.
+        assert!(work.take(1, 6, WorkReport::Ended(true_shell)));
         assert!(work.basis_by_step(&sessions).is_some(), "finished Ask shell stops counting at once");
-        let mut proven_later = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/project"));
-        proven_later.origin = origin_ask;
-        assert!(work.take(1, 7, WorkReport::Began(proven_later.clone()).checked(|_| Some(true))));
-        assert_eq!(work.basis_by_step(&sessions), None, "ended mark must never swallow a start proven later");
-        assert!(work.take(1, 8, WorkReport::Ended(proven_later)));
-        assert!(work.basis_by_step(&sessions).is_some());
+    }
+
+    #[test]
+    fn end_from_another_directory_never_removes_shell_whose_answer_was_unknown() {
+        let chat = SessionId::new("ses_chat").unwrap();
+        let msg_ask = MessageId::new("msg_ask").unwrap();
+        let msg_auto = MessageId::new("msg_auto").unwrap();
+        let at = |dir: &str| EgressSessionRef {
+            generation: 1,
+            session: chat.clone(),
+            directory: CanonicalDirectory::new(dir).unwrap(),
+        };
+        for traced in [false, true] {
+            let mut sessions = EngineSessions::default();
+            sessions.prompted(&chat, Some(PermissionTier::Ask), Some("codepuppy-ask"), Some(&msg_ask));
+            let mut work = EngineWork::default();
+            assert!(work.take(1, 1, WorkReport::All(Vec::new())));
+
+            // 1) Start at `/project` with engine liveness answer unknown (`is_over = false`).
+            let mut project_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/project"));
+            if traced {
+                project_shell.origin = Some(WorkOrigin {
+                    lineage: vec![chat.clone()],
+                    agent: String::from("codepuppy-ask"),
+                    is_driven: true,
+                    prompt: Some(msg_ask.clone()),
+                });
+            }
+            assert!(work.take(1, 2, WorkReport::Began(project_shell.clone()).without(|_| false)));
+            assert_eq!(work.basis_by_step(&sessions), None, "traced={traced}");
+
+            // 2) An end for `sh_1` arrives from `/default`.
+            let default_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/default"));
+            assert!(work.take(1, 3, WorkReport::Ended(default_shell)));
+
+            // 3) Auto tier begins -> still asked.
+            sessions.prompted(&chat, Some(PermissionTier::Auto), None, Some(&msg_auto));
+            let mut auto_tool = RunningWork::new(
+                WorkKind::Tool {
+                    invocation: String::from("inv_auto"),
+                    message: msg_auto.clone(),
+                    call: String::from("call_auto"),
+                    tool: String::from("shell"),
+                },
+                at("/project"),
+            );
+            auto_tool.origin = Some(WorkOrigin {
+                lineage: vec![chat.clone()],
+                agent: String::from("build"),
+                is_driven: true,
+                prompt: Some(msg_auto.clone()),
+            });
+            assert!(work.take(1, 4, WorkReport::Began(auto_tool)));
+            assert_eq!(
+                work.basis_by_step(&sessions),
+                None,
+                "end from /default must not remove unknown-answer shell at /project (traced={traced})"
+            );
+
+            // 4) End from `/project` -> stops counting at once.
+            assert!(work.take(1, 5, WorkReport::Ended(project_shell)));
+            assert!(work.basis_by_step(&sessions).is_some(), "end from /project stops counting at once");
+        }
     }
 }

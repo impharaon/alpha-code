@@ -39,7 +39,7 @@ use codepuppy_permissions::egress_documents::{
     EgressDialRecord, EgressDialResult, EgressGrantRecord, EgressLogRecord, EgressPassBasis, EgressSite,
     EgressSitesDocument,
 };
-use codepuppy_permissions::egress_held::{EgressProxyIdentity, EgressState, HeldGateVerdict};
+use codepuppy_permissions::egress_held::{EgressProxyIdentity, EgressState, HeldGateVerdict, Vouched};
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::{WriteProbeVerdict, WriteScopeVerdict};
@@ -878,7 +878,7 @@ const fn denied(reason: EgressDenyReason) -> EgressDecision {
 fn decision_of(verdict: HeldGateVerdict) -> EgressDecision {
     match verdict {
         HeldGateVerdict::Approved => EgressDecision::Approved,
-        HeldGateVerdict::AllowPublic => EgressDecision::AllowPublic,
+        HeldGateVerdict::AllowPublic(_) => EgressDecision::AllowPublic,
         HeldGateVerdict::NeedsApproval { host, port } => EgressDecision::NeedsApproval { host, port },
         HeldGateVerdict::DenyUnregistered => denied(EgressDenyReason::Unregistered),
         HeldGateVerdict::DenyUser => denied(EgressDenyReason::UserDenied),
@@ -1076,7 +1076,7 @@ impl EgressDesk {
             lock(&self.state).servers.iter().map(|(proxy, _)| Arc::clone(proxy)).collect();
         // Each asks this desk again, so the lock is not held here.
         for (proxy, host) in proxies.iter().enumerate() {
-            host.close_refused(&EgressGate { desk: Weak::clone(&self.own), proxy });
+            host.close_refused(&EgressGate::new(Weak::clone(&self.own), proxy));
         }
     }
 
@@ -1093,7 +1093,7 @@ impl EgressDesk {
         fence: ProxyFence,
         destination: &EgressDestination,
         waiting: &dyn Fn() -> bool,
-    ) -> EgressDecision {
+    ) -> HeldGateVerdict {
         let id = proxy_identity(fence);
         let (request, started) = {
             let mut state = lock(&self.state);
@@ -1101,7 +1101,7 @@ impl EgressDesk {
             let Some((request, started, notices)) =
                 state.policy.begin_hold(proxy, id, destination, self.clock.as_ref(), &open, || self.mint_request())
             else {
-                return denied(EgressDenyReason::ApprovalUnavailable);
+                return HeldGateVerdict::DenyUnavailable;
             };
             state.deliver(notices);
             (request, started)
@@ -1115,23 +1115,10 @@ impl EgressDesk {
                 state.policy.poll_hold(&request, proxy, id, destination, started, self.clock.as_ref(), wanted, &open)
             {
                 state.deliver(notices);
-                return decision_of(verdict);
+                return verdict;
             }
             drop(self.changed.wait_timeout(state, HELD_TICK).unwrap_or_else(PoisonError::into_inner));
         }
-    }
-
-    /// Records a connection the permission mode of the sessions lets through, and returns its number.
-    fn passes(&self, destination: &EgressDestination, end: FarEnd) -> Option<u64> {
-        let number = {
-            let mut state = lock(&self.state);
-            let (number, record) =
-                state.policy.record_pass(self.run, destination, end == FarEnd::Unseen, self.clock.now_utc())?;
-            state.unwritten.push(record);
-            number
-        };
-        self.write_log();
-        Some(number)
     }
 
     /// Writes what the log does not hold yet. What cannot be written holds nothing up: it is kept and written with
@@ -1172,7 +1159,7 @@ impl EgressListener for EgressDesk {
         if let Some((_, server)) = state.servers.iter().find(|(known, _)| Arc::ptr_eq(known, proxy)) {
             return Ok(server.port());
         }
-        let gate = Arc::new(EgressGate { desk: Weak::clone(&self.own), proxy: state.policy.served_len() });
+        let gate = Arc::new(EgressGate::new(Weak::clone(&self.own), state.policy.served_len()));
         let server = LoopbackEgressServer::start(Arc::clone(proxy), gate, Arc::clone(&self.dialer), self.limits)
             .map_err(|_| NotListening)?;
         let port = server.port();
@@ -1198,20 +1185,40 @@ const fn result_of(result: Result<(), DialFailure>) -> EgressDialResult {
     }
 }
 
-/// The desk as the connections of one proxy ask it.
+/// The desk as the connections of one proxy ask it, each by one of its own.
 struct EgressGate {
     desk: Weak<EgressDesk>,
     proxy: usize,
+    /// What let its connection pass without a question, when it was judged.
+    vouched: Mutex<Option<Vouched>>,
+}
+
+impl EgressGate {
+    fn new(desk: Weak<EgressDesk>, proxy: usize) -> Self {
+        Self { desk, proxy, vouched: Mutex::default() }
+    }
+
+    fn decided(&self, verdict: HeldGateVerdict) -> EgressDecision {
+        if let HeldGateVerdict::AllowPublic(vouched) = &verdict {
+            *lock(&self.vouched) = Some(vouched.clone());
+        }
+        decision_of(verdict)
+    }
 }
 
 impl EgressDecisionPort for EgressGate {
+    fn of_one(&self) -> Option<Arc<dyn EgressDecisionPort>> {
+        Some(Arc::new(Self::new(Weak::clone(&self.desk), self.proxy)))
+    }
+
     fn decide(&self, context: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
         let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
             return denied(EgressDenyReason::Unregistered);
         };
         // What is known is looked up in documents, so not under the lock; the domain decides precedence.
         let is_known = desk.known.get().is_some_and(|known| known.knows(&destination));
-        decision_of(lock(&desk.state).policy.judge(self.proxy, proxy_identity(context.fence), &destination, is_known))
+        let id = proxy_identity(context.fence);
+        self.decided(lock(&desk.state).policy.judge(self.proxy, id, &destination, is_known))
     }
 
     fn await_decision(
@@ -1223,12 +1230,21 @@ impl EgressDecisionPort for EgressGate {
         let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
             return denied(EgressDenyReason::Unregistered);
         };
-        desk.hold(self.proxy, context.fence, &destination, waiting)
+        self.decided(desk.hold(self.proxy, context.fence, &destination, waiting))
     }
 
     fn let_through(&self, target: &EgressTarget, end: FarEnd) -> Option<u64> {
         let (desk, destination) = self.desk.upgrade().zip(destination_of(target))?;
-        desk.passes(&destination, end)
+        let (vouched, is_unseen) = (lock(&self.vouched).clone()?, end == FarEnd::Unseen);
+        let number = {
+            let mut state = lock(&desk.state);
+            let (number, record) =
+                state.policy.record_pass(desk.run, &vouched, &destination, is_unseen, desk.clock.now_utc())?;
+            state.unwritten.push(record);
+            number
+        };
+        desk.write_log();
+        Some(number)
     }
 
     fn dialled(&self, connection: u64, result: Result<(), DialFailure>) {
@@ -1265,7 +1281,7 @@ impl EgressDesk {
         let Ok(destination) = EgressDestination::new(host, port) else {
             return denied(EgressDenyReason::Unregistered);
         };
-        self.hold(0, fence, &destination, waiting)
+        decision_of(self.hold(0, fence, &destination, waiting))
     }
 }
 
@@ -1281,7 +1297,9 @@ mod tests {
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, MAX_COMPUTER_USE_SESSION_MILLIS};
-    use codepuppy_permissions::egress_documents::EgressSessionRef;
+    use codepuppy_permissions::egress_documents::{
+        EgressPassRecord, EgressPassSession, EgressPassTier, EgressSessionRef,
+    };
     use codepuppy_permissions::egress_notice::EgressWord;
     use codepuppy_permissions::network_activity::WorkKind;
     use codepuppy_permissions::partitions::AddedCapabilityRules;
@@ -1373,7 +1391,7 @@ mod tests {
         }
 
         fn gate(&self) -> EgressGate {
-            EgressGate { desk: Arc::downgrade(&self.desk), proxy: 0 }
+            EgressGate::new(Arc::downgrade(&self.desk), 0)
         }
 
         fn decide(&self, target: &EgressTarget) -> EgressDecision {
@@ -1609,6 +1627,40 @@ mod tests {
 
     /// The disk fails as a site is taken back. That counts at once, and the next try sees to the disk although nothing
     /// is left to take back here: else the site was allowed again at the next start.
+    /// What let a chat's connections pass, `revision` changes after the engine began.
+    fn passes_for(chat: &str, revision: u64) -> EgressPassBasis {
+        let directory = CanonicalDirectory::new("/work").unwrap();
+        let session = EgressSessionRef { generation: 1, session: session(chat), directory };
+        EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], revision).unwrap()
+    }
+
+    /// The name of a connection is still looked up when the chat ends that let it pass, and another one lets its own
+    /// pass. Each is in the log with the chat it passed for (BR-05).
+    #[test]
+    fn what_passed_without_a_question_is_logged_with_what_let_it_pass() {
+        let (egress, engine) = (Egress::new(), T1.engine_generation);
+        let context = EgressRequestContext { lease: egress.lease, fence: T1 };
+        let proxy = egress.gate();
+        let passes = [("ses_a", to("a.example.com", 443)), ("ses_b", to("b.example.com", 443))];
+        let connections = passes.each_ref().map(|(chat, target)| {
+            egress.desk.set_pass_basis(engine, Some(passes_for(chat, 1)));
+            let connection = proxy.of_one().unwrap();
+            assert_eq!(connection.decide(&context, target), EgressDecision::AllowPublic);
+            egress.desk.set_pass_basis(engine, None);
+            connection
+        });
+        let at = SavedAt::from_utc(egress.clock.now_utc());
+        let ought = |number: usize| {
+            let (chat, target) = &passes[number - 1];
+            let (number, destination) = (u64::try_from(number).unwrap(), destination_of(target).unwrap());
+            EgressPassRecord::new([7; 16], number, at.clone(), &destination, &passes_for(chat, 1))
+        };
+        for (connection, (_, target)) in connections.iter().zip(&passes) {
+            connection.let_through(target, FarEnd::Seen);
+        }
+        assert_eq!(egress.desk.documents.egress_passes(), Ok(vec![ought(1), ought(2)]));
+    }
+
     #[test]
     fn a_site_that_the_disk_did_not_let_go_of_is_taken_off_it_by_the_next_try() {
         let egress = Egress::new();
@@ -1669,7 +1721,7 @@ mod tests {
         // The terminals of the user leave through a proxy of their own, and an engine that is gone has no say.
         let terminals = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
         egress.desk.listen(&terminals, T1).unwrap();
-        let gate = EgressGate { desk: Arc::downgrade(&egress.desk), proxy: 1 };
+        let gate = EgressGate::new(Arc::downgrade(&egress.desk), 1);
         gate.leads_astray(&context, &target, DialFailure::NonPublic);
         assert_eq!(said(), []);
         let late = Arc::new(|_| panic!("an engine another took the place of"));
@@ -2146,7 +2198,7 @@ mod tests {
                     .map(|(i, (proxy, _))| (i, Arc::clone(proxy)))
                     .expect("served proxy on port")
             };
-            let gate = EgressGate { desk: Arc::downgrade(&desk), proxy: idx };
+            let gate = EgressGate::new(Arc::downgrade(&desk), idx);
             proxy.admit(raw.as_bytes(), &gate)
         };
         let approve_on_port = |out: &WayOut, host: &str| {
@@ -2165,7 +2217,7 @@ mod tests {
                     .map(|(i, (proxy, _))| (i, proxy.current_fence()))
                     .unwrap()
             };
-            let gate = EgressGate { desk: Arc::downgrade(&desk), proxy: idx };
+            let gate = EgressGate::new(Arc::downgrade(&desk), idx);
             let ctx = EgressRequestContext { lease: LeaseId::new(1), fence };
             let waiting = std::thread::spawn(move || gate.await_decision(&ctx, &parsed.target, &|| true));
             egress_fixture.held(1);
@@ -2898,7 +2950,7 @@ mod tests {
         let lease = proxy.mint_engine_lease(T1).unwrap().lease;
         let target = to("race-45s.example.com", 443);
 
-        let gate = EgressGate { desk: Arc::downgrade(&egress_desk), proxy: 0 };
+        let gate = EgressGate::new(Arc::downgrade(&egress_desk), 0);
         let context = EgressRequestContext { lease, fence: T1 };
         let ready_for_44999 = Arc::new(AtomicBool::new(false));
         let ready_clone = Arc::clone(&ready_for_44999);
@@ -2971,7 +3023,7 @@ mod tests {
             TIMED_OUT,
             "waiter paused at 44,999ms before acquiring state lock must NOT admit an approval given at 45,001ms"
         );
-        let gate_next = EgressGate { desk: Arc::downgrade(&egress_desk), proxy: 0 };
+        let gate_next = EgressGate::new(Arc::downgrade(&egress_desk), 0);
         assert_eq!(
             gate_next.decide(&EgressRequestContext { lease, fence: T1 }, &target_again),
             ALLOWED,

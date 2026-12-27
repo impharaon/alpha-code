@@ -1289,6 +1289,8 @@ mod approvals {
         assert_eq!(drawn(&rt).as_deref(), Some(SITE));
         press(&mut rt, &card("deny"));
         poll_until(&host, "the end of the card", |host| pending(host).is_empty());
+        // Whoever heard that nobody decided hears what was decided.
+        assert_eq!(said(), [word(EgressWord::UserDenied, SITE)]);
         let client = asked(&mut rt, LEADS_HERE);
         press(&mut rt, &card("allow-once"));
         assert!(refusal(client).starts_with("HTTP/1.1 403 "));

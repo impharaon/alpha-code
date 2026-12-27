@@ -5,6 +5,7 @@
 //! Waiting threads, loopback sockets and document writes stay in the host adapter.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalToolId, DecisionId, EngineGeneration, IdError, ToolOrigin,
@@ -78,12 +79,20 @@ impl EgressProxyIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldGateVerdict {
     Approved,
-    AllowPublic,
+    AllowPublic(Vouched),
     NeedsApproval { host: String, port: u16 },
     DenyUnregistered,
     DenyUser,
     DenyTimeout,
     DenyUnavailable,
+}
+
+/// What let a connection pass that nobody was asked about, as it was when the connection was judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vouched {
+    basis: Arc<EgressPassBasis>,
+    /// The last number that was forgotten by then.
+    after: u64,
 }
 
 /// What the user let through for this application run under the active account.
@@ -124,6 +133,7 @@ pub fn summarize_passes<'a>(records: impl IntoIterator<Item = &'a EgressPassReco
 }
 
 /// The question about one destination, and the connections that wait for its answer.
+#[cfg_attr(test, derive(Clone))]
 struct Question {
     held: HeldConnection,
     told: EgressTold,
@@ -137,6 +147,7 @@ struct Question {
 }
 
 /// Which running engine hears side-notices about unapproved connections on its proxy, and what runs in it.
+#[cfg_attr(test, derive(Clone))]
 struct Hearer {
     engine: EngineGeneration,
     proxy: usize,
@@ -162,6 +173,7 @@ impl Question {
 
 /// Pure state machine of held outbound connections, proxy policies, site rules and engine notices.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct EgressState {
     /// The latest identity seen on each proxy that is served: an engine that is gone never comes back.
     served: Vec<EgressProxyIdentity>,
@@ -174,12 +186,13 @@ pub struct EgressState {
     questions: Vec<Question>,
     /// The engine that said last whether connections pass without a question.
     vouching: Option<EngineGeneration>,
-    /// Why they do, or did last: a connection that was let through is logged with it, also when it has ended since.
-    basis: Option<EgressPassBasis>,
-    /// Since when they do; `None` while they do not.
-    basis_at: Option<MonotonicInstant>,
+    /// Why they do and since when; `None` while they do not.
+    vouched: Option<(Vouched, MonotonicInstant)>,
     has_running_work: bool,
+    /// Numbers the connections that were let through without a question.
     passes: u64,
+    /// The last number of before the last data clear: what goes back to it or to one before is told of no more.
+    forgotten: u64,
     approvals: u64,
     /// Counts changes of what the settings page lists.
     revision: u64,
@@ -229,7 +242,7 @@ impl EgressState {
         destination: &EgressDestination,
         is_known: bool,
     ) -> HeldGateVerdict {
-        let vouched = self.basis_at.is_some();
+        let vouched = self.vouched.as_ref().map(|(vouched, _)| vouched.clone());
         let Some((seen, policy)) = self.served.get_mut(proxy).zip(self.policy.as_mut()) else {
             return HeldGateVerdict::DenyUnregistered;
         };
@@ -245,10 +258,10 @@ impl EgressState {
             Some(RuleEffect::Allow) => HeldGateVerdict::Approved,
             Some(RuleEffect::Deny) => HeldGateVerdict::DenyUser,
             Some(RuleEffect::Ask) | None if policy.is_approved(destination) || is_known => HeldGateVerdict::Approved,
-            Some(RuleEffect::Ask) | None if vouched => HeldGateVerdict::AllowPublic,
-            Some(RuleEffect::Ask) | None => {
-                HeldGateVerdict::NeedsApproval { host: destination.host().to_owned(), port: destination.port() }
-            }
+            Some(RuleEffect::Ask) | None => vouched.map_or_else(
+                || HeldGateVerdict::NeedsApproval { host: destination.host().to_owned(), port: destination.port() },
+                HeldGateVerdict::AllowPublic,
+            ),
         }
     }
 
@@ -380,17 +393,17 @@ impl EgressState {
         (true, notices)
     }
 
-    /// Refuses the connections of `request`, and says so while one waits: to those that are gone it is no news that they
-    /// were not let through. Subsequent connections to the destination ask again.
+    /// Refuses the connections of `request`, and says so, also when they have ended by now: whoever heard that nobody
+    /// decided hears what was decided. Subsequent connections to the destination ask again.
     pub fn deny(&mut self, request: &ApprovalRequestId, clock: &dyn ClockPort) -> Vec<EgressNotice> {
         let now = clock.monotonic();
         let mut asked = self.questions.iter_mut().filter(|question| &question.held.request == request);
-        let refused = asked.find(|question| question.allowed.is_none());
-        let is_heard = refused.is_some_and(|question| {
+        let notices = if let Some(question) = asked.find(|question| question.allowed.is_none()) {
             question.answered(false, now);
-            question.waiting > 0
-        });
-        let notices = if is_heard { self.say(request, EgressWord::UserDenied) } else { Vec::new() };
+            self.say(request, EgressWord::UserDenied)
+        } else {
+            Vec::new()
+        };
         self.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
         self.revision += 1;
         notices
@@ -410,9 +423,10 @@ impl EgressState {
             policy.clear_passes();
         }
         self.questions.clear();
-        self.basis = None;
-        self.basis_at = None;
+        self.vouched = None;
         self.has_running_work = false;
+        self.passes += 1;
+        self.forgotten = self.passes;
         self.revision += 1;
     }
 
@@ -424,8 +438,7 @@ impl EgressState {
             policy.advance_fence(next.account_fence());
         }
         self.questions.retain(|question| question.fence.account_epoch >= account_epoch);
-        self.basis = None;
-        self.basis_at = None;
+        self.vouched = None;
         self.has_running_work = false;
         self.revision += 1;
     }
@@ -446,8 +459,8 @@ impl EgressState {
             self.has_running_work = false;
         }
         self.vouching = Some(engine);
-        self.basis_at = basis.is_some().then(|| self.basis_at.unwrap_or(now));
-        self.basis = basis.or_else(|| self.basis.take());
+        let since = self.vouched.as_ref().map_or(now, |(_, since)| *since);
+        self.vouched = basis.map(|basis| (Vouched { basis: Arc::new(basis), after: self.forgotten }, since));
         true
     }
 
@@ -489,8 +502,9 @@ impl EgressState {
         notices
     }
 
-    /// Enters or joins an open question for `(proxy, fence, destination)`, reading the connection's
-    /// monotonic start instant while holding this state and emitting its initial `Waiting` notice.
+    /// Asks about a connection for `(proxy, fence, destination)`, together with those that wait for the same answer,
+    /// reading its monotonic start instant while holding this state and emitting its initial `Waiting` notice. A card
+    /// nobody waits for any more is about those that did: this one gets a card of its own.
     pub fn begin_hold(
         &mut self,
         proxy: usize,
@@ -502,7 +516,10 @@ impl EgressState {
     ) -> Option<(ApprovalRequestId, MonotonicInstant, Vec<EgressNotice>)> {
         let started = clock.monotonic();
         let same = |question: &Question| {
-            question.proxy == proxy && question.fence == fence && question.held.destination == *destination
+            question.waiting > 0
+                && question.proxy == proxy
+                && question.fence == fence
+                && question.held.destination == *destination
         };
         let open = self.questions.iter().position(|held| same(held) && self.is_open(held, open_fences));
         let request = if let Some(question) = open.and_then(|index| self.questions.get_mut(index)) {
@@ -575,27 +592,20 @@ impl EgressState {
                 Some(if within_deadline(decided_at) { HeldGateVerdict::DenyUser } else { HeldGateVerdict::DenyTimeout })
             }
             (_, HeldGateVerdict::NeedsApproval { .. }) => expired.then_some(HeldGateVerdict::DenyTimeout),
-            (_, HeldGateVerdict::AllowPublic) => Some(if within_deadline(self.basis_at) {
-                HeldGateVerdict::AllowPublic
-            } else {
-                HeldGateVerdict::DenyTimeout
-            }),
+            (_, passes @ HeldGateVerdict::AllowPublic(_)) => {
+                let since = self.vouched.as_ref().map(|(_, since)| *since);
+                Some(if within_deadline(since) { passes } else { HeldGateVerdict::DenyTimeout })
+            }
             (_, decided) => Some(if within_deadline(decided_at) { decided } else { HeldGateVerdict::DenyTimeout }),
         }?;
+        let is_through = matches!(verdict, HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic(_));
         let word = match verdict {
-            // What the user said was told as he said it.
-            _ if answer.is_some() => None,
-            HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic | HeldGateVerdict::NeedsApproval { .. } => {
-                Some(EgressWord::Allowed)
-            }
-            HeldGateVerdict::DenyUser => Some(EgressWord::UserDenied),
-            // Others may still wait for the answer.
-            HeldGateVerdict::DenyUnregistered | HeldGateVerdict::DenyTimeout | HeldGateVerdict::DenyUnavailable => {
-                is_last.then_some(EgressWord::TimedOut)
-            }
+            _ if is_through => EgressWord::Allowed,
+            HeldGateVerdict::DenyUser => EgressWord::UserDenied,
+            _ => EgressWord::TimedOut,
         };
-        let notices = word.map(|word| self.say(request, word)).unwrap_or_default();
-        let is_through = matches!(verdict, HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic);
+        // What the user said was told as he said it, and while others wait nothing is decided yet.
+        let notices = if answer.is_none() && is_last { self.say(request, word) } else { Vec::new() };
         self.leave(request, is_through, open_fences);
         Some((verdict, notices))
     }
@@ -614,18 +624,22 @@ impl EgressState {
         EgressTold::new(request, destination).say(word, &hearer.running)
     }
 
-    /// Mints the numbered pass log record for a connection that was let through without a question.
+    /// Mints the numbered pass log record for a connection that `vouched` let through without a question. There is none
+    /// for one that was judged before a data clear.
     pub fn record_pass(
         &mut self,
         run: [u8; 16],
+        vouched: &Vouched,
         destination: &EgressDestination,
         unseen_end: bool,
         now_utc: UtcTimestamp,
     ) -> Option<(u64, EgressLogRecord)> {
-        let basis = self.basis.as_ref()?;
+        if vouched.after != self.forgotten {
+            return None;
+        }
         self.passes += 1;
         let at = SavedAt::from_utc(now_utc);
-        let record = EgressPassRecord::new(run, self.passes, at, destination, basis);
+        let record = EgressPassRecord::new(run, self.passes, at, destination, &vouched.basis);
         let record = if unseen_end { record.to_an_unseen_end() } else { record };
         Some((self.passes, EgressLogRecord::Pass(record)))
     }
@@ -651,6 +665,8 @@ mod tests {
     use super::*;
     use crate::egress_documents::{EgressPassSession, EgressPassTier, EgressSessionRef, EgressSite};
     use crate::network_activity::WorkKind;
+
+    mod walk;
 
     const F1: EgressProxyIdentity =
         EgressProxyIdentity { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
@@ -830,64 +846,115 @@ mod tests {
         assert!(!state.set_pass_basis(EngineGeneration::new(0), None, &clock), "stale engine ignored");
 
         let pub_dest = dest("cdn.test", 443);
-        assert_eq!(state.judge(0, F1, &pub_dest, false), HeldGateVerdict::AllowPublic);
+        let passes = |state: &mut EgressState| match state.judge(0, F1, &pub_dest, false) {
+            HeldGateVerdict::AllowPublic(vouched) => vouched,
+            other => panic!("{other:?}"),
+        };
+        let first = passes(&mut state);
         assert_eq!(
             state.judge(0, F1, &pub_dest, true),
             HeldGateVerdict::Approved,
             "known destination overrides AllowPublic so it is not logged as an unapproved tier pass"
         );
-        let (n1, rec1) = state.record_pass([3; 16], &pub_dest, false, clock.now_utc()).unwrap();
+        let (n1, rec1) = state.record_pass([3; 16], &first, &pub_dest, false, clock.now_utc()).unwrap();
         clock.advance_millis(5_000);
-        let (n2, rec2) = state.record_pass([3; 16], &pub_dest, true, clock.now_utc()).unwrap();
+        let (n2, rec2) = state.record_pass([3; 16], &first, &pub_dest, true, clock.now_utc()).unwrap();
         assert_eq!((n1, n2), (1, 2));
         let summary = summarize_passes([rec1.as_pass().unwrap(), rec2.as_pass().unwrap()]);
         assert_eq!(summary.len(), 1);
         assert_eq!((summary[0].host.as_str(), summary[0].port, summary[0].count), ("cdn.test", 443, 2));
         assert!(summary[0].first < summary[0].last);
 
-        // The command that wanted it ended, or another tier runs, while its name was still looked up. It goes there all
-        // the same, so it is logged all the same (BR-05), with what let it through; a data clear forgets that.
-        assert_eq!(state.judge(0, F1, &pub_dest, false), HeldGateVerdict::AllowPublic);
+        // The command that wanted it ended while its name was still looked up, and one of another chat ran since. It goes
+        // there all the same, so it is logged all the same (BR-05), with what let it through and not with the later. A
+        // data clear forgets that.
         assert!(state.set_pass_basis(F1.engine_generation, None, &clock));
-        let at = SavedAt::from_utc(clock.now_utc());
-        let late = EgressPassRecord::new([3; 16], 3, at, &pub_dest, &vouched().unwrap());
-        assert_eq!(
-            state.record_pass([3; 16], &pub_dest, false, clock.now_utc()),
-            Some((3, EgressLogRecord::Pass(late)))
-        );
+        let directory = CanonicalDirectory::new("/work").unwrap();
+        let session = EgressSessionRef { generation: 1, session: SessionId::new("ses_2").unwrap(), directory };
+        let later = EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Unsandboxed }], 2);
+        assert!(state.set_pass_basis(F1.engine_generation, later.clone(), &clock));
+        let second = passes(&mut state);
+        assert!(state.set_pass_basis(F1.engine_generation, None, &clock));
         assert!(matches!(state.judge(0, F1, &pub_dest, false), HeldGateVerdict::NeedsApproval { .. }));
+        for (number, let_through, basis) in [(3, &first, vouched()), (4, &second, later)] {
+            let at = SavedAt::from_utc(clock.now_utc());
+            let record = EgressPassRecord::new([3; 16], number, at, &pub_dest, &basis.unwrap());
+            assert_eq!(
+                state.record_pass([3; 16], let_through, &pub_dest, false, clock.now_utc()),
+                Some((number, EgressLogRecord::Pass(record)))
+            );
+        }
         state.clear_this_run();
-        assert_eq!(state.record_pass([3; 16], &pub_dest, false, clock.now_utc()), None);
+        assert_eq!(state.record_pass([3; 16], &first, &pub_dest, false, clock.now_utc()), None);
     }
 
     /// A card asks about the connection that waits. Once the tier let it through (BR-05), a refusal would refuse nothing.
+    /// Until then the assistant knows why its program does not go on (AC-12).
     #[test]
-    fn a_card_goes_with_the_last_connection_that_a_tier_lets_through_unanswered() {
+    fn a_card_and_what_was_said_of_it_go_with_the_last_connection_that_a_tier_lets_through_unanswered() {
         let clock = clock();
         let mut state = EgressState::default();
         state.register_proxy(F1).unwrap();
+        state.hear_on(0, F1.engine_generation);
         let (open, api) = ([F1], dest("api.example.com", 443));
-        let (card, first, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
-        let (_, second, _) = state.begin_hold(0, F1, &api, &clock, &open, || None).unwrap();
-        assert_eq!(state.held_for(true, &open).len(), 1);
+        state.set_running(F1.engine_generation, vec![work("w1")], &open);
+        let (card, first, said) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+        assert_eq!(said.iter().map(|notice| notice.word).collect::<Vec<_>>(), [EgressWord::Waiting]);
+        let (_, second, said) = state.begin_hold(0, F1, &api, &clock, &open, || None).unwrap();
+        assert_eq!((said, state.held_for(true, &open).len()), (Vec::new(), 1));
 
-        let through = Some((HeldGateVerdict::AllowPublic, Vec::new()));
+        let looks = |state: &mut EgressState, at| {
+            let (verdict, said) = state.poll_hold(&card, 0, F1, &api, at, &clock, true, &open)?;
+            assert!(matches!(verdict, HeldGateVerdict::AllowPublic(_)), "{verdict:?}");
+            Some(said.iter().map(|notice| notice.word).collect::<Vec<_>>())
+        };
         state.set_pass_basis(F1.engine_generation, vouched(), &clock);
-        assert_eq!(state.poll_hold(&card, 0, F1, &api, first, &clock, true, &open), through);
+        assert_eq!(looks(&mut state, first), Some(Vec::new()), "the other one still waits");
         // The tier is lowered before the other one looks: the user is still asked about that.
         state.set_pass_basis(F1.engine_generation, None, &clock);
-        assert_eq!(state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open), None);
+        assert_eq!(looks(&mut state, second), None);
         assert_eq!(state.held(&open).len(), 1);
 
         state.set_pass_basis(F1.engine_generation, vouched(), &clock);
-        assert_eq!(state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open), through);
+        assert_eq!(looks(&mut state, second), Some(vec![EgressWord::Allowed]));
         assert_eq!(state.held(&open), [], "nothing waits, and nothing was left unanswered");
     }
 
-    /// The card stays after its connection ran out. Whoever heard then that nobody decided hears when the user allows it
-    /// after all: a try is worth it again (BR-09, AC-18).
+    /// A card is about the connections it was shown for (AC-18). The program tries once more after they gave up: the
+    /// refusal of the old card is not one of the new try, which the user is asked about by itself.
     #[test]
-    fn what_the_user_says_is_told_as_he_says_it_and_a_late_refusal_is_no_news() {
+    fn a_connection_that_comes_when_nobody_waits_any_more_is_asked_about_by_itself() {
+        let clock = clock();
+        let (open, api) = ([F1], dest("api.example.com", 443));
+        for is_allowed in [false, true] {
+            let mut state = EgressState::default();
+            state.register_proxy(F1).unwrap();
+            let (old, at, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_a"))).unwrap();
+            state.held_for(true, &open);
+            assert!(state.poll_hold(&old, 0, F1, &api, at, &clock, false, &open).is_some(), "its client gave up");
+            let (new, at, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_b"))).unwrap();
+            assert_eq!(new.as_str(), "net_b");
+            let cards = |state: &EgressState| {
+                state.held(&open).iter().map(|held| held.request.as_str().to_owned()).collect::<Vec<_>>()
+            };
+            assert_eq!(cards(&state), ["net_a", "net_b"]);
+            if is_allowed {
+                // That one is allowed the address, and then nobody has to be asked about it.
+                assert!(state.allow(&old, &api, dec("dec_1"), &clock, &open).0);
+                assert_eq!(cards(&state), Vec::<String>::new());
+            } else {
+                state.deny(&old, &clock);
+                assert_eq!(cards(&state), ["net_b"]);
+            }
+            let ended = state.poll_hold(&new, 0, F1, &api, at, &clock, true, &open);
+            assert_eq!(ended, is_allowed.then(|| (HeldGateVerdict::Approved, Vec::new())));
+        }
+    }
+
+    /// The card stays after its connection ran out. Whoever heard then that nobody decided hears what the user says after
+    /// all: that a try is worth it again (BR-09, AC-18), or that it is not.
+    #[test]
+    fn what_the_user_says_is_told_as_he_says_it_also_when_nothing_waits_for_it_any_more() {
         let clock = clock();
         let words = |notices: &[EgressNotice]| notices.iter().map(|notice| notice.word).collect::<Vec<_>>();
         let (open, api) = ([F1], dest("api.example.com", 443));
@@ -914,8 +981,7 @@ mod tests {
                 } else {
                     state.deny(&card, &clock)
                 };
-                let is_news = waits || is_allowed;
-                assert_eq!(words(&said), if is_news { vec![word] } else { Vec::new() }, "waits: {waits}");
+                assert_eq!(words(&said), [word], "waits: {waits}");
                 if waits {
                     let (_, said) = state.poll_hold(&card, 0, F1, &api, second, &clock, stays, &open).unwrap();
                     assert_eq!(said, [], "it is no news as the connection ends, and nothing is taken back");

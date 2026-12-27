@@ -1504,7 +1504,7 @@ mod tests {
                 host.poll_background();
             }
         };
-        host.core.borrow_mut().type_import(window, String::from(TYPED));
+        host.core.borrow_mut().own::<ExtensionsScope>().type_import(window, String::from(TYPED));
         host.clear_as_asked(window, ClearLevel::Data).unwrap();
         // The clear may look at the terminals more than once before it wipes, and does as it begins to.
         for looks in 1.. {

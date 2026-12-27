@@ -1,0 +1,138 @@
+//! What the catalog offers that was verified last (writer `mcp-governance`): which packages, whether one is denied or
+//! is newer than what is installed, and whether what an install was begun from still holds. The documents and their
+//! signatures are in [`crate::catalog_trust`], what a payload lists is in [`crate::catalog`].
+
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::primitives::UtcTimestamp;
+
+use crate::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
+use crate::catalog_trust::{CatalogTrustState, CoherentCatalogSet, SignatureVerifierPort, TrustRoot, version_less};
+use crate::definition::PackageDefinition;
+use crate::kept_catalog::KeptCatalog;
+
+/// A package a verified catalog offers, with the publication that vouches for it.
+#[derive(Clone)]
+pub struct Offer {
+    pub package: Arc<CatalogPackage>,
+    pub set: Arc<CoherentCatalogSet>,
+}
+
+/// The catalog that was verified last. The trust in it outlives a failed refresh.
+#[derive(Default)]
+pub struct CatalogShelf {
+    trust: Option<CatalogTrustState>,
+    /// The publication that holds, with what it lists.
+    held: Option<(Arc<CoherentCatalogSet>, Vec<Arc<CatalogPackage>>)>,
+}
+
+/// Whether `trust` no longer holds for the publication `set`, which it held for once.
+fn takes_back(
+    trust: &CatalogTrustState,
+    set: &CoherentCatalogSet,
+    now: UtcTimestamp,
+    verifier: &dyn SignatureVerifierPort,
+) -> bool {
+    trust.committed_trust().is_some() && trust.vouches_for(set, now, verifier).is_err()
+}
+
+impl CatalogShelf {
+    /// One that goes by `roots`. The default goes by none and never offers anything.
+    pub const fn new(roots: Vec<TrustRoot>) -> Self {
+        Self { trust: Some(CatalogTrustState::new(roots)), held: None }
+    }
+
+    /// What a refresh goes on from.
+    pub const fn trust(&self) -> Option<&CatalogTrustState> {
+        self.trust.as_ref()
+    }
+
+    pub const fn has_catalog(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// All that is listed, what is denied among it.
+    pub fn packages(&self) -> &[Arc<CatalogPackage>] {
+        self.held.as_ref().map_or(&[], |(_, packages)| packages)
+    }
+
+    pub fn offer(&self, id: &str) -> Option<Offer> {
+        let (set, packages) = self.held.as_ref()?;
+        let package = packages.iter().find(|package| package.definition.id.as_str() == id)?;
+        Some(Offer { package: Arc::clone(package), set: Arc::clone(set) })
+    }
+
+    /// Offers what was `kept` of an earlier refresh. `seen` says how far a document had gone by then: a publication
+    /// that is older or does not hold leaves everything as it is, as the refresh brings another, and so does one of
+    /// which that cannot be read, until it can.
+    pub fn take_up<E>(
+        &mut self,
+        kept: &KeptCatalog,
+        seen: impl Fn(&str) -> Result<Option<u64>, E>,
+        now: UtcTimestamp,
+        verifier: &dyn SignatureVerifierPort,
+    ) {
+        let Some(mut trust) = self.trust.clone() else { return };
+        let Ok(set) = trust.restore(&kept.publication, kept.anchor.as_ref(), now, verifier) else { return };
+        let documents = [
+            ("trust", trust.committed_trust().map(|held| held.document.sequence)),
+            ("advisories", trust.committed_advisories().map(|held| held.document.sequence)),
+            ("snapshot", Some(set.snapshot.sequence)),
+            ("channel:stable", Some(set.metadata.sequence)),
+        ];
+        let is_latest = documents.into_iter().all(|(document, own)| seen(document).is_ok_and(|seen| seen <= own));
+        if is_latest && self.fill(set).is_ok() {
+            self.trust = Some(trust);
+        }
+    }
+
+    /// The trust went on to `trust`, whether or not the publication that brought it holds. What it takes back is not
+    /// offered any more.
+    pub fn follow(&mut self, trust: CatalogTrustState, now: UtcTimestamp, verifier: &dyn SignatureVerifierPort) {
+        self.held.take_if(|(set, _)| takes_back(&trust, set, now, verifier));
+        self.trust = Some(trust);
+    }
+
+    /// Offers what the verified `set` lists. One that cannot be read leaves what was offered before.
+    pub fn fill(&mut self, set: CoherentCatalogSet) -> Result<(), CatalogRefusal> {
+        let catalog = PluginCatalog::read(&set.payload.body, &set.metadata.target.catalog_version)?;
+        self.held = Some((Arc::new(set), catalog.packages.into_iter().map(Arc::new).collect()));
+        Ok(())
+    }
+
+    /// Whether the install of `definition` that was begun from `set` may not go on: the trust in that publication was
+    /// taken back meanwhile, and none that holds offers the very same.
+    pub fn is_taken_back(
+        &self,
+        definition: &PackageDefinition,
+        set: &CoherentCatalogSet,
+        now: UtcTimestamp,
+        verifier: &dyn SignatureVerifierPort,
+    ) -> bool {
+        !self.packages().iter().any(|package| package.definition.digest == definition.digest)
+            && self.trust.as_ref().is_some_and(|trust| takes_back(trust, set, now, verifier))
+    }
+
+    /// Whether the catalog denies the package.
+    pub fn is_denied(&self, definition: &PackageDefinition) -> bool {
+        let advisories = self.trust.as_ref().and_then(CatalogTrustState::committed_advisories);
+        advisories.is_some_and(|held| {
+            let files = definition.file_digests();
+            held.document.denying_package(&definition.id, &definition.content, &files).is_some()
+        })
+    }
+
+    /// The version it has of the package `id` when that is newer than the `installed` one.
+    pub fn update_of(&self, id: &PackageId, installed: &str) -> Option<String> {
+        let definition = &self.offer(id.as_str())?.package.definition;
+        let is_newer = version_less(installed, &definition.version) && !self.is_denied(definition);
+        is_newer.then(|| definition.version.clone())
+    }
+
+    /// Whether the package `id`, which came from the catalog, is offered no more, in any version. Before there is a
+    /// catalog nobody knows.
+    pub fn is_withdrawn(&self, id: &PackageId) -> bool {
+        self.has_catalog() && self.offer(id.as_str()).is_none_or(|offer| self.is_denied(&offer.package.definition))
+    }
+}

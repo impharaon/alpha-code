@@ -128,10 +128,14 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Whether that was said of the part as it is at `revision`, by the engine `present` that runs, or before any did.
+    pub fn is_of(&self, present: Option<EngineGeneration>, revision: &Sha256Digest) -> bool {
+        self.by == present && self.revision == *revision
+    }
+
     /// What that says of the part as it is at `revision`, with the engine `present` running.
     pub fn now(&self, present: Option<EngineGeneration>, revision: &Sha256Digest) -> Works {
-        let is_present = present.is_some() && self.by == present;
-        if is_present && self.revision == *revision { self.works } else { Works::Unseen }
+        if present.is_some() && self.is_of(present, revision) { self.works } else { Works::Unseen }
     }
 
     /// Whether this is to be kept where `before` was said, with the engine `present` running: what another engine says

@@ -4,14 +4,13 @@
 use super::*;
 
 impl ExtensionsHost {
-    /// Records the quarantines the ledger does not hold yet, republishing after each.
-    pub(super) fn save_quarantines(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        while let Some(quarantine) = self.unsaved.first().cloned() {
-            let committed = self.db(at)?.record_host_code_quarantine_tx(&quarantine)?;
-            self.unsaved.remove(0);
-            self.settle(committed, at)?;
+    /// Records what broke and is not on record yet, and has the engines go by it. What the ledger refuses now is
+    /// tried again before the next change, and counts all the same.
+    pub(super) fn save_quarantines(&mut self, at: UtcTimestamp) {
+        let Ok(Some(ledger)) = self.store.existing() else { return };
+        if self.supervisor.record_trips(|trip| ledger.record_host_code_quarantine_tx(trip).is_ok()) {
+            self.settle(at).ok();
         }
-        Ok(())
     }
 
     /// Starts one host-code load attempt of a package.
@@ -20,24 +19,13 @@ impl ExtensionsHost {
         Ok(self.supervisor.begin_attempt(attempt)?)
     }
 
-    /// Committed rows of `package` that carry host code, the rows a quarantine applies to.
-    fn host_code_keys(&self, package: &PackageId) -> Vec<PackageKey> {
-        self.committed
-            .packages
-            .iter()
-            .filter(|row| {
-                &row.key.id == package
-                    && row.components.iter().any(|component| component.kind == LedgerComponentKind::HostPlugin)
-            })
-            .map(|row| row.key.clone())
-            .collect()
-    }
-
     /// A host-code crash the engine adapter observed; repeated crashes quarantine the package. A
     /// quarantine is recorded in the ledger and the snapshot republished at once, so the engine
     /// stops loading the package now and after a restart.
     pub fn host_code_crashed(&mut self, report: &CrashReport, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
-        self.record_crash(report, clock, None)
+        let events = self.supervisor.report_crash(report, clock);
+        self.record(&events, clock.now_utc());
+        events
     }
 
     /// The host has the engine of `generation` end: that is how the loads end that are still in it.
@@ -80,25 +68,8 @@ impl ExtensionsHost {
         self.supervisor.runs_code(generation)
     }
 
-    /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
-    fn record_crash(
-        &mut self,
-        report: &CrashReport,
-        clock: &dyn ClockPort,
-        reason_given: Option<HostCodeTripReason>,
-    ) -> Vec<SupervisorEvent> {
-        let events = self.supervisor.report_crash(report, clock);
-        self.record(&events, clock.now_utc(), reason_given);
-        events
-    }
-
     /// Records what the supervisor found `at` that time.
-    pub(in crate::application) fn record(
-        &mut self,
-        events: &[SupervisorEvent],
-        at: UtcTimestamp,
-        reason_given: Option<HostCodeTripReason>,
-    ) {
+    pub(in crate::application) fn record(&mut self, events: &[SupervisorEvent], at: UtcTimestamp) {
         self.observe(at);
         for event in events {
             match event {
@@ -113,62 +84,28 @@ impl ExtensionsHost {
                 SupervisorEvent::PackageQuarantined { .. } => {}
             }
         }
-        for event in events {
-            let SupervisorEvent::PackageQuarantined {
-                package,
-                state: QuarantineState::Tripped { reason, tripped_at, .. },
-            } = event
-            else {
-                continue;
-            };
-            let attempts: Vec<HostCodeAttemptId> = events
-                .iter()
-                .filter_map(|event| match event {
-                    SupervisorEvent::AttemptFailed { attempt, package: failed, .. } if failed == package => {
-                        Some(attempt.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            self.end_connectors(|key, _| key.id == *package);
-            for key in self.host_code_keys(package) {
-                self.unsaved.push(HostCodeQuarantine {
-                    package: key,
-                    reason: reason_given.unwrap_or(ledger_reason(*reason)),
-                    attempts: attempts.clone(),
-                    at: *tripped_at,
-                });
-            }
-        }
-        // A quarantine the ledger refuses now stays queued and is retried before the next change. It counts
-        // all the same.
-        self.save_quarantines(at).ok();
+        self.save_quarantines(at);
         self.note_turned();
     }
 
     /// Lets a quarantined package load again: clears host-code quarantine in the ledger or
     /// republishes committed rows so a repaired skill file returns to the snapshot.
-    pub fn reset_quarantine(&mut self, id: &PackageId) -> Result<(), CustomizationError> {
-        let is_supervisor_tripped = matches!(self.supervisor.quarantine_state(id), QuarantineState::Tripped { .. });
-        let is_skill_quarantined = self.store.quarantined_skills().iter().any(|(pkg, _)| pkg == id);
+    pub fn reset_quarantine(&mut self, key: &PackageKey) -> Result<(), CustomizationError> {
+        let is_supervisor_tripped = matches!(self.supervisor.quarantine_state(key), QuarantineState::Tripped { .. });
+        let mut unreadable = self.store.quarantined_skills().iter();
+        let is_skill_quarantined = unreadable.any(|(id, scope)| (id, scope) == (&key.id, &key.scope));
         if !is_supervisor_tripped && !is_skill_quarantined {
             return Err(SupervisorError::NotQuarantined.into());
         }
         let at = self.last_seen;
         if is_supervisor_tripped {
-            self.unsaved.retain(|quarantine| &quarantine.package.id != id);
-            for key in self.host_code_keys(id) {
-                let committed = self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
-                self.settle(committed, at)?;
-            }
-            self.supervisor.reenable(id)?;
+            self.db(at)?.clear_host_code_quarantine_tx(key, at)?;
+            self.settle(at)?;
+            self.supervisor.reenable(key)?;
         } else {
             self.reload()?;
-            if let Some(snapshot) = self.committed.snapshot.clone() {
-                let outcome = self.store.republish(&snapshot)?;
-                self.committed.snapshot = Some(outcome.snapshot);
-                self.load_noted();
-            }
+            self.publish(at)?;
+            self.load_noted();
         }
         self.note_turned();
         Ok(())
@@ -236,7 +173,7 @@ impl ExtensionsHost {
         let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()));
         let entry = entry.ok_or(unagreed)?;
         let binding = entry.host_code.as_ref().ok_or(unagreed)?;
-        match self.committed.allows(row, self.supervisor.quarantine_state(&key.id)) {
+        match self.committed.allows(row, self.supervisor.quarantine_state(&key)) {
             Err(Held::Broken(_)) => return Err(HostCodeError::Quarantined),
             _ if entry.tripped => return Err(HostCodeError::Quarantined),
             _ if !entry.enabled => return Err(unagreed),
@@ -274,7 +211,7 @@ impl ExtensionsHost {
         let attempt = HostCodeAttemptId::new(attempt).map_err(|_| HostCodeError::RuntimeUnavailable)?;
         let record = HostCodeAttemptRecord {
             attempt: attempt.clone(),
-            package: key.clone(),
+            package: key,
             entry_id: request.entry_id.clone(),
             directory: request.directory.clone(),
             generation,
@@ -282,11 +219,11 @@ impl ExtensionsHost {
             started_at: at,
             phase: HostCodePhase::Importing,
         };
-        self.save_quarantines(at).ok();
+        self.save_quarantines(at);
         let db = self.db(at).map_err(|_| HostCodeError::TransactionFailed)?;
         db.record_host_code_attempt_tx(&record).map_err(|_| HostCodeError::TransactionFailed)?;
+        let begun = record.begun();
         self.attempts.insert(attempt.clone(), record);
-        let begun = BeginAttempt { attempt_id: attempt.clone(), package_id: key.id, generation, started_at: at };
         if let Err(refused) = self.supervisor.begin_attempt(begun) {
             self.record_phase(&attempt, HostCodePhase::PlannedStop).ok();
             return Err(match refused {
@@ -299,14 +236,13 @@ impl ExtensionsHost {
 
     /// Records the next phase of an attempt the engine asked for.
     fn record_phase(&mut self, attempt: &HostCodeAttemptId, phase: HostCodePhase) -> Result<(), CustomizationError> {
-        let Some(mut record) = self.attempts.get(attempt).cloned() else { return Ok(()) };
-        record.phase = phase;
+        if !self.attempts.contains_key(attempt) {
+            return Ok(());
+        }
         let at = self.last_seen;
-        self.db(at)?.record_host_code_attempt_tx(&record)?;
+        self.db(at)?.record_host_code_phase_tx(attempt, phase, at)?;
         if matches!(phase, HostCodePhase::Failed | HostCodePhase::PlannedStop) {
             self.attempts.remove(attempt);
-        } else {
-            self.attempts.insert(attempt.clone(), record);
         }
         Ok(())
     }
@@ -353,38 +289,13 @@ impl ExtensionsHost {
             }
             HostCodeOutcome::LoadFailed { reason, .. } => {
                 let reason = match reason {
-                    HostCodeLoadFailure::LoadFailed => HostCodeTripReason::LoadFailed,
-                    HostCodeLoadFailure::ReservedId => HostCodeTripReason::ReservedId,
+                    HostCodeLoadFailure::LoadFailed => TripReason::ImportCrash,
+                    HostCodeLoadFailure::ReservedId => TripReason::ReservedId,
                 };
-                let report =
-                    CrashReport { generation, attempt: Some(attempt.clone()), reason: TripReason::ImportCrash };
-                !self.record_crash(&report, clock, Some(reason)).is_empty() && self.unsaved.is_empty()
+                let report = CrashReport { generation, attempt: Some(attempt.clone()), reason };
+                !self.host_code_crashed(&report, clock).is_empty() && self.supervisor.is_recorded()
             }
         };
         HostCodeSettleReply { ok }
-    }
-}
-
-/// The ledger's name for a supervisor trip.
-const fn ledger_reason(reason: TripReason) -> HostCodeTripReason {
-    match reason {
-        TripReason::ImportCrash => HostCodeTripReason::LoadFailed,
-        TripReason::IncompleteStart => HostCodeTripReason::IncompleteStart,
-        TripReason::HandshakeTimeout => HostCodeTripReason::StartupStall,
-        TripReason::HeartbeatStall => HostCodeTripReason::HeartbeatLost,
-        TripReason::UncaughtException | TripReason::SidecarUnexpectedExit | TripReason::RepeatedCrashThreshold => {
-            HostCodeTripReason::EngineExit
-        }
-    }
-}
-
-/// The supervisor's name for a trip the ledger recorded.
-pub(super) const fn supervisor_reason(reason: HostCodeTripReason) -> TripReason {
-    match reason {
-        HostCodeTripReason::LoadFailed | HostCodeTripReason::ReservedId => TripReason::ImportCrash,
-        HostCodeTripReason::IncompleteStart => TripReason::IncompleteStart,
-        HostCodeTripReason::StartupStall => TripReason::HandshakeTimeout,
-        HostCodeTripReason::HeartbeatLost => TripReason::HeartbeatStall,
-        HostCodeTripReason::EngineExit => TripReason::SidecarUnexpectedExit,
     }
 }

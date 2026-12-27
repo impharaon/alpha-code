@@ -400,7 +400,7 @@ impl HostCore {
         }
         if self.start.extensions_due {
             self.start.extensions_due = false;
-            self.open_extensions_here();
+            self.extensions.open_here();
         }
     }
 

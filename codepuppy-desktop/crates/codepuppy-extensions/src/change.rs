@@ -241,6 +241,15 @@ impl Turns {
         self.on.iter().any(|is| is.name == name)
     }
 
+    /// What was started of a connector as `was` came up only after that one went off or was set to something else: an
+    /// engine is told once more how it is now, however often it was before.
+    pub fn came_late(&mut self, was: ConnectorTurn) {
+        let now = self.on.iter().find(|is| is.is_about(&was)).cloned();
+        if now.as_ref() != Some(&was) {
+            self.left.push(now.unwrap_or(ConnectorTurn { is_on: false, ..was }));
+        }
+    }
+
     /// The connectors an engine is to be told of.
     pub fn turned(&self) -> &[ConnectorTurn] {
         &self.turned
@@ -966,6 +975,24 @@ mod tests {
         assert_eq!(turns.turned(), [turn("docs", "2", true)]);
         assert!(turns.again());
         assert_eq!(turns.turned(), [turn("docs", "2", true), turn("notes", "2", false)]);
+    }
+
+    #[test]
+    fn an_engine_is_told_again_how_a_connector_is_that_came_up_after_it_turned() {
+        let turn =
+            |setup: &str, is_on| ConnectorTurn { name: "notes".to_owned(), project: None, setup: digest(setup), is_on };
+        for (now, told) in [
+            (vec![turn("1", true)], vec![]),
+            (vec![turn("2", true)], vec![turn("2", true)]),
+            (vec![], vec![turn("1", false)]),
+        ] {
+            let mut turns = Turns::default();
+            turns.starts_with(vec![turn("1", true)]);
+            turns.now_on(now);
+            turns.told();
+            turns.came_late(turn("1", true));
+            assert_eq!((turns.again(), turns.turned()), (!told.is_empty(), &told[..]));
+        }
     }
 
     #[test]

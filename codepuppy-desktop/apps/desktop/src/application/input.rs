@@ -328,7 +328,12 @@ impl DesktopHost {
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
-        let asked = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?));
+        let option = || {
+            let shows = |state: &&WindowState| state.shows(Surface::Customization);
+            let state = core.windows.get(&window).filter(shows)?;
+            core.extensions.option_text(state.parts.extensions(), focused?)
+        };
+        let asked = core.elicitation_text(window, focused?).or_else(option);
         let asked = asked.or_else(|| core.automation_text(window, focused?));
         if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused?)) {
             return Some(asked);
@@ -351,10 +356,10 @@ impl DesktopHost {
             PageTextField::Elicitation(asked) => {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
             }
-            PageTextField::Import => core.type_import(window, text),
-            PageTextField::Builtin => core.type_builtin(window, text),
-            PageTextField::PackageSearch => core.type_package_search(window, text),
-            PageTextField::Option { field, .. } => core.type_option(window, field, text),
+            PageTextField::Import => core.own::<ExtensionsScope>().type_import(window, text),
+            PageTextField::Builtin => core.own::<ExtensionsScope>().type_builtin(window, text),
+            PageTextField::PackageSearch => core.own::<ExtensionsScope>().type_search(window, text),
+            PageTextField::Option { field, .. } => core.own::<ExtensionsScope>().type_option(window, field, text),
             PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
@@ -445,7 +450,8 @@ impl DesktopHost {
             Some(TextOwner::Dialog(..)) if core.text_owner(window, open.field) != open.owner => return,
             Some(TextOwner::Dialog(..)) | None => {}
         }
-        let option = core.kept_option_text(window, open.field);
+        let page = core.windows.get(&window).map(|state| state.parts.extensions());
+        let option = page.and_then(|page| core.extensions.option_text(page, open.field));
         let automation = || core.kept_automation_text(window, open.field);
         let kept = || {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;

@@ -57,7 +57,7 @@ impl DesktopHost {
         }
         // Its page has the fields of its keys, and says how a sign-in or a connection goes.
         self.set_surface(window, Surface::Customization);
-        self.core.borrow_mut().open_package(window, item.clone());
+        self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, item.clone());
         match trouble {
             PackageTrouble::NeedsSignIn => {
                 self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: None })

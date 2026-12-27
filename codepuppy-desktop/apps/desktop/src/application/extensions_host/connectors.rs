@@ -3,6 +3,8 @@
 //!
 //! Whether one works is asked of whatever runs it: that has it start and answer now, and the page says what came
 //! of it. What was found says nothing about whether the connector may run, and goes with whatever changes it.
+//! A start, a test and a sign-in take their time, so what they were begun of is asked for again before anything comes
+//! of them ([`InUse::holds`]).
 
 use super::*;
 
@@ -20,13 +22,13 @@ pub struct HeldConnector {
 pub struct PendingAuthorization {
     authorizer: Arc<dyn ConnectorSignIns>,
     turn: u64,
-    key: PackageKey,
+    begun: Begun,
     request: AuthorizationRequest,
 }
 
 /// A sign-in the user finished.
 pub struct GrantedAuthorization {
-    key: PackageKey,
+    begun: Begun,
     request: AuthorizationRequest,
     account: AuthorizedAccount,
 }
@@ -35,22 +37,22 @@ impl PendingAuthorization {
     /// Waits for the user.
     pub fn run(self) -> Result<GrantedAuthorization, CustomizationError> {
         let account = self.authorizer.authorize_in_turn(self.turn, &self.request)?;
-        Ok(GrantedAuthorization { key: self.key, request: self.request, account })
+        Ok(GrantedAuthorization { begun: self.begun, request: self.request, account })
     }
 }
 
-/// A connector and the one instance of it.
+/// A connector as it was on when somebody asked for it, and the one instance of it.
 pub(super) struct LaunchedConnector {
     pub(super) key: ResourceKey,
-    pub(super) launch: Box<ConnectorLaunch>,
+    pub(super) begun: Begun,
+    pub(super) launch: ConnectorLaunch,
 }
 
 /// One test of connectors of a package on its way.
 pub struct ConnectionTest {
-    runtime: Option<ConnectorRuntime>,
     window: WindowId,
     key: PackageKey,
-    connectors: Vec<LaunchedConnector>,
+    connectors: Vec<Arc<LaunchedConnector>>,
 }
 
 /// What it ended in, by the entry of each connector.
@@ -60,16 +62,22 @@ pub struct TestOutcome {
 }
 
 impl ConnectionTest {
-    /// Has each connector start and answer.
-    pub fn run(self) -> TestOutcome {
-        let Self { runtime, window, key, connectors } = self;
-        let found = connectors.into_iter().map(|connector| {
-            let (verdict, by) =
-                runtime.as_ref().map_or((Verdict::Unknown, None), |runtime| runtime.test(&connector, window));
-            let ConnectorLaunch { package, connector, .. } = *connector.launch;
-            let revision = entry_of(&package, &connector).map(|entry| setup_of(&package, entry));
-            let revision = revision.unwrap_or(package.manifest_digest);
-            (connector.entry_id, verdict, Seen { by, revision, works: verdict.into() })
+    /// Has each connector start and answer that `host` still has on as it was, which it is asked right before.
+    pub fn run(self, host: &Mutex<ExtensionsHost>) -> TestOutcome {
+        let Self { window, key, connectors } = self;
+        let found = connectors.into_iter().filter_map(|connector| {
+            let runtime = lock(host).let_start(&connector);
+            let tested = runtime.and_then(|runtime| {
+                let tested = runtime.test(&connector, window);
+                if !runtime.lets(&connector.key) {
+                    lock(host).came_late(&connector);
+                    return None;
+                }
+                Some(tested)
+            });
+            let (verdict, by) = tested.unwrap_or((Verdict::Unknown, None));
+            let revision = setup_of(&connector.launch.package, connector.launch.entry()?);
+            Some((connector.begun.entry.clone(), verdict, Seen { by, revision, works: verdict.into() }))
         });
         TestOutcome { key, found: found.collect() }
     }
@@ -116,24 +124,47 @@ impl ExtensionsHost {
         held.collect()
     }
 
-    /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: what
-    /// they were started from is replaced or switched off. Their authorization stays.
+    /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: they
+    /// were started without what the user signed in to since, or with what they took back.
     pub(super) fn forget_connectors(&mut self, is_meant: impl Fn(&PackageKey, &str) -> bool) {
         self.seen.retain(|(key, entry), _| !is_meant(key, entry));
         if let Some(runtime) = &self.runtime {
-            runtime
-                .retire(|launch| key_of(&launch.package).is_some_and(|key| is_meant(&key, &launch.connector.entry_id)));
+            runtime.retire(|begun| is_meant(&begun.package, &begun.entry));
         }
     }
 
-    /// [`Self::forget_connectors`] of those that are taken out of use. A sign-in for one that still waits for the
-    /// user ends as cancelled.
-    pub(super) fn end_connectors(&mut self, is_meant: impl Fn(&PackageKey, &str) -> bool) {
-        self.forget_connectors(&is_meant);
-        if self.signing_in.take_if(|(key, entry)| is_meant(key, entry)).is_some()
-            && let Some(authorizer) = &self.services.authorizer
-        {
-            authorizer.take_turn();
+    /// Lets `connector` start if it still is on as it was when that was asked for, until a change takes it out of use.
+    /// Returns what starts it.
+    fn let_start(&self, connector: &Arc<LaunchedConnector>) -> Option<ConnectorRuntime> {
+        let runtime = self.runtime.clone().filter(|_| self.now_in_use().holds(&connector.begun))?;
+        lock(&runtime.launches).insert(connector.key.clone(), Arc::clone(connector));
+        Some(runtime)
+    }
+
+    /// Ends what came up of `connector` after a change had taken it out of use, and has whoever runs it told once more
+    /// how it is now.
+    fn came_late(&mut self, connector: &LaunchedConnector) {
+        self.runtime.iter().for_each(|runtime| runtime.end(&connector.key));
+        connector.launch.turned_on().into_iter().for_each(|was| self.turns.came_late(was));
+    }
+
+    /// Ends the instances of the connectors that are not on any more as they were started, drops what was found of
+    /// them, and ends the sign-in that waits for the user as cancelled once nothing can come of it. The change that did
+    /// it may be of any kind, and whether it could be published makes no difference.
+    pub(super) fn end_what_is_out_of_use(&mut self) {
+        let now = self.now_in_use();
+        if let Some(runtime) = &self.runtime {
+            runtime.retire(|begun| !now.holds(begun));
+        }
+        let live = |package: &RuntimePackage| {
+            let live = package.entries.iter().filter(|entry| entry.live());
+            let key = key_of(package);
+            live.filter_map(|entry| Some((key.clone()?, id_of(entry)?.to_owned()))).collect::<Vec<_>>()
+        };
+        let in_use: HashSet<_> = self.in_use().flat_map(live).collect();
+        self.seen.retain(|part, _| in_use.contains(part));
+        if self.sign_ins.end_what_is_over(&now) {
+            self.next_turn();
         }
     }
 
@@ -145,40 +176,29 @@ impl ExtensionsHost {
         part: Option<&str>,
     ) -> Result<PendingAuthorization, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let is_meant = |connector: &ConnectorDefinition| part.is_none_or(|part| part == connector.entry_id);
         let mut unmet = self.unmet(key);
-        unmet.retain(|(connector, _)| is_meant(connector));
-        let declared = unmet.iter().find_map(|(connector, needs)| Some((connector.clone(), needs.login.clone()?)));
-        // Its service refused what is held, or asks for a sign-in nobody announced. That stays so with another engine.
-        let asked_for = || {
-            let is_asked = |entry: &String| {
-                let seen = self.seen.get(&(key.clone(), entry.clone()));
-                seen.is_some_and(|seen| seen.works == Works::NeedsSignIn)
-            };
-            let mut wants = connectors_of(package)
-                .into_iter()
-                .filter(|connector| is_meant(connector) && is_asked(&connector.entry_id));
-            wants.find_map(|connector| {
-                let ConnectorEndpoint::Http { url: Some(server_url), .. } = connector.endpoint.clone() else {
-                    return None;
-                };
-                let digest = Sha256Digest::hash_bytes(server_url.as_bytes()).to_hex();
-                let unannounced = LoginNeed { service_id: format!("server-{}", &digest[..16]), server_url };
-                let login = connector.needs.login.clone().unwrap_or(unannounced);
-                Some((connector, login))
-            })
-        };
-        let (connector, login) = declared.or_else(asked_for).ok_or(if unmet.is_empty() {
-            CustomizationError::NothingToAuthorize
-        } else {
-            CustomizationError::SecretsMissing
-        })?;
+        let meant = connectors_of(package).into_iter();
+        let candidates =
+            meant.filter(|connector| part.is_none_or(|part| part == connector.entry_id)).map(|connector| {
+                let waits = unmet.iter().position(|(own, _)| *own == connector);
+                let seen = self.seen.get(&(key.clone(), connector.entry_id.clone()));
+                SignInCandidate {
+                    waits_for: waits.map(|at| unmet.swap_remove(at).1).unwrap_or_default(),
+                    // That stays so with another engine.
+                    is_asked: seen.is_some_and(|seen| seen.works == Works::NeedsSignIn),
+                    connector,
+                }
+            });
+        let (connector, login) = next_sign_in(candidates.collect())?;
         let authorizer =
             self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
         let project = project_of(package);
-        self.signing_in = Some((key.clone(), connector.entry_id.clone()));
+        let turn = authorizer.take_turn();
+        let step = BegunStep::SignIn { login: login.clone(), turn, was_allowed: self.usable.contains(key) };
+        let begun = Begun { package: key.clone(), entry: connector.entry_id.clone(), step };
+        self.sign_ins.asked(begun.clone());
         let request = AuthorizationRequest {
             package: key.id.clone(),
             entry_id: connector.entry_id,
@@ -187,7 +207,7 @@ impl ExtensionsHost {
             connector: connector.name,
             login,
         };
-        Ok(PendingAuthorization { turn: authorizer.take_turn(), authorizer, key: key.clone(), request })
+        Ok(PendingAuthorization { authorizer, turn, begun, request })
     }
 
     /// Records a finished sign-in in the ledger. The credential stays with the authorizer.
@@ -197,9 +217,13 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        let GrantedAuthorization { key, request, account } = granted;
-        // The package may have been removed while the user was signing in.
-        self.runtime_package(&key).ok_or(DomainError::NotInstalled)?;
+        let GrantedAuthorization { begun, request, account } = granted;
+        // The package may have gone while the user was signing in, or be at another service by now.
+        let now = self.now_in_use();
+        if !self.sign_ins.book(&begun, &now) {
+            return Err(AuthorizationFailure::Cancelled.into());
+        }
+        let key = begun.package;
         let record = ConnectionRecordV1::ready(account, (&key.id, &key.scope), &request.entry_id, at)?;
         if !record.authorizes(&request.entry_id, &request.login, at) {
             // An account of another service, or one that is over already, connects nothing.
@@ -251,14 +275,14 @@ impl ExtensionsHost {
             let connection = account.map_or("none", ConnectionRecordV1::id);
             let launch = self.launch_of(package, connector, project.map(|(_, path)| path.clone()));
             let instance = self.instance_key(&launch, &identity, connection, project.map(|(workspace, _)| workspace));
-            Some(LaunchedConnector { key: instance?, launch: Box::new(launch) })
+            Some(Arc::new(LaunchedConnector { key: instance?, begun: launch.begun()?, launch }))
         });
         let connectors = launched.collect();
-        Ok(ConnectionTest { runtime: self.runtime.clone(), window, key: key.clone(), connectors })
+        Ok(ConnectionTest { window, key: key.clone(), connectors })
     }
 
-    /// The identity of a connector's one instance: the same definition, authorization and workspace
-    /// share it, anything else is another one.
+    /// The identity of a connector's one instance: what it is started from, its authorization and the workspace.
+    /// Whoever has the same of all of them shares it, anything else is another one.
     fn instance_key(
         &self,
         launch: &ConnectorLaunch,
@@ -266,8 +290,9 @@ impl ExtensionsHost {
         account: &str,
         workspace: Option<&WorkspaceId>,
     ) -> Option<ResourceKey> {
+        let setup = setup_of(&launch.package, launch.entry()?);
         let base = KeyBase {
-            config_revision: KeyPart::Known(RevisionToken::from_digest(launch.package.manifest_digest)),
+            config_revision: KeyPart::Known(RevisionToken::from_digest(setup)),
             ..KeyBase::local(crate::BUILD_CHANNEL, DataRootKey::of_path(&self.roots.as_ref()?.data_root))
         };
         let workspace = workspace.map_or("no-workspace", WorkspaceId::as_str);
@@ -289,17 +314,19 @@ impl ExtensionsHost {
         key.ok()
     }
 
-    /// Records what a test found of each connector and says what it found of all of them. What nobody could tell is
-    /// refused by name rather than called failed.
+    /// Records what a test found of each connector that still is what it was found of, and says what it found of all of
+    /// them. What nobody could tell is refused by name rather than called failed.
     pub fn record_test(&mut self, outcome: TestOutcome) -> Result<Verdict, CustomizationError> {
-        let TestOutcome { key, mut found } = outcome;
-        // What was switched off meanwhile is not asked any more.
-        let on = connectors_of(self.runtime_package(&key).ok_or(DomainError::NotInstalled)?);
-        found.retain(|(entry, ..)| on.iter().any(|connector| connector.entry_id == *entry));
-        let verdict = Verdict::of_all(found.iter().map(|(_, verdict, _)| *verdict));
-        for (entry, _, seen) in found {
-            self.hear(&key, &entry, seen);
-        }
+        let TestOutcome { key, found } = outcome;
+        self.runtime_package(&key).ok_or(DomainError::NotInstalled)?;
+        let now = self.now_in_use();
+        let verdict = Verdict::of_all(found.into_iter().filter_map(|(entry, verdict, seen)| {
+            let word = Begun { package: key.clone(), entry, step: BegunStep::Word(seen) };
+            if now.holds(&word) {
+                self.hear(&key, &word.entry, seen);
+            }
+            now.says(&word, verdict)
+        }));
         if verdict == Verdict::Unknown { Err(CustomizationError::Untestable) } else { Ok(verdict) }
     }
 

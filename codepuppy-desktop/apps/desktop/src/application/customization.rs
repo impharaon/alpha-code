@@ -132,7 +132,7 @@ impl Said {
 /// An install that is on its way, and what is told of it once it is done.
 #[derive(Clone)]
 struct Installing {
-    id: PackageId,
+    item: ItemRef,
     said: Said,
 }
 
@@ -494,15 +494,41 @@ impl ExtensionsScope {
         &self.runtime_snapshot
     }
 
-    fn lock(&self) -> MutexGuard<'_, ExtensionsHost> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, ExtensionsHost> {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Shows the installed packages as they are now, retrying any pending sealed credentials outside
-    /// the host lock.
-    fn look_again(&mut self) {
+    /// the host lock. It waits for the ledger: off the frame only.
+    pub(super) fn look_again(&mut self) {
         let ((), look) = act_and_look(&self.host, |_| ());
         self.show(look);
+    }
+
+    /// [`HostCore::open_stored_extensions`] on this thread. Off the frame only.
+    pub(super) fn open_here(&mut self) {
+        self.restore.run(&self.host);
+        self.is_read = true;
+        self.look_again();
+    }
+
+    /// The options of the installed package `page` shows.
+    fn options_on(&self, page: &CustomizationWindow) -> Option<&[OptionRow]> {
+        let selected = page.selected()?;
+        self.view.package(&selected.id, &selected.scope).map(|row| row.options.as_slice())
+    }
+
+    /// The text field of an option on `page` that is keyed `key`, with what typing goes on from: what is not
+    /// shown is typed anew.
+    pub(super) fn option_text(&self, page: &CustomizationWindow, key: &str) -> Option<(PageTextField, String)> {
+        let field = option_field(key)?;
+        let row = self.options_on(page)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
+        let text = match (page.option_drafts.get(&row.key), &row.value) {
+            (Some(draft), _) => draft.expose_secret().clone(),
+            (None, OptionValue::Shown(value)) => value.clone(),
+            (None, OptionValue::Hidden | OptionValue::Unset) => String::new(),
+        };
+        Some((PageTextField::Option { field, secret: row.sensitive }, text))
     }
 
     /// The installed packages for a sidebar.
@@ -554,7 +580,7 @@ impl ExtensionsScope {
         let is_there = self.view.state_of(&item.id, &item.scope).is_some();
         let message = if is_there { Message::CustomizationUpdated } else { Message::CustomizationAdded };
         let name = customization_binding::package_name(&self.view, &item.id, locale);
-        Installing { id: item.id.clone(), said: Said::done(message, name) }
+        Installing { item: item.clone(), said: Said::done(message, name) }
     }
 
     /// Clears waiting install cards of earlier accounts right away and records the account change
@@ -680,7 +706,10 @@ impl ExtensionsScope {
                     let install = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
                         host.install_files(files, clock.now_utc())
                     };
-                    effects.go_on(own.step(press, install, move |own, (), _| own.installed(press, installing)));
+                    effects.go_on(own.step(press, install, move |own, is_there, _| match is_there {
+                        true => own.installed(press, installing),
+                        false => Step::Ends(None),
+                    }));
                     Step::GoesOn
                 })
             })
@@ -742,10 +771,10 @@ impl ExtensionsScope {
             host.connection_test(&key, part.as_deref(), press.window, project.as_ref())
         };
         self.step(press, ask, move |own, test, effects| {
-            let lane = own.outside_lane(LaneName::Cloud);
+            let (lane, host) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.host));
             effects.go_on(press.outside(
                 lane,
-                move || Ok(test.run()),
+                move || Ok(test.run(&host)),
                 move |own, outcome, effects| {
                     let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
                     effects.go_on(own.step(press, record, |_, verdict, _| {
@@ -814,7 +843,7 @@ impl ExtensionsScope {
         }
         let read = move || {
             let plugin = read_import(&path)?;
-            Ok((imported(&plugin)?, plugin))
+            Ok((imported(&plugin, InstallScope::Global)?, plugin))
         };
         Ok(press.outside(self.outside_lane(LaneName::Folder), read, move |own, (installing, plugin), effects| {
             let open = own.windows().into_iter().collect();
@@ -946,6 +975,61 @@ impl Press {
 }
 
 impl Own<'_, ExtensionsScope> {
+    /// `window` typed `text` as the path of a file to import.
+    pub(super) fn type_import(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.window(window) {
+            page.import_input = text;
+        }
+    }
+
+    /// `window` typed `text` to take the place of the words of an ability of the engine.
+    pub(super) fn type_builtin(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.window(window) {
+            page.builtin_text = text;
+        }
+    }
+
+    /// `window` typed `text` as what it searches for, which is found in the list.
+    pub(super) fn type_search(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.window(window) {
+            page.search = text;
+            page.show(Shown::List);
+        }
+    }
+
+    /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
+    pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
+        let Some((scope, page)) = self.both(window) else { return };
+        if let Some(row) = scope.options_on(page).and_then(|rows| rows.get(field)) {
+            page.option_drafts.insert(row.key.clone(), Redacted::new(text));
+        }
+    }
+
+    /// Shows the entry `selected` in `window`, on `channel` when one is named.
+    pub(super) fn show_package(
+        &mut self,
+        window: WindowId,
+        channel: Option<CustomizationChannel>,
+        selected: Option<ItemRef>,
+    ) {
+        if let Some(page) = self.window(window) {
+            page.channel = channel.unwrap_or(page.channel);
+            page.search.clear();
+            page.show(selected.map_or(Shown::List, Shown::Package));
+        }
+    }
+
+    /// Shows the installed package `item` in `window`, on the page that is open if it lists it, or else on the
+    /// one that lists them all.
+    pub(super) fn open_package(&mut self, window: WindowId, item: ItemRef) {
+        let lists_it = self.both(window).is_some_and(|(scope, page)| {
+            let row = scope.view.package(&item.id, &item.scope);
+            row.is_some_and(|row| customization_binding::lists(page.channel(), &row.package))
+        });
+        self.show_package(window, (!lists_it).then_some(CustomizationChannel::Packages), Some(item));
+        self.redraw(window);
+    }
+
     /// `window` presses for something that is answered later.
     fn press(&mut self, window: WindowId, account: AccountEpoch) -> Result<Press, HostError> {
         let (scope, _) = self.both(window).ok_or(HostError::UnknownWindow)?;
@@ -962,11 +1046,11 @@ impl Own<'_, ExtensionsScope> {
 
     /// The install of `press` is done. A window that shows what the catalog has of the package shows what is
     /// installed of it now.
-    fn installed(&mut self, press: Press, Installing { id, said }: Installing) -> Step {
+    fn installed(&mut self, press: Press, Installing { item, said }: Installing) -> Step {
         if let Some(page) = self.window(press.window)
-            && matches!(&page.shown, Shown::Offer { package, .. } if *package == id)
+            && matches!(&page.shown, Shown::Offer { package, .. } if *package == item.id)
         {
-            page.show(Shown::Package(ItemRef { id, scope: InstallScope::Global }));
+            page.show(Shown::Package(item));
         }
         Step::Ends(Some(said))
     }
@@ -1089,10 +1173,6 @@ impl HostCore {
         }
     }
 
-    pub(super) fn extensions_host(&self) -> MutexGuard<'_, ExtensionsHost> {
-        self.extensions.lock()
-    }
-
     /// Opens the extensions ledger, recovers it and publishes the runtime snapshot, on the host lane.
     pub(super) fn open_stored_extensions(&mut self) -> Result<(), TaskSubmitError> {
         let (host, restore) = (Arc::clone(&self.extensions.host), Arc::clone(&self.extensions.restore));
@@ -1112,22 +1192,10 @@ impl HostCore {
         }))
     }
 
-    /// [`Self::open_stored_extensions`] on this thread. Off the frame only.
-    pub(super) fn open_extensions_here(&mut self) {
-        self.extensions.restore.run(&self.extensions.host);
-        self.extensions.is_read = true;
-        self.read_extensions_here();
-    }
-
     /// Reads the installed packages again behind every change that is queued. Whether the lane took it.
     pub(super) fn reread_extensions(&mut self) -> bool {
         let read = self.extensions.view_job(|_| (), |_, ()| None);
         self.submit(read).is_ok()
-    }
-
-    /// [`Self::reread_extensions`] on this thread. Off the frame only.
-    pub(super) fn read_extensions_here(&mut self) {
-        self.extensions.look_again();
     }
 
     /// The data root was emptied: `view` is what is installed there now.
@@ -1139,52 +1207,6 @@ impl HostCore {
             let again = move |host: &mut ExtensionsHost| host.install_preinstalled(clock.now_utc());
             self.submit(self.extensions.view_job(again, |_, ()| None)).ok();
         }
-    }
-
-    /// `window` typed `text` as the path of a file to import.
-    pub(super) fn type_import(&mut self, window: WindowId, text: String) {
-        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-            page.import_input = text;
-        }
-    }
-
-    /// `window` typed `text` to take the place of the words of an ability of the engine.
-    pub(super) fn type_builtin(&mut self, window: WindowId, text: String) {
-        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-            page.builtin_text = text;
-        }
-    }
-
-    /// `window` typed `text` as what it searches for, which is found in the list.
-    pub(super) fn type_package_search(&mut self, window: WindowId, text: String) {
-        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-            page.search = text;
-            page.show(Shown::List);
-        }
-    }
-
-    /// Shows the entry `selected` in `window`, on `channel` when one is named.
-    pub(super) fn show_package(
-        &mut self,
-        window: WindowId,
-        channel: Option<CustomizationChannel>,
-        selected: Option<ItemRef>,
-    ) {
-        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-            page.channel = channel.unwrap_or(page.channel);
-            page.search.clear();
-            page.show(selected.map_or(Shown::List, Shown::Package));
-        }
-    }
-
-    /// Shows the installed package `item` in `window`, on the page that is open if it lists it, or else on the
-    /// one that lists them all.
-    pub(super) fn open_package(&mut self, window: WindowId, item: ItemRef) {
-        let package = self.extensions.view.package(&item.id, &item.scope).map(|row| &row.package);
-        let shown = self.windows.get(&window).map(|state| state.parts.extensions().channel());
-        let lists_it = package.zip(shown).is_some_and(|(package, shown)| customization_binding::lists(shown, package));
-        self.show_package(window, (!lists_it).then_some(CustomizationChannel::Packages), Some(item));
-        self.windows.redraw(window);
     }
 
     /// Opens the ledger once more that could not be read, behind every change that is queued.
@@ -1410,16 +1432,13 @@ impl HostCore {
             return;
         }
         let host = Arc::clone(&self.extensions.host);
-        // A busy ledger or a full lane is asked again with the next turn.
-        let Ok(held) = host.try_lock() else { return };
-        let tell = held.opened_in(self.server.folders_opened().iter().cloned().collect());
-        drop(held);
-        let tell = Job::on(LaneName::Engine, move || {
-            let left = tell();
-            host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
+        let folders: Vec<_> = self.server.folders_opened().iter().cloned().collect();
+        let run = Job::on(LaneName::Engine, move || {
+            ExtensionsHost::run_in(&host, &folders);
             nothing::<ExtensionsScope>()
         });
-        if self.submit(tell).is_ok() {
+        // A full lane is asked again with the next turn.
+        if self.submit(run).is_ok() {
             self.connectors_changed();
             self.server.connectors_follow();
         }
@@ -1457,17 +1476,17 @@ impl HostCore {
             }
         }
         let Ok(mut held) = host.try_lock() else { return true };
-        let told = held.turned().is_none_or(|(turned, tell)| {
-            let host = Arc::clone(&self.extensions.host);
+        let turned = held.turned().to_vec();
+        let is_told = turned.is_empty() || {
+            let (host, told) = (Arc::clone(&self.extensions.host), turned.clone());
             let tell = Job::on(LaneName::Engine, move || {
-                let left = tell();
-                host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
+                ExtensionsHost::tell_turned(&host, &told);
                 nothing::<ExtensionsScope>()
             });
             self.submit(tell.if_lost(move |_, _, effects| effects.look_again(ExtensionsEffect::TellAgain(turned))))
                 .is_ok()
-        });
-        if told {
+        };
+        if is_told {
             held.told_turned();
             self.extensions.view.turned.clear();
             drop(held);
@@ -1520,7 +1539,7 @@ impl HostCore {
             return;
         }
         let record = move || -> Settle<ExtensionsScope> {
-            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc(), None));
+            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc()));
             // Only now: the next engine finds held back what is not to be loaded any more.
             for event in found {
                 if let SupervisorEvent::GenerationFailed { generation, .. } = event {
@@ -1597,7 +1616,7 @@ impl HostCore {
         installing: Installing,
         begin: impl FnOnce(&mut ExtensionsHost) -> Result<InstallStep, CustomizationError> + Send + 'static,
     ) -> Result<(), HostError> {
-        let awaited = Awaited::Package(installing.id.clone());
+        let awaited = Awaited::Package(installing.item.id.clone());
         let install = self.extensions.install_job(press, installing, begin);
         self.begin_press(press, awaited, install)
     }
@@ -1625,40 +1644,6 @@ impl HostCore {
         let open = self.workspace.snapshot().open.into_iter().find(|open| open.directory == *directory);
         let project = open.ok_or(HostError::NoWorkspace)?.project;
         Ok(LedgerScope::Project { project, path: directory.clone() })
-    }
-
-    /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
-    /// from: what is not shown is typed anew.
-    pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
-        self.windows.get(&window).filter(|state| state.shows(Surface::Customization))?;
-        self.kept_option_text(window, key)
-    }
-
-    /// [`Self::option_text`], whether the window shows the page or not.
-    pub(super) fn kept_option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
-        let field = option_field(key)?;
-        let row = selected_options(&self.extensions.view, &self.windows, window)?
-            .get(field)
-            .filter(|row| row.kind != OptionKind::Switch)?;
-        let draft = self.windows.get(&window)?.parts.extensions().option_drafts.get(&row.key);
-        let text = match (draft, &row.value) {
-            (Some(draft), _) => draft.expose_secret().clone(),
-            (None, OptionValue::Shown(value)) => value.clone(),
-            (None, OptionValue::Hidden | OptionValue::Unset) => String::new(),
-        };
-        Some((PageTextField::Option { field, secret: row.sensitive }, text))
-    }
-
-    /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
-    pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
-        let Some(key) = selected_options(&self.extensions.view, &self.windows, window)
-            .and_then(|rows| Some(rows.get(field)?.key.clone()))
-        else {
-            return;
-        };
-        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-            page.option_drafts.insert(key, Redacted::new(text));
-        }
     }
 
     /// Starts an off-frame scan of Claude Code and Codex locations for `window`.
@@ -1722,15 +1707,6 @@ fn is_checking(windows: &WindowManager) -> bool {
     windows.values().any(|state| state.parts.extensions().is_checking())
 }
 
-fn selected_options<'a>(
-    view: &'a ExtensionsView,
-    windows: &WindowManager,
-    window: WindowId,
-) -> Option<&'a [OptionRow]> {
-    let selected = windows.get(&window)?.parts.extensions().selected()?;
-    view.package(&selected.id, &selected.scope).map(|row| row.options.as_slice())
-}
-
 /// What the catalog has that is new for the packages installed for every project and for `project`.
 fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
     let is_here = |row: &&PackageView| row.package.key.counts_with(project);
@@ -1740,11 +1716,11 @@ fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
     Said::of(customization_binding::catalog_summary_notice(summary))
 }
 
-/// The install of a converted plugin, which is called what its author calls it.
-fn imported(plugin: &ConvertedPlugin) -> Result<Installing, CustomizationError> {
+/// The install of a converted plugin in `scope`, which is called what its author calls it.
+fn imported(plugin: &ConvertedPlugin, scope: InstallScope) -> Result<Installing, CustomizationError> {
     let id = plugin.package_id().map_err(CustomizationError::Import)?;
     let said = Said::done(Message::CustomizationAdded, plugin.display_name("", &id));
-    Ok(Installing { id, said })
+    Ok(Installing { item: ItemRef { id, scope }, said })
 }
 
 impl DesktopHost {
@@ -1812,7 +1788,8 @@ impl DesktopHost {
                 page.open(dialog);
                 if let PageDialog::Rewrite(at) = dialog {
                     let own = customization_binding::builtin(&core.extensions.view.builtin).into_iter().nth(at);
-                    core.type_builtin(window, own.and_then(|own| own.text).unwrap_or_default());
+                    let text = own.and_then(|own| own.text).unwrap_or_default();
+                    core.own::<ExtensionsScope>().type_builtin(window, text);
                 } else if dialog == PageDialog::Import {
                     core.start_foreign_scan(window, false)?;
                 }
@@ -1894,7 +1871,8 @@ impl DesktopHost {
                 core.trust_project(window, project, directory)?;
             }
             CustomizationAction::ResetQuarantine(item) => {
-                core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
+                let key = key(item);
+                core.extensions_job(window, None, move |host, _| host.reset_quarantine(&key))?;
             }
             CustomizationAction::RefreshCatalog => {
                 let project = core.chat_project(window).map(|(project, ..)| project);
@@ -1992,7 +1970,7 @@ impl DesktopHost {
         });
         if core.start.extensions_due() {
             // Nothing is restored yet and no job holds the host; what is restored takes them over.
-            core.extensions_host().connect(services, runtime);
+            core.extensions.lock().connect(services, runtime);
             return Ok(());
         }
         let connect = |host: &mut ExtensionsHost| {
@@ -2021,7 +1999,7 @@ impl DesktopHost {
         }
         let open = core.windows.ids().into_iter().collect();
         let scope = core.ledger_scope(window, scope)?;
-        let installing = imported(&plugin)?;
+        let installing = imported(&plugin, scope.install_scope())?;
         let press = core.press_in(window)?;
         let begin = move |host: &mut ExtensionsHost| host.request_import((window, press.account), &open, plugin, scope);
         core.begin_install(press, installing, begin)
@@ -2158,7 +2136,8 @@ mod tests {
     use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
-        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
+        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
+        ConnectorSignIns, PackageFiles,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
@@ -2552,18 +2531,46 @@ mod tests {
         code_changes: AtomicUsize,
         /// The number of the engine that runs; none does before the first is needed.
         generation: AtomicU64,
+        /// What happens while the next connector starts or ends.
+        meanwhile: Meanwhile,
+        /// The credentials each start was given.
+        given: Mutex<Vec<Vec<String>>>,
     }
 
-    struct Instance(Arc<AtomicUsize>);
+    type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    fn happens(meanwhile: &Meanwhile) {
+        let what = meanwhile.lock().unwrap().take();
+        what.into_iter().for_each(|happens| happens());
+    }
+
+    struct Instance(Arc<AtomicUsize>, Meanwhile);
 
     impl ConnectorInstance for Instance {
         fn stop(&self, _within_ms: u32) -> StopReport {
+            happens(&self.1);
             self.0.fetch_add(1, Ordering::SeqCst);
             StopReport::Released
         }
     }
 
     impl Launcher {
+        /// Has `happens` go on while the next connector starts or ends.
+        fn meanwhile(&self, happens: impl FnOnce() + Send + 'static) {
+            *self.meanwhile.lock().unwrap() = Some(Box::new(happens));
+        }
+
+        /// How many connectors have ended, once `count` have, or have not for long.
+        fn ended(&self, count: usize) -> usize {
+            let (ended, waited) = (|| self.stopped.load(Ordering::SeqCst), std::time::Instant::now());
+            while ended() < count && waited.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Another that is to end does so on a thread of its own as well.
+            std::thread::sleep(Duration::from_millis(100));
+            ended()
+        }
+
         /// Another engine takes the place of the one that runs.
         fn is_replaced(&self) -> EngineGeneration {
             EngineGeneration::new(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
@@ -2571,11 +2578,12 @@ mod tests {
 
         fn told(&self, on: &[ConnectorLaunch]) {
             let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
-            let given = |launch: &ConnectorLaunch| {
-                launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
-            };
             *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
         }
+    }
+
+    fn given(launch: &ConnectorLaunch) -> Vec<String> {
+        launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
     }
 
     impl ConnectorLauncher for Launcher {
@@ -2584,15 +2592,17 @@ mod tests {
             launch: &ConnectorLaunch,
             _: &StartContext,
         ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+            self.given.lock().unwrap().push(given(launch));
             self.started.fetch_add(1, Ordering::SeqCst);
             // It takes an engine to ask one.
             self.generation.fetch_max(1, Ordering::SeqCst);
+            happens(&self.meanwhile);
             // Long enough for whoever asks at the same time to find it starting.
             std::thread::sleep(Duration::from_millis(80));
             let name = launch.entry().unwrap().host_name.as_deref().unwrap();
             match self.ends.lock().unwrap().get(name) {
                 Some(code) => Err(StartFailure::clean(code)),
-                None => Ok(Arc::new(Instance(Arc::clone(&self.stopped)))),
+                None => Ok(Arc::new(Instance(Arc::clone(&self.stopped), Arc::clone(&self.meanwhile)))),
             }
         }
 
@@ -2629,6 +2639,11 @@ mod tests {
         fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
             self.told(on);
             Vec::new()
+        }
+
+        fn prepare(&self, _: &CanonicalDirectory, on: &[ConnectorLaunch]) {
+            happens(&self.meanwhile);
+            self.told(on);
         }
     }
 
@@ -3376,7 +3391,7 @@ mod tests {
         let started_at = desk.clock.now_utc();
         host.begin_host_code(BeginAttempt {
             attempt_id: attempt_id.clone(),
-            package_id: id,
+            package: PackageKey { id, scope: InstallScope::Global },
             generation: GENERATION,
             started_at,
         })
@@ -3397,7 +3412,7 @@ mod tests {
         let host = host(&rt);
         host.begin_host_code(BeginAttempt {
             attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
-            package_id: PackageId::new("superpowers").unwrap(),
+            package: PackageKey { id: PackageId::new("superpowers").unwrap(), scope: InstallScope::Global },
             generation: GENERATION,
             started_at: desk.clock.now_utc(),
         })
@@ -3424,29 +3439,52 @@ mod tests {
 
     /// The connector `notes` of a file of another tool: a process that is given a key.
     fn notes_plugin() -> ConvertedPlugin {
+        notes_as("notes")
+    }
+
+    /// [`notes_plugin`] with the program `command`.
+    fn notes_as(command: &str) -> ConvertedPlugin {
         let servers =
-            json!({ "mcpServers": { "notes": { "command": "notes", "env": { "NOTES_TOKEN": "FAKE-old" } } } });
+            json!({ "mcpServers": { "notes": { "command": command, "env": { "NOTES_TOKEN": "FAKE-old" } } } });
         convert("/home/me/notes.json", LocalFile::Servers(servers)).unwrap()
     }
 
-    /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
-    fn notes_in(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, trusted: bool) -> PackageKey {
+    /// The project `name` at `path`, as the ledger knows it.
+    fn project_at(name: &str, path: &CanonicalDirectory) -> LedgerScope {
+        LedgerScope::Project { project: ProjectId::new(name).unwrap(), path: path.clone() }
+    }
+
+    /// The files of `plugin`, which the user agreed to for `scope`.
+    fn agreed(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) -> PackageFiles {
         let window = rt.state.window();
-        let project = ProjectId::new(name).unwrap();
-        let scope = LedgerScope::Project { project: project.clone(), path: path.clone() };
-        host(rt).core.borrow_mut().extensions_inline(|host, clock| {
-            let (now, plugin) = (clock.now_utc(), notes_plugin());
-            let key = PackageKey {
-                id: PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap(),
-                scope: scope.install_scope(),
-            };
-            let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
+        host(rt).core.borrow_mut().extensions_inline(|host, _| {
             host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
             let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
                 panic!("it is new")
             };
-            host.install_files(fetch.run().unwrap(), now).unwrap();
+            fetch.run().unwrap()
+        })
+    }
+
+    /// Imports `plugin` for `scope`.
+    fn install_for(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) {
+        let files = agreed(rt, scope, plugin);
+        let install = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.install_files(files, clock.now_utc());
+        host(rt).core.borrow_mut().extensions_inline(install).unwrap();
+    }
+
+    /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
+    fn notes_in(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, trusted: bool) -> PackageKey {
+        let (project, plugin) = (ProjectId::new(name).unwrap(), notes_plugin());
+        let key = PackageKey {
+            id: PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap(),
+            scope: InstallScope::Project { project_id: project.clone() },
+        };
+        let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
+        install_for(rt, project_at(name, path), plugin);
+        host(rt).core.borrow_mut().extensions_inline(|host, clock| {
+            let now = clock.now_utc();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             host.save_options(&key, &typed, now).unwrap();
             if trusted {
@@ -3510,7 +3548,7 @@ mod tests {
         let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
         let key = notes_in(&rt, "a", &folder, false);
         let held = || {
-            let held = host.core.borrow().extensions_host().package_credentials().held();
+            let held = host.core.borrow().extensions.lock().package_credentials().held();
             held.into_iter().map(|held| held.value.expose_secret().clone()).collect::<Vec<_>>()
         };
         assert_eq!(
@@ -3646,6 +3684,286 @@ mod tests {
         assert_eq!(state(&rt, &offer.key()), Some(PackageRuntimeState::Disabled));
     }
 
+    /// Nor does it go on where the change that ends it could not be published, or for a service the package is not at
+    /// any more.
+    #[test]
+    fn a_sign_in_that_waits_ends_once_nothing_can_come_of_it() {
+        let mut elsewhere = Offer::next();
+        elsewhere.definition["entries"][0]["oauth"]["serviceId"] = json!("elsewhere");
+        for is_held in [true, false] {
+            let desk = Desk::new(if is_held { "sign-in-ends-unpublished" } else { "sign-in-elsewhere" });
+            let offer = Offer::connector(false);
+            desk.web.publish(1, std::slice::from_ref(&offer));
+            let mut rt = desk.start();
+            install_connector(&mut rt);
+            desk.web.publish(2, std::slice::from_ref(&elsewhere));
+            refresh(&mut rt);
+            let key = offer.key();
+            let ask = |rt: &Runtime<WindowShell>| {
+                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None)).unwrap()
+            };
+            let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| asked.run().unwrap());
+
+            desk.user.stays.store(true, Ordering::SeqCst);
+            let waiting = std::thread::spawn({
+                let pending = ask(&rt);
+                move || pending.run().err()
+            });
+            let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+            let change = if is_held {
+                hold_the_list(&desk);
+                CustomizationAction::ToggleEnabled { item, enabled: false }
+            } else {
+                CustomizationAction::Install(item)
+            };
+            let changed = std::time::Instant::now();
+            host(&rt).customization_action(rt.state.window(), change).unwrap();
+            settle(&mut rt);
+            assert_eq!(
+                waiting.join().unwrap(),
+                Some(CustomizationError::Authorization(AuthorizationFailure::Cancelled))
+            );
+            assert!(changed.elapsed() < PATIENCE, "it was waited for");
+            // Nor does anything come of one the user had just finished: it is of the service they signed in with, and
+            // ended with the package they finished it for, whatever that is switched to afterwards.
+            let record = |rt: &Runtime<WindowShell>, granted| {
+                let host = host(rt);
+                let mut core = host.core.borrow_mut();
+                core.extensions_inline(|host, clock| host.record_authorization(granted, clock.now_utc()))
+            };
+            let late = record(&rt, finished);
+            let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+            let on = CustomizationAction::ToggleEnabled { item, enabled: true };
+            host(&rt).customization_action(rt.state.window(), on).unwrap();
+            settle(&mut rt);
+            let cancelled = || Err(AuthorizationFailure::Cancelled.into());
+            assert_eq!([late, record(&rt, later)], [cancelled(), cancelled()]);
+            assert_eq!(desk.connections(), Vec::new());
+        }
+    }
+
+    /// The page offers the sign-in of a connector whose project the user did not decide about yet. What they finish then
+    /// counts, whatever else changes meanwhile.
+    #[test]
+    fn a_sign_in_counts_that_the_user_finished_before_they_trusted_the_project() {
+        let desk = Desk::new("signs-in-first");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        let (window, open) = (rt.state.window(), BTreeSet::from([rt.state.window()]));
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let project_id = ProjectId::new("a").unwrap();
+        let key = PackageKey { scope: InstallScope::Project { project_id: project_id.clone() }, ..offer.key() };
+        let core = Rc::clone(&host(&rt).core);
+        let granted = core.borrow_mut().extensions_inline(|host, clock| {
+            let step = host.request_install((window, ACCOUNT), &open, &key.id, project_at("a", &folder)).unwrap();
+            let InstallStep::Fetch(fetch) = step else { panic!("it runs no code") };
+            assert_eq!(host.install_files(fetch.run().unwrap(), clock.now_utc()), Ok(true));
+            host.authorization(&key, None).unwrap().run().unwrap()
+        });
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)));
+        core.borrow_mut().extensions_inline(|host, clock| {
+            let at = clock.now_utc();
+            assert_eq!(host.record_authorization(granted, at), Ok(()));
+            host.decide_project_trust(project_id, folder, TrustDecision::Trusted, at).unwrap();
+        });
+        assert_eq!((desk.connections().len(), state(&rt, &key)), (1, Some(PackageRuntimeState::Active)));
+    }
+
+    /// Whatever it is that takes a connector out of use or sets it to something else: what was started of it ends at
+    /// once, and nothing else does.
+    #[test]
+    fn what_was_started_of_a_connector_ends_as_soon_as_it_is_not_on_as_it_was() {
+        let desk = Desk::new("out-of-use");
+        let rt = desk.start();
+        let host = host(&rt);
+        let window = rt.state.window();
+        let [a, b] = ["a", "b"].map(|name| CanonicalDirectory::new(format!("/tmp/cp-hub-{name}")).unwrap());
+        let (of_a, of_b) = (notes_in(&rt, "a", &a, true), notes_in(&rt, "b", &b, true));
+        let extensions = Arc::clone(&host.core.borrow().extensions.host);
+        let start = |key: &PackageKey, folder: &CanonicalDirectory| {
+            let project = (WorkspaceId::new(folder.as_str()).unwrap(), folder.clone());
+            let test = extensions.lock().unwrap().connection_test(key, None, window, Some(&project)).unwrap();
+            let outcome = test.run(&extensions);
+            assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
+        };
+        let ended = |count: usize, why: &str| assert_eq!(desk.launcher.ended(count), count, "{why}");
+        let decide = |decision| {
+            let InstallScope::Project { project_id } = of_a.scope.clone() else { panic!("a project's") };
+            host.core.borrow_mut().extensions_inline(|host, clock| {
+                host.decide_project_trust(project_id, a.clone(), decision, clock.now_utc()).unwrap();
+            });
+        };
+        start(&of_a, &a);
+        start(&of_b, &b);
+        ended(0, "both are on");
+        decide(TrustDecision::Denied);
+        ended(1, "its project is not trusted any more");
+
+        decide(TrustDecision::Trusted);
+        start(&of_a, &a);
+        install_for(&rt, project_at("a", &a), notes_as("notes-2"));
+        ended(2, "it is another program now, for its project alone");
+
+        hold_the_list(&desk);
+        let item = ItemRef { id: of_b.id, scope: of_b.scope };
+        host.customization_action(window, CustomizationAction::ToggleEnabled { item, enabled: false }).unwrap();
+        host.flush_background();
+        ended(3, "it is switched off, though no engine could be told");
+    }
+
+    /// A test has the connectors of a package start one after the other, and each takes its time. What is not on any
+    /// more as it was when its turn comes is not started. What came up too late ends, and whoever runs it is told once
+    /// more how it is now. None of it is called working.
+    #[test]
+    fn a_test_starts_and_finds_nothing_of_what_went_out_of_use_meanwhile() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum When {
+            TheFirstStarts,
+            TheOneBeforeItEnds,
+            BothAnswered,
+        }
+        let two = |program: &str| {
+            let servers = json!({ "mcpServers": { "docs": { "command": program }, "notes": { "command": program } } });
+            convert("/home/me/two.json", LocalFile::Servers(servers)).unwrap()
+        };
+        let id = PackageId::new(two("one").definition["id"].as_str().unwrap()).unwrap();
+        let key = &PackageKey { id, scope: InstallScope::Global };
+        let of = |change: &str, when, ends| {
+            let desk = Desk::new(&format!("meanwhile-{}-{}", change.replace(' ', "-"), when as usize));
+            let mut rt = desk.start();
+            // An engine runs already.
+            desk.launcher.is_replaced();
+            press(&mut rt, "app/customize-packages");
+            install_for(&rt, LedgerScope::Global, two("one"));
+            open_installed(&mut rt);
+            let host = host(&rt);
+            let told = || {
+                desk.clock.advance_millis(1_000);
+                look(&host);
+                look(&host);
+                desk.launcher.turned.lock().unwrap().iter().filter(|(name, _)| name == "docs").count()
+            };
+            let before = told();
+            let started = || desk.launcher.started.load(Ordering::SeqCst);
+            let test = CustomizationAction::TestConnection {
+                item: ItemRef { id: key.id.clone(), scope: key.scope.clone() },
+                part: None,
+            };
+            let window = rt.state.window();
+            if when == When::TheOneBeforeItEnds {
+                host.customization_action(window, test.clone()).unwrap();
+                host.flush_background();
+            }
+
+            let (extensions, launcher) = (Arc::clone(&host.core.borrow().extensions.host), Arc::clone(&desk.launcher));
+            let next = (change == "updated").then(|| agreed(&rt, LedgerScope::Global, two("another")));
+            let (key, at, change) = (key.clone(), desk.clock.now_utc(), change.to_owned());
+            let happens = move || {
+                let mut host = extensions.lock().unwrap();
+                match (&*change, next) {
+                    ("removed", _) => host.uninstall(&key, at).unwrap(),
+                    ("switched off", _) => host.set_enabled(&key, false, at).unwrap(),
+                    ("updated", Some(next)) => assert_eq!(host.install_files(next, at), Ok(true)),
+                    _ => drop(launcher.is_replaced()),
+                }
+            };
+            if when == When::BothAnswered {
+                host.customization_action(window, test).unwrap();
+                until(&mut rt, "they do not start", |_| started() == 2);
+                // They answered long ago, and nobody has heard of it yet.
+                std::thread::sleep(Duration::from_millis(400));
+                happens();
+            } else {
+                desk.launcher.meanwhile(happens);
+                host.customization_action(window, test).unwrap();
+            }
+            settle(&mut rt);
+            let answer = (error(&rt), notice(&rt));
+            let told = told() - before;
+            let ended = desk.launcher.ended(ends);
+            (started(), ended, told, answer)
+        };
+        let gone = || (Some(CustomizationError::Domain(codepuppy_extensions::DomainError::NotInstalled).into()), None);
+        let nobody_knows = || (Some(CustomizationError::Untestable.into()), None);
+        let expected = [
+            (("removed", When::TheFirstStarts), (1, 1, 2, gone())),
+            (("switched off", When::TheFirstStarts), (1, 1, 2, nobody_knows())),
+            (("updated", When::TheFirstStarts), (1, 1, 2, nobody_knows())),
+            (("another engine", When::TheFirstStarts), (2, 0, 0, nobody_knows())),
+            // Both ran, and both end; the first was asked to start anew by then, which it does not.
+            (("removed", When::TheOneBeforeItEnds), (2, 2, 2, gone())),
+            (("removed", When::BothAnswered), (2, 2, 1, gone())),
+            (("updated", When::BothAnswered), (2, 2, 1, nobody_knows())),
+            (("another engine", When::BothAnswered), (2, 0, 0, nobody_knows())),
+        ];
+        let seen = expected.iter().map(|((change, when), all)| ((*change, *when as usize), of(change, *when, all.1)));
+        let seen: Vec<_> = seen.collect();
+        let expected: Vec<_> =
+            expected.into_iter().map(|((change, when), all)| ((change, when as usize), all)).collect();
+        assert_eq!(seen, expected, "how many started and ended, how often it was told of the first, and what is said");
+    }
+
+    /// Another window removes a package just as work begins in a folder, and whoever runs its connector was told of that
+    /// before the one that begins the work: nothing of it goes on running there.
+    #[test]
+    fn work_that_begins_while_a_connector_goes_off_has_it_told_how_it_is_now() {
+        let desk = Desk::new("prepares");
+        let rt = desk.start();
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let key = notes_in(&rt, "a", &folder, true);
+        let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
+        let on = || Some(extensions.lock().unwrap().launches());
+        let told = || desk.launcher.on.lock().unwrap().len();
+        desk.launcher.prepare_with(&folder, &on);
+        assert_eq!(told(), 1);
+        desk.launcher.meanwhile({
+            let (extensions, at) = (Arc::clone(&extensions), desk.clock.now_utc());
+            move || extensions.lock().unwrap().uninstall(&key, at).unwrap()
+        });
+        desk.launcher.prepare_with(&folder, &on);
+        assert_eq!(told(), 0, "it runs what is removed");
+    }
+
+    /// Another window enters another key while a connector is started with the one before, and tests it at once: it is
+    /// told of what runs with its own key, and what was started with the other one ends.
+    #[test]
+    fn a_connector_that_is_set_to_something_else_is_another_instance() {
+        let desk = Desk::new("set-anew");
+        let rt = desk.start();
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let key = notes_in(&rt, "a", &folder, true);
+        let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
+        let (window, at) = (rt.state.window(), desk.clock.now_utc());
+        let project = (WorkspaceId::new(folder.as_str()).unwrap(), folder);
+        let ask = {
+            let (extensions, key, project) = (Arc::clone(&extensions), key.clone(), project);
+            move || {
+                let test = extensions.lock().unwrap().connection_test(&key, None, window, Some(&project)).unwrap();
+                let outcome = test.run(&extensions);
+                extensions.lock().unwrap().record_test(outcome)
+            }
+        };
+        let (other, asked) = std::sync::mpsc::channel();
+        desk.launcher.meanwhile({
+            let ask = ask.clone();
+            move || {
+                let need = extensions.lock().unwrap().view().packages[0].options[0].key.clone();
+                let typed = BTreeMap::from([(need, Redacted::new(String::from("FAKE-new")))]);
+                act_and_look(&extensions, |host| host.save_options(&key, &typed, at)).0.unwrap();
+                other.send(std::thread::spawn(ask)).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let first = ask();
+        let second = asked.recv_timeout(PATIENCE).unwrap().join().unwrap();
+        assert_eq!((first, second), (Err(CustomizationError::Untestable), Ok(Verdict::Healthy)));
+        assert_eq!(*desk.launcher.given.lock().unwrap(), [["FAKE-a"], ["FAKE-new"]]);
+        assert_eq!(desk.launcher.ended(1), 1, "the first");
+    }
+
     #[test]
     fn reclaiming_an_idle_connector_keeps_its_authorization_and_the_next_use_starts_one_instance() {
         let desk = Desk::new("idle");
@@ -3688,7 +4006,11 @@ mod tests {
         let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
         let asked: Vec<_> =
             (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, None, window, None).unwrap()).collect();
-        let asking: Vec<_> = asked.into_iter().map(|test| std::thread::spawn(move || test.run())).collect();
+        let asking = asked.into_iter().map(|test| {
+            let extensions = Arc::clone(&extensions);
+            std::thread::spawn(move || test.run(&extensions))
+        });
+        let asking: Vec<_> = asking.collect();
         for asking in asking {
             let outcome = asking.join().unwrap();
             assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
@@ -3832,7 +4154,7 @@ mod tests {
         import(&mut rt);
         // Agreeing covers the definition that was shown, not one that took its place.
         let other = Sha256Digest::hash_bytes(b"another definition");
-        let refused = host(&rt).core.borrow().extensions_host().allow_consent((window, ACCOUNT), &other).err();
+        let refused = host(&rt).core.borrow().extensions.lock().allow_consent((window, ACCOUNT), &other).err();
         assert_eq!((refused, state(&rt, &key)), (Some(CustomizationError::ConsentChanged), None));
         press(&mut rt, "customization/consent:allow");
         assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Active)));
@@ -4055,6 +4377,156 @@ mod tests {
         drop(is_busy);
         shows(&mut rt, Some(list + 2), &[]);
         assert_eq!(state(&rt, key), Some(PackageRuntimeState::NotLoaded), "nobody said that it runs by now");
+    }
+
+    /// Installed for everybody and for one project it is two packages. What the code of one did is not held against
+    /// the other, to let it run again switches nothing else on, and an update of the other lets it off nothing.
+    #[test]
+    fn what_the_code_of_a_package_did_is_held_against_it_where_it_is_installed_and_nowhere_else() {
+        let desk = Desk::new("two-copies");
+        let mut rt = desk.start();
+        let host = host(&rt);
+        let window = rt.state.window();
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-project").unwrap();
+        let project = project_at("a", &folder);
+        let [everywhere, here] = [LedgerScope::Global, project.clone()]
+            .map(|scope| ItemRef { id: id.clone(), scope: scope.install_scope() });
+        install_for(&rt, LedgerScope::Global, superpowers());
+        install_for(&rt, project.clone(), superpowers());
+        host.core.borrow_mut().extensions_inline(|host, clock| {
+            let now = clock.now_utc();
+            host.decide_project_trust(ProjectId::new("a").unwrap(), folder.clone(), TrustDecision::Trusted, now)
+                .unwrap();
+        });
+        let act = |rt: &mut Runtime<WindowShell>, action| {
+            host.customization_action(window, action).unwrap();
+            settle(rt);
+        };
+        // It takes the engine down while that loads it, which counts at once.
+        let break_it = |rt: &mut Runtime<WindowShell>, generation| {
+            let key = PackageKey { id: everywhere.id.clone(), scope: everywhere.scope.clone() };
+            let load = SidecarInbound::HostCodeBegin(load_request(&desk, &key));
+            let engine = AskingEngine { generation: EngineGeneration::new(generation), ..engine() };
+            let answers = host.sidecar_answers();
+            let admitted = answers.answer(&engine, &load);
+            assert!(
+                matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))),
+                "{admitted:?}"
+            );
+            answers.engine_broke(engine.generation, TripReason::SidecarUnexpectedExit);
+            settle(rt);
+        };
+        let stand = || {
+            [&everywhere, &here].map(|item| match host.package_state(&item.id, &item.scope) {
+                Some(PackageRuntimeState::Quarantined(_)) => "held back",
+                Some(PackageRuntimeState::Active) => "on",
+                Some(PackageRuntimeState::Disabled) => "off",
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(stand(), ["on", "on"]);
+        break_it(&mut rt, 11);
+        let broken = stand();
+        act(&mut rt, CustomizationAction::ToggleEnabled { item: here.clone(), enabled: false });
+        act(&mut rt, CustomizationAction::ResetQuarantine(everywhere.clone()));
+        let back_in = stand();
+        act(&mut rt, CustomizationAction::ToggleEnabled { item: here.clone(), enabled: true });
+        break_it(&mut rt, 12);
+        let mut next = superpowers();
+        next.definition["version"] = json!("99.0.0");
+        install_for(&rt, project, next);
+        assert_eq!([broken, back_in, stand()], [["held back", "on"], ["on", "off"], ["held back", "on"]]);
+    }
+
+    /// Who updates a plugin that breaks the engine gets the new version, although the old one breaks it once more
+    /// before another engine starts.
+    #[test]
+    fn a_new_version_is_not_held_back_for_what_the_old_one_does_until_the_engine_has_it() {
+        let desk = Desk::new("replaced-breaks");
+        let mut rt = desk.start();
+        install_for(&rt, LedgerScope::Global, superpowers());
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        let load = SidecarInbound::HostCodeBegin(load_request(&desk, &key));
+        let answers = host(&rt).sidecar_answers();
+        let admitted = answers.answer(&engine(), &load);
+        assert!(matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))), "{admitted:?}");
+        let mut next = superpowers();
+        next.definition["version"] = json!("99.0.0");
+        install_for(&rt, LedgerScope::Global, next);
+        answers.engine_broke(GENERATION, TripReason::SidecarUnexpectedExit);
+        settle(&mut rt);
+        assert_eq!((state(&rt, &key), generation(&desk, &key)), (Some(PackageRuntimeState::Active), Some(2)));
+        assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
+    }
+
+    /// Nor is it after a start that finds the old version still under way: the application ended before its engine did.
+    /// It is all the same whether the new one took its place or came after the user had removed the old one, which the
+    /// engine then hears.
+    #[test]
+    fn a_new_version_is_not_held_back_for_what_the_old_one_had_under_way_when_the_app_ended() {
+        for (is_removed, installed) in [(false, 2), (true, 1)] {
+            let desk = Desk::new(&format!("replaced-and-ended-{is_removed}"));
+            let rt = desk.start();
+            install_for(&rt, LedgerScope::Global, superpowers());
+            let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+            let key = PackageKey { id, scope: InstallScope::Global };
+            let load = load_request(&desk, &key);
+            let answers = host(&rt).sidecar_answers();
+            let admitted = answers.answer(&engine(), &SidecarInbound::HostCodeBegin(load.clone()));
+            let Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(attempt_id))) = admitted else {
+                panic!("{admitted:?}")
+            };
+            if is_removed {
+                let remove = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.uninstall(&key, clock.now_utc());
+                host(&rt).core.borrow_mut().extensions_inline(remove).unwrap();
+            }
+            let mut next = superpowers();
+            next.definition["version"] = json!("99.0.0");
+            install_for(&rt, LedgerScope::Global, next);
+            let (request_id, outcome) = (load.request_id, HostCodeOutcome::SetupComplete);
+            let settled = SidecarInbound::HostCodeSettle(HostCodeSettleRequest { request_id, attempt_id, outcome });
+            let ok = !is_removed;
+            assert_eq!(
+                answers.answer(&engine(), &settled),
+                Some(HostReply::HostCodeSettle(HostCodeSettleReply { ok }))
+            );
+            drop(rt);
+            let rt = desk.start();
+            let stands = (state(&rt, &key), generation(&desk, &key));
+            assert_eq!(stands, (Some(PackageRuntimeState::Active), Some(installed)), "{is_removed}");
+        }
+    }
+
+    /// A package may be gone by the time the ledger is told what its code did. That is nobody's then, and what another
+    /// did in the same engine is kept all the same.
+    #[test]
+    fn what_a_package_did_that_is_gone_keeps_nothing_of_the_others_from_the_ledger() {
+        for gone in [0, 1] {
+            let desk = Desk::new(&format!("gone-and-broken-{gone}"));
+            let rt = desk.start();
+            let mut other = superpowers();
+            other.definition["id"] = json!("claude-code:other");
+            let keys = [superpowers(), other].map(|plugin| {
+                let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+                install_for(&rt, LedgerScope::Global, plugin);
+                PackageKey { id, scope: InstallScope::Global }
+            });
+            let answers = host(&rt).sidecar_answers();
+            for key in &keys {
+                let load = SidecarInbound::HostCodeBegin(load_request(&desk, key));
+                let admitted = answers.answer(&engine(), &load);
+                assert!(matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))));
+            }
+            let (ledger, at) = (desk.ledger(), desk.clock.now_utc());
+            ledger.recover_incomplete_transactions(at).unwrap();
+            ledger.uninstall_package_tx(&keys[gone], at).unwrap();
+            answers.engine_broke(GENERATION, TripReason::SidecarUnexpectedExit);
+            let held = desk.ledger().load_quarantined_packages().unwrap();
+            let held: Vec<_> = held.into_iter().map(|row| row.package).collect();
+            assert_eq!(held, [keys[1 - gone].clone()], "{gone} is gone");
+        }
     }
 
     /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button
@@ -4398,7 +4870,7 @@ mod tests {
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
 
         // Asked for once more it is there as it was asked for.
-        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&everywhere(), ACCOUNT).unwrap();
+        let again = host(&rt).core.borrow().extensions.lock().request_from_chat(&everywhere(), ACCOUNT).unwrap();
         assert_eq!(again.wait(Duration::ZERO, || true), Some(true));
         settle(&mut rt);
         assert!(page(&rt).find("customization/request").is_none());
@@ -4482,7 +4954,7 @@ mod tests {
                 }
                 until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
                 // Its files do not come yet, so whoever holds it from now on came to wait for it.
-                let holds = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions_host().who_hold_the_install();
+                let holds = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions.lock().who_hold_the_install();
                 let before = holds(&rt);
                 match then {
                     Page(window) => press_install(&rt, window),
@@ -4532,7 +5004,7 @@ mod tests {
         let rt = start_offering(&desk, std::slice::from_ref(&offer));
         let (host, open) = (host(&rt), BTreeSet::from([rt.state.window()]));
         let core = host.core.borrow();
-        let mut packages = core.extensions_host();
+        let mut packages = core.extensions.lock();
         let mut begin = |account| {
             let by = (rt.state.window(), account);
             packages.request_install(by, &open, &offer.key().id, LedgerScope::Global).unwrap()
@@ -4634,7 +5106,7 @@ mod tests {
         let (wait_a, wait_b) = {
             let host = host(&rt);
             let core = host.core.borrow();
-            let mut packages = core.extensions_host();
+            let mut packages = core.extensions.lock();
             let wait_a = packages.request_from_chat(&req_a, account_a).unwrap();
             assert_eq!(
                 packages.confirm_request(&req_a.request_id, LedgerScope::Global, account_b).err(),
@@ -4661,7 +5133,7 @@ mod tests {
         let consent_wait_a = {
             let host = host(&rt);
             let core = host.core.borrow();
-            let mut packages = core.extensions_host();
+            let mut packages = core.extensions.lock();
             let step = packages.request_install((rt.state.window(), account_a), &open, &key.id, LedgerScope::Global);
             assert!(matches!(step, Ok(InstallStep::AwaitsConsent)));
             let digest = packages.view().consents[&rt.state.window()].definition.digest;
@@ -4729,7 +5201,7 @@ mod tests {
         {
             let host = host(&rt);
             let core = host.core.borrow();
-            let mut packages = core.extensions_host();
+            let mut packages = core.extensions.lock();
             packages.account_changed(account_a, None, None);
             assert_eq!(
                 packages.confirm_request(&req_a.request_id, LedgerScope::Global, account_a).err(),
@@ -4995,12 +5467,20 @@ mod tests {
                 press_only(&mut rt, &update);
             }
             until(&mut rt, "it is not asked for", |_| desk.web.times(&next.address()) > fetched);
+            let removed = {
+                let host = host(&rt);
+                let core = host.core.borrow();
+                let name = customization_binding::package_name(&core.extensions.view, &key.id, core.kernel.locale);
+                Said::done(Message::CustomizationRemoved, name)
+            };
             let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
             host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item)).unwrap();
             until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
             desk.web.stall(None);
             settle(&mut rt);
             assert_eq!(error(&rt), None, "the user removed it: nothing failed");
+            let said = host(&rt).core.borrow().windows.get(&rt.state.window()).unwrap().parts.extensions().notice();
+            assert_eq!(said, Some(removed), "nor was it updated");
             assert_eq!((state(&rt, &key), generation(&desk, &key)), (None, None), "by chat: {by_chat}");
             assert!(!desk.tree(&next.definition).exists(), "nor are its files left");
             if let Some(asking) = asking {
@@ -5022,6 +5502,27 @@ mod tests {
         }
     }
 
+    /// The page of what the catalog has becomes the page of what is installed, for the project it was installed for.
+    #[test]
+    fn a_package_installed_for_a_project_from_its_page_is_shown_as_it_is_installed_there() {
+        let desk = Desk::new("shown-for-a-project");
+        let offer = Offer::connector(false);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let host = host(&rt);
+        let window = rt.state.window();
+        let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
+        let shown = Shown::Offer { package: offer.key().id, part: None };
+        host.customization_action(window, CustomizationAction::Show(shown)).unwrap();
+        host.customization_action(window, CustomizationAction::ConfirmInstall(String::from("install_0001"))).unwrap();
+        settle(&mut rt);
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        let (project_id, ..) = host.core.borrow().chat_project(window).unwrap();
+        let here = ItemRef { id: offer.key().id, scope: InstallScope::Project { project_id } };
+        let shown = host.core.borrow().windows.get(&window).unwrap().parts.extensions().shown().clone();
+        assert_eq!(shown, Shown::Package(here));
+    }
+
     #[test]
     fn a_catalog_that_is_taken_back_offers_nothing_more_and_ends_what_is_on_its_way() {
         let desk = Desk::new("revoked");
@@ -5033,7 +5534,7 @@ mod tests {
             let host = host(&rt);
             let core = host.core.borrow();
             let (by, open) = ((window, ACCOUNT), BTreeSet::from([window]));
-            core.extensions_host().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
+            core.extensions.lock().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
         };
         let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
         let files = fetch.run().unwrap();
@@ -5044,7 +5545,7 @@ mod tests {
         assert_eq!(failure(&rt), Some(Message::CustomizationCatalogUntrusted.key()));
         assert_eq!(offered(&rt), Vec::<String>::new(), "nobody vouches for it any more");
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        let asked = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).err();
+        let asked = host(&rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT).err();
         assert_eq!(asked, Some(HubInstallRefusal::Unavailable), "nor in a chat");
         let late =
             host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.install_files(files, clock.now_utc()));
@@ -5055,6 +5556,42 @@ mod tests {
         refresh(&mut rt);
         install_first(&mut rt);
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+    }
+
+    /// Only the ledger says whether the publication which was kept is taken back. A start that cannot read it offers
+    /// nothing of it. Once the ledger is there again, what was not taken back is offered.
+    #[test]
+    fn what_was_taken_back_does_not_come_back_with_a_ledger_that_cannot_be_read() {
+        let offer = Offer::connector(false);
+        for (is_taken_back, offers) in [(true, 0), (false, 1)] {
+            let desk = Desk::new(if is_taken_back { "kept-unread" } else { "kept-read-later" });
+            let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+            if is_taken_back {
+                *desk.web.revoked.lock().unwrap() = vec![1, 2];
+                desk.web.publish(2, std::slice::from_ref(&offer));
+                refresh(&mut rt);
+                assert_eq!(offered(&rt), Vec::<String>::new());
+            }
+            drop(rt);
+
+            desk.web.files.lock().unwrap().clear();
+            let ledger = desk.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+            let aside = desk.root.join("ledger-before");
+            codepuppy_platform::own_files::place_folder(&ledger, &aside).unwrap();
+            write_durable(&ledger.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+            let mut rt = desk.start();
+            let catalog = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions.view.catalog.len();
+            let unread = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
+
+            codepuppy_platform::own_files::remove_folder(&ledger).unwrap();
+            codepuppy_platform::own_files::place_folder(&aside, &ledger).unwrap();
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::ReadAgain).unwrap();
+            settle(&mut rt);
+            let read = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
+            assert_eq!((unread, read), ((true, 0), (false, offers)), "taken back: {is_taken_back}");
+            press(&mut rt, "app/customize-packages");
+            assert_eq!(offered(&rt).len(), offers);
+        }
     }
 
     #[test]
@@ -5068,7 +5605,7 @@ mod tests {
             let host = host(&rt);
             let core = host.core.borrow();
             let (by, open) = ((window, ACCOUNT), BTreeSet::from([window]));
-            core.extensions_host().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
+            core.extensions.lock().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
         };
         let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
         let files = fetch.run().unwrap();
@@ -5085,6 +5622,175 @@ mod tests {
         );
     }
 
+    /// While the list the engines read cannot be written, as on a full disk, a change is in the ledger alone.
+    fn hold_the_list(desk: &Desk) -> PathBuf {
+        let list = desk.compose().runtime_snapshot.path().to_path_buf();
+        codepuppy_platform::own_files::place_folder(&list, &desk.root.join("list-before")).ok();
+        write_durable(&list.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        list
+    }
+
+    #[test]
+    fn nobody_is_told_that_a_package_is_there_which_no_engine_knows_of() {
+        let desk = Desk::new("list-unwritten");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        for by_chat in [false, true] {
+            let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+            let list = hold_the_list(&desk);
+            install_first(&mut rt);
+            assert_eq!(error(&rt), Some(CustomizationError::SnapshotUnpublished.into()));
+            assert_eq!(generation(&desk, &key), Some(1), "its rows are there");
+
+            // Asked for again while that is so, it is not there either.
+            let ask = |rt: &Runtime<WindowShell>| {
+                let asked = host(rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT);
+                asked.map(|asked| asked.wait(Duration::ZERO, || true))
+            };
+            assert_eq!(ask(&rt), Err(HubInstallRefusal::Unavailable));
+
+            codepuppy_platform::own_files::remove_folder(&list).unwrap();
+            if by_chat {
+                assert_eq!(ask(&rt), Ok(Some(true)));
+            } else {
+                host(&rt).customization_action(rt.state.window(), CustomizationAction::Install(item.clone())).unwrap();
+                settle(&mut rt);
+            }
+            assert!(desk.published_package(&key).is_some(), "by chat: {by_chat}");
+            drop(rt);
+            // Nothing is left for the next start to make up for.
+            let mut rt = desk.start();
+            assert_eq!(host(&rt).ledger_recovery(), LedgerRecovery::default());
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item.clone())).unwrap();
+            settle(&mut rt);
+        }
+    }
+
+    /// The engines of this run read what this run wrote. As long as it could write nothing, nobody is told that
+    /// something is there which the run before had installed.
+    #[test]
+    fn a_start_that_could_not_write_the_list_owes_it_to_whoever_asks() {
+        let desk = Desk::new("list-unwritten-at-start");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        install_first(&mut rt);
+        assert!(error(&rt).is_none() && desk.published_package(&key).is_some());
+        drop(rt);
+
+        let list = hold_the_list(&desk);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        let ask = || {
+            let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+            let asked = host(&rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT);
+            asked.map(|asked| asked.wait(Duration::ZERO, || true))
+        };
+        let unwritten = ask();
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+        assert_eq!((unwritten, ask()), (Err(HubInstallRefusal::Unavailable), Ok(Some(true))));
+        assert!(desk.published_package(&key).is_some());
+    }
+
+    /// What is still owed for one package says nothing about another, which the engines know as it was asked for. It
+    /// stays owed.
+    #[test]
+    fn a_package_is_there_whatever_is_owed_for_another() {
+        let desk = Desk::new("owed-for-another");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        install_first(&mut rt);
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        let other = PackageKey {
+            id: PackageId::new(notes_plugin().definition["id"].as_str().unwrap()).unwrap(),
+            ..key.clone()
+        };
+        let item = |key: &PackageKey| ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let act = |rt: &mut Runtime<WindowShell>, action| {
+            let window = rt.state.window();
+            host(rt).record_intent_result(window, host(rt).customization_action(window, action));
+            settle(rt);
+            error(rt)
+        };
+        let list = hold_the_list(&desk);
+        let off = act(&mut rt, CustomizationAction::ToggleEnabled { item: item(&other), enabled: false });
+        assert_eq!(off, Some(CustomizationError::SnapshotUnpublished.into()));
+
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let asked = host(&rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT);
+        let by_chat = asked.map(|asked| asked.wait(Duration::ZERO, || true));
+        let on_page = act(&mut rt, CustomizationAction::Install(item(&key)));
+        assert_eq!((by_chat, on_page), (Ok(Some(true)), None));
+
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+        assert_eq!(act(&mut rt, CustomizationAction::Install(item(&key))), None);
+        let entries = desk.published_package(&other).unwrap()["entries"].as_array().unwrap().clone();
+        assert!(entries.iter().all(|entry| entry["enabled"] == json!(false)), "it is published with that: {entries:?}");
+    }
+
+    /// Two windows may import the same entry of another tool. The later one hears that it is there, also while a
+    /// change of another package could not be published.
+    #[test]
+    fn an_entry_that_was_imported_already_is_there_whatever_is_owed_for_another() {
+        let fx = ForeignFixture::new("owed-for-another");
+        let desk = Desk::new("foreign-owed-for-another");
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelp cleanly.\n");
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        let (hosted, window) = (host(&rt), rt.state.window());
+        let batch = hosted.core.borrow_mut().own::<ExtensionsScope>().window(window).unwrap().foreign.take_batch();
+        let item = batch.unwrap().0;
+        let import = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.install_foreign(&item, clock.now_utc());
+        assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(true));
+
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        let id = PackageId::new(notes_plugin().definition["id"].as_str().unwrap()).unwrap();
+        let other = PackageKey { id, scope: InstallScope::Global };
+        let list = hold_the_list(&desk);
+        let off = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.set_enabled(&other, false, clock.now_utc());
+        let off = hosted.core.borrow_mut().extensions_inline(off);
+        assert_eq!(off, Err(CustomizationError::SnapshotUnpublished));
+        assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(false));
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+    }
+
+    #[test]
+    fn what_a_later_change_published_already_fails_no_import_after_it() {
+        let fx = ForeignFixture::new("owed-and-made-up-for");
+        let desk = Desk::new("foreign-owed-and-made-up-for");
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelp cleanly.\n");
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        let list = hold_the_list(&desk);
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, Some(PageDialog::Import), "its list could not be written");
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+
+        // The user switches it off meanwhile, which publishes both.
+        let key = desk.ledger().installed_packages().unwrap()[0].key.clone();
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host(&rt).customization_action(rt.state.window(), off).unwrap();
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Disabled)));
+
+        fx.put(&fx.home.join(".claude/agents/later.md"), b"---\nname: later\n---\nHelp later.\n");
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshForeign).unwrap();
+        settle(&mut rt);
+        let at = props_of(&rt).foreign.rows.iter().position(|row| row.name == "later").unwrap();
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ToggleForeign(at)).unwrap();
+        settle(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None, "{:?}", props_of(&rt).foreign.rows);
+        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 2);
+    }
+
     /// The engine gives up on an answer long before a user has to have decided.
     #[test]
     fn an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone() {
@@ -5096,11 +5802,11 @@ mod tests {
         press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
+        let first = host(&rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT).unwrap();
         assert_eq!(first.wait(Duration::ZERO, || true), None, "not decided is not declined");
         // Asked again meanwhile: it is the same question.
-        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
-        host(&rt).core.borrow().extensions_host().decline_request("install_0001");
+        let again = host(&rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT).unwrap();
+        host(&rt).core.borrow().extensions.lock().decline_request("install_0001");
         assert_eq!((first.wait(PATIENCE, || true), again.wait(PATIENCE, || true)), (Some(false), Some(false)));
 
         let asking = ask_to_install(&mut rt, request);
@@ -5267,7 +5973,8 @@ mod tests {
         let after_restart: Vec<String> = host(&rt)
             .core
             .borrow()
-            .extensions_host()
+            .extensions
+            .lock()
             .package_credentials()
             .held()
             .into_iter()
@@ -5889,7 +6596,8 @@ mod tests {
         let after_restart: Vec<String> = host(&rt)
             .core
             .borrow()
-            .extensions_host()
+            .extensions
+            .lock()
             .package_credentials()
             .held()
             .into_iter()
@@ -5931,7 +6639,8 @@ mod tests {
             host(&rt)
                 .core
                 .borrow()
-                .extensions_host()
+                .extensions
+                .lock()
                 .package_credentials()
                 .held()
                 .into_iter()
@@ -5960,7 +6669,8 @@ mod tests {
         let delivered: Vec<String> = host(&rt)
             .core
             .borrow()
-            .extensions_host()
+            .extensions
+            .lock()
             .package_credentials()
             .held()
             .into_iter()
@@ -6038,7 +6748,8 @@ mod tests {
             let mut vals: Vec<String> = host(rt)
                 .core
                 .borrow()
-                .extensions_host()
+                .extensions
+                .lock()
                 .package_credentials()
                 .held()
                 .into_iter()
@@ -6117,7 +6828,7 @@ mod tests {
         host(&rt).customization_action(window, CustomizationAction::SaveOptions(item.clone())).unwrap();
         settle(&mut rt);
         assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
-        let delivered = host(&rt).core.borrow().extensions_host().package_credentials().held();
+        let delivered = host(&rt).core.borrow().extensions.lock().package_credentials().held();
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].value.expose_secret(), &exact_max);
         drop(rt);
@@ -6126,7 +6837,7 @@ mod tests {
         let mut rt = desk.start();
         press(&mut rt, "app/customize-connectors");
         assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
-        let after_restart = host(&rt).core.borrow().extensions_host().package_credentials().held();
+        let after_restart = host(&rt).core.borrow().extensions.lock().package_credentials().held();
         assert_eq!(after_restart.len(), 1);
         assert_eq!(after_restart[0].value.expose_secret(), &exact_max);
 
@@ -6141,7 +6852,7 @@ mod tests {
         assert_eq!(crate::bindings::status::window_error(&saved_err), Message::SettingsErrorInvalidInput);
         host(&rt).present(window, Env::new(false, 2.0), 960.0);
         assert_eq!(failure(&rt), Some(Message::SettingsErrorInvalidInput.key()));
-        let kept = host(&rt).core.borrow().extensions_host().package_credentials().held();
+        let kept = host(&rt).core.borrow().extensions.lock().package_credentials().held();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].value.expose_secret(), &exact_max);
     }
@@ -6220,7 +6931,7 @@ mod tests {
             1,
             "one startup reload must fetch the master key once across all 4 secrets"
         );
-        let held_count = host(&rt).core.borrow().extensions_host().package_credentials().held().len();
+        let held_count = host(&rt).core.borrow().extensions.lock().package_credentials().held().len();
         assert_eq!(held_count, 4);
 
         // Switching the disabled package ON must fetch the master key ONCE for its 2 secrets AND
@@ -6248,7 +6959,7 @@ mod tests {
         assert_eq!(desk.keys.reset_loads(), 1, "enabling a package with 2 secrets fetches the master key once");
         assert!(saw_unlocked.load(Ordering::SeqCst), "key store was not consulted");
         assert!(!saw_locked.load(Ordering::SeqCst), "ExtensionsHost mutex was held while reading the master key");
-        assert_eq!(host(&rt).core.borrow().extensions_host().package_credentials().held().len(), 6);
+        assert_eq!(host(&rt).core.borrow().extensions.lock().package_credentials().held().len(), 6);
     }
 
     // ── U-37 foreign import (Claude Code & Codex) ────────────────────────────────────────────────
@@ -6559,7 +7270,8 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
             host(rt)
                 .core
                 .borrow()
-                .extensions_host()
+                .extensions
+                .lock()
                 .package_credentials()
                 .held()
                 .into_iter()
@@ -6696,7 +7408,8 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let held: Vec<String> = host(&rt)
             .core
             .borrow()
-            .extensions_host()
+            .extensions
+            .lock()
             .package_credentials()
             .held()
             .into_iter()
@@ -7006,7 +7719,8 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let held: Vec<String> = host(&rt)
             .core
             .borrow()
-            .extensions_host()
+            .extensions
+            .lock()
             .package_credentials()
             .held()
             .into_iter()
@@ -7070,7 +7784,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         // Clear all credentials (simulates ClearLevel::Credentials).
         host(&rt).core.borrow_mut().extensions_inline(|ext, clock| ext.forget_credentials(clock.now_utc())).unwrap();
         settle(&mut rt);
-        assert!(host(&rt).core.borrow().extensions_host().package_credentials().held().is_empty());
+        assert!(host(&rt).core.borrow().extensions.lock().package_credentials().held().is_empty());
 
         // Re-opening Import MUST offer `vault` as selectable so the user can re-import its secret.
         open_foreign_import(&mut rt);
@@ -7082,7 +7796,8 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let held: Vec<String> = host(&rt)
             .core
             .borrow()
-            .extensions_host()
+            .extensions
+            .lock()
             .package_credentials()
             .held()
             .into_iter()
@@ -7481,7 +8196,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
             .unwrap()
             .iter()
             .find(|p| p["entries"][0]["hostName"] == "scoped_a")
-            .expect("flush_unpublished must publish scoped_a");
+            .expect("what comes next must publish scoped_a");
         assert_eq!(
             pkg_a["options"][FOREIGN_TOOL_FILTER_OPTION],
             json!("{\"disabled_tools\":[\"delete\"]}"),

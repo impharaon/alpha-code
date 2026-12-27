@@ -479,14 +479,19 @@ pub fn decide_foreign_install(
         consent: InstallConsent::Definition,
         withdrawn: false,
         removed_since,
-        held: already_there
-            .then_some(HeldPackage { digest: content_fingerprint, consent: McpSkillConsentState::NotRequired }),
+        held: already_there.then_some(HeldPackage {
+            digest: content_fingerprint,
+            consent: McpSkillConsentState::NotRequired,
+            // Only what is published has a fingerprint.
+            is_published: true,
+        }),
     }) {
         InstallDecision::IsThere => ForeignInstallDecision::AlreadyCommitted,
         InstallDecision::Removed => ForeignInstallDecision::RemovedSinceAsked,
-        InstallDecision::Goes | InstallDecision::Withdrawn | InstallDecision::AsksUser => {
-            ForeignInstallDecision::Commit
-        }
+        InstallDecision::Goes
+        | InstallDecision::Unpublished
+        | InstallDecision::Withdrawn
+        | InstallDecision::AsksUser => ForeignInstallDecision::Commit,
     }
 }
 

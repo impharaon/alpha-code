@@ -7,6 +7,7 @@
 use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 
+use crate::key::PackageKey;
 use crate::supervisor::{BeginAttempt, HostCodeSupervisor, QuarantineState, SupervisorEvent, TripReason};
 
 /// State of an incomplete transaction row discovered by ledger recovery.
@@ -37,12 +38,13 @@ pub const fn decide_left_over_tx(state: IncompleteTxState) -> LeftOverAction {
     }
 }
 
-/// One persisted quarantine row found on startup, independent of storage record types.
+/// A package the ledger holds back, as it is read back after a restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredQuarantine {
-    pub package_id: PackageId,
+    pub package: PackageKey,
     pub reason: TripReason,
     pub tripped_at: UtcTimestamp,
+    /// Crashes counted on its host plugin components so far.
     pub crash_count: u32,
 }
 
@@ -50,7 +52,7 @@ pub struct StoredQuarantine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryDisposition {
     /// Quarantines to restore on the supervisor before publishing the recovered snapshot.
-    pub restore_quarantines: Vec<(PackageId, QuarantineState)>,
+    pub restore_quarantines: Vec<(PackageKey, QuarantineState)>,
     /// Host-code load attempts left under way by the prior process: fail & quarantine via supervisor.
     pub tell_left_under_way: Vec<BeginAttempt>,
     /// Whether startup must publish the recovered runtime snapshot before settling pending commits.
@@ -70,7 +72,7 @@ pub fn plan_startup_recovery(
         .into_iter()
         .map(|item| {
             (
-                item.package_id,
+                item.package,
                 QuarantineState::Tripped {
                     reason: item.reason,
                     tripped_at: item.tripped_at,
@@ -173,6 +175,10 @@ mod tests {
 
     const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
 
+    fn everywhere(id: &str) -> PackageKey {
+        PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global }
+    }
+
     #[test]
     fn incomplete_tx_decisions_separate_undo_from_finish_and_sweep() {
         assert_eq!(decide_left_over_tx(IncompleteTxState::Prepared), LeftOverAction::Undo);
@@ -192,18 +198,18 @@ mod tests {
 
     #[test]
     fn non_startup_recovery_defers_quarantine_restore_and_snapshot_publish() {
-        let pkg = PackageId::new("acme:plugin").unwrap();
+        let pkg = everywhere("acme:plugin");
         let disposition = plan_startup_recovery(
             false,
             vec![StoredQuarantine {
-                package_id: pkg.clone(),
+                package: pkg.clone(),
                 reason: TripReason::ImportCrash,
                 tripped_at: AT,
                 crash_count: 1,
             }],
             vec![BeginAttempt {
                 attempt_id: HostCodeAttemptId::new("hca-1").unwrap(),
-                package_id: pkg,
+                package: pkg,
                 generation: EngineGeneration::new(2),
                 started_at: AT,
             }],
@@ -213,18 +219,18 @@ mod tests {
 
     #[test]
     fn startup_recovery_restores_quarantines_publishes_and_quarantines_left_over_attempts() {
-        let quarantined_pkg = PackageId::new("acme:tripped").unwrap();
-        let left_pkg = PackageId::new("acme:left").unwrap();
+        let quarantined_pkg = everywhere("acme:tripped");
+        let left_pkg = everywhere("acme:left");
         let attempt = BeginAttempt {
             attempt_id: HostCodeAttemptId::new("hca-left").unwrap(),
-            package_id: left_pkg.clone(),
+            package: left_pkg.clone(),
             generation: EngineGeneration::new(3),
             started_at: AT,
         };
         let disposition = plan_startup_recovery(
             true,
             vec![StoredQuarantine {
-                package_id: quarantined_pkg.clone(),
+                package: quarantined_pkg.clone(),
                 reason: TripReason::RepeatedCrashThreshold,
                 tripped_at: AT,
                 crash_count: 2,

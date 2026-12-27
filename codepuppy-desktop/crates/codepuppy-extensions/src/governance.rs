@@ -182,6 +182,8 @@ pub struct HeldPackage {
     /// The definition it is installed as.
     pub digest: Sha256Digest,
     pub consent: McpSkillConsentState,
+    /// Whether the engines go by it as it is now.
+    pub is_published: bool,
 }
 
 /// The facts an install is decided by, when it is asked for and once more when it is committed.
@@ -205,6 +207,8 @@ pub enum InstallDecision {
     /// It is installed as it is asked for. Nothing changes: neither a switch the user turned nor a trip of
     /// its code is undone by asking for it again.
     IsThere,
+    /// It is installed as it is asked for, but no engine could be told so far: nobody hears that it is there.
+    Unpublished,
     /// The user wants it gone.
     Removed,
     /// The user is shown it first.
@@ -223,8 +227,8 @@ pub fn decide_install(inputs: &InstallInputs) -> InstallDecision {
     };
     if inputs.withdrawn {
         InstallDecision::Withdrawn
-    } else if held.is_some_and(|held| held.consent != McpSkillConsentState::Pending) {
-        InstallDecision::IsThere
+    } else if let Some(held) = held.filter(|held| held.consent != McpSkillConsentState::Pending) {
+        if held.is_published { InstallDecision::IsThere } else { InstallDecision::Unpublished }
     } else if inputs.removed_since {
         InstallDecision::Removed
     } else if agreed {

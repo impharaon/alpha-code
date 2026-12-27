@@ -15,12 +15,14 @@ use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, HostCodeA
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_extensions::recovery::StoredQuarantine;
+use codepuppy_extensions::supervisor::{Trip, TripReason};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::packages_db::{
-    ComponentRecord, DesiredState, GrantRecord, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind,
-    LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord, QuarantinedPackage,
+    ComponentRecord, DesiredState, GrantRecord, LedgerComponentKind, LedgerScope, Materialization, PackageInstall,
+    PackageKey, ProjectTrustRecord,
 };
 use crate::test_support::{Counting, Root, published_script, repo, root};
 use crate::{EntryKey, ExtensionRuntimeSnapshotStore, PackagesDb, RuntimeSnapshotInputs, TxOp};
@@ -370,34 +372,31 @@ fn a_quarantine_survives_restart_and_keeps_the_host_plugin_out_of_the_live_set()
     assert!(plugin_live(&ledger.db.runtime_snapshot(&inputs(&plugin_data, &none)).unwrap()));
     assert_eq!(ledger.db.load_quarantined_packages(), Ok(Vec::new()));
 
-    // A package without host code cannot be quarantined; an unknown package is not installed.
+    // There is nothing to hold back of a package without host code, nor of one that is gone.
     let video_key = key(&seed_manifest("package:video"), &LedgerScope::Global);
-    let quarantine = |package: PackageKey| HostCodeQuarantine {
+    let gone = PackageKey { id: PackageId::new("acme:gone").unwrap(), ..video_key.clone() };
+    let trip = |package: PackageKey| Trip {
         package,
-        reason: HostCodeTripReason::EngineExit,
+        reason: TripReason::RepeatedCrashThreshold,
         attempts: vec![HostCodeAttemptId::new("attempt-1").unwrap()],
         at: AT,
     };
-    assert_eq!(
-        ledger.db.record_host_code_quarantine_tx(&quarantine(video_key)).unwrap_err(),
-        crate::PackagesDbError::InvalidInput
-    );
-    let committed = ledger.db.record_host_code_quarantine_tx(&quarantine(host_key.clone())).unwrap();
+    for package in [video_key, gone] {
+        assert!(matches!(ledger.db.record_host_code_quarantine_tx(&trip(package)), Ok(None)));
+    }
+    let committed = ledger.db.record_host_code_quarantine_tx(&trip(host_key.clone())).unwrap().unwrap();
     assert!(committed.after_commit().runtime_snapshot, "the engine must stop loading it");
     ledger.db.finish(committed, AT).unwrap();
     // A second report does not move the first trip.
-    let later = HostCodeQuarantine {
-        at: UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 60_000),
-        ..quarantine(host_key.clone())
-    };
-    ledger.db.finish(ledger.db.record_host_code_quarantine_tx(&later).unwrap(), AT).unwrap();
+    let later = Trip { at: UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 60_000), ..trip(host_key.clone()) };
+    ledger.db.finish(ledger.db.record_host_code_quarantine_tx(&later).unwrap().unwrap(), AT).unwrap();
 
     // After a restart the same quarantine is read back and the snapshot keeps it out of the live set.
     let reopened = PackagesDb::open(&ledger.layout, ledger.hardening.clone()).unwrap();
     reopened.recover_incomplete_transactions(AT).unwrap();
-    let expected = QuarantinedPackage {
+    let expected = StoredQuarantine {
         package: host_key.clone(),
-        reason: HostCodeTripReason::EngineExit,
+        reason: TripReason::SidecarUnexpectedExit,
         tripped_at: AT,
         crash_count: 1,
     };

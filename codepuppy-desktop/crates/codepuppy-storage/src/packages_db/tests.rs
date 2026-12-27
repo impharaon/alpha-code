@@ -739,7 +739,7 @@ fn trust_consents_connections_and_attempts_round_trip() {
     let ProjectScope { project, path } = project_scope();
     let trust = ProjectTrustRecord {
         project: project.clone(),
-        path: path.clone(),
+        path,
         decision: TrustDecision::Trusted,
         prompt_version: 2,
         decided_at: AT,
@@ -786,33 +786,7 @@ fn trust_consents_connections_and_attempts_round_trip() {
     assert_eq!(db.connections().unwrap(), vec![docker, unbound]);
 
     installed(&db, "pkg.host", &LedgerScope::Global);
-    let mut attempt = HostCodeAttemptRecord {
-        attempt: HostCodeAttemptId::new("attempt-1").unwrap(),
-        package: key("pkg.host", &LedgerScope::Global),
-        entry_id: String::from("plugin-entry"),
-        directory: path,
-        generation: EngineGeneration::new(4),
-        runtime: ContentDigest::new(digest(5)),
-        started_at: AT,
-        phase: HostCodePhase::Importing,
-    };
-    // Only what is still importing or not healthy yet is under way.
-    for (phase, is_under_way) in [
-        (HostCodePhase::Importing, true),
-        (HostCodePhase::Active, true),
-        (HostCodePhase::Healthy, false),
-        (HostCodePhase::PlannedStop, false),
-        (HostCodePhase::Failed, false),
-    ] {
-        attempt.phase = phase;
-        db.record_host_code_attempt_tx(&attempt).unwrap();
-        let under_way = if is_under_way { vec![attempt.clone()] } else { Vec::new() };
-        assert_eq!(db.host_code_attempts_under_way(), Ok(under_way));
-    }
-    let phase: String = db.with_connection(|connection| {
-        connection.query_row("SELECT phase FROM host_code_attempts", [], |row| row.get(0)).unwrap()
-    });
-    assert_eq!(phase, "failed");
+    db.record_host_code_attempt_tx(&load_of("pkg.host", "attempt-1", HostCodePhase::Importing)).unwrap();
     let row_only: i64 = db.with_connection(|connection| {
         connection
             .query_row(
@@ -823,6 +797,75 @@ fn trust_consents_connections_and_attempts_round_trip() {
             .unwrap()
     });
     assert_eq!(row_only, 0, "row-only changes owe no projection and are journaled done");
+}
+
+#[test]
+fn every_reason_the_schema_knows_is_read_back_as_it_was_kept() {
+    let reasons = PUBLISHED_SCHEMA.lines().find(|line| line.contains("trip_reason IN")).unwrap();
+    let reasons: Vec<&str> = reasons.split('\'').skip(1).step_by(2).collect();
+    assert_eq!(reasons.len(), 6);
+    for reason in reasons {
+        assert_eq!(trip_from_column(reason).map(trip_column), Some(reason));
+    }
+}
+
+fn load_of(package: &str, id: &str, phase: HostCodePhase) -> HostCodeAttemptRecord {
+    HostCodeAttemptRecord {
+        attempt: HostCodeAttemptId::new(id).unwrap(),
+        package: key(package, &LedgerScope::Global),
+        entry_id: String::from("plugin-entry"),
+        directory: project_scope().path,
+        generation: EngineGeneration::new(4),
+        runtime: ContentDigest::new(digest(5)),
+        started_at: AT,
+        phase,
+    }
+}
+
+/// How the code of a package goes in an engine is told of the version that engine loaded.
+#[test]
+fn a_load_ends_once_and_at_the_latest_with_the_version_it_is_of() {
+    let (_root, _layout, _hardening, db) = open("db-loads");
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    let begins = |id: &str| {
+        db.record_host_code_attempt_tx(&load_of("pkg.host", id, HostCodePhase::Importing)).unwrap();
+        HostCodeAttemptId::new(id).unwrap()
+    };
+    let goes_on = |load: &HostCodeAttemptId, phase| db.record_host_code_phase_tx(load, phase, AT);
+    let on_disk = |load: &HostCodeAttemptId| -> String {
+        let of_it = "SELECT phase FROM host_code_attempts WHERE attempt_id = ?1";
+        db.with_connection(|connection| connection.query_row(of_it, params![load.as_str()], |row| row.get(0)).unwrap())
+    };
+    for (id, end, ended) in
+        [("one", HostCodePhase::Failed, "failed"), ("two", HostCodePhase::PlannedStop, "planned-stop")]
+    {
+        // Only what is still importing or not healthy yet is under way.
+        let load = begins(id);
+        for (phase, under_way) in [
+            (HostCodePhase::Active, vec![load_of("pkg.host", id, HostCodePhase::Active)]),
+            (HostCodePhase::Healthy, Vec::new()),
+            (end, Vec::new()),
+            (HostCodePhase::Active, Vec::new()),
+        ] {
+            goes_on(&load, phase).unwrap();
+            assert_eq!(db.host_code_attempts_under_way(), Ok(under_way));
+        }
+        assert_eq!(on_disk(&load), ended);
+    }
+
+    // Another version is there while an engine still loads this one, which it goes on with.
+    let load = begins("three");
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    assert_eq!(db.host_code_attempts_under_way(), Ok(Vec::new()));
+    goes_on(&load, HostCodePhase::Active).unwrap();
+    assert_eq!((on_disk(&load).as_str(), db.host_code_attempts_under_way()), ("planned-stop", Ok(Vec::new())));
+
+    // The user removes the package and installs it again. The load was one of what is gone.
+    let load = begins("four");
+    db.uninstall_package_tx(&key("pkg.host", &LedgerScope::Global), AT).unwrap();
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    assert_eq!(goes_on(&load, HostCodePhase::Active), Err(PackagesDbError::NotInstalled));
+    assert_eq!(db.host_code_attempts_under_way(), Ok(Vec::new()));
 }
 
 struct ProjectScope {
@@ -1425,9 +1468,8 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
 
     let mut store = open_ledger_store();
     let recovered = store.recover(AT, true, 1).unwrap();
-    assert_eq!(recovered.pending.len(), 1);
-    store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
-    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(owed_by(&store), 1);
+    store.publish(&recovered.read.snapshot, AT).unwrap();
     assert_eq!(store.recovery().republished, 1);
     let db = store.existing().unwrap().unwrap();
     assert_eq!(tx_state(db, &tx_v2), "done");
@@ -1443,8 +1485,8 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
 
     let mut store = open_ledger_store();
     let recovered = store.recover(AT, true, 1).unwrap();
-    assert_eq!(recovered.pending.len(), 1);
-    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(owed_by(&store), 1);
+    store.publish(&recovered.read.snapshot, AT).unwrap();
     assert_eq!(store.recovery().republished, 1);
     let db = store.existing().unwrap().unwrap();
     assert!(!s1_path.exists() && !cfg_staging.exists());
@@ -1460,9 +1502,8 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
 
     let mut store = open_ledger_store();
     let recovered = store.recover(AT, true, 1).unwrap();
-    assert_eq!(recovered.pending.len(), 1);
-    store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
-    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(owed_by(&store), 1);
+    store.publish(&recovered.read.snapshot, AT).unwrap();
     assert_eq!(store.recovery().republished, 1);
     let db = store.existing().unwrap().unwrap();
     assert!(db.installed_packages().unwrap().is_empty());
@@ -1844,12 +1885,10 @@ fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text()
     let v1_tree = PackageTree { root: v1_root, files: &v1_files, programs: BTreeSet::new() };
     let mut store = open_store();
     let _ = store.recover(AT, true, 1).unwrap();
-    let committed_v1 =
-        store.existing().unwrap().unwrap().commit_package_files(&v1, &[v1_tree], None, |_| Ok(()), AT).unwrap();
+    store.existing().unwrap().unwrap().commit_package_files(&v1, &[v1_tree], None, |_| Ok(()), AT).unwrap();
     let read_v1 = store.read_committed(1).unwrap().unwrap();
-    let out_v1 = store.publish(committed_v1.proof(), &read_v1.snapshot).unwrap();
+    let out_v1 = store.publish(&read_v1.snapshot, AT).unwrap();
     assert!(out_v1.quarantined_packages.is_empty());
-    store.existing().unwrap().unwrap().finish(committed_v1, AT).unwrap();
     let projected_skill = PathBuf::from(&read_v1.snapshot.enabled_skill_dirs[0].dir).join("SKILL.md");
     assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v1\n");
 
@@ -1895,8 +1934,8 @@ fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text()
     fs::remove_file(&v2_source).unwrap();
     let mut store = open_store();
     let recovered = store.recover(AT, true, 1).unwrap();
-    assert_eq!(recovered.pending.len(), 1);
-    let out = store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
+    assert_eq!(owed_by(&store), 1);
+    let out = store.publish(&recovered.read.snapshot, AT).unwrap();
     assert!(out.snapshot.enabled_skill_dirs.is_empty(), "unreadable skill must not be in enabledSkillDirs");
     assert!(out.snapshot.packages[0].entries[0].tripped && !out.snapshot.packages[0].entries[0].live());
     assert!(!projected_skill.exists(), "stale v1 SKILL.md must be swept, never published as v2");
@@ -1911,20 +1950,19 @@ fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text()
             reason: MissingSkillReason::Missing,
         }]
     );
-    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
     assert_eq!(store.recovery().republished, 1);
     assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx_v2), "done");
 
     // 3b. Unreadable v2 skill path (directory instead of file): still excluded with typed NotAFile.
     fs::create_dir_all(&v2_source).unwrap();
-    let out = store.republish(&recovered.read.snapshot).unwrap();
+    let out = store.publish(&recovered.read.snapshot, AT).unwrap();
     assert!(out.snapshot.enabled_skill_dirs.is_empty());
     assert_eq!(out.unreadable_skills[0].reason, MissingSkillReason::Unreadable(StorageFailure::NotAFile));
 
     // 3c. Once v2 skill source is restored, the next publish brings v2 back cleanly and clears quarantine.
     fs::remove_dir_all(&v2_source).unwrap();
     fs::write(&v2_source, b"# greet v2\n").unwrap();
-    let out = store.republish(&recovered.read.snapshot).unwrap();
+    let out = store.publish(&recovered.read.snapshot, AT).unwrap();
     assert!(out.quarantined_packages.is_empty());
     assert!(out.unreadable_skills.is_empty());
     assert_eq!(out.snapshot.enabled_skill_dirs.len(), 1);
@@ -1999,11 +2037,9 @@ fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_ret
         let rel = format!("skills/{name}/SKILL.md");
         let files = BTreeMap::from([(rel.clone(), text.to_vec())]);
         let tree = PackageTree { root: root_dir.clone(), files: &files, programs: BTreeSet::new() };
-        let committed =
-            store.existing().unwrap().unwrap().commit_package_files(&pkg, &[tree], None, |_| Ok(()), AT).unwrap();
+        store.existing().unwrap().unwrap().commit_package_files(&pkg, &[tree], None, |_| Ok(()), AT).unwrap();
         let read = store.read_committed(1).unwrap().unwrap();
-        let outcome = store.publish(committed.proof(), &read.snapshot).unwrap();
-        store.existing().unwrap().unwrap().finish(committed, AT).unwrap();
+        let outcome = store.publish(&read.snapshot, AT).unwrap();
         (root_dir.join(rel), outcome)
     };
     let live_ids = || -> BTreeSet<String> {
@@ -2037,22 +2073,21 @@ fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_ret
 
     // 2. Switching B off succeeds while A is still broken: snapshot holds C alone, A stays named.
     let key_b = key("pkg.b", &LedgerScope::Global);
-    let committed_off = store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, false, AT).unwrap();
+    store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, false, AT).unwrap();
     let read = store.read_committed(1).unwrap().unwrap();
-    let out_off = store.publish(committed_off.proof(), &read.snapshot).unwrap();
-    store.existing().unwrap().unwrap().finish(committed_off, AT).unwrap();
+    let out_off = store.publish(&read.snapshot, AT).unwrap();
     assert_eq!(out_off.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
     assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.c")]));
 
-    // 3. Restart (finish_pending) while A is broken and B is being switched back on: finishes cleanly,
+    // 3. Restart while A is broken and B is being switched back on: finishes cleanly,
     // snapshot holds B + C, A stays excluded & named.
     let committed_on = store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, true, AT).unwrap();
     drop(committed_on);
     drop(store);
     let mut store = open_store();
     let recovered = store.recover(AT, true, 1).unwrap();
-    assert_eq!(recovered.pending.len(), 1);
-    let last = store.finish_pending(recovered.pending, &recovered.read.snapshot, AT).unwrap();
+    assert_eq!(owed_by(&store), 1);
+    let last = store.publish(&recovered.read.snapshot, AT).unwrap();
     assert_eq!(store.recovery().republished, 1);
     assert_eq!(last.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
     assert_eq!(store.quarantined_skills(), &[(a_id.clone(), InstallScope::Global)]);
@@ -2061,7 +2096,7 @@ fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_ret
     // 4. Putting A's skill file back: A comes back by itself at the next publish and clears quarantine.
     fs::write(&a_source, b"# alpha repaired\n").unwrap();
     let read = store.read_committed(1).unwrap().unwrap();
-    let out_back = store.republish(&read.snapshot).unwrap();
+    let out_back = store.publish(&read.snapshot, AT).unwrap();
     assert!(out_back.quarantined_packages.is_empty());
     assert!(store.quarantined_skills().is_empty());
     assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b"), String::from("pkg.c")]));
@@ -2070,16 +2105,79 @@ fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_ret
     // 5. Removing A while A's skill file is missing succeeds and leaves B + C clean with no quarantine.
     fs::remove_file(&a_source).unwrap();
     let read = store.read_committed(1).unwrap().unwrap();
-    let _ = store.republish(&read.snapshot).unwrap();
+    let _ = store.publish(&read.snapshot, AT).unwrap();
     assert_eq!(store.quarantined_skills(), &[(a_id, InstallScope::Global)]);
     let key_a = key("pkg.a", &LedgerScope::Global);
-    let committed_rm = store.existing().unwrap().unwrap().uninstall_package_tx(&key_a, AT).unwrap();
+    store.existing().unwrap().unwrap().uninstall_package_tx(&key_a, AT).unwrap();
     let read = store.read_committed(1).unwrap().unwrap();
-    let out_rm = store.publish(committed_rm.proof(), &read.snapshot).unwrap();
-    store.existing().unwrap().unwrap().finish(committed_rm, AT).unwrap();
+    let out_rm = store.publish(&read.snapshot, AT).unwrap();
     assert!(out_rm.quarantined_packages.is_empty());
     assert!(store.quarantined_skills().is_empty());
     assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+}
+
+/// How many changes `store` committed and has not published.
+fn owed_by(store: &PackagesLedgerStore) -> usize {
+    store.existing().unwrap().unwrap().owed().unwrap().len()
+}
+
+#[test]
+fn what_one_change_could_not_publish_the_next_one_does_whatever_it_changes() {
+    let (_root, layout, hardening, db) = open("db-owed-list");
+    drop(db);
+    let list = layout.path(LayoutKey::RuntimeSnapshot).to_path_buf();
+    let (layout_owned, hardening_owned) = (layout.clone(), hardening.clone());
+    let mut store = PackagesLedgerStore::open(
+        PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer()),
+        Box::new(move || PackagesDb::open_with_sealer(&layout_owned, hardening_owned.clone(), test_sealer())),
+        crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone()),
+        Some(layout.path(LayoutKey::Packages).to_path_buf()),
+    );
+    // The list cannot be written as the run begins. No change waits for that, and yet the engines read nothing of it.
+    fs::create_dir_all(list.join("held")).unwrap();
+    let found = store.recover(AT, true, 1).unwrap().read.snapshot;
+    assert_eq!(store.publish(&found, AT).err(), Some(PublishError::SnapshotUnpublished));
+    assert_eq!((store.owes(), owed_by(&store)), (Ok(true), 0));
+    let commit = |store: &PackagesLedgerStore, id: &str, manifest: u8| {
+        let db = store.existing().unwrap().unwrap();
+        let prepared = db.begin(TxOp::Install, AT).unwrap();
+        let definition = serde_json::json!({ "id": id, "provider": "acme", "name": id, "entries": [], "secrets": [] });
+        let of_it = install(id, LedgerScope::Global, manifest);
+        let package = PackageInstall { manifest_json: definition.to_string(), components: Vec::new(), ..of_it };
+        let committed = db.install_package_tx(&prepared, &package, AT).unwrap();
+        (committed.tx_id().clone(), prepared.staging_dir().to_path_buf())
+    };
+    let package = |store: &PackagesLedgerStore, id: &str| {
+        let read = store.read_committed(1).unwrap().unwrap();
+        read.snapshot.packages.iter().find(|package| package.package_id == id).unwrap().clone()
+    };
+
+    // A change is kept, and nobody hears that the engines have it.
+    let (first, staging) = commit(&store, "pkg.first", 10);
+    let read = store.read_committed(1).unwrap().unwrap();
+    assert_eq!(store.publish(&read.snapshot, AT).err(), Some(PublishError::SnapshotUnpublished));
+    assert_eq!((store.owes(), store.has_published(&package(&store, "pkg.first"))), (Ok(true), false));
+    assert!(staging.exists());
+
+    // Another change is published with it, once, and both are done.
+    fs::remove_dir_all(&list).unwrap();
+    let (second, _) = commit(&store, "pkg.second", 20);
+    assert_eq!(owed_by(&store), 2);
+    let read = store.read_committed(1).unwrap().unwrap();
+    store.publish(&read.snapshot, AT).unwrap();
+    assert_eq!((store.owes(), owed_by(&store)), (Ok(false), 0));
+    for (id, tx) in [("pkg.first", first), ("pkg.second", second)] {
+        assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx), "done", "{id}");
+        assert!(store.has_published(&package(&store, id)), "{id}");
+    }
+    assert!(!staging.exists(), "what the first left behind is cleared");
+    assert_eq!(store.recovery().republished, 0, "that counts what another run left");
+
+    // A package that changed since is not published as it is.
+    let db = store.existing().unwrap().unwrap();
+    db.save_package_config(&key("pkg.first", &LedgerScope::Global), &config(&[("tone", "1")], &[]), AT).unwrap();
+    assert_eq!((store.owes(), store.has_published(&package(&store, "pkg.first"))), (Ok(true), false));
+    assert!(store.has_published(&package(&store, "pkg.second")));
 }
 
 #[test]

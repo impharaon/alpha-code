@@ -115,7 +115,9 @@ impl DesktopHost {
             SidebarTarget::Channel(channel) => {
                 return self.customization_action(window, CustomizationAction::SelectChannel(channel));
             }
-            SidebarTarget::Package(package) => self.core.borrow_mut().open_package(window, package),
+            SidebarTarget::Package(package) => {
+                self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, package);
+            }
             SidebarTarget::RereadPackages => return self.core.borrow_mut().retry_extensions(),
             SidebarTarget::Automation(id) => self.core.borrow_mut().select_automation(window, Some(id)),
             SidebarTarget::NewAutomation => {

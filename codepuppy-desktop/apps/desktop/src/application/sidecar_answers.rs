@@ -759,7 +759,7 @@ impl HostCore {
         };
         SidecarAnswers {
             packages,
-            credentials: self.extensions_host().package_credentials(),
+            credentials: self.extensions.lock().package_credentials(),
             automations: Arc::downgrade(self.automation.shared()),
             cloud: Arc::clone(self.cloud.host()),
             writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
@@ -805,7 +805,7 @@ impl HostCore {
     /// [`Self::reread_ledgers`] on this thread, for lanes that take nothing any more. Off the frame only.
     pub(super) fn read_ledgers_here(&mut self) {
         if self.cloud.answered().extensions.swap(false, Ordering::SeqCst) {
-            self.read_extensions_here();
+            self.extensions.look_again();
         }
         if self.cloud.answered().automations.swap(false, Ordering::SeqCst) {
             self.read_automations_here();

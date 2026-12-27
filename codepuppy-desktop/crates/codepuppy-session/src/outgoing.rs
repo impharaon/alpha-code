@@ -206,7 +206,7 @@ impl EnginePresence {
                 Self::Gone
             }
             (true, _) => Self::Dormant,
-            (false, _) if has_direct_prompts && g == server_gen => Self::Running { fence_taken_back: false },
+            (false, _) if has_direct_prompts => Self::Running { fence_taken_back: false },
             (false, _) => Self::Gone,
         }
     }
@@ -883,7 +883,9 @@ impl SessionService {
             }
             OutgoingStep::Ask { id, engine, .. } => {
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
-                    if !rec.is_in_draft() || rec.wish == OutgoingWish::Drop {
+                    let keep_place =
+                        rec.from_restart || matches!(rec.place, OutgoingPlace::There { engine: old } if old != *engine);
+                    if (!rec.is_in_draft() || rec.wish == OutgoingWish::Drop) && !keep_place {
                         rec.place = OutgoingPlace::Leaving { engine: *engine, step: LeavingStep::Ask };
                     }
                     rec.active_step = Some(ActiveStep::Ask { engine: *engine });
@@ -1053,12 +1055,14 @@ impl SessionService {
                         timeline.dock_mut().apply(InboxEvent::Cancelled { id: item });
                     }
                 }
+                let was_there_on_gone =
+                    !rec.from_restart && matches!(rec.place, OutgoingPlace::There { engine: old } if old != engine);
                 let (wish, from_restart, already_in_draft) = (rec.wish, rec.from_restart, rec.is_in_draft());
                 match wish {
                     OutgoingWish::Drop => self.finish_outgoing_drop(id),
                     OutgoingWish::BackToDraft => self.finish_outgoing_return_to_draft(id),
                     OutgoingWish::None | OutgoingWish::Now => {
-                        if from_restart {
+                        if from_restart || was_there_on_gone {
                             self.finish_outgoing_return_to_draft(id);
                         } else if already_in_draft {
                             if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
@@ -1372,10 +1376,11 @@ impl SessionService {
 
         match outcome {
             SubmitOutcome::Admitted { session_id, .. } => {
-                let already_delivered = session_id
-                    .as_ref()
-                    .and_then(|ses| self.snapshot.timeline(ses))
-                    .is_some_and(|t| t.message(id).is_some());
+                let already_delivered = self.snapshot.commands.contains_key(id)
+                    || session_id
+                        .as_ref()
+                        .and_then(|ses| self.snapshot.timeline(ses))
+                        .is_some_and(|t| t.message(id).is_some());
                 let mut release_key = None;
                 if already_delivered {
                     release_key = self.snapshot.outgoing.remove(id).map(|rec| rec.key);

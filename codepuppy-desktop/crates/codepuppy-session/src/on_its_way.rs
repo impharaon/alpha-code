@@ -233,6 +233,7 @@ impl Snapshot {
             .iter()
             .filter(|(id, rec)| {
                 !rec.is_in_draft()
+                    && !matches!(rec.place, OutgoingPlace::There { .. })
                     && is_here(&rec.key, rec.submission.session_id.as_ref())
                     && !is_the_turn(rec)
                     && !is_reported(id)

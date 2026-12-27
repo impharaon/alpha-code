@@ -10,7 +10,8 @@ use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use codepuppy_models::{ChatChoice, SessionBinding};
 use codepuppy_session::outgoing::{
-    OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
+    OutgoingPlace, OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call,
+    submission_words,
 };
 use codepuppy_session::{
     EnginePresence, HeldBack, LiveEngine, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, SentCommand, StartedChat,
@@ -30,13 +31,14 @@ pub(super) struct HostSend {
     epoch: AccountEpoch,
     asked: ChatChoice,
     starting: Option<StartingEngine>,
+    held: Option<(EngineGeneration, EngineHold)>,
     is_answered: bool,
     save_rx: Option<Receiver<bool>>,
 }
 
 impl HostSend {
     const fn new(epoch: AccountEpoch, asked: ChatChoice) -> Self {
-        Self { epoch, asked, starting: None, is_answered: false, save_rx: None }
+        Self { epoch, asked, starting: None, held: None, is_answered: false, save_rx: None }
     }
 
     pub(super) const fn waits_for_engine(&self) -> bool {
@@ -92,7 +94,7 @@ fn send_job(
     .within(&[Scope::Account])
     .lost_untold()
     .if_lost(move |own, st, ef| own.prompt_ended(ctx, &id, PromptReceipt::unanswered(), st, ef))
-    .if_not_begun(move |own, _, _| own.session.outgoing_step_not_begun(&unsent, ctx.2))
+    .if_not_begun(move |own, _, _| own.session.prompt_not_sent(&unsent))
 }
 
 fn probe_job(p: Arc<dyn Ports>, r: &SubmissionRecord, w: Option<WindowId>, all: bool) -> Job<ConversationScope> {
@@ -351,12 +353,25 @@ impl HostCore {
         }
     }
 
-    fn adopt_held_engine(&mut self, lazy: Arc<LazyEngine>, held: HeldEngine, check_fence: bool) -> bool {
-        if check_fence && lazy.keeps_out_of_the_fence_of(held.ports().generation) {
+    fn adopt_held_engine(
+        &mut self,
+        id: &MessageId,
+        lazy: Arc<LazyEngine>,
+        held: HeldEngine,
+        check_fence: bool,
+    ) -> bool {
+        let g = held.ports().generation;
+        if check_fence && lazy.keeps_out_of_the_fence_of(g) {
             lazy.give_back(held);
             return false;
         }
-        drop(EngineHold::new(lazy, held));
+        let hold = EngineHold::new(lazy, held);
+        let keep = self.conversation.snapshot().outgoing.get(id).is_some_and(|r| r.place.is_here());
+        if let (true, Some(hs)) = (keep, self.conversation.host_sends.get_mut(id)) {
+            hs.held = Some((g, hold));
+        } else {
+            drop(hold);
+        }
         self.take_over_engine();
         true
     }
@@ -368,7 +383,7 @@ impl HostCore {
                 if let Some(hs) = self.conversation.host_sends.get_mut(id) {
                     (hs.starting, hs.is_answered) = (None, true);
                 }
-                self.adopt_held_engine(Arc::clone(lazy), held, true)
+                self.adopt_held_engine(id, Arc::clone(lazy), held, true)
             }
             EnginePoll::Failed(err) => {
                 self.fail_waiting_here(&err);
@@ -564,6 +579,11 @@ impl HostCore {
             }
             return false;
         }
+        let probing_gone_there = matches!(rec.place, OutgoingPlace::There { engine } if self.server.generation() > engine || self.server.engine().is_some_and(|e| e.stays_down()))
+            && rec.wish == OutgoingWish::None;
+        if probing_gone_there {
+            return false;
+        }
         let ans = self.conversation.host_sends.get(id).is_some_and(|h| h.is_answered);
         let Some(changed) = self.verify_outgoing_model(id, &rec, ans) else { return false };
         if changed {
@@ -578,7 +598,7 @@ impl HostCore {
         let d = EngineDemand::user(CONVERSATION_SEND);
         let demand = if rec.is_model_decided() { d } else { EngineDemand { subject: d.subject, ..DISCOVERY } };
         let Some((lazy, held)) = self.request_engine_for(id, &rec, demand) else { return false };
-        if !self.adopt_held_engine(lazy, held, rec.is_model_decided()) {
+        if !self.adopt_held_engine(id, lazy, held, rec.is_model_decided()) {
             return false;
         }
         if let Some(hs) = self.conversation.host_sends.get_mut(id) {
@@ -592,16 +612,28 @@ impl HostCore {
         self.conversation.ensure_host_send(id, &rec, self.account.epoch());
         let saved_rx = self.conversation.host_sends.get_mut(id).and_then(|hs| hs.save_rx.take());
         let asked_in = self.windows.contains_key(&rec.key.window).then_some(rec.key.window);
-        let call: SendCall = if self.server.engine().is_some() {
-            let Some((lazy, held)) = self.request_engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND)) else {
-                return;
+        let call: SendCall = if let Some(lazy) = self.server.engine().cloned() {
+            let kept = self
+                .conversation
+                .host_sends
+                .get_mut(id)
+                .and_then(|hs| hs.held.take())
+                .filter(|(g, _)| *g == target_gen && !lazy.keeps_out_of_the_fence_of(target_gen))
+                .map(|(_, h)| h);
+            let hold = if let Some(h) = kept {
+                h
+            } else {
+                let Some((lazy, held)) = self.request_engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND))
+                else {
+                    return;
+                };
+                if held.ports().generation != target_gen || lazy.keeps_out_of_the_fence_of(target_gen) {
+                    lazy.give_back(held);
+                    self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
+                    return;
+                }
+                EngineHold::new(lazy, held)
             };
-            if held.ports().generation != target_gen || lazy.keeps_out_of_the_fence_of(target_gen) {
-                lazy.give_back(held);
-                self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
-                return;
-            }
-            let hold = EngineHold::new(lazy, held);
             self.take_over_engine();
             if self.verify_outgoing_model(id, &rec, true).is_none() {
                 return;

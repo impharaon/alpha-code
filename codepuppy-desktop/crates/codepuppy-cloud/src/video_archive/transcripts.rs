@@ -17,6 +17,28 @@ use crate::tools::{CloudRequestPlanner, CloudToolCall, UploadConsentLedger};
 const TRANSCRIBE: &str = "Write down everything that is said in this video in the language it is said in, one \
                           sentence per line. Where nothing is said, describe what is shown.";
 
+/// Why there will be no transcript: the video is sent as it is.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NoTranscript {
+    #[error("the cloud makes no transcript of this file")]
+    NotMade,
+    #[error("the video was not to be uploaded")]
+    NotAllowed,
+    #[error("the video cannot be read any more")]
+    Unreadable,
+    #[error("the job ended without a transcript")]
+    Ended,
+    #[error("it is empty")]
+    Empty,
+    #[error("{0}")]
+    Refused(CloudFailure),
+    #[error("{0}")]
+    Failed(DomainError),
+    /// This computer did not get as far as asking the cloud, as it says.
+    #[error("{0}")]
+    NotAsked(String),
+}
+
 /// How far a transcript is, for whoever attached the video.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranscriptState {
@@ -26,8 +48,7 @@ pub enum TranscriptState {
         text: String,
         sentences: u32,
     },
-    /// Why there will be none: the video is sent as it is.
-    Failed(String),
+    Failed(NoTranscript),
 }
 
 /// What the cloud said of a transcript.
@@ -35,10 +56,13 @@ pub enum TranscriptState {
 pub enum TranscriptNews {
     /// The video was uploaded, and this job works on it.
     Started(CloudJobId),
-    Running(CloudJobId),
+    /// The job goes on. The cloud may want to hear nothing about it for a while.
+    Running {
+        job: CloudJobId,
+        not_before: Option<MonotonicInstant>,
+    },
     Ready(VideoTranscript),
-    /// Why there will be none.
-    Failed(String),
+    Failed(NoTranscript),
 }
 
 /// The next step of the transcript kept as `key`: the upload of its video, or the question how far its job is.
@@ -66,13 +90,13 @@ enum Step {
     Reading,
     /// The user is asked whether the file may be uploaded.
     Asked(CloudToolCall),
-    /// The upload the user agreed to, or a question about its job, which was heard of at `heard`.
-    Next { call: CloudToolCall, job: Option<CloudJobId>, heard: Option<MonotonicInstant>, is_under_way: bool },
+    /// The upload the user agreed to, or a question about its job once it is `not_before`.
+    Next { call: CloudToolCall, job: Option<CloudJobId>, not_before: Option<MonotonicInstant>, is_under_way: bool },
 }
 
 impl Step {
     const fn upload(call: CloudToolCall) -> Self {
-        Self::Next { call, job: None, heard: None, is_under_way: false }
+        Self::Next { call, job: None, not_before: None, is_under_way: false }
     }
 }
 
@@ -124,7 +148,7 @@ impl<K: Ord + Clone> Transcripts<K> {
     ) -> Option<TranscriptState> {
         let transcript = self.held.get_mut(key).filter(|held| matches!(held.step, Step::Reading))?;
         let Some(call) = call else {
-            return self.end(key, String::from("the cloud makes no transcript of this file"));
+            return self.end(key, NoTranscript::NotMade);
         };
         if let Some(known) = account.and_then(|account| jobs.answer_to(account, &call)) {
             self.held.remove(key);
@@ -145,7 +169,7 @@ impl<K: Ord + Clone> Transcripts<K> {
         let transcript = self.held.get_mut(key)?;
         let Step::Asked(call) = &transcript.step else { return None };
         if !may_upload {
-            return self.end(key, String::from("the video was not to be uploaded"));
+            return self.end(key, NoTranscript::NotAllowed);
         }
         transcript.step = Step::upload(call.clone());
         None
@@ -155,15 +179,15 @@ impl<K: Ord + Clone> Transcripts<K> {
     pub fn account_is(&mut self, epoch: AccountEpoch) -> Vec<(K, TranscriptState)> {
         self.jobs.retain(|_, made| made.epoch == epoch);
         let left = self.held.extract_if(.., |_, held| held.epoch != epoch);
-        left.map(|(key, _)| (key, TranscriptState::Failed(DomainError::StaleEpoch.to_string()))).collect()
+        left.map(|(key, _)| (key, TranscriptState::Failed(NoTranscript::Failed(DomainError::StaleEpoch)))).collect()
     }
 
     /// What is to be done by `now`: an upload the user agreed to at once, and a question about a job once that was
-    /// left alone for a while. Each stays due until it has [`Self::begun`].
+    /// left alone for a while, and for as long as the cloud wants. Each stays due until it has [`Self::begun`].
     pub fn due(&self, now: MonotonicInstant) -> Vec<TranscriptWork<K>> {
         let due = self.held.iter().filter_map(|(key, held)| match &held.step {
-            Step::Next { call, job, heard, is_under_way: false }
-                if heard.is_none_or(|heard| now.saturating_elapsed_since(heard) >= LOOK_SOON) =>
+            Step::Next { call, job, not_before, is_under_way: false }
+                if not_before.is_none_or(|not_before| not_before <= now) =>
             {
                 let (key, call, job) = (key.clone(), call.clone(), job.clone());
                 Some(TranscriptWork { key, number: held.number, epoch: held.epoch, url: held.url.clone(), call, job })
@@ -192,12 +216,16 @@ impl<K: Ord + Clone> Transcripts<K> {
             self.jobs.insert(job.clone(), Made { epoch: work.epoch, call: work.call.clone() });
         }
         let transcript = self.current(work)?;
+        let mut goes_on = |job: CloudJobId, not_before: Option<MonotonicInstant>| {
+            let soon = MonotonicInstant::from_nanos(now.nanos().saturating_add(LOOK_SOON));
+            let (call, own) = (work.call.clone(), Some(job.clone()));
+            let not_before = not_before.max(Some(soon));
+            transcript.step = Step::Next { call, job: own, not_before, is_under_way: false };
+            Some(TranscriptState::Making(job))
+        };
         let state = match news {
-            TranscriptNews::Started(job) | TranscriptNews::Running(job) => {
-                let (call, own) = (work.call.clone(), Some(job.clone()));
-                transcript.step = Step::Next { call, job: own, heard: Some(now), is_under_way: false };
-                return Some(TranscriptState::Making(job));
-            }
+            TranscriptNews::Started(job) => return goes_on(job, None),
+            TranscriptNews::Running { job, not_before } => return goes_on(job, not_before),
             TranscriptNews::Ready(transcript) => TranscriptState::of(transcript),
             TranscriptNews::Failed(why) => TranscriptState::Failed(why),
         };
@@ -239,7 +267,7 @@ impl<K: Ord + Clone> Transcripts<K> {
         self.held.get_mut(&work.key).filter(|held| held.number == work.number)
     }
 
-    fn end(&mut self, key: &K, why: String) -> Option<TranscriptState> {
+    fn end(&mut self, key: &K, why: NoTranscript) -> Option<TranscriptState> {
         self.held.remove(key).map(|_| TranscriptState::Failed(why))
     }
 }
@@ -249,7 +277,7 @@ impl TranscriptState {
     fn of(transcript: VideoTranscript) -> Self {
         let sentences = transcript.text.lines().filter(|line| !line.trim().is_empty()).count();
         match u32::try_from(sentences).unwrap_or(u32::MAX) {
-            0 => Self::Failed(String::from("it is empty")),
+            0 => Self::Failed(NoTranscript::Empty),
             sentences => Self::Ready { text: transcript.text, sentences },
         }
     }
@@ -272,15 +300,17 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> TranscriptNews {
-        let failed = |why: &dyn std::fmt::Display| TranscriptNews::Failed(why.to_string());
+        let failed = |why: DomainError| TranscriptNews::Failed(NoTranscript::Failed(why));
         let Some(job) = &work.job else {
-            let Some(clip) = clip else { return failed(&"the video cannot be read any more") };
+            let Some(clip) = clip else { return TranscriptNews::Failed(NoTranscript::Unreadable) };
             return match self.ask_video(&work.call, clip, planner, ctx) {
                 Ok(VideoAnswer::Transcript(transcript)) => TranscriptNews::Ready(transcript),
                 Ok(VideoAnswer::Running { job }) => TranscriptNews::Started(job),
-                Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => failed(&failure),
-                Ok(VideoAnswer::Open(_)) => failed(&DomainError::Unreachable),
-                Err(error) => failed(&error),
+                Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
+                    TranscriptNews::Failed(NoTranscript::Refused(failure))
+                }
+                Ok(VideoAnswer::Open(_)) => failed(DomainError::Unreachable),
+                Err(error) => failed(error),
             };
         };
         let account = ctx.account.current().id;
@@ -289,11 +319,11 @@ impl CloudJobService {
             return TranscriptNews::Ready(known);
         }
         match asked {
-            Ok(status) if status.phase.is_terminal() => failed(&"the job ended without a transcript"),
+            Ok(status) if status.phase.is_terminal() => TranscriptNews::Failed(NoTranscript::Ended),
             Ok(_) | Err(DomainError::Unreachable | DomainError::Refused(CloudFailure::RateLimited)) => {
-                TranscriptNews::Running(job.clone())
+                TranscriptNews::Running { job: job.clone(), not_before: self.waits_until(job) }
             }
-            Err(error) => failed(&error),
+            Err(error) => failed(error),
         }
     }
 }

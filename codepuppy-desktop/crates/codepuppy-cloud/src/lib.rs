@@ -65,10 +65,10 @@ pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
     ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
     LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
-    ModerationVerdict, PendingArchive, PendingArchiveState, SourceRange, SpendSource, TranscriptNews, TranscriptState,
-    TranscriptWork, Transcripts, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan,
-    VideoSource, VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange, daily_spend,
-    decode_ledger_page, spend_sources,
+    ModerationVerdict, NoTranscript, PendingArchive, PendingArchiveState, SourceRange, SpendSource, TranscriptNews,
+    TranscriptState, TranscriptWork, Transcripts, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure,
+    VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    daily_spend, decode_ledger_page, spend_sources,
 };
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};

@@ -18,9 +18,9 @@ use codepuppy_cloud::{
     ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure,
     CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest,
     DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, Hearer, ImageSaveFailure, JobNews,
-    JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, RenewTarget, SendObservation, TaskFollower,
-    TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
-    VideoStanding, VideoTranscript, caller_of,
+    JobStatus, ModerationRefresh, ModerationVerdict, NoTranscript, ReconcileFinding, RenewTarget, SendObservation,
+    TaskFollower, TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent, VideoAction, VideoAnswer,
+    VideoFailure, VideoStanding, VideoTranscript, caller_of,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
@@ -398,7 +398,7 @@ impl CloudDesk {
         let clip: Option<Arc<[u8]>> = clip.map(Into::into);
         let _uploads = Arc::clone(shelf).hold(clip.clone());
         self.run(|jobs, planner, ctx| Ok(jobs.work_on_transcript(work, clip.as_deref(), planner, ctx)))
-            .unwrap_or_else(|error| TranscriptNews::Failed(error.to_string()))
+            .unwrap_or_else(|error| TranscriptNews::Failed(NoTranscript::Failed(error)))
     }
 
     /// Offers the turns that wait in `cloud` to the archive ([`ArchiveQueue`]).
@@ -1202,7 +1202,7 @@ impl HostCore {
             Some(TranscriptState::Ready { text, sentences }) => {
                 TranscriptPrefetchState::Ready { transcript_summary: text, segment_count: sentences }
             }
-            Some(TranscriptState::Failed(reason)) => TranscriptPrefetchState::Failed { reason },
+            Some(TranscriptState::Failed(why)) => TranscriptPrefetchState::Failed { reason: why.to_string() },
         };
         self.transcript_progressed(key.clone(), state).ok();
     }
@@ -1222,7 +1222,10 @@ impl HostCore {
         for work in due {
             match self.cloud_desk() {
                 Ok(desk) => self.work_on_transcript(desk, work),
-                Err(error) => self.transcript_heard(&work, TranscriptNews::Failed(error.to_string())),
+                Err(error) => {
+                    let why = NoTranscript::NotAsked(error.to_string());
+                    self.transcript_heard(&work, TranscriptNews::Failed(why));
+                }
             }
         }
     }
@@ -1240,7 +1243,7 @@ impl HostCore {
             })
         };
         let ask = Job::on(LaneName::Cloud, ask).if_lost(move |_, _, effects| {
-            let news = TranscriptNews::Failed(HostError::Interrupted.to_string());
+            let news = TranscriptNews::Failed(NoTranscript::NotAsked(HostError::Interrupted.to_string()));
             effects.look_again(CloudEffect::TranscriptHeard { work: lost, news });
         });
         if self.submit(ask).is_ok() {
@@ -3028,6 +3031,15 @@ pub(super) mod tests {
             let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
             assert_eq!(asked, [DISPATCH, CANCEL_CLIP], "{uploading}");
             assert_eq!(host.core.borrow().cloud.host.read().unwrap().runs(), Vec::new(), "{uploading}");
+
+            // Attached again after that, it is a job of its own, which nobody stops.
+            let key = attach(&host, window, &folder, "a.mp4", CLIP);
+            settle(&host);
+            clock.advance_millis(1_000);
+            settle(&host);
+            let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
+            assert_eq!(asked, [DISPATCH, CANCEL_CLIP, DISPATCH], "{uploading}");
+            assert!(matches!(transcript(&host, &key), Some(TranscriptPrefetchState::Transcribing { .. })));
         }
     }
 

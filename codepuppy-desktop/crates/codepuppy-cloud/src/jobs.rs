@@ -441,6 +441,8 @@ pub(crate) struct Ledger {
     /// The jobs whose end was on record when the ledger was read.
     ended_earlier: BTreeSet<CloudJobId>,
     /// Earliest monotonic instant each chat session's archive may retry after a 429 `Retry-After`.
+    /// Until when the cloud wants to hear nothing about a job.
+    waits: BTreeMap<CloudJobId, MonotonicInstant>,
     pub(crate) archive_wait_until: BTreeMap<SessionId, (AccountEpoch, MonotonicInstant)>,
     /// In-flight operations keyed by `request_id` so concurrent frames/turns share one operation.
     pub(crate) inflight: BTreeMap<RequestId, Arc<OperationFlight>>,
@@ -1975,7 +1977,12 @@ impl CloudJobService {
         }
         let is_known_by_key = request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
         if !is_known_by_key {
-            let obs = ctx.transport.send_observed(request);
+            let send = || {
+                let said = ctx.transport.send_observed(request);
+                self.note_wait(request, said.retry_after_s, ctx);
+                said
+            };
+            let obs = send();
             let mut paid = prior_attempts;
             if obs.never_sent {
                 if is_billable {
@@ -2001,7 +2008,7 @@ impl CloudJobService {
                     }
                     return BudgetOutcome::Attempted(obs.answer);
                 }
-                let obs2 = ctx.transport.send_observed(request);
+                let obs2 = send();
                 if obs2.never_sent {
                     if is_billable {
                         self.set_attempts(request_id, prior_attempts);
@@ -2158,6 +2165,22 @@ impl CloudJobService {
                 }
             }
         }
+    }
+
+    /// The cloud answered a question about a job, and wants to hear nothing more about it for so many seconds.
+    fn note_wait(&self, request: &DirectCloudHttpRequest, seconds: Option<u64>, ctx: &CloudContext<'_>) {
+        let Some(job) = request.job() else { return };
+        let mut ledger = self.ledger();
+        ledger.waits.remove(job);
+        if let Some(seconds) = seconds {
+            let until = ctx.clock.monotonic().nanos().saturating_add(seconds.saturating_mul(1_000_000_000));
+            ledger.waits.insert(job.clone(), MonotonicInstant::from_nanos(until));
+        }
+    }
+
+    /// Until when the cloud wants to hear nothing about `job`, as far as it said so.
+    pub(crate) fn waits_until(&self, job: &CloudJobId) -> Option<MonotonicInstant> {
+        self.ledger().waits.get(job).copied()
     }
 
     fn persist_attempts_before_send(

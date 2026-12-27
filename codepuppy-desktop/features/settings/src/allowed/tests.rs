@@ -155,14 +155,21 @@ fn every_remove_button_lies_inside_578_with_a_long_folder_or_site_and_keeps_the_
         }],
         ..SitesView::default()
     };
+    let sizes = [
+        *codepuppy_ui::theme::FONT_SIZE_RANGE.start(),
+        codepuppy_ui::theme::DEFAULT_FONT_SIZE,
+        17,
+        23,
+        *codepuppy_ui::theme::FONT_SIZE_RANGE.end(),
+    ];
     for locale in Locale::ALL {
-        for font_size in [14, 17] {
+        for font_size in sizes {
             let node = codepuppy_ui::components::Stack::column("test/settings")
                 .gap(16)
                 .children(nodes![rules(&allowed_view), sites(&sites_view)])
                 .into();
             let window = TableWindow { node, locale, font_size, intents: Vec::new() };
-            let mut rt = Runtime::new(window, table_view, (578.0, 900.0), Env::new(false, 2.0));
+            let mut rt = Runtime::new(window, table_view, (578.0, 4800.0), Env::new(false, 2.0));
             rt.frame(1.0 / 60.0);
             rt.settle_all();
             rt.frame(0.0);
@@ -186,8 +193,10 @@ fn every_remove_button_lies_inside_578_with_a_long_folder_or_site_and_keeps_the_
                         bx >= table_x - 0.5 && bx + bw <= table_x + table_w + 0.5,
                         "{locale:?}@{font_size}: {button_key} at {bx} + {bw} lies outside {table_key} ({table_x} + {table_w})"
                     );
-                    let [_, _, _, row_h] = rect(&rt, &format!("{table_key}#{at}"));
-                    assert!(row_h < 48.0, "{locale:?}@{font_size}: {table_key}#{at} wrapped to {row_h}");
+                    if font_size <= 17 {
+                        let [_, _, _, row_h] = rect(&rt, &format!("{table_key}#{at}"));
+                        assert!(row_h < 48.0, "{locale:?}@{font_size}: {table_key}#{at} wrapped to {row_h}");
+                    }
                     let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
                     rt.pointer_move(cx, cy);
                     rt.pointer_down(cx, cy);
@@ -200,12 +209,13 @@ fn every_remove_button_lies_inside_578_with_a_long_folder_or_site_and_keeps_the_
                     );
                 }
             }
-            if font_size == 14 {
-                let [px, _, pw, _] = rect(&rt, "settings/passes");
-                let [lx, _, lw, _] = rect(&rt, "settings/passes#0:cell3");
+            let [px, _, pw, _] = rect(&rt, "settings/passes");
+            assert!(pw <= 578.5, "{locale:?}@{font_size}: settings/passes wider than 578: {pw}");
+            for col in 0..4 {
+                let [lx, _, lw, _] = rect(&rt, &format!("settings/passes#0:cell{col}"));
                 assert!(
-                    lx + lw <= px + pw + 0.5,
-                    "{locale:?}@{font_size}: settings/passes last column at {lx} + {lw} > {px} + {pw}"
+                    lx >= px - 0.5 && lx + lw <= px + pw + 0.5,
+                    "{locale:?}@{font_size}: settings/passes column {col} at {lx} + {lw} lies outside {px} + {pw}"
                 );
             }
 

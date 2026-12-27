@@ -333,3 +333,14 @@ fn shared_corpus_staging_that_differs_from_the_definition_is_refused() {
         assert_eq!(plugin.accept(), Err(expected), "{}", staging["name"]);
     }
 }
+
+#[test]
+fn converted_plugin_extracts_validated_package_id_and_display_name() {
+    let plugin = sample("claude:hookify");
+    let id = plugin.package_id().unwrap();
+    assert!(!plugin.display_name("", &id).is_empty());
+
+    let mut invalid = plugin.clone();
+    invalid.definition["id"] = json!("");
+    assert_eq!(invalid.package_id(), Err(ConversionRefusal::Definition(InstallRefusal::Unreadable("id"))));
+}

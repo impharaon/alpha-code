@@ -85,12 +85,11 @@ use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
     connector_definitions,
 };
-use codepuppy_extensions::foreign::{
-    ExistingEntry, ExtractedSecret, ForeignScope, SourceToolFilter, has_unreadable_tool_filter,
-};
+use codepuppy_extensions::foreign::{ExistingEntry, has_unreadable_tool_filter};
 use codepuppy_extensions::foreign_import::{
-    CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, ForeignInstallDecision,
-    decide_foreign_install, prepare_foreign_secrets, project_existing_entries,
+    CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, ForeignBatchItem, ForeignFailure,
+    ForeignInstallDecision, ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install,
+    plan_foreign_install_config, project_existing_entries,
 };
 use codepuppy_extensions::governance::{
     AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
@@ -350,12 +349,14 @@ pub struct ExtensionsView {
 }
 
 impl ExtensionsView {
+    /// One committed package row in `scope`, if installed.
+    pub fn package(&self, id: &PackageId, scope: &InstallScope) -> Option<&PackageView> {
+        self.packages.iter().find(|row| &row.package.key.id == id && &row.package.key.scope == scope)
+    }
+
     /// The effective state of one package, as every reader shows it.
     pub fn state_of(&self, id: &PackageId, scope: &InstallScope) -> Option<PackageRuntimeState> {
-        self.packages
-            .iter()
-            .find(|row| &row.package.key.id == id && &row.package.key.scope == scope)
-            .map(|row| row.standing.state())
+        self.package(id, scope).map(|row| row.standing.state())
     }
 }
 
@@ -913,6 +914,17 @@ fn executable_paths(definition: &PackageDefinition) -> BTreeSet<&str> {
             matches!(&e.node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0).then_some(e.path.as_str())
         })
         .collect()
+}
+
+fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
+    let kind = match error {
+        CustomizationError::Ledger(PackagesDbError::Storage(storage)) => ForeignInstallErrorKind::Storage(storage),
+        CustomizationError::Setting(_) => ForeignInstallErrorKind::SettingRefusal,
+        CustomizationError::Ledger(PackagesDbError::ComponentConflict) => ForeignInstallErrorKind::ComponentConflict,
+        CustomizationError::Import(_) | CustomizationError::Refused(_) => ForeignInstallErrorKind::InvalidDefinition,
+        _ => ForeignInstallErrorKind::Other,
+    };
+    ForeignFailure::from_install_error(kind)
 }
 
 fn component_records(definition: &PackageDefinition, runtime: Option<&HostCodeRuntime>) -> Vec<ComponentRecord> {
@@ -2714,62 +2726,56 @@ impl ExtensionsHost {
 
     /// Installs (or updates) one converted foreign entry, its sealed credentials, and its package
     /// tool limits (`FOREIGN_TOOL_FILTER_OPTION`) through the single ordinary `install_with`
-    /// transaction, preserving user-disabled state on update and retrying unpublished commits.
-    #[allow(clippy::too_many_arguments)]
+    /// transaction, delegating desired-state, option/secret planning, and failure classification
+    /// to `codepuppy_extensions::foreign_import`.
     pub(super) fn install_foreign(
         &mut self,
-        plugin: ConvertedPlugin,
-        secrets: &[ExtractedSecret],
-        scope: LedgerScope,
-        desired_state: DesiredState,
-        tool_filter: &SourceToolFilter,
-        content_fingerprint: Sha256Digest,
+        item: &ForeignBatchItem,
         at: UtcTimestamp,
-    ) -> Result<bool, CustomizationError> {
+    ) -> Result<bool, ForeignFailure> {
+        let target = item.target_scope.as_ref().map_err(|failure| *failure)?;
+        let plugin = item.plugin.as_ref().map_err(|failure| *failure)?.clone();
         self.observe(at);
-        let published = self.flush_unpublished(at)?;
-        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
-        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
+        let published = self.flush_unpublished(at).map_err(foreign_failure_of)?;
+        let accepted = plugin.accept().map_err(|_| ForeignFailure::InvalidDefinition)?;
+        accepted.definition.check_names().map_err(|_| ForeignFailure::InvalidDefinition)?;
         let definition = &accepted.definition;
-        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
-        let (project, expected_scope) = match &scope {
-            LedgerScope::Global => (None, ForeignScope::User),
-            LedgerScope::Project { project, .. } => (Some(project), ForeignScope::Project),
-        };
+        let key = PackageKey { id: definition.id.clone(), scope: target.install_scope() };
+        let existing = self.existing_foreign_entries(target.project_id());
+        if decide_foreign_install(&existing, target.foreign_scope(), &key.id, item.content_fingerprint)
+            == ForeignInstallDecision::AlreadyCommitted
+        {
+            return Ok(published.contains(&key));
+        }
+        let existing_enabled = self.committed.packages.iter().find(|row| row.key == key).map(|row| row.enabled);
         let had_stored_filter = self
             .committed
             .runtime(&key)
             .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
             .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-        let existing = self.existing_foreign_entries(project);
-        if decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
-            == ForeignInstallDecision::AlreadyCommitted
-        {
-            return Ok(published.contains(&key));
-        }
-        let secret_map = prepare_foreign_secrets(secrets).map_err(CustomizationError::Setting)?;
-        let desired_state = match self.committed.packages.iter().find(|row| row.key == key) {
-            Some(row) if row.enabled => DesiredState::Enabled,
-            Some(_) => DesiredState::Disabled,
-            None => desired_state,
+        let plan = plan_foreign_install_config(
+            existing_enabled,
+            item.enabled_in_source,
+            had_stored_filter,
+            &item.extracted,
+            &item.tool_filter,
+            item.content_fingerprint,
+        )
+        .map_err(|_| ForeignFailure::from_install_error(ForeignInstallErrorKind::SettingRefusal))?;
+        let config = (!plan.secrets.is_empty() || !plan.options.is_empty())
+            .then_some(PackageConfig { options: plan.options, secrets: plan.secrets });
+        let scope = match target {
+            ForeignTargetScope::User => LedgerScope::Global,
+            ForeignTargetScope::Project { project, path } => {
+                LedgerScope::Project { project: project.clone(), path: path.clone() }
+            }
         };
-        let mut options = BTreeMap::new();
-        if !secret_map.is_empty() {
-            options.insert(FOREIGN_FINGERPRINT_OPTION.to_owned(), json!(content_fingerprint.to_hex()).to_string());
-        }
-        if let Some(filter_json) = tool_filter.canonical_json_opt() {
-            options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!(filter_json).to_string());
-        } else if had_stored_filter {
-            options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!("").to_string());
-        }
-        let config =
-            (!secret_map.is_empty() || !options.is_empty()).then_some(PackageConfig { options, secrets: secret_map });
         let install = PackageInstall {
             package_id: definition.id.clone(),
             manifest_json: definition.json.clone(),
             manifest_digest: definition.digest,
             materialization: Materialization::Copy { content: definition.content },
-            desired_state,
+            desired_state: if plan.enabled { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
             components: component_records(definition, None),
@@ -2777,13 +2783,13 @@ impl ExtensionsHost {
             source_key: None,
             scope,
         };
-        let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
+        let roots = self.roots.as_ref().ok_or(ForeignFailure::WriteFailed)?;
         let tree = PackageTree {
             root: roots.packages.join(definition.content.digest().to_hex()),
             files: &accepted.files,
             programs: executable_paths(definition),
         };
-        self.install_with(&install, &[tree], config.as_ref(), at)?;
+        self.install_with(&install, &[tree], config.as_ref(), at).map_err(foreign_failure_of)?;
         Ok(true)
     }
 

@@ -71,7 +71,7 @@ pub struct Snapshot {
     pub directory_writes: BTreeSet<ApprovalRequestId>,
     /// Directories that may still be open in the live fence after a failed persistent save or
     /// unconfirmed fence revision whose rollback has not yet been confirmed.
-    pub open_unsettled_fences: BTreeMap<ApprovalRequestId, Vec<codepuppy_contracts::entities::CanonicalDirectory>>,
+    pub open_unsettled_fences: BTreeMap<ApprovalRequestId, directory_fence::UnsettledFence>,
     /// Generic persistent policies whose save ended `Ambiguous` without read-back confirmation; a
     /// subsequent rejection rolls them back on disk before replying.
     pub unsettled_policies: BTreeMap<ApprovalRequestId, ApprovalScope>,

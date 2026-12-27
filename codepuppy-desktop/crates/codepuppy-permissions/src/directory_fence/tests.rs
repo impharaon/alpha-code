@@ -643,6 +643,45 @@ fn opened_directories_only_closes_a_folder_once_the_engine_confirms_applied() {
     opened.finish_close(close, FenceRevisionOutcome::Applied);
     assert!(opened.directories().is_empty());
     assert_eq!(opened.plan_close(std::slice::from_ref(&one), |_| true), CloseFencePlan::AlreadyClosed);
+
+    // Audit B-3: two holders opening the same folder (and subfolder) pair every opening with one release;
+    // releasing the second holder commits 2 -> 1 on `AlreadyClosed`, and releasing the last holder narrows!
+    let within = dir("/outside/one/within");
+    let first = match opened.plan_open(std::slice::from_ref(&one), |_| false, |_| true) {
+        OpenFencePlan::Revise(plan) => plan,
+        other => panic!("expected Revise, got {other:?}"),
+    };
+    opened.finish_open(first, FenceRevisionOutcome::Applied);
+    assert_eq!(opened.hold_count(&one), 1);
+    assert_eq!(opened.plan_open(std::slice::from_ref(&one), |_| false, |_| true), OpenFencePlan::AlreadyOpen);
+    assert_eq!(opened.hold_count(&one), 2);
+    assert_eq!(opened.plan_open(std::slice::from_ref(&within), |_| false, |_| true), OpenFencePlan::AlreadyOpen);
+    assert_eq!(opened.hold_count(&within), 1);
+
+    assert_eq!(opened.plan_close(std::slice::from_ref(&one), |_| true), CloseFencePlan::AlreadyClosed);
+    assert_eq!(opened.hold_count(&one), 1, "AlreadyClosed must commit the decremented hold count");
+    let narrow_to_sub = match opened.plan_close(std::slice::from_ref(&one), |_| true) {
+        CloseFencePlan::Revise(plan) => plan,
+        CloseFencePlan::AlreadyClosed => panic!("releasing last hold on parent must narrow to remaining subfolder"),
+    };
+    assert_eq!(narrow_to_sub.minimal(), std::slice::from_ref(&within));
+    opened.finish_close(narrow_to_sub, FenceRevisionOutcome::Applied);
+    assert_eq!((opened.hold_count(&one), opened.hold_count(&within)), (0, 1));
+
+    // Audit B-4: while the last narrowing is unconfirmed (`confirmed == None`), neither `AlreadyOpen` nor
+    // `AlreadyClosed` may be returned: re-confirming current holds (`plan_open(&[])`) sends `Revise` again!
+    let unconfirmed_close = match opened.plan_close(std::slice::from_ref(&within), |_| true) {
+        CloseFencePlan::Revise(plan) => plan,
+        CloseFencePlan::AlreadyClosed => panic!("expected Revise"),
+    };
+    opened.finish_close(unconfirmed_close, FenceRevisionOutcome::Unconfirmed);
+    let reconfirm = match opened.plan_open(&[], |_| false, |_| true) {
+        OpenFencePlan::Revise(plan) => plan,
+        OpenFencePlan::AlreadyOpen => panic!("unconfirmed state must never answer AlreadyOpen"),
+    };
+    assert_eq!(reconfirm.minimal(), std::slice::from_ref(&within));
+    opened.finish_open(reconfirm, FenceRevisionOutcome::Applied);
+    assert_eq!(opened.hold_count(&within), 1);
 }
 
 #[test]

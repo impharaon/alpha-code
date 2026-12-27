@@ -527,6 +527,23 @@ mod tests {
         }
     }
 
+    /// What the sign-in of the account announced is kept in the data root: it is forgotten after that account and
+    /// before the files go, and whoever clears the credentials keeps it.
+    #[test]
+    fn a_data_clear_forgets_what_the_sign_in_announced_once_and_a_credentials_clear_does_not() {
+        let at = Instant::now();
+        let (done, _) = carry_out(pass(ClearLevel::Data, at), at, |_| None);
+        let of =
+            |step| done.iter().enumerate().filter(|(_, done)| **done == step).map(|(at, _)| at).collect::<Vec<_>>();
+        let ([account], [forgets], [files]) = (&of(ForgetAccount)[..], &of(ForgetDiscovery)[..], &of(RemoveFiles)[..])
+        else {
+            panic!("each happens once: {done:?}")
+        };
+        assert!(account < forgets && forgets < files, "{done:?}");
+        let (done, _) = carry_out(pass(ClearLevel::Credentials, at), at, |_| None);
+        assert!(!done.contains(&ForgetDiscovery), "{done:?}");
+    }
+
     /// The thread that draws starts no engine and waits for none.
     #[test]
     fn a_pass_after_a_lost_one_signs_no_connector_out_and_says_so() {

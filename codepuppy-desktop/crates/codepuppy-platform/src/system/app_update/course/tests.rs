@@ -153,6 +153,17 @@ fn a_release_whose_files_are_gone_is_fetched_once_more_and_no_third_time() {
     assert_eq!(gone(&mut course), AfterHandOver::FetchAgain, "their next try has its own second one");
 }
 
+/// It is put in place as the application quits, which may take a while or be called off: nothing is looked for then.
+#[test]
+fn nothing_is_looked_for_after_a_release_was_handed_over() {
+    let mut course = with_ready("1.1.0");
+    let step = course.install(WINDOW).unwrap();
+    course.begin(step, true, at(1));
+    assert_eq!(course.handed_over("1.1.0".into(), HandedOver::Taken), AfterHandOver::Quit);
+    assert_eq!((course.due(at(60)), course.ask(), course.install(WINDOW)), (None, None, None));
+    assert_eq!(*course.state(), UpdateState::Installing { version: String::from("1.1.0") });
+}
+
 #[test]
 fn what_an_earlier_run_failed_at_is_said_for_ten_minutes() {
     let mut course = UpdateCourse::new(true);

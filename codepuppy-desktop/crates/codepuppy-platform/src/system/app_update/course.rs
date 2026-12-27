@@ -286,9 +286,10 @@ impl UpdateCourse {
         }
     }
 
-    /// What became of `version`, which was to be put in place.
+    /// What became of `version`, which was to be put in place. One that is taken stays on its way until the
+    /// application has quit.
     pub fn handed_over(&mut self, version: String, handed: HandedOver) -> AfterHandOver {
-        self.is_busy = false;
+        self.is_busy = handed == HandedOver::Taken;
         match handed {
             HandedOver::Taken => AfterHandOver::Quit,
             HandedOver::Refused => {

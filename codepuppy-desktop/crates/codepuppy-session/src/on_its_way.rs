@@ -11,12 +11,14 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use crate::comments::{Claim, ReviewComment, is_comments};
 use crate::composer::{Looked, SentCommand, mention_parts};
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
+use crate::timeline::MessageRole;
 use crate::{
     Draft, DraftKey, Press, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
     SubmissionState, slash_call, tier_of_submission,
@@ -217,16 +219,29 @@ impl Snapshot {
         };
         let session = self.session_of(key);
         let chat = session.as_ref().and_then(|session| self.timeline(session));
-        let runs = chat.is_some_and(SessionTimeline::is_running);
         let at_work = chat.is_some_and(SessionTimeline::is_at_work);
         let active_call = session.as_ref().and_then(|id| self.call_in(id)).map(|call| &call.submission.message_id);
-        let is_the_turn = |rec: &OutgoingRecord| {
-            runs && matches!(rec.place, OutgoingPlace::Going { .. }) && slash_call(&rec.submission.text).is_some()
-        };
+        let queue = chat.map(|chat| chat.dock().queue()).unwrap_or_default();
         let is_reported = |message: &MessageId| {
-            let queue = chat.map(|chat| chat.dock().queue()).unwrap_or_default();
             chat.is_some_and(|chat| chat.message(message).is_some())
                 || queue.iter().any(|queued| queued.id.as_str() == message.as_str())
+        };
+        // The engine gives what a command says an id of its own.
+        let is_made =
+            |command: &SentCommand, id: &str| !self.is_from_here(id) && !command.had(id) && command.has_made(id, false);
+        let has_begun = |rec: &OutgoingRecord| {
+            let is_sent = matches!(rec.active_step, Some(ActiveStep::Send { .. }));
+            let command = rec.command.as_ref().filter(|_| is_sent && slash_call(&rec.submission.text).is_some());
+            let users = |chat: &SessionTimeline, command| {
+                let mut said = chat.from_the_first().filter(|message| message.role == MessageRole::User);
+                said.any(|message| is_made(command, message.id.as_str()))
+            };
+            matches!(rec.place, OutgoingPlace::Going { .. })
+                && (rec.has_begun
+                    || command.is_some_and(|command| {
+                        chat.is_some_and(|chat| users(chat, command))
+                            || queue.iter().any(|queued| is_made(command, queued.id.as_str()))
+                    }))
         };
         let mut messages: Vec<_> = self
             .outgoing
@@ -234,8 +249,8 @@ impl Snapshot {
             .filter(|(id, rec)| {
                 !rec.is_in_draft()
                     && is_here(&rec.key, rec.submission.session_id.as_ref())
-                    && !is_the_turn(rec)
                     && !is_reported(id)
+                    && !has_begun(rec)
             })
             .map(|(message, rec)| {
                 let tier = self
@@ -265,6 +280,12 @@ impl Snapshot {
             sent.waits |= in_queue || index > 0;
         }
         messages
+    }
+
+    /// Whether `id` is that of a message of this application.
+    pub(crate) fn is_from_here(&self, id: &str) -> bool {
+        let is_known = |id: MessageId| self.outgoing.contains_key(&id) || self.is_admitted(&id);
+        TimestampedIdMint::is_formed_here(id) || MessageId::new(id).is_ok_and(is_known)
     }
 
     /// The last submission of `key` for as long as it is what the composer is about. What is written while one is on

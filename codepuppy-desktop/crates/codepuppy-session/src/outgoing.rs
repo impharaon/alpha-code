@@ -343,6 +343,8 @@ pub struct OutgoingRecord {
     pub(crate) active_step: Option<ActiveStep>,
     pub(crate) failures: u32,
     pub(crate) retry_at_ms: Option<RetryWait>,
+    /// The engine began what it calls ([`SessionService::call_begins`]).
+    pub(crate) has_begun: bool,
 }
 
 impl OutgoingRecord {
@@ -369,6 +371,7 @@ impl OutgoingRecord {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
+            has_begun: false,
         }
     }
 
@@ -977,7 +980,7 @@ impl SessionService {
                 let prepared = self.snapshot.outgoing.get(id).map(OutgoingRecord::to_prepared);
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     rec.place = OutgoingPlace::Going { engine: *engine };
-                    rec.active_step = Some(ActiveStep::Send { engine: *engine });
+                    (rec.active_step, rec.has_begun) = (Some(ActiveStep::Send { engine: *engine }), false);
                 }
                 if let Some(prepared) = prepared {
                     self.begin_prompt_submission(prepared);
@@ -1032,6 +1035,17 @@ impl SessionService {
             }
             OutgoingStep::PrepareEngine { .. } => {}
         }
+    }
+
+    /// A turn began in `chat`, which is that of the message `of`, if the engine says so. A command that is with the
+    /// engine has begun with it, unless it is the turn of a message of its own.
+    pub(crate) fn call_begins(&mut self, chat: &SessionId, of: Option<&str>) {
+        if of.is_some_and(|of| self.snapshot.is_from_here(of)) {
+            return;
+        }
+        let here = self.snapshot.outgoing.values_mut().filter(|rec| rec.submission.session_id.as_ref() == Some(chat));
+        let with_the_engine = here.filter(|rec| matches!(rec.active_step, Some(ActiveStep::Send { .. })));
+        with_the_engine.for_each(|rec| rec.has_begun = may_call(&rec.submission));
     }
 
     /// The command `id` goes to its chat once that is written down. The engine does not say which command a message is

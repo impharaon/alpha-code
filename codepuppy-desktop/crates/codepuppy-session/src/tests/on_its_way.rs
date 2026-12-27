@@ -220,6 +220,82 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
     );
 }
 
+/// A command stands on its way until the engine took it in. The turn of another message says nothing of that, neither
+/// one that runs already nor one that begins while the command is looked after, written down or held up by the disk.
+#[test]
+fn a_command_is_on_its_way_until_the_engine_took_it_in() {
+    use crate::OnItsWayPlace;
+    use crate::composer::SentCommand;
+    use crate::service::HeldBack;
+
+    let on = EngineGeneration::new(1);
+    let shows = |sessions: &SessionService, chat: &DraftKey| {
+        let sent = sessions.snapshot().on_its_way(chat).into_iter();
+        sent.map(|sent| (sent.said.text.clone(), sent.place, sent.waits)).collect::<Vec<_>>()
+    };
+    let heard = |sessions: &mut SessionService, seq, event| {
+        sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+    };
+    let waits = [(String::from("/review"), OnItsWayPlace::InQueue, true)];
+    for takes_in in ["a message in the queue", "a message in the chat", "a turn"] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        types(&mut sessions, &chat, "one");
+        let one = press(&mut sessions, &chat, &ids);
+        let first = one.submission().message_id.clone();
+        sessions.begin_prompt_submission(one);
+        sessions.settle_prompt_submission(&first, PromptAdmission::Admitted.into()).unwrap();
+        let started = |turn: &str| TimelineEvent::ExecutionStarted {
+            turn_id: Some(codepuppy_contracts::entities::TurnId::new(turn).unwrap()),
+        };
+        let echo = TimelineEvent::MessageStarted { message_id: first.clone(), role: MessageRole::User, turn_id: None };
+        heard(&mut sessions, 1, echo);
+        heard(&mut sessions, 2, started(first.as_str()));
+
+        types(&mut sessions, &chat, "/review");
+        let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+        let send = OutgoingStep::Send { id: id.clone(), engine: on };
+        let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(on) };
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&send);
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: its chat is looked at");
+        let look = SentCommand { name: "review".into(), messages: [first.to_string()].into(), ..Default::default() };
+        sessions.end_outgoing_send(&id, Some(on), PromptReceipt::held_back(HeldBack::Command(look)), true);
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: it is to be written down");
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), false, 0);
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: the disk did not take it");
+        heard(&mut sessions, 3, TimelineEvent::ExecutionIdle);
+        heard(&mut sessions, 4, started("msg_of_the_engine"));
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: that turn is not its own");
+
+        heard(&mut sessions, 5, TimelineEvent::ExecutionIdle);
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&send);
+        let goes = shows(&sessions, &chat);
+        assert_eq!(goes.len(), 1, "{takes_in}: it goes out");
+        let made = "msg_made_by_the_engine";
+        let event = match takes_in {
+            "a turn" => started(made),
+            "a message in the chat" => TimelineEvent::MessageStarted {
+                message_id: MessageId::new(made).unwrap(),
+                role: MessageRole::User,
+                turn_id: None,
+            },
+            _ => TimelineEvent::Inbox(InboxEvent::Enqueued {
+                item: QueuedPrompt {
+                    id: InboxItemId::new(made).unwrap(),
+                    text: String::from("Review the changes"),
+                    delivery: PromptDelivery::Queue,
+                },
+            }),
+        };
+        heard(&mut sessions, 6, event);
+        assert_eq!(shows(&sessions, &chat), [], "{takes_in}: the engine took it in");
+    }
+}
+
 /// Nobody knows whether a message arrived, and it goes out again in another tier: until that is known it is shown in
 /// the tier it may run in by now, as its chat is.
 /// The engine took the message in, and nothing it reported shows it yet: neither the queue nor the chat. It is the

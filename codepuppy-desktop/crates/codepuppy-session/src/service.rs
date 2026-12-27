@@ -621,8 +621,15 @@ impl SessionService {
         let held = || SessionTimeline::new(session.clone());
         let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
         let is_known = user_message.as_ref().is_some_and(|message_id| timeline.message(message_id).is_some());
+        let begins = match &event.event {
+            TimelineEvent::ExecutionStarted { turn_id } if !timeline.is_running() => Some(turn_id.clone()),
+            _ => None,
+        };
         let outcome = timeline.apply_live(event, &self.trusted);
         if outcome == LiveOutcome::Applied {
+            if let Some(turn) = begins {
+                self.call_begins(&session, turn.as_ref().map(|turn| turn.as_str()));
+            }
             if let Some(item) = inbox_enqueued {
                 self.on_outgoing_inbox_enqueued(event_generation, &item);
             }
@@ -865,6 +872,7 @@ impl SessionService {
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,
+                has_begun: false,
             };
             rec.clear_backoff();
             self.snapshot.outgoing.insert(message_id.clone(), rec);

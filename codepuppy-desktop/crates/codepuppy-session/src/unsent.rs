@@ -307,6 +307,7 @@ impl PersistedOutgoing {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
+            has_begun: false,
         }
     }
 }

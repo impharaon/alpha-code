@@ -487,6 +487,16 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry().looked_at(workspace);
     }
 
+    /// Lets `act` read or raise how much of the files of `workspace` is listed. One listing serves all its windows, so
+    /// each goes on from what is there, whoever asked for it.
+    pub fn with_tree_limits<R>(
+        &self,
+        workspace: &WorkspaceId,
+        act: impl FnOnce(&mut TreeLimits) -> R,
+    ) -> Result<R, DomainError> {
+        self.registry().limits_mut(workspace).map(act)
+    }
+
     /// The folders some window shows whose engine is to be told so at `now_ms`: a folder that is
     /// looked at is never idle. Each is named at once and then every [`VIEW_RENEW_MS`], until its last
     /// window leaves it.
@@ -572,7 +582,7 @@ mod work {
     use codepuppy_contracts::primitives::{LeaseId, RevisionToken};
 
     use crate::commit::{ExpectedTarget, FileVersion, ObjectIdentity, TargetState, compare_target};
-    use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome, TreeLimits};
+    use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
     use crate::line_diff::changed;
 
     /// Lines of a draft a page lists at a time.
@@ -665,7 +675,6 @@ mod work {
     pub struct ParkedPage {
         /// The folder whose files it listed, by its path; empty for the open one.
         pub folder: String,
-        pub limits: TreeLimits,
         pub selected_change: Option<String>,
         pub selected_terminal: Option<LeaseId>,
         /// The file its preview was on.
@@ -1849,6 +1858,31 @@ mod tests {
         assert_eq!(*service.ports.released.lock().unwrap(), [lease_id]);
         assert!(!wrote(b"late") && text().is_none());
         assert!(service.with_work(window, |work| work.parked.is_empty()));
+    }
+
+    #[test]
+    fn a_full_tree_grows_with_the_folder_that_asks_for_more() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let id = attach(&service, "/repo", 1);
+        attach(&service, "/repo", 2);
+        let loads_more = |rows| {
+            service.with_tree_limits(&id, |limits| {
+                limits.ask_more(String::from("src"), rows);
+                (limits.folders["src"], limits.rows)
+            })
+        };
+        let next = loads_more(FOLDER_ENTRIES);
+        assert_eq!(next, Ok((2 * FOLDER_ENTRIES, TREE_ROWS)), "the tree has room for the next batch");
+        // Whoever loaded them is gone, and the other window goes on from there, also when it was away.
+        service.handle(Command::CloseWindow { window: WindowId::new(1) }).unwrap();
+        let other = attach(&service, "/other", 2);
+        service.handle(Command::SwitchActive { workspace: other, window: WindowId::new(2) }).unwrap();
+        assert_eq!(attach(&service, "/repo", 2), id);
+        assert_eq!(loads_more(TREE_ROWS), Ok((3 * FOLDER_ENTRIES, 2 * TREE_ROWS)));
+
+        service.handle(Command::CloseWindow { window: WindowId::new(2) }).unwrap();
+        let again = attach(&service, "/repo", 3);
+        assert_eq!(service.with_tree_limits(&again, |limits| limits.clone()), Ok(TreeLimits::default()));
     }
 
     #[test]

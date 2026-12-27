@@ -142,8 +142,6 @@ pub struct WorkspaceWindow {
     pub files_shown: FilesShown,
     /// The folder whose files the window lists, by its path; empty for the open one.
     pub folder: String,
-    /// How much of it the window asked for.
-    pub limits: TreeLimits,
     pub selected_change: Option<String>,
     pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
     /// The text in Markdown the window shows as it is written. Any other is shown as it reads.
@@ -1624,7 +1622,7 @@ impl HostCore {
     fn look_at_tree(&self, workspace: &WorkspaceId) -> Look {
         let folders = self.views_of(workspace).flat_map(|view| ways_to(&view.folder)).collect();
         let protected = Arc::clone(self.approvals.protected());
-        let limits = TreeLimits::most(self.views_of(workspace).map(|view| &view.limits));
+        let limits = self.workspace.service.with_tree_limits(workspace, |limits| limits.clone()).unwrap_or_default();
         let at = LookAt::Tree { folders, limits, protected };
         Look { disk: self.workspace.disk.clone(), at }
     }
@@ -1679,9 +1677,8 @@ impl HostCore {
     /// Lists the next batch of `folder`.
     fn load_more_files(&mut self, window: WindowId, folder: String) -> Result<(), HostError> {
         let workspace = self.chat_of(window)?.workspace;
-        let shared = TreeLimits::most(self.views_of(&workspace).map(|view| &view.limits));
         let listed = self.workspace.facts.get(&workspace).map_or(0, |facts| facts.files.len());
-        self.own::<WorkspaceScope>().view(window)?.limits.ask_more(folder, &shared, listed);
+        self.workspace.service.with_tree_limits(&workspace, |limits| limits.ask_more(folder, listed))?;
         self.look_again(window)
     }
 
@@ -1895,11 +1892,10 @@ fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) ->
         files_shown: _,
         source_of: _,
         folder,
-        limits,
         selected_change,
         selected_terminal,
     } = view;
-    ParkedPage { folder, limits, selected_change, selected_terminal, previewed, typed }
+    ParkedPage { folder, selected_change, selected_terminal, previewed, typed }
 }
 
 /// `page` as the window finds it again. Which pages of the rail it is on is the window's own, whatever
@@ -1911,7 +1907,6 @@ fn unpark_page(page: ParkedPage, was: &WorkspaceWindow) -> WorkspaceWindow {
         files_shown: was.files_shown,
         source_of: None,
         folder: page.folder,
-        limits: page.limits,
         selected_change: page.selected_change,
         selected_terminal: page.selected_terminal,
     }
@@ -2238,7 +2233,9 @@ mod tests {
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Ime, Mods, Runtime};
-    use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
+    use codepuppy_workspace::{
+        FOLDER_ENTRIES, FileFailure, FileReplacePort, FolderFilesPort, GitError, TREE_ROWS, TreeRow, TreeRowKind,
+    };
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
     use super::*;
@@ -2816,6 +2813,34 @@ mod tests {
         press_row(second, 4002);
         assert_eq!(shown_text(&host, second).as_deref(), Some("the last one"));
         assert_eq!((host.job_error(first), host.job_error(second)), (None, None));
+    }
+
+    #[test]
+    fn a_full_tree_grows_with_the_folder_that_asks_for_more() {
+        let folder = Folder::new("full", &[]);
+        let host = real_host(Some(&folder), |_| {});
+        let [first, second] = [(); 2].map(|()| host.open_window(Surface::Workspace).window());
+        let workspace = host.chat(first).unwrap().workspace;
+        let loads_more = |window, rows: usize| {
+            let of = |index| TreeRow {
+                path: format!("src/{index}"),
+                name: String::new(),
+                depth: 1,
+                kind: TreeRowKind::File,
+            };
+            let rows = (0..rows).map(of).collect();
+            let (files, folders) = workspace_binding::tree_items(rows, &BTreeSet::new(), BTreeSet::new());
+            host.report_workspace(workspace.clone(), WorkspaceFacts { files, folders, ..Default::default() });
+            let more = WorkspaceAction::LoadMoreFiles { folder: String::from("src") };
+            host.workspace_action(window, more).unwrap();
+            let LookAt::Tree { limits, .. } = host.core.borrow().look_at_tree(&workspace).at else { unreachable!() };
+            (limits.folders["src"], limits.rows)
+        };
+        let next = loads_more(first, FOLDER_ENTRIES);
+        assert_eq!(next, (2 * FOLDER_ENTRIES, TREE_ROWS), "the tree has room for the next batch");
+        // Whoever loaded them is gone, and the other window goes on from what it sees.
+        host.close_window(first);
+        assert_eq!(loads_more(second, TREE_ROWS), (3 * FOLDER_ENTRIES, 2 * TREE_ROWS));
     }
 
     #[test]

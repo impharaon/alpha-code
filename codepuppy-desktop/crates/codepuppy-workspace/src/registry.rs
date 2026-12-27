@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use codepuppy_contracts::entities::{CanonicalDirectory, WindowId, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
 
+use crate::files::TreeLimits;
 use crate::identity::{DirectoryKey, ServerTarget, WorkspaceLocation};
 use crate::{DomainError, OpenWorkspace, Snapshot};
 
@@ -108,6 +109,8 @@ struct Entry {
     /// Attached windows that show another workspace now, in the order they left.
     parked: Vec<WindowId>,
     watch: Watch,
+    /// How much of its files is listed.
+    limits: TreeLimits,
     /// The normalized server and directory: `Ubuntu` and `ubuntu` are one workspace, two
     /// external servers serving the same path are two.
     key: (ServerTarget, DirectoryKey),
@@ -171,6 +174,10 @@ impl WorkspaceRegistry {
         self.entries.iter_mut().find(|entry| entry.open.id == *workspace).ok_or(DomainError::NotOpen)
     }
 
+    pub fn limits_mut(&mut self, workspace: &WorkspaceId) -> Result<&mut TreeLimits, DomainError> {
+        Ok(&mut self.entry_mut(workspace)?.limits)
+    }
+
     fn mint(&mut self) -> Result<WorkspaceId, DomainError> {
         self.minted = self.minted.saturating_add(1);
         WorkspaceId::new(format!("wsp_{:012}", self.minted)).map_err(|_| DomainError::NotOpen)
@@ -200,6 +207,7 @@ impl WorkspaceRegistry {
             },
             parked: Vec::new(),
             watch: Watch::default(),
+            limits: TreeLimits::default(),
             key,
         });
         Ok(Attached { workspace: id, directory, reused: false })

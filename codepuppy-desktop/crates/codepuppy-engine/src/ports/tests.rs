@@ -2281,3 +2281,35 @@ fn a_chat_that_waits_for_work_of_an_engine_that_is_gone_was_cut_off() {
     of_another["sessionID"] = json!("ses_3");
     assert_eq!(execution(of_another, None, false), HistoryExecution::Idle, "another chat waits for it");
 }
+
+#[test]
+fn shell_runs_treats_404_errors_and_foreign_sessions_as_unknown_and_terminal_status_as_over() {
+    let server = LoopbackServer::start(|request| match request.target.as_str() {
+        "/api/shell/sh_1?location%5Bdirectory%5D=%2Fdefault" | "/api/shell/sh_1?location[directory]=/default" => {
+            error(404, "not found")
+        }
+        "/api/shell/sh_1?location%5Bdirectory%5D=%2Fbroken" | "/api/shell/sh_1?location[directory]=/broken" => {
+            error(500, "internal")
+        }
+        "/api/shell/sh_foreign?location%5Bdirectory%5D=%2Fproject"
+        | "/api/shell/sh_foreign?location[directory]=/project" => {
+            ok(json!({ "id": "sh_foreign", "status": "running", "metadata": { "sessionID": "ses_other" } }))
+        }
+        "/api/shell/sh_1?location%5Bdirectory%5D=%2Fproject" | "/api/shell/sh_1?location[directory]=/project" => {
+            ok(json!({ "id": "sh_1", "status": "running", "metadata": { "sessionID": "ses_1" } }))
+        }
+        "/api/shell/sh_done?location%5Bdirectory%5D=%2Fproject" | "/api/shell/sh_done?location[directory]=/project" => {
+            ok(json!({ "id": "sh_done", "status": "exited", "metadata": { "sessionID": "ses_1" } }))
+        }
+        other => panic!("unexpected shell query: {other}"),
+    });
+    let engine = external(&server);
+    let ses = SessionId::new("ses_1").unwrap();
+    let dir = |path: &str| CanonicalDirectory::new(path).unwrap();
+
+    assert_eq!(engine.shell_runs(&ses, &dir("/default"), "sh_1"), None, "404 at wrong location is unknown, not over");
+    assert_eq!(engine.shell_runs(&ses, &dir("/broken"), "sh_1"), None, "500 error is unknown, not over");
+    assert_eq!(engine.shell_runs(&ses, &dir("/project"), "sh_foreign"), None, "other session shell is unknown");
+    assert_eq!(engine.shell_runs(&ses, &dir("/project"), "sh_1"), Some(true), "running at owner location");
+    assert_eq!(engine.shell_runs(&ses, &dir("/project"), "sh_done"), Some(false), "terminal status at owner is over");
+}

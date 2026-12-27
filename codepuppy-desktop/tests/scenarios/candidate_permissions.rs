@@ -277,3 +277,136 @@ fn a_command_outside_the_fence_gets_a_page_only_the_proxy_of_the_user_leads_to()
     }
     run.quits();
 }
+
+/// Matrix `sameRoot/ask-auto` (net:AC-15, four:AC-10): while an Ask-tier background command runs in Window 1,
+/// Window 2 on the same chat switches to Auto and connects to `both.example.com`. Because the Ask background shell
+/// is still alive in the same root, nothing goes out before the user answers the single approval card; once the
+/// background command finishes, a later Auto connection goes out directly without asking.
+#[test]
+fn a_step_in_ask_tier_still_asks_for_connections_after_another_window_switches_the_chat_to_auto() {
+    use candidate::ENGINE_PATIENCE;
+    use codepuppy_desktop::application::approval_desk::ApprovalAsker;
+    use codepuppy_session::timeline::ExecutionStatus;
+    use codepuppy_storage::PolicyDocument;
+    use codepuppy_ui::host::Env;
+    use feature_conversation::COMPOSER;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    let machine = machine("same-root-ask-auto");
+    let mut run = Run::start(&machine);
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+
+    let project = PathBuf::from(machine.world.directory().as_str());
+    let (began, end_bg, ended) = (project.join("bg-began"), project.join("bg-end"), project.join("bg-ended"));
+    let bg_cmd = format!(
+        "touch '{}'; until [ -e '{}' ]; do sleep 0.1; done; touch '{}'",
+        began.display(),
+        end_bg.display(),
+        ended.display()
+    );
+    machine.gateway.calls_next(
+        "call_ask_bg",
+        "shell",
+        &json!({ "command": bg_cmd, "description": "ask bg", "background": true }),
+    );
+    machine.gateway.says_next("bg launched");
+    fill(&mut run.chat, COMPOSER, "start ask bg");
+    press(&mut run.chat, "conversation/send");
+    until_within(&mut run.chat, ENGINE_PATIENCE, "shell card for ask bg", |rt| asks_for(rt).is_some());
+    press(&mut run.chat, &card("allow-once"));
+
+    let is_chat_idle = |rt: &Runtime<WindowShell>| {
+        let host = host_of(rt);
+        let session = host.chat(id_of(rt)).and_then(|c| c.session);
+        let snap = host.session_snapshot();
+        session.and_then(|s| snap.timeline(&s)).is_some_and(|t| t.status() == &ExecutionStatus::Idle)
+    };
+    until_within(&mut run.chat, ENGINE_PATIENCE, "ask bg running and launch turn idle", |rt| {
+        began.exists() && shows(rt, "bg launched") && is_chat_idle(rt)
+    });
+    let session = run.host.chat(id_of(&run.chat)).unwrap().session.unwrap();
+
+    // Window 2 opens on the SAME chat and switches to Auto while the Ask background shell stays alive.
+    let mut second =
+        opened(run.host.open_window_in(machine.world.directory()).headless(VIEWPORT, Env::new(false, 2.0)));
+    run.host.open_chat_session(id_of(&second), Some(session.clone())).unwrap();
+    until_within(&mut second, ENGINE_PATIENCE, "window 2 joined same chat", |rt| {
+        host_of(rt).chat(id_of(rt)).and_then(|c| c.session) == Some(session.clone()) && is_chat_idle(rt)
+    });
+    go_to_chat_alone(&mut second);
+    choose_tier(&mut second, PermissionTier::Auto);
+
+    let curl_cmd = |site: &str| format!("curl -s -m 20 -w 'proxy said %{{http_connect}}' https://{site}/");
+    let dialled_has =
+        |needle: &str| machine.world.upstream.dialled.lock().unwrap().iter().any(|entry| entry.contains(needle));
+
+    machine.gateway.calls_next(
+        "call_both",
+        "shell",
+        &json!({ "command": curl_cmd("both.example.com"), "description": "connect both" }),
+    );
+    machine.gateway.says_next("both finished");
+    fill(&mut second, COMPOSER, "connect to both");
+    press(&mut second, "conversation/send");
+
+    until_within(&mut second, ENGINE_PATIENCE, "egress card or premature completion", |rt| {
+        asks_for(rt).is_some() || shows(rt, "both finished")
+    });
+    assert!(!ended.exists(), "Ask background shell must still be alive");
+    assert!(
+        !dialled_has("both.example.com"),
+        "connection to both.example.com must NOT go out before user answers the card"
+    );
+    let shown = asks_for(&second);
+    assert!(
+        shown.as_deref().is_some_and(|target| target.contains("both.example.com")),
+        "expected egress card for both.example.com, got {shown:?}"
+    );
+    let egress_requests: BTreeSet<_> = run
+        .host
+        .pending_approvals()
+        .into_iter()
+        .filter(|p| p.asker == ApprovalAsker::Egress)
+        .map(|p| p.request)
+        .collect();
+    assert_eq!(egress_requests.len(), 1, "exactly one question/request for the held connection");
+
+    press(&mut second, &card("allow-once"));
+    until_within(&mut second, ENGINE_PATIENCE, "both finished after allow-once", |rt| {
+        shows(rt, "both finished") && is_chat_idle(rt)
+    });
+    assert!(dialled_has("both.example.com"), "connection passes after allow-once");
+    let passes_path = machine.world.root.compose().policy.path(PolicyDocument::EgressPasses).to_path_buf();
+    let passes_before = std::fs::read_to_string(&passes_path).unwrap_or_default();
+    assert!(
+        !passes_before.contains("both.example.com"),
+        "card-approved connection must not record an AllowAll pass: {passes_before}"
+    );
+
+    // Finish the Ask background command: it wakes the session once; after it ends, Auto passes without asking.
+    let turns_before = machine.gateway.turns().len();
+    machine.gateway.says_next("bg finished");
+    std::fs::write(&end_bg, "").unwrap();
+    until_within(&mut second, ENGINE_PATIENCE, "ask bg finished and session idle", |rt| {
+        ended.exists() && machine.gateway.turns().len() > turns_before && is_chat_idle(rt)
+    });
+
+    machine.gateway.calls_next(
+        "call_after",
+        "shell",
+        &json!({ "command": curl_cmd("after.example.com"), "description": "connect after" }),
+    );
+    machine.gateway.says_next("after finished");
+    fill(&mut second, COMPOSER, "connect after bg ended");
+    press(&mut second, "conversation/send");
+    until_within(&mut second, ENGINE_PATIENCE, "after finished without card", |rt| {
+        asks_for(rt).is_some() || (shows(rt, "after finished") && is_chat_idle(rt))
+    });
+    assert_eq!(asks_for(&second), None, "finished Ask command must stop counting at once");
+    assert!(dialled_has("after.example.com"));
+    let passes_after = std::fs::read_to_string(&passes_path).unwrap_or_default();
+    assert!(passes_after.contains("after.example.com"), "Auto alone records pass: {passes_after}");
+
+    run.quits();
+}

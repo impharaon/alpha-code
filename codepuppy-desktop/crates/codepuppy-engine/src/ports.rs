@@ -213,17 +213,21 @@ impl EngineConnectionHandle {
         Some(sessions)
     }
 
-    /// Whether `shell`, which `session` started in `directory`, still runs. `None` when the engine does not say.
+    /// Whether `shell`, which `session` started in `directory`, still runs. `None` when the engine does not say
+    /// (including 404 at another location, a transport error, or another session's shell).
     pub fn shell_runs(&self, session: &SessionId, directory: &CanonicalDirectory, shell: &str) -> Option<bool> {
         let request = EngineRequest::get(&["api", "shell", shell]).query("location[directory]", directory.as_str());
         let answer = self.send(&request).ok()?;
-        if answer.status == 404 {
-            return Some(false);
-        }
-        let answer = answer.json::<Value>().filter(|_| answer.is_success())?;
+        let answer = answer.is_success().then(|| answer.json::<Value>()).flatten()?;
         let info = answer.get("data")?;
-        let of = info.get("metadata").and_then(|metadata| text(metadata, "sessionID"));
-        Some(text(info, "status") == Some("running") && of == Some(session.as_str()))
+        if info.get("metadata").and_then(|metadata| text(metadata, "sessionID")) != Some(session.as_str()) {
+            return None;
+        }
+        match text(info, "status") {
+            Some("running") => Some(true),
+            Some("exited" | "timeout" | "killed") => Some(false),
+            _ => None,
+        }
     }
 
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine

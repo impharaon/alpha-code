@@ -648,7 +648,7 @@ impl HostCore {
 
     /// Where the rules `window` lists and takes back are saved: under both names of the project its chat is
     /// in, and those for every project. The lookup may ask the engine or git, so it runs off the frame.
-    fn rule_partitions(&self, window: WindowId) -> impl FnOnce() -> RulePartitions + Send + 'static {
+    pub(super) fn rule_partitions(&self, window: WindowId) -> impl FnOnce() -> RulePartitions + Send + 'static {
         let account = self.account.signed_in();
         let (project, projects) = (self.chat_project(window), EngineProjects::new(self.server.engine().cloned()));
         move || {

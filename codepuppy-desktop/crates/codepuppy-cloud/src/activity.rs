@@ -149,6 +149,8 @@ pub enum RunPhase {
     NotReceived,
     /// Accepted; its job was not asked about yet.
     Accepted,
+    /// Answered synchronously and paid, kept in the ledger until delivered or put aside (I-46).
+    Answered,
     /// What the cloud last said about its job.
     Job(JobPhase),
 }
@@ -166,17 +168,50 @@ pub struct RunActivity {
     pub created_at: UtcTimestamp,
     /// Where what it makes belongs; none for a call whose answer is all there is.
     pub order: Option<TaskOrder>,
+    /// Persisted request body for an unconfirmed dispatch so asking again uses the exact same body.
+    pub request_body: Option<Vec<u8>>,
     /// Why it made nothing, as the cloud says.
     pub failure: Option<String>,
     pub ended_at: Option<UtcTimestamp>,
     /// How far its files are, once it ended.
     pub delivery: Option<Delivery>,
-    /// What the completed job said in words, available even while files wait for local disk space or permissions.
+    /// What the completed job or synchronous call said in words.
     pub answer: Option<String>,
     /// Project-relative paths of files already saved on disk for this run.
     pub saved_files: Vec<String>,
     /// It is to end, and the cloud has not said yet that it did.
     pub is_stopping: bool,
+}
+
+/// Extracts a human-readable text answer from a paid synchronous tool response body.
+pub(crate) fn extract_answered_text(tool: FirstPartyCloudTool, body: &[u8]) -> Option<String> {
+    if tool == FirstPartyCloudTool::ImageGenerate {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        for key in ["text", "explanation", "content", "markdown", "decision"] {
+            if let Some(s) = val.get(key).and_then(serde_json::Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s.to_owned());
+            }
+        }
+        if let Some(items) = val.get("results").and_then(serde_json::Value::as_array) {
+            let lines: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    let title = item.get("title").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    let url = item.get("url").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    (!title.is_empty() || !url.is_empty()).then(|| format!("{title} {url}").trim().to_owned())
+                })
+                .collect();
+            if !lines.is_empty() {
+                return Some(lines.join("\n"));
+            }
+        }
+    }
+    let raw = String::from_utf8_lossy(body).trim().to_owned();
+    (!raw.is_empty()).then_some(raw)
 }
 
 impl RunActivity {
@@ -190,6 +225,7 @@ impl RunActivity {
             kind: run.order.as_ref().and_then(|order| order.kind.clone()),
             created_at: run.created_at,
             order: run.order.clone(),
+            request_body: run.request_body.clone(),
             failure: None,
             ended_at: None,
             delivery: None,
@@ -206,21 +242,40 @@ impl RunActivity {
                 matches!(d, Some(Delivery::Saved | Delivery::LocalBlocked(_) | Delivery::Failed))
             }
             (RunPhase::Job(phase), _) => phase.is_terminal(),
-            (RunPhase::NotReceived, _) => true,
+            (RunPhase::NotReceived | RunPhase::Answered, _) => true,
             (RunPhase::Unconfirmed | RunPhase::Accepted, _) => false,
         }
     }
 
-    /// Whether an ability page opened after a restart should re-attach this run for progress or retry.
+    /// Whether an ability page or cloud work list opened after a restart should show/re-attach this run.
     pub const fn needs_attention(&self) -> bool {
-        !matches!(self.phase, RunPhase::Unconfirmed)
-            && (!self.allows_next_task() || matches!(self.delivery, Some(Delivery::LocalBlocked(_) | Delivery::Failed)))
+        matches!(self.phase, RunPhase::Answered)
+            || !self.allows_next_task()
+            || matches!(self.delivery, Some(Delivery::LocalBlocked(_) | Delivery::Failed))
     }
 
-    /// Whether this run belongs to `account` and `kind` and still needs progress or local retry on the form.
+    /// Whether this run belongs to `account` and `kind` and still needs progress or retry on the form.
     pub fn reattaches_to(&self, account: &AccountId, kind: &str) -> bool {
         self.account == *account
             && self.needs_attention()
             && self.order.as_ref().and_then(|o| o.kind.as_deref()).or(self.kind.as_deref()) == Some(kind)
+    }
+
+    /// Whether this run is an undelivered standalone tool entry not claimed by an ability form.
+    pub fn is_unclaimed_attention(&self, claimed: &std::collections::BTreeSet<RequestId>) -> bool {
+        !claimed.contains(&self.request_id) && self.tool != FirstPartyCloudTool::Dispatch && self.needs_attention()
+    }
+
+    /// Whether the user may put this entry aside (`LedgerExit::PutAsideByUser`), removing it from
+    /// the cloud work list and ledger. Both the page and the action ask this one rule (I-46).
+    pub const fn may_put_aside(&self) -> bool {
+        matches!(self.phase, RunPhase::Answered | RunPhase::Unconfirmed | RunPhase::NotReceived)
+            || matches!(self.delivery, Some(Delivery::Failed | Delivery::LocalBlocked(_)))
+    }
+
+    /// Whether an ability form bound to this run may begin a send (either starting a new task once
+    /// the previous one ended, or re-asking an unconfirmed send under its persisted key).
+    pub const fn may_begin_from_form(&self) -> bool {
+        matches!(self.phase, RunPhase::Unconfirmed) || self.allows_next_task()
     }
 }

@@ -248,6 +248,11 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
         return children;
     }
     let mut cards: Vec<Node> = groups.into_iter().filter_map(|group| group.draw(props)).collect();
+    if props.channel == CustomizationChannel::Connectors && !props.cloud_tasks.is_empty() {
+        let mut work = cloud_task::forms(&props.cloud_tasks);
+        work.extend(cards);
+        cards = work;
+    }
     // The channel of the packages says it only when it has nothing else to show, those of their parts never.
     let says_none = match props.channel {
         CustomizationChannel::Connectors => true,

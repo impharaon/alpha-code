@@ -30,9 +30,10 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Dig
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
-use crate::artifact::ArtifactRef;
-use crate::delivery::{Delivery, DueRun, Tries};
+use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
+use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure};
+use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
+use crate::outcome::CloudCallFailure;
 use crate::tasks::TaskOrder;
 use crate::tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey,
@@ -195,6 +196,22 @@ pub struct PendingRun {
     /// Whether an accepted job reply still needs to be handed over to the caller (I-46).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_handover: bool,
+    /// Exact request body for an ordered/billable dispatch, persisted before anything leaves so
+    /// an unheard task comes back after a restart with the same body and idempotency key (I-46).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<Vec<u8>>,
+    /// Caller-requested project-relative output path for `ImageGenerate`, persisted before send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_to: Option<String>,
+    /// Project-relative path of a paid generated image once written to disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_file: Option<String>,
+    /// Latest local filesystem failure while saving a paid generated image, kept across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_failure: Option<LocalIoFailure>,
+    /// Terminal artifact failure on the last save attempt of a paid generated image.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_failed: bool,
 }
 
 impl PendingRun {
@@ -206,6 +223,30 @@ impl PendingRun {
     /// Whether nobody wants its job any more. It runs, and costs, until the cloud says that it ended.
     pub fn is_unwanted(&self) -> bool {
         self.stop_wanted || (!self.asked_by.is_empty() && self.asked_by.iter().all(|ask| ask.gave_up))
+    }
+
+    fn needs_image_fetch(&self) -> bool {
+        self.tool == FirstPartyCloudTool::ImageGenerate
+            && matches!(self.state, PendingState::Answered { .. })
+            && self.saved_file.is_none()
+            && !self.delivery_failed
+            && self.order.is_some()
+    }
+
+    fn image_delivery(&self, tries: &BTreeMap<RequestId, Tries>) -> Delivery {
+        if self.saved_file.is_some() {
+            return Delivery::Saved;
+        }
+        if self.delivery_failed {
+            return Delivery::Failed;
+        }
+        if let Some(failure) = self.local_failure {
+            return Delivery::LocalBlocked(failure);
+        }
+        match tries.get(&self.request_id) {
+            Some(tries) if tries.count > SOON.len() => Delivery::Retrying,
+            _ => Delivery::Fetching,
+        }
     }
 
     fn has_caller(&self, scope: Sha256Digest) -> bool {
@@ -385,6 +426,8 @@ pub(crate) struct Ledger {
     pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
     /// The attempts at the files of jobs that ended.
     pub(crate) tries: BTreeMap<CloudJobId, Tries>,
+    /// The attempts at fetching/saving paid generated images whose bytes are not on disk yet.
+    pub(crate) image_tries: BTreeMap<RequestId, Tries>,
     /// Jobs the cloud said it does not stop. Nobody tells it again but the user, or the next start.
     kept_on: BTreeSet<CloudJobId>,
     /// Runs that left the ledger in this process.
@@ -461,15 +504,109 @@ impl Ledger {
         {
             return Some(idx);
         }
-        if call.tool == FirstPartyCloudTool::Dispatch {
+        if call.tool == FirstPartyCloudTool::Dispatch && scope.is_none() {
             let session = |order: &Option<TaskOrder>| order.as_ref().and_then(|order| order.session.clone());
             return self.document.runs.iter().position(|run| {
-                (run.tool, &run.account, run.body_digest) == (call.tool, account, body)
+                run.caller.is_none()
+                    && (run.tool, &run.account, run.body_digest) == (call.tool, account, body)
                     && (run.state.is_unheard() || self.inflight.contains_key(&run.request_id))
                     && session(&run.order) == session(&call.order)
             });
         }
         None
+    }
+
+    pub(crate) fn activity_of_run(&self, run: &PendingRun) -> RunActivity {
+        let phase = match &run.state {
+            PendingState::Accepted { job, .. } => {
+                self.phases.get(job).copied().map_or(RunPhase::Accepted, RunPhase::Job)
+            }
+            PendingState::Answered { .. } => RunPhase::Answered,
+            PendingState::NotReceived => RunPhase::NotReceived,
+            PendingState::PreCommitted | PendingState::Unconfirmed { .. } => RunPhase::Unconfirmed,
+        };
+        let mut item = RunActivity { is_stopping: self.is_stopping(run), ..RunActivity::of(run, phase) };
+        if let PendingState::Answered { body } = &run.state {
+            item.answer = extract_answered_text(run.tool, body);
+            item.saved_files = run.saved_file.iter().cloned().collect();
+            if run.tool == FirstPartyCloudTool::ImageGenerate {
+                item.delivery = Some(run.image_delivery(&self.image_tries));
+            }
+        }
+        item
+    }
+
+    /// ONE unified rule governing when an operation may leave `PendingRunsDocument` (I-46):
+    /// (a) proven never to have left this machine (or definitely refused on its first send),
+    /// (b) its result is with the user (files saved on disk, or text reply taken by the asking engine), or
+    /// (c) the user explicitly put it aside.
+    pub(crate) fn exit_run(&mut self, request_id: &RequestId, exit: LedgerExit) -> Result<bool, DomainError> {
+        let Some(index) = self.position(request_id) else { return Ok(false) };
+        let allowed = {
+            let run = &self.document.runs[index];
+            match exit {
+                LedgerExit::ProvenNeverSent => {
+                    self.check_binding(index, None)?;
+                    !matches!(run.state, PendingState::Answered { .. } | PendingState::Accepted { .. })
+                }
+                LedgerExit::DeliveredToUser => {
+                    self.check_binding(index, None)?;
+                    matches!(run.state, PendingState::Answered { .. })
+                        && (run.tool != FirstPartyCloudTool::ImageGenerate
+                            || run.order.is_none()
+                            || run.saved_file.is_some())
+                }
+                LedgerExit::PutAsideByUser => {
+                    !self.inflight.contains_key(request_id)
+                        && (self.activity_of_run(run).may_put_aside() || run.is_unwanted())
+                }
+            }
+        };
+        if !allowed {
+            return Ok(false);
+        }
+        self.document.runs.remove(index);
+        self.image_tries.remove(request_id);
+        Ok(true)
+    }
+
+    /// Retires a `DueRun` from `PendingRunsDocument` ONLY when its files are saved (`DeliveredToUser`)
+    /// or the user explicitly put it aside (`PutAsideByUser`) — never on `Attempt::Failed` (I-46).
+    pub(crate) fn exit_due_at(&mut self, index: usize, exit: LedgerExit) -> Option<DueRun> {
+        let allowed = match exit {
+            LedgerExit::DeliveredToUser => true,
+            LedgerExit::PutAsideByUser => {
+                let due = &self.document.due[index];
+                due.activity(due.delivery(&self.tries)).may_put_aside()
+            }
+            LedgerExit::ProvenNeverSent => false,
+        };
+        if !allowed {
+            return None;
+        }
+        let due = self.document.due.remove(index);
+        self.tries.remove(&due.job);
+        Some(due)
+    }
+
+    fn move_to_lost_results(&mut self, request_id: &RequestId) -> Result<(), DomainError> {
+        let Some(index) = self.position(request_id) else { return Ok(()) };
+        self.check_binding(index, None)?;
+        let run = self.document.runs.remove(index);
+        self.image_tries.remove(request_id);
+        for caller in run.caller.into_iter().chain(run.extra_callers) {
+            let lost = LostResult {
+                request_id: run.request_id.clone(),
+                account: run.account.clone(),
+                tool: run.tool,
+                body_digest: run.body_digest,
+                caller,
+            };
+            if !self.document.lost_results.contains(&lost) {
+                self.document.lost_results.push(lost);
+            }
+        }
+        Ok(())
     }
 
     fn scoped_lost_result(
@@ -611,11 +748,26 @@ impl Drop for OperationFlightGuard<'_> {
     }
 }
 
+/// The only three grounds on which a billable entry may leave `PendingRunsDocument` (I-46).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerExit {
+    /// (a) Proven never to have left this machine, or definitely refused on its first send.
+    ProvenNeverSent,
+    /// (b) Its result is with the user: files saved on disk, or text reply taken by the asking engine.
+    DeliveredToUser,
+    /// (c) The user explicitly put the entry aside.
+    PutAsideByUser,
+}
+
 /// Outcome of executing an operation's HTTP send(s) under its single persisted attempt budget.
 enum BudgetOutcome {
     Attempted(Result<CloudAnswer, MutationFailure<CloudFailure>>),
+    /// Proven never to have left this machine (`never_sent == true` with 0 prior wire attempts).
+    NeverSent,
     CancelledBeforeFirstSend,
-    LeaderHandoff { cause: AmbiguousCause },
+    LeaderHandoff {
+        cause: AmbiguousCause,
+    },
     PreSendStorage(DomainError),
 }
 
@@ -705,27 +857,256 @@ impl CloudJobService {
     /// What `account` runs or ran in the cloud, newest first. Runs of another one are left out.
     pub fn activity(&self, account: &AccountId) -> Vec<RunActivity> {
         let ledger = self.ledger();
-        let running = ledger
-            .document
-            .runs
-            .iter()
-            .filter(|run| run.account == *account && !matches!(run.state, PendingState::Answered { .. }))
-            .map(|run| {
-                let phase = match &run.state {
-                    PendingState::Accepted { job, .. } => {
-                        ledger.phases.get(job).copied().map_or(RunPhase::Accepted, RunPhase::Job)
-                    }
-                    PendingState::NotReceived => RunPhase::NotReceived,
-                    _ => RunPhase::Unconfirmed,
-                };
-                RunActivity { is_stopping: ledger.is_stopping(run), ..RunActivity::of(run, phase) }
-            });
+        let running =
+            ledger.document.runs.iter().filter(|run| run.account == *account).map(|run| ledger.activity_of_run(run));
         let due = ledger.document.due.iter().filter(|due| due.account == *account);
         let due = due.map(|due| due.activity(due.delivery(&ledger.tries)));
         let mut activity: Vec<RunActivity> =
             ledger.recent.iter().filter(|run| run.account == *account).cloned().chain(due).chain(running).collect();
         activity.sort_by_key(|run| std::cmp::Reverse(run.created_at));
         activity
+    }
+
+    /// Marks a paid answer as handed over to the user's side: removes [`PendingState::Answered`]
+    /// from `PendingRuns` (ONLY when its files, if any, are also saved on disk!) and clears
+    /// `awaiting_handover` on [`PendingState::Accepted`].
+    pub fn note_handed_over(&self, request_id: &RequestId, storage: &dyn CloudStoragePorts) {
+        enum Action {
+            Exit,
+            ClearAccepted,
+            None,
+        }
+        let action = {
+            let mut ledger = self.ledger();
+            match ledger.position(request_id) {
+                Some(idx) if matches!(ledger.document.runs[idx].state, PendingState::Answered { .. }) => Action::Exit,
+                Some(idx) if ledger.document.runs[idx].awaiting_handover => {
+                    ledger.document.runs[idx].awaiting_handover = false;
+                    Action::ClearAccepted
+                }
+                _ => Action::None,
+            }
+        };
+        match action {
+            Action::Exit => {
+                let _ = self.exit_run(request_id, LedgerExit::DeliveredToUser, storage);
+            }
+            Action::ClearAccepted => {
+                self.persist_best_effort(storage);
+            }
+            Action::None => {}
+        }
+    }
+
+    /// Explicitly puts an undelivered, unknown or failed operation of `account` aside on the
+    /// user's own action (`LedgerExit::PutAsideByUser`), removing it from the ledger (I-46).
+    pub fn put_aside(
+        &self,
+        request_id: &RequestId,
+        account: &AccountId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<bool, DomainError> {
+        let changed = {
+            let mut ledger = self.ledger();
+            let mut removed = false;
+            if let Some(idx) = ledger.position(request_id) {
+                if ledger.document.runs[idx].account != *account {
+                    return Err(DomainError::StaleEpoch);
+                }
+                removed |= ledger.exit_run(request_id, LedgerExit::PutAsideByUser)?;
+            }
+            if let Some(idx) = ledger.document.due.iter().position(|d| &d.request_id == request_id) {
+                if ledger.document.due[idx].account != *account {
+                    return Err(DomainError::StaleEpoch);
+                }
+                removed |= ledger.exit_due_at(idx, LedgerExit::PutAsideByUser).is_some();
+            }
+            let before = ledger.recent.len();
+            ledger.recent.retain(|r| !(&r.request_id == request_id && &r.account == account && r.may_put_aside()));
+            let recent_removed = ledger.recent.len() != before;
+            if !removed && recent_removed {
+                return Ok(true);
+            }
+            removed
+        };
+        if changed {
+            self.persist_best_effort(storage);
+        }
+        Ok(changed)
+    }
+
+    /// Paid generated images of `account` whose bytes are not saved on disk yet and are due for a
+    /// free re-fetch `now` under the single `Tries` schedule (I-46).
+    pub fn due_images(&self, account: &AccountId, now: MonotonicInstant) -> Vec<PendingRun> {
+        let ledger = self.ledger();
+        ledger
+            .document
+            .runs
+            .iter()
+            .filter(|run| run.account == *account && run.needs_image_fetch() && !ledger.busy.contains(&run.request_id))
+            .filter(|run| ledger.image_tries.get(&run.request_id).is_none_or(|t| t.is_over(now)))
+            .cloned()
+            .collect()
+    }
+
+    /// Clears retry backoff and failure flags on a paid unsaved generated image so the user's
+    /// press on Retry fetches it immediately at zero cost (I-46).
+    pub fn hurry_request(&self, request_id: &RequestId) -> bool {
+        let mut ledger = self.ledger();
+        ledger.image_tries.remove(request_id);
+        let Some(idx) = ledger.position(request_id) else { return false };
+        let run = &mut ledger.document.runs[idx];
+        if run.tool != FirstPartyCloudTool::ImageGenerate
+            || !matches!(run.state, PendingState::Answered { .. })
+            || run.saved_file.is_some()
+        {
+            return false;
+        }
+        run.local_failure = None;
+        run.delivery_failed = false;
+        true
+    }
+
+    /// Fetches, verifies, and writes the bytes of a paid generated image, recording its saved path
+    /// or retryable/terminal delivery attempt on the ledgered `PendingRun` (I-46).
+    /// When `retire_when_saved` is true (background / Retry-button re-fetch), saving the file on
+    /// disk retires the run from `PendingRunsDocument` via [`LedgerExit::DeliveredToUser`] while
+    /// keeping its `Delivery::Saved` row in `recent` for the open window.
+    pub fn deliver_generated_image(
+        &self,
+        request_id: &RequestId,
+        origin_epoch: AccountEpoch,
+        body: &[u8],
+        retire_when_saved: bool,
+        ctx: &CloudContext<'_>,
+        write_file: impl FnOnce(&ArtifactRef, &[u8]) -> Result<(std::path::PathBuf, String), ImageSaveFailure>,
+    ) -> Result<String, CloudCallFailure> {
+        let record_attempt = |attempt: Attempt| {
+            let current = ctx.account.current();
+            if attempt == Attempt::Frozen || current.epoch != origin_epoch {
+                return;
+            }
+            let now = ctx.clock.monotonic();
+            let persist = {
+                let mut ledger = self.ledger();
+                let Some(idx) = ledger.position(request_id) else { return };
+                if !current.is(&ledger.document.runs[idx].account) {
+                    return;
+                }
+                match attempt {
+                    Attempt::Unanswered | Attempt::LocalFailed(_) => {
+                        let local = match attempt {
+                            Attempt::LocalFailed(f) => Some(f),
+                            _ => None,
+                        };
+                        let run = &mut ledger.document.runs[idx];
+                        let changed = run.local_failure != local || run.delivery_failed;
+                        run.local_failure = local;
+                        run.delivery_failed = false;
+                        let next = Tries::next(ledger.image_tries.get(request_id).copied(), now);
+                        ledger.image_tries.insert(request_id.clone(), next);
+                        changed
+                    }
+                    Attempt::Failed => {
+                        ledger.image_tries.remove(request_id);
+                        let run = &mut ledger.document.runs[idx];
+                        let changed = !run.delivery_failed || run.local_failure.is_some();
+                        run.local_failure = None;
+                        run.delivery_failed = true;
+                        changed
+                    }
+                    Attempt::Saved | Attempt::Frozen => false,
+                }
+            };
+            if persist {
+                self.persist_best_effort(ctx.storage);
+            }
+        };
+        let Ok(image) = GeneratedImage::decode(body) else {
+            record_attempt(Attempt::Failed);
+            return Err(CloudCallFailure::unusable_image_answer(request_id));
+        };
+        if let Err(refusal) = image.artifact.check_size() {
+            record_attempt(Attempt::Failed);
+            return Err(CloudCallFailure::unsaved_image(
+                refusal.code(),
+                &refusal.to_string(),
+                image.artifact.id(),
+                request_id,
+            ));
+        }
+        let bytes = match self.read_artifact_bytes(&image.artifact, ctx) {
+            Ok(bytes) => bytes,
+            Err(DomainError::StaleEpoch) => {
+                return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+            }
+            Err(DomainError::Refused(CloudFailure::Unauthorized)) => {
+                record_attempt(Attempt::Unanswered);
+                return Err(CloudCallFailure::unsaved_image(
+                    "not-authenticated",
+                    &CloudFailure::Unauthorized.to_string(),
+                    image.artifact.id(),
+                    request_id,
+                ));
+            }
+            Err(err @ DomainError::Refused(_)) => {
+                record_attempt(Attempt::of_error(&err));
+                let why = match &err {
+                    DomainError::Refused(f) => f.to_string(),
+                    _ => err.to_string(),
+                };
+                return Err(CloudCallFailure::unsaved_image("not-found", &why, image.artifact.id(), request_id));
+            }
+            Err(_) => {
+                record_attempt(Attempt::Unanswered);
+                return Err(CloudCallFailure::unsaved_image(
+                    "network",
+                    "the cloud did not answer",
+                    image.artifact.id(),
+                    request_id,
+                ));
+            }
+        };
+        if let Err(refusal) = image.artifact.verify(&bytes) {
+            record_attempt(Attempt::Failed);
+            return Err(CloudCallFailure::unsaved_image(
+                refusal.code(),
+                &refusal.to_string(),
+                image.artifact.id(),
+                request_id,
+            ));
+        }
+        if ctx.account.current_epoch() != origin_epoch {
+            return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+        }
+        match write_file(&image.artifact, &bytes) {
+            Ok((full_path, rel_path)) => {
+                {
+                    let mut ledger = self.ledger();
+                    ledger.image_tries.remove(request_id);
+                    if let Some(idx) = ledger.position(request_id) {
+                        let run = &mut ledger.document.runs[idx];
+                        run.saved_file = Some(rel_path);
+                        run.local_failure = None;
+                        run.delivery_failed = false;
+                        if retire_when_saved {
+                            let mut recent = RunActivity::of(run, RunPhase::Answered);
+                            recent.saved_files = run.saved_file.iter().cloned().collect();
+                            recent.delivery = Some(Delivery::Saved);
+                            if ledger.exit_run(request_id, LedgerExit::DeliveredToUser).unwrap_or(false) {
+                                ledger.keep_recent(recent);
+                            }
+                        }
+                    }
+                }
+                self.persist_best_effort(ctx.storage);
+                Ok(image.saved_document(&full_path, &bytes))
+            }
+            Err(save_err) => {
+                record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
+                Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, image.artifact.id(), request_id))
+            }
+        }
     }
 
     /// Whether the end of `job` was known before the ledger was read: that it ended is no news, although its
@@ -768,36 +1149,6 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         self.send_new_inner(None, call, planner, true, ctx)
-    }
-
-    /// Marks a paid answer as handed over to the user's side: removes [`PendingState::Answered`]
-    /// from `PendingRuns` and clears `awaiting_handover` on [`PendingState::Accepted`].
-    pub fn note_handed_over(&self, request_id: &RequestId, storage: &dyn CloudStoragePorts) {
-        enum Action {
-            Remove,
-            ClearAccepted,
-            None,
-        }
-        let action = {
-            let mut ledger = self.ledger();
-            match ledger.position(request_id) {
-                Some(idx) if matches!(ledger.document.runs[idx].state, PendingState::Answered { .. }) => Action::Remove,
-                Some(idx) if ledger.document.runs[idx].awaiting_handover => {
-                    ledger.document.runs[idx].awaiting_handover = false;
-                    Action::ClearAccepted
-                }
-                _ => Action::None,
-            }
-        };
-        match action {
-            Action::Remove => {
-                let _ = self.remove(request_id, storage);
-            }
-            Action::ClearAccepted => {
-                self.persist_best_effort(storage);
-            }
-            Action::None => {}
-        }
     }
 
     /// [`Self::dispatch`] for the tool call `caller` that waits for the answer to a video question.
@@ -923,6 +1274,11 @@ impl CloudJobService {
                     // Attempt 1 is recorded on disk BEFORE leaving the machine.
                     attempts: 1,
                     awaiting_handover: false,
+                    request_body: (call.tool == FirstPartyCloudTool::Dispatch).then(|| call.body.clone()),
+                    save_to: (call.tool == FirstPartyCloudTool::ImageGenerate).then(|| call.save_to.clone()).flatten(),
+                    saved_file: None,
+                    local_failure: None,
+                    delivery_failed: false,
                 });
             }
             (request, claim, flight_guard)
@@ -946,7 +1302,7 @@ impl CloudJobService {
             self.send_with_budget(&request, 0, call.tool.is_billable(), false, false, shared_flight.as_deref(), ctx);
         match budget {
             BudgetOutcome::CancelledBeforeFirstSend => {
-                let _ = self.remove(request.request_id(), ctx.storage);
+                let _ = self.exit_run(request.request_id(), LedgerExit::ProvenNeverSent, ctx.storage);
                 drop(claim);
                 let res = Ok(DispatchOutcome::CancelledBeforeSend);
                 if let Some(guard) = flight_guard {
@@ -954,8 +1310,18 @@ impl CloudJobService {
                 }
                 res
             }
+            BudgetOutcome::NeverSent => {
+                let request_id = request.request_id().clone();
+                let _ = self.exit_run(&request_id, LedgerExit::ProvenNeverSent, ctx.storage);
+                drop(claim);
+                let raw = Ok(DispatchOutcome::NotReceived { request_id: request_id.clone() });
+                if let Some(guard) = flight_guard {
+                    guard.finish(&raw);
+                }
+                raw.map(|outcome| heard(outcome, &request_id, request.epoch(), ctx))
+            }
             BudgetOutcome::PreSendStorage(error) => {
-                let _ = self.remove(request.request_id(), ctx.storage);
+                let _ = self.exit_run(request.request_id(), LedgerExit::ProvenNeverSent, ctx.storage);
                 drop(claim);
                 let err = Err(error);
                 if let Some(guard) = flight_guard {
@@ -1123,7 +1489,7 @@ impl CloudJobService {
         let (epoch, run) = self.current_run(request_id, ctx)?;
         if let PendingState::Answered { body } = run.state {
             if !await_handover {
-                let _ = self.remove(request_id, ctx.storage);
+                let _ = self.exit_run(request_id, LedgerExit::DeliveredToUser, ctx.storage);
             }
             return Ok(DispatchOutcome::Answered { request_id: request_id.clone(), body });
         }
@@ -1152,6 +1518,20 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         self.send_again_inner(request_id, call, planner, false, false, ctx)
+    }
+
+    /// Resends an unheard task directly from its persisted request body and order under the
+    /// exact same `request_id` and `idempotency_key`, etiam across a restart (I-46).
+    pub fn resend_persisted(
+        &self,
+        request_id: &RequestId,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
+        let (_, run) = self.current_run(request_id, ctx)?;
+        let body = run.request_body.ok_or(DomainError::InvalidCall)?;
+        let call = CloudToolCall { order: run.order, ..CloudToolCall::new(run.tool, body) };
+        self.send_again_inner(request_id, &call, planner, false, false, ctx)
     }
 
     fn send_again_inner(
@@ -1202,6 +1582,9 @@ impl CloudJobService {
             if let Some(index) = ledger.position(request_id) {
                 ledger.document.runs[index].state = PendingState::PreCommitted;
                 ledger.document.runs[index].attempts = prior_attempts.saturating_add(1);
+                if call.order.is_some() {
+                    ledger.document.runs[index].order.clone_from(&call.order);
+                }
             }
         }
         if let Err(error) = self.persist(ctx.storage) {
@@ -1250,6 +1633,25 @@ impl CloudJobService {
                 };
                 flight_guard.finish(&res);
                 res.map(|o| heard(o, request_id, epoch, ctx))
+            }
+            BudgetOutcome::NeverSent => {
+                let cause = match &saved_state {
+                    PendingState::Unconfirmed { cause } => *cause,
+                    _ => AmbiguousCause::Transport,
+                };
+                if is_unknown {
+                    self.restore_run_best_effort(request_id, saved_state, prior_attempts, ctx.storage);
+                    drop(claim);
+                    let res = Ok(DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause });
+                    flight_guard.finish(&res);
+                    res.map(|o| heard(o, request_id, epoch, ctx))
+                } else {
+                    let _ = self.exit_run(request_id, LedgerExit::ProvenNeverSent, ctx.storage);
+                    drop(claim);
+                    let res = Ok(DispatchOutcome::NotReceived { request_id: request_id.clone() });
+                    flight_guard.finish(&res);
+                    res.map(|o| heard(o, request_id, epoch, ctx))
+                }
             }
             BudgetOutcome::PreSendStorage(error) => {
                 let cause = match &saved_state {
@@ -1356,6 +1758,52 @@ impl CloudJobService {
         }
     }
 
+    /// Reads `artifact` and verifies its size and digest against the cloud's descriptor.
+    pub fn read_verified_artifact(
+        &self,
+        artifact: &ArtifactRef,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<u8>, DomainError> {
+        let bad = |_| DomainError::ContractIncompatible;
+        artifact.check_size().map_err(bad)?;
+        let bytes = self.read_artifact_bytes(artifact, ctx)?;
+        artifact.verify(&bytes).map_err(bad)?;
+        Ok(bytes)
+    }
+
+    /// Queries every job in `jobs`, continuing past individual failures and reporting the first error.
+    pub fn query_many(
+        &self,
+        jobs: &[CloudJobId],
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> (Result<(), DomainError>, Vec<JobStatus>) {
+        let (mut followed, mut heard) = (Ok(()), Vec::new());
+        for job in jobs {
+            match self.query(job, planner, ctx) {
+                Ok(status) => heard.push(status),
+                Err(error) => followed = followed.and(Err(error)),
+            }
+        }
+        (followed, heard)
+    }
+
+    /// Reconciles read-only every unknown run of `account` and polls every active job of `account`.
+    pub fn follow_account_runs(
+        &self,
+        account: &AccountId,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> (Result<(), DomainError>, Vec<JobStatus>) {
+        let mut looked_up = Ok(());
+        for request in self.unknown(account) {
+            looked_up = looked_up.and(self.reconcile(&request, ctx).map(|_| ()));
+        }
+        let ids: Vec<CloudJobId> = self.pollable(account).iter().filter_map(PendingRun::job).cloned().collect();
+        let (followed, heard) = self.query_many(&ids, planner, ctx);
+        (looked_up.and(followed), heard)
+    }
+
     /// Sends a tool request under ONE budget owned by `codepuppy-cloud` (I-46):
     /// - Only `JobDispatch` without request-id lookup may repeat an ambiguous send under the same
     ///   key, within ONE budget of [`DISPATCH_MAX_ATTEMPTS`] total HTTP sends (including any 401
@@ -1417,16 +1865,24 @@ impl CloudJobService {
                     && let Err(error) =
                         self.persist_attempts_before_send(request_id, paid.saturating_add(1), paid, ctx.storage)
                 {
-                    if paid == 0 {
+                    if prior_attempts == 0 {
                         return BudgetOutcome::PreSendStorage(error);
                     }
                     return BudgetOutcome::Attempted(obs.answer);
                 }
                 let obs2 = ctx.transport.send_observed(request);
-                if obs2.never_sent && is_billable {
-                    self.set_attempts(request_id, paid);
+                if obs2.never_sent {
+                    if is_billable {
+                        self.set_attempts(request_id, prior_attempts);
+                    }
+                    if prior_attempts == 0 {
+                        return BudgetOutcome::NeverSent;
+                    }
                 }
                 return BudgetOutcome::Attempted(obs2.answer);
+            }
+            if obs.never_sent && prior_attempts == 0 {
+                return BudgetOutcome::NeverSent;
             }
             return BudgetOutcome::Attempted(obs.answer);
         }
@@ -1442,6 +1898,7 @@ impl CloudJobService {
         }
         let mut local_tries: u32 = 0;
         let mut paid_attempts = prior_attempts;
+        let mut any_uncertain_wire_send = prior_attempts > 0;
         let mut renewed_once = false;
         let mut pause_step: u32 = 0;
         let mut last_ambiguous: Option<MutationFailure<CloudFailure>> = None;
@@ -1449,12 +1906,12 @@ impl CloudJobService {
             local_tries = local_tries.saturating_add(1);
             if local_tries > 1 {
                 if abandoned() {
-                    if paid_attempts == 0 {
+                    if !any_uncertain_wire_send {
                         return BudgetOutcome::CancelledBeforeFirstSend;
                     }
                     return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
                 }
-                if ctx.transport.is_cancelled() && has_waiters() && paid_attempts > 0 {
+                if ctx.transport.is_cancelled() && has_waiters() && any_uncertain_wire_send {
                     let cause = match &last_ambiguous {
                         Some(MutationFailure::Ambiguous { cause, .. }) => *cause,
                         _ => AmbiguousCause::Transport,
@@ -1469,7 +1926,7 @@ impl CloudJobService {
                         ctx.storage,
                     )
                 {
-                    if paid_attempts == 0 {
+                    if !any_uncertain_wire_send {
                         return BudgetOutcome::PreSendStorage(error);
                     }
                     return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
@@ -1482,6 +1939,9 @@ impl CloudJobService {
                 }
             } else {
                 paid_attempts = paid_attempts.saturating_add(1);
+                if !matches!(obs.answer, Err(MutationFailure::Definite { .. })) {
+                    any_uncertain_wire_send = true;
+                }
             }
             match obs.answer {
                 Ok(ok) => return BudgetOutcome::Attempted(Ok(ok)),
@@ -1509,8 +1969,18 @@ impl CloudJobService {
                 }
                 Err(failure @ MutationFailure::Ambiguous { cause, .. }) => {
                     last_ambiguous = Some(failure);
+                    let finish_ambig = |svc: &Self, ambig: Option<MutationFailure<CloudFailure>>| {
+                        if !any_uncertain_wire_send {
+                            if is_billable {
+                                svc.set_attempts(request_id, 0);
+                            }
+                            BudgetOutcome::NeverSent
+                        } else {
+                            BudgetOutcome::Attempted(Err(ambig.unwrap_or_else(ambig_transport)))
+                        }
+                    };
                     if local_tries >= local_limit || abandoned() || ctx.account.current_epoch() != request.epoch() {
-                        return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
+                        return finish_ambig(self, last_ambiguous);
                     }
                     if ctx.transport.is_cancelled() && has_waiters() {
                         return BudgetOutcome::LeaderHandoff { cause };
@@ -1524,10 +1994,10 @@ impl CloudJobService {
                         {
                             return BudgetOutcome::LeaderHandoff { cause };
                         }
-                        return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
+                        return finish_ambig(self, last_ambiguous);
                     }
                     if abandoned() || ctx.account.current_epoch() != request.epoch() {
-                        return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
+                        return finish_ambig(self, last_ambiguous);
                     }
                     if ctx.transport.is_cancelled() && has_waiters() {
                         return BudgetOutcome::LeaderHandoff { cause };
@@ -1946,12 +2416,18 @@ impl CloudJobService {
                 if await_handover && self.run(&request_id).is_some() {
                     self.set_state(&request_id, PendingState::Answered { body: body.clone() }, ctx.storage)?;
                 } else {
-                    self.remove(&request_id, ctx.storage)?;
+                    {
+                        let mut ledger = self.ledger();
+                        if let Some(index) = ledger.position(&request_id) {
+                            ledger.document.runs[index].state = PendingState::Answered { body: body.clone() };
+                        }
+                    }
+                    self.exit_run(&request_id, LedgerExit::DeliveredToUser, ctx.storage)?;
                 }
                 Ok(DispatchOutcome::Answered { request_id, body })
             }
             Err(MutationFailure::Definite { error }) => {
-                self.remove(&request_id, ctx.storage)?;
+                self.exit_run(&request_id, LedgerExit::ProvenNeverSent, ctx.storage)?;
                 Ok(DispatchOutcome::Refused { request_id, failure: error, prior_unconfirmed: false })
             }
             Err(MutationFailure::Ambiguous { cause, .. }) => {
@@ -1998,8 +2474,8 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
             ReconcileFinding::Received { job: None } => {
-                self.record_lost_result(&request_id);
-                self.remove(&request_id, ctx.storage)?;
+                self.ledger().move_to_lost_results(&request_id)?;
+                self.persist_best_effort(ctx.storage);
                 Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
             }
             ReconcileFinding::NotReceived => {
@@ -2031,33 +2507,17 @@ impl CloudJobService {
         Ok(())
     }
 
-    fn record_lost_result(&self, request_id: &RequestId) {
-        let mut ledger = self.ledger();
-        let Some(index) = ledger.position(request_id) else { return };
-        let run = ledger.document.runs[index].clone();
-        for caller in run.caller.into_iter().chain(run.extra_callers) {
-            let lost = LostResult {
-                request_id: run.request_id.clone(),
-                account: run.account.clone(),
-                tool: run.tool,
-                body_digest: run.body_digest,
-                caller,
-            };
-            if !ledger.document.lost_results.contains(&lost) {
-                ledger.document.lost_results.push(lost);
-            }
+    fn exit_run(
+        &self,
+        request_id: &RequestId,
+        exit: LedgerExit,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<bool, DomainError> {
+        let removed = self.ledger().exit_run(request_id, exit)?;
+        if removed {
+            self.persist_best_effort(storage);
         }
-    }
-
-    fn remove(&self, request_id: &RequestId, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
-        {
-            let mut ledger = self.ledger();
-            let Some(index) = ledger.position(request_id) else { return Ok(()) };
-            ledger.check_binding(index, None)?;
-            ledger.document.runs.remove(index);
-        }
-        self.persist_best_effort(storage);
-        Ok(())
+        Ok(removed)
     }
 
     pub(crate) fn persist(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {

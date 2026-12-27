@@ -404,10 +404,14 @@ impl CloudToolCall {
             (None, _) => true,
         };
         let dispatches = self.tool == FirstPartyCloudTool::Dispatch;
-        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none() && self.order.is_none());
+        let order_ok = self.order.is_none()
+            || dispatches
+            || (self.tool == FirstPartyCloudTool::ImageGenerate
+                && self.order.as_ref().is_some_and(|o| o.kind.is_none() && o.session.is_none()));
+        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
         let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
         let save_ok = self.save_to.is_none() || self.tool == FirstPartyCloudTool::ImageGenerate;
-        job_ok && video_ok && dispatch_ok && task_ok && save_ok
+        job_ok && video_ok && dispatch_ok && order_ok && task_ok && save_ok
     }
 }
 

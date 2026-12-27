@@ -37,17 +37,17 @@ pub mod tools;
 pub mod video_archive;
 
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
-pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
+pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DispatchOutcome, LostResult,
-    PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport, SettledRun,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DispatchOutcome, LedgerExit,
+    LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport, SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
 pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
-pub use preflight::{TaskAdmission, Verdict};
+pub use preflight::{Admission, AdmissionCache, AdmissionSaid, TaskAdmission, Verdict};
 pub use schedules::{
     FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };

@@ -126,6 +126,36 @@ impl ProjectOutput {
     }
 }
 
+/// Resolved destination of a generated image inside a session's project folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePlace {
+    project: ProjectFolder,
+    /// Caller-named output file; when `None`, the image uses the domain's default run path.
+    named: Option<(ProjectOutput, String)>,
+}
+
+impl ImagePlace {
+    pub fn find(directory: &str, named: Option<&str>) -> Result<Self, OutputRefusal> {
+        let project = ProjectFolder::open(Path::new(directory))?;
+        let named =
+            named.map(|path| Ok::<_, OutputRefusal>((project.output(path)?, path.replace('\\', "/")))).transpose()?;
+        Ok(Self { project, named })
+    }
+
+    pub fn canonical_directory(&self) -> Result<CanonicalDirectory, OutputRefusal> {
+        self.project.canonical_directory()
+    }
+
+    pub fn write(&self, default_relative: &str, bytes: &[u8]) -> Result<(PathBuf, String), OutputRefusal> {
+        let (out, rel) = match &self.named {
+            Some((out, rel)) => (out.clone(), rel.clone()),
+            None => (self.project.output(default_relative)?, default_relative.to_owned()),
+        };
+        out.write(bytes)?;
+        Ok((out.path().to_path_buf(), rel))
+    }
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

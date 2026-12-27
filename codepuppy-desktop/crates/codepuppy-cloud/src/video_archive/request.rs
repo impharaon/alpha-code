@@ -124,6 +124,38 @@ pub struct VideoStanding {
     pub state: VideoState,
 }
 
+impl VideoStanding {
+    /// Projects a domain [`VideoStanding`] into the engine tool result for `gives_up` (`Cancel`)
+    /// under a transport with `looks_up` request-id reconciliation.
+    pub fn into_tool_result(self, gives_up: bool, looks_up: bool) -> Result<Self, VideoFailure> {
+        match self.state {
+            VideoState::Unconfirmed if !looks_up => Err(VideoFailure::OutcomeUnknown),
+            VideoState::NotReceived => Err(VideoFailure::Unavailable),
+            VideoState::Failed { code } if code == VideoFailure::Cancelled.code() => Err(VideoFailure::Cancelled),
+            VideoState::Failed { code } => Err(VideoFailure::Cloud(code)),
+            VideoState::Cancelled if !gives_up => Err(VideoFailure::Cancelled),
+            _ => Ok(self),
+        }
+    }
+}
+
+impl CloudToolCall {
+    /// Builds a validated cut-clip video question call, refusing empty questions or invalid cuts.
+    pub fn cut_video_question(
+        question: &str,
+        model: Option<&str>,
+        clip: &[u8],
+        range: SourceRange,
+    ) -> Result<Self, VideoFailure> {
+        if question.is_empty() {
+            return Err(VideoFailure::InvalidRequest("question must not be empty"));
+        }
+        Self::video_question(question, model)
+            .with_cut(clip, range)
+            .map_err(|refusal| VideoFailure::InvalidRequest(refusal.message))
+    }
+}
+
 /// A clip the media service of the app cut out of a video, as the engine names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutClip {

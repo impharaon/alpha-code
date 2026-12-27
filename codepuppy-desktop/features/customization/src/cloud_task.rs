@@ -27,6 +27,7 @@ const FIELDS: [&str; 48] = fields!(
 /// The presses of the forms of a page. The index is that of the form.
 const START: &str = "cloud-task/start";
 const CANCEL: &str = "cloud-task/cancel";
+const DISMISS: &str = "cloud-task/dismiss";
 const WAY_ON: &str = "cloud-task/way-on";
 const COPY: &str = "cloud-task/copy";
 /// Here it is that of the form times [`FILES`] and that of the file.
@@ -169,6 +170,10 @@ pub struct CloudTaskView {
     pub waits_for: Option<String>,
     pub step: CloudTaskStep,
     pub failure: Option<CloudTaskFailure>,
+    /// Whether this entry offers a button to put it aside (`CommonClear`).
+    pub can_dismiss: bool,
+    /// True for a standalone cloud work row without an input form of its own.
+    pub is_entry_only: bool,
 }
 
 impl CloudTaskView {
@@ -192,6 +197,7 @@ pub enum CloudTaskAction {
     },
     Start(usize),
     Cancel(usize),
+    Dismiss(usize),
     GoOn {
         task: usize,
         way: CloudTaskWay,
@@ -285,10 +291,12 @@ fn beside(index: usize, task: &CloudTaskView) -> Vec<Node> {
 fn made(index: usize, step: &CloudTaskStep) -> Vec<Node> {
     let CloudTaskStep::Done { folder, answer, files, is_copied } = step else { return Vec::new() };
     let of = |what: &str| format!("cloud-task/{index}:{what}");
-    let done = Stack::row(of("done")).gap(6).children(nodes![
-        Text::new(of("done-word"), Message::CloudTaskDone).size(TextSize::Small).ink(Ink::Tone(Tone::Success)),
-        Text::new(of("done-folder"), folder.clone()).size(TextSize::Small).code(),
-    ]);
+    let mut done_parts =
+        nodes![Text::new(of("done-word"), Message::CloudTaskDone).size(TextSize::Small).ink(Ink::Tone(Tone::Success))];
+    if !folder.is_empty() {
+        done_parts.push(Text::new(of("done-folder"), folder.clone()).size(TextSize::Small).code().into());
+    }
+    let done = Stack::row(of("done")).gap(6).children(done_parts);
     let mut children = nodes![done];
     if let Some(answer) = answer {
         let text = Text::new(of("answer"), answer.clone()).size(TextSize::Small).code();
@@ -327,16 +335,25 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
         children.push(account(index, &task.account));
     }
     children.extend(task.verdict.as_ref().filter(|_| !task.is_busy()).map(|own| verdict(index, own)));
-    let label = match task.step {
-        CloudTaskStep::Sending => Message::CloudTaskSending,
-        CloudTaskStep::Running { .. } => Message::CloudTaskRunning,
-        CloudTaskStep::Open | CloudTaskStep::Done { .. } => Message::CloudTaskStart,
-    };
-    let start = Button::primary(cloud_task_start(index), label).enabled(task.is_open());
-    let start = start.blocked(task.waits_for.clone().filter(|_| task.is_open()).map(ChoiceLabel::Text));
     let mut ways = beside(index, task);
-    ways.push(start.press((START, index)).into());
-    children.push(Stack::row(of("ways")).justify(Justify::End).align(Align::Center).children(ways).into());
+    if task.can_dismiss {
+        ways.push(
+            Button::ghost(format!("{DISMISS}#{index}"), Message::CommonClear).sm().press((DISMISS, index)).into(),
+        );
+    }
+    if !task.is_entry_only {
+        let label = match task.step {
+            CloudTaskStep::Sending => Message::CloudTaskSending,
+            CloudTaskStep::Running { .. } => Message::CloudTaskRunning,
+            CloudTaskStep::Open | CloudTaskStep::Done { .. } => Message::CloudTaskStart,
+        };
+        let start = Button::primary(cloud_task_start(index), label).enabled(task.is_open());
+        let start = start.blocked(task.waits_for.clone().filter(|_| task.is_open()).map(ChoiceLabel::Text));
+        ways.push(start.press((START, index)).into());
+    }
+    if !ways.is_empty() {
+        children.push(Stack::row(of("ways")).justify(Justify::End).align(Align::Center).children(ways).into());
+    }
     children.extend(made(index, &task.step));
     if let Some(failure) = &task.failure {
         let notice = InlineNotice::new(of("failure"), Tone::Danger, failure.words.clone());
@@ -363,8 +380,9 @@ pub fn action(tasks: &[CloudTaskView], intent: UiIntent) -> Option<CloudTaskActi
     let UiIntent::Choose { listbox, index } = intent else { return None };
     let is_shown = |task: usize| task < tasks.len();
     Some(match listbox {
-        START if is_shown(index) => CloudTaskAction::Start(index),
+        START if is_shown(index) && !tasks[index].is_entry_only => CloudTaskAction::Start(index),
         CANCEL if is_shown(index) => CloudTaskAction::Cancel(index),
+        DISMISS if is_shown(index) && tasks[index].can_dismiss => CloudTaskAction::Dismiss(index),
         COPY if is_shown(index) => CloudTaskAction::CopyAnswer(index),
         FILE if is_shown(index / FILES) => CloudTaskAction::OpenFile { task: index / FILES, file: index % FILES },
         WAY_ON => {

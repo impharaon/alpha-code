@@ -18,20 +18,26 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, PreflightBlockReason, ProviderId,
     SelectedInvalidReason, SendBlockReason,
 };
+use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::catalog_wire::{
     ByokCatalogV2, ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, decode_byok_catalog_v2,
     decode_model_catalog_v4, model_traits_index, packaged_byok_catalog, project_byok_providers,
 };
-use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
+use crate::custom_providers::{CustomProviderEdit, CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
+use crate::refresh::{
+    CustomListState, CustomSaveOutcome, EndpointsReadTicket, Event, ListFailure, ListRefresh, Outcome,
+    PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, StoredCatalogTicket,
+};
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
     model_variants, own_default, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
 use crate::{
-    ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, RegistrationSource, SavedDefault,
-    SessionBinding, Snapshot,
+    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, RegistrationSource,
+    SavedDefault, SessionBinding, Snapshot,
 };
 
 /// Account facts of one epoch, as the account domain publishes them.
@@ -139,7 +145,8 @@ impl StoredModels {
     }
 }
 
-/// Owns the models state for one application instance.
+/// Owns the models state for one application instance: catalogs, refresh tokens, engine
+/// registrations, custom endpoints and their switches, and per-chat resolution.
 pub struct ModelsService {
     source: Box<dyn RegistrationSource>,
     account: Option<AccountFacts>,
@@ -151,6 +158,25 @@ pub struct ModelsService {
     custom: Option<CustomProvidersV1>,
     /// The model an earlier run used last: history that orders the list and never decides.
     last_used: Option<ModelKey>,
+    platform_refresh: ListRefresh,
+    platform_of: Option<AccountEpoch>,
+    platform_at: Option<UtcTimestamp>,
+    platform_seq: u64,
+    active_platform_fetch: Option<PlatformFetchTicket>,
+    platform_catalog_rev: u64,
+    providers_refresh: ListRefresh,
+    provider_seq: u64,
+    active_provider_fetch: Option<ProviderFetchTicket>,
+    has_catalog_feed: bool,
+    is_registration_read: bool,
+    registration_of: Option<AccountEpoch>,
+    custom_list: CustomListState,
+    pending_custom: Option<CustomProvidersV1>,
+    switched_off: BTreeSet<ProviderId>,
+    confirmed_switched_off: BTreeSet<ProviderId>,
+    switching: usize,
+    custom_seq: u64,
+    custom_rev: u64,
     snapshot: Snapshot,
 }
 
@@ -165,8 +191,34 @@ impl ModelsService {
             traits: ModelTraitsIndex::default(),
             custom: None,
             last_used: None,
+            platform_refresh: ListRefresh::default(),
+            platform_of: None,
+            platform_at: None,
+            platform_seq: 0,
+            active_platform_fetch: None,
+            platform_catalog_rev: 0,
+            providers_refresh: ListRefresh::default(),
+            provider_seq: 0,
+            active_provider_fetch: None,
+            has_catalog_feed: false,
+            is_registration_read: false,
+            registration_of: None,
+            custom_list: CustomListState::NotRead,
+            pending_custom: None,
+            switched_off: BTreeSet::new(),
+            confirmed_switched_off: BTreeSet::new(),
+            switching: 0,
+            custom_seq: 0,
+            custom_rev: 0,
             snapshot: Snapshot::initial(account_epoch),
         }
+    }
+
+    /// Configures feed availability and initial registration-read state at application start.
+    pub fn configure_start(&mut self, has_catalog_feed: bool, is_staged: bool, epoch: AccountEpoch) {
+        self.has_catalog_feed = has_catalog_feed;
+        self.is_registration_read = !is_staged;
+        self.registration_of = (!is_staged).then_some(epoch);
     }
 
     /// The facts resolved for a new chat nobody picked a model for.
@@ -174,9 +226,452 @@ impl ModelsService {
         &self.snapshot
     }
 
+    /// Alias for [`Self::snapshot_for`] used by host callers.
+    pub fn resolved_for(&self, choice: &ChatChoice) -> Snapshot {
+        self.snapshot_for(choice)
+    }
+
+    /// Whether the platform is paid for the answers of `model`.
+    pub fn is_of_the_platform(&self, model: &EngineModelRef) -> bool {
+        self.key_of(model).source == codepuppy_contracts::models::ModelSource::Platform
+    }
+
     /// The lists of models as they are known now.
     pub const fn catalog_facts(&self) -> &CatalogFacts {
         &self.catalog
+    }
+
+    /// Engine-side ids of direct BYOK providers with a configured local key, independent of catalog filtering.
+    pub fn local_keyed_byok_providers(&self) -> Vec<ProviderId> {
+        self.configured_byok.as_ref().map_or_else(
+            || self.catalog.local_keyed_byok_providers.clone(),
+            |configured| keyed_byok_providers(configured, None),
+        )
+    }
+
+    /// What was found in the custom endpoint document.
+    pub const fn custom_list(&self) -> CustomListState {
+        self.custom_list
+    }
+
+    /// Whether it is known which models there are, or that nothing on disk says so: the endpoint document
+    /// was read, and what an engine registers for whoever is signed in.
+    pub const fn is_known(&self) -> bool {
+        self.is_registration_read && !matches!(self.custom_list, CustomListState::NotRead)
+    }
+
+    /// Whether no engine ever said which models it offers.
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self.snapshot.engine.facts, EngineModelFacts::NotReady)
+    }
+
+    /// When the platform sent the catalog currently in force.
+    pub const fn platform_at(&self) -> Option<UtcTimestamp> {
+        self.platform_at
+    }
+
+    /// Why the user has no newer platform list, once nothing retries by itself any more.
+    pub fn platform_trouble(&self) -> Option<(ListFailure, bool)> {
+        self.platform_refresh.trouble()
+    }
+
+    /// Why the platform's list never came, once nothing tries by itself any more and no kept list exists.
+    pub fn without_catalog(&self) -> Option<ListFailure> {
+        self.platform_refresh.trouble().filter(|_| self.catalog.platform_list.is_none()).map(|(why, _)| why)
+    }
+
+    /// The endpoint list the next change starts from: the one queued for saving, else the domain's list.
+    pub fn latest_custom_list(&self) -> Result<CustomProvidersV1, CustomProviderError> {
+        if let Some(pending) = &self.pending_custom {
+            return Ok(pending.clone());
+        }
+        match self.custom_list {
+            CustomListState::Loaded => Ok(self.custom.clone().unwrap_or_default()),
+            CustomListState::NotStored => Ok(CustomProvidersV1::default()),
+            unread => Err(unread.unread_error()),
+        }
+    }
+
+    /// What the pages show of the endpoint document.
+    pub fn known_endpoints(&self) -> (CustomListState, Option<CustomProvidersV1>) {
+        (self.custom_list, self.latest_custom_list().ok())
+    }
+
+    /// Sequence number for the next queued custom endpoint save.
+    pub const fn next_custom_seq(&self) -> u64 {
+        self.custom_seq + 1
+    }
+
+    /// Ticket capturing the current epoch and platform catalog revision before a disk restore.
+    pub const fn stored_catalog_ticket(&self) -> StoredCatalogTicket {
+        StoredCatalogTicket { epoch: self.snapshot.account_epoch, revision: self.platform_catalog_rev }
+    }
+
+    /// Active platform fetch ticket for `epoch`, minting one if none is currently active for `epoch`.
+    pub fn ensure_platform_ticket(&mut self, epoch: AccountEpoch) -> PlatformFetchTicket {
+        self.turn_to_account(epoch);
+        if let Some(ticket) = self.active_platform_fetch.filter(|ticket| ticket.epoch == epoch) {
+            return ticket;
+        }
+        self.mint_platform_ticket(epoch)
+    }
+
+    /// Ticket for a background re-read of the custom endpoints file when no save is in flight.
+    pub const fn begin_endpoints_read(&self) -> Option<EndpointsReadTicket> {
+        if matches!(self.custom_list, CustomListState::NotRead) || self.pending_custom.is_some() {
+            None
+        } else {
+            Some(EndpointsReadTicket { revision: self.custom_rev })
+        }
+    }
+
+    /// Begins looking up engine registrations for `epoch` once per account epoch.
+    pub fn begin_registration_lookup(
+        &mut self,
+        epoch: AccountEpoch,
+        account_known: bool,
+        has_managed_engine: bool,
+        seen: u64,
+    ) -> Option<RegistrationTicket> {
+        let is_fixed = self.registration_of.is_some() && !has_managed_engine;
+        if !account_known || is_fixed || self.registration_of == Some(epoch) {
+            return None;
+        }
+        self.registration_of = Some(epoch);
+        self.is_registration_read = false;
+        Some(RegistrationTicket { epoch, seen })
+    }
+
+    /// `(provider_id, base_url)` pairs referenced by the committed or pending custom endpoint lists,
+    /// once the stored endpoint state is known.
+    pub fn kept_services(&self) -> Option<BTreeSet<(ProviderId, String)>> {
+        if !matches!(self.custom_list, CustomListState::Loaded | CustomListState::NotStored) {
+            return None;
+        }
+        let entries = self.custom.iter().chain(&self.pending_custom).flat_map(CustomProvidersV1::entries);
+        Some(entries.map(|entry| (entry.provider_id.clone(), entry.base_url.clone())).collect())
+    }
+
+    /// Synchronizes `has_credential` across committed and pending custom endpoints from `keyed` `(provider, address)` pairs.
+    pub fn sync_custom_credentials(&mut self, keyed: &BTreeSet<(ProviderId, String)>) -> bool {
+        let mut changed = false;
+        if let Some(mut pending) = self.pending_custom.clone() {
+            for entry in pending.entries().to_vec() {
+                let has_credential = keyed.contains(&(entry.provider_id.clone(), entry.base_url.clone()));
+                if entry.has_credential != has_credential
+                    && let Ok(next) = pending
+                        .apply(CustomProviderEdit::SetCredential { provider_id: entry.provider_id, has_credential })
+                {
+                    pending = next;
+                }
+            }
+            self.pending_custom = Some(pending);
+        }
+        if let Some(list) = self.custom.clone() {
+            let mut next_list = list;
+            for entry in next_list.entries().to_vec() {
+                let has_credential = keyed.contains(&(entry.provider_id.clone(), entry.base_url.clone()));
+                if entry.has_credential != has_credential
+                    && let Ok(updated) = next_list
+                        .apply(CustomProviderEdit::SetCredential { provider_id: entry.provider_id, has_credential })
+                {
+                    next_list = updated;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.custom = Some(next_list);
+                self.recompute();
+            }
+        }
+        changed
+    }
+
+    /// Loads persisted off-switches at start before custom endpoints are read.
+    pub fn load_switches(&mut self, off: BTreeSet<ProviderId>) {
+        self.confirmed_switched_off.clone_from(&off);
+        self.switched_off = off;
+    }
+
+    /// Toggles `provider_id` on or off across pending and committed custom endpoints.
+    /// Returns `Ok(Some(previous_switched_off))` when the persisted switch set changed and needs writing.
+    pub fn toggle_custom(
+        &mut self,
+        provider_id: ProviderId,
+        enabled: bool,
+    ) -> Result<Option<BTreeSet<ProviderId>>, DomainError> {
+        let in_models = self.custom.as_ref().is_some_and(|list| list.contains(&provider_id));
+        let pending = self.pending_custom.as_ref().filter(|pending| pending.contains(&provider_id)).cloned();
+        let edit = CustomProviderEdit::SetEnabled { provider_id: provider_id.clone(), enabled };
+        let is_pending = pending.is_some();
+        if let Some(pending) = pending {
+            self.pending_custom = Some(pending.apply(edit.clone())?);
+        }
+        if in_models || !is_pending {
+            let current = self.custom.as_ref().ok_or(CustomProviderError::NotLoaded)?;
+            self.custom = Some(current.apply(edit)?);
+            self.recompute();
+        }
+        let before = self.switched_off.clone();
+        let is_changed =
+            if enabled { self.switched_off.remove(&provider_id) } else { self.switched_off.insert(provider_id) };
+        if !is_changed {
+            return Ok(None);
+        }
+        self.switching += 1;
+        Ok(Some(before))
+    }
+
+    /// The endpoint list currently queued for saving, if any.
+    pub const fn pending_custom(&self) -> Option<&CustomProvidersV1> {
+        self.pending_custom.as_ref()
+    }
+
+    /// Whether a queued custom save targets `(provider_id, address)`.
+    pub fn is_service_queued(&self, provider_id: &ProviderId, address: &str) -> bool {
+        self.pending_custom
+            .as_ref()
+            .and_then(|list| list.get(provider_id))
+            .is_some_and(|entry| entry.base_url == address)
+    }
+
+    /// The active committed `(base_url, has_credential)` of custom endpoint `provider_id`.
+    pub fn custom_service_state(&self, provider_id: &ProviderId) -> Option<(&str, bool)> {
+        let entry = self.custom.as_ref()?.get(provider_id)?;
+        Some((entry.base_url.as_str(), entry.has_credential))
+    }
+
+    /// Target `(protocol, base_url, model_id, is_byok)` for probing `provider_id` as currently in force.
+    pub fn probe_endpoint(&self, provider_id: &ProviderId) -> Option<(crate::ProviderProtocol, String, String, bool)> {
+        if let Some(adapter) = crate::byok_adapter(provider_id.as_str()) {
+            let model =
+                self.catalog.byok_list.as_deref()?.provider(provider_id.as_str())?.tested()?.as_str().to_owned();
+            return Some((adapter.protocol, adapter.base_url.to_owned(), model, true));
+        }
+        let entry = self.custom.as_ref()?.get(provider_id)?;
+        let model = entry.tested()?.as_str().to_owned();
+        Some((entry.protocol, entry.base_url.clone(), model, false))
+    }
+
+    /// Clears any remembered off-switch for a removed custom endpoint.
+    /// Returns `Some(previous_switched_off)` when persisted off-switches need updating.
+    pub fn forget_switch(&mut self, provider_id: &ProviderId) -> Option<BTreeSet<ProviderId>> {
+        let before = self.switched_off.clone();
+        if !self.switched_off.remove(provider_id) {
+            return None;
+        }
+        self.switching += 1;
+        Some(before)
+    }
+
+    /// Reverts an unsubmitted switch change back to `before`.
+    pub fn revert_switches(&mut self, before: BTreeSet<ProviderId>) {
+        self.switching = self.switching.saturating_sub(1);
+        self.show_switches(before);
+    }
+
+    /// Records that persisting a fetched platform catalog could not be queued.
+    pub fn platform_persist_failed(&mut self, now: MonotonicInstant) -> bool {
+        let before = self.without_catalog();
+        self.platform_refresh.failed(now, ListFailure::Server, true);
+        self.without_catalog() != before
+    }
+
+    /// Transitions list state, refresh schedules, staleness guards and custom endpoints on a typed [`Event`].
+    pub fn handle(&mut self, event: Event) -> Result<Outcome, DomainError> {
+        let mut out = Outcome::default();
+        let before_trouble = self.without_catalog();
+        let was_known = self.is_known();
+        match event {
+            Event::BeginPlatformList { epoch, now } => {
+                self.turn_to_account(epoch);
+                self.platform_refresh.begin(now);
+                self.poll_due(epoch, now, &mut out);
+            }
+            Event::EndPlatformList => {
+                self.platform_refresh.end();
+                self.active_platform_fetch = None;
+            }
+            Event::BeginProviderList { now } => {
+                if self.has_catalog_feed {
+                    self.providers_refresh.begin(now);
+                }
+            }
+            Event::KeepProviderList { now } => {
+                self.providers_refresh.came(now);
+                self.active_provider_fetch = None;
+            }
+            Event::AskForLists { epoch, now } => {
+                self.turn_to_account(epoch);
+                self.platform_refresh.ask(now);
+                if self.has_catalog_feed {
+                    self.providers_refresh.ask(now);
+                }
+                self.poll_due(epoch, now, &mut out);
+            }
+            Event::FollowLists { epoch, now } => {
+                self.turn_to_account(epoch);
+                self.poll_due(epoch, now, &mut out);
+            }
+            Event::PlatformListUnreached { epoch, now } => {
+                self.turn_to_account(epoch);
+                self.platform_refresh.begin(now);
+                if self.platform_refresh.is_due(now) {
+                    self.platform_refresh.failed(now, ListFailure::Network, true);
+                    out.changed = true;
+                }
+            }
+            Event::PlatformCatalogFetched { ticket, now, now_utc, result } => {
+                if self.platform_of != Some(ticket.epoch) || self.active_platform_fetch != Some(ticket) {
+                    return Ok(out);
+                }
+                self.active_platform_fetch = None;
+                match result {
+                    Ok(bytes) => match decode_platform_bytes(&bytes) {
+                        Some(platform) => {
+                            self.platform_refresh.came(now);
+                            self.platform_at = Some(now_utc);
+                            self.platform_catalog_rev += 1;
+                            self.take_catalog(self.catalog.with_platform(&platform));
+                            self.recompute();
+                            out.keep_platform_bytes = Some(bytes);
+                            out.changed = true;
+                        }
+                        None => {
+                            self.platform_refresh.failed(now, ListFailure::NeedsUpdate, false);
+                            out.changed = true;
+                        }
+                    },
+                    Err(failure) => {
+                        self.platform_refresh.failed(now, failure.failure, failure.is_passing);
+                        out.changed = true;
+                    }
+                }
+            }
+            Event::PlatformCatalogApplied { bytes } => {
+                let platform = decode_platform_bytes(&bytes).ok_or(DomainError::Catalog(CatalogError::Invalid))?;
+                self.platform_catalog_rev += 1;
+                self.active_platform_fetch = None;
+                self.take_catalog(self.catalog.with_platform(&platform));
+                self.recompute();
+                out.keep_platform_bytes = Some(bytes);
+                out.changed = true;
+            }
+            Event::StoredPlatformCatalogRead { ticket, bytes, written_at } => {
+                if ticket.epoch != self.snapshot.account_epoch || ticket.revision != self.platform_catalog_rev {
+                    return Ok(out);
+                }
+                if let Some(platform) = bytes.as_deref().and_then(decode_platform_bytes) {
+                    self.take_catalog(self.catalog.with_platform(&platform));
+                    self.platform_at = written_at;
+                    self.recompute();
+                    out.changed = true;
+                }
+            }
+            Event::ProvidersCatalogFetched { ticket, now, result } => {
+                if self.active_provider_fetch != Some(ticket) {
+                    return Ok(out);
+                }
+                self.active_provider_fetch = None;
+                match result {
+                    Err(failure) => {
+                        self.providers_refresh.failed(now, failure.failure, failure.is_passing);
+                    }
+                    Ok(bytes) => {
+                        let decoded =
+                            std::str::from_utf8(&bytes).ok().and_then(|text| decode_byok_catalog_v2(text).ok());
+                        let Some(list) = decoded else {
+                            self.providers_refresh.failed(now, ListFailure::NeedsUpdate, false);
+                            return Ok(out);
+                        };
+                        self.providers_refresh.came(now);
+                        if let Some(newer) = list.in_place_of(self.catalog.byok_list.as_deref()) {
+                            self.take_catalog(self.catalog.with_byok(newer));
+                            self.recompute();
+                            out.keep_byok_bytes = Some(bytes);
+                            out.changed = true;
+                        }
+                    }
+                }
+            }
+            Event::RegistrationRead { ticket, current_seen, found } => {
+                if ticket.epoch != self.snapshot.account_epoch {
+                    return Ok(out);
+                }
+                if ticket.seen == current_seen {
+                    self.take_registration(found);
+                }
+                self.registration_of = Some(ticket.epoch);
+                self.is_registration_read = true;
+                out.changed = true;
+            }
+            Event::EngineRegistered(found) => {
+                self.take_registration(found);
+                out.changed = true;
+            }
+            Event::CustomEndpointsRestored { switches_off, document } => {
+                if let Some(off) = switches_off {
+                    self.confirmed_switched_off.clone_from(&off);
+                    self.switched_off = off;
+                }
+                self.apply_custom_document(document, &mut out);
+                out.changed = true;
+            }
+            Event::CustomRestoreLost => {
+                self.custom_list = CustomListState::Unreadable;
+                out.changed = true;
+            }
+            Event::CustomEndpointsRead { ticket, document } => {
+                if ticket.revision != self.custom_rev || self.pending_custom.is_some() {
+                    return Ok(out);
+                }
+                let before = self.known_endpoints();
+                self.apply_custom_document(document, &mut out);
+                out.changed = self.known_endpoints() != before;
+            }
+            Event::CustomSaveQueued { seq, next } => {
+                self.pending_custom = Some(next);
+                self.custom_seq = seq;
+                self.custom_rev += 1;
+            }
+            Event::CustomSaveSettled { seq, outcome } => {
+                self.custom_rev += 1;
+                if seq == self.custom_seq {
+                    self.pending_custom = None;
+                }
+                match outcome {
+                    CustomSaveOutcome::Saved(saved) => {
+                        self.accept_custom_list(saved, &mut out);
+                    }
+                    CustomSaveOutcome::Refused(refusal, stored) => {
+                        self.accept_stored_custom_list(stored, &mut out);
+                        out.custom_error = Some(refusal);
+                    }
+                    CustomSaveOutcome::Unread(state) => {
+                        self.custom_list = state;
+                        out.custom_error = Some(state.unread_error());
+                    }
+                    CustomSaveOutcome::DefiniteFailure => {}
+                    CustomSaveOutcome::AmbiguousFailure => {
+                        out.reread_custom = true;
+                    }
+                }
+                out.changed = true;
+            }
+            Event::SwitchStored(off) => {
+                self.switching = self.switching.saturating_sub(1);
+                if let Some(confirmed) = &off {
+                    self.confirmed_switched_off.clone_from(confirmed);
+                }
+                if self.switching == 0 {
+                    let shown = off.unwrap_or_else(|| self.confirmed_switched_off.clone());
+                    out.changed = self.show_switches(shown);
+                }
+            }
+        }
+        out.catalog_trouble_changed = self.without_catalog() != before_trouble;
+        out.became_known = !was_known && self.is_known();
+        Ok(out)
     }
 
     /// The current facts resolved for the chat that `choice` describes, read-only. The page of a chat and
@@ -288,13 +783,20 @@ impl ModelsService {
             }
             Command::CatalogChanged(catalog) => self.take_catalog(catalog),
             Command::ConfiguredByokChanged(configured) => self.configured_byok = Some(configured),
-            Command::PlatformCatalogArrived(platform) => self.take_catalog(self.catalog.with_platform(&platform)),
+            Command::PlatformCatalogArrived(platform) => {
+                self.platform_catalog_rev += 1;
+                self.active_platform_fetch = None;
+                self.take_catalog(self.catalog.with_platform(&platform));
+            }
             Command::ByokCatalogArrived(byok) => self.take_byok_catalog(byok),
             Command::StoredModelsArrived(stored) => self.take_stored(stored),
             Command::PreferenceChanged(preferred) => self.preferred = preferred,
             Command::LastUsed(model) => self.last_used = Some(model),
             Command::ModelTraitsChanged(traits) => self.traits = traits,
-            Command::CustomProvidersChanged(custom) => self.custom = Some(custom),
+            Command::CustomProvidersChanged(custom) => {
+                self.custom_list = CustomListState::Loaded;
+                self.custom = Some(custom);
+            }
             Command::EditCustomProviders(edit) => {
                 let current = self.custom.as_ref().ok_or(CustomProviderError::NotLoaded)?;
                 self.custom = Some(current.apply(edit)?);
@@ -302,6 +804,84 @@ impl ModelsService {
         }
         self.recompute();
         Ok(&self.snapshot)
+    }
+
+    fn turn_to_account(&mut self, epoch: AccountEpoch) {
+        if self.platform_of.replace(epoch) != Some(epoch) {
+            self.platform_refresh.end();
+            self.active_platform_fetch = None;
+            self.platform_catalog_rev += 1;
+        }
+    }
+
+    fn mint_platform_ticket(&mut self, epoch: AccountEpoch) -> PlatformFetchTicket {
+        self.platform_seq += 1;
+        let ticket = PlatformFetchTicket { epoch, seq: self.platform_seq };
+        self.active_platform_fetch = Some(ticket);
+        ticket
+    }
+
+    fn poll_due(&mut self, epoch: AccountEpoch, now: MonotonicInstant, out: &mut Outcome) {
+        if self.platform_refresh.is_due(now) {
+            out.fetch_platform = Some(self.mint_platform_ticket(epoch));
+        }
+        if self.providers_refresh.is_due(now) {
+            self.provider_seq += 1;
+            let ticket = ProviderFetchTicket { seq: self.provider_seq };
+            self.active_provider_fetch = Some(ticket);
+            out.fetch_providers = Some(ticket);
+        }
+    }
+
+    fn take_registration(&mut self, found: Result<EngineModelsSnapshot, CatalogError>) {
+        let known = self.snapshot.engine.generation;
+        let (generation, facts) =
+            found.map_or((known, EngineModelFacts::NotReady), |engine| (engine.generation.max(known), engine.facts));
+        self.accept_engine(EngineModelsSnapshot { generation, facts }).ok();
+    }
+
+    fn apply_custom_document(
+        &mut self,
+        document: Result<Option<CustomProvidersV1>, CustomListState>,
+        out: &mut Outcome,
+    ) {
+        match document {
+            Ok(stored) => self.accept_stored_custom_list(stored, out),
+            Err(state) => self.custom_list = state,
+        }
+    }
+
+    fn accept_stored_custom_list(&mut self, stored: Option<CustomProvidersV1>, out: &mut Outcome) {
+        let is_stored = stored.is_some();
+        let is_in_use = self.custom.is_some();
+        if let Some(list) = stored.or_else(|| is_in_use.then(CustomProvidersV1::default)) {
+            self.accept_custom_list(list, out);
+        }
+        if !is_stored {
+            self.custom_list = CustomListState::NotStored;
+        }
+    }
+
+    fn accept_custom_list(&mut self, list: CustomProvidersV1, out: &mut Outcome) {
+        self.custom_list = CustomListState::Loaded;
+        out.follow_custom = Some(list.clone());
+        self.custom = Some(list.switched(&self.switched_off));
+        self.recompute();
+    }
+
+    fn show_switches(&mut self, off: BTreeSet<ProviderId>) -> bool {
+        let mut changed = false;
+        self.pending_custom = self.pending_custom.take().map(|list| list.switched(&off));
+        if let Some(list) = self.custom.clone() {
+            let shown = list.clone().switched(&off);
+            if shown != list {
+                self.custom = Some(shown);
+                self.recompute();
+                changed = true;
+            }
+        }
+        self.switched_off = off;
+        changed
     }
 
     fn accept_engine(&mut self, engine: EngineModelsSnapshot) -> Result<&Snapshot, DomainError> {
@@ -318,7 +898,7 @@ impl ModelsService {
         self.recompute();
     }
 
-    /// Moves to `epoch`. An older epoch is refused; a newer one drops the account facts.
+    /// Moves to `epoch`. An older epoch is refused; a newer one drops the account facts and stale list tickets.
     fn advance_epoch(&mut self, epoch: AccountEpoch) -> Result<(), DomainError> {
         if epoch < self.snapshot.account_epoch {
             return Err(DomainError::StaleAccountEpoch);
@@ -326,6 +906,10 @@ impl ModelsService {
         if epoch > self.snapshot.account_epoch {
             self.snapshot.account_epoch = epoch;
             self.account = None;
+            self.platform_of = Some(epoch);
+            self.platform_refresh.end();
+            self.active_platform_fetch = None;
+            self.platform_catalog_rev += 1;
         }
         Ok(())
     }
@@ -457,4 +1041,8 @@ fn default_ref(default: &DefaultResolution) -> Option<EngineModelRef> {
         }
         DefaultResolution::Wait | DefaultResolution::None => None,
     }
+}
+
+fn decode_platform_bytes(bytes: &[u8]) -> Option<PlatformCatalogV4> {
+    std::str::from_utf8(bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok())
 }

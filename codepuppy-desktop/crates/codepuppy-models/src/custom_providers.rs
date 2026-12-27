@@ -21,7 +21,7 @@ use crate::catalog_wire::{BYOK_ADAPTERS, ProviderProtocol};
 
 mod change;
 
-pub use change::{EndpointClash, EndpointPart};
+pub use change::{EndpointClash, EndpointField, EndpointPart, EndpointRevisions};
 
 /// The request protocol a custom endpoint speaks.
 pub type CustomProviderProtocol = ProviderProtocol;

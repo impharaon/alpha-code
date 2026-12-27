@@ -16,6 +16,109 @@ pub enum EndpointPart {
     Images,
 }
 
+/// A field of an own-service form, each carrying its own monotonic revision once touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndpointField {
+    Id,
+    Part(EndpointPart),
+    ApiKey,
+}
+
+/// Per-field monotonic touch revisions of an own-service form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndpointRevisions {
+    next: u64,
+    id: u64,
+    name: u64,
+    protocol: u64,
+    base_url: u64,
+    models: u64,
+    images: u64,
+    api_key: u64,
+}
+
+impl EndpointRevisions {
+    /// Updates `field`'s touch revision: advances to a new monotonic revision when `differs_from_read`,
+    /// or resets to `0` when restored to the baseline value.
+    pub fn record(&mut self, field: EndpointField, differs_from_read: bool) -> u64 {
+        let rev = if differs_from_read {
+            self.next += 1;
+            self.next
+        } else {
+            0
+        };
+        match field {
+            EndpointField::Id => self.id = rev,
+            EndpointField::Part(EndpointPart::Name) => self.name = rev,
+            EndpointField::Part(EndpointPart::Protocol) => self.protocol = rev,
+            EndpointField::Part(EndpointPart::BaseUrl) => self.base_url = rev,
+            EndpointField::Part(EndpointPart::Models) => self.models = rev,
+            EndpointField::Part(EndpointPart::Images) => self.images = rev,
+            EndpointField::ApiKey => self.api_key = rev,
+        }
+        rev
+    }
+
+    /// Records that `field` was touched and returns its new monotonic revision (`> 0`).
+    pub fn touch(&mut self, field: EndpointField) -> u64 {
+        self.record(field, true)
+    }
+
+    /// Revision of `field` (`0` while nobody touched it).
+    pub const fn revision(&self, field: EndpointField) -> u64 {
+        match field {
+            EndpointField::Id => self.id,
+            EndpointField::Part(EndpointPart::Name) => self.name,
+            EndpointField::Part(EndpointPart::Protocol) => self.protocol,
+            EndpointField::Part(EndpointPart::BaseUrl) => self.base_url,
+            EndpointField::Part(EndpointPart::Models) => self.models,
+            EndpointField::Part(EndpointPart::Images) => self.images,
+            EndpointField::ApiKey => self.api_key,
+        }
+    }
+
+    /// Whether `part` has not been touched (`revision == 0`), so external updates may fill it.
+    pub const fn is_untouched(&self, part: EndpointPart) -> bool {
+        self.revision(EndpointField::Part(part)) == 0
+    }
+}
+
+impl CustomProviderEntryV1 {
+    /// Advances untouched (`revision == 0`) parts of a form's read baseline to `now`.
+    pub fn follow_untouched(&mut self, now: &Self, revisions: &EndpointRevisions) {
+        if revisions.is_untouched(EndpointPart::Name) {
+            self.display_name.clone_from(&now.display_name);
+        }
+        if revisions.is_untouched(EndpointPart::Protocol) {
+            self.protocol = now.protocol;
+        }
+        if revisions.is_untouched(EndpointPart::BaseUrl) {
+            self.base_url.clone_from(&now.base_url);
+        }
+        match (revisions.is_untouched(EndpointPart::Models), revisions.is_untouched(EndpointPart::Images)) {
+            (true, true) => self.models.clone_from(&now.models),
+            (true, false) => {
+                self.models = now
+                    .models
+                    .iter()
+                    .map(|m| CustomModelEntryV1 {
+                        id: m.id.clone(),
+                        image_input: self.model(&m.id).map_or(m.image_input, |old| old.image_input),
+                    })
+                    .collect();
+            }
+            (false, true) => {
+                for m in &mut self.models {
+                    if let Some(updated) = now.model(&m.id) {
+                        m.image_input = updated.image_input;
+                    }
+                }
+            }
+            (false, false) => {}
+        }
+    }
+}
+
 /// An endpoint that was changed in the same parts since the user read it, or is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointClash {

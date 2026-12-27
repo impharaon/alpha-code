@@ -4,8 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use codepuppy_contracts::entities::InboxItemId;
-use codepuppy_contracts::entities::{MessageId, SessionId};
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -17,10 +16,13 @@ use super::timeline::live;
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::{Mention, Mentioned, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
+use crate::outgoing::OutgoingStep;
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome};
 use crate::timeline::{MessageRole, TimelineEvent};
-use crate::{AttachmentRef, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use crate::{
+    AttachmentRef, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, UnsentTexts,
+};
 
 /// The user types `text` behind what the composer of `key` shows.
 fn types(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -184,6 +186,39 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
 
 /// Nobody knows whether a message arrived, and it goes out again in another tier: until that is known it is shown in
 /// the tier it may run in by now, as its chat is.
+/// The engine took the message in, and nothing it reported shows it yet: neither the queue nor the chat. It is the
+/// window that does, also in the next run, until one of them has it by its id.
+#[test]
+fn what_the_engine_has_is_shown_until_the_engine_shows_it() {
+    let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    let of = session("ses_1");
+    types(&mut sessions, &chat, "said");
+    let sent = press(&mut sessions, &chat, &ids);
+    let message = sent.submission().message_id.clone();
+    sessions.begin_prompt_submission(sent);
+    sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
+    let shown = |sessions: &SessionService| {
+        let on_its_way = sessions.snapshot().on_its_way(&chat);
+        on_its_way.iter().map(|sent| (sent.said.text.clone(), sent.waits)).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&sessions), [(String::from("said"), false)]);
+
+    let mut next = SessionService::new();
+    next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&sessions.snapshot().unsent.encode()) }).unwrap();
+    next.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+    assert_eq!(shown(&next), [(String::from("said"), true)], "it is asked for first");
+
+    let item = InboxItemId::new(message.as_str()).unwrap();
+    let queued = QueuedPrompt { id: item.clone(), text: String::from("said"), delivery: PromptDelivery::Queue };
+    sessions.apply_live_event(of.clone(), live(1, 1, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
+    assert_eq!(shown(&sessions), [], "the queue has it");
+    // Somebody else takes it out of there while this host writes down that it is there.
+    let writes = OutgoingStep::Save { id: message, for_engine: Some(EngineGeneration::new(1)) };
+    sessions.begin_outgoing_step(&writes);
+    sessions.apply_live_event(of, live(1, 2, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item })));
+    assert_eq!(shown(&sessions), [], "nobody has it any more");
+}
+
 #[test]
 fn a_message_sent_again_is_shown_in_the_tier_it_may_have_arrived_in() {
     let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());

@@ -632,7 +632,7 @@ impl SessionService {
                 } else {
                     let externally_cancelled = self.snapshot.outgoing.get(&message_id).is_some_and(|rec| {
                         rec.wish == OutgoingWish::None
-                            && rec.active_step.is_none()
+                            && matches!(rec.active_step, None | Some(ActiveStep::Save { .. }))
                             && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.retiring_fences.contains(&engine))
                     });
                     if externally_cancelled {

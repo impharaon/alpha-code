@@ -208,8 +208,8 @@ pub struct OnItsWay<'a> {
 }
 
 impl Snapshot {
-    /// The messages that left the composer in the chat of `key`, in whatever window, and that the engine did not
-    /// report yet, in the order they were sent. Each carries where it stands ([`OnItsWayPlace`]): in the queue while
+    /// The messages that left the composer in the chat of `key`, in whatever window, and that nothing the engine
+    /// reported shows, in the order they were sent. Each carries where it stands ([`OnItsWayPlace`]): in the queue while
     /// a turn or command runs in the chat, else in the chat.
     pub fn on_its_way(&self, key: &DraftKey) -> Vec<OnItsWay<'_>> {
         let is_here = |of: &DraftKey, session: Option<&SessionId>| {
@@ -233,7 +233,6 @@ impl Snapshot {
             .iter()
             .filter(|(id, rec)| {
                 !rec.is_in_draft()
-                    && !matches!(rec.place, OutgoingPlace::There { .. })
                     && is_here(&rec.key, rec.submission.session_id.as_ref())
                     && !is_the_turn(rec)
                     && !is_reported(id)
@@ -244,7 +243,9 @@ impl Snapshot {
                     .get(message)
                     .and_then(SubmissionRecord::went_out_in)
                     .or_else(|| tier_of_submission(&rec.submission));
-                let waits = rec.place.is_here() || matches!(rec.place, OutgoingPlace::Leaving { .. });
+                // What an earlier run left is asked for first.
+                let waits =
+                    rec.from_restart || rec.place.is_here() || matches!(rec.place, OutgoingPlace::Leaving { .. });
                 OnItsWay {
                     message,
                     said: &rec.confirmed,

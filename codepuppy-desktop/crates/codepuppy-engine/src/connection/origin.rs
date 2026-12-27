@@ -52,17 +52,14 @@ impl EngineConnectionHandle {
         self.directories().to_host(folder).ok()
     }
 
-    /// What `work` goes back to; `None` unless the engine names all of it. Waits for the engine.
-    pub fn origin_of(&self, work: &RunningWork) -> Option<WorkOrigin> {
-        let RunningWork { kind, session, .. } = work;
-        match kind {
+    /// What `work` goes back to; `None` unless the engine names all of it. `at_work` is what ran when it began. Waits
+    /// for the engine.
+    pub fn origin_of(&self, work: &RunningWork, at_work: &[RunningWork]) -> Option<WorkOrigin> {
+        match &work.kind {
             WorkKind::Tool { message, .. } => {
-                self.origin_of_call(&session.session, session.directory.as_str(), message)
+                self.origin_of_call(&work.session.session, work.session.directory.as_str(), message)
             }
-            WorkKind::Shell(shell) => {
-                let own = self.shell_began(&session.session, session.directory.as_str(), shell).ok()??;
-                self.traced(&session.session, session.directory.as_str(), own)
-            }
+            WorkKind::Shell(shell) => self.origin_of_shell(work, shell, at_work).ok()?,
         }
     }
 
@@ -120,8 +117,15 @@ impl EngineConnectionHandle {
         Ok(Began { at, agent: agent.ok_or(EngineReadError::Malformed)?, by_step: false })
     }
 
-    /// How `shell` came to run in `session`: by a call, or by the user themselves.
-    fn shell_began(&self, session: &SessionId, directory: &str, shell: &str) -> Result<Option<Began>, EngineReadError> {
+    /// The same for `shell`: a call started it, or the user themselves. Models give later calls the same name again.
+    /// The call that started it still runs when it begins; without one its step is known if no other has that name.
+    fn origin_of_shell(
+        &self,
+        work: &RunningWork,
+        shell: &str,
+        at_work: &[RunningWork],
+    ) -> Result<Option<WorkOrigin>, EngineReadError> {
+        let (session, directory) = (&work.session.session, work.session.directory.as_str());
         let request = EngineRequest::get(&["api", "shell", shell]).query("location[directory]", directory);
         let answer = read(self, &request)?;
         let info = answer.get("data").ok_or(EngineReadError::Malformed)?;
@@ -129,15 +133,24 @@ impl EngineConnectionHandle {
         if of("sessionID") != Some(session.as_str()) {
             return Ok(None);
         }
-        if let Some(call) = of("callID") {
-            let is_its = |step: &Value| calls(step).any(|own| text(own, "id") == Some(call));
-            return Ok(
-                find_message(self, session, "assistant", |step| is_its(step).then(|| Began::step(step)))?.flatten()
-            );
-        }
-        let at = info.pointer("/time/started").and_then(Value::as_u64).ok_or(EngineReadError::Malformed)?;
-        let chat = read(self, &EngineRequest::get(&["api", "session", session.as_str()]))?;
-        self.went_by(session, chat.get("data").ok_or(EngineReadError::Malformed)?, at).map(Some)
+        let began = if let Some(name) = of("callID") {
+            let is_named = |other: &WorkKind| matches!(other, WorkKind::Tool { call, .. } if call == name);
+            let mut now = at_work.iter().filter(|other| other.session == work.session && is_named(&other.kind));
+            if let Some(call) = now.next() {
+                return Ok(call.origin.clone().filter(|_| now.next().is_none()));
+            }
+            let mut steps = Vec::new();
+            find_message(self, session, "assistant", |step| {
+                steps.extend(calls(step).any(|own| text(own, "id") == Some(name)).then(|| Began::step(step)));
+                (steps.len() > 1).then_some(())
+            })?;
+            steps.pop().filter(|_| steps.is_empty()).flatten()
+        } else {
+            let at = info.pointer("/time/started").and_then(Value::as_u64).ok_or(EngineReadError::Malformed)?;
+            let chat = read(self, &EngineRequest::get(&["api", "session", session.as_str()]))?;
+            Some(self.went_by(session, chat.get("data").ok_or(EngineReadError::Malformed)?, at)?)
+        };
+        Ok(began.and_then(|began| self.traced(session, directory, began)))
     }
 }
 
@@ -200,13 +213,21 @@ mod tests {
             "ses_deep" => vec![step("msg_deep", 60, "general", &[])],
             "ses_command" => vec![step("msg_command", 32, "reviewer", &[])],
             "ses_quiet" => vec![step("msg_quiet", 12, "build", &[])],
+            // Both steps gave their call the same name.
+            "ses_again" => [("msg_first", 10, "codepuppy-ask"), ("msg_second", 50, "build")]
+                .map(|(id, at, agent)| {
+                    let mut step = step(id, at, agent, &[]);
+                    step["content"][0]["id"] = json!("call_1");
+                    step
+                })
+                .to_vec(),
             _ => Vec::new(),
         }
     }
 
     fn info(session: &str) -> Option<Value> {
         let (parent, made, agent) = match session {
-            "ses_chat" | "ses_quiet" => (Value::Null, 1, "build"),
+            "ses_chat" | "ses_quiet" | "ses_again" => (Value::Null, 1, "build"),
             "ses_old" => (json!("ses_chat"), 12, "general"),
             "ses_new" => (json!("ses_chat"), 41, "general"),
             "ses_deep" => (json!("ses_new"), 44, "general"),
@@ -250,6 +271,7 @@ mod tests {
                         "sh_deep" => Some(json!({ "sessionID": "ses_deep", "callID": "call_of_msg_deep" })),
                         "sh_user" => Some(json!({ "sessionID": "ses_chat" })),
                         "sh_lost" => Some(json!({ "sessionID": "ses_chat", "callID": "call_of_nobody" })),
+                        "sh_again" => Some(json!({ "sessionID": "ses_again", "callID": "call_1" })),
                         _ => None,
                     };
                     data(metadata.map(|metadata| json!({ "metadata": metadata, "time": { "started": 30 } })))
@@ -312,18 +334,38 @@ mod tests {
         let server = engine();
         let connections = EngineConnections::new();
         let engine = connections.open(external(&server, 1)).unwrap();
-        let runs = |session: &str, shell: &str| {
+        let work = |session: &str, kind: WorkKind| {
             let directory = CanonicalDirectory::new(FOLDER).unwrap();
             let session = EgressSessionRef { generation: 1, session: SessionId::new(session).unwrap(), directory };
-            let origin = engine.origin_of(&RunningWork::new(WorkKind::Shell(shell.to_owned()), session))?;
+            RunningWork::new(kind, session)
+        };
+        let begins = |session: &str, shell: &str, at_work: &[RunningWork]| {
+            let origin = engine.origin_of(&work(session, WorkKind::Shell(shell.to_owned())), at_work)?;
             Some((origin.agent, origin.is_driven))
         };
+        let runs = |session: &str, shell: &str| begins(session, shell, &[]);
         let by = |agent: &str, is_driven: bool| Some((agent.to_owned(), is_driven));
         assert_eq!(runs("ses_chat", "sh_ask"), by("codepuppy-ask", true), "its call is over long ago");
         assert_eq!(runs("ses_deep", "sh_deep"), by("codepuppy-unsandboxed", true));
         assert_eq!(runs("ses_chat", "sh_user"), by("codepuppy-unsandboxed", false), "the user started it themselves");
         for (session, shell) in [("ses_chat", "sh_deep"), ("ses_chat", "sh_lost"), ("ses_chat", "sh_unknown")] {
             assert_eq!(runs(session, shell), None, "{shell}");
+        }
+        assert_eq!(runs("ses_again", "sh_again"), None, "two steps made a call of that name");
+        let call = |session: &str, message: &str| {
+            let message = MessageId::new(message).unwrap();
+            let call = "call_1".to_owned();
+            let call =
+                work(session, WorkKind::Tool { invocation: "1".to_owned(), message, call, tool: "shell".to_owned() });
+            RunningWork { origin: engine.origin_of(&call, &[]), ..call }
+        };
+        for (at_work, origin) in [
+            (call("ses_again", "msg_first"), by("codepuppy-ask", true)),
+            (call("ses_again", "msg_second"), by("build", true)),
+            (call("ses_again", "msg_unknown"), None),
+            (call("ses_chat", "msg_second"), None),
+        ] {
+            assert_eq!(begins("ses_again", "sh_again", std::slice::from_ref(&at_work)), origin, "{at_work:?}");
         }
         drop(server);
         assert_eq!(runs("ses_chat", "sh_ask"), None, "an engine that is gone says nothing");

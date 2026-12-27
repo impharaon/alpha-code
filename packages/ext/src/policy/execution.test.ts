@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { afterEach, expect, setSystemTime, test } from "bun:test"
 import { Effect } from "effect"
 import { TestLLM } from "../../../ai/src/testing"
 import { StreamEvent } from "../../../ai/src/schema/events"
@@ -20,6 +20,9 @@ import { fenceDecider } from "../../../util/src/codepuppy-execution"
 import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 import { activate, packageIt } from "../plugin-host.harness"
 import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
+import { driving, engineProcess } from "./running.harness"
+
+afterEach(() => void setSystemTime())
 
 packageIt.live("downgrading to Auto denies command and subagent attempts to select the unsandboxed agent", () =>
   Effect.gen(function* () {
@@ -168,7 +171,7 @@ packageIt.live(
         Effect.gen(function* () {
           yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID })
           // The policy hears of one end after the other: once it dropped this one it has seen the first.
-          bindings.set(other.id, { directory: location.directory, root: other.id, tier: "build", drivingCallID: "", drivingSessionID: "", drivingMessageID: "" })
+          bindings.set(other.id, { root: other.id, tier: "build", drivingCallID: "", drivingSessionID: "", drivingMessageID: "" })
           yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: other.id })
           yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(other.id) }).pipe(Effect.timeout("30 seconds"))
         })
@@ -306,3 +309,131 @@ packageIt.live(
       }).pipe(Effect.provide(locations.get({ directory })))
     }),
 )
+
+packageIt.live(
+  "a second Location hearing session.execution.succeeded never drops a subagent binding kept alive by background work",
+  () =>
+    Effect.gen(function* () {
+      const { mkdtempSync, realpathSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+      const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+      const { join } = yield* Effect.promise(() => import("node:path"))
+
+      const defaultDir = (yield* Location.Service).directory
+      const projectDir = realpathSync(mkdtempSync(join(tmpdir(), "cp-exec-loc-")))
+      yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(projectDir, { recursive: true, force: true })))
+
+      const bindings = new Map<string, ExecutionBinding>()
+      const cleanups: Array<() => void> = []
+      yield* Effect.addFinalizer(() => Effect.sync(() => cleanups.forEach((fn) => fn())))
+      const sdk = yield* SdkPlugins.Service
+      yield* sdk.register(
+        PluginPromise.fromPromise({
+          id: "execution-two-locations",
+          async setup(context) {
+            const stop = await registerExecutionPolicy(context, bindings)
+            cleanups.push(stop)
+            return stop
+          },
+        }),
+      )
+
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        yield* (yield* Plugin.Service).awaitActivation
+      }).pipe(Effect.provide(locations.get({ directory: defaultDir })))
+
+      let childID = ""
+      yield* Effect.gen(function* () {
+        yield* (yield* Plugin.Service).awaitActivation
+        const sessions = yield* Session.Service
+        const hooks = yield* PluginHooks.Service
+        const bus = yield* Bus.Service
+        const root = yield* sessions.create({
+          location: { directory: projectDir as never },
+          agent: Agent.ID.make(UNSANDBOXED_AGENT),
+        })
+        const child = yield* sessions.create({
+          location: { directory: projectDir as never },
+          parentID: root.id,
+        })
+        childID = child.id
+        yield* hooks.trigger("tool", "execute.progress", {
+          sessionID: root.id,
+          agent: Agent.ID.make(UNSANDBOXED_AGENT),
+          messageID: SessionMessage.ID.make("msg_parent"),
+          id: Tool.CallID.make("call_sub"),
+          tool: "subagent",
+          metadata: { sessionID: child.id, status: "running" },
+        })
+        const idle: SessionIdle = {
+          sessionID: child.id,
+          background: [{ kind: "shell", id: "sh_bg", command: "sleep 5" }] as never,
+        }
+        yield* hooks.trigger("session", "experimental.idle", idle)
+        yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: child.id })
+      }).pipe(Effect.provide(locations.get({ directory: projectDir as never })))
+
+      yield* Effect.sleep("80 millis")
+      expect(bindings.has(childID)).toBe(true)
+    }),
+)
+
+test("a subagent that moved with its chat is over when it ends in the other Location", async () => {
+  const engine = engineProcess()
+  engine.sessions.set("ses_chat", { directory: "/a" })
+  engine.sessions.set("ses_child", { directory: "/a", parentID: "ses_chat" })
+  const a = await engine.open("/a")
+  const b = await engine.open("/b")
+  await a.hooks.get("execute.progress")!(driving("ses_child", "ses_chat"))
+  const background = [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1", command: "sleep 1" }]
+  await a.hooks.get("experimental.idle")!({ sessionID: "ses_child", background })
+  engine.publish("session.execution.succeeded", { sessionID: "ses_child" }, { directory: "/a" })
+  await engine.settled()
+  expect(engine.bindings.has("ses_child")).toBe(true)
+
+  for (const session of engine.sessions.keys()) engine.move(session, "/b")
+  await b.hooks.get("experimental.idle")!({ sessionID: "ses_child", background: [] })
+  engine.publish("session.execution.succeeded", { sessionID: "ses_child" }, { directory: "/b" })
+  await engine.settled()
+  expect([...engine.bindings.keys()]).toEqual([])
+})
+
+test("a subagent that waits for a command is over when the Location of that command closes", async () => {
+  const engine = engineProcess()
+  engine.sessions.set("ses_chat", { directory: "/a" })
+  engine.sessions.set("ses_child", { directory: "/a", parentID: "ses_chat" })
+  engine.sessions.set("ses_other", { directory: "/b", parentID: "ses_chat" })
+  const a = await engine.open("/a")
+  const b = await engine.open("/b")
+  for (const [location, child] of [[a, "ses_child"], [b, "ses_other"]] as const) {
+    await location.hooks.get("execute.progress")!(driving(child, "ses_chat"))
+    engine.start(`sh_${child}`, location.directory, child, { callID: "call_1" })
+    await location.hooks.get("experimental.idle")!({ sessionID: child, background: [{ kind: "shell", sessionID: child, shellID: `sh_${child}`, command: "sleep 1" }] })
+    engine.publish("session.execution.succeeded", { sessionID: child }, { directory: location.directory })
+  }
+  await engine.settled()
+  await engine.loadAgain(a)
+  expect([...engine.bindings.keys()]).toEqual(["ses_child", "ses_other"])
+  await engine.close(a)
+  await engine.settled()
+  expect([...engine.bindings.keys()]).toEqual(["ses_other"])
+})
+
+test("a turn that fails leaves the subagent only what still runs", async () => {
+  const engine = engineProcess()
+  engine.sessions.set("ses_chat", { directory: "/a" })
+  engine.sessions.set("ses_child", { directory: "/a", parentID: "ses_chat" })
+  const a = await engine.open("/a")
+  await a.hooks.get("execute.progress")!(driving("ses_child", "ses_chat"))
+  engine.start("sh_1", "/a", "ses_child", { callID: "call_1" })
+  await a.hooks.get("experimental.idle")!({ sessionID: "ses_child", background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1", command: "sleep 1" }] })
+  engine.publish("session.execution.failed", { sessionID: "ses_child" }, { directory: "/a" })
+  await engine.settled()
+  expect(engine.bindings.has("ses_child")).toBe(true)
+  // Its end wakes the subagent, and that turn fails too.
+  engine.end("sh_1")
+  engine.publish("session.execution.started", { sessionID: "ses_child" }, { directory: "/a" })
+  engine.publish("session.execution.failed", { sessionID: "ses_child" }, { directory: "/a" })
+  await engine.settled()
+  expect(engine.bindings.has("ses_child")).toBe(false)
+})

@@ -4,9 +4,9 @@
 //! to a step whose tier does not ask (`pass` of `network-egress-approval.ts`): with one other at work, or as long
 //! as it is not known what runs or what it goes back to, the user decides about each site.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
-use codepuppy_contracts::entities::{MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 
 use crate::egress_documents::{EgressPassBasis, EgressPassSession, EgressPassTier, EgressSessionRef};
@@ -105,8 +105,8 @@ impl WorkReport {
 /// What runs in the engine of one generation, as far as its extension said.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineWork {
-    running: BTreeMap<(bool, String), RunningWork>,
-    ended_shells: BTreeSet<String>,
+    running: BTreeMap<(bool, String), BTreeMap<CanonicalDirectory, RunningWork>>,
+    ended_shells: VecDeque<(CanonicalDirectory, String)>,
     seq: u64,
     /// Every report since the last whole one was heard.
     is_known: bool,
@@ -135,12 +135,10 @@ impl EngineWork {
         }
         self.seq = seq;
         self.is_known |= is_whole;
+        let report = report.traced(|work| self.origin_of(work).or_else(|| work.origin.clone()));
         match report {
             WorkReport::Began(work) => self.begin(work),
-            WorkReport::Ended(work) => {
-                self.running.remove(&owned(work.key()));
-                self.ended_shells.extend(work.shell().map(str::to_owned));
-            }
+            WorkReport::Ended(work) => self.end(work),
             WorkReport::All(all) => {
                 self.running.clear();
                 all.into_iter().for_each(|work| self.begin(work));
@@ -149,14 +147,49 @@ impl EngineWork {
         true
     }
 
-    pub fn running(&self) -> impl Iterator<Item = &RunningWork> {
-        self.running.values()
+    /// What `work` was found to go back to when it began. Later steps give their calls the same names again, so who
+    /// looks once more may find another one.
+    pub fn origin_of(&self, work: &RunningWork) -> Option<WorkOrigin> {
+        self.running.get(&owned(work.key()))?.get(&work.session.directory)?.origin.clone()
     }
 
-    /// The end of a shell may have overtaken its beginning.
+    pub fn running(&self) -> impl Iterator<Item = &RunningWork> {
+        self.running.values().flat_map(BTreeMap::values)
+    }
+
+    /// The end of a shell at a location may have overtaken its beginning there, and a traced owner
+    /// supersedes any untraced report from another location.
     fn begin(&mut self, work: RunningWork) {
-        if !work.shell().is_some_and(|shell| self.ended_shells.contains(shell)) {
-            self.running.insert(owned(work.key()), work);
+        if work
+            .shell()
+            .is_some_and(|shell| self.ended_shells.contains(&(work.session.directory.clone(), shell.to_owned())))
+        {
+            return;
+        }
+        let at = self.running.entry(owned(work.key())).or_default();
+        if work.origin.is_some() {
+            at.clear();
+        } else if at
+            .values()
+            .any(|running| running.origin.is_some() && running.session.directory != work.session.directory)
+        {
+            return;
+        }
+        at.insert(work.session.directory.clone(), work);
+    }
+
+    /// An end takes away only what runs under the same directory.
+    fn end(&mut self, work: RunningWork) {
+        let key = owned(work.key());
+        if let Some(at) = self.running.get_mut(&key) {
+            at.remove(&work.session.directory);
+            if at.is_empty() {
+                self.running.remove(&key);
+            }
+        }
+        if let WorkKind::Shell(shell) = work.kind {
+            self.ended_shells.push_front((work.session.directory, shell));
+            self.ended_shells.truncate(1_000);
         }
     }
 
@@ -261,6 +294,33 @@ mod tests {
         assert!(!work.take(1, 5, WorkReport::All(vec![other])) && !passes(&work), "another engine");
     }
 
+    /// Models give their calls the same names again: whoever looks later may find a newer step for an old command.
+    #[test]
+    fn a_command_keeps_the_step_it_was_found_with() {
+        let chat = SessionId::new("ses_chat").unwrap();
+        let mut sessions = EngineSessions::default();
+        sessions.prompted(&chat, Some(PermissionTier::Ask), Some("codepuppy-ask"), None);
+        sessions.prompted(&chat, Some(PermissionTier::Auto), None, None);
+        let found = |agent: &str| {
+            let origin =
+                WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true, prompt: None };
+            RunningWork { origin: Some(origin), ..shell("sh_old", "ses_chat") }
+        };
+        let mut work = EngineWork::default();
+        assert!(work.take(1, 1, WorkReport::All(vec![found("codepuppy-ask")])));
+        for (seq, report) in [
+            (2, WorkReport::All(vec![found("build")])),
+            (3, WorkReport::Began(found("build"))),
+            (4, WorkReport::All(vec![shell("sh_old", "ses_chat")])),
+            (5, WorkReport::All(vec![found("build")])),
+        ] {
+            assert!(work.take(1, seq, report));
+            assert_eq!(work.basis_by_step(&sessions), None, "report {seq}: its step asked");
+        }
+        assert!(work.take(1, 6, WorkReport::Ended(shell("sh_old", "ses_chat"))));
+        assert_eq!(work.running().count(), 0);
+    }
+
     /// `steps`, `sameRoot` and `mixedSessions` of the permission acceptance (EP-09): in one chat a step that asks and
     /// one that does not are at work at the same time, whichever of the two the user chose later.
     #[test]
@@ -323,5 +383,135 @@ mod tests {
         let left = all.clone().without(|work| work.shell() == Some("sh_2"));
         assert!(work.clone().take(1, 4, left) && !work.running.contains_key(&(true, "sh_1".to_owned())));
         assert!(work.take(1, 4, all) && !passes(&work), "the other one does run");
+    }
+
+    #[test]
+    fn wrong_location_404_or_early_ended_never_swallows_true_ask_shell_when_chat_commits_auto() {
+        let chat = SessionId::new("ses_chat").unwrap();
+        let msg_ask = MessageId::new("msg_ask").unwrap();
+        let msg_auto = MessageId::new("msg_auto").unwrap();
+        let at = |dir: &str| EgressSessionRef {
+            generation: 1,
+            session: chat.clone(),
+            directory: CanonicalDirectory::new(dir).unwrap(),
+        };
+        let origin_ask = Some(WorkOrigin {
+            lineage: vec![chat.clone()],
+            agent: String::from("codepuppy-ask"),
+            is_driven: true,
+            prompt: Some(msg_ask.clone()),
+        });
+        let origin_auto = Some(WorkOrigin {
+            lineage: vec![chat.clone()],
+            agent: String::from("build"),
+            is_driven: true,
+            prompt: Some(msg_auto.clone()),
+        });
+
+        let mut sessions = EngineSessions::default();
+        sessions.prompted(&chat, Some(PermissionTier::Ask), Some("codepuppy-ask"), Some(&msg_ask));
+
+        let mut work = EngineWork::default();
+        assert!(work.take(1, 1, WorkReport::All(Vec::new())));
+
+        // 1) Wrong Location (`/default`) reports `sh_1`; engine answers 404 (`is_over = false`):
+        // unknown keeps the stricter (asking) tier alive.
+        let wrong_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/default"));
+        assert!(work.take(1, 2, WorkReport::Began(wrong_shell.clone()).without(|_| false)));
+        assert_eq!(work.basis_by_step(&sessions), None, "404/unknown keeps asking");
+        // Even an explicit `Ended` at the wrong Location cannot blacklist `/project`'s shell.
+        assert!(work.take(1, 3, WorkReport::Ended(wrong_shell)));
+
+        // 2) Owning Location (`/project`) reports the true running `sh_1` started in `Ask` tier (`is_over = false`).
+        let mut true_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/project"));
+        true_shell.origin = origin_ask;
+        assert!(work.take(1, 4, WorkReport::Began(true_shell.clone()).without(|_| false)));
+
+        // 3) Second window on the same root chat switches to `Auto` and starts a tool call.
+        sessions.prompted(&chat, Some(PermissionTier::Auto), None, Some(&msg_auto));
+        let mut auto_tool = RunningWork::new(
+            WorkKind::Tool {
+                invocation: String::from("inv_auto"),
+                message: msg_auto,
+                call: String::from("call_auto"),
+                tool: String::from("shell"),
+            },
+            at("/project"),
+        );
+        auto_tool.origin = origin_auto;
+        assert!(work.take(1, 5, WorkReport::Began(auto_tool)));
+
+        assert_eq!(
+            work.basis_by_step(&sessions),
+            None,
+            "while Ask background shell still runs in /project, concurrent Auto step in same chat must still ask"
+        );
+
+        // 4) Once the true owner reports `Ended`, the finished command stops counting at once.
+        assert!(work.take(1, 6, WorkReport::Ended(true_shell)));
+        assert!(work.basis_by_step(&sessions).is_some(), "finished Ask shell stops counting at once");
+    }
+
+    #[test]
+    fn end_from_another_directory_never_removes_shell_whose_answer_was_unknown() {
+        let chat = SessionId::new("ses_chat").unwrap();
+        let msg_ask = MessageId::new("msg_ask").unwrap();
+        let msg_auto = MessageId::new("msg_auto").unwrap();
+        let at = |dir: &str| EgressSessionRef {
+            generation: 1,
+            session: chat.clone(),
+            directory: CanonicalDirectory::new(dir).unwrap(),
+        };
+        for traced in [false, true] {
+            let mut sessions = EngineSessions::default();
+            sessions.prompted(&chat, Some(PermissionTier::Ask), Some("codepuppy-ask"), Some(&msg_ask));
+            let mut work = EngineWork::default();
+            assert!(work.take(1, 1, WorkReport::All(Vec::new())));
+
+            // 1) Start at `/project` with engine liveness answer unknown (`is_over = false`).
+            let mut project_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/project"));
+            if traced {
+                project_shell.origin = Some(WorkOrigin {
+                    lineage: vec![chat.clone()],
+                    agent: String::from("codepuppy-ask"),
+                    is_driven: true,
+                    prompt: Some(msg_ask.clone()),
+                });
+            }
+            assert!(work.take(1, 2, WorkReport::Began(project_shell.clone()).without(|_| false)));
+            assert_eq!(work.basis_by_step(&sessions), None, "traced={traced}");
+
+            // 2) An end for `sh_1` arrives from `/default`.
+            let default_shell = RunningWork::new(WorkKind::Shell(String::from("sh_1")), at("/default"));
+            assert!(work.take(1, 3, WorkReport::Ended(default_shell)));
+
+            // 3) Auto tier begins -> still asked.
+            sessions.prompted(&chat, Some(PermissionTier::Auto), None, Some(&msg_auto));
+            let mut auto_tool = RunningWork::new(
+                WorkKind::Tool {
+                    invocation: String::from("inv_auto"),
+                    message: msg_auto.clone(),
+                    call: String::from("call_auto"),
+                    tool: String::from("shell"),
+                },
+                at("/project"),
+            );
+            auto_tool.origin = Some(WorkOrigin {
+                lineage: vec![chat.clone()],
+                agent: String::from("build"),
+                is_driven: true,
+                prompt: Some(msg_auto.clone()),
+            });
+            assert!(work.take(1, 4, WorkReport::Began(auto_tool)));
+            assert_eq!(
+                work.basis_by_step(&sessions),
+                None,
+                "end from /default must not remove unknown-answer shell at /project (traced={traced})"
+            );
+
+            // 4) End from `/project` -> stops counting at once.
+            assert!(work.take(1, 5, WorkReport::Ended(project_shell)));
+            assert!(work.basis_by_step(&sessions).is_some(), "end from /project stops counting at once");
+        }
     }
 }

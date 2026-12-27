@@ -1532,12 +1532,23 @@ impl SessionService {
         if self.settle_stopped(id, &receipt) {
             return EndedOutgoingSend { call_stopped: called, ..EndedOutgoingSend::default() };
         }
+        if is_current && let Some(HeldBack::Command(command)) = receipt.held_back {
+            // It stays on its way to that engine: written down with what it calls it goes out.
+            if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                rec.command = Some(command);
+                rec.active_step = None;
+                rec.is_not_saved();
+            }
+            self.snapshot.sync_outgoing_to_unsent();
+            return EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };
+        }
         if let Some(why) = receipt.held_back {
             self.prompt_not_sent(id);
             let mut out = EndedOutgoingSend::default();
             if let Some(key) = sent_in {
                 match why {
                     HeldBack::CommandUnread => out.command_unread = Some(key),
+                    HeldBack::Command(_) => {}
                     HeldBack::File(f) => out.refused_file = Some((key, f)),
                 }
             }

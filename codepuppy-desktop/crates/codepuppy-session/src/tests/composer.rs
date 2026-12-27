@@ -1,8 +1,9 @@
 //! What the composer offers for a `/` or an `@`, and what a pick puts into the message that is sent.
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -13,12 +14,13 @@ use codepuppy_contracts::session::{
 use super::timeline::{history, live, message, mid};
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::*;
+use crate::outgoing::{EnginePresence, LiveEngine, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 use crate::prompt::PromptOrigin;
-use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
+use crate::service::{HeldBack, PromptReceipt, SessionService, SubmitOutcome, probe_outgoing};
 use crate::timeline::{HistoryExecution, MessageRole, TimelineEvent};
 use crate::{
     CallsUnread, Command, DraftKey, EngineControl, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
-    SubmissionState,
+    SubmissionState, UnsentTexts,
 };
 
 fn named(names: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
@@ -364,6 +366,76 @@ fn a_command_nobody_heard_of_is_looked_for_before_it_runs_again() {
     assert_eq!(send(ReconcileOutcome::Accepted), (false, 2, None));
     let looked = engine.looked.lock().unwrap();
     assert!(looked.iter().all(|sent| sent.messages.contains("msg_before_run_1")), "{looked:?}");
+}
+
+/// The engine takes no id for a command, so what it is known by is on the disk before it goes out: the run after this
+/// one asks for it by that, and never by an id nobody has. A stop before it goes out takes it back.
+#[test]
+fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
+    let (chat, engine) = (key(1, Some("ses_1")), EngineGeneration::new(1));
+    let next = |sessions: &SessionService| {
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
+            retiring_fences: &BTreeSet::new(),
+            engine_of: &|_| EnginePresence::Running { fence_taken_back: false },
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
+        let [step] = <[OutgoingStep; 1]>::try_from(steps).unwrap();
+        step
+    };
+    let look = SentCommand {
+        name: String::from("deploy"),
+        messages: [String::from("msg_old")].into(),
+        ..SentCommand::default()
+    };
+    for is_stopped in [false, true] {
+        let mut sessions = SessionService::new();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/deploy now") }).unwrap();
+        let ids = SequentialIdMint::default();
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let id = sent.submission().message_id.clone();
+        sessions.set_outgoing_model_decided(&id, true);
+        let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(engine) };
+        let send = OutgoingStep::Send { id: id.clone(), engine };
+        for step in [&save, &send] {
+            assert_eq!(&next(&sessions), step);
+            sessions.begin_outgoing_step(step);
+            sessions.settle_outgoing_save(&id, Some(engine), true, 0);
+        }
+        let looked = PromptReceipt::held_back(HeldBack::Command(look.clone()));
+        assert!(sessions.end_outgoing_send(&id, Some(engine), looked, true).pump);
+        assert!(sessions.snapshot().call_in(&session("ses_1")).is_some(), "it is on its way all the time");
+        assert_eq!(next(&sessions), save);
+        sessions.begin_outgoing_step(&save);
+        if is_stopped {
+            assert!(sessions.stop_call(&session("ses_1")).is_some());
+            sessions.settle_outgoing_save(&id, Some(engine), true, 0);
+            assert_eq!(next(&sessions), OutgoingStep::ReturnToDraft { id: id.clone() });
+            sessions.begin_outgoing_step(&OutgoingStep::ReturnToDraft { id });
+            assert_eq!(sessions.snapshot().drafts[&chat].text, "/deploy now");
+            assert!(sessions.snapshot().call_in(&session("ses_1")).is_none());
+            continue;
+        }
+        let written = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        sessions.settle_outgoing_save(&id, Some(engine), true, 0);
+        assert_eq!(next(&sessions), send);
+        assert_eq!(sessions.snapshot().outgoing[&id].to_prepared().looked(), Some(Looked::Kept(&look)));
+
+        let mut later = SessionService::new();
+        later.apply(Command::UnsentRead { texts: written }).unwrap();
+        let kept = later.snapshot().outgoing[&id].to_prepared();
+        assert_eq!(kept.command(), Some(&look));
+        for (found, asked) in [
+            (ReconcileOutcome::Accepted, QueuedProbe::Delivered),
+            (ReconcileOutcome::Absent, QueuedProbe::Absent),
+            (ReconcileOutcome::StillUnknown, QueuedProbe::StillUnknown),
+        ] {
+            let engine = Losing { ran: Mutex::default(), looked: Mutex::default(), found: found.into() };
+            assert_eq!(probe_outgoing(&engine, &kept), asked);
+        }
+    }
 }
 
 /// The check the user asks for is as good: a command that left nothing was not sent, and one that did was.

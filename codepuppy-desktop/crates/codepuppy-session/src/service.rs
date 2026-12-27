@@ -30,7 +30,8 @@ use codepuppy_contracts::session::{
 
 use crate::comments::{Claim, OpenClaims, without_comments};
 use crate::composer::{
-    CallKind, ENGINE_AGENT, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts, slash_call,
+    CallKind, ENGINE_AGENT, Looked, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts,
+    slash_call,
 };
 use crate::dock::{CancelQueuedRequest, SendNow};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
@@ -47,8 +48,8 @@ use crate::tool_display::TrustedBindingSet;
 use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, DomainError, Draft, DraftKey,
-    LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, ReconcileOutcome, SessionEffect,
-    Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission, wider_tier,
+    LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, QueuedProbe, ReconcileOutcome,
+    SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission, wider_tier,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -95,6 +96,12 @@ impl PreparedPrompt {
         self.command.as_ref()
     }
 
+    /// What is known of the command it goes out as.
+    pub(crate) fn looked(&self) -> Option<Looked<'_>> {
+        let command = self.command.as_ref()?;
+        Some(if self.is_unclear { Looked::WentOut(command) } else { Looked::Kept(command) })
+    }
+
     /// `sent` as it was prepared.
     pub(crate) fn again(sent: &SubmissionRecord) -> Self {
         Self {
@@ -130,6 +137,9 @@ impl PreparedPrompt {
 pub enum HeldBack {
     /// The engine did not say whether it calls something, or what its chat has.
     CommandUnread,
+    /// It calls this command, whose chat was looked at just now. That is written down before it goes out: the engine
+    /// takes no id for a command, so nothing else would tell later whether it ran.
+    Command(SentCommand),
     File(RefusedFile),
 }
 
@@ -209,18 +219,18 @@ impl PromptReceipt {
 /// by what it left in its chat when it is a command. Never resends and touches no session state, so it can run
 /// on any thread.
 ///
-/// The engine takes a message it has already for the same one, but runs a command every time. So one that went
-/// out as `earlier`, and nobody knows what became of that, goes out again only once it is known that it left
-/// nothing.
+/// The engine takes a message it has already for the same one, but runs a command every time. So one of which nobody
+/// knows what became goes out again only once it is known that it left nothing, and none goes out before what its chat
+/// has is [kept](Looked::Kept): that comes back as [`HeldBack::Command`], also when the chat has something else by now.
 pub fn send_prepared(
     ports: &dyn Ports,
     submission: &PromptSubmissionSnapshot,
-    earlier: Option<&SentCommand>,
+    looked: Option<Looked<'_>>,
 ) -> PromptReceipt {
     let Some((name, said)) = slash_call(&submission.text) else {
         return looked_up(ports, submission, None, ports.submit(submission), false);
     };
-    if let Some(earlier) = earlier {
+    if let Some(Looked::WentOut(earlier)) = looked {
         let found = probe_submission(ports, submission, Some(earlier));
         if found != ReconcileOutcome::Absent {
             let command = Some(earlier.clone());
@@ -233,7 +243,7 @@ pub fn send_prepared(
             };
         }
     }
-    let kind = match earlier {
+    let kind = match looked {
         Some(_) => Some(CallKind::Command),
         None => {
             let picked = submission.parts.iter().find_map(|part| match part {
@@ -249,9 +259,13 @@ pub fn send_prepared(
     let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission), false) };
     let command = match kind {
         CallKind::Skill => None,
-        CallKind::Command => match earlier.cloned().or_else(|| ports.before_command(submission, name)) {
-            None => return PromptReceipt::held_back(HeldBack::CommandUnread),
-            command => command,
+        CallKind::Command => match looked {
+            Some(Looked::WentOut(earlier)) => Some(earlier.clone()),
+            looked => match ports.before_command(submission, name) {
+                None => return PromptReceipt::held_back(HeldBack::CommandUnread),
+                Some(now) if looked == Some(Looked::Kept(&now)) => Some(now),
+                Some(now) => return PromptReceipt::held_back(HeldBack::Command(now)),
+            },
         },
     };
     let admission = ports.call(&without_comments(submission), &SlashCall { kind, name, said });
@@ -283,6 +297,20 @@ pub fn probe_submission(
         (None, _) => ReconcileOutcome::StillUnknown,
         (Some(_), Some(command)) => ports.probe_command(submission, command),
         (Some(session), None) => ports.probe_admitted(session, &submission.message_id),
+    }
+}
+
+/// Read-only: where the engine has `prepared`. A command has no id there, so it is asked for by what its chat had
+/// before it, and has arrived or is nowhere.
+pub fn probe_outgoing(ports: &dyn PromptReconcilePort, prepared: &PreparedPrompt) -> QueuedProbe {
+    match (&prepared.submission.session_id, &prepared.command) {
+        (None, _) => QueuedProbe::StillUnknown,
+        (Some(session), None) => ports.probe_queued(session, &prepared.submission.message_id),
+        (Some(_), command) => match probe_submission(ports, &prepared.submission, command.as_ref()) {
+            ReconcileOutcome::Accepted => QueuedProbe::Delivered,
+            ReconcileOutcome::Absent => QueuedProbe::Absent,
+            ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
+        },
     }
 }
 
@@ -669,11 +697,18 @@ impl SessionService {
         ports: &dyn Ports,
         ids: &dyn IdMintPort,
     ) -> Result<SubmitOutcome, DomainError> {
-        let prepared = self.prepare_prompt_submission(key, directory, origin, ids)?;
+        let mut prepared = self.prepare_prompt_submission(key, directory, origin, ids)?;
         let message_id = prepared.submission.message_id.clone();
         self.begin_prompt_submission(prepared.clone());
-        let send = |submission: &_, earlier: Option<&_>| send_prepared(ports, submission, earlier);
-        self.settle_prompt_submission(&message_id, send_what_did_not_arrive(ports, &prepared, send))
+        loop {
+            let send = |submission: &_, looked: Option<Looked<'_>>| send_prepared(ports, submission, looked);
+            let receipt = send_what_did_not_arrive(ports, &prepared, send);
+            // Nobody writes anything down here.
+            let Some(HeldBack::Command(command)) = receipt.held_back else {
+                return self.settle_prompt_submission(&message_id, receipt);
+            };
+            prepared.command = Some(command);
+        }
     }
 
     /// The submission the draft of `key` goes out as. From here on that is the draft of the next message, and this
@@ -933,6 +968,12 @@ impl SessionService {
     pub fn stop_call(&mut self, session: &SessionId) -> Option<EngineControl> {
         let message = self.snapshot.call_in(session).filter(|call| !call.is_stopped)?.submission.message_id.clone();
         self.snapshot.submissions.get_mut(&message)?.is_stopped = true;
+        if let Some(rec) = self.snapshot.outgoing.get_mut(&message)
+            && !matches!(rec.active_step, Some(ActiveStep::Send { .. }))
+        {
+            // Nothing of it is with the engine: what it calls is being written down.
+            rec.wish = OutgoingWish::BackToDraft;
+        }
         Some(EngineControl::StopCommand { session: session.clone(), message })
     }
 

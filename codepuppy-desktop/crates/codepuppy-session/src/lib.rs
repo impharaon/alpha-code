@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::{ReviewComment, said};
-pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
+pub use composer::{CallKind, Looked, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -60,8 +60,8 @@ pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, Pr
 pub use prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
-    FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_submission,
-    send_prepared,
+    FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_outgoing,
+    probe_submission, send_prepared,
 };
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,

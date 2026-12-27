@@ -700,7 +700,9 @@ fn a_command_whose_answer_is_lost_runs_once() {
 
     world.engine.state().lose_next_answer = true;
     give(&mut rt, "to staging");
-    until(&mut rt, "the outcome", |rt| value(rt, COMPOSER).is_empty() || says(rt, "conversation/rejected").is_some());
+    until(&mut rt, "the outcome", |rt| {
+        shows(rt, "Deploy the site: to staging") || says(rt, "conversation/rejected").is_some()
+    });
     assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER)), (None, String::new()));
     assert!(shows(&rt, "Deploy the site: to staging"));
     assert_eq!(runs("to staging"), 1);
@@ -919,6 +921,37 @@ fn a_command_goes_by_its_own_answer_and_not_by_what_else_the_chat_gets() {
     until(&mut rt, "that it ran", |rt| value(rt, COMPOSER).is_empty());
     assert!(element(&rt, "conversation/reconcile").is_none());
     assert_eq!(world.engine.state().commanded.len(), 2);
+    quit(host, vec![rt]);
+}
+
+/// The application is gone between what a command did and its answer. The next run asks for it by what the chat had
+/// before, which was written down before it went out, and has it: it is not there to be run a second time.
+#[test]
+fn a_command_that_ran_as_the_application_ended_is_not_there_to_run_again() {
+    let world = World::new("chat-commands-killed");
+    furnish(&world);
+    let kept = world.root.compose().unsent_texts.path().to_path_buf();
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    world.engine.state().holds_answer = true;
+    fill(&mut rt, COMPOSER, "/deploy to staging");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "that it ran", |_| world.engine.state().held.len() == 1);
+    let as_it_ended = std::fs::read(&kept).unwrap();
+    world.engine.state().held.remove(0).send(Reply::Json(204, Value::Null)).unwrap();
+    quit(host, vec![rt]);
+    std::fs::write(&kept, as_it_ended).unwrap();
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "what became of it", |rt| {
+        shows(rt, "Deploy the site: to staging") && host.session_snapshot().outgoing.is_empty()
+    });
+    assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.state().commanded.len()), ("", 1));
+    assert!(element(&rt, "conversation/reconcile").is_none());
     quit(host, vec![rt]);
 }
 

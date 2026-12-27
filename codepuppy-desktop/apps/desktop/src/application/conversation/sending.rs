@@ -14,8 +14,8 @@ use codepuppy_session::outgoing::{
     submission_words,
 };
 use codepuppy_session::{
-    EnginePresence, LiveEngine, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, SentCommand, StartedChat,
-    SubmissionRecord, plan_outgoing_steps,
+    EnginePresence, LiveEngine, Looked, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat,
+    SubmissionRecord, plan_outgoing_steps, probe_outgoing,
 };
 
 use super::*;
@@ -47,7 +47,7 @@ impl HostSend {
 #[derive(Clone, Copy)]
 struct SendCtx(Option<WindowId>, Option<EngineGeneration>);
 
-type SendCall = Box<dyn FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt + Send>;
+type SendCall = Box<dyn FnOnce(&PromptSubmissionSnapshot, Option<Looked<'_>>) -> PromptReceipt + Send>;
 
 impl Own<'_, ConversationScope> {
     fn prompt_ended(&mut self, ctx: SendCtx, id: &MessageId, r: PromptReceipt, st: Standing, ef: &mut Effects) {
@@ -499,17 +499,20 @@ impl HostCore {
                 });
                 false
             }
-            OutgoingStep::Ask { id, engine, session } => {
+            OutgoingStep::Ask { id, engine, .. } => {
                 let g = *engine;
+                let asked = self.conversation.snapshot().outgoing.get(id).map(OutgoingRecord::to_prepared);
+                let Some(asked) = asked else { return false };
                 let Some(l) = self.server.engine().cloned() else {
-                    let out = self.server.prompts().map_or(QueuedProbe::StillUnknown, |p| p.probe_queued(session, id));
+                    let ports = self.server.prompts();
+                    let out = ports.map_or(QueuedProbe::StillUnknown, |p| probe_outgoing(p.as_ref(), &asked));
                     let rev = self.conversation.snapshot().is_fence_retiring(g);
                     self.conversation.session.settle_outgoing_ask(id, g, out, rev, now_ms);
                     return true;
                 };
-                let (i1, i2, ses) = (id.clone(), id.clone(), session.clone());
+                let (i1, i2) = (id.clone(), id.clone());
                 self.run_step_job(LaneName::Prompt, id, now_ms, StepOutcome::lost_ask(i1, g), move || {
-                    let probe = l.probe_on(g, &ses, &i2);
+                    let probe = l.probe_on(g, &asked);
                     let rev = l.running_generation() == Some(g) && l.keeps_out_of_the_fence_of(g);
                     StepOutcome::Asked { id: i2, engine: g, probe, fence_revoked: rev }
                 });
@@ -600,13 +603,13 @@ impl HostCore {
                 Some(true) => return true,
                 Some(false) => {}
             }
-            Box::new(move |sub, earlier| hold.send(sub, earlier))
+            Box::new(move |sub, looked| hold.send(sub, looked))
         } else {
             let Some(prompts) = self.server.prompts().cloned() else {
                 self.come_back_outgoing(id, Some(SendNotice::EngineOffline));
                 return false;
             };
-            Box::new(move |sub, earlier| codepuppy_session::send_prepared(prompts.as_ref(), sub, earlier))
+            Box::new(move |sub, looked| codepuppy_session::send_prepared(prompts.as_ref(), sub, looked))
         };
         self.conversation.session.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: target_gen });
         let Ok((lane, turn)) = self.way_out(&rec.submission) else {
@@ -619,7 +622,7 @@ impl HostCore {
             match (check.holds_back(sent.submission()), &prompts) {
                 (Some(why), _) => PromptReceipt::held_back(why),
                 (None, Some(p)) => codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call),
-                (None, None) => call(sent.submission(), sent.command()),
+                (None, None) => PromptReceipt::unanswered(),
             }
         });
         let Ok(_) = self.submit(job) else {

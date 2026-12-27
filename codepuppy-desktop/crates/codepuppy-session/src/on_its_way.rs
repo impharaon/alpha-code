@@ -16,7 +16,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use crate::comments::{Claim, ReviewComment, is_comments};
-use crate::composer::{SentCommand, mention_parts};
+use crate::composer::{Looked, SentCommand, mention_parts};
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 use crate::{
@@ -146,7 +146,7 @@ impl PreparedPrompt {
 pub fn send_what_did_not_arrive(
     ports: &dyn PromptReconcilePort,
     prepared: &PreparedPrompt,
-    send: impl FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt,
+    send: impl FnOnce(&PromptSubmissionSnapshot, Option<Looked<'_>>) -> PromptReceipt,
 ) -> PromptReceipt {
     // A command is looked for as it goes out again ([`crate::service::send_prepared`]).
     if prepared.is_unclear
@@ -165,10 +165,10 @@ pub fn send_what_did_not_arrive(
     let found: Vec<&Unclear> = prepared.unclear.iter().filter(has_arrived).collect();
     let arrived: Vec<MessageId> = found.iter().map(|earlier| earlier.submission.message_id.clone()).collect();
     if found.is_empty() {
-        return send(prepared.submission(), prepared.command());
+        return send(prepared.submission(), prepared.looked());
     }
     match prepared.without(&found) {
-        Some(left) => PromptReceipt { arrived, ..send(left.submission(), left.command()) },
+        Some(left) => PromptReceipt { arrived, ..send(left.submission(), left.looked()) },
         None => PromptReceipt { arrived, ..PromptReceipt::unanswered() },
     }
 }

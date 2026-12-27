@@ -14,7 +14,8 @@
 //! * An attempt the last run of the host left under way quarantines its package at once
 //!   ([`TripReason::IncompleteStart`]): that run went without ending its engine.
 //! * A quarantined package stays excluded from every later engine generation until the user
-//!   re-enables it or a new version replaces it. Installed for two it is two packages ([`PackageKey`]), as it is in the
+//!   re-enables it or a new version replaces it. What the old version does after that, in an engine that still has
+//!   it, is not held against the new one. Installed for two it is two packages ([`PackageKey`]), as it is in the
 //!   ledger: what the code of one did is not held against the other, nor does what lets one off let off the other.
 //! * Code that does not return holds up everything of its engine, which gives no sign of life any more.
 //!   Whoever looks after the engine ends it for that, and it counts here like a crash of the engine
@@ -123,6 +124,8 @@ pub struct AttemptRecord {
     pub started_at: UtcTimestamp,
     pub import_deadline: UtcTimestamp,
     pub active_since: Option<UtcTimestamp>,
+    /// Another version took the place of the one it loaded, which stays in its engine until that ends.
+    pub is_replaced: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,6 +275,7 @@ impl HostCodeSupervisor {
                 started_at: command.started_at,
                 import_deadline,
                 active_since: None,
+                is_replaced: false,
             },
         );
     }
@@ -431,10 +435,14 @@ impl HostCodeSupervisor {
         Ok(())
     }
 
-    /// A new version replaced the package: the old version's quarantine and history no longer apply.
+    /// A new version replaced the package: the old version's quarantine and history no longer apply, nor does what
+    /// the old one still does in an engine that has it.
     pub fn package_upgraded(&mut self, package: &PackageKey) {
         self.quarantine.remove(package);
         self.crashes.remove(package);
+        for record in self.attempts.values_mut().filter(|record| record.package == *package) {
+            record.is_replaced = true;
+        }
     }
 
     fn fail_generation(
@@ -485,9 +493,9 @@ impl HostCodeSupervisor {
         };
         let importing = record.phase == AttemptPhase::Importing;
         record.phase = AttemptPhase::Failed { trip_reason: reason };
-        let package = record.package.clone();
+        let (package, is_replaced) = (record.package.clone(), record.is_replaced);
         events.push(SupervisorEvent::AttemptFailed { attempt, package: package.clone(), reason });
-        if self.quarantine.contains_key(&package) {
+        if is_replaced || self.quarantine.contains_key(&package) {
             return;
         }
         let state = if importing || reason == TripReason::ImportCrash {

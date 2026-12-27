@@ -419,3 +419,33 @@ fn a_package_that_is_installed_for_two_is_held_back_only_where_it_broke() {
     rig.supervisor.reenable(&everywhere).unwrap();
     assert_eq!(held(&rig), [false, true]);
 }
+
+/// The engine that runs has the old version in it until the next one starts, which may be a turn later.
+#[test]
+fn what_a_version_does_that_was_replaced_is_not_held_against_the_new_one() {
+    let mut rig = Rig::new();
+    let old = rig.start(1);
+    rig.begin("old", "notes", old).unwrap();
+    rig.supervisor.package_upgraded(&package("notes"));
+    assert!(rig.supervisor.runs_code(old), "it is in there still");
+    let events = rig.crash(old, None, TripReason::SidecarUnexpectedExit);
+    let failed = |id: &str| SupervisorEvent::AttemptFailed {
+        attempt: attempt(id),
+        package: package("notes"),
+        reason: TripReason::SidecarUnexpectedExit,
+    };
+    assert!(events.contains(&failed("old")), "{events:?}");
+    assert_eq!(
+        (quarantined(&events), rig.supervisor.quarantine_state(&package("notes"))),
+        (vec![], QuarantineState::Clear)
+    );
+
+    // The new one is judged by what it does itself, from the start.
+    for (id, generation) in [("new", 2), ("again", 3)] {
+        let generation = rig.start(generation);
+        rig.activate(id, "notes", generation);
+        let events = rig.crash(generation, None, TripReason::SidecarUnexpectedExit);
+        assert!(events.contains(&failed(id)), "{events:?}");
+        assert_eq!(quarantined(&events).len(), usize::from(id == "again"), "{id}");
+    }
+}

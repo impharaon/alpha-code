@@ -4217,6 +4217,28 @@ mod tests {
         assert_eq!([broken, back_in, stand()], [["held back", "on"], ["on", "off"], ["held back", "on"]]);
     }
 
+    /// Who updates a plugin that breaks the engine gets the new version, although the old one breaks it once more
+    /// before another engine starts.
+    #[test]
+    fn a_new_version_is_not_held_back_for_what_the_old_one_does_until_the_engine_has_it() {
+        let desk = Desk::new("replaced-breaks");
+        let mut rt = desk.start();
+        install_for(&rt, LedgerScope::Global, superpowers());
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        let load = SidecarInbound::HostCodeBegin(load_request(&desk, &key));
+        let answers = host(&rt).sidecar_answers();
+        let admitted = answers.answer(&engine(), &load);
+        assert!(matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))), "{admitted:?}");
+        let mut next = superpowers();
+        next.definition["version"] = json!("99.0.0");
+        install_for(&rt, LedgerScope::Global, next);
+        answers.engine_broke(GENERATION, TripReason::SidecarUnexpectedExit);
+        settle(&mut rt);
+        assert_eq!((state(&rt, &key), generation(&desk, &key)), (Some(PackageRuntimeState::Active), Some(2)));
+        assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
+    }
+
     /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button
     /// does it where it can, on the page of the package where that says how it goes.
     #[test]

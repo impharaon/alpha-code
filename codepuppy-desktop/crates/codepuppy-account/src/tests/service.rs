@@ -353,6 +353,7 @@ fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
     let restored = RestoredAccount {
         auth: Some(auth),
         over_before: None,
+        auth_is_over: false,
         pending_sign_in: None,
         byok,
         env_secrets: AllowedEnvSecrets::default(),
@@ -1196,6 +1197,7 @@ fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_trac
         RestoredAccount {
             auth: Some(auth),
             over_before: None,
+            auth_is_over: false,
             pending_sign_in: Some(pending),
             byok,
             env_secrets,
@@ -1232,7 +1234,8 @@ fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_trac
     assert!(h.service.continues_epoch(AccountEpoch::new(0), restored.epoch));
     assert_eq!(h.service.chosen_edition(), Edition::Intl);
 
-    // 3. Explicit sign-out and PKCE cancel before late disk read: signed-out auth & cancelled PKCE stay gone.
+    // 3. Explicit sign-out revokes any in-flight browser sign-in in memory and on disk (without manual cancel),
+    // and neither signed-out auth nor revoked PKCE resurrects from a late disk read.
     let signed_out = harness();
     let first = signed_out.sign_in("b", Some(Edition::Intl));
     assert_eq!(
@@ -1240,12 +1243,42 @@ fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_trac
         AccountOrigin::SignedIn(identity("b").account_id)
     );
     assert!(!signed_out.service.continues_epoch(AccountEpoch::new(0), first));
+    signed_out.service.begin_pkce_sign_in(String::from("nonce-reauth"), secret(VERIFIER), None).unwrap();
+    assert!(signed_out.service.snapshot().sign_in_pending);
     signed_out.service.sign_out();
-    signed_out.service.cancel_pkce_sign_in();
+    assert_eq!(
+        (signed_out.service.snapshot().sign_in_pending, signed_out.service.pending_state_nonce()),
+        (false, None),
+        "sign_out alone must revoke pending PKCE without manual cancel"
+    );
+    assert_eq!(signed_out.service.accept_pkce_callback(callback("nonce-reauth")), Err(DomainError::PkceMissing));
+    assert!(signed_out.store.events().contains(&StoreEvent::Cleared(CredentialSlot::Pkce)));
     let after_sign_out = signed_out.service.restore_signed_in(pre_read());
     assert_eq!((after_sign_out.auth_state, after_sign_out.account), (AuthState::SignedOut, None));
     assert!(!after_sign_out.sign_in_pending);
     assert_eq!(signed_out.service.chosen_edition(), Edition::Intl, "last chosen region stays for next sign-in");
+
+    // 4. Switching accounts ends the old stored identity on disk FIRST even when the new account cannot be sealed,
+    // and an unreadable credential covered by auth_is_over stays ended on restart.
+    let sw = harness();
+    sw.sign_in("a", None);
+    sw.service.begin_pkce_sign_in(String::from("switch-b"), secret(VERIFIER), None).unwrap();
+    let exchange = sw.service.accept_pkce_callback(callback("switch-b")).unwrap();
+    sw.store.fail_with(Some(MutationFailure::definite(StorageFailure::KeyStoreUnavailable)));
+    let switched = sw.service.complete_pkce_exchange(&exchange, grant("b", None)).unwrap();
+    assert_eq!(switched.persisted, Err(MutationFailure::definite(StorageFailure::KeyStoreUnavailable)));
+    assert_eq!(
+        (switched.snapshot.auth_state, switched.snapshot.account),
+        (AuthState::SignedIn, Some(identity("b").account_id))
+    );
+    assert_eq!(sw.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
+
+    let locked_cleared = harness();
+    let mut covered = left_of("a", AccountEpoch::new(2), Some(AccountEpoch::new(2)));
+    covered.auth_is_over = true;
+    let restarted = locked_cleared.service.restore_signed_in(covered);
+    assert_eq!((restarted.auth_state, restarted.account), (AuthState::SignedOut, None));
+    assert_eq!(locked_cleared.service.sign_in_left(), Some(SignInLeft::Noted));
 }
 
 #[test]

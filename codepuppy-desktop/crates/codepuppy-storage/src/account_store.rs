@@ -158,9 +158,18 @@ impl CredentialFileStore {
         let byok = read(LayoutKey::ByokKeys, &self.byok);
         let env = read(LayoutKey::EnvFile, &self.env);
         let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
+        let auth_read_failed = auth.is_none() && report.unreadable.contains(&LayoutKey::Auth);
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
-        let mut restored = RestoredAccount { over_before: self.over_before(), ..RestoredAccount::default() };
+        let over = self.read_over();
+        let mut restored = RestoredAccount {
+            over_before: over.as_ref().map(|note| note.epoch),
+            auth_is_over: auth_read_failed && over.as_ref().is_some_and(|note| note.auth_unreadable),
+            ..RestoredAccount::default()
+        };
         if let Some(bytes) = auth {
+            let digest = Sha256Digest::hash_bytes(&bytes);
+            restored.auth_is_over =
+                over.as_ref().is_some_and(|note| note.auth_unreadable || note.auth_sha256 == Some(digest));
             match self.opened(&bytes).ok().as_ref().and_then(decode_auth) {
                 Some(stored) => restored.auth = Some(stored),
                 None => unreadable(LayoutKey::Auth),
@@ -194,7 +203,7 @@ impl CredentialFileStore {
         report
     }
 
-    fn over_before(&self) -> Option<AccountEpoch> {
+    fn read_over(&self) -> Option<OverNote> {
         match read_raw(&self.over).ok()? {
             RawReadOutcome::Bytes(bytes) => decode_over(&bytes),
             RawReadOutcome::Missing => None,
@@ -244,7 +253,23 @@ impl Ports for CredentialFileStore {
     }
 
     fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted {
-        let note = json!({ "v": OVER_SCHEMA, "epoch": epoch.get() }).to_string();
+        let mut fields = Map::new();
+        fields.insert(String::from("epoch"), json!(epoch.get()));
+        fields.insert(String::from("v"), json!(OVER_SCHEMA));
+        match read_raw(&self.auth) {
+            Ok(RawReadOutcome::Missing) => {}
+            Ok(RawReadOutcome::Bytes(bytes)) => {
+                let already_covered =
+                    self.opened(&bytes).ok().as_ref().and_then(decode_auth).is_some_and(|stored| stored.epoch < epoch);
+                if !already_covered {
+                    fields.insert(String::from("auth"), json!(Sha256Digest::hash_bytes(&bytes).to_hex()));
+                }
+            }
+            Err(_) => {
+                fields.insert(String::from("unreadable"), json!(true));
+            }
+        }
+        let note = Value::Object(fields).to_string();
         write_durable(&self.over, note.as_bytes(), Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 
@@ -345,10 +370,24 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
 }
 
-fn decode_over(bytes: &[u8]) -> Option<AccountEpoch> {
+struct OverNote {
+    epoch: AccountEpoch,
+    auth_sha256: Option<Sha256Digest>,
+    auth_unreadable: bool,
+}
+
+fn decode_over(bytes: &[u8]) -> Option<OverNote> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
-    let is_known = value.get("v")?.as_u64()? == OVER_SCHEMA;
-    is_known.then(|| value.get("epoch")?.as_u64().map(AccountEpoch::new)).flatten()
+    if value.get("v")?.as_u64()? != OVER_SCHEMA {
+        return None;
+    }
+    let epoch = AccountEpoch::new(value.get("epoch")?.as_u64()?);
+    let auth_sha256 = match value.get("auth") {
+        None | Some(Value::Null) => None,
+        Some(hex) => Some(Sha256Digest::parse_hex(hex.as_str()?).ok()?),
+    };
+    let auth_unreadable = value.get("unreadable").and_then(Value::as_bool).unwrap_or(false);
+    Some(OverNote { epoch, auth_sha256, auth_unreadable })
 }
 
 fn encode_byok(keys: &ByokKeyTable) -> Value {

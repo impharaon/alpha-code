@@ -70,6 +70,8 @@ pub struct RestoredAccount {
     pub auth: Option<StoredAuth>,
     /// A stored sign-in of an epoch before this one is over ([`crate::Ports::note_sign_in_over`]).
     pub over_before: Option<AccountEpoch>,
+    /// Whether the stored `auth` file itself was already present on disk when the sign-in was noted over.
+    pub auth_is_over: bool,
     pub pending_sign_in: Option<PkceChallengeState>,
     pub byok: ByokKeyTable,
     pub env_secrets: AllowedEnvSecrets,
@@ -264,7 +266,9 @@ impl State {
     /// Begins a new epoch: every token, status and open renewal of the previous identity is
     /// dropped in the same step. BYOK keys, environment secrets and the last login discovery are
     /// kept (the desktop baseline keeps discovery until a later token response replaces it).
-    fn next_epoch(&mut self) {
+    fn next_epoch(&mut self) -> bool {
+        let had_pkce = self.pkce.take().is_some();
+        self.pkce_known = true;
         self.epoch = self.epoch.next();
         self.restored_epoch = None;
         self.accepted_verifier = None;
@@ -273,6 +277,7 @@ impl State {
         self.status = None;
         self.renewal = None;
         self.plan = RenewalPlan::default();
+        had_pkce
     }
 
     /// Holds the credentials of `table`, received at `now`.
@@ -571,17 +576,22 @@ impl AccountService {
     /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
     /// A restored identity continues under the newer of its stored epoch and the current one.
     pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
-        let RestoredAccount { auth, over_before, pending_sign_in, byok, env_secrets, discovery } = restored;
+        let RestoredAccount { auth, over_before, auth_is_over, pending_sign_in, byok, env_secrets, discovery } =
+            restored;
         let mut state = self.state();
         if !state.auth_known && state.identity.is_none() && state.auth == AuthState::SignedOut {
-            let settles_auth = auth.is_some() || over_before.is_some();
+            let settles_auth = auth.is_some() || over_before.is_some() || auth_is_over;
             if let Some(over) = over_before {
                 // Whoever signs in from here on is none the note is about, should it stay.
                 state.epoch = state.epoch.max(over);
             }
             match auth {
-                // The user signed out of it, and it could not be removed then.
-                Some(stored) if over_before.is_some_and(|over| stored.epoch < over) => {
+                // The user signed out of or cleared it, and it could not be removed then.
+                Some(stored) if auth_is_over || over_before.is_some_and(|over| stored.epoch < over) => {
+                    state.epoch = state.epoch.max(stored.epoch.next());
+                    state.left = Some(SignInLeft::Noted);
+                }
+                None if auth_is_over => {
                     state.left = Some(SignInLeft::Noted);
                 }
                 Some(stored) => {
@@ -778,9 +788,14 @@ impl AccountService {
         table: CredentialTable,
         received: (UtcTimestamp, MonotonicInstant),
     ) -> Applied {
+        let clear_pkce = !state.pkce_known || state.next_epoch();
         state.auth_known = true;
-        state.next_epoch();
         self.settled.notify_all();
+        if clear_pkce {
+            let _ = self.ports.clear(CredentialSlot::Pkce);
+        }
+        // End any earlier stored identity on disk FIRST, regardless of whether the key store can seal the new one.
+        let _ = self.end_stored(&mut state);
         state.identity = Some(grant.identity);
         state.auth = AuthState::SignedIn;
         state.edition = grant.edition;
@@ -811,9 +826,12 @@ impl AccountService {
     }
 
     fn sign_out_locked(&self, state: &mut State) -> Persisted {
+        let clear_pkce = !state.pkce_known || state.next_epoch();
         state.auth_known = true;
-        state.next_epoch();
         self.settled.notify_all();
+        if clear_pkce {
+            let _ = self.ports.clear(CredentialSlot::Pkce);
+        }
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
@@ -924,7 +942,9 @@ impl AccountService {
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
-                state.next_epoch();
+                if state.next_epoch() {
+                    let _ = self.ports.clear(CredentialSlot::Pkce);
+                }
                 state.auth = AuthState::ReauthRequired;
                 let persisted = self.end_stored(&mut state);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })

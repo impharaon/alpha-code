@@ -275,12 +275,6 @@ pub fn sign_in_of(connector: &ConnectorDefinition) -> Option<LoginNeed> {
     })
 }
 
-/// Whether one of `connectors`, as they are now, still wants what the user was asked to sign in with for `entry`.
-/// Nothing comes of it for one that is gone, is switched off or is at another service by now.
-pub fn still_wants(connectors: &[ConnectorDefinition], entry: &str, login: &LoginNeed) -> bool {
-    connectors.iter().any(|connector| connector.entry_id == entry && sign_in_of(connector).as_ref() == Some(login))
-}
-
 /// A connector the user may be asked to sign in for.
 #[derive(Clone, Debug)]
 pub struct SignInCandidate {
@@ -483,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_is_of_use_only_while_its_connector_is_at_the_service_it_was_asked_for() {
+    fn a_connector_signs_in_with_the_service_it_names_or_else_with_the_one_at_its_address() {
         let announced = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
         let silent = remote("mcp:docs", "https://docs.example/mcp", None);
         let [asked, asked_silent] = [&announced, &silent].map(|connector| sign_in_of(connector).unwrap());
@@ -491,17 +485,13 @@ mod tests {
         assert!(
             asked_silent.service_id.starts_with("server-") && asked_silent.server_url == "https://docs.example/mcp"
         );
-        let now = [announced.clone(), silent];
-        assert!(still_wants(&now, "mcp:notes", &asked) && still_wants(&now, "mcp:docs", &asked_silent));
-        assert!(!still_wants(&now, "mcp:docs", &asked), "it is another connector's");
         for moved in [
             remote("mcp:notes", "https://notes.example/mcp", Some("others")),
             remote("mcp:notes", "https://elsewhere.example/mcp", Some("notes")),
             remote("mcp:notes", "https://notes.example/mcp", None),
         ] {
-            assert!(!still_wants(&[moved], "mcp:notes", &asked), "it is at another service now");
+            assert_ne!(sign_in_of(&moved), Some(asked.clone()), "it is at another service");
         }
-        assert!(!still_wants(&[], "mcp:notes", &asked), "it is gone, or switched off");
         let process = ConnectorEndpoint::Stdio { command: vec![Some(String::from("notes"))] };
         assert_eq!(
             sign_in_of(&ConnectorDefinition { endpoint: process, needs: ConnectorNeeds::default(), ..announced }),

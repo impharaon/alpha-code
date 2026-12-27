@@ -76,15 +76,14 @@ pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
-    ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, still_wants,
+    ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, sign_in_of,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
-    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
-    connector_definitions,
+    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition, cloud_entries, connector_definitions,
 };
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
@@ -97,6 +96,7 @@ use codepuppy_extensions::governance::{
     InstallSubject, McpSkillConsentState, ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
+use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
 use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::package_validator::ArchiveNode;
@@ -430,6 +430,12 @@ impl ConnectorLaunch {
     pub fn turned_on(&self) -> Option<ConnectorTurn> {
         turned_on(&self.package, &self.connector)
     }
+
+    /// The start of it, to be asked for whether it still is one of what is on.
+    fn begun(&self) -> Option<Begun> {
+        let step = BegunStep::Start { setup: setup_of(&self.package, self.entry()?) };
+        Some(Begun { package: key_of(&self.package)?, entry: self.connector.entry_id.clone(), step })
+    }
 }
 
 /// What an engine said of a connector of a package.
@@ -534,6 +540,15 @@ pub trait ConnectorLauncher: Send + Sync {
     /// when it could not be; the work begins either way, and [`Self::follow`] and [`Self::opened`] come as ever.
     fn prepare(&self, _folder: &CanonicalDirectory, _on: &[ConnectorLaunch]) {}
 
+    /// [`Self::prepare`] with what is `on`, and again where that is something else once it was told.
+    fn prepare_with(&self, folder: &CanonicalDirectory, on: &dyn Fn() -> Option<Vec<ConnectorLaunch>>) {
+        let mut told = None;
+        while let Some(on) = on().filter(|on| told.as_ref() != Some(on)) {
+            self.prepare(folder, &on);
+            told = Some(on);
+        }
+    }
+
     /// The services of the connectors that are on. From now on nothing is let through to any other for the sake of
     /// a connector, and what is open to one ends. Not from a frame.
     fn serve(&self, _on: Vec<ConnectorService>) {}
@@ -597,7 +612,8 @@ impl Default for CustomizationServices {
 }
 
 type Instances = ResourceRegistry<Arc<dyn ConnectorInstance>>;
-type Launches = Arc<Mutex<HashMap<ResourceKey, ConnectorLaunch>>>;
+/// What may be started, each until a change takes it out of use ([`ConnectorRuntime::retire`]).
+type Launches = Arc<Mutex<HashMap<ResourceKey, Arc<LaunchedConnector>>>>;
 
 /// The connector instances this process runs: one per connector, project and authorization, shared
 /// by whoever uses it and reclaimed by the resource registry when nobody does.
@@ -616,9 +632,9 @@ struct LaunchDriver {
 
 impl ResourceDriver<Arc<dyn ConnectorInstance>> for LaunchDriver {
     fn start_instance(&self, context: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
-        let launch = lock(&self.launches).get(&context.key).cloned();
-        let launch = launch.ok_or_else(|| StartFailure::clean("connector-unknown"))?;
-        self.launcher.launch(&launch, context)
+        let connector = lock(&self.launches).get(&context.key).cloned();
+        let connector = connector.ok_or_else(|| StartFailure::clean("connector-unknown"))?;
+        self.launcher.launch(&connector.launch, context)
     }
 
     fn stop_instance(&self, handle: &Arc<dyn ConnectorInstance>, within_ms: u32) -> StopReport {
@@ -659,14 +675,18 @@ impl ConnectorRuntime {
         (verdict, by)
     }
 
-    /// Has the connector of `key` start and answer. Several who ask at once share one start; one that answered an
-    /// earlier test is asked again.
-    fn start(&self, LaunchedConnector { key, launch }: &LaunchedConnector, window: WindowId) -> Verdict {
+    /// Whether nothing took the connector of `key` out of use since it was let to start.
+    fn lets(&self, key: &ResourceKey) -> bool {
+        lock(&self.launches).contains_key(key)
+    }
+
+    /// Has the connector of `key` start and answer, once it is let to. Several who ask at once share one start; one
+    /// that answered an earlier test is asked again.
+    fn start(&self, LaunchedConnector { key, launch, .. }: &LaunchedConnector, window: WindowId) -> Verdict {
         let is_idle = |slot: &SlotView| slot.state() == RuntimeState::Ready && slot.occupancy.is_idle();
         if let Some(slot) = self.registry.view(key).filter(is_idle) {
             self.registry.retire(key, slot.generation);
         }
-        lock(&self.launches).insert(key.clone(), ConnectorLaunch::clone(launch));
         let Ok(trigger) = self.ids.mint_request_id() else { return Verdict::Unknown };
         let activation = ActivationRecord::new(
             ActivationPolicy::OnDemand,
@@ -693,15 +713,16 @@ impl ConnectorRuntime {
         }
     }
 
-    /// Stops the instances whose launch `ended` picks: what they were started from is no longer in
-    /// force.
-    fn retire(&self, ended: impl Fn(&ConnectorLaunch) -> bool) {
-        let keys: Vec<ResourceKey> =
-            lock(&self.launches).iter().filter(|(_, launch)| ended(launch)).map(|(key, _)| key.clone()).collect();
-        for key in keys {
-            if let Some(slot) = self.registry.view(&key) {
-                self.registry.retire(&key, slot.generation);
-            }
+    /// Stops the instances whose start `is_over` picks: what they were started from is no longer in
+    /// force. One that is asked for and not started yet is not started any more.
+    fn retire(&self, is_over: impl Fn(&Begun) -> bool) {
+        let over: Vec<_> = lock(&self.launches).extract_if(|_, connector| is_over(&connector.begun)).collect();
+        over.iter().for_each(|(key, _)| self.end(key));
+    }
+
+    fn end(&self, key: &ResourceKey) {
+        if let Some(slot) = self.registry.view(key) {
+            self.registry.retire(key, slot.generation);
         }
     }
 }
@@ -1164,8 +1185,8 @@ pub struct ExtensionsHost {
     usable: HashSet<PackageKey>,
     /// Their connectors, and those an engine has still to hear of.
     turns: Turns,
-    /// The package the user was last asked to sign in for.
-    signing_in: Option<(PackageKey, String, LoginNeed)>,
+    /// The sign-ins the user was asked for.
+    sign_ins: SignIns,
     /// The files the windows showed when they were last looked at.
     shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
@@ -1442,7 +1463,7 @@ impl ExtensionsHost {
             asked_skills: Vec::new(),
             usable: HashSet::new(),
             turns: Turns::default(),
-            signing_in: None,
+            sign_ins: SignIns::default(),
             shown: Vec::new(),
             credentials: Arc::default(),
             attempts: HashMap::new(),
@@ -1552,10 +1573,13 @@ impl ExtensionsHost {
         })
     }
 
-    /// Takes in what the engine `said`. Returns whether any of it is news.
+    /// Takes in what the engine `said` of what still is on. Returns whether any of it is news.
     pub fn engine_said(&mut self, said: Vec<ConnectorWord>) -> bool {
-        said.into_iter()
-            .fold(false, |is_news, ConnectorWord { package, entry, seen }| self.hear(&package, &entry, seen) || is_news)
+        let now = self.now_in_use();
+        said.into_iter().fold(false, |is_news, ConnectorWord { package, entry, seen }| {
+            let word = Begun { package, entry, step: BegunStep::Word(seen) };
+            now.holds(&word) && self.hear(&word.package, &word.entry, seen) || is_news
+        })
     }
 
     /// How the part `entry` of `package` works as it is installed now; `None` for one that only has to be read.
@@ -1631,6 +1655,28 @@ impl ExtensionsHost {
         })
     }
 
+    /// What is on now, to be asked for whether something that was begun before is about that still.
+    fn now_in_use(&self) -> InUse {
+        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        let packages = packages.filter_map(|package| Some((key_of(package)?, package)));
+        let connectors = packages.flat_map(|(key, package)| {
+            let (unmet, is_allowed) = (self.unmet(&key), self.usable.contains(&key));
+            connectors_of(package).into_iter().filter_map(move |connector| {
+                let waits = unmet.iter().any(|(own, _)| *own == connector);
+                let (setup, login) = (setup_of(package, entry_of(package, &connector)?), sign_in_of(&connector));
+                Some(ConnectorInUse {
+                    package: key.clone(),
+                    entry: connector.entry_id,
+                    setup,
+                    login,
+                    is_allowed,
+                    waits,
+                })
+            })
+        });
+        InUse { connectors: connectors.collect(), engine: self.present() }
+    }
+
     /// The services of the connectors that are switched on. One that waits is among them: its service is asked for
     /// the sign-in.
     fn services_on(&self) -> Vec<ConnectorService> {
@@ -1667,19 +1713,27 @@ impl ExtensionsHost {
 
     /// The connectors that turned, if any did, and what tells the engine of them. They are on their way once
     /// [`Self::told_turned`] says so; what comes back of them, or never went, is for [`Self::tell_again`].
-    pub fn turned(&self) -> Option<(Vec<ConnectorTurn>, impl FnOnce() -> Vec<ConnectorTurn> + Send + 'static)> {
-        let launcher = self.services.launcher.clone();
-        let (turned, on) = (self.turns.turned().to_vec(), self.launches());
+    pub fn turned(&self) -> Option<(Vec<ConnectorTurn>, impl FnOnce(&Mutex<Self>) -> Vec<ConnectorTurn> + use<>)> {
+        let (launcher, turned) = (self.services.launcher.clone(), self.turns.turned().to_vec());
         let told = turned.clone();
-        let tell = move || launcher.map_or_else(Vec::new, |launcher| launcher.follow(&told, &on));
+        let tell = move |host: &Mutex<Self>| {
+            let on = lock(host).launches();
+            launcher.map_or_else(Vec::new, |launcher| launcher.follow(&told, &on))
+        };
         (!turned.is_empty()).then_some((turned, tell))
     }
 
-    /// What has the connectors that are on run in the `folders` the engine has just opened. What comes back of
+    /// What has the connectors that are on then run in the `folders` the engine has just opened. What comes back of
     /// them is for [`Self::tell_again`].
-    pub fn opened_in(&self, folders: Vec<CanonicalDirectory>) -> impl FnOnce() -> Vec<ConnectorTurn> + Send + 'static {
-        let (launcher, on) = (self.services.launcher.clone(), self.launches());
-        move || launcher.map_or_else(Vec::new, |launcher| launcher.opened(&folders, &on))
+    pub fn opened_in(
+        &self,
+        folders: Vec<CanonicalDirectory>,
+    ) -> impl FnOnce(&Mutex<Self>) -> Vec<ConnectorTurn> + use<> {
+        let launcher = self.services.launcher.clone();
+        move |host| {
+            let on = lock(host).launches();
+            launcher.map_or_else(Vec::new, |launcher| launcher.opened(&folders, &on))
+        }
     }
 
     /// The connectors that are on, with what each is started from.
@@ -2037,9 +2091,15 @@ impl ExtensionsHost {
         self.settle(at)
     }
 
-    /// Ends the sign-in that waits for the user as cancelled. Returns the number of this turn, each one more than the
-    /// one before; a sign-in the user asks for takes one as well.
-    pub(super) fn end_sign_in(&self) -> u64 {
+    /// Ends the sign-in that waits for the user as cancelled, and with it any that they finished and nobody booked yet.
+    /// Returns the number of this turn, each one more than the one before; a sign-in the user asks for takes one as
+    /// well.
+    pub(super) fn end_sign_in(&mut self) -> u64 {
+        self.sign_ins = SignIns::default();
+        self.next_turn()
+    }
+
+    fn next_turn(&self) -> u64 {
         self.services.authorizer.as_ref().map_or(0, |authorizer| authorizer.take_turn())
     }
 
@@ -2047,11 +2107,7 @@ impl ExtensionsHost {
     /// knows of. A sign-in that still waits for the user ends as cancelled.
     pub(super) fn forget_credentials(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        if self.signing_in.take().is_some()
-            && let Some(authorizer) = &self.services.authorizer
-        {
-            authorizer.take_turn();
-        }
+        self.end_sign_in();
         // Whatever was observed of a connector was observed with them.
         self.forget_connectors(|_, _| true);
         let Some(db) = self.existing()? else { return Ok(()) };
@@ -2144,6 +2200,7 @@ impl ExtensionsHost {
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
         self.install_account = std::mem::take(&mut previous.install_account);
+        self.sign_ins = std::mem::take(&mut previous.sign_ins);
         self.runtime = previous.runtime.take();
         if let Some(runtime) = &self.runtime {
             runtime.retire(|_| true);

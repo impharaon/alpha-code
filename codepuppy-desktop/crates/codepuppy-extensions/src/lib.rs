@@ -14,6 +14,7 @@
 //! * [`kept_catalog`]: the publication that is there without the network.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
+//! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
 //! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
@@ -61,6 +62,7 @@ pub mod foreign;
 pub mod foreign_import;
 pub mod governance;
 pub mod host_code;
+pub mod in_use;
 pub mod kept_catalog;
 pub mod key;
 pub mod local_app;

@@ -771,10 +771,10 @@ impl ExtensionsScope {
             host.connection_test(&key, part.as_deref(), press.window, project.as_ref())
         };
         self.step(press, ask, move |own, test, effects| {
-            let lane = own.outside_lane(LaneName::Cloud);
+            let (lane, host) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.host));
             effects.go_on(press.outside(
                 lane,
-                move || Ok(test.run()),
+                move || Ok(test.run(&host)),
                 move |own, outcome, effects| {
                     let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
                     effects.go_on(own.step(press, record, |_, verdict, _| {
@@ -1437,7 +1437,7 @@ impl HostCore {
         let tell = held.opened_in(self.server.folders_opened().iter().cloned().collect());
         drop(held);
         let tell = Job::on(LaneName::Engine, move || {
-            let left = tell();
+            let left = tell(&host);
             host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
             nothing::<ExtensionsScope>()
         });
@@ -1482,7 +1482,7 @@ impl HostCore {
         let told = held.turned().is_none_or(|(turned, tell)| {
             let host = Arc::clone(&self.extensions.host);
             let tell = Job::on(LaneName::Engine, move || {
-                let left = tell();
+                let left = tell(&host);
                 host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
                 nothing::<ExtensionsScope>()
             });
@@ -2139,7 +2139,8 @@ mod tests {
     use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
-        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
+        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
+        ConnectorSignIns, PackageFiles,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
@@ -2533,18 +2534,35 @@ mod tests {
         code_changes: AtomicUsize,
         /// The number of the engine that runs; none does before the first is needed.
         generation: AtomicU64,
+        /// What happens while the next connector starts or ends.
+        meanwhile: Meanwhile,
+        /// The credentials each start was given.
+        given: Mutex<Vec<Vec<String>>>,
     }
 
-    struct Instance(Arc<AtomicUsize>);
+    type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    fn happens(meanwhile: &Meanwhile) {
+        let what = meanwhile.lock().unwrap().take();
+        what.into_iter().for_each(|happens| happens());
+    }
+
+    struct Instance(Arc<AtomicUsize>, Meanwhile);
 
     impl ConnectorInstance for Instance {
         fn stop(&self, _within_ms: u32) -> StopReport {
+            happens(&self.1);
             self.0.fetch_add(1, Ordering::SeqCst);
             StopReport::Released
         }
     }
 
     impl Launcher {
+        /// Has `happens` go on while the next connector starts or ends.
+        fn meanwhile(&self, happens: impl FnOnce() + Send + 'static) {
+            *self.meanwhile.lock().unwrap() = Some(Box::new(happens));
+        }
+
         /// Another engine takes the place of the one that runs.
         fn is_replaced(&self) -> EngineGeneration {
             EngineGeneration::new(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
@@ -2552,11 +2570,12 @@ mod tests {
 
         fn told(&self, on: &[ConnectorLaunch]) {
             let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
-            let given = |launch: &ConnectorLaunch| {
-                launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
-            };
             *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
         }
+    }
+
+    fn given(launch: &ConnectorLaunch) -> Vec<String> {
+        launch.credentials.values().map(|value| value.expose_secret().clone()).collect()
     }
 
     impl ConnectorLauncher for Launcher {
@@ -2565,15 +2584,17 @@ mod tests {
             launch: &ConnectorLaunch,
             _: &StartContext,
         ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+            self.given.lock().unwrap().push(given(launch));
             self.started.fetch_add(1, Ordering::SeqCst);
             // It takes an engine to ask one.
             self.generation.fetch_max(1, Ordering::SeqCst);
+            happens(&self.meanwhile);
             // Long enough for whoever asks at the same time to find it starting.
             std::thread::sleep(Duration::from_millis(80));
             let name = launch.entry().unwrap().host_name.as_deref().unwrap();
             match self.ends.lock().unwrap().get(name) {
                 Some(code) => Err(StartFailure::clean(code)),
-                None => Ok(Arc::new(Instance(Arc::clone(&self.stopped)))),
+                None => Ok(Arc::new(Instance(Arc::clone(&self.stopped), Arc::clone(&self.meanwhile)))),
             }
         }
 
@@ -2610,6 +2631,11 @@ mod tests {
         fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
             self.told(on);
             Vec::new()
+        }
+
+        fn prepare(&self, _: &CanonicalDirectory, on: &[ConnectorLaunch]) {
+            happens(&self.meanwhile);
+            self.told(on);
         }
     }
 
@@ -3420,17 +3446,24 @@ mod tests {
         LedgerScope::Project { project: ProjectId::new(name).unwrap(), path: path.clone() }
     }
 
-    /// Imports `plugin` for `scope`.
-    fn install_for(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) {
+    /// The files of `plugin`, which the user agreed to for `scope`.
+    fn agreed(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) -> PackageFiles {
         let window = rt.state.window();
-        host(rt).core.borrow_mut().extensions_inline(|host, clock| {
+        host(rt).core.borrow_mut().extensions_inline(|host, _| {
             host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
             let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
                 panic!("it is new")
             };
-            host.install_files(fetch.run().unwrap(), clock.now_utc()).unwrap();
-        });
+            fetch.run().unwrap()
+        })
+    }
+
+    /// Imports `plugin` for `scope`.
+    fn install_for(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) {
+        let files = agreed(rt, scope, plugin);
+        let install = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.install_files(files, clock.now_utc());
+        host(rt).core.borrow_mut().extensions_inline(install).unwrap();
     }
 
     /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
@@ -3661,7 +3694,7 @@ mod tests {
             let ask = |rt: &Runtime<WindowShell>| {
                 host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None)).unwrap()
             };
-            let finished = ask(&rt).run().unwrap();
+            let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| asked.run().unwrap());
 
             desk.user.stays.store(true, Ordering::SeqCst);
             let waiting = std::thread::spawn({
@@ -3683,16 +3716,52 @@ mod tests {
                 Some(CustomizationError::Authorization(AuthorizationFailure::Cancelled))
             );
             assert!(changed.elapsed() < PATIENCE, "it was waited for");
-            if !is_held {
-                // One the user had just finished is of the service they signed in with.
-                let late = host(&rt)
-                    .core
-                    .borrow_mut()
-                    .extensions_inline(|host, clock| host.record_authorization(finished, clock.now_utc()));
-                assert_eq!(late, Err(AuthorizationFailure::Cancelled.into()));
-                assert_eq!(desk.connections(), Vec::new());
-            }
+            // Nor does anything come of one the user had just finished: it is of the service they signed in with, and
+            // ended with the package they finished it for, whatever that is switched to afterwards.
+            let record = |rt: &Runtime<WindowShell>, granted| {
+                let host = host(rt);
+                let mut core = host.core.borrow_mut();
+                core.extensions_inline(|host, clock| host.record_authorization(granted, clock.now_utc()))
+            };
+            let late = record(&rt, finished);
+            let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+            let on = CustomizationAction::ToggleEnabled { item, enabled: true };
+            host(&rt).customization_action(rt.state.window(), on).unwrap();
+            settle(&mut rt);
+            let cancelled = || Err(AuthorizationFailure::Cancelled.into());
+            assert_eq!([late, record(&rt, later)], [cancelled(), cancelled()]);
+            assert_eq!(desk.connections(), Vec::new());
         }
+    }
+
+    /// The page offers the sign-in of a connector whose project the user did not decide about yet. What they finish then
+    /// counts, whatever else changes meanwhile.
+    #[test]
+    fn a_sign_in_counts_that_the_user_finished_before_they_trusted_the_project() {
+        let desk = Desk::new("signs-in-first");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        let (window, open) = (rt.state.window(), BTreeSet::from([rt.state.window()]));
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let project_id = ProjectId::new("a").unwrap();
+        let key = PackageKey { scope: InstallScope::Project { project_id: project_id.clone() }, ..offer.key() };
+        let core = Rc::clone(&host(&rt).core);
+        let granted = core.borrow_mut().extensions_inline(|host, clock| {
+            let step = host.request_install((window, ACCOUNT), &open, &key.id, project_at("a", &folder)).unwrap();
+            let InstallStep::Fetch(fetch) = step else { panic!("it runs no code") };
+            assert_eq!(host.install_files(fetch.run().unwrap(), clock.now_utc()), Ok(true));
+            host.authorization(&key, None).unwrap().run().unwrap()
+        });
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)));
+        core.borrow_mut().extensions_inline(|host, clock| {
+            let at = clock.now_utc();
+            assert_eq!(host.record_authorization(granted, at), Ok(()));
+            host.decide_project_trust(project_id, folder, TrustDecision::Trusted, at).unwrap();
+        });
+        assert_eq!((desk.connections().len(), state(&rt, &key)), (1, Some(PackageRuntimeState::Active)));
     }
 
     /// Whatever it is that takes a connector out of use or sets it to something else: what was started of it ends at
@@ -3709,7 +3778,7 @@ mod tests {
         let start = |key: &PackageKey, folder: &CanonicalDirectory| {
             let project = (WorkspaceId::new(folder.as_str()).unwrap(), folder.clone());
             let test = extensions.lock().unwrap().connection_test(key, None, window, Some(&project)).unwrap();
-            let outcome = test.run();
+            let outcome = test.run(&extensions);
             assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
         };
         let ended = |count: usize, why: &str| {
@@ -3744,6 +3813,158 @@ mod tests {
         host.customization_action(window, CustomizationAction::ToggleEnabled { item, enabled: false }).unwrap();
         host.flush_background();
         ended(3, "it is switched off, though no engine could be told");
+    }
+
+    /// A test has the connectors of a package start one after the other, and each takes its time. What is not on any
+    /// more as it was when its turn comes is not started. What came up too late ends, and whoever runs it is told once
+    /// more how it is now. None of it is called working.
+    #[test]
+    fn a_test_starts_and_finds_nothing_of_what_went_out_of_use_meanwhile() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum When {
+            TheFirstStarts,
+            TheOneBeforeItEnds,
+            BothAnswered,
+        }
+        let two = |program: &str| {
+            let servers = json!({ "mcpServers": { "docs": { "command": program }, "notes": { "command": program } } });
+            convert("/home/me/two.json", LocalFile::Servers(servers)).unwrap()
+        };
+        let id = PackageId::new(two("one").definition["id"].as_str().unwrap()).unwrap();
+        let key = &PackageKey { id, scope: InstallScope::Global };
+        let of = |change: &str, when| {
+            let desk = Desk::new(&format!("meanwhile-{}-{}", change.replace(' ', "-"), when as usize));
+            let mut rt = desk.start();
+            // An engine runs already.
+            desk.launcher.is_replaced();
+            press(&mut rt, "app/customize-packages");
+            install_for(&rt, LedgerScope::Global, two("one"));
+            open_installed(&mut rt);
+            let host = host(&rt);
+            let told = || {
+                desk.clock.advance_millis(1_000);
+                look(&host);
+                look(&host);
+                desk.launcher.turned.lock().unwrap().iter().filter(|(name, _)| name == "docs").count()
+            };
+            let before = told();
+            let started = || desk.launcher.started.load(Ordering::SeqCst);
+            let test = CustomizationAction::TestConnection {
+                item: ItemRef { id: key.id.clone(), scope: key.scope.clone() },
+                part: None,
+            };
+            let window = rt.state.window();
+            if when == When::TheOneBeforeItEnds {
+                host.customization_action(window, test.clone()).unwrap();
+                host.flush_background();
+            }
+
+            let (extensions, launcher) = (Arc::clone(&host.core.borrow().extensions.host), Arc::clone(&desk.launcher));
+            let next = (change == "updated").then(|| agreed(&rt, LedgerScope::Global, two("another")));
+            let (key, at, change) = (key.clone(), desk.clock.now_utc(), change.to_owned());
+            let happens = move || {
+                let mut host = extensions.lock().unwrap();
+                match (&*change, next) {
+                    ("removed", _) => host.uninstall(&key, at).unwrap(),
+                    ("switched off", _) => host.set_enabled(&key, false, at).unwrap(),
+                    ("updated", Some(next)) => assert_eq!(host.install_files(next, at), Ok(true)),
+                    _ => drop(launcher.is_replaced()),
+                }
+            };
+            if when == When::BothAnswered {
+                host.customization_action(window, test).unwrap();
+                until(&mut rt, "they do not start", |_| started() == 2);
+                // They answered long ago, and nobody has heard of it yet.
+                std::thread::sleep(Duration::from_millis(400));
+                happens();
+            } else {
+                desk.launcher.meanwhile(happens);
+                host.customization_action(window, test).unwrap();
+            }
+            settle(&mut rt);
+            let answer = (error(&rt), notice(&rt));
+            let told = told() - before;
+            // What ends does so on a thread of its own.
+            std::thread::sleep(Duration::from_millis(150));
+            (started(), desk.launcher.stopped.load(Ordering::SeqCst), told, answer)
+        };
+        let gone = || (Some(CustomizationError::Domain(codepuppy_extensions::DomainError::NotInstalled).into()), None);
+        let nobody_knows = || (Some(CustomizationError::Untestable.into()), None);
+        let expected = [
+            (("removed", When::TheFirstStarts), (1, 1, 2, gone())),
+            (("switched off", When::TheFirstStarts), (1, 1, 2, nobody_knows())),
+            (("updated", When::TheFirstStarts), (1, 1, 2, nobody_knows())),
+            (("another engine", When::TheFirstStarts), (2, 0, 0, nobody_knows())),
+            // Both ran, and both end; the first was asked to start anew by then, which it does not.
+            (("removed", When::TheOneBeforeItEnds), (2, 2, 2, gone())),
+            (("removed", When::BothAnswered), (2, 2, 1, gone())),
+            (("updated", When::BothAnswered), (2, 2, 1, nobody_knows())),
+            (("another engine", When::BothAnswered), (2, 0, 0, nobody_knows())),
+        ];
+        let seen: Vec<_> =
+            expected.iter().map(|((change, when), _)| ((*change, *when as usize), of(change, *when))).collect();
+        let expected: Vec<_> =
+            expected.into_iter().map(|((change, when), all)| ((change, when as usize), all)).collect();
+        assert_eq!(seen, expected, "how many started and ended, how often it was told of the first, and what is said");
+    }
+
+    /// Another window removes a package just as work begins in a folder, and whoever runs its connector was told of that
+    /// before the one that begins the work: nothing of it goes on running there.
+    #[test]
+    fn work_that_begins_while_a_connector_goes_off_has_it_told_how_it_is_now() {
+        let desk = Desk::new("prepares");
+        let rt = desk.start();
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let key = notes_in(&rt, "a", &folder, true);
+        let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
+        let on = || Some(extensions.lock().unwrap().launches());
+        let told = || desk.launcher.on.lock().unwrap().len();
+        desk.launcher.prepare_with(&folder, &on);
+        assert_eq!(told(), 1);
+        desk.launcher.meanwhile({
+            let (extensions, at) = (Arc::clone(&extensions), desk.clock.now_utc());
+            move || extensions.lock().unwrap().uninstall(&key, at).unwrap()
+        });
+        desk.launcher.prepare_with(&folder, &on);
+        assert_eq!(told(), 0, "it runs what is removed");
+    }
+
+    /// Another window enters another key while a connector is started with the one before, and tests it at once: it is
+    /// told of what runs with its own key, and what was started with the other one ends.
+    #[test]
+    fn a_connector_that_is_set_to_something_else_is_another_instance() {
+        let desk = Desk::new("set-anew");
+        let rt = desk.start();
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let key = notes_in(&rt, "a", &folder, true);
+        let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
+        let (window, at) = (rt.state.window(), desk.clock.now_utc());
+        let project = (WorkspaceId::new(folder.as_str()).unwrap(), folder);
+        let ask = {
+            let (extensions, key, project) = (Arc::clone(&extensions), key.clone(), project);
+            move || {
+                let test = extensions.lock().unwrap().connection_test(&key, None, window, Some(&project)).unwrap();
+                let outcome = test.run(&extensions);
+                extensions.lock().unwrap().record_test(outcome)
+            }
+        };
+        let (other, asked) = std::sync::mpsc::channel();
+        desk.launcher.meanwhile({
+            let ask = ask.clone();
+            move || {
+                let need = extensions.lock().unwrap().view().packages[0].options[0].key.clone();
+                let typed = BTreeMap::from([(need, Redacted::new(String::from("FAKE-new")))]);
+                act_and_look(&extensions, |host| host.save_options(&key, &typed, at)).0.unwrap();
+                other.send(std::thread::spawn(ask)).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let first = ask();
+        let second = asked.recv_timeout(PATIENCE).unwrap().join().unwrap();
+        assert_eq!((first, second), (Err(CustomizationError::Untestable), Ok(Verdict::Healthy)));
+        assert_eq!(*desk.launcher.given.lock().unwrap(), [["FAKE-a"], ["FAKE-new"]]);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(desk.launcher.stopped.load(Ordering::SeqCst), 1, "the first");
     }
 
     #[test]
@@ -3788,7 +4009,11 @@ mod tests {
         let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
         let asked: Vec<_> =
             (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, None, window, None).unwrap()).collect();
-        let asking: Vec<_> = asked.into_iter().map(|test| std::thread::spawn(move || test.run())).collect();
+        let asking = asked.into_iter().map(|test| {
+            let extensions = Arc::clone(&extensions);
+            std::thread::spawn(move || test.run(&extensions))
+        });
+        let asking: Vec<_> = asking.collect();
         for asking in asking {
             let outcome = asking.join().unwrap();
             assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));

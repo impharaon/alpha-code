@@ -499,8 +499,8 @@ impl Composition {
             if let Some(launcher) = launcher {
                 let answers = answers.clone();
                 engines.prepare_folders_with(move |folder| {
-                    let (Some(launcher), Some(on)) = (launcher.upgrade(), answers.connectors_on()) else { return };
-                    launcher.prepare(folder, &on);
+                    let Some(launcher) = launcher.upgrade() else { return };
+                    launcher.prepare_with(folder, &|| answers.connectors_on());
                 });
             }
             engines.answer_with(answers);

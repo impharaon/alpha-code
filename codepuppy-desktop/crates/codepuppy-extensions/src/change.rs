@@ -241,10 +241,13 @@ impl Turns {
         self.on.iter().any(|is| is.name == name)
     }
 
-    /// Whether what was started of a connector that was on as `was` goes on: only as long as that one is on as it was
-    /// then, whichever change it is that set it to something else or took it out of use.
-    pub fn keeps(&self, was: &ConnectorTurn) -> bool {
-        self.on.contains(was)
+    /// What was started of a connector as `was` came up only after that one went off or was set to something else: an
+    /// engine is told once more how it is now, however often it was before.
+    pub fn came_late(&mut self, was: ConnectorTurn) {
+        let now = self.on.iter().find(|is| is.is_about(&was)).cloned();
+        if now.as_ref() != Some(&was) {
+            self.left.push(now.unwrap_or(ConnectorTurn { is_on: false, ..was }));
+        }
     }
 
     /// The connectors an engine is to be told of.
@@ -975,22 +978,21 @@ mod tests {
     }
 
     #[test]
-    fn what_was_started_of_a_connector_goes_on_only_while_that_one_is_on_as_it_was() {
-        let turn = |name: &str, project: Option<&str>, setup: &str| ConnectorTurn {
-            name: name.to_owned(),
-            project: project.map(|path| CanonicalDirectory::new(path).unwrap()),
-            setup: digest(setup),
-            is_on: true,
-        };
-        let (of_a, of_b) = (turn("notes", Some("/a"), "1"), turn("notes", Some("/b"), "1"));
-        let mut turns = Turns::default();
-        turns.now_on(vec![of_a.clone(), of_b.clone()]);
-        assert!(turns.keeps(&of_a) && turns.keeps(&of_b));
-        // It is set to something else for one project, and is off for the other: each by itself.
-        turns.now_on(vec![turn("notes", Some("/a"), "2"), of_b.clone()]);
-        assert!(!turns.keeps(&of_a) && turns.keeps(&of_b));
-        turns.now_on(vec![turn("notes", Some("/a"), "2")]);
-        assert!(!turns.keeps(&of_b) && turns.keeps(&turn("notes", Some("/a"), "2")));
+    fn an_engine_is_told_again_how_a_connector_is_that_came_up_after_it_turned() {
+        let turn =
+            |setup: &str, is_on| ConnectorTurn { name: "notes".to_owned(), project: None, setup: digest(setup), is_on };
+        for (now, told) in [
+            (vec![turn("1", true)], vec![]),
+            (vec![turn("2", true)], vec![turn("2", true)]),
+            (vec![], vec![turn("1", false)]),
+        ] {
+            let mut turns = Turns::default();
+            turns.starts_with(vec![turn("1", true)]);
+            turns.now_on(now);
+            turns.told();
+            turns.came_late(turn("1", true));
+            assert_eq!((turns.again(), turns.turned()), (!told.is_empty(), &told[..]));
+        }
     }
 
     #[test]

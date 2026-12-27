@@ -186,7 +186,7 @@ pub struct SubmissionRecord {
     pub state: SubmissionState,
     /// How sending this very message ended before, when nobody knows that yet.
     pub unconfirmed: Option<AmbiguousSendCause>,
-    /// The press this attempt is of: the id made then, which is its own the first time ([`PreparedPrompt`]).
+    /// The press this attempt is of.
     pub(crate) pressed: Press,
     /// When this submission attempt was sent.
     pub(crate) seq: HandOver,
@@ -261,44 +261,21 @@ pub(crate) fn wider_tier(a: Option<PermissionTier>, b: Option<PermissionTier>) -
     }
 }
 
-/// A press of send, in the order of that. The id made then says when it was within the runs that were before, and so
-/// it does within this one, which is after them whatever the clock says. Of a message nobody here sent it says
-/// nothing, and that is before all of them.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(from = "MessageId", into = "MessageId")]
-pub(crate) struct Press {
-    of: PressedIn,
-    id: MessageId,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PressedIn {
-    NobodyKnows,
-    AnEarlierRun,
-    ThisRun,
-}
+/// Which press of send it was: the higher, the later. They are counted in the document that has the messages on their
+/// way ([`unsent::UnsentTexts::next_press`]) and on from there in the next run, so neither an id nor a clock says which
+/// one came later. The default is that of a message nobody here knows the press of, and before all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Press(u64);
 
 impl Press {
-    /// The user presses now.
-    pub(crate) const fn now(id: MessageId) -> Self {
-        Self { of: PressedIn::ThisRun, id }
+    pub(crate) fn is_known(self) -> bool {
+        self > Self::default()
     }
 
-    pub(crate) const fn id(&self) -> &MessageId {
-        &self.id
-    }
-}
-
-/// Whatever is written down was pressed before.
-impl From<MessageId> for Press {
-    fn from(id: MessageId) -> Self {
-        Self { of: PressedIn::AnEarlierRun, id }
-    }
-}
-
-impl From<Press> for MessageId {
-    fn from(press: Press) -> Self {
-        press.id
+    /// It was after the press `last` of the runs before.
+    pub(crate) fn goes_on_from(&mut self, last: Self) {
+        self.0 += if self.is_known() { last.0 } else { 0 };
     }
 }
 
@@ -324,6 +301,7 @@ impl HandOver {
 /// The last message of a chat the engine got, and the tier the user sent it in, or one before it that said so.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LastPress {
+    pub(crate) message: MessageId,
     pub(crate) pressed: Press,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tier: Option<PermissionTier>,
@@ -430,13 +408,13 @@ pub struct Snapshot {
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
-    /// history. A session is absent while nothing is known of it.
-    pub last_agents: BTreeMap<SessionId, LastAgent>,
+    /// history, and the last press there by then. A session is absent while nothing is known of it.
+    pub(crate) last_agents: BTreeMap<SessionId, (Press, LastAgent)>,
     /// The model picked for the next prompt of a chat, until that prompt was admitted.
     pub picked_models: BTreeMap<DraftKey, ModelPick>,
     /// The model each session goes on with, by the last user message this host sent there or found in its
-    /// history. A session is absent while nothing is known of it.
-    pub last_models: BTreeMap<SessionId, LastModel>,
+    /// history, and the last press there by then. A session is absent while nothing is known of it.
+    pub(crate) last_models: BTreeMap<SessionId, (Press, LastModel)>,
     /// The projected timeline of each session the engine reported.
     pub timelines: BTreeMap<SessionId, SessionTimeline>,
     /// Where each window scrolled in each session; absent means following the tail.
@@ -553,26 +531,63 @@ impl Snapshot {
     /// ([`Self::submitted_tier`]).
     fn pressed_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
         let unanswered = self.submissions.values().filter(|sent| self.may_be_taken(sent, key));
-        let unanswered = unanswered.map(|sent| (&sent.pressed, tier_of_submission(&sent.submission)));
+        let unanswered = unanswered.map(|sent| (sent.pressed, tier_of_submission(&sent.submission)));
         let goes_out = |rec: &&OutgoingRecord| rec.wish != OutgoingWish::Drop && !rec.is_in_draft();
         let on_its_way = self.outgoing.values().filter(goes_out).filter(|rec| rec.belongs_to_chat(key));
-        let on_its_way = on_its_way.map(|rec| (&rec.pressed, tier_of_submission(&rec.submission)));
+        let on_its_way = on_its_way.map(|rec| (rec.pressed, tier_of_submission(&rec.submission)));
         let last = key.session.as_ref().and_then(|session| self.last_press.get(session));
-        let last = last.map(|last| (&last.pressed, last.tier));
+        let last = last.map(|last| (last.pressed, last.tier));
         let presses = unanswered.chain(on_its_way).chain(last).filter(|(_, tier)| tier.is_some());
         presses.max_by_key(|(pressed, _)| *pressed)?.1
     }
 
     /// The press `message` is of, as far as anybody here knows.
     pub(crate) fn press_of(&self, message: &MessageId) -> Press {
-        let sent = self.submissions.get(message).map(|sent| &sent.pressed);
-        let sent = sent.or_else(|| Some(&self.outgoing.get(message)?.pressed));
-        let last = || self.last_press.values().map(|last| &last.pressed).find(|press| press.id == *message);
-        sent.or_else(last).cloned().unwrap_or_else(|| {
-            let is_ours = TimestampedIdMint::is_formed_here(message.as_str());
-            let of = if is_ours { PressedIn::AnEarlierRun } else { PressedIn::NobodyKnows };
-            Press { of, id: message.clone() }
-        })
+        let sent = self.submissions.get(message).map(|sent| sent.pressed);
+        let sent = sent.or_else(|| Some(self.outgoing.get(message)?.pressed));
+        let last = || self.last_press.values().find(|last| last.message == *message).map(|last| last.pressed);
+        sent.or_else(last).unwrap_or_default()
+    }
+
+    /// Whether `found`, the last message the history of `session` names, came after `known`, by which the chat goes on
+    /// since the press `since`. Of what was sent from here the presses say that, and whatever is of before the runs
+    /// that are known came before them. Of anything else its place in the chat says it.
+    pub(crate) fn is_after(&self, session: &SessionId, found: &MessageId, since: Press, known: &MessageId) -> bool {
+        let pressed = self.press_of(found);
+        if pressed != since && (pressed.is_known() || TimestampedIdMint::is_formed_here(found.as_str())) {
+            return pressed > since;
+        }
+        let place = |message: &MessageId| {
+            let chat = self.timeline(session)?;
+            let waits = chat.dock().queue().iter().map(|queued| queued.id.as_str());
+            chat.from_the_first().map(|said| said.id.as_str()).chain(waits).position(|id| id == message.as_str())
+        };
+        match place(known) {
+            Some(known) => place(found) > Some(known),
+            None => found != known && !since.is_known(),
+        }
+    }
+
+    /// Everything that was pressed here was so after the press `last` of the runs before.
+    pub(crate) fn presses_go_on_from(&mut self, last: Press) {
+        let Self { outgoing, submissions, last_press, last_agents, last_models, confirmed_tier_seq, unsent, .. } = self;
+        let mut presses: Vec<&mut Press> = Vec::new();
+        for rec in outgoing.values_mut() {
+            presses.push(&mut rec.pressed);
+            presses.extend(rec.unclear.iter_mut().map(|sent| &mut sent.pressed));
+        }
+        for sent in submissions.values_mut() {
+            presses.push(&mut sent.pressed);
+            presses.extend(sent.unclear.iter_mut().map(|sent| &mut sent.pressed));
+            presses.extend(sent.seq.earlier.iter_mut());
+            presses.extend(sent.sent_before_seq.iter_mut().filter_map(|seq| seq.earlier.as_mut()));
+        }
+        presses.extend(last_press.values_mut().map(|last| &mut last.pressed));
+        presses.extend(last_agents.values_mut().map(|(since, _)| since));
+        presses.extend(last_models.values_mut().map(|(since, _)| since));
+        presses.extend(confirmed_tier_seq.values_mut().filter_map(|seq| seq.earlier.as_mut()));
+        presses.extend(unsent.presses_mut());
+        presses.into_iter().for_each(|press| press.goes_on_from(last));
     }
 
     /// Whether an engine may have `record`, which nobody confirmed, in the chat of `key`.
@@ -600,7 +615,7 @@ impl Snapshot {
                 ),
             });
         };
-        if let Some(last) = session.and_then(|session| self.last_agents.get(session)) {
+        if let Some((_, last)) = session.and_then(|session| self.last_agents.get(session)) {
             include(PermissionTier::from_agent_name(last.agent.as_deref()));
         }
         for record in self.submissions.values().filter(|record| self.may_be_taken(record, key)) {
@@ -653,7 +668,7 @@ impl Snapshot {
         {
             return Some((model, submission.variant.as_ref()));
         }
-        self.last_models.get(key.session.as_ref()?).map(|last| (&last.model, last.variant.as_ref()))
+        self.last_models.get(key.session.as_ref()?).map(|(_, last)| (&last.model, last.variant.as_ref()))
     }
 
     /// The model the next message of `key` goes on when none is picked for it, and its variant, which is who pays. A

@@ -7,10 +7,11 @@ use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::PromptAdmission;
 
+use super::timeline::message;
 use super::{ScriptedEngine, ambiguous, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome, send_prepared};
-use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole};
 use crate::{Command, DraftKey, LastAgent, ReconcileOutcome};
 
 fn engine() -> ScriptedEngine {
@@ -163,10 +164,11 @@ fn a_chat_nothing_is_known_of_goes_on_as_the_engine_has_it_until_a_tier_is_chose
 #[test]
 fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
     let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
-    let history = |id: &str, agent: Option<&str>| HistorySnapshot {
+    let user = |id: &str| message(id, MessageRole::User, Vec::new());
+    let history = |before: &[MessageId], id: &str, agent: Option<&str>| HistorySnapshot {
         generation: EngineGeneration::new(1),
         seq: EventSeq::new(0),
-        messages: Vec::new(),
+        messages: before.iter().map(MessageId::as_str).chain([id]).map(user).collect(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         checkpoint: None,
@@ -182,7 +184,7 @@ fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
     ] {
         let chat = key(1, Some(id));
         assert_eq!(sessions.snapshot().tier(&chat), None, "{id}");
-        sessions.apply_history(session(id), history("msg_0", agent)).unwrap();
+        sessions.apply_history(session(id), history(&[], "msg_0", agent)).unwrap();
         assert_eq!(sessions.snapshot().tier(&chat), Some(tier), "{id}");
         assert_eq!(send(&mut sessions, &chat, "one", &engine, &ids).as_deref(), agent, "{id}");
     }
@@ -191,14 +193,14 @@ fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
     let chat = key(1, Some("ses_ask"));
     choose(&mut sessions, &chat, PermissionTier::ReadOnly);
     send(&mut sessions, &chat, "two", &engine, &ids);
-    sessions.apply_history(session("ses_ask"), history("msg_0", Some(ASK_AGENT))).unwrap();
+    sessions.apply_history(session("ses_ask"), history(&[], "msg_0", Some(ASK_AGENT))).unwrap();
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
     // Another client of the same engine sent there later.
-    sessions.apply_history(session("ses_ask"), history("msg_z", Some(ASK_AGENT))).unwrap();
+    sessions.apply_history(session("ses_ask"), history(&engine.sent_ids(), "msg_z", Some(ASK_AGENT))).unwrap();
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
     // The engine's own agent has a name in the history. No prompt has to name it for that.
     let own = key(1, Some("ses_own"));
-    sessions.apply_history(session("ses_own"), history("msg_z", Some("build"))).unwrap();
+    sessions.apply_history(session("ses_own"), history(&engine.sent_ids(), "msg_z", Some("build"))).unwrap();
     assert_eq!(send(&mut sessions, &own, "three", &engine, &ids), None);
 }
 
@@ -439,9 +441,9 @@ fn after_a_restart_a_chat_goes_on_in_the_tier_of_the_last_press() {
 }
 
 /// A message whose outcome nobody knows was sent with full access, and then the application was started again. The
-/// history names the message that ran last, and with that what came before it. Where it names one the engine made the id
-/// of, that says nothing of the time: full access may still be on. A press of this run is after all of them, also when
-/// the clock was turned back meanwhile.
+/// history names the message that ran last, and with that what came before it: whatever was pressed before that, by which
+/// the clock says nothing. Where nobody here knows a press of it, full access may still be on. A press of this run is
+/// after all of them, also when the clock was turned back meanwhile.
 #[test]
 fn after_a_restart_the_history_says_which_message_was_the_last() {
     use crate::unsent::UnsentTexts;
@@ -453,15 +455,23 @@ fn after_a_restart_the_history_says_which_message_was_the_last() {
     let mut earlier = SessionService::new();
     choose(&mut earlier, &chat, full);
     send(&mut earlier, &chat, "tidy up", &silent, &ids(500));
-    earlier.keep_drafts();
-    let kept = earlier.snapshot().unsent.encode();
     let ours = |started: i64| ids(started).mint_message_id().unwrap().as_str().to_owned();
-    for (last, chosen, bound) in [
-        (ours(900), read, read),
-        (ours(100), full, full),
-        (String::from("msg_2b6f0c1de001q3w9"), full, full),
-        (String::from("msg_00000c1de001q3w9"), full, full),
+    for (last, was_pressed_since, chosen, bound) in [
+        (ours(900), true, read, read),
+        (ours(100), true, read, read),
+        (ours(100), false, full, full),
+        (String::from("msg_2b6f0c1de001q3w9"), false, full, full),
+        (String::from("msg_00000c1de001q3w9"), false, full, full),
     ] {
+        let mut earlier = earlier.clone();
+        if was_pressed_since {
+            choose(&mut earlier, &chat, read);
+            let started = if last == ours(900) { 900 } else { 100 };
+            send(&mut earlier, &chat, "look at it", &engine(), &ids(started));
+            earlier.settle_outgoing_delivered(&MessageId::new(&*last).unwrap());
+        }
+        earlier.keep_drafts();
+        let kept = earlier.snapshot().unsent.encode();
         let mut sessions = SessionService::new();
         sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&kept) }).unwrap();
         let message_id = MessageId::new(&*last).unwrap();
@@ -486,4 +496,62 @@ fn after_a_restart_the_history_says_which_message_was_the_last() {
         send(&mut sessions, &elsewhere, "and now", &engine(), &ids(200));
         assert_eq!(of(&sessions), (Some(PermissionTier::Ask), Some(PermissionTier::Ask)), "{last}: this run is later");
     }
+}
+
+/// Which press came later is written down: neither the ids say it nor the clock, which was turned back between two runs.
+/// The tier that was chosen last holds however often the application starts again, and so it does where a history names a
+/// message of before that.
+#[test]
+fn a_tier_that_was_left_does_not_come_back_with_the_clock() {
+    use crate::unsent::UnsentTexts;
+
+    let (read, full) = (PermissionTier::ReadOnly, PermissionTier::FullUnsandboxed);
+    let ids = |started: i64| TimestampedIdMint::new(1_798_000_000_000 + started, 7);
+    let restarted = |sessions: &mut SessionService| {
+        sessions.keep_drafts();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next
+    };
+    let (chat, elsewhere) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let silent = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let (mut sessions, first) = (SessionService::new(), ids(500));
+    choose(&mut sessions, &chat, full);
+    send(&mut sessions, &chat, "hello", &engine(), &first);
+    send(&mut sessions, &chat, "tidy up", &silent, &first);
+    let mut sessions = restarted(&mut sessions);
+    choose(&mut sessions, &elsewhere, read);
+    let live = engine();
+    send(&mut sessions, &elsewhere, "look at it", &live, &ids(200));
+    sessions.settle_outgoing_delivered(&live.sent_ids()[0]);
+    assert_eq!(sessions.snapshot().tier(&elsewhere), Some(read), "it was pressed last");
+    for start in 2..=3 {
+        sessions = restarted(&mut sessions);
+        assert_eq!(sessions.snapshot().tier(&elsewhere), Some(read), "start {start}");
+    }
+}
+
+/// A window can be there before the document of the runs before is read. What is sent from it by then was pressed after
+/// everything in that.
+#[test]
+fn what_is_sent_before_the_document_is_read_was_pressed_after_all_of_it() {
+    use crate::unsent::UnsentTexts;
+
+    let (read, full) = (PermissionTier::ReadOnly, PermissionTier::FullUnsandboxed);
+    let (chat, ids) = (key(1, Some("ses_1")), SequentialIdMint::default());
+    let mut earlier = SessionService::new();
+    choose(&mut earlier, &chat, full);
+    send(&mut earlier, &chat, "one", &engine(), &ids);
+    let silent = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    send(&mut earlier, &chat, "two", &silent, &ids);
+    earlier.keep_drafts();
+    let kept = UnsentTexts::decode(&earlier.snapshot().unsent.encode());
+
+    let mut sessions = SessionService::new();
+    choose(&mut sessions, &chat, read);
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("three") }).unwrap();
+    sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+    sessions.apply(Command::UnsentRead { texts: kept }).unwrap();
+    assert_eq!(sessions.snapshot().tier(&key(2, Some("ses_1"))), Some(read));
 }

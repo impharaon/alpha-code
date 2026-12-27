@@ -35,6 +35,12 @@ fn kept(sessions: &SessionService) -> UnsentTexts {
     UnsentTexts::decode(&sessions.snapshot().unsent.encode())
 }
 
+/// Whether there is no draft and no message in `texts`: only that something was sent once.
+fn keeps_nothing(texts: &UnsentTexts) -> bool {
+    let document: Value = serde_json::from_slice(&texts.encode()).unwrap();
+    document.as_object().unwrap().keys().all(|key| ["v", "pressed"].contains(&key.as_str()))
+}
+
 /// The draft of `key` once its window shows the chat.
 fn shown(sessions: &mut SessionService, key: &DraftKey) -> String {
     sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
@@ -271,7 +277,7 @@ fn the_same_words_typed_again_outlive_the_message_that_had_them() {
                 },
             );
         }
-        assert_eq!((sessions.snapshot().drafts.get(&chat), &kept(&sessions)), (None, &UnsentTexts::default()));
+        assert_eq!((sessions.snapshot().drafts.get(&chat), keeps_nothing(&kept(&sessions))), (None, true));
     }
 }
 
@@ -399,7 +405,7 @@ fn a_new_chat_that_starts_takes_its_text_along() {
             },
         },
     );
-    assert_eq!(sessions.snapshot().unsent, UnsentTexts::default());
+    assert!(keeps_nothing(&sessions.snapshot().unsent));
 
     write(&mut sessions, &slot, "second");
     let sent = sessions.prepare_prompt_submission(&slot, dir(), PromptOrigin::Composer, &ids).unwrap();
@@ -508,13 +514,13 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         b"[]",
         b"{\"v\":4,\"drafts\":",
         b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
-        b"{\"v\":5,\"drafts\":{}}",
+        b"{\"v\":6,\"drafts\":{}}",
         b"{\"v\":4,\"drafts\":{\"1\":{\"text\":\"x\"}}}",
     ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read = UnsentTexts::decode(
-        br#"{"v":5,"drafts":{
+        br#"{"v":6,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     );
@@ -715,14 +721,13 @@ impl Desk {
             of.as_array().into_iter().flatten().map(|of| said(&of[name])).collect()
         };
         let chosen = |of: &Value| (!of.is_null()).then(|| said(of));
-        let is_left =
-            |draft: &&Value| ["waits", "isLeft"].iter().any(|of| draft[*of] == json!(true)) || !is_open(draft);
+        let is_left = |draft: &&Value| !draft["waits"].is_null() || draft["isLeft"] == json!(true) || !is_open(draft);
         let left = drafts.filter(is_left).map(|draft| {
             let back = list(&draft["back"], "message");
             // What came back was sent with its tier. What is chosen for a message after it counts instead.
             let is_last =
                 |id: &String| self.sessions.snapshot().outgoing.keys().all(|sent| sent.as_str() <= id.as_str());
-            let is_chosen = draft["waits"] == json!(false) || back.last().is_none_or(is_last);
+            let is_chosen = draft["waits"].is_null() || back.last().is_none_or(is_last);
             Said {
                 text: said(&draft["text"]),
                 files: list(&draft["attachments"], "url"),

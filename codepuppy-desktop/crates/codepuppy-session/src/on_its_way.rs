@@ -242,7 +242,7 @@ impl Snapshot {
                     && !has_begun(rec)
             })
             .collect();
-        sent.sort_by_key(|(_, rec)| &rec.pressed);
+        sent.sort_by_key(|(_, rec)| rec.pressed);
         let mut messages: Vec<_> = sent
             .into_iter()
             .map(|(message, rec)| {
@@ -310,8 +310,8 @@ impl Snapshot {
     pub(crate) fn begins(&self, key: &DraftKey, directory: &CanonicalDirectory) -> Option<SessionId> {
         self.outgoing
             .values()
-            .rev()
-            .find(|rec| !rec.is_in_draft() && &rec.key == key && &rec.submission.directory == directory)
+            .filter(|rec| !rec.is_in_draft() && &rec.key == key && &rec.submission.directory == directory)
+            .max_by_key(|rec| rec.pressed)
             .and_then(|rec| rec.submission.session_id.clone())
     }
 }
@@ -330,7 +330,7 @@ impl SessionService {
         let unclear = |repeated: &Repeated| {
             let sent = self.snapshot.submissions.get(&repeated.message)?;
             matches!(sent.state, SubmissionState::Unconfirmed { .. }).then(|| Unclear {
-                pressed: sent.pressed.clone(),
+                pressed: sent.pressed,
                 submission: sent.submission.clone(),
                 command: sent.command.clone(),
                 draft: sent.confirmed.clone(),
@@ -462,7 +462,7 @@ impl SessionService {
             self.snapshot.media.rebind(key, &to);
         }
         if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {
-            let sent = (&prepared.submission, &prepared.pressed, key);
+            let sent = (&prepared.submission, prepared.pressed, key);
             let draft = self.is_a_draft_again(sent, (confirmed, comments, repeats), &to);
             // An edit that was sent comes back while it is one still.
             let is_free = self.is_empty(&to) && (prepared.ends_edit || self.free_composer(&to).is_some());

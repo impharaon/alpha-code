@@ -352,7 +352,7 @@ impl OutgoingRecord {
         let model_decided = prepared.submission.model.is_some();
         Self {
             key: prepared.key.clone(),
-            pressed: prepared.pressed.clone(),
+            pressed: prepared.pressed,
             submission: prepared.submission.clone(),
             confirmed: prepared.confirmed.clone(),
             comments: prepared.comments.clone(),
@@ -382,7 +382,7 @@ impl OutgoingRecord {
         }
         PreparedPrompt {
             key: self.key.clone(),
-            pressed: self.pressed.clone(),
+            pressed: self.pressed,
             submission,
             confirmed: self.confirmed.clone(),
             starts_chat: self.starts_chat,
@@ -587,7 +587,7 @@ pub fn plan_outgoing_steps(
 ) -> Vec<OutgoingStep> {
     let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
     // In the order they were sent in: one that is sent once more is behind those sent since.
-    ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, &rec.pressed));
+    ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, rec.pressed));
     let is_behind = |rec: &OutgoingRecord| {
         let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
         earlier.any(|earlier| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
@@ -1305,12 +1305,12 @@ impl SessionService {
     fn make_admitted_submission_record(&self, rec: &OutgoingRecord) -> SubmissionRecord {
         SubmissionRecord {
             key: rec.key.clone(),
-            pressed: rec.pressed.clone(),
+            pressed: rec.pressed,
             submission: rec.submission.clone(),
             confirmed: rec.confirmed.clone(),
             state: SubmissionState::Sending,
             unconfirmed: None,
-            seq: self.handed_over_at(&rec.submission.message_id, &rec.pressed),
+            seq: self.handed_over_at(&rec.submission.message_id, rec.pressed),
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,

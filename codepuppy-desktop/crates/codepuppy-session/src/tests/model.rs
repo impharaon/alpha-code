@@ -4,15 +4,16 @@
 use codepuppy_contracts::entities::{EngineGeneration, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::{PermissionTier, READONLY_AGENT};
-use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptSubmissionSnapshot};
 
+use super::timeline::message;
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::media_prefetch::PrefetchEffect;
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, send_prepared};
-use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole};
 use crate::{
     AttachmentRef, Command, DomainError, DraftKey, LastModel, ModelPick, ReconcileOutcome, SessionEffect, StartedChat,
 };
@@ -49,7 +50,7 @@ fn prepare(
     text: &str,
     model: &str,
     variant: Option<ReasoningVariantId>,
-    ids: &SequentialIdMint,
+    ids: &impl IdMintPort,
 ) -> PreparedPrompt {
     sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
     let on = Command::SetDraftModel { key: key.clone(), model: Some(reference(model)), variant };
@@ -356,4 +357,29 @@ fn a_message_that_came_back_takes_its_model_with_it_and_leaves_none_behind() {
     assert_eq!(next_model(&sessions, &chat).as_deref(), Some(FLASH), "it is still there");
     sessions.apply(Command::EditDraft { key: chat.clone(), text: String::new() }).unwrap();
     assert_eq!(next_model(&sessions, &chat).as_deref(), Some(PRO), "it was the last one");
+}
+
+/// The clock was turned back between two runs. A chat goes on with the model of the message that was sent last, whatever
+/// the ids say: with that model goes who pays.
+#[test]
+fn a_model_that_was_left_does_not_come_back_with_the_clock() {
+    let ids = |started: i64| TimestampedIdMint::new(1_798_000_000_000 + started, 7);
+    let chat = key(1, Some("ses_old"));
+    let mut sessions = SessionService::new();
+    let message_id = ids(500).mint_message_id().unwrap();
+    let last = LastModel { message_id, model: reference(PRO), variant: None };
+    sessions.apply_history(session("ses_old"), history(Some(last.clone()))).unwrap();
+    pick(&mut sessions, &chat, FLASH, None);
+    let sent = prepare(&mut sessions, &chat, "one", FLASH, None, &ids(200));
+    let sent = begin(&mut sessions, sent);
+    sessions.settle_prompt_submission(&sent.message_id, admitted()).unwrap();
+    let bound = |sessions: &SessionService| {
+        sessions.snapshot().bound_model(&chat).map(|(model, _)| model.model_id.as_str().to_owned())
+    };
+    assert_eq!(bound(&sessions).as_deref(), Some(FLASH), "it was sent last");
+    // The engine lists the messages by their ids.
+    let said = [&sent.message_id, &last.message_id].map(|id| message(id.as_str(), MessageRole::User, Vec::new()));
+    let listed = HistorySnapshot { messages: said.into(), ..history(Some(last)) };
+    sessions.apply_history(session("ses_old"), listed).unwrap();
+    assert_eq!(bound(&sessions).as_deref(), Some(FLASH), "an old one is no news, wherever it stands");
 }

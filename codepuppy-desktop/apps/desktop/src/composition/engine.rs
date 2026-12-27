@@ -452,9 +452,20 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 return Err(StartFailure::with_leftovers("engine-superseded"));
             }
         };
-        self.generations.started(&ports);
         // Read here, off the UI thread; the models domain takes the copy.
-        self.generations.registered(ports.generation, ports.registration.snapshot());
+        let registered = ports.registration.snapshot();
+        if self.generations.has_ended(ports.generation) {
+            let released =
+                self.activator.deactivate_engine(ports.instance, SUPERSEDED_GRACE_MS) == StopReport::Released;
+            self.generations.let_go(ports.generation);
+            return Err(if released {
+                StartFailure::clean("engine-exited")
+            } else {
+                StartFailure::with_leftovers("engine-exited")
+            });
+        }
+        self.generations.started(&ports);
+        self.generations.registered(ports.generation, registered);
         Ok(ports)
     }
 
@@ -663,6 +674,11 @@ impl Generations {
         let Ok(EngineModelsSnapshot { facts: EngineModelFacts::Ready(models), .. }) = facts else { return None };
         let started_for = instances.get(generation)?.registers_for.as_ref()?;
         (*started_for == now).then(|| (now, models.clone()))
+    }
+
+    /// Whether the engine of `generation` already ended while its start was still being settled.
+    fn has_ended(&self, generation: EngineGeneration) -> bool {
+        self.instances().get(&generation).is_some_and(|instance| instance.end.is_some())
     }
 
     /// The start of an engine came to nothing, or nobody waited for it any more.
@@ -1135,6 +1151,7 @@ impl LazyEngine {
         if !may_start || self.generations.follows(Need::Nobody) != Next::BringBack(Duration::ZERO) {
             return;
         }
+        self.generations.note(Fact::BringingBack);
         match self.request(LeaseOwner::Application, EngineDemand::RECOVERY) {
             Ok(EngineAnswer::Ready(held)) => self.give_back(held),
             Ok(EngineAnswer::Starting(starting)) => *brought_back = Some(starting),
@@ -2420,5 +2437,220 @@ impl AutomationEnginePort for LazyAutomation {
     fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
         let demand = EngineDemand::automation(ActivationPolicy::OnEvent, ActivationReason::Recovery);
         self.engine.with_engine_at_work(demand, |engine| engine.automation.report_text(staged, report)).ok()?
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codepuppy_contracts::models::{ModelId, ProviderId};
+    use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    use super::*;
+
+    struct StandInPorts(EngineGeneration);
+
+    impl PromptTransportPort for StandInPorts {
+        fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
+            unreachable!("no prompt is sent in this test")
+        }
+    }
+
+    impl PromptReconcilePort for StandInPorts {
+        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+            unreachable!("no prompt is reconciled in this test")
+        }
+    }
+
+    impl EngineControlPort for StandInPorts {
+        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+
+        fn settle_elicitation(&self, _: &ElicitationReply) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+    }
+
+    impl ApprovalReplyPort for StandInPorts {
+        fn reply_once(
+            &self,
+            _: &ApprovalRequestId,
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+            Ok(())
+        }
+
+        fn reply_reject(
+            &self,
+            _: &ApprovalRequestId,
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+            Ok(())
+        }
+    }
+
+    impl RegistrationSource for StandInPorts {
+        fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+            let model = EngineModelRef {
+                provider_id: ProviderId::new("deepseek-byok").unwrap(),
+                model_id: ModelId::new("deepseek-chat").unwrap(),
+            };
+            Ok(EngineModelsSnapshot { generation: self.0, facts: EngineModelFacts::Ready(vec![model]) })
+        }
+    }
+
+    impl AutomationEnginePort for StandInPorts {
+        fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+            Ok(())
+        }
+
+        fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            Ok(())
+        }
+
+        fn ask(&self, _: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+            Ok(())
+        }
+
+        fn remove(&self, _: &StagedPromptRef) -> bool {
+            false
+        }
+
+        fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            Ok(())
+        }
+
+        fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
+            StagedProbe::Absent
+        }
+
+        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
+            None
+        }
+    }
+
+    impl EngineLivePort for StandInPorts {
+        fn next_notification(&self) -> Option<EngineLiveNotification> {
+            None
+        }
+
+        fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+            Err(EngineReadError::SessionNotFound)
+        }
+
+        fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct StandInActivator {
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        files_behind_through: AtomicU64,
+        account_behind_through: AtomicU64,
+    }
+
+    impl EngineActivatorPort for StandInActivator {
+        fn engine_owner(&self) -> ServerOwner {
+            ServerOwner::Managed
+        }
+
+        fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            let ordinal = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            let instance = EngineInstanceId(ordinal as u64);
+            let ports = Arc::new(StandInPorts(start.generation));
+            Ok(EngineRuntimePorts {
+                instance,
+                generation: start.generation,
+                prompts: ports.clone(),
+                control: ports.clone(),
+                approvals: ports.clone(),
+                registration: ports.clone(),
+                automation: ports.clone(),
+                live: ports,
+            })
+        }
+
+        fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            StopReport::Released
+        }
+
+        fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            match aspect {
+                Aspect::Files => instance.0 <= self.files_behind_through.load(Ordering::SeqCst),
+                Aspect::Account => instance.0 <= self.account_behind_through.load(Ordering::SeqCst),
+                Aspect::Folders | Aspect::Projects | Aspect::Packages => false,
+            }
+        }
+    }
+
+    #[test]
+    fn a_hundred_questions_leave_an_idle_outdated_engine_as_it_is_until_work_begins() {
+        let activator = Arc::new(StandInActivator::default());
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
+        let ids = Arc::new(SequentialIdMint::default());
+        let diagnostics = Arc::new(RuntimeDiagnostics::default());
+        let site = EngineSite {
+            channel: BuildChannel::Dev,
+            data_root: DataRootKey::of_path(std::path::Path::new("/test/outdated-idle")),
+            account_epoch: AccountEpoch::new(1),
+            generation: EngineGeneration::new(1),
+        };
+        let engine = LazyEngine::new(activator.clone(), site, clock, ids, diagnostics);
+        let scheduled = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+        let user_turn = EngineDemand::user(CONVERSATION_SEND);
+
+        // Start generation 1 and release it so it stands idle.
+        let held = engine.request_blocking(LeaseOwner::Application, user_turn).unwrap();
+        let first = held.ports().generation;
+        engine.give_back(held);
+        assert_eq!(engine.running_generation(), Some(first));
+        assert_eq!((activator.starts.load(Ordering::SeqCst), activator.stops.load(Ordering::SeqCst)), (1, 0));
+
+        // 1. Out of date in Files while idle: 100 questions leave the engine and its generation untouched;
+        //    the first real demand replaces it.
+        activator.files_behind_through.store(1, Ordering::SeqCst);
+        engine.list_kept();
+        for _ in 0..100 {
+            assert!(!engine.is_outdated_at_work(scheduled));
+            assert!(!engine.is_outdated_at_work(user_turn));
+        }
+        assert_eq!(engine.running_generation(), Some(first));
+        assert_eq!((activator.starts.load(Ordering::SeqCst), activator.stops.load(Ordering::SeqCst)), (1, 0));
+
+        let held = engine.request_blocking(LeaseOwner::Application, scheduled).unwrap();
+        let second = held.ports().generation;
+        assert!(second > first, "{second:?} must replace {first:?}");
+        assert_eq!((activator.starts.load(Ordering::SeqCst), activator.stops.load(Ordering::SeqCst)), (2, 1));
+        engine.give_back(held);
+
+        // 2. Out of date in Account (`takes_work: false`) while idle: 100 questions still leave it untouched
+        //    and answer `false` (it has no work); holding work makes the question answer `true` without
+        //    stopping it; releasing it and making a real demand replaces it.
+        let occupied = engine.request_blocking(LeaseOwner::Application, user_turn).unwrap();
+        assert_eq!(occupied.ports().generation, second);
+        activator.account_behind_through.store(2, Ordering::SeqCst);
+        assert!(engine.is_outdated_at_work(scheduled));
+        engine.give_back(occupied);
+
+        for _ in 0..100 {
+            assert!(!engine.is_outdated_at_work(scheduled));
+        }
+        assert_eq!(engine.running_generation(), Some(second));
+        assert_eq!((activator.starts.load(Ordering::SeqCst), activator.stops.load(Ordering::SeqCst)), (2, 1));
+
+        let held = engine.request_blocking(LeaseOwner::Application, user_turn).unwrap();
+        let third = held.ports().generation;
+        assert!(third > second, "{third:?} must replace {second:?}");
+        assert_eq!((activator.starts.load(Ordering::SeqCst), activator.stops.load(Ordering::SeqCst)), (3, 2));
+        engine.give_back(held);
     }
 }

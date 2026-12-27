@@ -474,3 +474,425 @@ fn a_message_on_its_way_as_the_engine_ends_goes_out_once() {
     }
     talk.quits();
 }
+
+/// Every brought-back engine dies during its start (by a signal, by an error, by a lost pipe, both
+/// before `ready` and during initial registration), with the clock set by hand: each such end counts
+/// once, the pauses are those of `PAUSES` (`[1, 2, 4, 8, 16]` s), after the last one nothing starts
+/// by itself and the page offers the way by hand, and no engine or child process is left behind.
+#[test]
+fn every_engine_that_ends_during_its_start_counts_once_and_leaves_no_process_behind() {
+    use std::path::Path;
+    use std::process::Command;
+
+    use codepuppy_contracts::entities::EnginePurpose;
+    use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
+    use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+    use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+
+    struct CleanProcesses(std::path::PathBuf);
+    impl Drop for CleanProcesses {
+        fn drop(&mut self) {
+            let Ok(entries) = std::fs::read_dir(&self.0) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else { continue };
+                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                for field in ["engine", "child"] {
+                    if let Some(pid) = value[field].as_u64() {
+                        #[cfg(unix)]
+                        {
+                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{pid}")]).output();
+                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &pid.to_string()]).output();
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+        }
+        #[cfg(windows)]
+        {
+            let filter = format!("PID eq {pid}");
+            let output = Command::new("tasklist").args(["/FI", &filter, "/NH"]).output().unwrap();
+            String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+        }
+    }
+
+    fn kill_signal(pid: u32) {
+        #[cfg(unix)]
+        assert!(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+        #[cfg(windows)]
+        assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap().success());
+    }
+
+    let world = World::new("dies-starting");
+    std::fs::create_dir_all(&world.root.path).unwrap();
+    let app_dir = TempRoot::new("dies-starting-app", BuildChannel::Dev);
+    std::fs::create_dir_all(app_dir.path.join("home")).unwrap();
+    let records = app_dir.path.join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let records = std::fs::canonicalize(&records).unwrap();
+    let _cleanup = CleanProcesses(records.clone());
+
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let base = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let sessions_file = records.join("sessions.json");
+    let modes_file = records.join("fail-modes.json");
+    let header = format!(
+        "import {{ existsSync, readFileSync, renameSync, writeFileSync }} from 'node:fs'\n\
+         const RECORDS_DIR = {records:?}\n\
+         const SESSIONS_FILE = {sessions_file:?}\n\
+         const MODES_FILE = {modes_file:?}\n\
+         let startedGen = 0\n\
+         let failMode = null\n\
+         function loadSessions() {{\n\
+           if (!existsSync(SESSIONS_FILE)) return\n\
+           for (const [k, v] of JSON.parse(readFileSync(SESSIONS_FILE, 'utf8'))) sessions.set(k, v)\n\
+         }}\n\
+         function saveSessions() {{\n\
+           const tmp = SESSIONS_FILE + '.tmp.' + process.pid\n\
+           writeFileSync(tmp, JSON.stringify([...sessions.entries()]))\n\
+           renameSync(tmp, SESSIONS_FILE)\n\
+         }}\n\
+         function popFailMode() {{\n\
+           if (!existsSync(MODES_FILE)) return null\n\
+           const list = JSON.parse(readFileSync(MODES_FILE, 'utf8'))\n\
+           const next = list.shift() ?? null\n\
+           const tmp = MODES_FILE + '.tmp.' + process.pid\n\
+           writeFileSync(tmp, JSON.stringify(list))\n\
+           renameSync(tmp, MODES_FILE)\n\
+           return next\n\
+         }}\n"
+    );
+    let patched = base
+        .replacen(
+            "const sessions = new Map()",
+            &format!("const sessions = new Map()\n{header}\nloadSessions()"),
+            1,
+        )
+        .replacen(
+            "sessions.set(session.id, session)",
+            "sessions.set(session.id, session); saveSessions()",
+            1,
+        )
+        .replacen(
+            "publish(\"session.execution.succeeded\", { sessionID: session.id }, session)",
+            "saveSessions()\n\
+             publish(\"session.step.started\", { sessionID: session.id, assistantMessageID: answer, ordinal: 0 }, session)\n\
+             publish(\"session.text.delta\", { sessionID: session.id, assistantMessageID: answer, ordinal: 0, delta: \"done\" }, session)\n\
+             publish(\"session.text.ended\", { sessionID: session.id, assistantMessageID: answer, ordinal: 0, text: \"done\" }, session)\n\
+             publish(\"session.execution.succeeded\", { sessionID: session.id }, session)",
+            1,
+        )
+        .replacen(
+            "if (area === \"model\" && !id) return data([{ id: \"deepseek-chat\", providerID: \"deepseek-byok\" }])",
+            "if (area === \"model\" && !id) {\n\
+               if (failMode === 'signal-late') { process.kill(process.pid, 'SIGKILL'); return }\n\
+               if (failMode === 'pipe-late') { for (const s of streams) s.destroy(); server.close(); port?.close?.(); process.exit(1); return }\n\
+               return data([\n\
+                 { id: 'deepseek-v4-flash', providerID: 'codepuppy' },\n\
+                 { id: 'deepseek-chat', providerID: 'deepseek-byok' },\n\
+               ])\n\
+             }",
+            1,
+        )
+        .replacen(
+            "spawn(process.execPath, [\"--eval\", \"setTimeout(() => {}, 600000)\"], { stdio: \"ignore\" })",
+            "startedGen = Number(message.bootstrap?.sidecarGeneration ?? 0)\n\
+             failMode = popFailMode()\n\
+             const detached = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 600000)'], { detached: true, stdio: 'ignore' })\n\
+             detached.unref()\n\
+             const rec = `${RECORDS_DIR}/gen-${startedGen}.json`\n\
+             writeFileSync(rec + '.tmp', JSON.stringify({ engine: process.pid, child: detached.pid, mode: failMode }))\n\
+             renameSync(rec + '.tmp', rec)\n\
+             if (failMode === 'signal-early') { process.kill(process.pid, 'SIGKILL'); return }\n\
+             if (failMode === 'error') { port.postMessage({ type: 'error', error: { message: 'startup failed' } }); setImmediate(() => process.exit(1)); return }\n\
+             if (failMode === 'pipe-early') { port.close?.(); setImmediate(() => process.exit(0)); return }",
+            1,
+        );
+
+    let entry = app_dir.path.join("engine.mjs");
+    std::fs::write(&entry, patched).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let node_bin = std::env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file()).unwrap();
+    let install = EngineInstall {
+        runtime: ManagedNodeRuntime::Node(node_bin),
+        fence_addon: entry.clone(),
+        office_manifest: entry.with_file_name("office-tools.json"),
+        ext_plugin: None,
+        entry,
+    };
+    let limits = ManagedLimits { drain: Duration::from_millis(300), ..ManagedLimits::DEFAULT };
+    let config =
+        ManagedEngineConfig { install, home: Some(app_dir.path.join("home")), limits, memory_inject_disabled: false };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = world.root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
+    let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host);
+
+    let read_gen = |gen_num: u64| -> Option<(u32, u32)> {
+        let bytes = std::fs::read(records.join(format!("gen-{gen_num}.json"))).ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        Some((value["engine"].as_u64()? as u32, value["child"].as_u64()? as u32))
+    };
+    let started_gens = || -> Vec<u64> {
+        let mut gens: Vec<u64> = (1..=16).filter(|&g| read_gen(g).is_some()).collect();
+        gens.sort_unstable();
+        gens
+    };
+    let wait_done = |what: &str, pred: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + PATIENCE;
+        while !pred() {
+            assert!(Instant::now() < deadline, "{what} timed out (started_gens={:?})", started_gens());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    ready_to_chat(&world, &mut rt, "acct_a");
+    fill(&mut rt, COMPOSER, "hello");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the first answer", |rt| shows(rt, "done"));
+    let base_gen = *started_gens().last().expect("running engine generation");
+    let (eng1, child1) = read_gen(base_gen).unwrap();
+    assert!(pid_alive(eng1) && pid_alive(child1));
+
+    // Arm the 5 startup-death modes (signal, error, lost pipe, both before ready and during registration).
+    std::fs::write(
+        &modes_file,
+        serde_json::to_vec(&json!(["signal-early", "error", "pipe-early", "signal-late", "pipe-late"])).unwrap(),
+    )
+    .unwrap();
+
+    // Crash the running engine; wait until its process tree is gone and let the host notice the loss.
+    kill_signal(eng1);
+    wait_done("running engine tree gone", &|| {
+        !pid_alive(eng1) && !pid_alive(child1) && activator.process(EnginePurpose::Interactive).is_none()
+    });
+    refresh(&mut rt);
+
+    // Next 5 brought-back engines each end during their start across PAUSES = [1, 2, 4, 8, 16] s.
+    for (offset, pause_secs) in [(1_u64, 1_u32), (2, 2), (3, 4), (4, 8), (5, 16)] {
+        let expected_gen = base_gen + offset;
+        world.clock.advance_millis(pause_secs * 1_000 - 1);
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            *started_gens().last().unwrap(),
+            expected_gen - 1,
+            "gen {expected_gen} started before its {pause_secs}s pause elapsed"
+        );
+
+        world.clock.advance_millis(1);
+        refresh(&mut rt);
+        wait_done(&format!("gen {expected_gen} spawn"), &|| read_gen(expected_gen).is_some());
+        let (eng_pid, child_pid) = read_gen(expected_gen).unwrap();
+        wait_done(&format!("gen {expected_gen} startup failure settled and process tree gone"), &|| {
+            !pid_alive(eng_pid)
+                && !pid_alive(child_pid)
+                && activator.process(EnginePurpose::Interactive).is_none()
+                && host.resource_states(ResourceKind::Engine) != vec![RuntimeState::Starting]
+        });
+    }
+
+    // After the 5th failed recovery start (6 ends in a row), no further clock advance is needed to give up.
+    until(&mut rt, "out of reach with manual retry button", |rt| {
+        node(rt, OUT_OF_REACH).is_some() && element(rt, READ_AGAIN).is_some()
+    });
+    assert_eq!(*started_gens().last().unwrap(), base_gen + 5, "every startup death must count once");
+    assert_eq!(brought_back(&host), 5);
+
+    for _ in 0..5 {
+        world.clock.advance_millis(3_600_000);
+        refresh(&mut rt);
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(*started_gens().last().unwrap(), base_gen + 5, "nothing starts by itself after giving up");
+    assert!(activator.process(EnginePurpose::Interactive).is_none());
+    for g in started_gens() {
+        let (eng_pid, child_pid) = read_gen(g).unwrap();
+        assert!(!pid_alive(eng_pid) && !pid_alive(child_pid), "gen {g} leaked process ({eng_pid}, {child_pid})");
+    }
+
+    // Pressing the manual retry control brings the next generation back and restores the chat.
+    let recovered_gen = base_gen + 6;
+    press(&mut rt, READ_AGAIN);
+    until(&mut rt, "the chat recovers by hand", |rt| node(rt, OUT_OF_REACH).is_none() && shows(rt, "done"));
+    assert_eq!(*started_gens().last().unwrap(), recovered_gen);
+    let (eng_rec, child_rec) = read_gen(recovered_gen).unwrap();
+
+    let report = host.shutdown(PATIENCE);
+    drop((rt, host));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+    assert!(!pid_alive(eng_rec) && !pid_alive(child_rec), "shutdown left recovered engine or its child behind");
+    world.nothing_left_this_computer();
+}
+
+/// When stopping a broken engine leaves something unconfirmed behind (quarantine), every recovery
+/// request is refused without starting a new engine: each refused attempt still counts once in
+/// `Life`, follows `PAUSES`, stops asking after the fifth refusal, and offers manual recovery.
+#[test]
+fn a_quarantined_engine_whose_stop_leaves_something_behind_counts_each_refusal_once_and_stops_retrying() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use codepuppy_contracts::entities::ServerOwner;
+    use codepuppy_desktop::EngineActivatorPort;
+    use codepuppy_desktop::composition::egress::EngineEgress;
+    use codepuppy_desktop::composition::engine::{
+        Aspect, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    };
+    use codepuppy_desktop::runtime::{StartFailure, StopReport};
+    use codepuppy_ui::DiagnosticLabel;
+
+    struct UnconfirmedStopActivator {
+        inner: Arc<Engine>,
+        leaves_behind: AtomicBool,
+        deactivations: AtomicUsize,
+    }
+
+    impl EngineActivatorPort for UnconfirmedStopActivator {
+        fn engine_owner(&self) -> ServerOwner {
+            self.inner.engine_owner()
+        }
+
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            self.inner.is_behind(instance, aspect)
+        }
+
+        fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            self.inner.activate_engine(start)
+        }
+
+        fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+            self.deactivations.fetch_add(1, Ordering::SeqCst);
+            if self.leaves_behind.load(Ordering::SeqCst) {
+                self.inner.disconnect_engine(instance);
+                StopReport::Unconfirmed
+            } else {
+                self.inner.deactivate_engine(instance, within_ms)
+            }
+        }
+
+        fn disconnect_engine(&self, instance: EngineInstanceId) {
+            self.inner.disconnect_engine(instance);
+        }
+
+        fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
+            self.inner.signs_of_life(instance)
+        }
+
+        fn end_hung(&self, instance: EngineInstanceId) {
+            self.inner.end_hung(instance);
+        }
+
+        fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+            self.inner.watch_losses(watcher);
+        }
+
+        fn leave_through(&self, egress: Arc<EngineEgress>) {
+            self.inner.leave_through(egress);
+        }
+    }
+
+    let world = World::new("quarantined-stop");
+    let activator = Arc::new(UnconfirmedStopActivator {
+        inner: world.engine.clone(),
+        leaves_behind: AtomicBool::new(false),
+        deactivations: AtomicUsize::new(0),
+    });
+    let host = world.compose_with(activator.clone()).desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, ASKED);
+    world.engine.begin_to_say(&session, BEGUN);
+    until(&mut rt, "the begin of the answer", |rt| shows(rt, BEGUN));
+
+    let quarantined = DiagnosticLabel::sanitize("stop-unconfirmed");
+    let engine_requests = |host: &DesktopHost| {
+        host.runtime_diagnostics().spans().into_iter().filter(|span| span.kind == ResourceKind::Engine).count()
+    };
+    let quarantined_requests = |host: &DesktopHost| {
+        host.runtime_diagnostics()
+            .spans()
+            .into_iter()
+            .filter(|span| span.kind == ResourceKind::Engine && span.error_code.as_ref() == Some(&quarantined))
+            .count()
+    };
+
+    let requests_before = engine_requests(&host);
+    let starts_before = world.engine.start_count();
+    let stops_before = activator.deactivations.load(Ordering::SeqCst);
+    activator.leaves_behind.store(true, Ordering::SeqCst);
+
+    // Crash the running engine; its fault drain reports `StopReport::Unconfirmed` and quarantines the slot.
+    world.engine.crash();
+    refresh(&mut rt);
+    let wait_done = |what: &str, pred: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + PATIENCE;
+        while !pred() {
+            assert!(Instant::now() < deadline, "{what} timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    refresh(&mut rt);
+    wait_done("initial fault drain settled as quarantined", &|| {
+        activator.deactivations.load(Ordering::SeqCst) == stops_before + 1
+    });
+    assert_eq!(quarantined_requests(&host), 0);
+
+    // Five refused recovery attempts across PAUSES = [1, 2, 4, 8, 16] s, without any new engine start.
+    for (attempt, pause_secs) in [(1_usize, 1_u32), (2, 2), (3, 4), (4, 8), (5, 16)] {
+        world.clock.advance_millis(pause_secs * 1_000 - 1);
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            quarantined_requests(&host),
+            attempt - 1,
+            "attempt {attempt} fired before its {pause_secs}s pause elapsed"
+        );
+
+        world.clock.advance_millis(1);
+        refresh(&mut rt);
+        wait_done(&format!("quarantined attempt {attempt}"), &|| quarantined_requests(&host) >= attempt);
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(quarantined_requests(&host), attempt, "attempt {attempt} must be requested once");
+        assert_eq!(world.engine.start_count(), starts_before, "quarantined slot must not start an engine");
+    }
+
+    until(&mut rt, "out of reach with manual retry button", |rt| {
+        node(rt, OUT_OF_REACH).is_some() && element(rt, READ_AGAIN).is_some()
+    });
+    for _ in 0..50 {
+        world.clock.advance_millis(60_000);
+        refresh(&mut rt);
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(quarantined_requests(&host), 5, "no further recovery requests after giving up");
+    assert_eq!(engine_requests(&host) - requests_before, 5, "total recovery requests made");
+
+    // Once the leftover clears, pressing the manual retry button drains cleanly, starts a new engine, and recovers.
+    activator.leaves_behind.store(false, Ordering::SeqCst);
+    press(&mut rt, READ_AGAIN);
+    until(&mut rt, "cut-off turn named after manual retry", |rt| {
+        node(rt, OUT_OF_REACH).is_none() && node(rt, CUT_OFF).is_some()
+    });
+    assert_eq!(world.engine.start_count(), starts_before + 1);
+    host.shutdown(PATIENCE);
+    world.nothing_left_this_computer();
+}

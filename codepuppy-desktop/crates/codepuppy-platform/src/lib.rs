@@ -18,6 +18,7 @@ pub mod docker;
 mod ed25519;
 pub mod fence;
 pub mod filesystem;
+pub mod foreign_sources;
 pub mod fs_identity;
 pub mod hardening;
 pub mod line_server;
@@ -62,6 +63,7 @@ pub use filesystem::{
     DEFAULT_PREVIEW_CHUNK_BYTES, PlacesSought, PlatformFolderGit, PlatformWorkspaceFs, find_place, make_directory,
     own_folder, plan_directory, planned_path, restat_directory, restat_within,
 };
+pub use foreign_sources::ForeignSourceEnv;
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
     resolve_contained_file,

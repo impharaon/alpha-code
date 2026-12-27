@@ -178,3 +178,39 @@ fn refused_id(corpus: &Value, envelope: &Value) -> PackageId {
     let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(corpus, case)).unwrap();
     PackageId::new(envelope.get("id").unwrap_or(&manifest["id"]).as_str().unwrap()).unwrap()
 }
+
+#[test]
+fn catalog_freshness_refreshes_on_first_open_after_failure_and_after_ten_minutes_only() {
+    let t0 = MonotonicInstant::from_nanos(1_000);
+    let mut freshness = CatalogFreshness::default();
+    assert_eq!(freshness.reading(false), CatalogReadingState::Loading);
+    assert_eq!(freshness.reading(true), CatalogReadingState::Known);
+    assert!(freshness.is_due(false, t0));
+    assert!(freshness.is_due(true, t0));
+
+    freshness.record(t0, true);
+    assert_eq!(freshness.reading(false), CatalogReadingState::Loading);
+    assert!(!freshness.is_due(false, MonotonicInstant::from_nanos(t0.nanos() + CATALOG_KEPT_NANOS)));
+    assert!(freshness.is_due(false, MonotonicInstant::from_nanos(t0.nanos() + CATALOG_KEPT_NANOS + 1)));
+    assert!(
+        !freshness.is_due(true, MonotonicInstant::from_nanos(t0.nanos() + CATALOG_KEPT_NANOS + 1)),
+        "staying on an already-open page must not auto-refetch"
+    );
+
+    freshness.record(t0, false);
+    assert_eq!(freshness.reading(false), CatalogReadingState::Failed);
+    assert_eq!(freshness.reading(true), CatalogReadingState::Known);
+    assert!(freshness.is_due(false, t0), "reopening after a failed check retries immediately");
+    assert!(!freshness.is_due(true, t0));
+
+    freshness.reset();
+    assert!(freshness.is_due(false, t0));
+}
+
+#[test]
+fn catalog_summary_prefers_updates_over_withdrawn_and_reports_up_to_date_when_both_zero() {
+    assert_eq!(CatalogSummary::of(0, 0), CatalogSummary::UpToDate);
+    assert_eq!(CatalogSummary::of(0, 2), CatalogSummary::NotListed(2));
+    assert_eq!(CatalogSummary::of(3, 0), CatalogSummary::UpdatesFound(3));
+    assert_eq!(CatalogSummary::of(2, 5), CatalogSummary::UpdatesFound(2));
+}

@@ -10,9 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::{InstallScope, PackageId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
-use serde_json::Value;
+use codepuppy_contracts::storage::StorageFailure;
+use serde_json::{Value, json};
 
 use crate::admission::{LedgerEntryKind, canonical_json};
 use crate::conversion::ConvertedPlugin;
@@ -21,7 +22,7 @@ use crate::definition::is_builtin_command;
 use crate::foreign::{
     EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, FileContent, ForeignEntry, ForeignIdentity,
     ForeignKind, ForeignScope, ForeignTool, NameConflict, PlaceId, PlaceLayout, PlaceRoot, ScanInput, ScanReport,
-    SourceFile, SourceToolFilter, codex_referenced_agent_files, places, scan,
+    SourceFile, SourceToolFilter, UnimportableReason, UnmappedField, codex_referenced_agent_files, places, scan,
 };
 use crate::key::PackageKey;
 use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView, SecretState};
@@ -499,11 +500,98 @@ pub enum ForeignFailure {
     InvalidDefinition,
 }
 
+/// Install target scope resolved once by the foreign-import domain from a discovered entry's scope
+/// and the window's scanned project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForeignTargetScope {
+    User,
+    Project { project: ProjectId, path: CanonicalDirectory },
+}
+
+impl ForeignTargetScope {
+    pub fn install_scope(&self) -> InstallScope {
+        match self {
+            Self::User => InstallScope::Global,
+            Self::Project { project, .. } => InstallScope::Project { project_id: project.clone() },
+        }
+    }
+
+    pub const fn project_id(&self) -> Option<&ProjectId> {
+        match self {
+            Self::User => None,
+            Self::Project { project, .. } => Some(project),
+        }
+    }
+
+    pub const fn foreign_scope(&self) -> ForeignScope {
+        match self {
+            Self::User => ForeignScope::User,
+            Self::Project { .. } => ForeignScope::Project,
+        }
+    }
+}
+
+/// Host/ledger error category mapped by [`ForeignFailure::from_install_error`] into a row failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignInstallErrorKind {
+    Storage(StorageFailure),
+    SettingRefusal,
+    ComponentConflict,
+    InvalidDefinition,
+    Other,
+}
+
+impl ForeignFailure {
+    /// Classifies an install error into the closed set of user-visible row failures.
+    pub const fn from_install_error(kind: ForeignInstallErrorKind) -> Self {
+        match kind {
+            ForeignInstallErrorKind::Storage(StorageFailure::KeyStoreUnavailable) => Self::KeyStoreUnavailable,
+            ForeignInstallErrorKind::SettingRefusal => Self::SecretTooLarge,
+            ForeignInstallErrorKind::ComponentConflict => Self::ComponentConflict,
+            ForeignInstallErrorKind::InvalidDefinition => Self::InvalidDefinition,
+            ForeignInstallErrorKind::Storage(_) | ForeignInstallErrorKind::Other => Self::WriteFailed,
+        }
+    }
+}
+
+/// Persisted state and package config planned once for installing or updating a foreign entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignInstallPlan {
+    pub enabled: bool,
+    pub options: BTreeMap<String, String>,
+    pub secrets: BTreeMap<String, Redacted<String>>,
+}
+
+/// Plans the desired enabled state, package options (`FOREIGN_FINGERPRINT_OPTION` and
+/// `FOREIGN_TOOL_FILTER_OPTION`), and validated secret values for a foreign install or update.
+/// Updating an existing package preserves what the user switched on or off.
+pub fn plan_foreign_install_config(
+    existing_enabled: Option<bool>,
+    enabled_in_source: bool,
+    had_stored_filter: bool,
+    secrets: &[ExtractedSecret],
+    tool_filter: &SourceToolFilter,
+    content_fingerprint: Sha256Digest,
+) -> Result<ForeignInstallPlan, SettingRefusal> {
+    let secret_map = prepare_foreign_secrets(secrets)?;
+    let mut options = BTreeMap::new();
+    if !secret_map.is_empty() {
+        options.insert(FOREIGN_FINGERPRINT_OPTION.to_owned(), json!(content_fingerprint.to_hex()).to_string());
+    }
+    if let Some(filter_json) = tool_filter.canonical_json_opt() {
+        options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!(filter_json).to_string());
+    } else if had_stored_filter {
+        options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!("").to_string());
+    }
+    Ok(ForeignInstallPlan { enabled: existing_enabled.unwrap_or(enabled_in_source), options, secrets: secret_map })
+}
+
 /// One chosen foreign entry scheduled in a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForeignBatchItem {
     pub identity: ForeignIdentity,
     pub scope: ForeignScope,
+    pub target_scope: Result<ForeignTargetScope, ForeignFailure>,
     pub install_name: String,
     pub plugin: Result<ConvertedPlugin, ForeignFailure>,
     pub extracted: Vec<ExtractedSecret>,
@@ -520,13 +608,62 @@ pub enum ForeignBatchOutcome {
     AllFailed { failed: usize },
 }
 
-/// Result of recording one entry's outcome in a [`ForeignBatchRunner`].
+/// Domain settlement returned by [`ForeignImportSession::finish_batch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignBatchSettlement {
+    pub outcome: ForeignBatchOutcome,
+    pub close_dialog: bool,
+    pub rescan: bool,
+}
+
+/// Deduplicated collision category of one foreign row, owned by the domain for pure binding translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignConflictKind {
+    AlreadyInstalled,
+    OtherSource,
+    UserAndProject,
+    BuiltinCommand,
+}
+
+/// Domain row status of one discovered foreign entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForeignRowState<'a> {
+    Unimportable(&'a UnimportableReason),
+    Imported,
+    Changed,
+    New,
+}
+
+/// Settled domain facts for one row of the foreign-import list; bindings translate it 1-to-1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignRowProjection<'a> {
+    pub entry: &'a ForeignEntry,
+    pub state: ForeignRowState<'a>,
+    pub selected: bool,
+    pub disabled_in_source: bool,
+    pub allowed_tools: Vec<String>,
+    pub conflicts: Vec<ForeignConflictKind>,
+    pub missing_env: &'a [String],
+    pub unmapped_fields: &'a [UnmappedField],
+    pub failure: Option<ForeignFailure>,
+    pub install_scope: Option<InstallScope>,
+}
+
+/// Completed batch handed back to [`ForeignImportSession::finish_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignBatchCompletion {
+    pub outcome: ForeignBatchOutcome,
+    pub succeeded: BTreeSet<ForeignIdentity>,
+    pub failures: BTreeMap<ForeignIdentity, ForeignFailure>,
+}
+
+/// Result of recording one entry's outcome in a [`ForeignBatchRunner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForeignBatchProgress {
-    /// More entries remain in the batch; continue even if the previous entry failed.
-    Continue,
+    /// Another entry remains in the batch; continue even if the previous entry failed.
+    Continue { next: Box<ForeignBatchItem>, runner: ForeignBatchRunner },
     /// Every entry in the batch has run.
-    Finished(ForeignBatchOutcome),
+    Finished(ForeignBatchCompletion),
 }
 
 /// Drives a sequential foreign-import batch: one failing entry records its failure and lets the
@@ -540,15 +677,10 @@ pub struct ForeignBatchRunner {
 }
 
 impl ForeignBatchRunner {
-    /// Pops the next selected entry to commit.
-    pub fn next_item(&mut self) -> Option<ForeignBatchItem> {
-        self.remaining.pop_front()
-    }
-
     /// Records the outcome of `identity` (`Ok(true)` = committed, `Ok(false)` = already committed,
-    /// `Err(reason)` = failed) and says whether more entries remain or the batch is finished.
+    /// `Err(reason)` = failed) and hands back either the next entry to commit or the finished batch.
     pub fn record_step(
-        &mut self,
+        mut self,
         identity: ForeignIdentity,
         outcome: Result<bool, ForeignFailure>,
     ) -> ForeignBatchProgress {
@@ -564,8 +696,8 @@ impl ForeignBatchRunner {
                 self.failures.insert(identity, reason);
             }
         }
-        if !self.remaining.is_empty() {
-            return ForeignBatchProgress::Continue;
+        if let Some(next) = self.remaining.pop_front() {
+            return ForeignBatchProgress::Continue { next: Box::new(next), runner: self };
         }
         let outcome = if self.failures.is_empty() {
             ForeignBatchOutcome::AllSucceeded { imported: self.imported }
@@ -574,32 +706,23 @@ impl ForeignBatchRunner {
         } else {
             ForeignBatchOutcome::AllFailed { failed: self.failures.len() }
         };
-        ForeignBatchProgress::Finished(outcome)
-    }
-
-    pub fn succeeded(&self) -> &BTreeSet<ForeignIdentity> {
-        &self.succeeded
-    }
-
-    pub fn failures(&self) -> &BTreeMap<ForeignIdentity, ForeignFailure> {
-        &self.failures
-    }
-
-    pub fn into_failures(self) -> BTreeMap<ForeignIdentity, ForeignFailure> {
-        self.failures
-    }
-
-    pub fn into_settlement(self) -> (BTreeSet<ForeignIdentity>, BTreeMap<ForeignIdentity, ForeignFailure>) {
-        (self.succeeded, self.failures)
+        ForeignBatchProgress::Finished(ForeignBatchCompletion {
+            outcome,
+            succeeded: self.succeeded,
+            failures: self.failures,
+        })
     }
 }
 
 /// Pure domain state machine for one window's foreign-import dialog: selection defaults, rescan
-/// reconciliation, double-press suppression while importing or loading, and retrying only failed entries.
+/// reconciliation, double-press suppression while importing or loading, target-scope resolution,
+/// row projection, and retrying only failed entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignImportSession {
     phase: ForeignImportPhase,
+    project: Option<(ProjectId, CanonicalDirectory)>,
     report: Option<ScanReport>,
+    missing_env: BTreeMap<ForeignIdentity, Vec<String>>,
     install_names: BTreeMap<ForeignIdentity, String>,
     selected: BTreeSet<ForeignIdentity>,
     failures: BTreeMap<ForeignIdentity, ForeignFailure>,
@@ -608,6 +731,10 @@ pub struct ForeignImportSession {
 impl ForeignImportSession {
     pub const fn phase(&self) -> ForeignImportPhase {
         self.phase
+    }
+
+    pub const fn project(&self) -> Option<&(ProjectId, CanonicalDirectory)> {
+        self.project.as_ref()
     }
 
     pub const fn report(&self) -> Option<&ScanReport> {
@@ -643,11 +770,18 @@ impl ForeignImportSession {
         }
     }
 
-    /// Applies a fresh [`ScanReport`], settles install names, agent references and fingerprints
-    /// against `existing`, reconciles selection (preserving choices on rescan and re-selecting
-    /// failed entries that are still importable so the user's next press retries only what failed),
-    /// and moves to [`ForeignImportPhase::Ready`].
-    pub fn apply_scan(&mut self, mut report: ScanReport, existing: &[ExistingEntry], preserve_selection: bool) {
+    /// Applies a fresh [`ScannedPlaces`] for `project`, settles install names, agent references
+    /// and fingerprints against `existing`, reconciles selection (preserving choices on rescan and
+    /// re-selecting failed entries that are still importable so the user's next press retries only
+    /// what failed), and moves to [`ForeignImportPhase::Ready`].
+    pub fn apply_scan(
+        &mut self,
+        project: Option<(ProjectId, CanonicalDirectory)>,
+        scanned: ScannedPlaces,
+        existing: &[ExistingEntry],
+        preserve_selection: bool,
+    ) {
+        let ScannedPlaces { mut report, missing_env } = scanned;
         settle_batch(&mut report.entries, existing);
         let install_names: BTreeMap<ForeignIdentity, String> = report
             .entries
@@ -673,10 +807,75 @@ impl ForeignImportSession {
                 selected.insert(id.clone());
             }
         }
+        self.project = project;
+        self.missing_env = missing_env;
         self.install_names = install_names;
         self.selected = selected;
         self.report = Some(report);
         self.phase = ForeignImportPhase::Ready;
+    }
+
+    /// Projects every discovered entry with its settled status, deduplicated conflict kinds,
+    /// target install scope, unset environment variables, allowed tools, selection, and failure.
+    pub fn rows(&self) -> Vec<ForeignRowProjection<'_>> {
+        let Some(report) = &self.report else { return Vec::new() };
+        report
+            .entries
+            .iter()
+            .map(|entry| {
+                let (state, disabled_in_source, allowed_tools, unmapped_fields) = match &entry.outcome {
+                    EntryOutcome::Unimportable(reason) => {
+                        (ForeignRowState::Unimportable(reason), false, Vec::new(), &[][..])
+                    }
+                    EntryOutcome::Importable(item) => {
+                        let state = match entry.existing {
+                            ExistingMatch::Unchanged => ForeignRowState::Imported,
+                            ExistingMatch::Changed { .. } => ForeignRowState::Changed,
+                            ExistingMatch::New | ExistingMatch::SameIdentity => ForeignRowState::New,
+                        };
+                        (state, item.disabled_in_source, item.allowed_tools(), item.unmapped_fields.as_slice())
+                    }
+                };
+                let mut conflicts = Vec::new();
+                for conflict in &entry.conflicts {
+                    let kind = match conflict {
+                        NameConflict::AlreadyInstalled { .. } => ForeignConflictKind::AlreadyInstalled,
+                        NameConflict::OtherSource { .. } => ForeignConflictKind::OtherSource,
+                        NameConflict::UserAndProject { .. } => ForeignConflictKind::UserAndProject,
+                        NameConflict::BuiltinCommand => ForeignConflictKind::BuiltinCommand,
+                    };
+                    if !conflicts.contains(&kind) {
+                        conflicts.push(kind);
+                    }
+                }
+                let install_scope = self.resolve_scope(entry.scope).ok().map(|scope| scope.install_scope());
+                let missing_env = self.missing_env.get(&entry.identity).map_or(&[][..], Vec::as_slice);
+                ForeignRowProjection {
+                    entry,
+                    state,
+                    selected: self.selected.contains(&entry.identity),
+                    disabled_in_source,
+                    allowed_tools,
+                    conflicts,
+                    missing_env,
+                    unmapped_fields,
+                    failure: self.failures.get(&entry.identity).copied(),
+                    install_scope,
+                }
+            })
+            .collect()
+    }
+
+    fn resolve_scope(&self, scope: ForeignScope) -> Result<ForeignTargetScope, ForeignFailure> {
+        match scope {
+            ForeignScope::User => Ok(ForeignTargetScope::User),
+            ForeignScope::Project => match &self.project {
+                Some((project, path)) => {
+                    Ok(ForeignTargetScope::Project { project: project.clone(), path: path.clone() })
+                }
+                None => Err(ForeignFailure::ProjectClosed),
+            },
+        }
     }
 
     /// Toggles selection of the entry at `index`; ignored unless [`ForeignImportPhase::Ready`] or if not importable.
@@ -693,10 +892,10 @@ impl ForeignImportSession {
         }
     }
 
-    /// Starts an import batch over every selected, importable entry. Only allowed in
-    /// [`ForeignImportPhase::Ready`]; a second press while importing or while a rescan is loading
-    /// returns `None`.
-    pub fn take_batch(&mut self) -> Option<ForeignBatchRunner> {
+    /// Starts an import batch over every selected, importable entry, returning the first item and
+    /// the runner for any remaining items. Only allowed in [`ForeignImportPhase::Ready`]; a second
+    /// press while importing or while a rescan is loading returns `None`.
+    pub fn take_batch(&mut self) -> Option<(ForeignBatchItem, ForeignBatchRunner)> {
         if self.phase != ForeignImportPhase::Ready {
             return None;
         }
@@ -713,6 +912,7 @@ impl ForeignImportSession {
             remaining.push_back(ForeignBatchItem {
                 identity: entry.identity.clone(),
                 scope: entry.scope,
+                target_scope: self.resolve_scope(entry.scope),
                 install_name,
                 plugin,
                 extracted: item.secrets.clone(),
@@ -721,33 +921,28 @@ impl ForeignImportSession {
                 content_fingerprint: item.content_fingerprint,
             });
         }
-        if remaining.is_empty() {
-            return None;
-        }
+        let first = remaining.pop_front()?;
         self.failures.clear();
         self.phase = ForeignImportPhase::Importing;
-        Some(ForeignBatchRunner { remaining, imported: 0, succeeded: BTreeSet::new(), failures: BTreeMap::new() })
+        Some((
+            first,
+            ForeignBatchRunner { remaining, imported: 0, succeeded: BTreeSet::new(), failures: BTreeMap::new() },
+        ))
     }
 
     /// Settles a finished batch, immediately removing succeeded entries from the selection so they
-    /// cannot be re-taken before a rescan settles. Returns `true` when the caller should rescan so
-    /// failed entries stay visible and selected while succeeded entries become settled.
-    pub fn finish_batch(
-        &mut self,
-        outcome: ForeignBatchOutcome,
-        succeeded: &BTreeSet<ForeignIdentity>,
-        failures: BTreeMap<ForeignIdentity, ForeignFailure>,
-    ) -> bool {
-        self.selected.retain(|id| !succeeded.contains(id));
-        self.failures = failures;
-        match outcome {
+    /// cannot be re-taken before a rescan settles, and decides whether the dialog closes or rescans.
+    pub fn finish_batch(&mut self, completion: ForeignBatchCompletion) -> ForeignBatchSettlement {
+        self.selected.retain(|id| !completion.succeeded.contains(id));
+        self.failures = completion.failures;
+        match completion.outcome {
             ForeignBatchOutcome::AllSucceeded { .. } => {
                 self.phase = ForeignImportPhase::Ready;
-                false
+                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: true, rescan: false }
             }
             ForeignBatchOutcome::Partial { .. } | ForeignBatchOutcome::AllFailed { .. } => {
                 self.phase = ForeignImportPhase::Loading;
-                true
+                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: false, rescan: true }
             }
         }
     }
@@ -902,7 +1097,7 @@ fn resolve_codex_ref(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::foreign::{FileContent, PlaceId, ScanInput, SourceFile, scan};
@@ -1099,30 +1294,37 @@ mod tests {
         assert_eq!(report_1.entries.len(), 2);
 
         let mut session = ForeignImportSession::default();
+        let proj = (ProjectId::new("proj").unwrap(), CanonicalDirectory::new("/proj").unwrap());
         assert!(session.begin_scan());
-        session.apply_scan(report_1.clone(), &[], false);
+        session.apply_scan(
+            Some(proj.clone()),
+            ScannedPlaces { report: report_1.clone(), missing_env: BTreeMap::new() },
+            &[],
+            false,
+        );
         assert_eq!(session.selected().len(), 2);
 
-        let mut runner = session.take_batch().expect("first press starts batch");
+        let (first, runner) = session.take_batch().expect("first press starts batch");
         assert_eq!(session.phase(), ForeignImportPhase::Importing);
         assert!(session.take_batch().is_none(), "second press while importing is a no-op");
         assert!(!session.begin_scan(), "scan cannot interrupt an active batch");
 
         // First entry fails, second entry still runs and succeeds.
-        let first = runner.next_item().unwrap();
         assert_eq!(
-            runner.record_step(first.identity.clone(), Err(ForeignFailure::KeyStoreUnavailable)),
-            ForeignBatchProgress::Continue
+            first.target_scope,
+            Ok(ForeignTargetScope::Project { project: proj.0.clone(), path: proj.1.clone() })
         );
-        let second = runner.next_item().unwrap();
-        assert_eq!(
-            runner.record_step(second.identity.clone(), Ok(true)),
-            ForeignBatchProgress::Finished(ForeignBatchOutcome::Partial { imported: 1, failed: 1 })
-        );
-        let (succeeded, failures) = runner.into_settlement();
-        let should_rescan =
-            session.finish_batch(ForeignBatchOutcome::Partial { imported: 1, failed: 1 }, &succeeded, failures);
-        assert!(should_rescan);
+        let ForeignBatchProgress::Continue { next: second, runner } =
+            runner.record_step(first.identity.clone(), Err(ForeignFailure::KeyStoreUnavailable))
+        else {
+            panic!("expected second item after first failed");
+        };
+        let ForeignBatchProgress::Finished(completion) = runner.record_step(second.identity.clone(), Ok(true)) else {
+            panic!("expected finished batch");
+        };
+        assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
+        let settled = session.finish_batch(completion);
+        assert!(settled.rescan && !settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
 
         // Rescan sees second entry already committed (Unchanged) and first entry still New.
@@ -1149,15 +1351,25 @@ mod tests {
             files: vec![file],
             existing: existing_after.clone(),
         });
-        session.apply_scan(report_2, &existing_after, true);
+        session.apply_scan(
+            Some(proj),
+            ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
+            &existing_after,
+            true,
+        );
         assert_eq!(session.phase(), ForeignImportPhase::Ready);
         assert_eq!(session.selected().len(), 1);
         assert!(session.selected().contains(&first.identity), "only the failed entry is selected for the second press");
 
-        let mut retry_runner = session.take_batch().expect("second press retries only the failed entry");
-        let retried = retry_runner.next_item().unwrap();
+        let (retried, retry_runner) = session.take_batch().expect("second press retries only the failed entry");
         assert_eq!(retried.identity, first.identity);
-        assert!(retry_runner.next_item().is_none());
+        assert!(matches!(
+            retry_runner.record_step(retried.identity, Ok(true)),
+            ForeignBatchProgress::Finished(ForeignBatchCompletion {
+                outcome: ForeignBatchOutcome::AllSucceeded { imported: 1 },
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1201,20 +1413,19 @@ mod tests {
             scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
         let mut session = ForeignImportSession::default();
         assert!(session.begin_scan());
-        session.apply_scan(report, &[], false);
-        let mut runner = session.take_batch().unwrap();
-        let first = runner.next_item().unwrap();
-        assert_eq!(
-            runner.record_step(first.identity.clone(), Err(ForeignFailure::WriteFailed)),
-            ForeignBatchProgress::Continue
-        );
-        let second = runner.next_item().unwrap();
-        assert_eq!(
-            runner.record_step(second.identity.clone(), Ok(true)),
-            ForeignBatchProgress::Finished(ForeignBatchOutcome::Partial { imported: 1, failed: 1 })
-        );
-        let (succeeded, failures) = runner.into_settlement();
-        assert!(session.finish_batch(ForeignBatchOutcome::Partial { imported: 1, failed: 1 }, &succeeded, failures));
+        session.apply_scan(None, ScannedPlaces { report, missing_env: BTreeMap::new() }, &[], false);
+        let (first, runner) = session.take_batch().unwrap();
+        assert_eq!(first.target_scope, Err(ForeignFailure::ProjectClosed));
+        let ForeignBatchProgress::Continue { next: second, runner } =
+            runner.record_step(first.identity.clone(), Err(ForeignFailure::WriteFailed))
+        else {
+            panic!("expected second item");
+        };
+        let ForeignBatchProgress::Finished(completion) = runner.record_step(second.identity.clone(), Ok(true)) else {
+            panic!("expected finished batch");
+        };
+        let settled = session.finish_batch(completion);
+        assert!(settled.rescan && !settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
         assert!(!session.selected().contains(&second.identity), "succeeded item must leave selection on settle");
         assert!(session.take_batch().is_none(), "must not build a batch from stale report while Loading");
@@ -1237,9 +1448,8 @@ mod tests {
             fingerprint: None,
         }];
         let mut session = ForeignImportSession::default();
-        session.apply_scan(report, &existing, false);
-        let mut runner = session.take_batch().unwrap();
-        let item = runner.next_item().unwrap();
+        session.apply_scan(None, ScannedPlaces { report, missing_env: BTreeMap::new() }, &existing, false);
+        let (item, _) = session.take_batch().unwrap();
         assert_eq!(item.install_name, "docs-project");
         let accepted = item.plugin.unwrap().accept().unwrap();
         let key = PackageKey {
@@ -1267,5 +1477,122 @@ mod tests {
             ),
             ForeignInstallDecision::AlreadyCommitted
         );
+    }
+
+    #[test]
+    fn finish_batch_closes_dialog_only_on_all_succeeded_and_rows_project_deduped_conflicts_and_scope() {
+        let proj = (ProjectId::new("proj").unwrap(), CanonicalDirectory::new("/proj").unwrap());
+        let f1 = mcp_source(
+            PlaceId::ClaudeProjectMcp,
+            "/proj/.mcp.json",
+            r#"{"mcpServers":{"dup":{"command":"npx","args":["-y","@a/dup"]}}}"#,
+        );
+        let f2 = mcp_source(
+            PlaceId::CodexProjectConfig,
+            "/proj/.codex/config.toml",
+            "[mcp_servers.dup]\ncommand = \"npx\"\nargs = [\"-y\", \"@b/dup\"]\n",
+        );
+        let f3 = mcp_source(
+            PlaceId::ClaudeUserConfig,
+            "/home/u/.claude.json",
+            r#"{"mcpServers":{"dup":{"command":"npx","args":["-y","@c/dup"]}}}"#,
+        );
+        let existing = vec![
+            ExistingEntry {
+                kind: ForeignKind::McpServer,
+                name: String::from("dup"),
+                scope: ForeignScope::User,
+                package_id: Some(PackageId::new("acme:dup-1").unwrap()),
+                fingerprint: None,
+            },
+            ExistingEntry {
+                kind: ForeignKind::McpServer,
+                name: String::from("dup"),
+                scope: ForeignScope::Project,
+                package_id: Some(PackageId::new("acme:dup-2").unwrap()),
+                fingerprint: None,
+            },
+        ];
+        let report = scan(&ScanInput {
+            open_project: Some(String::from("/proj")),
+            files: vec![f1, f2, f3],
+            existing: existing.clone(),
+        });
+        let proj_entry_id = report.entries.iter().find(|e| e.scope == ForeignScope::Project).unwrap().identity.clone();
+        let mut session = ForeignImportSession::default();
+        session.apply_scan(
+            Some(proj.clone()),
+            ScannedPlaces {
+                report,
+                missing_env: BTreeMap::from([(proj_entry_id.clone(), vec![String::from("API_KEY")])]),
+            },
+            &existing,
+            false,
+        );
+        let rows = session.rows();
+        assert_eq!(rows.len(), 3);
+        let proj_row = rows.iter().find(|r| r.entry.identity == proj_entry_id).unwrap();
+        assert_eq!(proj_row.state, ForeignRowState::New);
+        assert_eq!(proj_row.install_scope, Some(InstallScope::Project { project_id: proj.0 }));
+        assert_eq!(proj_row.missing_env, &["API_KEY"]);
+        let user_row = rows.iter().find(|r| r.entry.scope == ForeignScope::User).unwrap();
+        assert_eq!(user_row.install_scope, Some(InstallScope::Global));
+        assert_eq!(
+            proj_row.conflicts.iter().filter(|c| **c == ForeignConflictKind::AlreadyInstalled).count(),
+            1,
+            "duplicate conflict kinds must be deduplicated once in the domain"
+        );
+        assert!(proj_row.conflicts.contains(&ForeignConflictKind::OtherSource));
+        assert!(proj_row.conflicts.contains(&ForeignConflictKind::UserAndProject));
+
+        let settled = session.finish_batch(ForeignBatchCompletion {
+            outcome: ForeignBatchOutcome::AllSucceeded { imported: 3 },
+            succeeded: BTreeSet::new(),
+            failures: BTreeMap::new(),
+        });
+        assert!(settled.close_dialog && !settled.rescan);
+        assert_eq!(session.phase(), ForeignImportPhase::Ready);
+    }
+
+    #[test]
+    fn plan_foreign_install_config_preserves_disabled_state_tracks_filter_clear_and_classifies_errors() {
+        let fp = Sha256Digest::hash_bytes(b"fp");
+        let secret = ExtractedSecret {
+            need_id: String::from("TOKEN"),
+            label: String::from("Token"),
+            value: crate::foreign::SecretValue::new(Redacted::new(String::from("FAKE-val"))),
+        };
+        let filter = SourceToolFilter { enabled_tools: Some(vec![String::from("read")]), disabled_tools: Vec::new() };
+        let plan = plan_foreign_install_config(Some(false), true, false, &[secret], &filter, fp).unwrap();
+        assert!(!plan.enabled, "updating a user-disabled package must preserve disabled state");
+        assert_eq!(plan.options.get(FOREIGN_FINGERPRINT_OPTION), Some(&json!(fp.to_hex()).to_string()));
+        assert_eq!(
+            plan.options.get(FOREIGN_TOOL_FILTER_OPTION),
+            Some(&json!("{\"enabled_tools\":[\"read\"]}").to_string())
+        );
+        assert_eq!(plan.secrets.len(), 1);
+
+        let cleared = plan_foreign_install_config(None, true, true, &[], &SourceToolFilter::default(), fp).unwrap();
+        assert!(cleared.enabled);
+        assert!(!cleared.options.contains_key(FOREIGN_FINGERPRINT_OPTION));
+        assert_eq!(cleared.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+
+        assert_eq!(
+            ForeignFailure::from_install_error(ForeignInstallErrorKind::Storage(StorageFailure::KeyStoreUnavailable)),
+            ForeignFailure::KeyStoreUnavailable
+        );
+        assert_eq!(
+            ForeignFailure::from_install_error(ForeignInstallErrorKind::SettingRefusal),
+            ForeignFailure::SecretTooLarge
+        );
+        assert_eq!(
+            ForeignFailure::from_install_error(ForeignInstallErrorKind::ComponentConflict),
+            ForeignFailure::ComponentConflict
+        );
+        assert_eq!(
+            ForeignFailure::from_install_error(ForeignInstallErrorKind::InvalidDefinition),
+            ForeignFailure::InvalidDefinition
+        );
+        assert_eq!(ForeignFailure::from_install_error(ForeignInstallErrorKind::Other), ForeignFailure::WriteFailed);
     }
 }

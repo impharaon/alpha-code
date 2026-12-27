@@ -7,14 +7,17 @@ use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId,
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
+use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
+use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::foreign::{
-    EntryOutcome, ExistingMatch, ForeignEntry, ForeignKind, ForeignScope, ForeignTool, NameConflict,
-    UnimportableReason, UnmappedField, UnmappedFieldKind,
+    ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind,
 };
-use codepuppy_extensions::foreign_import::ForeignImportPhase;
+use codepuppy_extensions::foreign_import::{
+    ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
+};
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
 use codepuppy_storage::packages_db::LedgerPackage;
@@ -32,12 +35,63 @@ use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConne
 use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
 
+/// Translated toast payload `(look, message, optional fill value)` for the Customization Center.
+pub type ToastNotice = (ToastLook, Message, Option<ChoiceLabel>);
+
 /// What `package` is called in `language`; never by its id as it stands, which says where it is from too.
 pub fn name_of(package: &LedgerPackage, language: &str) -> String {
     let named = package.texts.as_ref().map(|texts| texts.text(language).name.trim());
     let id = package.key.id.as_str();
     let bare = id.split_once(':').map_or(id, |(_, name)| name);
     named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
+}
+
+/// What the package `id` is called in `locale`: as installed, asked for, or offered in the catalog.
+pub fn package_name(view: &ExtensionsView, id: &PackageId, locale: Locale) -> String {
+    let language = language(locale);
+    if let Some(row) = view.packages.iter().find(|row| row.package.key.id == *id) {
+        return name_of(&row.package, language);
+    }
+    let asked = view.consents.values().map(|asked| &asked.definition);
+    let mut asked = asked.chain(view.requested.iter().map(|asked| &asked.definition));
+    let offered = || view.catalog.iter().map(|offer| &offer.definition).find(|offer| offer.id == *id);
+    let definition = asked.find(|asked| asked.id == *id).map(AsRef::as_ref).or_else(offered);
+    definition.map_or_else(|| id.as_str().to_owned(), |definition| definition.text(language).name.clone())
+}
+
+/// Toast translation for a connection-test [`Verdict`].
+pub fn verdict_notice(verdict: Verdict) -> ToastNotice {
+    match verdict {
+        Verdict::Healthy => (ToastLook::Success, Message::CustomizationConnectorHealthy, None),
+        Verdict::NeedsAuth => (ToastLook::Warning, Message::CustomizationNeedsAuth, None),
+        Verdict::Unknown => (ToastLook::Error, Message::CustomizationCannotTest, None),
+        Verdict::Failed(failure) => match failure.and_then(failure_words) {
+            Some(reason) => (ToastLook::Error, Message::CustomizationTestFailedBecause, Some(reason.into())),
+            None => (ToastLook::Error, Message::CustomizationConnectorFailed, None),
+        },
+    }
+}
+
+/// Toast translation for a manual catalog refresh [`CatalogSummary`].
+pub fn catalog_summary_notice(summary: CatalogSummary) -> ToastNotice {
+    let (look, message, about) = match summary {
+        CatalogSummary::UpToDate => (ToastLook::Success, Message::CustomizationUpToDate, None),
+        CatalogSummary::NotListed(gone) => (ToastLook::Info, Message::CustomizationNotListed, Some(gone)),
+        CatalogSummary::UpdatesFound(newer) => (ToastLook::Info, Message::CustomizationUpdatesFound, Some(newer)),
+    };
+    (look, message, about.map(|count| count.to_string().into()))
+}
+
+/// Toast translation for a settled [`ForeignBatchOutcome`].
+pub fn foreign_outcome_notice(outcome: ForeignBatchOutcome) -> Option<ToastNotice> {
+    match outcome {
+        ForeignBatchOutcome::AllSucceeded { imported } => (imported > 0)
+            .then(|| (ToastLook::Success, Message::CustomizationForeignImported, Some(imported.to_string().into()))),
+        ForeignBatchOutcome::Partial { imported, .. } => {
+            Some((ToastLook::Warning, Message::CustomizationForeignPartial, Some(imported.to_string().into())))
+        }
+        ForeignBatchOutcome::AllFailed { .. } => Some((ToastLook::Error, Message::CustomizationForeignAllFailed, None)),
+    }
 }
 
 /// The status of a package or a connector on the page, for the word the domain has for it.
@@ -328,9 +382,10 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let mut packages: Vec<_> = rows().map(|row| installed(row, known, window)).collect();
     packages.sort_by_cached_key(|package| package.about.name.to_lowercase());
 
-    let shown = window.selected();
-    let shown = rows()
-        .find(|row| shown.is_some_and(|item| row.package.key.id == item.id && row.package.key.scope == item.scope));
+    let shown = window
+        .selected()
+        .and_then(|item| view.package(&item.id, &item.scope))
+        .filter(|row| row.package.key.counts_with(project));
     let mut options = shown.map(|row| row.options.clone()).unwrap_or_default();
     for option in &mut options {
         let draft = window.option_draft(&option.key).map(Redacted::expose_secret);
@@ -341,18 +396,18 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         _ => PartText::default(),
     };
 
-    let is_there = |id: &PackageId| {
-        view.packages.iter().any(|row| row.package.key.id == *id && row.package.key.scope == InstallScope::Global)
-    };
-    let offers = view.catalog.iter().filter(|offer| !is_there(&offer.definition.id)).map(|offer| {
-        let (id, text) = (&offer.definition.id, offer.definition.text(language));
-        Offer {
-            package: id.clone(),
-            about: about(&offer.facts, text.name.clone(), &text.description, |_| true),
-            place: view.shelf.iter().flatten().position(|own| own == id).unwrap_or(usize::MAX),
-            is_busy: window.waits_for(id),
-        }
-    });
+    let offers =
+        view.catalog.iter().filter(|offer| view.package(&offer.definition.id, &InstallScope::Global).is_none()).map(
+            |offer| {
+                let (id, text) = (&offer.definition.id, offer.definition.text(language));
+                Offer {
+                    package: id.clone(),
+                    about: about(&offer.facts, text.name.clone(), &text.description, |_| true),
+                    place: view.shelf.iter().flatten().position(|own| own == id).unwrap_or(usize::MAX),
+                    is_busy: window.waits_for(id),
+                }
+            },
+        );
 
     let say = I18nCatalog::new(*locale);
     let window_notice = window.notice().map(|said| NoticeView {
@@ -457,12 +512,12 @@ fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceL
     }
 }
 
-const fn conflict_message(conflict: &NameConflict) -> Message {
+const fn conflict_message(conflict: ForeignConflictKind) -> Message {
     match conflict {
-        NameConflict::AlreadyInstalled { .. } => Message::CustomizationForeignConflictInstalled,
-        NameConflict::OtherSource { .. } => Message::CustomizationForeignConflictOther,
-        NameConflict::UserAndProject { .. } => Message::CustomizationForeignConflictScope,
-        NameConflict::BuiltinCommand => Message::CustomizationForeignConflictBuiltin,
+        ForeignConflictKind::AlreadyInstalled => Message::CustomizationForeignConflictInstalled,
+        ForeignConflictKind::OtherSource => Message::CustomizationForeignConflictOther,
+        ForeignConflictKind::UserAndProject => Message::CustomizationForeignConflictScope,
+        ForeignConflictKind::BuiltinCommand => Message::CustomizationForeignConflictBuiltin,
     }
 }
 
@@ -486,15 +541,8 @@ const fn foreign_failure_message(failure: ForeignFailure) -> Message {
     }
 }
 
-fn foreign_row(
-    say: &I18nCatalog,
-    known: &Known<'_>,
-    window: &CustomizationWindow,
-    entry: &ForeignEntry,
-    scanned_project: Option<&ProjectId>,
-    missing_env: &[String],
-) -> ForeignRowView {
-    let session = &window.foreign().session;
+fn foreign_row(say: &I18nCatalog, known: &Known<'_>, row: ForeignRowProjection<'_>) -> ForeignRowView {
+    let entry = row.entry;
     let tool = match entry.tool {
         ForeignTool::ClaudeCode => Message::CustomizationForeignClaude,
         ForeignTool::Codex => Message::CustomizationForeignCodex,
@@ -508,42 +556,19 @@ fn foreign_row(
         ForeignKind::Agent => Message::CustomizationForeignKindAgent,
         ForeignKind::Command => Message::CustomizationForeignKindCommand,
     };
-    let (status, disabled_in_source, allowed_tools, unmapped) = match &entry.outcome {
-        EntryOutcome::Unimportable(reason) => {
-            (ForeignRowStatus::Unimportable(unimportable_words(say, reason)), false, Vec::new(), &[][..])
-        }
-        EntryOutcome::Importable(item) => {
-            let status = match entry.existing {
-                ExistingMatch::Unchanged => ForeignRowStatus::Imported,
-                ExistingMatch::Changed { .. } => ForeignRowStatus::Changed,
-                ExistingMatch::New | ExistingMatch::SameIdentity => ForeignRowStatus::New,
-            };
-            (status, item.disabled_in_source, item.allowed_tools(), item.unmapped_fields.as_slice())
-        }
+    let status = match row.state {
+        ForeignRowState::Unimportable(reason) => ForeignRowStatus::Unimportable(unimportable_words(say, reason)),
+        ForeignRowState::Imported => ForeignRowStatus::Imported,
+        ForeignRowState::Changed => ForeignRowStatus::Changed,
+        ForeignRowState::New => ForeignRowStatus::New,
     };
-    let mut notes: Vec<ChoiceLabel> = Vec::new();
-    let mut seen_conflicts: Vec<Message> = Vec::new();
-    for conflict in &entry.conflicts {
-        let message = conflict_message(conflict);
-        if !seen_conflicts.contains(&message) {
-            seen_conflicts.push(message);
-            notes.push(message.into());
-        }
-    }
-    for var in missing_env {
-        notes.push(say.filled(Message::CustomizationForeignMissingEnv, var).into());
-    }
-    for field in unmapped {
-        notes.push(unmapped_words(say, field));
-    }
-    let install_scope = match entry.scope {
-        ForeignScope::User => Some(InstallScope::Global),
-        ForeignScope::Project => scanned_project.cloned().map(|project_id| InstallScope::Project { project_id }),
-    };
+    let mut notes: Vec<ChoiceLabel> = row.conflicts.into_iter().map(|c| conflict_message(c).into()).collect();
+    notes.extend(row.missing_env.iter().map(|var| say.filled(Message::CustomizationForeignMissingEnv, var).into()));
+    notes.extend(row.unmapped_fields.iter().map(|field| unmapped_words(say, field)));
     let live_status = entry
         .identity
         .package_id()
-        .zip(install_scope)
+        .zip(row.install_scope)
         .and_then(|(id, scope)| known.view.state_of(&id, &scope))
         .map(self::status);
     ForeignRowView {
@@ -554,11 +579,11 @@ fn foreign_row(
         kind,
         source_file: entry.source_file.clone(),
         status,
-        selected: session.selected().contains(&entry.identity),
-        disabled_in_source,
-        allowed_tools,
+        selected: row.selected,
+        disabled_in_source: row.disabled_in_source,
+        allowed_tools: row.allowed_tools,
         notes,
-        failure: session.failures().get(&entry.identity).copied().map(foreign_failure_message),
+        failure: row.failure.map(foreign_failure_message),
         live_status,
     }
 }
@@ -573,20 +598,8 @@ const fn foreign_phase(phase: ForeignImportPhase) -> ForeignPhase {
 }
 
 fn foreign_import_view(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> ForeignImportView {
-    let foreign = window.foreign();
-    let session = &foreign.session;
-    let project = foreign.project.as_ref().map(|(id, _)| id);
-    let rows = match session.report() {
-        Some(report) => report
-            .entries
-            .iter()
-            .map(|entry| {
-                let missing = foreign.missing_env.get(&entry.identity).map(Vec::as_slice).unwrap_or(&[]);
-                foreign_row(say, known, window, entry, project, missing)
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+    let session = window.foreign();
+    let rows = session.rows().into_iter().map(|row| foreign_row(say, known, row)).collect();
     ForeignImportView { phase: foreign_phase(session.phase()), rows }
 }
 

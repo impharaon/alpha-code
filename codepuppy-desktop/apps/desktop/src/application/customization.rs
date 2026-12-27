@@ -12,16 +12,16 @@ use std::path::{Path, PathBuf};
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
-use codepuppy_extensions::admission::InstallRefusal;
-use codepuppy_extensions::connector_verdict::Verdict;
-use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
-use codepuppy_extensions::definition::PackageTexts;
-use codepuppy_extensions::foreign::ForeignScope;
+use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, CatalogSummary};
+use codepuppy_extensions::conversion::ConvertedPlugin;
 pub use codepuppy_extensions::foreign_import::ForeignFailure;
-use codepuppy_extensions::foreign_import::{ForeignBatchOutcome, ForeignBatchProgress, ForeignBatchRunner};
+use codepuppy_extensions::foreign_import::{
+    ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession,
+};
 use codepuppy_extensions::supervisor::SupervisorEvent;
+pub use codepuppy_platform::ForeignSourceEnv;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::packages_db::{DesiredState, LedgerScope, PackageKey};
+use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::components::{Toast, ToastLook};
 use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
@@ -34,11 +34,9 @@ use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook,
     InstallEnd, InstallStep, PackageFetch, PackageView, ShownFile,
 };
-pub use super::local_import::ForeignSourceEnv;
-use super::local_import::{WindowForeignImport, classify_foreign_error, read_import, scan_foreign};
+use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
-use crate::bindings::customization::failure_words;
 use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
 
@@ -57,7 +55,7 @@ pub(super) struct ExtensionsScope {
     /// The ledger was opened: what is not in the view is not installed.
     is_read: bool,
     /// How the catalog was asked last what it has.
-    asked: Option<Asked>,
+    asked: CatalogFreshness,
     /// Whether a window showed the page as the host's loop last turned.
     is_open: bool,
     /// Opens the ledger of a staged start, for the host or for an engine that asks first.
@@ -93,16 +91,6 @@ pub(super) struct ExtensionsScope {
     foreign_env: ForeignSourceEnv,
 }
 
-/// When the catalog was asked last, and whether it answered with something that holds.
-#[derive(Clone, Copy)]
-struct Asked {
-    at: MonotonicInstant,
-    is_good: bool,
-}
-
-/// How long an answer of the catalog is good for a window that opens the page.
-const CATALOG_KEPT_NANOS: u64 = 10 * 60 * 1_000_000_000;
-
 /// What a press of a window waits for, as far as the page shows it at its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Awaited {
@@ -135,6 +123,10 @@ impl Said {
     const fn done(message: Message, name: String) -> Said {
         Said { look: ToastLook::Success, message, about: Some(ChoiceLabel::Text(name)) }
     }
+
+    fn of((look, message, about): customization_binding::ToastNotice) -> Said {
+        Said { look, message, about }
+    }
 }
 
 /// An install that is on its way, and what is told of it once it is done.
@@ -161,7 +153,7 @@ pub struct CustomizationWindow {
     /// The path of a file to import the window typed.
     import_input: String,
     /// Discovered Claude Code and Codex setup entries for this window's import dialog.
-    foreign: WindowForeignImport,
+    foreign: ForeignImportSession,
     /// What the window has in the field for the words of an ability of the engine.
     builtin_text: String,
     /// The presses of the window that are not answered yet, by their number.
@@ -270,7 +262,7 @@ impl CustomizationWindow {
         &self.import_input
     }
 
-    pub(crate) const fn foreign(&self) -> &WindowForeignImport {
+    pub(crate) const fn foreign(&self) -> &ForeignImportSession {
         &self.foreign
     }
 
@@ -427,17 +419,13 @@ fn act_and_look<T>(host: &Mutex<ExtensionsHost>, act: impl FnOnce(&mut Extension
         let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
         let found = act(&mut host);
         match host.plan_secret_opens() {
-            Some(plan) => (found, Some(plan)),
+            Some(plan) => (found, plan),
             None => return (found, host.look()),
         }
     };
-    if let Some(plan) = plan {
-        let opened = plan.run();
-        let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-        host.apply_secret_opens(opened);
-        return (found, host.look());
-    }
+    let opened = plan.run();
     let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+    host.apply_secret_opens(opened);
     (found, host.look())
 }
 
@@ -463,7 +451,7 @@ impl ExtensionsScope {
             view: host.view(),
             seen: 0,
             is_read: !is_staged,
-            asked: None,
+            asked: CatalogFreshness::default(),
             is_open: false,
             host: Arc::new(Mutex::new(host)),
             restore: Arc::new(restore),
@@ -542,8 +530,31 @@ impl ExtensionsScope {
 
     /// Whether `item` is a plugin of a project that goes on only once the user agrees to its code.
     fn awaits_code_consent(&self, item: &ItemRef) -> bool {
-        let is_it = |row: &PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
-        self.view.packages.iter().any(|row| is_it(row) && row.awaits_code_consent)
+        self.view.package(&item.id, &item.scope).is_some_and(|row| row.awaits_code_consent)
+    }
+
+    /// Has the engine told with the next turn of the connectors it did not follow everywhere the last time.
+    fn tell_left_connectors(&mut self) {
+        if let Ok(mut held) = self.host.try_lock()
+            && held.turned_again()
+        {
+            self.view.turned = held.view().turned;
+        }
+    }
+
+    /// The skill the page showed as `shown`, as long as it is that one.
+    fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
+        let mut asked = self.view.skills.iter();
+        let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
+        asked.cloned().ok_or(CustomizationError::ConsentChanged.into())
+    }
+
+    /// An install of `item` with what is told of it: one that is there already is updated.
+    fn installing(&self, item: &ItemRef, locale: Locale) -> Installing {
+        let is_there = self.view.state_of(&item.id, &item.scope).is_some();
+        let message = if is_there { Message::CustomizationUpdated } else { Message::CustomizationAdded };
+        let name = customization_binding::package_name(&self.view, &item.id, locale);
+        Installing { id: item.id.clone(), said: Said::done(message, name) }
     }
 
     /// Clears waiting install cards of earlier accounts right away and records the account change
@@ -624,10 +635,10 @@ impl ExtensionsScope {
 
     /// How far the catalog was read.
     const fn catalog_reading(&self) -> Reading {
-        match (&self.view.shelf, self.asked) {
-            (Some(_), _) => Reading::Known,
-            (None, None | Some(Asked { is_good: true, .. })) => Reading::Loading,
-            (None, Some(Asked { is_good: false, .. })) => Reading::Failed,
+        match self.asked.reading(self.view.shelf.is_some()) {
+            CatalogReadingState::Known => Reading::Known,
+            CatalogReadingState::Loading => Reading::Loading,
+            CatalogReadingState::Failed => Reading::Failed,
         }
     }
 
@@ -680,110 +691,225 @@ impl ExtensionsScope {
         })
     }
 
+    /// Fetches the published catalog and offers what it lists once verified.
+    fn refresh_catalog(&self, press: Press, project: Option<ProjectId>) -> Job<Self> {
+        let ask = |host: &mut ExtensionsHost, _: &dyn ClockPort| host.catalog_fetch();
+        self.step(press, ask, move |own, fetch, effects| {
+            let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
+            effects.go_on(press.outside(
+                lane,
+                move || fetch.run(clock.as_ref()),
+                move |own, candidate, effects| {
+                    let accept =
+                        move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.accept_catalog(&candidate, clock);
+                    effects.go_on(own.step(press, accept, move |own, (), _| {
+                        own.catalog_asked(true);
+                        Step::Ends((!press.is_quiet).then(|| found_new(&own.view, project.as_ref())))
+                    }));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
+        })
+    }
+
+    /// Asks the user to sign in with the service of the connector `part`, or of the first that waits
+    /// for it, and records what they connected, for the account that was signed in as they were asked.
+    fn authorize_connector(&self, press: Press, key: PackageKey, part: Option<String>) -> Job<Self> {
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref());
+        self.step(press, ask, move |_, pending, effects| {
+            let sign_in = move || pending.run();
+            effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, granted, effects| {
+                let record = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                    host.record_authorization(granted, clock.now_utc())
+                };
+                effects.go_on(own.step(press, record, |_, (), _| Step::Ends(None)));
+                Step::GoesOn
+            }));
+            Step::GoesOn
+        })
+    }
+
+    /// Has the connector `part`, or all of the package, start and answer, and says what came of it.
+    fn test_connection(
+        &self,
+        press: Press,
+        key: PackageKey,
+        part: Option<String>,
+        project: Option<(WorkspaceId, CanonicalDirectory)>,
+    ) -> Job<Self> {
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| {
+            host.connection_test(&key, part.as_deref(), press.window, project.as_ref())
+        };
+        self.step(press, ask, move |own, test, effects| {
+            let lane = own.outside_lane(LaneName::Cloud);
+            effects.go_on(press.outside(
+                lane,
+                move || Ok(test.run()),
+                move |own, outcome, effects| {
+                    let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
+                    effects.go_on(own.step(press, record, |_, verdict, _| {
+                        Step::Ends(Some(Said::of(customization_binding::verdict_notice(verdict))))
+                    }));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
+        })
+    }
+
+    /// Saves what the window of `press` typed for the options of `item`.
+    fn save_options(
+        &self,
+        press: Press,
+        item: ItemRef,
+        dialog: Option<u64>,
+        typed: BTreeMap<String, Redacted<String>>,
+    ) -> Job<Self> {
+        let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
+        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
+        };
+        self.step(press, save, move |own, saved, _| {
+            if let Some(page) = own.window(press.window).filter(|page| page.selected() == Some(&item)) {
+                page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
+                if page.option_drafts.is_empty() {
+                    page.close(dialog);
+                }
+            }
+            Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
+        })
+        .for_its_account()
+    }
+
+    /// Changes the abilities the engine brings itself.
+    fn change_builtin(&self, press: Press, change: BuiltinChange, asked: Option<(Option<u64>, String)>) -> Job<Self> {
+        let said = match change {
+            BuiltinChange::Defaults => Message::CustomizationBuiltinRestored,
+            _ => Message::CustomizationBuiltinSaved,
+        };
+        let edit = customization_binding::builtin_edit(change);
+        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.edit_builtin(&edit, clock.now_utc());
+        self.step(press, save, move |own, (), _| {
+            if let (Some(page), Some((dialog, typed))) = (own.window(press.window), asked)
+                && page.builtin_text == typed
+            {
+                page.close(dialog);
+            }
+            Step::Ends(Some(Said::new(ToastLook::Success, said)))
+        })
+    }
+
+    /// Reads the file whose path `window` typed and asks there for consent to what it becomes.
+    fn import_file(
+        &self,
+        press: Press,
+        dialog: Option<u64>,
+        typed: String,
+        folder: &str,
+    ) -> Result<Job<Self>, HostError> {
+        let path = Path::new(folder).join(typed.trim());
+        if !path.is_absolute() {
+            return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
+        }
+        let read = move || {
+            let plugin = read_import(&path)?;
+            Ok((imported(&plugin)?, plugin))
+        };
+        Ok(press.outside(self.outside_lane(LaneName::Folder), read, move |own, (installing, plugin), effects| {
+            let open = own.windows().into_iter().collect();
+            effects.go_on(own.install_job(press, installing, move |host| {
+                host.request_import((press.window, press.account), &open, plugin, LedgerScope::Global)
+            }));
+            if let Some(page) = own.window(press.window).filter(|page| page.import_input == typed) {
+                page.import_input.clear();
+                page.close(dialog);
+            }
+            Step::GoesOn
+        }))
+    }
+
     /// Scans Claude Code and Codex locations off the UI thread and updates `window`'s import list.
     fn foreign_scan_job(
         &self,
-        press: Press,
+        window: WindowId,
         project: Option<(ProjectId, CanonicalDirectory)>,
         preserve_selection: bool,
     ) -> Job<Self> {
         let (host, env) = (Arc::clone(&self.host), self.foreign_env.clone());
-        let lane = self.outside_lane(LaneName::Folder);
         let work = move || {
-            let existing = {
-                let held = host.lock().unwrap_or_else(PoisonError::into_inner);
-                held.existing_foreign_entries(project.as_ref().map(|(id, _)| id))
-            };
-            let scanned = scan_foreign(&env, project, existing);
+            let existing = host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .existing_foreign_entries(project.as_ref().map(|(id, _)| id));
+            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing.clone());
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
-                if let Some(page) = own.window(press.window) {
+                if let Some(page) = own.window(window) {
                     if standing.is_current() {
-                        page.foreign.apply_scan(scanned, preserve_selection);
+                        page.foreign.apply_scan(project, scanned, &existing, preserve_selection);
                     } else {
-                        page.foreign.session.cancel_scan();
+                        page.foreign.cancel_scan();
                     }
                 }
                 None
             }) as Settle<Self>
         };
-        Job::on(lane, work)
-            .asked_in(press.window)
+        Job::on(self.outside_lane(LaneName::Folder), work)
+            .asked_in(window)
             .within(&[Scope::Account])
             .the_latest("customization.foreign.scan")
             .if_lost(move |own, _, _| {
-                if let Some(page) = own.window(press.window) {
-                    page.foreign.session.cancel_scan();
+                if let Some(page) = own.window(window) {
+                    page.foreign.cancel_scan();
                 }
             })
     }
 
-    /// Commits one chosen foreign entry per serial `Host` job, persisting its package record,
-    /// sealed secrets, and package-owned tool limits atomically and advancing [`ForeignBatchRunner`].
+    /// Commits one chosen foreign entry per serial `Host` job, handing install decisions to
+    /// `ExtensionsHost::install_foreign` and advancing [`ForeignBatchRunner`].
     fn foreign_import_step(
         &self,
-        press: Press,
+        window: WindowId,
         dialog: Option<u64>,
-        project: Option<(ProjectId, CanonicalDirectory)>,
-        mut runner: ForeignBatchRunner,
+        item: ForeignBatchItem,
+        runner: ForeignBatchRunner,
     ) -> Job<Self> {
         let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
-        let Some(item) = runner.next_item() else {
-            return Job::on(LaneName::Host, move || {
-                Box::new(move |own: &mut Own<'_, Self>, _: Standing, _: &mut Effects| {
-                    if let Some(page) = own.window(press.window) {
-                        page.foreign.session.abort_batch();
-                    }
-                    None
-                }) as Settle<Self>
-            });
-        };
-        let target_scope = match item.scope {
-            ForeignScope::User => Ok(LedgerScope::Global),
-            ForeignScope::Project => match &project {
-                Some((id, path)) => Ok(LedgerScope::Project { project: id.clone(), path: path.clone() }),
-                None => Err(ForeignFailure::ProjectClosed),
-            },
-        };
-        let desired_state = if item.enabled_in_source { DesiredState::Enabled } else { DesiredState::Disabled };
-        let identity = item.identity;
-        let tool_filter = item.tool_filter;
+        let identity = item.identity.clone();
         let work = move || {
-            let (outcome, look) = match (target_scope, item.plugin) {
-                (Ok(ledger_scope), Ok(plugin)) => {
-                    let (installed, look) = act_and_look(&host, |host| {
-                        host.install_foreign(
-                            plugin,
-                            &item.extracted,
-                            ledger_scope,
-                            desired_state,
-                            &tool_filter,
-                            item.content_fingerprint,
-                            clock.now_utc(),
-                        )
-                    });
-                    (installed.map_err(|err| classify_foreign_error(&err)), Some(look))
-                }
-                (Err(reason), _) | (_, Err(reason)) => (Err(reason), None),
-            };
+            let (outcome, look) = act_and_look(&host, |host| host.install_foreign(&item, clock.now_utc()));
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
-                if let Some(look) = look {
-                    own.show(look);
-                }
+                own.show(look);
                 if !standing.is_current() {
-                    if let Some(page) = own.window(press.window) {
-                        page.foreign.session.abort_batch();
+                    if let Some(page) = own.window(window) {
+                        page.foreign.abort_batch();
                     }
                     return None;
                 }
-                let progress = runner.record_step(identity, outcome);
-                own.settle_foreign_progress(press, dialog, project, runner, progress, effects);
+                match runner.record_step(identity, outcome) {
+                    ForeignBatchProgress::Continue { next, runner } => {
+                        effects.go_on(own.foreign_import_step(window, dialog, *next, runner));
+                    }
+                    ForeignBatchProgress::Finished(completion) => {
+                        let page = own.window(window)?;
+                        let settled = page.foreign.finish_batch(completion);
+                        if settled.close_dialog {
+                            page.close(dialog);
+                        }
+                        page.tell(customization_binding::foreign_outcome_notice(settled.outcome).map(Said::of));
+                        if settled.rescan {
+                            let project = page.foreign.project().cloned();
+                            effects.go_on(own.foreign_scan_job(window, project, true));
+                        }
+                    }
+                }
                 None
             }) as Settle<Self>
         };
-        Job::on(LaneName::Host, work).asked_in(press.window).within(&[Scope::Account]).for_its_account().if_lost(
+        Job::on(LaneName::Host, work).asked_in(window).within(&[Scope::Account]).for_its_account().if_lost(
             move |own, _, effects| {
-                if let Some(page) = own.window(press.window) {
-                    page.foreign.session.abort_batch();
+                if let Some(page) = own.window(window) {
+                    page.foreign.abort_batch();
                 }
                 effects.look_again(ExtensionsEffect::LookAgain);
             },
@@ -819,53 +945,6 @@ impl Press {
 }
 
 impl Own<'_, ExtensionsScope> {
-    /// Advances a foreign-import batch to the next entry or settles the dialog and toasts once done.
-    fn settle_foreign_progress(
-        &mut self,
-        press: Press,
-        dialog: Option<u64>,
-        project: Option<(ProjectId, CanonicalDirectory)>,
-        runner: ForeignBatchRunner,
-        progress: ForeignBatchProgress,
-        effects: &mut Effects,
-    ) {
-        match progress {
-            ForeignBatchProgress::Continue => {
-                effects.go_on(self.foreign_import_step(press, dialog, project, runner));
-            }
-            ForeignBatchProgress::Finished(batch_outcome) => {
-                let Some(page) = self.window(press.window) else { return };
-                let (succeeded, failures) = runner.into_settlement();
-                let should_rescan = page.foreign.session.finish_batch(batch_outcome, &succeeded, failures);
-                match batch_outcome {
-                    ForeignBatchOutcome::AllSucceeded { imported } => {
-                        page.close(dialog);
-                        if imported > 0 {
-                            page.tell(Some(Said {
-                                look: ToastLook::Success,
-                                message: Message::CustomizationForeignImported,
-                                about: Some(imported.to_string().into()),
-                            }));
-                        }
-                    }
-                    ForeignBatchOutcome::Partial { imported, .. } => {
-                        page.tell(Some(Said {
-                            look: ToastLook::Warning,
-                            message: Message::CustomizationForeignPartial,
-                            about: Some(imported.to_string().into()),
-                        }));
-                    }
-                    ForeignBatchOutcome::AllFailed { .. } => {
-                        page.tell(Some(Said::new(ToastLook::Error, Message::CustomizationForeignAllFailed)));
-                    }
-                }
-                if should_rescan {
-                    effects.go_on(self.foreign_scan_job(press, project, true));
-                }
-            }
-        }
-    }
-
     /// `window` presses for something that is answered later.
     fn press(&mut self, window: WindowId, account: AccountEpoch) -> Result<Press, HostError> {
         let (scope, _) = self.both(window).ok_or(HostError::UnknownWindow)?;
@@ -893,7 +972,8 @@ impl Own<'_, ExtensionsScope> {
 
     /// The catalog was asked what it has now, and answered with something that holds or not.
     fn catalog_asked(&mut self, is_good: bool) {
-        self.asked = Some(Asked { at: self.clock.monotonic(), is_good });
+        let at = self.clock.monotonic();
+        self.asked.record(at, is_good);
     }
 
     /// Settles one step of `press`: `then` goes on with what it came to, or the window hears how the press
@@ -944,23 +1024,34 @@ impl HostCore {
                         page.clear_said();
                     }
                 }
-                self.extensions.follow_account(epoch, previous.clone(), current.clone());
-                let notify =
-                    self.extensions.view_job(move |host| host.account_changed(epoch, previous, current), |_, ()| None);
-                if self.submit(notify).is_ok() {
-                    self.extensions.account_due = None;
-                }
-                if let Some(window) = self.windows.on_page(Surface::Customization).into_iter().next()
-                    && self.extensions.take_ended_notice()
-                    && let Some(page) = self.own::<ExtensionsScope>().window(window)
-                {
-                    page.tell(Some(Said::new(ToastLook::Warning, Message::AccountChanged)));
-                    self.kernel.redraw();
+                self.extensions.follow_account(epoch, previous, current);
+                self.flush_account_due();
+                if let Some(window) = self.windows.on_page(Surface::Customization).into_iter().next() {
+                    self.tell_ended_notice(window);
                 }
                 self.answer_joined();
             }
         }
         Ok(())
+    }
+
+    fn flush_account_due(&mut self) {
+        if let Some((epoch, previous, current)) = self.extensions.account_due.clone() {
+            let notify =
+                self.extensions.view_job(move |host| host.account_changed(epoch, previous, current), |_, ()| None);
+            if self.submit(notify).is_ok() {
+                self.extensions.account_due = None;
+            }
+        }
+    }
+
+    fn tell_ended_notice(&mut self, window: WindowId) {
+        if self.extensions.take_ended_notice()
+            && let Some(page) = self.own::<ExtensionsScope>().window(window)
+        {
+            page.tell(Some(Said::new(ToastLook::Warning, Message::AccountChanged)));
+            self.kernel.redraw();
+        }
     }
 
     /// Tells the presses that wait for an install another one began how it ended, once it did.
@@ -1088,8 +1179,7 @@ impl HostCore {
     /// Shows the installed package `item` in `window`, on the page that is open if it lists it, or else on the
     /// one that lists them all.
     pub(super) fn open_package(&mut self, window: WindowId, item: ItemRef) {
-        let is_it = |row: &&PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
-        let package = self.extensions.view.packages.iter().find(is_it).map(|row| &row.package);
+        let package = self.extensions.view.package(&item.id, &item.scope).map(|row| &row.package);
         let shown = self.windows.get(&window).map(|state| state.parts.extensions().channel());
         let lists_it = package.zip(shown).is_some_and(|(package, shown)| customization_binding::lists(shown, package));
         self.show_package(window, (!lists_it).then_some(CustomizationChannel::Packages), Some(item));
@@ -1104,7 +1194,7 @@ impl HostCore {
         let snapshot = self.extensions.runtime_snapshot.clone();
         let look = put_ledger(&self.extensions.host, ledger, snapshot, generation, self.kernel.clock.as_ref());
         self.extensions.show(look);
-        self.extensions.asked = None;
+        self.extensions.asked.reset();
     }
 
     /// Opens the ledger once more that could not be read, behind every change that is queued.
@@ -1136,39 +1226,24 @@ impl HostCore {
     /// shows what was published last until the answer is there.
     fn keep_catalog(&mut self) {
         let window = self.windows.on_page(Surface::Customization).into_iter().next();
-        if let Some(window) = window
-            && self.extensions.take_ended_notice()
-            && let Some(page) = self.own::<ExtensionsScope>().window(window)
-        {
-            page.tell(Some(Said::new(ToastLook::Warning, Message::AccountChanged)));
-            self.kernel.redraw();
+        if let Some(window) = window {
+            self.tell_ended_notice(window);
         }
         let was_open = std::mem::replace(&mut self.extensions.is_open, window.is_some());
         let Some(window) = window.filter(|_| self.extensions.is_read) else { return };
         if !was_open && self.extensions.view.key_store_unavailable {
             self.reread_extensions();
         }
-        let now = self.kernel.clock.monotonic();
-        let is_due = match self.extensions.asked {
-            None => true,
-            Some(Asked { at, is_good }) => {
-                !was_open && (!is_good || now.saturating_elapsed_since(at) > CATALOG_KEPT_NANOS)
-            }
-        };
-        if !is_due || self.is_checking() {
+        if !self.extensions.asked.is_due(was_open, self.kernel.clock.monotonic()) || is_checking(&self.windows) {
             return;
         }
         // A lane that is full is asked again with the next turn.
         if let Ok(press) = self.press_in(window) {
             let press = Press { is_quiet: true, ..press };
-            let refresh = self.refresh_catalog(press);
+            let project = self.chat_project(window).map(|(project, ..)| project);
+            let refresh = self.extensions.refresh_catalog(press, project);
             self.begin_press(press, Awaited::Catalog, refresh).ok();
         }
-    }
-
-    /// Whether the catalog is being asked what it has now.
-    fn is_checking(&self) -> bool {
-        self.windows.values().any(|state| state.parts.extensions().is_checking())
     }
 
     /// Takes back what the pages told long enough. Whether there was something.
@@ -1256,13 +1331,7 @@ impl HostCore {
     /// Keeps up with the connectors as the host's loop turns: settles what their packages left behind,
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
-        if let Some((epoch, previous, current)) = self.extensions.account_due.clone() {
-            let notify =
-                self.extensions.view_job(move |host| host.account_changed(epoch, previous, current), |_, ()| None);
-            if self.submit(notify).is_ok() {
-                self.extensions.account_due = None;
-            }
-        }
+        self.flush_account_due();
         let settled = self.go_by_engine() | self.settle_turned_connectors();
         self.show_open_folders();
         self.ask_about_projects();
@@ -1278,7 +1347,7 @@ impl HostCore {
         // An install that was lost on its way ends without a step that says so.
         self.answer_joined();
         self.drop_unseen_consents();
-        self.tell_left_connectors();
+        self.extensions.tell_left_connectors();
         self.tell_opened_files();
         self.reclaim_idle_connectors() | settled
     }
@@ -1363,17 +1432,6 @@ impl HostCore {
         if self.submit(tell).is_ok() {
             self.connectors_changed();
             self.server.connectors_follow();
-        }
-    }
-
-    /// Has the engine told with the next turn of the connectors it did not follow everywhere the last time: one
-    /// that could not be ended still has its tools.
-    fn tell_left_connectors(&mut self) {
-        let host = Arc::clone(&self.extensions.host);
-        if let Ok(mut held) = host.try_lock()
-            && held.turned_again()
-        {
-            self.extensions.view.turned = held.view().turned;
         }
     }
 
@@ -1537,7 +1595,7 @@ impl HostCore {
     fn install(&mut self, press: Press, item: ItemRef) -> Result<(), HostError> {
         let open = self.windows.ids().into_iter().collect();
         let scope = self.ledger_scope(press.window, item.scope.clone())?;
-        let installing = self.installing(&item);
+        let installing = self.extensions.installing(&item, self.kernel.locale);
         let by = (press.window, press.account);
         let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
         self.begin_install(press, installing, begin)
@@ -1552,104 +1610,6 @@ impl HostCore {
         let awaited = Awaited::Package(installing.id.clone());
         let install = self.extensions.install_job(press, installing, begin);
         self.begin_press(press, awaited, install)
-    }
-
-    /// What the package `id` is called: as it is installed, asked for or offered.
-    fn package_name(&self, id: &PackageId) -> String {
-        let (view, language) = (&self.extensions.view, language(self.kernel.locale));
-        if let Some(row) = view.packages.iter().find(|row| row.package.key.id == *id) {
-            return customization_binding::name_of(&row.package, language);
-        }
-        let asked = view.consents.values().map(|asked| &asked.definition);
-        let mut asked = asked.chain(view.requested.iter().map(|asked| &asked.definition));
-        let offered = || view.catalog.iter().map(|offer| &offer.definition).find(|offer| offer.id == *id);
-        let definition = asked.find(|asked| asked.id == *id).map(AsRef::as_ref).or_else(offered);
-        definition.map_or_else(|| id.as_str().to_owned(), |definition| definition.text(language).name.clone())
-    }
-
-    /// An install of `item` with what is told of it: one that is there already is updated.
-    fn installing(&self, item: &ItemRef) -> Installing {
-        let is_there = self.extensions.view.state_of(&item.id, &item.scope).is_some();
-        let message = if is_there { Message::CustomizationUpdated } else { Message::CustomizationAdded };
-        Installing { id: item.id.clone(), said: Said::done(message, self.package_name(&item.id)) }
-    }
-
-    /// Fetches the published catalog and offers what it lists once it verified. Says what is new for what is
-    /// installed in the window of `press`.
-    fn refresh_catalog(&mut self, press: Press) -> Job<ExtensionsScope> {
-        let project = self.chat_project(press.window).map(|(project, ..)| project);
-        let ask = |host: &mut ExtensionsHost, _: &dyn ClockPort| host.catalog_fetch();
-        self.extensions.step(press, ask, move |own, fetch, effects| {
-            let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
-            effects.go_on(press.outside(
-                lane,
-                move || fetch.run(clock.as_ref()),
-                move |own, candidate, effects| {
-                    let accept =
-                        move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.accept_catalog(&candidate, clock);
-                    effects.go_on(own.step(press, accept, move |own, (), _| {
-                        own.catalog_asked(true);
-                        Step::Ends((!press.is_quiet).then(|| found_new(&own.view, project.as_ref())))
-                    }));
-                    Step::GoesOn
-                },
-            ));
-            Step::GoesOn
-        })
-    }
-
-    /// Asks the user to sign in with the service of the connector `part`, or of the first that waits for it, and
-    /// records what they connected, for the account that was signed in as they were asked.
-    fn authorize_connector(&mut self, press: Press, key: PackageKey, part: Option<String>) -> Job<ExtensionsScope> {
-        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref());
-        self.extensions.step(press, ask, move |_, pending, effects| {
-            let sign_in = move || pending.run();
-            effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, granted, effects| {
-                let record = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-                    host.record_authorization(granted, clock.now_utc())
-                };
-                effects.go_on(own.step(press, record, |_, (), _| Step::Ends(None)));
-                Step::GoesOn
-            }));
-            Step::GoesOn
-        })
-    }
-
-    /// Has the connector `part`, or all of the package, start and answer, and says what came of it in the window
-    /// that pressed.
-    fn test_connection(&mut self, press: Press, key: PackageKey, part: Option<String>) -> Job<ExtensionsScope> {
-        let window = press.window;
-        let project = self.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
-        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| {
-            host.connection_test(&key, part.as_deref(), window, project.as_ref())
-        };
-        self.extensions.step(press, ask, move |own, test, effects| {
-            let lane = own.outside_lane(LaneName::Cloud);
-            effects.go_on(press.outside(
-                lane,
-                move || Ok(test.run()),
-                move |own, outcome, effects| {
-                    let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
-                    effects.go_on(own.step(press, record, |_, verdict, _| {
-                        let said = match verdict {
-                            Verdict::Healthy => Said::new(ToastLook::Success, Message::CustomizationConnectorHealthy),
-                            Verdict::NeedsAuth => Said::new(ToastLook::Warning, Message::CustomizationNeedsAuth),
-                            Verdict::Unknown => Said::new(ToastLook::Error, Message::CustomizationCannotTest),
-                            Verdict::Failed(failure) => match failure.and_then(failure_words) {
-                                Some(reason) => Said {
-                                    about: Some(reason.into()),
-                                    ..Said::new(ToastLook::Error, Message::CustomizationTestFailedBecause)
-                                },
-                                None => Said::new(ToastLook::Error, Message::CustomizationConnectorFailed),
-                            },
-                        };
-                        Step::Ends(Some(said))
-                    }));
-                    Step::GoesOn
-                },
-            ));
-            Step::GoesOn
-        })
     }
 
     /// Where a package of `scope` is installed from `window`: a project scope is the project open
@@ -1677,13 +1637,6 @@ impl HostCore {
         Ok(LedgerScope::Project { project, path: directory.clone() })
     }
 
-    /// The options of the entry `window` has selected.
-    fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
-        let selected = self.windows.get(&window)?.parts.extensions().selected()?;
-        let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
-        rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
-    }
-
     /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
     /// from: what is not shown is typed anew.
     pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
@@ -1694,7 +1647,9 @@ impl HostCore {
     /// [`Self::option_text`], whether the window shows the page or not.
     pub(super) fn kept_option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
         let field = option_field(key)?;
-        let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
+        let row = selected_options(&self.extensions.view, &self.windows, window)?
+            .get(field)
+            .filter(|row| row.kind != OptionKind::Switch)?;
         let draft = self.windows.get(&window)?.parts.extensions().option_drafts.get(&row.key);
         let text = match (draft, &row.value) {
             (Some(draft), _) => draft.expose_secret().clone(),
@@ -1706,7 +1661,9 @@ impl HostCore {
 
     /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
     pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
-        let Some(key) = self.selected_options(window).and_then(|rows| Some(rows.get(field)?.key.clone())) else {
+        let Some(key) = selected_options(&self.extensions.view, &self.windows, window)
+            .and_then(|rows| Some(rows.get(field)?.key.clone()))
+        else {
             return;
         };
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
@@ -1714,128 +1671,40 @@ impl HostCore {
         }
     }
 
-    /// Saves what the window of `press` typed for the options of `item`. The fields keep it until the ledger
-    /// has it.
-    fn save_options(&mut self, press: Press, item: ItemRef) -> Result<Job<ExtensionsScope>, HostError> {
-        let window = press.window;
-        let page = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.parts.extensions();
-        let (dialog, typed) = (page.open_one(), page.option_drafts.clone());
-        let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
-        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-            host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
-        };
-        let save = self.extensions.step(press, save, move |own, saved, _| {
-            if let Some(page) = own.window(window).filter(|page| page.selected() == Some(&item)) {
-                // What was typed since is not saved yet.
-                page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
-                if page.option_drafts.is_empty() {
-                    page.close(dialog);
-                }
-            }
-            Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
-        });
-        // A key among them is the account's, and is not stored once that has gone.
-        Ok(save.for_its_account())
-    }
-
-    /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
-    /// has it, and longer when something else was typed there since.
-    fn change_builtin(&mut self, press: Press, change: BuiltinChange) -> Job<ExtensionsScope> {
-        let said = match change {
-            BuiltinChange::Defaults => Message::CustomizationBuiltinRestored,
-            _ => Message::CustomizationBuiltinSaved,
-        };
-        let edit = customization_binding::builtin_edit(change);
-        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.edit_builtin(&edit, clock.now_utc());
-        let page = self.windows.get(&press.window).map(|state| state.parts.extensions());
-        let asked = page.map(|page| (page.open_one(), page.builtin_text.clone()));
-        self.extensions.step(press, save, move |own, (), _| {
-            if let (Some(page), Some((dialog, typed))) = (own.window(press.window), asked)
-                && page.builtin_text == typed
-            {
-                page.close(dialog);
-            }
-            Step::Ends(Some(Said::new(ToastLook::Success, said)))
-        })
-    }
-
-    /// Reads the file whose path the window of `press` typed and asks there for consent to what it becomes,
-    /// for all projects. The path stays in its field until the file was read.
-    fn import_file(&mut self, press: Press) -> Result<Job<ExtensionsScope>, HostError> {
-        let window = press.window;
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = state.parts.extensions();
-        let (dialog, typed) = (page.open_one(), page.import_input.clone());
-        let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
-        let path = Path::new(folder).join(typed.trim());
-        if !path.is_absolute() {
-            return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
-        }
-        let read = move || {
-            let plugin = read_import(&path)?;
-            Ok((imported(&plugin)?, plugin))
-        };
-        let lane = self.extensions.outside_lane(LaneName::Folder);
-        Ok(press.outside(lane, read, move |own, (installing, plugin), effects| {
-            let open = own.windows().into_iter().collect();
-            effects.go_on(own.install_job(press, installing, move |host| {
-                host.request_import((window, press.account), &open, plugin, LedgerScope::Global)
-            }));
-            if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
-                page.import_input.clear();
-                page.close(dialog);
-            }
-            Step::GoesOn
-        }))
-    }
-
     /// Starts an off-frame scan of Claude Code and Codex locations for `window`.
     fn start_foreign_scan(&mut self, window: WindowId, preserve_selection: bool) -> Result<(), HostError> {
         let project = self.chat_project(window).map(|(project, _, directory)| (project, directory));
-        let press = self.press_in(window)?;
-        let should_scan =
-            self.own::<ExtensionsScope>().window(window).is_some_and(|page| page.foreign.session.begin_scan());
-        if !should_scan {
+        if !self.own::<ExtensionsScope>().window(window).is_some_and(|page| page.foreign.begin_scan()) {
             return Ok(());
         }
-        let job = self.extensions.foreign_scan_job(press, project, preserve_selection);
-        if let Err(error) = self.submit(job) {
-            if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-                page.foreign.session.cancel_scan();
-            }
-            self.windows.redraw(window);
-            return Err(error.into());
+        let job = self.extensions.foreign_scan_job(window, project, preserve_selection);
+        let result = self.submit(job).map_err(HostError::from);
+        if result.is_err()
+            && let Some(page) = self.own::<ExtensionsScope>().window(window)
+        {
+            page.foreign.cancel_scan();
         }
         self.windows.redraw(window);
-        Ok(())
+        result
     }
 
     /// Takes over all entries currently selected in `window`'s foreign import list.
     fn start_foreign_import(&mut self, window: WindowId) -> Result<(), HostError> {
-        let press = self.press_in(window)?;
-        let (dialog, project, runner) = {
+        let (dialog, batch) = {
             let mut own = self.own::<ExtensionsScope>();
             let Some(page) = own.window(window) else { return Err(HostError::UnknownWindow) };
-            (page.open_one(), page.foreign.project.clone(), page.foreign.session.take_batch())
+            (page.open_one(), page.foreign.take_batch())
         };
-        let Some(runner) = runner else { return Ok(()) };
-        let job = self.extensions.foreign_import_step(press, dialog, project, runner);
-        if let Err(error) = self.submit(job) {
-            if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-                page.foreign.session.abort_batch();
-            }
-            self.windows.redraw(window);
-            return Err(error.into());
+        let Some((first, runner)) = batch else { return Ok(()) };
+        let job = self.extensions.foreign_import_step(window, dialog, first, runner);
+        let result = self.submit(job).map_err(HostError::from);
+        if result.is_err()
+            && let Some(page) = self.own::<ExtensionsScope>().window(window)
+        {
+            page.foreign.abort_batch();
         }
         self.windows.redraw(window);
-        Ok(())
-    }
-
-    /// The skill the page showed as `shown`, as long as it is that one.
-    fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
-        let mut asked = self.extensions.view.skills.iter();
-        let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
-        asked.cloned().ok_or(CustomizationError::ConsentChanged.into())
+        result
     }
 
     pub(super) fn customization_props(
@@ -1850,7 +1719,7 @@ impl HostCore {
             project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
             asked: self.extensions.view.consents.get(&window),
             is_signed_in: self.account.signed_in().is_some(),
-            is_checking: self.is_checking(),
+            is_checking: is_checking(&self.windows),
             locale: self.kernel.locale,
         };
         let mut props = customization_binding::props(&facts, state.parts.extensions());
@@ -1859,27 +1728,33 @@ impl HostCore {
     }
 }
 
+fn is_checking(windows: &WindowManager) -> bool {
+    windows.values().any(|state| state.parts.extensions().is_checking())
+}
+
+fn selected_options<'a>(
+    view: &'a ExtensionsView,
+    windows: &WindowManager,
+    window: WindowId,
+) -> Option<&'a [OptionRow]> {
+    let selected = windows.get(&window)?.parts.extensions().selected()?;
+    view.package(&selected.id, &selected.scope).map(|row| row.options.as_slice())
+}
+
 /// What the catalog has that is new for the packages installed for every project and for `project`.
 fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
     let is_here = |row: &&PackageView| row.package.key.counts_with(project);
     let count =
         |is_one: fn(&PackageView) -> bool| view.packages.iter().filter(is_here).filter(|row| is_one(row)).count();
-    let (newer, gone) = (count(|row| row.update.is_some()), count(|row| row.is_withdrawn));
-    let (look, message, about) = match (newer, gone) {
-        (0, 0) => (ToastLook::Success, Message::CustomizationUpToDate, None),
-        (0, gone) => (ToastLook::Info, Message::CustomizationNotListed, Some(gone)),
-        (newer, _) => (ToastLook::Info, Message::CustomizationUpdatesFound, Some(newer)),
-    };
-    Said { look, message, about: about.map(|count| count.to_string().into()) }
+    let summary = CatalogSummary::of(count(|row| row.update.is_some()), count(|row| row.is_withdrawn));
+    Said::of(customization_binding::catalog_summary_notice(summary))
 }
 
 /// The install of a converted plugin, which is called what its author calls it.
 fn imported(plugin: &ConvertedPlugin) -> Result<Installing, CustomizationError> {
-    let id = plugin.definition.get("id").and_then(|id| id.as_str()).unwrap_or_default();
-    let unreadable = CustomizationError::Import(ConversionRefusal::Definition(InstallRefusal::Unreadable("id")));
-    let name = PackageTexts::of(&plugin.definition).map(|texts| texts.text("").name.clone());
-    let said = Said::done(Message::CustomizationAdded, name.unwrap_or_else(|| id.to_owned()));
-    Ok(Installing { id: PackageId::new(id).map_err(|_| unreadable)?, said })
+    let id = plugin.package_id().map_err(CustomizationError::Import)?;
+    let said = Said::done(Message::CustomizationAdded, plugin.display_name("", &id));
+    Ok(Installing { id, said })
 }
 
 impl DesktopHost {
@@ -1956,14 +1831,15 @@ impl DesktopHost {
                 core.start_foreign_scan(window, true)?;
             }
             CustomizationAction::ToggleForeign(index) => {
-                page.foreign.session.toggle(index);
+                page.foreign.toggle(index);
             }
             CustomizationAction::ImportForeign => {
                 core.start_foreign_import(window)?;
             }
             CustomizationAction::ChangeBuiltin(change) => {
+                let asked = Some((page.open_one(), page.builtin_text.clone()));
                 let press = core.press_in(window)?;
-                let change = core.change_builtin(press, change);
+                let change = core.extensions.change_builtin(press, change, asked);
                 core.begin_press(press, Awaited::Other, change)?;
             }
             CustomizationAction::OpenOptions(item) => {
@@ -1984,13 +1860,21 @@ impl DesktopHost {
                 page.option_drafts.insert(key, Redacted::new(on.to_string()));
             }
             CustomizationAction::SaveOptions(item) => {
+                let (dialog, typed) = (page.open_one(), page.option_drafts.clone());
                 let press = core.press_in(window)?;
-                let save = core.save_options(press, item)?;
+                let save = core.extensions.save_options(press, item, dialog, typed);
                 core.begin_press(press, Awaited::Other, save)?;
             }
             CustomizationAction::Import => {
+                let (dialog, typed) = (page.open_one(), page.import_input.clone());
+                let folder = core
+                    .windows
+                    .get(&window)
+                    .and_then(|s| s.chat.as_ref())
+                    .map_or("", |c| c.directory.as_str())
+                    .to_owned();
                 let press = core.press_in(window)?;
-                let read = core.import_file(press)?;
+                let read = core.extensions.import_file(press, dialog, typed, &folder)?;
                 core.begin_press(press, Awaited::Other, read)?;
             }
             CustomizationAction::ToggleEnabled { item, enabled: true }
@@ -2010,7 +1894,8 @@ impl DesktopHost {
             }
             CustomizationAction::Uninstall(item) => {
                 let key = key(item.clone());
-                let said = Said::done(Message::CustomizationRemoved, core.package_name(&item.id));
+                let name = customization_binding::package_name(&core.extensions.view, &item.id, core.kernel.locale);
+                let said = Said::done(Message::CustomizationRemoved, name);
                 core.extensions_job(window, Some((item, said)), move |host, now| host.uninstall(&key, now))?;
             }
             CustomizationAction::GrantProjectTrust(project) => {
@@ -2022,8 +1907,9 @@ impl DesktopHost {
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
             }
             CustomizationAction::RefreshCatalog => {
+                let project = core.chat_project(window).map(|(project, ..)| project);
                 let press = core.press_in(window)?;
-                let refresh = core.refresh_catalog(press);
+                let refresh = core.extensions.refresh_catalog(press, project);
                 core.begin_press(press, Awaited::Catalog, refresh)?;
             }
             CustomizationAction::Install(item) => {
@@ -2042,7 +1928,7 @@ impl DesktopHost {
             }
             CustomizationAction::AllowConsent(item) => {
                 // What the window shows is what is agreed to, and nothing that took its place since.
-                let installing = core.installing(&item);
+                let installing = core.extensions.installing(&item, core.kernel.locale);
                 let shown = core.extensions.view.consents.get(&window).filter(|asked| asked.key == key(item));
                 let digest = shown.map(|asked| asked.definition.digest);
                 let digest = digest.ok_or(CustomizationError::ConsentChanged)?;
@@ -2060,7 +1946,8 @@ impl DesktopHost {
                 let scope = core.requested_scope(&request)?;
                 let asked = core.extensions.view.requested.iter().find(|asked| asked.request == request);
                 let id = asked.ok_or(CustomizationError::RequestGone)?.definition.id.clone();
-                let installing = core.installing(&ItemRef { id, scope: scope.install_scope() });
+                let installing =
+                    core.extensions.installing(&ItemRef { id, scope: scope.install_scope() }, core.kernel.locale);
                 let press = core.press_in(window)?;
                 let begin = move |host: &mut ExtensionsHost| host.confirm_request(&request, scope, press.account);
                 core.begin_install(press, installing, begin)?;
@@ -2072,11 +1959,11 @@ impl DesktopHost {
                 })?;
             }
             CustomizationAction::AllowSkill(shown) => {
-                let asked = core.asked_skill(&shown)?;
+                let asked = core.extensions.asked_skill(&shown)?;
                 core.extensions_job(window, None, move |host, now| host.allow_skill(&asked, now))?;
             }
             CustomizationAction::PutOffSkill(shown) => {
-                let asked = core.asked_skill(&shown)?;
+                let asked = core.extensions.asked_skill(&shown)?;
                 core.extensions_job(window, None, move |host, _| {
                     host.put_off_skill(&asked);
                     Ok(())
@@ -2084,12 +1971,13 @@ impl DesktopHost {
             }
             CustomizationAction::AuthorizeConnector { item, part } => {
                 let press = core.press_in(window)?;
-                let sign_in = core.authorize_connector(press, key(item), part);
+                let sign_in = core.extensions.authorize_connector(press, key(item), part);
                 core.begin_press(press, Awaited::Other, sign_in)?;
             }
             CustomizationAction::TestConnection { item, part } => {
+                let project = core.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
                 let press = core.press_in(window)?;
-                let test = core.test_connection(press, key(item), part);
+                let test = core.extensions.test_connection(press, key(item), part, project);
                 core.begin_press(press, Awaited::Other, test)?;
             }
             CustomizationAction::Task(_) => {}
@@ -2122,7 +2010,7 @@ impl DesktopHost {
             host.take_up_kept_catalog();
         };
         let connect = core.extensions.view_job(connect, |own, ()| {
-            own.asked = None;
+            own.asked.reset();
             None
         });
         core.submit(connect)?;
@@ -2246,6 +2134,7 @@ mod tests {
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
     };
     use codepuppy_extensions::connector_failure::ConnectorFailure;
+    use codepuppy_extensions::connector_verdict::Verdict;
     use codepuppy_extensions::conversion::local::{LocalFile, convert};
     use codepuppy_extensions::conversion::verify_files;
     use codepuppy_extensions::definition::PackageDefinition;

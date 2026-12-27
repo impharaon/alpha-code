@@ -130,7 +130,7 @@ impl PendingApproval {
             fence: self.fence.clone(),
             directory_write: self.facts.target_identity.is_some(),
             origin: self.origin.clone(),
-            asker: self.asker,
+            always: ApprovalChoice::always_for(&self.facts.action),
         }
     }
 }
@@ -145,7 +145,8 @@ pub struct PresentedApproval {
     pub fence: EpochFence,
     pub directory_write: bool,
     pub origin: Option<ApprovalOrigin>,
-    pub asker: ApprovalAsker,
+    /// What "always" is on it where that belongs to no project.
+    pub always: Option<ApprovalChoice>,
 }
 
 /// The policy partition a remembered decision is saved in.

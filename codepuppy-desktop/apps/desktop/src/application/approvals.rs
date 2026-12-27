@@ -115,16 +115,6 @@ impl ApprovalsView {
             || chats.place_of_chat(root).is_some_and(|(folder, _)| folder == &chat.directory)
     }
 
-    /// What `target` asks for, while its request waits.
-    pub(super) fn action_of(&self, target: &PresentedApproval) -> Option<&ApprovalAction> {
-        self.pending.iter().find(|pending| pending.request == target.request).map(|pending| &pending.facts.action)
-    }
-
-    /// Whether `target` asks to use the computer.
-    pub(super) fn asks_for_computer(&self, target: &PresentedApproval) -> bool {
-        matches!(self.action_of(target), Some(ApprovalAction::ComputerUse { .. }))
-    }
-
     /// What the chat `session` or a subagent of it waits for the user for, whether or not a window shows the card.
     /// `chats` know what is asked there.
     pub(super) fn waits_for(&self, session: &SessionId, chats: &SessionSnapshot) -> Option<WaitsFor> {
@@ -1103,15 +1093,13 @@ impl DesktopHost {
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
-            ApprovalAnswer::AllowAlways => {
-                match core.approvals.view.action_of(&target).and_then(ApprovalChoice::always_for) {
-                    Some(choice) => choice,
-                    None => {
-                        let (project, workspace) = core.remembered_in(window, &target)?;
-                        ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
-                    }
+            ApprovalAnswer::AllowAlways => match target.always.clone() {
+                Some(choice) => choice,
+                None => {
+                    let (project, workspace) = core.remembered_in(window, &target)?;
+                    ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
                 }
-            }
+            },
         };
         core.mark(StartupMilestone::InputReady);
         core.submit_decision(Some(window), target, choice)
@@ -1123,7 +1111,7 @@ impl DesktopHost {
     pub fn allow_computer_use_session(&self, window: WindowId) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
         let target = core.presented_card(window)?;
-        if !core.approvals.view.asks_for_computer(&target) {
+        if target.always != Some(ApprovalChoice::Session) {
             return Err(ApprovalError::Unknown.into());
         }
         core.submit_decision(Some(window), target, ApprovalChoice::Session)

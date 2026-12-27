@@ -1937,8 +1937,12 @@ impl SessionService {
         let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
         let tier = self.snapshot.tier(&key);
         let is_chosen = tier.is_some_and(|want| self.snapshot.needs_tier_switch(&key, want));
+        let kept = MessageId::new(item.as_str()).ok().and_then(|id| self.snapshot.outgoing.get(&id));
+        if kept.is_some_and(OutgoingRecord::is_given_up) {
+            return Err(DomainError::Dock(crate::DockRefusal::UnknownItem));
+        }
+        let is_kept = kept.is_some();
         let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-        let is_kept = MessageId::new(item.as_str()).is_ok_and(|id| self.snapshot.outgoing.contains_key(&id));
         let (asked_in, of, chosen) = (key.clone(), session.clone(), tier.filter(|_| is_chosen));
         let request = SendNow { key, session: of, directory, item: item.clone(), tier, is_chosen, is_kept };
         let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? else {

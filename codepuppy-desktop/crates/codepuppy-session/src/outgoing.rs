@@ -499,6 +499,12 @@ impl OutgoingRecord {
             && !self.from_restart
     }
 
+    /// Whether it is none of the user's messages any more: they deleted it, or a later one says what it did. An engine
+    /// that has it still is only told to let go of it, and nothing that is pressed on it changes that.
+    pub(crate) fn is_given_up(&self) -> bool {
+        self.wish == OutgoingWish::Drop || self.is_replaced
+    }
+
     fn is_of_the_chat_of(&self, other: &Self) -> bool {
         match (&self.submission.session_id, &other.submission.session_id) {
             (Some(chat), Some(other)) => chat == other,
@@ -978,6 +984,9 @@ impl SessionService {
         let mut made_of = Vec::new();
         {
             let Some(record) = self.snapshot.outgoing.get_mut(id) else { return false };
+            if record.is_given_up() {
+                return true;
+            }
             record.wish = wish;
             record.retry_at_ms = None;
             record.disk_dirty = true;
@@ -1001,9 +1010,7 @@ impl SessionService {
         // An engine may have it as the message it was before the user sent it again: that is taken back with it, and no more
         // once it is to go out after all.
         let is_taken_back = |wish| matches!(wish, OutgoingWish::Drop | OutgoingWish::BackToDraft);
-        let is_meant = |rec: &OutgoingRecord| {
-            rec.wish != wish && !rec.is_replaced && (is_taken_back(wish) || is_taken_back(rec.wish))
-        };
+        let is_meant = |rec: &OutgoingRecord| rec.wish != wish && (is_taken_back(wish) || is_taken_back(rec.wish));
         made_of.retain(|earlier| self.snapshot.outgoing.get(earlier).is_some_and(is_meant));
         for earlier in made_of {
             self.has_wish(&earlier, wish);
@@ -1043,9 +1050,7 @@ impl SessionService {
     /// The user wants the message `item` sent now, in `tier` when the chat may be in another one.
     pub(crate) fn wants_now(&mut self, item: &InboxItemId, tier: Option<PermissionTier>) {
         let Ok(id) = MessageId::new(item.as_str()) else { return };
-        // What it says went out as a later one.
-        let is_replaced = self.snapshot.outgoing.get(&id).is_some_and(|rec| rec.is_replaced);
-        if is_replaced || !self.set_outgoing_wish(&id, OutgoingWish::Now) {
+        if !self.set_outgoing_wish(&id, OutgoingWish::Now) {
             return;
         }
         if let Some((rec, tier)) = self.snapshot.outgoing.get_mut(&id).zip(tier) {

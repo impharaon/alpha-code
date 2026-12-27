@@ -710,6 +710,14 @@ impl World {
     fn wants(&mut self, wish: OutgoingWish, fx: &Fixture) {
         let (key, message) = (fx.key_for(self.open_window), self.now(fx));
         let (id, item) = (fx.id(message), fx.messages[usize::from(message) - 1].1.id.clone());
+        if self.record().is_some_and(|rec| rec.wish == OutgoingWish::Drop) {
+            // It is gone for the user: whatever is pressed on what was its row reaches nobody.
+            let (directory, before) = (fx.directory.clone(), self.sessions.snapshot().outgoing.clone());
+            self.sessions.apply(Command::SendNow { key, directory, item }).unwrap_err();
+            self.sessions.set_outgoing_wish(id, wish);
+            assert_eq!((self.sessions.take_effects(), &self.sessions.snapshot().outgoing), (Vec::new(), &before));
+            return;
+        }
         match wish {
             OutgoingWish::Drop => assert_eq!(self.sessions.delete_waiting(&key, &item), Ok(None)),
             OutgoingWish::Now if self.queued(fx) == message => {
@@ -1784,25 +1792,6 @@ fn along<'a>(world: World, way: impl Iterator<Item = &'a Event>, fx: &Fixture, c
     })
 }
 
-#[test]
-fn a_message_that_was_changed_is_carried_out_once_where_the_first_arrived_unheard() {
-    walks("arrived unheard", 45_000, |fx, cache| arrived_unheard(fx, cache, &[Event::TakenIn]));
-}
-
-#[test]
-fn a_message_that_was_changed_is_carried_out_once_where_the_first_outlived_its_engine() {
-    let is_there = [Event::TakenIn, Event::EngineLost { keeps_queue: true }];
-    walks("outlived its engine", 45_000, |fx, cache| arrived_unheard(fx, cache, &is_there));
-}
-
-#[test]
-fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays() {
-    let fx = Fixture::new();
-    let seen = walk(&fx, |_| Pair::initial(&fx));
-    eprintln!("[outgoing_model] states and depth of two: {seen:?}");
-    assert!(seen.is_ok(), "{seen:?}");
-}
-
 /// In the run after, the engine that outlived the one before has the message. A folder is taken back, so that engine ends
 /// and the message is here again: it goes out once the user sends it, and not because "now" was pressed in the run before.
 #[test]
@@ -1824,4 +1813,23 @@ fn a_message_found_in_another_run_does_not_go_on_by_itself_when_its_engine_ends(
     let world = along(world, way.iter(), &fx, &mut cache);
     let next = world.follows(&fx, &mut cache).map(|next| next.len()).err();
     assert_eq!((next, world.record().map(OutgoingRecord::waits_for_user)), (None, Some(true)));
+}
+
+#[test]
+fn a_message_that_was_changed_is_carried_out_once_where_the_first_arrived_unheard() {
+    walks("arrived unheard", 45_000, |fx, cache| arrived_unheard(fx, cache, &[Event::TakenIn]));
+}
+
+#[test]
+fn a_message_that_was_changed_is_carried_out_once_where_the_first_outlived_its_engine() {
+    let is_there = [Event::TakenIn, Event::EngineLost { keeps_queue: true }];
+    walks("outlived its engine", 45_000, |fx, cache| arrived_unheard(fx, cache, &is_there));
+}
+
+#[test]
+fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays() {
+    let fx = Fixture::new();
+    let seen = walk(&fx, |_| Pair::initial(&fx));
+    eprintln!("[outgoing_model] states and depth of two: {seen:?}");
+    assert!(seen.is_ok(), "{seen:?}");
 }

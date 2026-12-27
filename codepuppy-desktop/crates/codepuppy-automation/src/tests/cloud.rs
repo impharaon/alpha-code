@@ -279,7 +279,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     else {
         panic!("expected Open");
     };
-    assert_eq!(service.pending_cloud_schedules().len(), 1);
+    assert_eq!(AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules().len(), 1);
     let OpenCloudWishAction::CreateSchedule { on, purpose, .. } = open.action else {
         panic!("expected CreateSchedule")
     };
@@ -296,7 +296,11 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         &harness.ctx(),
     );
     assert!(res.is_ok() && orphan.is_none());
-    assert_eq!(service.pending_cloud_schedules().len(), 1, "Unclear reply keeps pending entry on disk");
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules().len(),
+        1,
+        "Unclear reply keeps pending entry on disk"
+    );
 
     let (res, _) = service.settle_cloud_wish(
         CloudWishAnswer::Created {
@@ -308,7 +312,12 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         true,
         &harness.ctx(),
     );
-    assert!(res.is_ok() && service.pending_cloud_schedules().is_empty(), "definite refusal clears pending entry");
+    assert!(res.is_ok());
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules(),
+        &[],
+        "definite refusal clears pending entry on disk"
+    );
 
     // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
     service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap();
@@ -323,7 +332,10 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         &harness.ctx(),
     );
     assert!(res.unwrap().stale_epoch && orphan.is_none() && service.task(&id).is_none());
-    assert_eq!(service.pending_cloud_schedules()[0].schedule, Some(CloudScheduleId::new("sch_9").unwrap()));
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules()[0].schedule,
+        Some(CloudScheduleId::new("sch_9").unwrap())
+    );
 
     // 3. Made arriving under current epoch when storage fails returns CreatedOrphan for immediate teardown.
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));

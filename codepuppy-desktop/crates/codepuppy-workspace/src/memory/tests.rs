@@ -448,24 +448,25 @@ fn worker_state_orders_jobs_keeps_newest_sync_and_backs_off_failed_refresh() {
 
     let s1 = state.next_job_seq();
     let s2 = state.next_job_seq();
-    let j1 = MemoryJobRecord {
-        purpose: 1,
-        scope: MemoryScope::UserPrivate,
-        request: MemoryRequest::Edit { expected: RevisionToken::of_bytes(b"r1"), text: String::from("- [x] one") },
-    };
-    state.note_job_refused(MemoryDoneRecord::failed(s1, j1, "queue_full"));
-    state.note_refresh_refused(5, "queue_full");
-    let done2 = MemoryDoneRecord {
+    let j2 = MemoryJobRecord {
         purpose: 2,
-        seq: s2,
         scope: MemoryScope::UserPrivate,
-        saved_text: None,
+        request: MemoryRequest::Edit { expected: RevisionToken::of_bytes(b"r2"), text: String::from("- [x] two") },
+    };
+    // Refuse seq 2 locally BEFORE seq 1 finishes on the worker so unsorted output would be [2, 1].
+    state.note_job_refused(MemoryDoneRecord::failed(s2, j2, "queue_full"));
+    state.note_refresh_refused(5, "queue_full");
+    let done1 = MemoryDoneRecord {
+        purpose: 1,
+        seq: s1,
+        scope: MemoryScope::UserPrivate,
+        saved_text: Some(String::from("- [x] one")),
         result: Err("conflict"),
     };
     let settled =
-        state.settle([SettledMemoryItem::Job { done: done2, sync: Some(MemorySyncRecord { seq: 4, result: Ok(()) }) }]);
+        state.settle([SettledMemoryItem::Job { done: done1, sync: Some(MemorySyncRecord { seq: 4, result: Ok(()) }) }]);
     assert_eq!(settled.jobs.iter().map(|j| j.seq).collect::<Vec<_>>(), [1, 2]);
-    assert_eq!(settled.jobs[0].saved_text.as_deref(), Some("- [x] one"));
+    assert_eq!(settled.jobs[1].saved_text.as_deref(), Some("- [x] two"));
     assert_eq!(
         settled.context_sync,
         Some(MemorySyncRecord { seq: 5, result: Err("queue_full") }),
@@ -489,6 +490,17 @@ fn apply_dispatches_read_edit_confirm_and_dismiss_under_revisions() {
         (saved.as_deref(), edited.unwrap().text.as_str()),
         (Some("- prefer pure state"), "- prefer pure state\n")
     );
+
+    let proposed2 = memory.propose(&scope, "discard me").unwrap().projection;
+    let dismiss_id = proposed2.candidates[0].id.clone();
+    let (saved_dismiss, dismissed) =
+        memory.apply(&scope, MemoryRequest::Dismiss { expected: proposed2.revision, id: dismiss_id });
+    let dismissed = dismissed.unwrap();
+    assert_eq!(
+        (saved_dismiss, dismissed.candidates.len(), dismissed.text.as_str()),
+        (None, 0, "- prefer pure state\n")
+    );
+
     let (_, read_now) = memory.apply(&scope, MemoryRequest::Read);
     assert_eq!(read_now.unwrap().text, "- prefer pure state\n");
 }

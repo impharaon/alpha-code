@@ -866,15 +866,10 @@ impl AutomationService {
         let mut abandoned = BTreeSet::new();
         let mut follow_now = Vec::new();
         for job in self.awaited_cloud_jobs() {
-            match tracked {
-                None => follow_now.push(job.clone()),
-                Some(known) => {
-                    if !known.iter().any(|(k, _)| k == job) {
-                        abandoned.insert(job.clone());
-                    } else if known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in) {
-                        follow_now.push(job.clone());
-                    }
-                }
+            if tracked.is_some_and(|known| !known.iter().any(|(k, _)| k == job)) {
+                abandoned.insert(job.clone());
+            } else if Self::is_cloud_job_followed(tracked, job, signed_in) {
+                follow_now.push(job.clone());
             }
         }
         (abandoned, follow_now)

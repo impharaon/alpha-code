@@ -789,4 +789,17 @@ mod tests {
             assert!(ScheduleSpec::cron(&every(minutes).unwrap()).is_ok());
         }
     }
+
+    #[test]
+    fn abandoned_questions_excludes_waited_and_already_ending() {
+        use codepuppy_contracts::entities::{AutomationRunId, MessageId, SessionId};
+
+        let staged = |n: u8| StagedPromptRef {
+            run_id: AutomationRunId::new(format!("run_q{n}")).unwrap(),
+            session_id: SessionId::new(format!("ses_q{n}")).unwrap(),
+            message_id: MessageId::new(format!("msg_q{n}")).unwrap(),
+        };
+        let (q1, q2, q3) = (staged(1), staged(2), staged(3));
+        assert_eq!(abandoned_questions(&[q1.clone(), q2.clone(), q3.clone()], &[q1], &[q2]), vec![q3]);
+    }
 }

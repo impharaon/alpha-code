@@ -19,7 +19,9 @@ use std::sync::{Condvar, Weak};
 use std::time::{Duration, Instant};
 
 use codepuppy_automation::{CloudJobState, LinkedCloudJob};
-use codepuppy_cloud::{CloudStoragePorts, CutClip, SourceRange, VideoFailure, VideoStanding, VideoState};
+use codepuppy_cloud::{
+    CloudStoragePorts, CutClip, EngineCall, JobNews, SourceRange, VideoFailure, VideoStanding, VideoState,
+};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
@@ -34,7 +36,7 @@ use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin}
 use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
-use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
+use super::cloud::{EngineCloudCall, EngineVideoAnswer};
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
 use super::*;
@@ -566,11 +568,6 @@ impl SidecarAnswers {
                 HostReply::PackageSource(self.extensions(admitted, |host| host.package_source())?)
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
-            SidecarInbound::CloudCall(_) => return None,
-            SidecarInbound::CloudCallCancelled { request } => {
-                self.cancel_cloud_call(engine.generation, *request);
-                return None;
-            }
             SidecarInbound::HubInstall(request) => {
                 HostReply::HubInstall(admitted.answering(|| self.delegated.install(engine, request))?)
             }
@@ -580,6 +577,8 @@ impl SidecarAnswers {
             SidecarInbound::VideoUnderstand(request) => {
                 HostReply::VideoUnderstand(admitted.answering(|| self.delegated.video(engine, request))?)
             }
+            // Taken before this: the one by `answer_admitted_pipe`, the other also while the data root is cleared.
+            SidecarInbound::CloudCall(_) | SidecarInbound::CloudCallCancelled { .. } => return None,
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
             | SidecarInbound::Document(_)
@@ -649,18 +648,18 @@ impl SidecarAnswers {
 
     /// Stops waiting on retries and look-ups for one in-flight cloud call identified by `(generation, request_id)`.
     pub fn cancel_cloud_call(&self, generation: EngineGeneration, request_id: u64) {
-        self.cloud.cancel_call(generation, request_id);
+        self.cloud.calls().stop(call_of(generation, request_id));
     }
 
     /// Stops waiting on retries and look-ups for every in-flight cloud call of `generation`.
     pub fn cancel_engine_cloud_calls(&self, generation: EngineGeneration) {
-        self.cloud.cancel_engine(generation);
+        self.cloud.calls().engine_ended(generation);
     }
 
     /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
     /// them is to blame.
     pub fn engine_let_go(&self, generation: EngineGeneration) {
-        self.cloud.cancel_engine(generation);
+        self.cloud.calls().engine_ended(generation);
         // A clear takes what is recorded about it along.
         if let Some(admitted) = self.admit() {
             self.extensions(&admitted, |host| host.host_code_let_go(generation));
@@ -670,7 +669,7 @@ impl SidecarAnswers {
     /// The engine of `generation` ended without being asked to, or nothing came from it any more. What it had loaded of
     /// the packages may have done that, and one that keeps doing so is not loaded again.
     pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
-        self.cloud.cancel_engine(generation);
+        self.cloud.calls().engine_ended(generation);
         // While the data root is cleared there is nothing of a package left to find.
         let Some(admitted) = self.admit() else { return };
         let report = CrashReport { generation, attempt: None, reason };
@@ -712,8 +711,9 @@ impl SidecarAnswers {
         request: &CloudCallRequest,
     ) -> (CloudCallReply, Option<RequestId>) {
         // The cloud domain sends and records on this thread.
+        let by = call_of(engine.generation, request_id);
         let EngineCloudCall { reply, news, credentials_moved, handover } =
-            admitted.answering(|| self.cloud.call_for(engine.generation, request_id, engine.account_epoch, request));
+            admitted.answering(|| self.cloud.call_for(by, engine.account_epoch, request));
         if let Some(news) = news
             && admitted.is_current()
         {
@@ -743,6 +743,11 @@ impl SidecarAnswers {
         }
         self.notes.automations.store(true, Ordering::SeqCst);
     }
+}
+
+/// The call an engine names `request_id` on its wire. Whoever asks without a frame says 0.
+fn call_of(generation: EngineGeneration, request_id: u64) -> EngineCall {
+    EngineCall { generation, frame: (request_id != 0).then_some(request_id) }
 }
 
 /// How far a cloud job is, as the automations keep it. The status names no steps.

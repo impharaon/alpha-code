@@ -1217,29 +1217,18 @@ impl CloudJobService {
         self.send_new_inner(None, call, planner, false, false, ctx).map(|(o, _)| o)
     }
 
-    /// [`Self::dispatch`] where a paid answer stays marked as awaiting handover in `PendingRuns`
-    /// ("done, not handed over") until [`Self::note_handed_over`] confirms the caller side
-    /// actually received it (I-46).
-    pub fn dispatch_awaiting_handover(
+    /// [`Self::dispatch`] where what was paid for stays on record until [`Self::note_handed_over`] confirms that it
+    /// arrived, if it `is_awaited`. For one that `makes_file` the exclusive [`DeliveryClaim`] crosses the answer
+    /// without a gap, so nobody starts a second fetch while the caller's own delivery runs (I-46).
+    pub(crate) fn dispatch_kept(
         &self,
         call: &CloudToolCall,
-        planner: &CloudRequestPlanner<'_>,
-        ctx: &CloudContext<'_>,
-    ) -> Result<DispatchOutcome, DomainError> {
-        self.send_new_inner(None, call, planner, true, false, ctx).map(|(o, _)| o)
-    }
-
-    /// [`Self::dispatch_awaiting_handover`] for a call whose answer still requires local file
-    /// delivery (`ImageGenerate`): transfers the `busy` [`DeliveryClaim`] directly across the
-    /// answer transition with zero gap so no background tick can start a second fetch while the
-    /// caller's own delivery is running.
-    pub fn dispatch_awaiting_delivery(
-        &self,
-        call: &CloudToolCall,
+        is_awaited: bool,
+        makes_file: bool,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<(DispatchOutcome, Option<DeliveryClaim>), DomainError> {
-        self.send_new_inner(None, call, planner, true, true, ctx)
+        self.send_new_inner(None, call, planner, is_awaited, makes_file, ctx)
     }
 
     /// [`Self::dispatch`] for the tool call `caller` that waits for the answer to a video question.

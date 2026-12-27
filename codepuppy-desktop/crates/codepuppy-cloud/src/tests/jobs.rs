@@ -906,9 +906,11 @@ fn i46_image_delivery_claim_blocks_due_and_hurry_and_releases_on_panic() {
     h.transport.answer(Ok(CloudAnswer::Body(body.clone())));
     let mut call = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, br#"{"prompt":"cat"}"#.to_vec());
     call.order = Some(TaskOrder { kind: None, folder: CanonicalDirectory::new("/tmp").unwrap(), session: None });
-    let (outcome, claim) = service.dispatch_awaiting_delivery(&call, &fixture.planner(), &h.ctx()).unwrap();
-    let DispatchOutcome::Answered { request_id, .. } = outcome else { panic!("expected Answered") };
-    assert!(claim.is_some(), "dispatch_awaiting_delivery must hold busy claim seamlessly");
+    let answered = service.call(&call, crate::Hearer::Engine, &fixture.planner(), &h.ctx()).unwrap();
+    let crate::CallAnswer { outcome: DispatchOutcome::Answered { request_id, .. }, claim, .. } = answered else {
+        panic!("expected Answered")
+    };
+    assert!(claim.is_some(), "the call that paid for a file holds the claim on it without a gap");
     assert!(
         service.due_images(&account(1), h.clock.monotonic()).is_empty(),
         "busy image must not appear in due_images"

@@ -12,12 +12,13 @@ use std::time::Duration;
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
-    AccountNow, AdmissionCache, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, CallCertainty, CancelSignal,
-    ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure,
-    CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest,
-    DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, ImageSaveFailure, JobStatus,
-    ModerationRefresh, ModerationVerdict, ReconcileFinding, RenewTarget, SendObservation, UploadIntent, VideoAction,
-    VideoAnswer, VideoFailure, VideoStanding, VideoTranscript,
+    AccountNow, AdmissionCache, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, CallAnswer, CallCertainty,
+    CallsUnderWay, CancelSignal, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext,
+    CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
+    DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, EngineCall, FirstPartyCloudTool,
+    GeneratedImage, Hearer, ImageSaveFailure, JobNews, JobStatus, ModerationRefresh, ModerationVerdict,
+    ReconcileFinding, RenewTarget, SendObservation, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
+    VideoStanding, VideoTranscript, caller_of,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -63,6 +64,8 @@ pub(super) struct CloudHost {
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
     file_store: Arc<dyn codepuppy_workspace::FileReplacePort>,
+    /// The calls engines wait for.
+    calls: CallsUnderWay,
     held: Mutex<CloudHeld>,
 }
 
@@ -80,15 +83,6 @@ pub(super) struct CloudHeld {
     due: VecDeque<FinishedTurn>,
     /// The transcripts of attached videos that are not finished.
     transcripts: BTreeMap<PrefetchKey, Transcript>,
-    /// Active engine cloud calls keyed by `(engine generation, wire frame id)` so stopping one
-    /// call never cancels an equal call with a different frame id (I-46).
-    active_calls: BTreeMap<(EngineGeneration, u64), (AccountEpoch, CancelSignal)>,
-    /// Active calls without a wire frame id (direct test callers), still woken on engine end or account switch.
-    anonymous_calls: Vec<(EngineGeneration, AccountEpoch, CancelSignal)>,
-    /// Cancel frames that arrived before the call's worker thread registered in `active_calls`.
-    pending_cancels: std::collections::BTreeSet<(EngineGeneration, u64)>,
-    /// Finished frame ids of live engine generations so late cancel frames are ignored instead of leaking.
-    completed_calls: BTreeMap<EngineGeneration, std::collections::BTreeSet<u64>>,
 }
 
 /// How long a job that makes a transcript is left alone before it is asked about again.
@@ -402,7 +396,7 @@ impl CloudDesk {
         if !self.is_current() {
             return Err(CloudError::StaleEpoch);
         }
-        self.run_for(&self.live, work)
+        work(&self.jobs, &CloudRequestPlanner::new(&self.limits, &self.consents), &self.ctx())
     }
 
     /// Whether the account the desk was taken under is still signed in.
@@ -421,51 +415,20 @@ impl CloudDesk {
         self.run(|jobs, planner, ctx| jobs.end_schedule(schedule, planner, ctx)).ok();
     }
 
-    fn run_for<T>(
-        &self,
-        account: &dyn codepuppy_cloud::AccountEpochPort,
-        work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
-    ) -> Result<T, CloudError> {
-        let planner = CloudRequestPlanner::new(&self.limits, &self.consents);
-        let ctx = CloudContext {
+    /// What the cloud domain works with for the account the desk was taken under.
+    fn ctx(&self) -> CloudContext<'_> {
+        CloudContext {
             transport: &self.line,
             storage: self.storage.as_ref(),
             ids: self.ids.as_ref(),
             clock: self.clock.as_ref(),
-            account,
-        };
-        work(&self.jobs, &planner, &ctx)
+            account: &self.live,
+        }
     }
 
-    /// Sends `call`. What the cloud says about a job also updates the run it is about, and a job that is
-    /// to be stopped is asked about where the cloud did not say what became of that.
+    /// Sends `call` for whoever is told at once ([`CloudJobService::call`]).
     fn send(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
-        self.send_for(call, false, false).map(|(o, _)| o)
-    }
-
-    fn send_for(
-        &self,
-        call: &CloudToolCall,
-        await_handover: bool,
-        claim_delivery: bool,
-    ) -> Result<(DispatchOutcome, Option<codepuppy_cloud::DeliveryClaim>), CloudError> {
-        self.run(|jobs, planner, ctx| {
-            if let (FirstPartyCloudTool::Cancel, Some(job)) = (call.tool, &call.job) {
-                return jobs.stop(job, planner, ctx).map(|o| (o, None));
-            }
-            let (outcome, claim) = if claim_delivery {
-                jobs.dispatch_awaiting_delivery(call, planner, ctx)?
-            } else if await_handover && call.tool != FirstPartyCloudTool::Status {
-                (jobs.dispatch_awaiting_handover(call, planner, ctx)?, None)
-            } else {
-                (jobs.dispatch(call, planner, ctx)?, None)
-            };
-            if let (FirstPartyCloudTool::Status, DispatchOutcome::Answered { body, .. }) = (call.tool, &outcome) {
-                // The caller gets the answer as it is; a run it cannot update is left as it was.
-                jobs.record_status(body, ctx).ok();
-            }
-            Ok((outcome, claim))
-        })
+        self.run(|jobs, planner, ctx| jobs.call(call, Hearer::Caller, planner, ctx)).map(|answer| answer.outcome)
     }
 
     /// Answers the video question `call` about `clip`, which the transport finds on `shelf` meanwhile.
@@ -632,8 +595,8 @@ impl CloudHost {
         clock: Arc<dyn ClockPort>,
         file_store: Arc<dyn codepuppy_workspace::FileReplacePort>,
     ) -> Self {
-        let limits = codepuppy_cloud::CheckedLimits::locked();
-        Self { storage, transport, limits, uploads, account, ids, clock, file_store, held: Mutex::default() }
+        let (limits, calls) = (codepuppy_cloud::CheckedLimits::locked(), CallsUnderWay::default());
+        Self { storage, transport, limits, uploads, account, ids, clock, file_store, calls, held: Mutex::default() }
     }
 
     fn held(&self) -> MutexGuard<'_, CloudHeld> {
@@ -671,43 +634,26 @@ impl CloudHost {
         held.recovery = recovery;
     }
 
-    /// Reads the (now empty) ledger of a cleared data root again. No consent survives and any
-    /// in-flight retry waits are woken immediately.
+    /// Reads the (now empty) ledger of a cleared data root again. No consent survives, and no call waits any more.
     pub(super) fn reset(&self) {
         let service = Some(CloudJobService::load(self.storage.as_ref()));
-        let mut held = self.held();
-        for (_, signal) in held.active_calls.values() {
-            signal.cancel();
-        }
-        for (_, _, signal) in &held.anonymous_calls {
-            signal.cancel();
-        }
-        *held = CloudHeld { service, ..CloudHeld::default() };
+        self.calls.stop_all();
+        *self.held() = CloudHeld { service, ..CloudHeld::default() };
     }
 
     /// An upload consent belongs to the account that gave it, and so does what it asked and was
-    /// answered. Any active retry waits of earlier accounts are woken immediately.
+    /// answered. No call of an earlier account waits any more.
     pub(super) fn retain_consents(&self, epoch: AccountEpoch) {
+        self.calls.account_is(epoch);
         let mut held = self.held();
         held.consents.retain_epoch(epoch);
         held.sent.retain(|_, (sent_by, _)| *sent_by == epoch);
         held.due.retain(|turn| turn.epoch == epoch);
-        held.active_calls.retain(|_, (call_epoch, signal)| {
-            if *call_epoch == epoch {
-                true
-            } else {
-                signal.cancel();
-                false
-            }
-        });
-        held.anonymous_calls.retain(|(_, call_epoch, signal)| {
-            if *call_epoch == epoch {
-                true
-            } else {
-                signal.cancel();
-                false
-            }
-        });
+    }
+
+    /// The calls engines wait for.
+    pub(super) const fn calls(&self) -> &CallsUnderWay {
+        &self.calls
     }
 
     /// The user agreed to send tasks of `project` to the cloud under the account `epoch`.
@@ -798,62 +744,16 @@ impl CloudHost {
         CloudAccessReply { state, host: self.transport.as_ref().and_then(|transport| transport.host()) }
     }
 
-    /// Runs a cloud tool an engine of the account `epoch` called and waits for the cloud.
+    /// Runs a cloud tool for the account `epoch` and waits for the cloud.
     #[cfg(test)]
     pub(super) fn call(&self, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
-        self.call_for(EngineGeneration::new(0), 0, epoch, request)
+        self.call_for(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch, request)
     }
 
-    /// Runs a cloud tool an engine of `(generation, frame_id)` called under account `epoch`.
-    pub(super) fn call_for(
-        &self,
-        generation: EngineGeneration,
-        frame_id: u64,
-        epoch: AccountEpoch,
-        request: &CloudCallRequest,
-    ) -> EngineCloudCall {
-        self.call_tool(
-            generation,
-            frame_id,
-            epoch,
-            first_party(request.tool),
-            &request.call.directory,
-            &request.input.to_json_text(),
-            Some(asking(&request.call)),
-        )
-    }
-
-    /// Cancels one in-flight engine cloud call by `(generation, frame_id)`, ending retry waits and
-    /// look-ups for that call without affecting equal calls with other frame ids.
-    pub(super) fn cancel_call(&self, generation: EngineGeneration, frame_id: u64) {
-        if frame_id == 0 {
-            return;
-        }
-        let mut held = self.held();
-        if let Some((_, signal)) = held.active_calls.get(&(generation, frame_id)) {
-            signal.cancel();
-        } else if !held.completed_calls.get(&generation).is_some_and(|done| done.contains(&frame_id)) {
-            held.pending_cancels.insert((generation, frame_id));
-        }
-    }
-
-    /// Cancels every in-flight cloud call of an engine `generation` that has ended or been let go.
-    pub(super) fn cancel_engine(&self, generation: EngineGeneration) {
-        let mut held = self.held();
-        if generation.get() != 0 {
-            held.pending_cancels.retain(|(call_gen, _)| *call_gen != generation);
-            held.completed_calls.remove(&generation);
-        }
-        for (&(call_gen, _), (_, signal)) in &held.active_calls {
-            if call_gen == generation {
-                signal.cancel();
-            }
-        }
-        for (call_gen, _, signal) in &held.anonymous_calls {
-            if *call_gen == generation {
-                signal.cancel();
-            }
-        }
+    /// Runs the cloud tool `by` asks for, of an engine of the account `epoch`.
+    pub(super) fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
+        let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
+        self.call_tool(by, epoch, first_party(request.tool), &request.call.directory, &input, caller)
     }
 
     /// Confirms that a paid synchronous answer reached a live engine frame, removing it from `PendingRuns`.
@@ -864,11 +764,9 @@ impl CloudHost {
     }
 
     /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
-    #[allow(clippy::too_many_arguments)]
     fn call_tool(
         &self,
-        generation: EngineGeneration,
-        frame_id: u64,
+        by: EngineCall,
         epoch: AccountEpoch,
         tool: FirstPartyCloudTool,
         directory: &str,
@@ -891,49 +789,8 @@ impl CloudHost {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
         };
-        struct ActiveCallGuard<'a> {
-            host: &'a CloudHost,
-            key: Option<(EngineGeneration, u64)>,
-            signal: CancelSignal,
-        }
-        impl Drop for ActiveCallGuard<'_> {
-            fn drop(&mut self) {
-                let mut held = self.host.held();
-                if let Some(key) = self.key {
-                    if held.active_calls.get(&key).is_some_and(|(_, existing)| existing.same_as(&self.signal)) {
-                        held.active_calls.remove(&key);
-                    }
-                    let done = held.completed_calls.entry(key.0).or_default();
-                    done.insert(key.1);
-                    while done.len() > 256 {
-                        done.pop_first();
-                    }
-                } else {
-                    held.anonymous_calls.retain(|(_, _, existing)| !existing.same_as(&self.signal));
-                }
-            }
-        }
-        let active_guard = {
-            let signal = desk.line.cancel.clone();
-            let mut held = self.held();
-            let already_stopped = frame_id != 0 && held.pending_cancels.remove(&(generation, frame_id));
-            if already_stopped {
-                signal.cancel();
-            }
-            let key = if frame_id != 0 {
-                let key = (generation, frame_id);
-                held.active_calls.insert(key, (epoch, signal.clone()));
-                Some(key)
-            } else {
-                held.anonymous_calls.push((generation, epoch, signal.clone()));
-                None
-            };
-            ActiveCallGuard { host: self, key, signal }
-        };
+        let _under_way = self.calls.begin(by, epoch, desk.line.cancel.clone());
         if let Some(asked) = &call.clip {
-            if desk.line.cancel.is_cancelled() {
-                return refused(cloud_failure_reply(CloudCallFailure::cancelled_before_send()));
-            }
             let (clip, duration_ms) = match read_clip(directory, &asked.path) {
                 Ok(clip) => clip,
                 Err(reply) => return refused(reply),
@@ -955,39 +812,21 @@ impl CloudHost {
         {
             call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None });
         }
-        let is_engine_frame = frame_id != 0;
-        let (outcome, delivery_claim) = desk
-            .send_for(&call, is_engine_frame || place.is_some(), place.is_some())
-            .map_or_else(|e| (Err(HostError::Cloud(e)), None), |(o, c)| (Ok(o), c));
-        let answered_id = match &outcome {
-            Ok(DispatchOutcome::Answered { request_id, .. } | DispatchOutcome::Accepted { request_id, .. })
-                if tool.is_billable() =>
-            {
-                Some(request_id.clone())
+        let hearer = if by.frame.is_some() { Hearer::Engine } else { Hearer::Caller };
+        let called = desk.run(|jobs, planner, ctx| jobs.call(&call, hearer, planner, ctx));
+        let looked_up = desk.line.looks_up_requests();
+        let (news, reply, owed) = match (place, called) {
+            (_, Err(error)) => (None, sidecar_reply(tool, Err(HostError::Cloud(error)), looked_up), None),
+            (
+                Some(place),
+                Ok(CallAnswer { outcome: DispatchOutcome::Answered { request_id, body }, claim, owed, .. }),
+            ) => (None, image_reply(&desk, &request_id, &body, false, claim, || Ok(place)), owed),
+            (_, Ok(CallAnswer { outcome, news, owed, .. })) => {
+                (news, sidecar_reply(tool, Ok(outcome), looked_up), owed)
             }
-            _ => None,
         };
-        let news = outcome.as_ref().ok().and_then(|outcome| JobNews::of(tool, outcome));
-        let reply = match (place, outcome) {
-            (Some(place), Ok(DispatchOutcome::Answered { request_id, body })) => {
-                image_reply(&desk, &request_id, &body, false, delivery_claim, || Ok(place))
-            }
-            (_, outcome) => sidecar_reply(tool, outcome, desk.line.looks_up_requests()),
-        };
-        let delivered = !active_guard.signal.is_cancelled()
-            && (tool != FirstPartyCloudTool::ImageGenerate || matches!(reply, CloudCallReply::Succeeded { .. }));
-        if !is_engine_frame
-            && delivered
-            && let Some(ref id) = answered_id
-        {
-            self.note_handed_over(id);
-        }
-        EngineCloudCall {
-            news,
-            reply,
-            credentials_moved: desk.credentials_moved(),
-            handover: answered_id.filter(|_| is_engine_frame && delivered),
-        }
+        let handover = desk.jobs.told(owed, &desk.ctx());
+        EngineCloudCall { news, reply, credentials_moved: desk.credentials_moved(), handover }
     }
 
     /// Asks the question `call` about `clip` for a model. The engine runs this paid tool only after
@@ -1077,11 +916,10 @@ impl EngineVideoAnswer {
     }
 }
 
-/// Which tool call asks: the same one of the same message, in the same session and project.
+/// Which tool call asks ([`caller_of`]).
 fn asking(call: &CloudCallContext) -> Sha256Digest {
     let CloudCallContext { directory, session_id, agent, call_id, message_id } = call;
-    let named = serde_json::json!([directory, session_id, agent, call_id, message_id]);
-    Sha256Digest::hash_bytes(named.to_string().as_bytes())
+    caller_of(directory, session_id, agent, call_id, message_id)
 }
 
 /// The clip `path` below `media`, if it still is the `file` that was cut.
@@ -1115,27 +953,6 @@ pub(super) struct EngineCloudCall {
     pub(super) credentials_moved: bool,
     /// Present when a paid synchronous answer must be marked handed over once delivered to a live engine.
     pub(super) handover: Option<RequestId>,
-}
-
-/// What the cloud said about a job when an engine called one of its tools.
-pub(super) enum JobNews {
-    /// The call started it.
-    Accepted(CloudJobId),
-    Status(JobStatus),
-}
-
-impl JobNews {
-    fn of(tool: FirstPartyCloudTool, outcome: &DispatchOutcome) -> Option<Self> {
-        match outcome {
-            DispatchOutcome::Accepted { job, .. } => Some(Self::Accepted(job.clone())),
-            DispatchOutcome::Answered { body, .. }
-                if matches!(tool, FirstPartyCloudTool::Status | FirstPartyCloudTool::Cancel) =>
-            {
-                JobStatus::decode(body).ok().map(Self::Status)
-            }
-            _ => None,
-        }
-    }
 }
 
 /// The cloud runs and what engines were answered.
@@ -1888,13 +1705,6 @@ fn image_reply(
     claim: Option<codepuppy_cloud::DeliveryClaim>,
     open: impl FnOnce() -> Result<ImagePlace, OutputRefusal>,
 ) -> CloudCallReply {
-    let ctx = CloudContext {
-        transport: &desk.line,
-        storage: desk.storage.as_ref(),
-        ids: desk.ids.as_ref(),
-        clock: desk.clock.as_ref(),
-        account: &desk.live,
-    };
     let save = |p: ImagePlace, art: &ArtifactRef, b: &[u8]| {
         p.write(&GeneratedImage::default_relative_path(art), b).map_err(save_failure)
     };
@@ -1904,7 +1714,7 @@ fn image_reply(
         body,
         retire,
         claim,
-        &ctx,
+        &desk.ctx(),
         || open().map_err(save_failure),
         save,
     );
@@ -2339,6 +2149,7 @@ pub(super) mod tests {
             ids: Arc::new(SequentialIdMint::default()),
             clock,
             file_store: crate::composition::test_system_disk(record_file()).store,
+            calls: CallsUnderWay::default(),
             held: Mutex::default(),
         };
         host.restored(host.restore(epoch)());
@@ -2409,6 +2220,7 @@ pub(super) mod tests {
     }
 
     const GENERATION: EngineGeneration = EngineGeneration::new(1);
+    const FRAME: EngineCall = EngineCall { generation: GENERATION, frame: Some(42) };
 
     /// An application of somebody signed in as `cloud` knows them, over a data root that nothing here
     /// writes and an engine that keeps what it was sent.
@@ -2875,8 +2687,7 @@ pub(super) mod tests {
         let ask = |question: &str| {
             let input = serde_json::json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": question });
             host.call_tool(
-                EngineGeneration::new(0),
-                0,
+                EngineCall { generation: EngineGeneration::new(0), frame: None },
                 epoch,
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
@@ -2899,8 +2710,7 @@ pub(super) mod tests {
         assert!(sent[0].contains("what is said?") && sent[0].contains(&*String::from_utf8_lossy(CLIP)));
 
         host.call_tool(
-            EngineGeneration::new(0),
-            0,
+            EngineCall { generation: EngineGeneration::new(0), frame: None },
             epoch,
             FirstPartyCloudTool::Status,
             directory,
@@ -2933,8 +2743,7 @@ pub(super) mod tests {
             let input = serde_json::json!({ "source": { "kind": "path", "path": path }, "question": "q" });
             let directory = project.0.to_str().unwrap();
             let called = host.call_tool(
-                EngineGeneration::new(0),
-                0,
+                EngineCall { generation: EngineGeneration::new(0), frame: None },
                 epoch,
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
@@ -3777,6 +3586,7 @@ pub(super) mod tests {
             ids: Arc::new(SequentialIdMint::default()),
             clock,
             file_store: crate::composition::test_system_disk(record_file()).store,
+            calls: CallsUnderWay::default(),
             held: Mutex::default(),
         };
         host.restored(host.restore(epoch)());
@@ -4064,7 +3874,7 @@ pub(super) mod tests {
 
         let started = std::time::Instant::now();
         let h1 = Arc::clone(&host);
-        let handle = std::thread::spawn(move || h1.call_for(GENERATION, 42, epoch, &req).reply);
+        let handle = std::thread::spawn(move || h1.call_for(FRAME, epoch, &req).reply);
 
         // Wait until attempt 1 has arrived at the server and entered the 250ms wait.
         {
@@ -4075,7 +3885,7 @@ pub(super) mod tests {
         }
         std::thread::sleep(Duration::from_millis(20));
         let cancel_at = std::time::Instant::now();
-        host.cancel_call(GENERATION, 42);
+        host.calls().stop(FRAME);
 
         let reply = failure(handle.join().unwrap());
         let after_cancel = cancel_at.elapsed();

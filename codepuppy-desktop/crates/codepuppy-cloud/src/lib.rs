@@ -24,6 +24,7 @@
 
 pub mod activity;
 pub mod artifact;
+pub mod calls;
 pub mod delivery;
 pub mod envelope;
 pub mod jobs;
@@ -38,6 +39,7 @@ pub mod video_archive;
 
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure};
+pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{

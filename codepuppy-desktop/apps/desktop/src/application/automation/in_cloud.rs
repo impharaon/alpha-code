@@ -187,7 +187,7 @@ fn save_unasked(
     effects: &mut Effects,
     act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<(), LedgerError> + Send + 'static,
 ) {
-    effects.go_on(own.job(AutomationJob::unasked(in_ledger_change(act)), None));
+    effects.go_on(own.job(AutomationJob::unasked(in_ledger_change(act)), None).within(&[]));
 }
 
 fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAnswer, Option<CloudError>)> {
@@ -328,14 +328,14 @@ fn dispatch_open_wish(
             }
             let res_slot: Arc<Mutex<(SettledCloudWish, Option<CreatedOrphan>)>> = Arc::default();
             let res_out = Arc::clone(&res_slot);
-            let (done_tag, lost_f_tag) = (tag.clone(), tag.clone());
+            let (done_tag, lost_f_tag, owner_account) = (tag.clone(), tag.clone(), tag.owner_account);
             let (desk_in_change, unwritten_desk, lost_desk) = (Arc::clone(&desk), Arc::clone(&desk), Arc::clone(&desk));
             let (says_lost, done_press, lost_f_press) = (Arc::clone(&settled), press.clone(), press);
             let finish = AutomationJob {
                 window: Some(window),
                 press: None,
                 change: in_ledger_change(move |s, c| {
-                    let is_current = desk_in_change.is_current();
+                    let is_current = desk_in_change.is_current() && c.unattended.current_account() == owner_account;
                     let (settled_res, orphan) = s.settle_cloud_wish(answer, is_current, c);
                     let (done, res) = match settled_res {
                         Ok(done) => (done, Ok(())),
@@ -364,7 +364,7 @@ fn dispatch_open_wish(
                     finish_press(own, window, &done_press, &settled, outcome).or_else(|| done.elsewhere.map(of_another))
                 }),
             };
-            let finish = own.job(finish, None).within(&[Scope::Account, Scope::Engine]).for_its_account().if_lost(
+            let finish = own.job(finish, None).within(&[Scope::Account]).for_its_account().if_lost(
                 move |own, standing, effects| {
                     if !standing.is_current() || !lost_desk.is_current() {
                         release_superseded_wish(own, effects, &lost_f_tag, lost_orphan);
@@ -383,12 +383,10 @@ fn dispatch_open_wish(
             None
         })
     };
-    Job::on(LaneName::Cloud, cloud_work).asked_in(Some(window)).within(&[Scope::Account, Scope::Engine]).if_lost(
-        move |own, _, _| {
-            own.in_flight_wishes.release(&lost_tag);
-            own.end_press(Some(window), Some(&lost_press));
-        },
-    )
+    Job::on(LaneName::Cloud, cloud_work).asked_in(Some(window)).within(&[]).if_lost(move |own, _, _| {
+        own.in_flight_wishes.release(&lost_tag);
+        own.end_press(Some(window), Some(&lost_press));
+    })
 }
 
 impl HostCore {
@@ -549,13 +547,12 @@ impl HostCore {
             }),
         };
         self.sync_automation_context();
-        let pre_write =
-            self.automation.job(pre_write, None).within(&[Scope::Account, Scope::Engine]).for_its_account().if_lost(
-                move |own, _, effects| {
-                    own.end_press(Some(window), Some(&lost_press));
-                    effects.look_again(AutomationEffect::ReadBack);
-                },
-            );
+        let pre_write = self.automation.job(pre_write, None).within(&[Scope::Account]).for_its_account().if_lost(
+            move |own, _, effects| {
+                own.end_press(Some(window), Some(&lost_press));
+                effects.look_again(AutomationEffect::ReadBack);
+            },
+        );
         Ok(self.submit(pre_write)?)
     }
 
@@ -597,9 +594,10 @@ impl HostCore {
                     window: None,
                     press: None,
                     change: in_ledger_change(move |s, c| {
-                        let _ = desk;
-                        *deleted_ids.lock().unwrap_or_else(PoisonError::into_inner) =
-                            s.apply_cloud_look(&account, update, c)?;
+                        if desk.is_current() && c.unattended.current_account().as_ref() == Some(&account) {
+                            *deleted_ids.lock().unwrap_or_else(PoisonError::into_inner) =
+                                s.apply_cloud_look(&account, update, c)?;
+                        }
                         Ok(())
                     }),
                     settled: Box::new(move |own, _, _| {
@@ -610,11 +608,9 @@ impl HostCore {
                         None
                     }),
                 };
-                let apply = own.job(job, None).within(&[Scope::Account, Scope::Engine]).for_its_account().if_lost(
-                    move |_, _, _| {
-                        drop(lost_turn);
-                    },
-                );
+                let apply = own.job(job, None).within(&[Scope::Account]).for_its_account().if_lost(move |_, _, _| {
+                    drop(lost_turn);
+                });
                 effects.go_on(apply);
                 None
             })

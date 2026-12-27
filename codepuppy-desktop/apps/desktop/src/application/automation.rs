@@ -6128,6 +6128,88 @@ mod tests {
     }
 
     #[test]
+    fn a_1_turning_off_cloud_plan_reaches_cloud_across_local_engine_replacement() {
+        let world = World::new("a1-turn-across-engine");
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        seed_cloud_task(&host, &cloud_id, "sch_1", "acct_a", true);
+
+        let (engine, gen1) = chat_turn(&host, "ses_1");
+        engine.work_settled(&session("ses_1"));
+
+        let release = hold_automation_lane(&host);
+        host.automation_action(window, AutomationAction::SetEnabled { id: cloud_id.clone(), enabled: false }).unwrap();
+
+        // Replace local engine generation while pre_write waits on LaneName::Automation.
+        world.engines.crash();
+        let (engine2, gen2) = chat_turn(&host, "ses_2");
+        engine2.work_settled(&session("ses_2"));
+        let deadline = Instant::now() + PATIENCE;
+        while host.core.borrow().server.generation() == gen1 {
+            assert!(Instant::now() < deadline, "server generation did not advance");
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(gen2 > gen1);
+
+        release.send(()).unwrap();
+        rest(&host);
+        assert_eq!(world.cloud.schedule_changes.load(Ordering::SeqCst), 1);
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn a_2_bring_home_settlement_never_turns_account_a_plan_into_local_task_of_account_b() {
+        let world = World::new("a2-bring-home-account");
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        seed_cloud_task(&host, &cloud_id, "sch_1", "acct_a", true);
+
+        let (del_entered, release_del) = world.cloud.hold_next_schedule_end();
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(cloud_id.clone()), setting: feature_automation::Setting::InCloud(false) },
+        )
+        .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !*del_entered.0.lock().unwrap() {
+            assert!(Instant::now() < deadline, "ScheduleEnd never started");
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Hold LaneName::Automation BEFORE releasing ScheduleEnd so cloud_work settles under acct_a
+        // (clearing `in_flight_task_wishes`? No: `in_flight_task_wishes` clears in `finish.settled`, while
+        // `kernel.lanes.automation` now has 2 jobs: the hold + `finish`!), then switch to acct_b before `finish` runs!
+        let release_lane = hold_automation_lane(&host);
+        release_del.send(()).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while {
+            let mut core = host.core.borrow_mut();
+            core.kernel.lane(LaneName::Cloud).pending() > 0 || core.kernel.lane(LaneName::Automation).pending() < 2
+        } {
+            assert!(Instant::now() < deadline, "cloud_work did not queue finish onto automation lane");
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        switch_account_now(&host, Some("acct_b"));
+        release_lane.send(()).unwrap();
+        rest(&host);
+
+        let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        let still_cloud_of_a = loaded.cloud_place(&cloud_id).is_some_and(|p| p.owner.account.as_str() == "acct_a");
+        let local_due = loaded.task(&cloud_id).unwrap().next_due;
+        assert_eq!((still_cloud_of_a, local_due), (true, None));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
     fn b_1_turning_on_plan_marked_gone_in_ledger_before_view_sync_recreates_it_once() {
         let world = World::new("b1-recreate-gone-single-decision");
         *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));

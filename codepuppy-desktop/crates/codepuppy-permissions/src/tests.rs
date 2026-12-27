@@ -22,6 +22,8 @@ pub(crate) enum Fault {
     ReplyAmbiguous,
     RejectAmbiguous,
     RejectDefinite,
+    /// The engine knows the request no more, whatever it is answered.
+    NobodyWaits,
     RecordFailed,
 }
 
@@ -82,6 +84,7 @@ impl Ports for Recorder {
                 correlation_id: String::from("reply"),
                 cause: AmbiguousCause::Timeout,
             }),
+            Fault::NobodyWaits => Err(MutationFailure::definite(DomainError::UnknownRequest)),
             _ => Ok(()),
         }
     }
@@ -98,6 +101,7 @@ impl Ports for Recorder {
                 cause: AmbiguousCause::Timeout,
             }),
             Fault::RejectDefinite => Err(MutationFailure::definite(DomainError::ReplyRefused)),
+            Fault::NobodyWaits => Err(MutationFailure::definite(DomainError::UnknownRequest)),
             _ => Ok(()),
         }
     }
@@ -479,11 +483,40 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
     assert_eq!(ports.calls().last().map(String::as_str), Some("cleared:per_1"));
 }
 
+/// An engine that stops a call says nothing of the question the call had asked. The press on its card is the first to
+/// hear: the request is over, or its card stays for good and every press on it fails.
+#[test]
+fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for_it() {
+    for (scope, before) in [(Some(ApprovalScope::Once), 0), (Some(project()), 1), (None, 0)] {
+        let (ports, clock) = (Recorder::with(Fault::NobodyWaits), clock());
+        let mut service = shown(&ports, &clock);
+        let answered = match scope.clone() {
+            Some(scope) => decide(&mut service, &ports, &clock, scope, "dec_1"),
+            None => service.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &ports, &clock),
+        };
+        assert_eq!(answered, Err(DomainError::UnknownRequest), "{scope:?}");
+        assert_eq!(service.snapshot(), &Snapshot::default(), "{scope:?}: nothing of it is left");
+        let taken_back = ports.calls().iter().filter(|call| call.starts_with("rollback:")).count();
+        assert_eq!(taken_back, before, "{scope:?}");
+        assert!(ports.calls().contains(&String::from("cleared:per_1")), "{scope:?}: {:?}", ports.calls());
+    }
+
+    // The first reply was not confirmed. If nobody waits by the second, it most likely arrived: what the user allowed
+    // for good stays.
+    let (ports, clock) = (Recorder::with(Fault::ReplyAmbiguous), clock());
+    let mut service = shown(&ports, &clock);
+    assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::ReplyUnconfirmed));
+    *ports.fault.lock().unwrap() = Fault::NobodyWaits;
+    assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::UnknownRequest));
+    assert_eq!(service.snapshot(), &Snapshot::default());
+    assert!(!ports.calls().iter().any(|call| call.starts_with("rollback:")), "{:?}", ports.calls());
+}
+
 #[test]
 fn a_withdrawn_request_can_no_longer_be_decided_and_nothing_is_replied() {
     let (ports, clock) = (Recorder::default(), clock());
     let mut service = shown(&ports, &clock);
-    assert_eq!(service.handle(Command::Withdrawn(request("per_1")), &ports, &clock), Ok(None));
+    service.withdraw(&request("per_1"));
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::UnknownRequest));
     let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
     assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::UnknownRequest));

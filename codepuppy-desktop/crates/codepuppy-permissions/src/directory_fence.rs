@@ -705,7 +705,12 @@ impl PermissionsService {
             }
         }
         let settled = self.reply_and_settle(decision.request, candidate, true, ports, clock);
-        if matches!(settled, Err(DomainError::ReplyRefused)) {
+        if replaying && matches!(settled, Err(DomainError::UnknownRequest)) {
+            // Most likely the first reply arrived: the folder the user opened with it stays open.
+            self.withdraw(decision.request);
+            return settled;
+        }
+        if matches!(settled, Err(DomainError::ReplyRefused | DomainError::UnknownRequest)) {
             if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
                 && (added.is_empty() || directory.rollback_folder_rules(&added).is_ok())
             {
@@ -721,7 +726,10 @@ impl PermissionsService {
                 self.snapshot.open_unsettled_fences.remove(decision.request);
             }
         }
-        settled
+        match settled {
+            Err(DomainError::UnknownRequest) => Err(self.found_nobody(decision.request)),
+            settled => settled,
+        }
     }
 
     /// Rejects a directory-write request, closing any unsettled fence directories opened by an earlier

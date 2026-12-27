@@ -210,9 +210,6 @@ pub enum Command {
         request: ApprovalRequestId,
         fence: EpochFence,
     },
-    /// Nobody waits for `request` any more: it was answered elsewhere or its deadline passed. It can
-    /// no longer be decided, and nothing is replied.
-    Withdrawn(ApprovalRequestId),
     /// The account epoch, engine generation or workspace changed.
     FenceAdvanced(EpochFence),
 }
@@ -339,14 +336,6 @@ impl PermissionsService {
                 self.reject(&request, &fence, ports)?;
                 Ok(None)
             }
-            Command::Withdrawn(request) => {
-                self.snapshot.pending.remove(&request);
-                self.snapshot.directory_writes.remove(&request);
-                self.snapshot.open_unsettled_fences.remove(&request);
-                self.snapshot.unsettled_policies.remove(&request);
-                self.snapshot.unsettled_folder_rules.remove(&request);
-                Ok(None)
-            }
             Command::FenceAdvanced(fence) => {
                 if fence != self.fence {
                     // Requests shown under the previous identity can no longer be decided, and
@@ -368,6 +357,30 @@ impl PermissionsService {
                 Ok(None)
             }
         }
+    }
+
+    /// Nobody waits for `request` any more: it was answered, here or elsewhere, or its deadline passed. It can no
+    /// longer be decided, and nothing is replied.
+    pub fn withdraw(&mut self, request: &ApprovalRequestId) {
+        self.snapshot.pending.remove(request);
+        self.snapshot.directory_writes.remove(request);
+        self.snapshot.open_unsettled_fences.remove(request);
+        self.snapshot.unsettled_policies.remove(request);
+        self.snapshot.unsettled_folder_rules.remove(request);
+    }
+
+    /// The reply to `request` found nobody who waits for it: an engine that stops a call says nothing of the question
+    /// the call had asked. So the request is over, unless something it saved or opened could not be taken back: a
+    /// refusal still does that.
+    pub(crate) fn found_nobody(&mut self, request: &ApprovalRequestId) -> DomainError {
+        let is_settled = !self.snapshot.open_unsettled_fences.contains_key(request)
+            && !self.snapshot.unsettled_policies.contains_key(request)
+            && !self.snapshot.unsettled_folder_rules.contains_key(request);
+        if is_settled {
+            self.withdraw(request);
+            return DomainError::UnknownRequest;
+        }
+        DomainError::ReplyRefused
     }
 
     /// True when `decision` already belongs to a different request: a decision id is minted for
@@ -445,11 +458,11 @@ impl PermissionsService {
                 self.snapshot.awaiting.insert(request.clone(), candidate);
                 return Err(DomainError::ReplyUnconfirmed);
             }
-            Err(MutationFailure::Definite { .. }) => {
+            Err(MutationFailure::Definite { error }) => {
                 self.snapshot.awaiting.remove(request);
                 // The durable record may stay at "awaiting"; that only refuses other decisions.
                 ports.record_decision_state(request, &DecisionState::Cleared).ok();
-                return Err(DomainError::ReplyRefused);
+                return Err(not_taken(error));
             }
         }
         let receipt = ApprovalReceipt {
@@ -526,7 +539,14 @@ impl PermissionsService {
         }
         match admission {
             Admission::Settled(receipt) => Ok(receipt),
-            Admission::Reconciling(candidate) => self.reply_and_settle(request, candidate, true, ports, clock),
+            Admission::Reconciling(candidate) => {
+                let settled = self.reply_and_settle(request, candidate, true, ports, clock);
+                if matches!(settled, Err(DomainError::UnknownRequest)) {
+                    // Most likely the first reply arrived: what the user allowed with it stays.
+                    self.withdraw(request);
+                }
+                settled
+            }
             Admission::Fresh(candidate) => {
                 if let Some(previous) = self.snapshot.unsettled_policies.get(request).cloned()
                     && (!is_persistent(scope) || previous.scope.as_ref() != Some(scope))
@@ -551,13 +571,16 @@ impl PermissionsService {
                     }
                 }
                 let settled = self.reply_and_settle(request, candidate, false, ports, clock);
-                if matches!(settled, Err(DomainError::ReplyRefused))
+                if matches!(settled, Err(DomainError::ReplyRefused | DomainError::UnknownRequest))
                     && let Some(unsettled) = self.snapshot.unsettled_policies.get(request).cloned()
                     && (!unsettled.has_additions() || ports.rollback_persisted_policy(&unsettled).is_ok())
                 {
                     self.snapshot.unsettled_policies.remove(request);
                 }
-                settled
+                match settled {
+                    Err(DomainError::UnknownRequest) => Err(self.found_nobody(request)),
+                    settled => settled,
+                }
             }
         }
     }
@@ -604,21 +627,25 @@ impl PermissionsService {
                 self.snapshot.awaiting_rejections.insert(request.clone(), candidate);
                 return Err(DomainError::ReplyUnconfirmed);
             }
-            Err(MutationFailure::Definite { .. }) => {
+            Err(MutationFailure::Definite { error }) => {
                 self.snapshot.awaiting_rejections.remove(request);
                 ports.record_decision_state(request, &DecisionState::Cleared).ok();
-                return Err(DomainError::ReplyRefused);
+                return Err(match not_taken(error) {
+                    DomainError::UnknownRequest => self.found_nobody(request),
+                    refused => refused,
+                });
             }
         }
         self.snapshot.awaiting_rejections.remove(request);
-        self.snapshot.pending.remove(request);
-        self.snapshot.directory_writes.remove(request);
-        self.snapshot.open_unsettled_fences.remove(request);
-        self.snapshot.unsettled_policies.remove(request);
-        self.snapshot.unsettled_folder_rules.remove(request);
+        self.withdraw(request);
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
         Ok(())
     }
+}
+
+/// Why the engine did not take a reply, as far as anybody goes by it: whether it knows the request at all.
+fn not_taken(error: DomainError) -> DomainError {
+    if error == DomainError::UnknownRequest { error } else { DomainError::ReplyRefused }
 }
 
 #[cfg(test)]

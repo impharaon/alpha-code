@@ -408,8 +408,7 @@ impl ApprovalDesk {
         let before = cards(&self.pending);
         for (request, _, _) in &before {
             if !held.iter().any(|connection| &connection.request == request) {
-                // Withdrawing cannot fail and reaches no port.
-                self.service.handle(PermissionsCommand::Withdrawn(request.clone()), &JournalOnly(None), clock).ok();
+                self.service.withdraw(request);
             }
         }
         self.pending.retain(|pending| {
@@ -472,6 +471,7 @@ impl ApprovalDesk {
 
     /// The engine no longer waits for `request`: it was answered, here or by another client.
     pub fn settled_by_engine(&mut self, request: &ApprovalRequestId) {
+        self.service.withdraw(request);
         self.pending.retain(|pending| &pending.request != request);
     }
 
@@ -574,8 +574,7 @@ impl ApprovalDesk {
         if egress.as_ref().is_some_and(|egress| !egress.is_held(&pending.request)) {
             // Its deadline passed or its client left. Nothing may be remembered for a connection that
             // was refused, so the card goes and the policy stays as it is.
-            let withdrawn = PermissionsCommand::Withdrawn(pending.request.clone());
-            self.service.handle(withdrawn, &JournalOnly(None), clock)?;
+            self.service.withdraw(&pending.request);
             self.pending.retain(|other| other.request != pending.request);
             return Err(ApprovalError::Unknown);
         }
@@ -697,9 +696,11 @@ impl ApprovalDesk {
             // The engine was not told, so nothing may act on it.
             self.computer_use.revoke(lease);
         }
-        let receipt = result?;
-        self.pending.retain(|other| other.request != pending.request);
-        Ok(receipt)
+        if !self.service.snapshot().pending.contains_key(&pending.request) {
+            // Decided, or nobody waits for it any more: nothing is left to press.
+            self.pending.retain(|other| other.request != pending.request);
+        }
+        Ok(result?)
     }
 
     /// The account, engine generation or workspace changed: nothing shown before can be decided, and
@@ -1904,14 +1905,13 @@ mod tests {
     #[derive(Default)]
     struct Replies {
         sent: Mutex<Vec<&'static str>>,
-        refuse: std::sync::atomic::AtomicBool,
+        refusal: Mutex<Option<PermissionsError>>,
     }
 
     impl Replies {
         fn note(&self, reply: &'static str) -> Result<(), MutationFailure<PermissionsError>> {
             lock(&self.sent).push(reply);
-            let refused = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
-            if refused { Err(MutationFailure::definite(PermissionsError::ReplyRefused)) } else { Ok(()) }
+            lock(&self.refusal).clone().map_or(Ok(()), |error| Err(MutationFailure::definite(error)))
         }
     }
 
@@ -1964,10 +1964,10 @@ mod tests {
 
         // An answer the engine never took allows nothing.
         let card = ask(&mut desk, "per_lost");
-        replies.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        *lock(&replies.refusal) = Some(PermissionsError::ReplyRefused);
         assert!(answer(&mut desk, &card, ApprovalChoice::Session).is_err());
         assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
-        replies.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+        *lock(&replies.refusal) = None;
 
         // For the session: every call, and the next request needs no answer.
         assert_eq!(answer(&mut desk, &card, ApprovalChoice::Session).unwrap().unwrap().scope, ApprovalScope::Session);
@@ -2041,14 +2041,20 @@ mod tests {
         // The user takes the rule back while the answer is on its way.
         let card = ask(&mut desk, "per_3");
         assert_eq!(desk.answered_before(&clock).next(), Some((card.clone(), ApprovalChoice::UnderRule)));
-        let scope = ApprovalScope::Project { project_id: origin.project, workspace_key: "wsp_1".to_owned() };
-        let partitions = partitions_of(&scope, None, origin.engines);
+        let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key: "wsp_1".to_owned() };
+        let partitions = partitions_of(&scope, None, origin.engines.clone());
         policy.take_back_rule(&partitions, "shell", "cargo test").unwrap();
         let late = decide(&mut desk, &card, ApprovalChoice::UnderRule, &policy, Some(&port), &clock);
         assert_eq!((late, lock(&replies.sent).len()), (Err(ApprovalError::RuleGone), 2), "nothing is allowed");
         assert_eq!((desk.answered_before(&clock).next(), desk.pending().len()), (None, 1), "the user is asked");
         decide(&mut desk, &card, ApprovalChoice::Deny, &policy, Some(&port), &clock).unwrap();
         assert_eq!(lock(&replies.sent).last(), Some(&"reject"));
+
+        // The call was stopped, which the engine does not say. Its card goes with the first press on it.
+        let card = ask(&mut desk, "per_4");
+        *lock(&replies.refusal) = Some(PermissionsError::UnknownRequest);
+        let gone = decide(&mut desk, &card, ApprovalChoice::Once, &policy, Some(&port), &clock);
+        assert_eq!((gone, desk.pending().len()), (Err(PermissionsError::UnknownRequest.into()), 0));
     }
 
     #[test]

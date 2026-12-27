@@ -780,37 +780,40 @@ fn a_chat_begins_with_what_its_first_command_asks() {
     assert_eq!(on_its_way.iter().map(|sent| sent.said.text.as_str()).collect::<Vec<_>>(), ["/deploy now"]);
 }
 
-/// A prompt that is held back before the engine is no submission. That the one it was before may have arrived is not
-/// forgotten.
+/// A prompt that is held back before the engine is no submission, unless it went out before: that it may have arrived is
+/// not forgotten, nor that a message may have whose words it says.
 #[test]
 fn holding_a_prompt_back_forgets_nothing_of_it() {
-    let (engine, ids) = (
-        ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown),
-        SequentialIdMint::default(),
-    );
-    let mut sessions = SessionService::new();
-    let chat = key(1, Some("ses_1"));
-    let hold_back = |sessions: &mut SessionService| {
-        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
-        let message = sent.submission().message_id.clone();
-        sessions.begin_prompt_submission(sent);
-        sessions.prompt_not_sent(&message);
-        sessions.snapshot().submissions.get(&message).map(|record| record.state)
-    };
-    let may_have_arrived = |sessions: &mut SessionService| {
-        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
-        let unclear: Vec<_> = sent.unclear.iter().map(|sent| sent.submission.message_id.clone()).collect();
-        sessions.give_back(sent);
-        unclear
-    };
-    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/etc/hosts is empty") }).unwrap();
-    assert_eq!(hold_back(&mut sessions), None);
-    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
-    for _ in 0..2 {
-        assert_eq!(hold_back(&mut sessions), None);
-        let shown = sessions.snapshot().composed_submission(&chat).map(|sent| sent.submission.message_id.clone());
-        assert_eq!(shown.as_ref(), engine.sent_ids().first(), "the page still says that nobody knows");
-        assert_eq!(may_have_arrived(&mut sessions), engine.sent_ids());
+    let unknown = Some(SubmissionState::Unconfirmed { cause: AmbiguousCause::Timeout });
+    for (behind, before, held) in [("", vec![], unknown), ("\n\nand another", vec![0_usize], None)] {
+        let (engine, ids) = (
+            ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown),
+            SequentialIdMint::default(),
+        );
+        let mut sessions = SessionService::new();
+        let chat = key(1, Some("ses_1"));
+        let hold_back = |sessions: &mut SessionService| {
+            let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+            let (message, unclear) = (sent.submission().message_id.clone(), sent.unclear.clone());
+            sessions.begin_prompt_submission(sent);
+            sessions.prompt_not_sent(&message);
+            let state = sessions.snapshot().submissions.get(&message).map(|record| record.state);
+            (state, unclear.into_iter().map(|sent| sent.submission.message_id).collect::<Vec<_>>())
+        };
+        let says = |sessions: &mut SessionService, text: String| {
+            sessions.apply(Command::EditDraft { key: chat.clone(), text }).unwrap();
+        };
+        says(&mut sessions, String::from("/etc/hosts is empty"));
+        assert_eq!(hold_back(&mut sessions), (None, vec![]));
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        let first = engine.sent_ids()[0].clone();
+        says(&mut sessions, format!("/etc/hosts is empty{behind}"));
+        for _ in 0..2 {
+            let before = before.iter().map(|_| first.clone()).collect::<Vec<_>>();
+            assert_eq!(hold_back(&mut sessions), (held, before), "{behind:?}");
+            let shown = sessions.snapshot().composed_submission(&chat).map(|sent| sent.submission.message_id.clone());
+            assert_eq!(shown.as_ref(), Some(&first), "{behind:?}: the page still says that nobody knows");
+        }
     }
 }
 

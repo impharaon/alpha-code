@@ -1413,8 +1413,8 @@ impl SessionService {
 
     /// Completes returning `id` to its draft (in the composer, or beside it while something newer is written)
     /// and removes `id` from `outgoing`. If `id` had already been sent toward an engine (e.g. restored after
-    /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord`: it is asked for before its words go
-    /// out again.
+    /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord`: resending reuses `id`, and it is
+    /// asked for before its words go out again.
     pub fn finish_outgoing_return_to_draft(&mut self, id: &MessageId) {
         self.stops_before_it_goes(id);
         let Some(mut rec) = self.snapshot.outgoing.remove(id) else {
@@ -1474,8 +1474,8 @@ impl SessionService {
         let about = latest.iter().filter(|(_, latest)| *latest == id).map(|(key, _)| key.clone());
         for key in about.collect::<Vec<_>>() {
             let sent = |back: &Repeated| self.snapshot.submissions.get(&back.message);
-            let is_unknown = |sent: &SubmissionRecord| matches!(sent.state, SubmissionState::Unconfirmed { .. });
-            let before = self.back_in(&key).into_iter().rfind(|back| sent(back).is_some_and(is_unknown));
+            let before =
+                self.back_in(&key).into_iter().rfind(|back| sent(back).is_some_and(SubmissionRecord::is_unknown));
             match before {
                 Some(back) => _ = self.snapshot.latest.insert(key, back.message),
                 None => _ = self.snapshot.latest.remove(&key),

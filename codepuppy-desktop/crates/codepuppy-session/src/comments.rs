@@ -247,21 +247,11 @@ impl Snapshot {
         joined(told)
     }
 
-    /// `parts` of a message from the draft of `key` with the comments behind them in place of those it had, and
-    /// which ones these are.
-    pub(crate) fn with_comments(
-        &self,
-        key: &DraftKey,
-        text: &str,
-        mut parts: Vec<PromptPartSnapshotV1>,
-        is_outdated: &dyn Fn(&CommentedLine) -> bool,
-    ) -> (Vec<PromptPartSnapshotV1>, Claim) {
+    /// The comments that go along with a message that says `text` from the draft of `key`.
+    pub(crate) fn claimed(&self, key: &DraftKey, text: &str, is_outdated: &dyn Fn(&CommentedLine) -> bool) -> Claim {
         let outdated = self.comments_of(key).iter().filter(|comment| is_outdated(&comment.line));
         let outdated = outdated.map(|comment| comment.id).collect();
-        let claim = Claim { taken: self.comments_of(key).to_vec(), is_sure: slash_call(text).is_none(), outdated };
-        parts.retain(|part| !is_comments(part));
-        parts.extend(claim.part());
-        (parts, claim)
+        Claim { taken: self.comments_of(key).to_vec(), is_sure: slash_call(text).is_none(), outdated }
     }
 
     /// The comments of `claim` are over the composer of `key` no more, except what was changed since.

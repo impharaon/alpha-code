@@ -214,7 +214,7 @@ fn only_what_went_along_is_gone() {
 }
 
 #[test]
-fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_with_them() {
+fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_as_the_same_one() {
     let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
     write(&mut sessions, &chat, "看一下");
     let one = sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), String::from("one"));
@@ -223,12 +223,13 @@ fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_with_them() {
     for receipt in [PromptReceipt::from(definite(DefiniteSendError::Conflict)), unknown] {
         let before = send(&mut sessions, &chat, &ids, receipt);
         assert_eq!(notes(&sessions, &chat), ["one"]);
-        let again = would_send(&mut sessions, &chat, &ids);
-        assert_ne!(again.message_id, before.message_id);
-        assert_eq!(PromptSubmissionSnapshot { message_id: before.message_id.clone(), ..again }, before);
+        assert_eq!(would_send(&mut sessions, &chat, &ids), before);
     }
+    // With another comment it is another message, also when only that is new.
+    let before = would_send(&mut sessions, &chat, &ids);
     sessions.rewrite_comment(&chat, one, String::from("one, but better"));
     let after = would_send(&mut sessions, &chat, &ids);
+    assert_ne!(after.message_id, before.message_id);
     assert_eq!(texts(&after).len(), 1, "the comments as they were are not in it");
     sessions.remove_comment(&chat, one);
     assert_eq!(texts(&would_send(&mut sessions, &chat, &ids)), Vec::<&str>::new());
@@ -349,4 +350,18 @@ fn editing_a_message_restores_its_comments_and_undo_brings_back_prior_comments()
     assert!(texts(&sent).iter().any(|t| t.contains("note: alpha") && t.contains("note: beta")));
     assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("before draft"));
     assert_eq!(notes(&sessions, &chat), ["keep prior"]);
+}
+
+/// What goes to the engine with it is what makes it the same message: a comment that is about another turn by now says so.
+#[test]
+fn a_message_whose_comment_is_outdated_since_is_another_message() {
+    for is_outdated in [false, true] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        write(&mut sessions, &chat, "check it");
+        sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "let a = 1;"), String::from("why"));
+        let first = send(&mut sessions, &chat, &ids, ambiguous(AmbiguousCause::Timeout).into());
+        let now = sessions.prepare_with_comments(&chat, dir(), PromptOrigin::Composer, &ids, &|_| is_outdated).unwrap();
+        let again = now.submission();
+        assert_eq!((again.message_id == first.message_id, again.parts == first.parts), (!is_outdated, !is_outdated));
+    }
 }

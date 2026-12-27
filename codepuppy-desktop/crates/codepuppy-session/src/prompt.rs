@@ -1,6 +1,6 @@
 //! Prompt submission preparation: what a press of send makes of a draft.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, IdError, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, IdError, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
@@ -39,6 +39,8 @@ impl PromptOrigin {
 /// Content and destination of the next submission, before its ids are assigned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptInput {
+    /// The message it is another attempt of. `None`: one of its own, whose id is made with the submission.
+    pub message_id: Option<MessageId>,
     pub directory: CanonicalDirectory,
     /// `None` starts a new session whose id is made with the submission.
     pub session_id: Option<SessionId>,
@@ -64,15 +66,20 @@ pub(crate) fn same_revision(before: Option<&Sha256Digest>, after: Option<&Sha256
     }
 }
 
-/// Assigns the ids of a submission. Every press makes a message of its own, whatever went out before it: that two say the
-/// same makes them no less two. A new chat gets its session id with its first message.
+/// Assigns the ids of a submission. That two say the same makes them no less two; another attempt of one keeps its id, by
+/// which the engine takes it once, and says the delivery, the tier and the execution agent of now. A new chat gets its
+/// session id with its first message.
 pub fn prepare_submission(next: PromptInput, ids: &dyn IdMintPort) -> Result<PromptSubmissionSnapshot, IdError> {
     let session_id = match next.session_id {
         Some(session) => session,
         None => ids.mint_session_id()?,
     };
+    let message_id = match next.message_id {
+        Some(message) => message,
+        None => ids.mint_message_id()?,
+    };
     Ok(PromptSubmissionSnapshot {
-        message_id: ids.mint_message_id()?,
+        message_id,
         session_id: Some(session_id),
         directory: next.directory,
         delivery: next.origin.delivery(),

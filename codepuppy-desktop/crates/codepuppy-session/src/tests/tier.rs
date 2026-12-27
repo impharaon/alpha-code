@@ -268,10 +268,10 @@ fn a_prompt_on_its_way_keeps_the_tier_it_was_sent_with_and_the_choice_made_since
     assert_eq!(send(&mut sessions, &bound, "two", &engine, &ids).as_deref(), Some(UNSANDBOXED_AGENT));
 }
 
-/// Another window may have changed the tier of the chat meanwhile. What came back goes in the one it was sent in, and in
-/// another one when the user chose that since.
+/// Another window may have changed the tier of the chat meanwhile; the same words under another agent
+/// would be another message, and the engine might answer both.
 #[test]
-fn a_prompt_whose_outcome_is_unknown_is_sent_again_in_the_tier_of_its_window() {
+fn a_prompt_whose_outcome_is_unknown_is_sent_again_as_the_same_message() {
     let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
     let engine = ScriptedEngine::new(
         [ambiguous(AmbiguousCause::Timeout), PromptAdmission::Admitted, PromptAdmission::Admitted],
@@ -283,9 +283,10 @@ fn a_prompt_whose_outcome_is_unknown_is_sent_again_in_the_tier_of_its_window() {
     send(&mut sessions, &elsewhere, "other", &engine, &ids);
     send(&mut sessions, &chat, "one", &engine, &ids);
     let sent = engine.sent_ids();
-    assert!(sent.len() == 3 && sent[0] != sent[2], "each press is a message of its own");
+    assert_eq!((sent.len(), &sent[0]), (3, &sent[2]), "the engine admits it once");
 
-    // The execution agent of the next one is named anew from the tier of now.
+    // U-39 (design 4.12): changing only the permission tier after a timeout keeps the same message id
+    // and computes the execution agent name anew from the tier of now.
     for (index, (from, to, expected_agent)) in [
         (PermissionTier::Auto, PermissionTier::Ask, Some(ASK_AGENT)),
         (PermissionTier::Auto, PermissionTier::ReadOnly, Some(READONLY_AGENT)),
@@ -303,11 +304,11 @@ fn a_prompt_whose_outcome_is_unknown_is_sent_again_in_the_tier_of_its_window() {
         assert_eq!(send(&mut sessions, &last, "甲", &refused, &ids).as_deref(), expected_agent, "{from:?} -> {to:?}");
         let sent = refused.sent.lock().unwrap();
         assert_eq!(sent.len(), 2, "{from:?} -> {to:?}");
-        assert_ne!(sent[0].message_id, sent[1].message_id, "{from:?} -> {to:?}");
+        assert_eq!(sent[0].message_id, sent[1].message_id, "{from:?} -> {to:?}");
         assert_eq!(sent[1].tier, Some(to), "{from:?} -> {to:?}");
         assert_eq!(
             sessions.snapshot().admitted.get(&session(&chat_id)),
-            Some(&vec![sent[1].message_id.clone()]),
+            Some(&vec![sent[0].message_id.clone()]),
             "{from:?} -> {to:?}"
         );
     }
@@ -389,7 +390,7 @@ fn after_a_restart_a_chat_goes_on_in_the_tier_of_the_last_press() {
         let silent = timed_out();
         choose(&mut earlier, &chat, first);
         send(&mut earlier, &chat, "tidy up", &silent, &ids);
-        let mut old = silent.sent_ids()[0].clone();
+        let old = silent.sent_ids()[0].clone();
         let from = if is_sent_again { &elsewhere } else { &chat };
         choose(&mut earlier, from, last);
         let live = engine();
@@ -400,8 +401,7 @@ fn after_a_restart_a_chat_goes_on_in_the_tier_of_the_last_press() {
         if is_sent_again {
             let silent = timed_out();
             send(&mut earlier, &chat, "tidy up", &silent, &ids);
-            assert_ne!(silent.sent_ids()[0], old, "it is another message");
-            old = silent.sent_ids()[0].clone();
+            assert_eq!(silent.sent_ids(), std::slice::from_ref(&old), "it is the same message");
         }
         earlier.keep_drafts();
         let kept = earlier.snapshot().unsent.encode();

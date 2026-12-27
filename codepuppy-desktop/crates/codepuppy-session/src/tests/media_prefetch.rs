@@ -161,7 +161,7 @@ fn a_ready_transcript_is_bound_into_the_first_send_and_is_not_cancelled_after() 
 }
 
 #[test]
-fn an_unfinished_transcript_never_blocks_the_send_and_goes_along_once_it_is_ready() {
+fn an_unfinished_transcript_never_blocks_the_send_and_a_retry_keeps_its_message_id() {
     let mut sessions = SessionService::new();
     let ids = SequentialIdMint::default();
     let a = key(1, Some("ses_1"));
@@ -171,7 +171,7 @@ fn an_unfinished_transcript_never_blocks_the_send_and_goes_along_once_it_is_read
     let first = sessions.submit_prompt(&a, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
     let SubmitOutcome::Unconfirmed { message_id, .. } = first else { panic!("{first:?}") };
     assert_eq!(engine.sent.lock().unwrap()[0].parts.len(), 1, "the raw file goes out without waiting");
-    // The transcript gets ready before the user sends it again.
+    // The transcript gets ready before the user retries: the retry keeps the same content and id.
     sessions
         .apply(Command::TranscriptProgress {
             prefetch: prefetch(0x04),
@@ -179,9 +179,9 @@ fn an_unfinished_transcript_never_blocks_the_send_and_goes_along_once_it_is_read
         })
         .unwrap();
     let retry = sessions.submit_prompt(&a, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
-    assert!(matches!(&retry, SubmitOutcome::Admitted { message_id: id, .. } if id != &message_id), "{retry:?}");
+    assert!(matches!(&retry, SubmitOutcome::Admitted { message_id: id, .. } if id == &message_id), "{retry:?}");
     let sent = engine.sent.lock().unwrap();
-    assert_eq!((&sent[1].parts[..1], sent[1].parts.len()), (&sent[0].parts[..], 2));
+    assert_eq!(sent[0].parts, sent[1].parts);
 }
 
 #[test]

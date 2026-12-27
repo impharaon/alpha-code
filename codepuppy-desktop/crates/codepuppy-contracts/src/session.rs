@@ -92,7 +92,7 @@ pub enum CallKind {
     Command,
 }
 
-/// Content and destination of a submission. Every press of send makes one, with a message id of its own.
+/// Content and destination of a submission. One that is sent again as it was reuses the same message id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptSubmissionSnapshot {

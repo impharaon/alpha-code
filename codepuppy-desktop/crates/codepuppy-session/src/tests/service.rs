@@ -1,6 +1,6 @@
 //! Drafts per window, single send, read-only reconciliation (AC-08, AC-19, G3).
 
-use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -201,20 +201,20 @@ fn ambiguous_unconfirmed_keeps_draft_and_message_id_and_never_resends() {
 }
 
 #[test]
-fn what_is_sent_again_after_an_unknown_outcome_is_another_message_and_is_asked_for_first() {
+fn user_retry_after_unconfirmed_reuses_the_message_id_and_appears_once() {
     let mut sessions = SessionService::new();
     let ids = SequentialIdMint::default();
     let a = key(1, Some("ses_1"));
     write_draft(&mut sessions, &a, TEXT);
     let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::StillUnknown);
     let first = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    // The user presses send again on the unchanged draft: same message id, engine dedupes.
     engine.answer_next(PromptAdmission::Admitted);
-    let retry = message_of(&submit(&mut sessions, &a, &engine, &ids));
-    assert_ne!(retry, first);
-    assert_eq!(engine.sent_ids(), vec![first.clone(), retry.clone()]);
-    assert!(engine.probed.lock().unwrap().iter().any(|(_, id)| *id == first), "before its words go out again");
-    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![retry]);
-    assert!(sessions.snapshot().outgoing.keys().all(|id| *id != first), "no draft has it any more");
+    let retry = submit(&mut sessions, &a, &engine, &ids);
+    assert_eq!(message_of(&retry), first);
+    assert_eq!(engine.sent_ids(), vec![first.clone(), first.clone()]);
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![first]);
+    assert!(sessions.snapshot().submissions.is_empty());
     assert!(!sessions.snapshot().drafts.contains_key(&a));
 }
 
@@ -282,7 +282,7 @@ fn new_content_after_unconfirmed_mints_a_new_id_and_keeps_the_old_one_reconcilab
 }
 
 #[test]
-fn superseded_refusal_is_dropped() {
+fn superseded_refusal_is_dropped_and_retry_after_refusal_reuses_the_id() {
     let mut sessions = SessionService::new();
     let ids = SequentialIdMint::default();
     let a = key(1, Some("ses_1"));
@@ -293,16 +293,15 @@ fn superseded_refusal_is_dropped() {
     );
     let first = message_of(&submit(&mut sessions, &a, &engine, &ids));
     let again = message_of(&submit(&mut sessions, &a, &engine, &ids));
-    assert_ne!(again, first);
-    assert!(!sessions.snapshot().submissions.contains_key(&first), "nothing left to reconcile for a refusal");
+    assert_eq!(again, first, "unchanged content keeps its id after a definite refusal");
     assert_eq!(
-        sessions.snapshot().submissions[&again].state,
+        sessions.snapshot().submissions[&first].state,
         SubmissionState::Rejected { error: DefiniteSendError::Conflict }
     );
     sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("改正后的输入") }).unwrap();
     let corrected = message_of(&submit(&mut sessions, &a, &engine, &ids));
-    assert_ne!(corrected, again);
-    assert!(!sessions.snapshot().submissions.contains_key(&again), "nothing left to reconcile for a refusal");
+    assert_ne!(corrected, first);
+    assert!(!sessions.snapshot().submissions.contains_key(&first), "nothing left to reconcile for a refusal");
 }
 
 #[test]
@@ -319,6 +318,82 @@ fn new_session_draft_records_the_admitted_message_under_the_minted_session() {
     assert_eq!(engine.sent.lock().unwrap()[0].session_id, Some(minted.clone()));
     assert_eq!(engine.probed.lock().unwrap().as_slice(), [(minted.clone(), message_id.clone())]);
     assert_eq!(sessions.snapshot().admitted[&minted], vec![message_id]);
+}
+
+/// One nobody heard of is asked for before each further attempt, also when those between were refused.
+#[test]
+fn a_refusal_says_nothing_of_the_attempt_before_it() {
+    let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    write_draft(&mut sessions, &chat, TEXT);
+    let mut seen = Vec::new();
+    for answer in [
+        definite(DefiniteSendError::Conflict),
+        ambiguous(AmbiguousCause::Timeout),
+        definite(DefiniteSendError::Conflict),
+        definite(DefiniteSendError::Conflict),
+        PromptAdmission::Admitted,
+    ] {
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let message = sent.submission().message_id.clone();
+        seen.push((message.as_str().to_owned(), sent.is_unclear));
+        sessions.begin_prompt_submission(sent);
+        sessions.settle_prompt_submission(&message, answer.into()).unwrap();
+    }
+    let first = seen[0].0.clone();
+    assert_eq!(seen, [false, false, true, true, true].map(|is_unclear| (first.clone(), is_unclear)));
+}
+
+/// An id is for one chat: what came back is the same message there and another one elsewhere.
+#[test]
+fn what_came_back_keeps_its_id_only_for_the_chat_it_went_to() {
+    let elsewhere = CanonicalDirectory::new("/Users/a/other").unwrap();
+    for is_admitted in [true, false] {
+        let (mut sessions, ids, slot) = (SessionService::new(), SequentialIdMint::default(), key(1, None));
+        let press = |sessions: &mut SessionService, key: &DraftKey, directory: &CanonicalDirectory| {
+            let sent =
+                sessions.prepare_prompt_submission(key, directory.clone(), PromptOrigin::Composer, &ids).unwrap();
+            let submission = sent.submission().clone();
+            sessions.begin_prompt_submission(sent);
+            submission
+        };
+        write_draft(&mut sessions, &slot, "first");
+        let first = press(&mut sessions, &slot, &dir());
+        write_draft(&mut sessions, &slot, "second");
+        let second = press(&mut sessions, &slot, &elsewhere);
+        assert_ne!(first.session_id, second.session_id);
+        sessions.settle_prompt_submission(&first.message_id, ambiguous(AmbiguousCause::Timeout).into()).unwrap();
+        let answer = if is_admitted { PromptAdmission::Admitted } else { definite(DefiniteSendError::Conflict) };
+        sessions.settle_prompt_submission(&second.message_id, answer.into()).unwrap();
+        // The new chat of this window became the one the second message began.
+        let chat = if is_admitted { DraftKey { session: second.session_id.clone(), ..slot } } else { slot };
+        let again = press(&mut sessions, &chat, &dir());
+        let expected = if is_admitted { second.session_id } else { first.session_id };
+        assert_eq!(
+            (again.text.as_str(), again.message_id == first.message_id, again.session_id),
+            ("first", !is_admitted, expected)
+        );
+    }
+
+    // Also in another window, where something else was to begin a chat.
+    let (mut sessions, ids, slots) = (SessionService::new(), SequentialIdMint::default(), [key(1, None), key(2, None)]);
+    sessions.apply(Command::UnsentRead { texts: crate::unsent::UnsentTexts::default() }).unwrap();
+    let answers = [definite(DefiniteSendError::Conflict), ambiguous(AmbiguousCause::Timeout)];
+    let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
+    for (slot, text) in [(&slots[1], "other"), (&slots[0], "first")] {
+        write_draft(&mut sessions, slot, text);
+        submit(&mut sessions, slot, &engine, &ids);
+    }
+    sessions.apply(Command::EditDraft { key: slots[1].clone(), text: String::new() }).unwrap();
+    sessions.apply(Command::SetDraftAttachments { key: slots[1].clone(), attachments: Vec::new() }).unwrap();
+    sessions.apply(Command::WindowClosed { window: slots[0].window }).unwrap();
+    sessions.apply(Command::ChatShown { key: slots[1].clone() }).unwrap();
+    submit(&mut sessions, &slots[1], &engine, &ids);
+    let sent = engine.sent.lock().unwrap();
+    let is_same = |last: usize| {
+        (&sent[last].text, &sent[last].message_id, &sent[last].session_id)
+            == (&sent[1].text, &sent[1].message_id, &sent[1].session_id)
+    };
+    assert_eq!((sent.len(), is_same(0), is_same(2)), (3, false, true), "{sent:?}");
 }
 
 #[test]

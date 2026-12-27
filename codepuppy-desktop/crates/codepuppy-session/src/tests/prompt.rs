@@ -2,7 +2,7 @@
 
 use codepuppy_contracts::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
-use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT};
 use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
@@ -12,6 +12,7 @@ use crate::prompt::{PromptInput, PromptOrigin, prepare_submission};
 
 fn input(session_id: Option<&str>) -> PromptInput {
     PromptInput {
+        message_id: None,
         directory: dir(),
         session_id: session_id.map(session),
         origin: PromptOrigin::Composer,
@@ -51,13 +52,32 @@ fn a_followup_send_carries_the_users_followup_preference() {
     }
 }
 
-/// The user presses send twice: that makes two messages, also when both say the same to the same chat.
+/// Two messages are two also when both say the same to the same chat.
 #[test]
-fn every_press_makes_a_message_of_its_own() {
+fn what_says_the_same_is_another_message() {
     let ids = SequentialIdMint::default();
-    let [first, again] = [(); 2].map(|()| prepare_submission(input(Some("ses_a")), &ids).unwrap());
-    assert_ne!(again.message_id, first.message_id);
-    assert_eq!(again, PromptSubmissionSnapshot { message_id: again.message_id.clone(), ..first });
+    let [first, other] = [(); 2].map(|()| prepare_submission(input(Some("ses_a")), &ids).unwrap());
+    assert_ne!(other.message_id, first.message_id);
+    assert_eq!(other, PromptSubmissionSnapshot { message_id: other.message_id.clone(), ..first });
+}
+
+/// The message may be there already, so another attempt of it keeps its id. It says the delivery, the tier and the
+/// execution agent of now (design 4.12).
+#[test]
+fn another_attempt_keeps_the_id_and_says_the_tier_and_delivery_of_now() {
+    let ids = SequentialIdMint::default();
+    let first = prepare_submission(input(Some("ses_a")), &ids).unwrap();
+    for (tier, agent) in
+        [(PermissionTier::Ask, ASK_AGENT), (PermissionTier::ReadOnly, READONLY_AGENT), (PermissionTier::Auto, "build")]
+    {
+        for origin in [PromptOrigin::Composer, PromptOrigin::DockImmediateInsert] {
+            let (agent, tier) = (Some(agent.to_owned()), Some(tier));
+            let of = Some(first.message_id.clone());
+            let next = PromptInput { message_id: of, origin, agent: agent.clone(), tier, ..input(Some("ses_a")) };
+            let said = PromptSubmissionSnapshot { delivery: origin.delivery(), agent, tier, ..first.clone() };
+            assert_eq!(prepare_submission(next, &ids).unwrap(), said);
+        }
+    }
 }
 
 #[test]

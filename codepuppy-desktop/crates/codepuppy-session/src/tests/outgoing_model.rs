@@ -4,7 +4,9 @@
 //! What happens by itself, or is the next thing the user does, costs nothing and can happen at any time: a press, a
 //! step and its answer, what an engine reports, the disk and the queue that are back. What goes wrong or is changed
 //! costs one of [`TROUBLES`]: an answer that is lost, a write that fails, an engine that ends, a folder that is taken
-//! back, a window that is closed, another account, the end of the application, a wish. A second walk has two messages
+//! back, a window that is closed, another account, the end of the application, a wish. How often the user sends it again
+//! as it came back costs nothing either, nor that a look-up says nothing or that a request arrives after its answer was
+//! given up: it is one message, and the engine takes it once. A second walk has two messages
 //! of one chat and a third one two [`commands`]. None stops before it saw every state there is, and it fails where it
 //! would have to.
 
@@ -43,8 +45,8 @@ use crate::{
 
 /// How much can go wrong or be changed on one way.
 const TROUBLES: u8 = 3;
-/// How often the user sends it on one way: every press makes a message.
-const MAX_IDS: u8 = 2;
+/// Every id but the first takes a message that nobody has any more, which takes one as well, or one that was changed.
+const MAX_IDS: u8 = TROUBLES + 2;
 const PDF_URL: &str = "file:///Users/a/project/report.pdf";
 const MSG_TEXT: &str = "check report";
 
@@ -67,8 +69,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let ids = SequentialIdMint::default();
-        // The pair has one more.
-        let messages = (0..=MAX_IDS).map(|_| {
+        let messages = (0..MAX_IDS).map(|_| {
             let message = ids.mint_message_id().unwrap();
             let id = InboxItemId::new(message.as_str()).unwrap();
             (message, QueuedPrompt { id, text: String::from(MSG_TEXT), delivery: PromptDelivery::Queue })
@@ -280,10 +281,11 @@ impl SentDigest {
 struct StateKey {
     facts: [bool; 13],
     troubles: u8,
-    presses: u8,
+    changes: u8,
     engine: u8,
     queue: u8,
     delivered: u8,
+    late: u8,
     jobs: Vec<JobDigest>,
     records: Vec<(u8, RecordDigest, Vec<u8>)>,
     sent: Vec<(u8, SentDigest)>,
@@ -314,8 +316,11 @@ struct World {
     /// An engine was lost, another account came or it is another run, and the user did not go on since.
     rests: bool,
     troubles: u8,
-    /// How often the user can still send it.
-    presses: u8,
+    /// How often the user can still change what came back, which is another message then. What says the same goes out
+    /// twice where nobody can tell that the first one arrived.
+    changes: u8,
+    /// Whether nobody can tell: a look-up says nothing, and a request arrives after its answer was given up.
+    can_be_unheard: bool,
     /// Whether the disk and the queue of steps can be full. Where they cannot, what is written is there at once.
     can_be_full: bool,
     jobs: Vec<Job>,
@@ -331,11 +336,15 @@ struct World {
     /// The number of the id in the queue of the engines, and of the one that was carried out.
     queue: u8,
     delivered: u8,
+    /// The message whose request is still on its way to the engine that runs, though nobody waits for its answer. One the
+    /// engine let go of, or has not as it was asked for, does not come any more: that is as far as it can be asked.
+    late: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Press,
+    PressChanged,
     GoesOn,
     Wish(OutgoingWish),
     WindowOpen(bool),
@@ -343,6 +352,7 @@ enum Event {
     BackoffOver,
     Saved(bool),
     TakenIn,
+    TakenInLate,
     SendAdmitted,
     SendLost,
     SendRefused,
@@ -402,7 +412,7 @@ fn started(message: &MessageId) -> TimelineEvent {
 }
 
 impl World {
-    fn initial(presses: u8, troubles: u8, fx: &Fixture, cache: &mut DiskCache) -> Self {
+    fn initial(changes: u8, troubles: u8, fx: &Fixture, cache: &mut DiskCache) -> Self {
         let mut sessions = SessionService::new();
         let open_window = 1;
         let key = fx.key_for(open_window);
@@ -433,7 +443,8 @@ impl World {
             given_over: false,
             rests: false,
             troubles,
-            presses,
+            changes,
+            can_be_unheard: false,
             can_be_full: true,
             jobs: Vec::new(),
             disk_doc,
@@ -446,6 +457,7 @@ impl World {
             fence_taken_back: false,
             queue: 0,
             delivered: 0,
+            late: 0,
         };
         world.refresh_drafts(fx);
         world
@@ -615,7 +627,7 @@ impl World {
         for index in 0..self.jobs.len() {
             self.the_answer(index, fx, cache, &mut out)?;
         }
-        self.the_engines(fx, cache, &mut out);
+        self.the_engines(fx, cache, &mut out)?;
         self.the_surroundings(fx, cache, &mut out);
         Ok(out)
     }
@@ -629,18 +641,28 @@ impl World {
         let rec = self.record();
         let key = fx.key_for(self.open_window);
         let is_there_to_send = self.window_open && self.drafts.open_intact && !self.drop_wished;
-        if is_there_to_send && rec.is_none_or(OutgoingRecord::is_in_draft) && self.presses > 0 {
+        let is_sent = |event: Event| match event {
+            Event::PressChanged => self.changes > 0 && self.message > 0,
+            _ => true,
+        };
+        let presses = [Event::Press, Event::PressChanged].into_iter().filter(|event| is_sent(*event));
+        for event in presses.filter(|_| is_there_to_send && rec.is_none_or(OutgoingRecord::is_in_draft)) {
             let mut next = self.clone();
-            next.presses -= 1;
+            if event == Event::PressChanged {
+                next.changes -= 1;
+                for text in [format!("{MSG_TEXT}\n\nor not"), String::from(MSG_TEXT)] {
+                    next.sessions.apply(Command::EditDraft { key: key.clone(), text }).unwrap();
+                }
+            }
             let ids = SequentialIdMint::default();
             (0..self.minted).for_each(|_| drop(ids.mint_message_id()));
             let sent =
                 next.sessions.prepare_prompt_submission(&key, fx.directory.clone(), PromptOrigin::Composer, &ids);
             next.message = fx.number(sent.unwrap().submission().message_id.as_str());
-            next.minted = next.message;
+            next.minted = next.minted.max(next.message);
             (next.rests, next.is_stopped) = (false, false);
             next.flush(fx, cache);
-            out.push((Event::Press, true, next));
+            out.push((event, true, next));
         }
         let records = &self.sessions.snapshot().outgoing;
         if records.values().any(OutgoingRecord::waits_for_user) {
@@ -760,7 +782,12 @@ impl World {
                 let sent = |next: &mut Self, receipt: PromptReceipt| {
                     next.sessions.end_outgoing_send(id, Some(engine), receipt, !job.is_stale);
                 };
-                ends(Event::SendLost, !runs(engine), &mut |next| sent(next, unknown()));
+                ends(Event::SendLost, !runs(engine), &mut |next| {
+                    if self.can_be_unheard && runs(engine) && !job.arrived {
+                        next.late = job.message;
+                    }
+                    sent(next, unknown());
+                });
                 if !runs(engine) {
                     return Ok(());
                 }
@@ -779,18 +806,28 @@ impl World {
                     };
                     let receipt = if is_found { found } else { PromptAdmission::Admitted.into() };
                     ends(Event::SendAdmitted, true, &mut |next| sent(next, receipt.clone()));
-                    return Ok(());
+                    if job.arrived || !self.can_be_unheard {
+                        return Ok(());
+                    }
                 }
                 let arrived = job.unclear.iter().filter(|earlier| self.has(**earlier));
                 let arrived: Vec<_> = arrived.map(|earlier| fx.id(*earlier).clone()).collect();
                 if !arrived.is_empty() {
                     // All it says is there already.
                     let there = PromptReceipt { arrived, ..PromptReceipt::unanswered() };
-                    ends(Event::SendAdmitted, true, &mut |next| sent(next, there.clone()));
+                    ends(Event::SendAdmitted, true, &mut |next| {
+                        sent(next, there.clone());
+                        let messages = &next.sessions.snapshot().outgoing;
+                        let mut there = there.arrived.iter().filter_map(|id| messages.get(id));
+                        let is_there = |rec: &OutgoingRecord| rec.place.engine() == Some(engine) && !rec.is_in_draft();
+                        assert!(job.is_stale || there.all(is_there), "it is with {engine:?}, which said so");
+                    });
                     return Ok(());
                 }
-                let refused = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
-                ends(Event::SendRefused, false, &mut |next| sent(next, refused.clone()));
+                if !is_found {
+                    let refused = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
+                    ends(Event::SendRefused, false, &mut |next| sent(next, refused.clone()));
+                }
                 let mut next = self.clone();
                 next.takes(job.message)?;
                 next.jobs[index].arrived = true;
@@ -807,6 +844,9 @@ impl World {
                         if worked && is_there {
                             next.queue = 0;
                         }
+                        if worked && ok && next.late == job.message {
+                            next.late = 0;
+                        }
                         let said = if ok && !job.is_stale { Ok(()) } else { Err(ControlFailure::Unconfirmed) };
                         next.sessions.settle_outgoing_withdraw(id, engine, said);
                     });
@@ -822,6 +862,9 @@ impl World {
                         _ => QueuedProbe::Absent,
                     };
                     ends(Event::Asked { known }, known || !can_say, &mut |next| {
+                        if probe == QueuedProbe::Absent && next.late == job.message {
+                            next.late = 0;
+                        }
                         let is_revoked =
                             self.fence_taken_back || next.sessions.snapshot().retiring_fences.contains(&engine);
                         next.sessions.settle_outgoing_ask(id, engine, probe, is_revoked, next.now_ms);
@@ -834,10 +877,15 @@ impl World {
 
     /// No engine runs from now on.
     fn engine_ends(&mut self) {
-        (self.engine_runs, self.fence_taken_back) = (false, false);
+        (self.engine_runs, self.fence_taken_back, self.late) = (false, false, 0);
     }
 
-    fn the_engines(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) {
+    fn the_engines(
+        &self,
+        fx: &Fixture,
+        cache: &mut DiskCache,
+        out: &mut Vec<(Event, bool, Self)>,
+    ) -> Result<(), String> {
         if !self.engine_runs {
             let mut next = self.clone();
             (next.engine, next.engine_runs) = (self.engine + 1, true);
@@ -846,7 +894,14 @@ impl World {
             next.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
             next.refresh_drafts(fx);
             out.push((Event::EngineStarts, true, next));
-            return;
+            return Ok(());
+        }
+        if self.late > 0 {
+            // It was sent before the folder was taken back.
+            let mut next = Self { late: 0, fence_taken_back: false, ..self.clone() };
+            next.takes(self.late)?;
+            next.fence_taken_back = self.fence_taken_back;
+            out.push((Event::TakenInLate, true, next));
         }
         let queued = self.queued(fx);
         let mut says = |event: Event, said: TimelineEvent, (queue, delivered): (u8, u8)| {
@@ -885,6 +940,7 @@ impl World {
             next.rests = next.record().is_some();
             out.push((Event::EngineLost { keeps_queue }, false, next));
         }
+        Ok(())
     }
 
     fn the_surroundings(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) {
@@ -981,8 +1037,13 @@ impl Walked for World {
             generations.iter().fold(0, |mask, generation| mask | (1u8 << generation.get()))
         };
         let key = fx.key_for(self.open_window);
+        // Which number the last one has says nothing of what comes next.
+        let seen_on_disk = |mut disk: DiskDigest| {
+            disk.outgoing[..usize::from(self.minted)].reverse();
+            disk
+        };
         let digest = |job: &Job| {
-            let writes = job.writes.as_ref().map(|(_, digest)| *digest);
+            let writes = job.writes.as_ref().map(|(_, digest)| seen_on_disk(*digest));
             let unclear = job.unclear.iter().map(|id| self.seen(*id)).collect();
             (job.step, self.seen(job.message), (job.is_unclear, unclear), job.arrived, job.is_stale, writes)
         };
@@ -1003,10 +1064,11 @@ impl Walked for World {
                 record.is_some_and(|rec| rec.key.window == key.window),
             ],
             troubles: self.troubles,
-            presses: self.presses,
+            changes: self.changes,
             engine: self.engine,
             queue: self.seen(self.queue),
             delivered: self.seen(self.delivered),
+            late: self.seen(self.late),
             jobs: self.jobs.iter().map(digest).collect(),
             records: snapshot
                 .outgoing
@@ -1022,7 +1084,7 @@ impl Walked for World {
             queued: self.seen(self.queued(fx)),
             fences: mask(&snapshot.retiring_fences),
             lost: mask(&self.sessions.lost_engines),
-            disk: self.disk_digest,
+            disk: seen_on_disk(self.disk_digest),
         }
     }
 
@@ -1043,13 +1105,24 @@ impl Walked for World {
         let messages = &self.sessions.snapshot().outgoing;
         let asks_for_it = |rec: &OutgoingRecord| {
             let is_other = |sent: &Unclear| messages.contains_key(&sent.submission.message_id);
-            matches!(rec.place, OutgoingPlace::Here { .. } | OutgoingPlace::Going { .. })
-                && rec.unclear.iter().any(is_other)
+            !matches!(rec.place, OutgoingPlace::There { .. }) && rec.unclear.iter().any(is_other)
         };
         let is_wanted = |rec: &OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
         let is_going = |rec: &&OutgoingRecord| !rec.is_in_draft() && is_wanted(rec) && !asks_for_it(rec);
         if messages.values().filter(is_going).count() > 1 {
             return says("I1: it is on its way twice");
+        }
+        // What a later one says is no row beside that, and a press on the row it was has nobody send it.
+        for (id, _) in messages.iter().filter(|(_, rec)| rec.is_replaced) {
+            let (mut pressed, item) = (self.sessions.clone(), InboxItemId::new(id.as_str()).unwrap());
+            pressed.wants_now(&item, None);
+            let is_there = |key| self.sessions.snapshot().on_its_way(&key).iter().any(|sent| sent.message == id);
+            if [1, 2].into_iter().any(|window| is_there(fx.key_for(window))) {
+                return says("B: it is shown beside the later one that says it");
+            }
+            if pressed.snapshot().outgoing[id].wish == OutgoingWish::Now {
+                return says("I1: it goes now beside the later one that says it");
+            }
         }
         let is_delivered = self.delivered > 0;
         let Some(rec) = self.record() else {
@@ -1059,9 +1132,19 @@ impl Walked for World {
         };
         let (key, message) = (fx.key_for(self.open_window), self.now(fx));
         let id = fx.id(message);
-        let is_shown = || self.sessions.snapshot().on_its_way(&key).iter().any(|sent| sent.message == id);
-        if !rec.is_in_draft() && !is_delivered && !self.is_queued(id, fx) && !is_shown() {
+        let is_shown = |id| self.sessions.snapshot().on_its_way(&key).iter().any(|sent| sent.message == id);
+        if !rec.is_in_draft() && !is_delivered && !self.is_queued(id, fx) && !is_shown(id) {
             return says("B: it counts and is shown nowhere");
+        }
+        // So is an earlier one the engine of this account is known to have, unless the later one says it.
+        if let Some(earlier) = (1..message).find(|number| *number == self.queue).map(|number| fx.id(number))
+            && !self.given_over
+            && self.sessions.snapshot().is_admitted(earlier)
+            && !messages.get(earlier).is_some_and(|rec| rec.is_replaced)
+            && !self.is_queued(earlier, fx)
+            && !is_shown(earlier)
+        {
+            return says("B: an earlier one counts and is shown nowhere");
         }
         let is_on_the_disk =
             self.disk_digest.last().is_some_and(|(_, _, intact)| intact) || self.disk_digest.has_intact_draft;
@@ -1075,9 +1158,8 @@ impl Walked for World {
         if self.message == 0 {
             return true;
         }
-        if let Some(rec) = self.record() {
-            // It is there to be pressed again, and the walk has no press left.
-            return rec.is_in_draft() && self.presses == 0 && self.window_open && self.drafts.open_intact;
+        if self.record().is_some() {
+            return false;
         }
         let is_in_a_draft = self.drafts.open_any || self.drafts.parked_any;
         if !is_in_a_draft && (self.given_over || self.delivered > 0) {
@@ -1126,8 +1208,9 @@ struct Pair {
     engine_runs: bool,
     queue: Vec<u8>,
     delivered: BTreeSet<u8>,
-    /// The number of the message each of them is: the first one is another one, sent after the second one, once it was
-    /// refused and the user sent it again.
+    /// The first one was refused, and the user sent it once more, after the second one.
+    is_again: bool,
+    /// The number of the message each of them is: the first one is another one then where nobody has it.
     numbers: [u8; 2],
     /// The later one went out before the earlier one, which was still going to.
     overtook: bool,
@@ -1161,7 +1244,7 @@ enum PairEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PairKey {
-    facts: [bool; 3],
+    facts: [bool; 4],
     numbers: [u8; 2],
     pressed: u8,
     troubles: u8,
@@ -1196,7 +1279,7 @@ impl Pair {
         }
         let (queue, delivered, jobs) = (Vec::new(), BTreeSet::new(), Vec::new());
         let (engine, engine_runs, troubles) = (1, true, TROUBLES - 1);
-        let (pressed, queue_full, now_ms, seq, numbers, overtook) = (0, false, 0, 1, [1, 2], false);
+        let (pressed, queue_full, now_ms, seq, is_again, overtook) = (0, false, 0, 1, false, false);
         Self {
             sessions,
             key,
@@ -1210,7 +1293,8 @@ impl Pair {
             engine_runs,
             queue,
             delivered,
-            numbers,
+            is_again,
+            numbers: [1, 2],
             overtook,
         }
     }
@@ -1240,7 +1324,7 @@ impl Pair {
     /// The two, the one that was sent last behind the other one.
     const fn in_their_order(&self) -> [u8; 2] {
         let [first, second] = self.numbers;
-        if first > second { [second, first] } else { [first, second] }
+        if self.is_again { [second, first] } else { [first, second] }
     }
 
     /// Those that were sent.
@@ -1370,7 +1454,7 @@ impl Walked for Pair {
         let snapshot = self.sessions.snapshot();
         let each = self.numbers.map(|number| fx.id(number));
         PairKey {
-            facts: [self.engine_runs, self.queue_full, self.overtook],
+            facts: [self.engine_runs, self.queue_full, self.is_again, self.overtook],
             numbers: self.numbers,
             pressed: self.pressed,
             troubles: self.troubles,
@@ -1401,12 +1485,12 @@ impl Walked for Pair {
             out.push((PairEvent::Press, true, next));
         }
         let is_back = self.record(fx, 1).is_none() && self.typed() == SAID[0];
-        if self.pressed == 2 && is_back && self.numbers[0] == 1 && !self.delivered.contains(&1) {
+        if self.pressed == 2 && is_back && !self.is_again && !self.delivered.contains(&1) {
             let (mut next, ids) = (self.clone(), SequentialIdMint::default());
             (0..self.pressed).for_each(|_| drop(ids.mint_message_id()));
             let folder = fx.directory.clone();
-            next.sessions.prepare_prompt_submission(&self.key, folder, PromptOrigin::Composer, &ids).unwrap();
-            next.numbers[0] = 3;
+            let sent = next.sessions.prepare_prompt_submission(&self.key, folder, PromptOrigin::Composer, &ids);
+            (next.is_again, next.numbers[0]) = (true, fx.number(sent.unwrap().submission().message_id.as_str()));
             out.push((PairEvent::PressAgain, true, next));
         }
         let snapshot = self.sessions.snapshot();
@@ -1645,35 +1729,57 @@ fn walk<W: Walked>(fx: &Fixture, root: impl FnOnce(&mut DiskCache) -> W) -> Resu
     }
 }
 
-#[test]
-fn whatever_happens_to_a_message_it_is_carried_out_once_or_there_to_be_sent() {
+/// Walks from `root`, which has at least `most` states behind it.
+fn walks(what: &str, most: usize, root: impl FnOnce(&Fixture, &mut DiskCache) -> World) {
     let fx = Fixture::new();
-    // Sent once with all that can go wrong, and sent again with one trouble less.
-    for (presses, troubles, most) in [(1, TROUBLES, 45_000), (MAX_IDS, TROUBLES - 1, 30_000)] {
-        let seen = walk(&fx, |cache| World::initial(presses, troubles, &fx, cache));
-        eprintln!("[outgoing_model] {presses} presses: states and depth: {seen:?}");
-        assert!(seen.as_ref().is_ok_and(|(states, _)| *states > most), "{seen:?}");
-    }
+    let seen = walk(&fx, |cache| root(&fx, cache));
+    eprintln!("[outgoing_model] {what}: states and depth: {seen:?}");
+    assert!(seen.as_ref().is_ok_and(|(states, _)| *states > most), "{seen:?}");
 }
 
-/// With all that can go wrong as well where it arrived the first time and nobody heard of that, but for the disk and the
-/// queue of steps, which are walked above.
 #[test]
-fn a_message_that_is_sent_again_is_carried_out_once_where_the_first_arrived_unheard() {
-    let fx = Fixture::new();
-    let is_sent = [Event::Press, Event::Pump, Event::Pump];
-    for is_there in [&[Event::TakenIn][..], &[Event::TakenIn, Event::EngineLost { keeps_queue: true }]] {
-        let way = is_sent.iter().chain(is_there).chain(&[Event::SendLost]);
-        let seen = walk(&fx, |cache| {
-            let world = World { can_be_full: false, ..World::initial(MAX_IDS, TROUBLES, &fx, cache) };
-            way.clone().fold(world, |world, event| {
-                let mut next = world.follows(&fx, cache).unwrap().into_iter();
-                next.find(|(of, ..)| of == event).unwrap_or_else(|| panic!("no {event:?}")).2
-            })
-        });
-        eprintln!("[outgoing_model] sent again: states and depth: {seen:?}");
-        assert!(seen.is_ok(), "{seen:?}");
-    }
+fn whatever_happens_to_a_message_it_is_carried_out_once_or_there_to_be_sent() {
+    walks("as it is", 45_000, |fx, cache| World::initial(0, TROUBLES, fx, cache));
+}
+
+/// The same message, however often it is pressed, is taken by the engine once: also where nobody can tell that it has it,
+/// because a look-up says nothing or because the request arrives after its answer was given up. The disk and the queue of
+/// steps are walked above.
+#[test]
+fn a_plain_message_that_is_sent_again_is_accepted_once_whatever_is_heard_of_it() {
+    walks("unheard", 45_000, |fx, cache| World {
+        can_be_unheard: true,
+        can_be_full: false,
+        ..World::initial(0, TROUBLES, fx, cache)
+    });
+}
+
+/// One the user changed as it came back is another one, and goes out for what the first did not say.
+#[test]
+fn a_message_that_was_changed_is_carried_out_once_or_there_to_be_sent() {
+    walks("changed", 30_000, |fx, cache| World::initial(1, TROUBLES - 1, fx, cache));
+}
+
+/// [`a_message_that_was_changed_is_carried_out_once_or_there_to_be_sent`] with all that can go wrong, but for the disk and
+/// the queue of steps, where the first arrived and nobody heard of that.
+fn arrived_unheard(fx: &Fixture, cache: &mut DiskCache, is_there: &[Event]) -> World {
+    let way = [Event::Press, Event::Pump, Event::Pump].iter().chain(is_there).chain(&[Event::SendLost]);
+    let world = World { can_be_full: false, ..World::initial(1, TROUBLES, fx, cache) };
+    way.fold(world, |world, event| {
+        let mut next = world.follows(fx, cache).unwrap().into_iter();
+        next.find(|(of, ..)| of == event).unwrap_or_else(|| panic!("no {event:?}")).2
+    })
+}
+
+#[test]
+fn a_message_that_was_changed_is_carried_out_once_where_the_first_arrived_unheard() {
+    walks("arrived unheard", 45_000, |fx, cache| arrived_unheard(fx, cache, &[Event::TakenIn]));
+}
+
+#[test]
+fn a_message_that_was_changed_is_carried_out_once_where_the_first_outlived_its_engine() {
+    let is_there = [Event::TakenIn, Event::EngineLost { keeps_queue: true }];
+    walks("outlived its engine", 45_000, |fx, cache| arrived_unheard(fx, cache, &is_there));
 }
 
 #[test]

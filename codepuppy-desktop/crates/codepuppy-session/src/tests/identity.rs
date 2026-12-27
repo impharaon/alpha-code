@@ -1,5 +1,4 @@
-//! Message identity table (I-41): every press of send is a message of its own, whatever it says, and what nobody knows
-//! the outcome of is asked for before its words go out again.
+//! Message identity table (I-41, U-39, design §4.12).
 //!
 //! Every row specifies what was sent first, the state of that first submission, the single field
 //! (or pair of fields) changed before sending again, and the expected identity relation, chat
@@ -30,7 +29,7 @@ enum FirstState {
     UnknownFoundAdmitted,
     /// Definite refusal (`Rejected`): draft returned, no probe needed.
     RefusedForCertain,
-    /// Already admitted: first draft cleared.
+    /// Already admitted: first draft cleared, typing the same words is a brand-new message.
     Admitted,
 }
 
@@ -100,7 +99,6 @@ enum Change {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdRel {
-    /// The first one had arrived, and nothing else went out.
     Same,
     New,
 }
@@ -136,12 +134,6 @@ struct Row {
     state: FirstState,
     change: Change,
     expect: Expect,
-}
-
-/// Whether the draft still has the words of the first message as they came back. Which those are is known since then, and
-/// not by what they say.
-const fn has_its_words(change: Change) -> bool {
-    matches!(change, Change::Nothing | Change::Delivery(_) | Change::Tier(_) | Change::TypeAndBackspace)
 }
 
 fn digest(byte: u8) -> Sha256Digest {
@@ -440,10 +432,12 @@ fn run_row(row: &Row) {
                 );
             }
         }
-        FirstState::UnknownStillUnknown if has_its_words(row.change) => {
+        FirstState::UnknownStillUnknown
+            if row.expect.id == IdRel::Same || matches!(row.change, Change::TypeAndBackspace) =>
+        {
             assert!(
                 engine.probed.lock().unwrap().iter().any(|(_, id)| id == &first_sub.message_id),
-                "{}: the message whose words it has is asked for before they go out again",
+                "{}: the first one is asked for read-only before its words go out again",
                 row.name
             );
         }
@@ -502,12 +496,12 @@ fn design_4_12_identity_table() {
     let rows = [
         // ── Unknown (probe StillUnknown): single-field changes ─────────────────────────────
         Row {
-            name: "unknown / nothing changed -> another id, same chat",
+            name: "unknown / nothing changed -> same id, same chat",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::Nothing,
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ENGINE_AGENT),
@@ -532,12 +526,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / new chat not confirmed, unchanged -> another id, same pending chat",
+            name: "unknown / new chat not confirmed, unchanged -> same id, same pending chat",
             first: FirstSpec::new_chat(),
             state: FirstState::UnknownStillUnknown,
             change: Change::Nothing,
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: None,
@@ -547,12 +541,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / new chat not confirmed, tier Auto->Ask -> another id, same pending chat, Ask agent",
+            name: "unknown / new chat not confirmed, tier Auto->Ask -> same id, same pending chat, Ask agent",
             first: FirstSpec::new_chat(),
             state: FirstState::UnknownStillUnknown,
             change: Change::Tier(PermissionTier::Ask),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ASK_AGENT),
@@ -787,12 +781,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / delivery changed (Queue -> Steer) -> another id, Steer",
+            name: "unknown / delivery changed (Queue -> Steer) -> same id, Steer",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::Delivery(PromptDelivery::Steer),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ENGINE_AGENT),
@@ -802,12 +796,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / tier Auto -> Ask -> another id, Ask agent",
+            name: "unknown / tier Auto -> Ask -> same id, Ask agent",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::Tier(PermissionTier::Ask),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ASK_AGENT),
@@ -817,12 +811,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / tier Auto -> ReadOnly -> another id, ReadOnly agent",
+            name: "unknown / tier Auto -> ReadOnly -> same id, ReadOnly agent",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::Tier(PermissionTier::ReadOnly),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(READONLY_AGENT),
@@ -832,12 +826,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / tier FullUnsandboxed -> Auto -> another id, build agent (no old rights)",
+            name: "unknown / tier FullUnsandboxed -> Auto -> same id, build agent (no old rights)",
             first: FirstSpec { tier: PermissionTier::FullUnsandboxed, ..FirstSpec::existing() },
             state: FirstState::UnknownStillUnknown,
             change: Change::Tier(PermissionTier::Auto),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ENGINE_AGENT),
@@ -847,12 +841,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / tier Ask -> Auto with same picked agent -> another id, picked agent restored",
+            name: "unknown / tier Ask -> Auto with same picked agent -> same id, picked agent restored",
             first: FirstSpec { tier: PermissionTier::Ask, picked_agent: Some("reviewer"), ..FirstSpec::existing() },
             state: FirstState::UnknownStillUnknown,
             change: Change::Tier(PermissionTier::Auto),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some("reviewer"),
@@ -862,7 +856,7 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / typed a letter and backspaced back to unchanged -> another id, probed first",
+            name: "unknown / typed a letter and backspaced back to unchanged -> new id, the first one probed first",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::TypeAndBackspace,
@@ -877,7 +871,7 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / deleted and retyped same text -> another id at send press (probed first)",
+            name: "unknown / deleted and retyped same text -> new id",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::DeleteAndRetype,
@@ -939,12 +933,12 @@ fn design_4_12_identity_table() {
         },
         // ── Refused for certain ────────────────────────────────────────────────────────────
         Row {
-            name: "refused / tier Auto -> ReadOnly -> another id, ReadOnly agent",
+            name: "refused / tier Auto -> ReadOnly -> same id, ReadOnly agent",
             first: FirstSpec::existing(),
             state: FirstState::RefusedForCertain,
             change: Change::Tier(PermissionTier::ReadOnly),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(READONLY_AGENT),
@@ -954,12 +948,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "refused / delivery Queue -> Steer -> another id, Steer",
+            name: "refused / delivery Queue -> Steer -> same id, Steer",
             first: FirstSpec::existing(),
             state: FirstState::RefusedForCertain,
             change: Change::Delivery(PromptDelivery::Steer),
             expect: Expect {
-                id: IdRel::New,
+                id: IdRel::Same,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ENGINE_AGENT),
@@ -1392,10 +1386,10 @@ fn a_late_arriving_attachment_digest_is_not_treated_as_a_change() {
         .apply(Command::AttachmentRead { key: chat.clone(), url: url.clone(), content: Some(digest(0x11)) })
         .unwrap();
 
-    // The first one is asked for before its words go out again.
+    // Retry must keep the same message id and probe the old id first.
     let retried = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
-    let SubmitOutcome::Admitted { message_id: second_id, .. } = retried else { panic!("{retried:?}") };
-    assert_eq!(engine.sent_ids(), vec![first_id.clone(), second_id]);
+    assert_eq!(retried, SubmitOutcome::Admitted { session_id: Some(session("ses_1")), message_id: first_id.clone() });
+    assert_eq!(engine.sent_ids(), vec![first_id.clone(), first_id.clone()], "late digest keeps same message id");
     assert!(
         engine.probed.lock().unwrap().iter().any(|(_, id)| id == &first_id),
         "old id must be probed before resending"
@@ -1669,5 +1663,110 @@ fn wider_tier_is_assumed_for_unanswered_sends_across_send_revert_and_queued_auto
         sessions.settle_reconcile_probe(&lost_full, ReconcileOutcome::Accepted).unwrap();
         assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::Ask));
         assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    }
+}
+
+/// What came back is the message it was for as long as the user changes nothing the engine is told with it, whichever
+/// window or run sends it again: how often that is, the engine takes it once. One that was changed is another message,
+/// also when that was undone since, and the first is asked for before.
+#[test]
+fn what_came_back_is_the_same_message_until_it_is_changed() {
+    type Does = fn(&mut SessionService, &DraftKey);
+    let says = |sessions: &mut SessionService, chat: &DraftKey, text: &str| {
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+    };
+    const FILE: &str = "file:///Users/a/project/a.csv";
+    const OTHER: &str = "file:///Users/a/project/b.csv";
+    fn attaches(sessions: &mut SessionService, chat: &DraftKey, url: &str) {
+        let attach =
+            Command::AttachToDraft { key: chat.clone(), attachment: attachment(url), content: Some(digest(1)) };
+        sessions.apply(attach).unwrap();
+    }
+    fn picks(sessions: &mut SessionService, chat: &DraftKey, agent: Option<&str>) {
+        sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: agent.map(str::to_owned) }).unwrap();
+    }
+    fn runs_on(sessions: &mut SessionService, chat: &DraftKey, model: &str) {
+        let (key, model) = (chat.clone(), Some(model_ref("deepseek", model)));
+        sessions.apply(Command::SetDraftModel { key, model, variant: None }).unwrap();
+    }
+    fn in_tier(sessions: &mut SessionService, chat: &DraftKey, tier: PermissionTier) {
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+    }
+    let rows: [(&str, bool, Does); 8] = [
+        ("nothing", true, |_, _| {}),
+        ("a tier, and the one before", true, |sessions, chat| {
+            in_tier(sessions, chat, PermissionTier::ReadOnly);
+            in_tier(sessions, chat, PermissionTier::Auto);
+        }),
+        ("the file it has, the model and the agent it goes to", true, |sessions, chat| {
+            attaches(sessions, chat, FILE);
+            runs_on(sessions, chat, "v4");
+            picks(sessions, chat, Some("reviewer"));
+        }),
+        ("a file that is taken away again", false, |sessions, chat| {
+            attaches(sessions, chat, OTHER);
+            sessions.apply(Command::RemoveDraftAttachment { key: chat.clone(), url: OTHER.into() }).unwrap();
+        }),
+        ("a comment that is taken away again", false, |sessions, chat| {
+            let id = sessions.comment(chat, commented_line("src/a.rs"), String::from("看这里"));
+            sessions.remove_comment(chat, id);
+        }),
+        ("another agent, and the one before", false, |sessions, chat| {
+            picks(sessions, chat, None);
+            picks(sessions, chat, Some("reviewer"));
+        }),
+        ("another model, and the one before", false, |sessions, chat| {
+            runs_on(sessions, chat, "v5");
+            runs_on(sessions, chat, "v4");
+        }),
+        ("a line that is taken away again", false, |sessions, chat| {
+            for text in ["甲\n\n乙", "甲"] {
+                sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+            }
+        }),
+    ];
+    let chat = key(1, Some("ses_1"));
+    let shows = |sessions: &mut SessionService, chat: &DraftKey| {
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+    };
+    for (what, is_same, change) in rows {
+        for place in ["the same window", "another window that has it too", "the next run"] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::UnsentRead { texts: crate::unsent::UnsentTexts::default() }).unwrap();
+            let answers = [ambiguous(AmbiguousCause::Timeout), ambiguous(AmbiguousCause::Timeout)];
+            let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
+            in_tier(&mut sessions, &chat, PermissionTier::Auto);
+            says(&mut sessions, &chat, "甲");
+            attaches(&mut sessions, &chat, FILE);
+            runs_on(&mut sessions, &chat, "v4");
+            picks(&mut sessions, &chat, Some("reviewer"));
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+            let first = engine.sent_ids()[0].clone();
+            let from = match place {
+                "the same window" => chat.clone(),
+                place => {
+                    let from = key(2, Some("ses_1"));
+                    if place == "the next run" {
+                        sessions.keep_drafts();
+                        let texts = crate::unsent::UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                        sessions = SessionService::new();
+                        sessions.apply(Command::UnsentRead { texts }).unwrap();
+                    }
+                    shows(&mut sessions, &from);
+                    from
+                }
+            };
+            change(&mut sessions, &from);
+            for times in 1..=2 {
+                sessions.submit_prompt(&from, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+                let sent = engine.sent.lock().unwrap();
+                let last = sent.last().unwrap();
+                assert_eq!((sent.len(), last.text.as_str(), last.parts.len()), (1 + times, "甲", 1), "{what}, {place}");
+                assert_eq!(last.message_id == first, is_same, "{what}, {place}: {times}");
+                assert_eq!(last.message_id, sent[1].message_id, "{what}, {place}: once more it is that one");
+                let asked = engine.probed.lock().unwrap().iter().filter(|(_, id)| *id == first).count();
+                assert!(asked > times, "{what}, {place}: asked for before");
+            }
+        }
     }
 }

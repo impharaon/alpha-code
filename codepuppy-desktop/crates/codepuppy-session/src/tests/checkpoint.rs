@@ -2,11 +2,13 @@
 
 use std::collections::BTreeSet;
 
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
 
 use super::timeline::{generation, live, mid, pid};
-use super::{ScriptedEngine, definite, dir, key, session};
+use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::mentioned_in;
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
@@ -299,6 +301,56 @@ fn an_edit_is_over_once_the_chat_is_at_its_end_again() {
     assert_eq!(draft(&sessions, &key), edited);
     event(&mut sessions, 14, moved(None));
     assert_eq!(draft(&sessions, &key), (String::from("half a thought"), 1));
+}
+
+/// What came back is the same message after an edit that was taken back. An edit is none that came back, also where the
+/// old message says the same.
+#[test]
+fn what_came_back_waits_for_an_edit_as_the_message_it_is() {
+    let chat = key(1, Some("ses_1"));
+    let ids = SequentialIdMint::default();
+    let model = EngineModelRef { provider_id: ProviderId::new("p").unwrap(), model_id: ModelId::new("m").unwrap() };
+    // Every press says on which model.
+    let runs_on = Command::SetDraftModel { key: chat.clone(), model: Some(model), variant: None };
+    for (is_taken_back, agent) in [(true, None), (true, Some("reviewer")), (false, None)] {
+        let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+        let mut sessions = begin(None);
+        types(&mut sessions, &chat, "第二个问题");
+        sessions.apply(runs_on.clone()).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        edits(&mut sessions, &chat, 11, "msg_3");
+        if let Some(agent) = agent {
+            sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: Some(agent.to_owned()) }).unwrap();
+        }
+        if is_taken_back {
+            assert!(sessions.undo_edit(&chat).is_some());
+            answered(&mut sessions, Ok(()));
+        }
+        assert_eq!(draft(&sessions, &chat).0, "第二个问题");
+        let mut heard = sessions.clone();
+        heard.settle_reconcile_probe(&engine.sent_ids()[0], ReconcileOutcome::Accepted).unwrap();
+        assert_eq!(draft(&heard, &chat).0.is_empty(), is_taken_back, "it is there only where it did not arrive");
+        sessions.apply(runs_on.clone()).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        let sent = engine.sent_ids();
+        assert_eq!((sent.len(), sent[0] == sent[1]), (2, is_taken_back && agent.is_none()), "{agent:?}");
+    }
+
+    // With what waited before it another message is another one.
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let mut sessions = begin(None);
+    types(&mut sessions, &chat, "half a thought");
+    edits(&mut sessions, &chat, 11, "msg_3");
+    types(&mut sessions, &chat, "第二个问题, better");
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    assert_eq!(draft(&sessions, &chat).0, "第二个问题, better");
+    edits(&mut sessions, &chat, 12, "msg_1");
+    assert!(sessions.undo_edit(&chat).is_some());
+    answered(&mut sessions, Ok(()));
+    assert_eq!(draft(&sessions, &chat).0, "half a thought\n\n第二个问题, better");
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let sent = engine.sent_ids();
+    assert_ne!(sent[0], sent[1]);
 }
 
 /// What the engine says of the one chat changes nothing in another.

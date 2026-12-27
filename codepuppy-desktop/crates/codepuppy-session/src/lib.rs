@@ -112,12 +112,16 @@ pub struct Draft {
     /// Content revisions of attachments in this draft, by attachment URL.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) revisions: BTreeMap<String, Sha256Digest>,
+    /// The message it is, which came back and which the user changed nothing of since: pressed again it is that one and
+    /// not another. Neither its words nor those of another draft say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) made_of: Option<MessageId>,
 }
 
 impl Draft {
     /// Whether the user sees nothing in it that they wrote or chose.
     pub fn is_blank(&self) -> bool {
-        let Self { text, attachments, agent, model, variant, mentions: _, revisions: _ } = self;
+        let Self { text, attachments, agent, model, variant, mentions: _, revisions: _, made_of: _ } = self;
         text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
     }
 
@@ -127,7 +131,7 @@ impl Draft {
         self.mentions.push(mention);
     }
 
-    /// What was written before goes before what is here.
+    /// What was written before goes before what is here. The two are another message than either was.
     pub(crate) fn put_before(
         &mut self,
         text: &str,
@@ -135,7 +139,7 @@ impl Draft {
         mentions: Vec<composer::Mention>,
         revisions: BTreeMap<String, Sha256Digest>,
     ) {
-        self.text = on_its_way::joined(text, &self.text);
+        (self.text, self.made_of) = (on_its_way::joined(text, &self.text), None);
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
@@ -217,6 +221,16 @@ impl SubmissionRecord {
         self.submission = previous;
         self.seq = self.sent_before_seq.take().unwrap_or_else(|| self.seq.clone());
         true
+    }
+
+    /// Whether it may have arrived and nobody here knows. Of one that was refused the attempt before may, when nobody
+    /// heard of that.
+    pub(crate) fn is_unknown(&self) -> bool {
+        match self.state {
+            SubmissionState::Sending => false,
+            SubmissionState::Rejected { .. } => self.unconfirmed.is_some(),
+            SubmissionState::Unconfirmed { .. } => true,
+        }
     }
 
     pub const fn recovery(&self) -> PromptRecoveryAction {
@@ -433,7 +447,7 @@ pub struct Snapshot {
     pub(crate) retiring_fences: BTreeSet<EngineGeneration>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
-    /// The last submission prepared for each draft.
+    /// The last submission prepared for each draft; a message that came back is sent again under its own id.
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,

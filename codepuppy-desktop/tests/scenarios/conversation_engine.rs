@@ -1813,7 +1813,7 @@ fn what_an_allowed_project_names_does_not_change_who_pays() {
 /// agent. Whether the read-only probe finds the message or a second HTTP post reaches the real engine, the
 /// engine keeps ONE message with that id and the chat shows it once.
 #[test]
-fn a_message_nobody_knows_of_is_asked_for_before_it_is_sent_again_under_ask() {
+fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1938,8 +1938,9 @@ fn a_message_nobody_knows_of_is_asked_for_before_it_is_sent_again_under_ask() {
             "Ask stays chosen for the next message"
         );
 
-        // 2) Admitted by the real engine, answer lost and probe still unknown; user changes tier to Ask and sends it
-        // again: that press makes a message of its own, which goes out after the first was asked for and runs in Ask.
+        // 2) Admitted by the real engine, answer lost and probe still unknown; user changes tier to Ask and
+        // retries: the second HTTP post carries the SAME message id and Ask's execution agent, and the real
+        // engine deduplicates it to ONE message.
         machine.gateway.says_next("answered second");
         port.lose_next_answer.store(true, Ordering::SeqCst);
         port.probe_unknown.store(true, Ordering::SeqCst);
@@ -1949,34 +1950,39 @@ fn a_message_nobody_knows_of_is_asked_for_before_it_is_sent_again_under_ask() {
         let SubmitOutcome::Unconfirmed { message_id: second_id, .. } = second else {
             panic!("expected unconfirmed second attempt: {second:?}");
         };
+        // Wait for the already-admitted attempt 1 turn to settle under Auto before the HTTP retry switches
+        // the session agent to Ask, keeping the engine's recorded agent for `second_id` deterministic.
         run.ends_with("answered second");
-        machine.gateway.says_next("answered third");
         sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Ask }).unwrap();
         let retried_http = sessions.submit_prompt(&chat_key, directory, PromptOrigin::Composer, &port, &ids).unwrap();
-        let SubmitOutcome::Admitted { session_id: Some(third_in), message_id: third_id } = retried_http else {
-            panic!("expected the press to go out: {retried_http:?}");
-        };
-        assert_eq!(third_in, session);
-        assert_ne!(third_id, second_id, "a press is a message of its own");
-        assert!(port.probed.lock().unwrap().contains(&second_id), "the first is asked for before");
-        run.ends_with("answered third");
+        assert_eq!(
+            retried_http,
+            SubmitOutcome::Admitted { session_id: Some(session.clone()), message_id: second_id.clone() }
+        );
         {
             let sent = port.sent.lock().unwrap();
             assert_eq!(sent.len(), 3);
             assert_eq!(sent[1].message_id, second_id);
-            assert_eq!(sent[2].message_id, third_id);
-            assert_eq!(sent[2].agent.as_deref(), Some(ASK_AGENT), "it carries Ask execution agent");
+            assert_eq!(sent[2].message_id, second_id, "tier change keeps the same message id");
+            assert_eq!(sent[2].agent.as_deref(), Some(ASK_AGENT), "retry carries Ask execution agent");
             assert_eq!(sent[2].tier, Some(PermissionTier::Ask));
         }
         let history = conn.fetch_history_snapshot(&session).unwrap();
-        let times = |id: &MessageId| history.messages.iter().filter(|m| m.id == *id).count();
-        assert_eq!((times(&second_id), times(&third_id)), (1, 1));
-        assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check again").count(), 2);
-        let engine_agent_third = history.last_agent.as_ref().and_then(|last| last.agent.as_deref());
-        assert_eq!(PermissionTier::from_agent_name(engine_agent_third), PermissionTier::Ask);
-        assert_eq!(sessions.snapshot().submitted_tier(&chat_key), Some(PermissionTier::Ask));
+        assert_eq!(history.messages.iter().filter(|m| m.id == second_id).count(), 1);
+        assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check again").count(), 1);
+        let engine_agent_second = history.last_agent.as_ref().and_then(|last| last.agent.as_deref());
+        assert_eq!(
+            PermissionTier::from_agent_name(engine_agent_second),
+            PermissionTier::Auto,
+            "the already-admitted message ran under Auto, not re-run under Ask"
+        );
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&chat_key),
+            Some(PermissionTier::Ask),
+            "HTTP retry switched the session agent to Ask"
+        );
         assert_eq!(sessions.snapshot().tier(&chat_key), Some(PermissionTier::Ask));
-        assert_eq!(told(&machine).len(), 4, "each user message ran once");
+        assert_eq!(told(&machine).len(), 3, "each user message ran once");
     }
 
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());

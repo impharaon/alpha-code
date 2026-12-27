@@ -24,12 +24,12 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, ReviewComment};
-use crate::composer::mentioned_in;
+use crate::composer::{mention_parts, mentioned_in};
 use crate::on_its_way::{Repeated, Unclear, since, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::{
-    CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService, Snapshot,
-    SubmissionRecord, SubmissionState,
+    AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
+    Snapshot, SubmissionRecord, SubmissionState,
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
@@ -369,10 +369,23 @@ impl Written {
         self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
     }
 
+    /// Whether `now` tells the engine what this does. In which tier it goes out is no part of that, and a file whose
+    /// digest is known by now is no other one.
+    fn tells_the_same(&self, now: &Self) -> bool {
+        let told = |of: &Self| {
+            let Draft { text, attachments, agent, model, variant, mentions, .. } = of.draft.clone();
+            (mention_parts(&text, &mentions), text, attachments, agent, model, variant, of.comments.clone())
+        };
+        let digest = |of: &Self, file: &AttachmentRef| of.draft.revisions.get(&file.url).copied();
+        let mut files = now.draft.attachments.iter();
+        told(self) == told(now)
+            && files.all(|file| crate::prompt::same_revision(digest(self, file).as_ref(), digest(now, file).as_ref()))
+    }
+
     /// Whether `now` is this, whatever model either goes out on and whatever became of the messages in it.
     fn is_but_for_its_model(&self, now: &Self) -> bool {
-        let Self { draft: Draft { model, variant, .. }, unclear, .. } = self.clone();
-        let draft = Draft { model, variant, ..now.draft.clone() };
+        let Self { draft: Draft { model, variant, made_of, .. }, unclear, .. } = self.clone();
+        let draft = Draft { model, variant, made_of, ..now.draft.clone() };
         *self == Self { draft, unclear, ..now.clone() }
     }
 
@@ -878,7 +891,7 @@ impl Snapshot {
     /// Those of the messages that came `back` nobody knows the outcome of.
     fn unclear_of(&self, back: &[Repeated]) -> Vec<PersistedUnclear> {
         let sent = back.iter().filter_map(|repeated| self.submissions.get(&repeated.message));
-        let unclear = sent.filter(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }));
+        let unclear = sent.filter(|sent| sent.is_unknown());
         let unclear = unclear.map(|sent| PersistedUnclear {
             pressed: sent.pressed,
             submission: sent.submission.clone(),
@@ -939,8 +952,15 @@ impl SessionService {
             drafts.retain(|_, draft| *draft != Draft::default());
         }
         let back = self.back_in(key);
-        let now = self.snapshot.written(key, &back);
-        if self.typed.composers.get(key).is_some_and(|composer| composer.was.is_but_for_its_model(&now)) {
+        let mut now = self.snapshot.written(key, &back);
+        let was = self.typed.composers.get(key).map(|composer| &composer.was);
+        if was.is_some_and(|was| was.draft.made_of == now.draft.made_of && !was.tells_the_same(&now)) {
+            // Once it was changed it is another message, also when that is undone.
+            now.draft.made_of = None;
+            self.snapshot.drafts.entry(key.clone()).and_modify(|draft| draft.made_of = None);
+            self.snapshot.drafts.retain(|_, draft| *draft != Draft::default());
+        }
+        if was.is_some_and(|was| was.is_but_for_its_model(&now)) {
             // It is the one it goes out on, and no change to what is there.
             self.snapshot.keep_unsent_with_back(key, &back, &mut self.typed);
         } else if self.snapshot.may_keep(key, &now) {
@@ -1124,7 +1144,7 @@ impl SessionService {
             back: back.iter().map(PersistedRepeated::from).collect(),
             unclear: self.snapshot.unclear_of(&back),
             before_edit: None,
-            draft,
+            draft: Draft { made_of: Some(sent.message_id.clone()), ..draft },
         };
         self.typed.last += 1;
         let (id, after, waits) = (DraftId(self.typed.last), Some(pressed), Some(sent.message_id.clone()));
@@ -1200,14 +1220,7 @@ impl SessionService {
                 }
                 (OutgoingPlace::Unknown { .. }, _) => {
                     rec.is_unclear = true;
-                    let sent = Unclear {
-                        pressed: rec.pressed,
-                        submission: rec.submission.clone(),
-                        draft: rec.confirmed.clone(),
-                        comments: rec.comments.clone(),
-                        repeats: rec.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
-                    };
-                    unknown.push((rec.key.clone(), sent));
+                    unknown.push((rec.key.clone(), Unclear::of(rec.to_prepared())));
                 }
                 _ => {}
             }

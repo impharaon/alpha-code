@@ -1,15 +1,19 @@
-//! The texts and outgoing submissions kept across runs (v3, I-41, T15).
+//! The drafts and the messages on their way, as they outlive the application (I-41, T15).
 //!
-//! One document on disk (`UnsentTextsFileStore`, single writer on the host lane) holds:
-//! 1. Unsent drafts per chat (`None` = the new chat), including text, mentions, attachments with their
-//!    revisions, review comments, agent, model, variant, tier, and any returned message metadata; and
-//! 2. Every [`OutgoingRecord`] from press until the message has ended (seen as a user message of the chat,
-//!    wholly back in a draft on disk, or dropped by the user with no engine holding it).
+//! One document on the disk (`UnsentTextsFileStore`, one writer on the host lane) holds two maps:
+//! 1. every draft by its [`DraftId`], with all there is of it as one value ([`Written`]); and
+//! 2. every message that left a composer by its `MessageId`, from the press until it has ended.
+//!
+//! It crosses in one step: [`SessionService::leaves`] makes a message of a draft, [`SessionService::put_back`] a
+//! draft of a message. No draft has the words of a message on its way, and no words, chat or window ever say that
+//! two things are the same one.
+//!
+//! A composer has one draft of the map. One that no composer has waits there for a window that shows its chat or,
+//! when it is a message that came back while something newer was written, until that composer is empty.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{MessageId, SessionId};
-use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
+use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
@@ -18,26 +22,34 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, ReviewComment};
-use crate::composer::{Mention, SentCommand, mentioned_in};
-use crate::on_its_way::{ClosedChatDraft, Repeated, Unclear, since};
-use crate::outgoing::{OutgoingPlace, OutgoingRecord, OutgoingWish};
-use crate::{Draft, DraftKey, SessionService, Snapshot, SubmissionRecord, SubmissionState};
+use crate::composer::{SentCommand, mentioned_in};
+use crate::on_its_way::{ClosedChatDraft, Repeated, Unclear, since, without};
+use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
+use crate::{Draft, DraftKey, ModelPick, SessionService, Snapshot, SubmissionRecord, SubmissionState};
 
-/// `v` of the document this build reads and writes (bumped 2 -> 3 for `OutgoingRecord`; old versions are not read).
-const VERSION: u32 = 3;
+/// `v` of the document this build reads and writes. It reads no other one.
+const VERSION: u32 = 4;
 
 /// What was in the composer as the user began to edit a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Aside {
     pub(crate) draft: Draft,
     /// Review comments that were over the composer before the edit began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) comments: Vec<ReviewComment>,
     /// What the message said and took along, as it came there.
     pub(crate) edited: Draft,
     /// Review comments restored from the edited message onto the composer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) edited_comments: Vec<ReviewComment>,
     /// The user takes the edit back, or it is one of an earlier run: whether it is over the chat says.
+    #[serde(skip, default = "of_an_earlier_run")]
     pub(crate) is_undone: bool,
+}
+
+const fn of_an_earlier_run() -> bool {
+    true
 }
 
 impl Aside {
@@ -105,6 +117,12 @@ impl From<&ReviewComment> for PersistedComment {
             patch: c.line.patch,
             note: c.note.clone(),
         }
+    }
+}
+
+impl From<ReviewComment> for PersistedComment {
+    fn from(c: ReviewComment) -> Self {
+        Self::from(&c)
     }
 }
 
@@ -213,7 +231,7 @@ impl From<PersistedUnclear> for Unclear {
     }
 }
 
-/// Persisted form of [`OutgoingRecord`] stored in [`UnsentTexts`] on disk.
+/// An [`OutgoingRecord`] as it is on the disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PersistedOutgoing {
@@ -285,285 +303,185 @@ impl PersistedOutgoing {
     }
 }
 
-/// Persisted draft content of a chat (text, mentions, attachments + revisions, comments, model, tier).
+/// Which draft it is, for as long as it is one: made with it, and gone when it is sent or emptied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct DraftId(u64);
+
+/// All there is of a draft. What is in here is kept, comes back and goes to another window together; nothing else
+/// says which part of a draft counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct UnsentText {
-    pub(crate) text: String,
+pub(crate) struct Written {
+    #[serde(flatten)]
+    draft: Draft,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) mentions: Vec<Mention>,
+    comments: Vec<ReviewComment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<PermissionTier>,
+    /// The model that was picked for it, and with that who pays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pick: Option<ModelPick>,
+    /// The messages that came back into it, with their words at the beginning of its text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) attachments: Vec<crate::AttachmentRef>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) revisions: BTreeMap<String, Sha256Digest>,
+    back: Vec<PersistedRepeated>,
+    /// Those of them nobody knows the outcome of, as they went out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) comments: Vec<PersistedComment>,
+    unclear: Vec<PersistedUnclear>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) model: Option<EngineModelRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) variant: Option<ReasoningVariantId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tier: Option<PermissionTier>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) back: Vec<PersistedRepeated>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) returned_submission: Option<PromptSubmissionSnapshot>,
+    before_edit: Option<Aside>,
 }
 
-impl UnsentText {
-    fn of(draft: &Draft) -> Self {
-        let mentions = mentioned_in(&draft.text, &draft.mentions).into_iter().map(|(_, mention)| mention.clone());
-        Self { text: draft.text.clone(), mentions: mentions.collect(), ..Self::default() }
+fn has_content(draft: &Draft, comments: &[ReviewComment]) -> bool {
+    !draft.text.trim().is_empty() || !draft.attachments.is_empty() || !comments.is_empty()
+}
+
+impl Written {
+    /// The user wrote or attached something.
+    fn has_content(&self) -> bool {
+        has_content(&self.draft, &self.comments)
     }
 
-    fn of_full(
-        draft: &Draft,
-        comments: &[ReviewComment],
-        tier: Option<PermissionTier>,
-        back: &[Repeated],
-        returned_submission: Option<PromptSubmissionSnapshot>,
-    ) -> Self {
-        let mentions: Vec<Mention> =
-            mentioned_in(&draft.text, &draft.mentions).into_iter().map(|(_, mention)| mention.clone()).collect();
-        let has_content = !draft.text.is_empty() || !draft.attachments.is_empty() || !comments.is_empty();
-        if !has_content {
-            return Self::default();
-        }
-        Self {
-            text: draft.text.clone(),
-            mentions,
-            attachments: draft.attachments.clone(),
-            revisions: draft.revisions.clone(),
-            comments: comments.iter().map(PersistedComment::from).collect(),
-            agent: draft.agent.clone(),
-            model: draft.model.clone(),
-            variant: draft.variant.clone(),
-            tier,
-            back: back.iter().map(PersistedRepeated::from).collect(),
-            returned_submission,
-        }
+    /// Nothing is written in it, and no message is edited in it: at most something is chosen.
+    fn is_choice(&self) -> bool {
+        !self.has_content() && self.before_edit.is_none()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty() && self.comments.is_empty()
+    fn is_blank(&self) -> bool {
+        self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
+    }
+
+    /// Takes the messages `is_gone` names out of it, with everything they had.
+    fn lose(&mut self, is_gone: impl Fn(&MessageId) -> bool) {
+        let back: Vec<Repeated> = self.back.iter().cloned().map(Repeated::from).collect();
+        self.draft.text = without(&self.draft.text, &back, &is_gone);
+        for sent in self.unclear.iter().filter(|sent| is_gone(&sent.submission.message_id)) {
+            let (had, revisions) = (&sent.draft, &self.draft.revisions);
+            self.draft.attachments.retain(|file| {
+                !had.attachments.contains(file)
+                    || !crate::prompt::same_revision(had.revisions.get(&file.url), revisions.get(&file.url))
+            });
+            let sent = Claim::from(sent.comments.clone());
+            self.comments.retain(|comment| !sent.taken().iter().any(|taken| taken.is_same_revision(comment)));
+        }
+        self.draft.prune_revisions();
+        self.back.retain(|repeated| !is_gone(&repeated.message));
+        self.unclear.retain(|sent| !is_gone(&sent.submission.message_id));
     }
 }
 
-/// The unsent text a chat had as one of its messages took the place of it to be edited, and what that said.
+/// A draft as it is on the disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct BeforeEdit {
-    #[serde(flatten)]
-    unsent: UnsentText,
-    edited: String,
-}
-
-/// What is kept of a chat.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct KeptChat {
-    #[serde(flatten)]
-    unsent: UnsentText,
+struct KeptDraft {
+    /// Goes up with every change of any part of it.
+    revision: u64,
+    /// The composer it is in, was in last, or waits for.
+    key: DraftKey,
+    /// The higher, the later somebody typed in it.
+    typed: u64,
+    /// The last message of its chat while a window had it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    before_edit: Option<BeforeEdit>,
+    after: Option<MessageId>,
+    /// It is a message that came back and was in no composer since: what is chosen in it was chosen as that was sent.
+    #[serde(default)]
+    waits: bool,
+    /// Its window was closed. What the open ones had comes back before it.
+    #[serde(default)]
+    is_left: bool,
+    #[serde(flatten)]
+    written: Written,
 }
 
-impl KeptChat {
-    fn is_empty(&self) -> bool {
-        self.unsent.is_empty() && self.before_edit.is_none()
-    }
-}
-
-/// The unsent texts and active outgoing submissions persisted across runs.
+/// The drafts and the messages on their way, as the disk is to have them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnsentTexts {
-    chats: BTreeMap<Option<SessionId>, KeptChat>,
+    drafts: BTreeMap<DraftId, KeptDraft>,
     pub(crate) outgoing: BTreeMap<MessageId, PersistedOutgoing>,
+    /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
+    deleted: BTreeSet<SessionId>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Document {
     v: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    new_chat: Option<KeptChat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    chats: BTreeMap<SessionId, KeptChat>,
+    drafts: BTreeMap<DraftId, KeptDraft>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outgoing: Vec<PersistedOutgoing>,
 }
 
-impl UnsentText {
-    pub(crate) fn strip_non_text_of(&mut self, rec: &OutgoingRecord, is_gone: impl Fn(&MessageId) -> bool) {
-        self.back.retain(|r| !is_gone(&r.message));
-        self.mentions = mentioned_in(&self.text, &self.mentions).into_iter().map(|(_, m)| m.clone()).collect();
-        self.attachments.retain(|file| {
-            !rec.confirmed.attachments.contains(file)
-                || !crate::prompt::same_revision(rec.confirmed.revisions.get(&file.url), self.revisions.get(&file.url))
-        });
-        self.revisions.retain(|url, _| self.attachments.iter().any(|f| &f.url == url));
-        if self.text.is_empty() && self.attachments.is_empty() {
-            if (&self.model, &self.variant) == (&rec.confirmed.model, &rec.confirmed.variant) {
-                (self.model, self.variant) = (None, None);
-            }
-            if self.agent == rec.confirmed.agent {
-                self.agent = None;
-            }
-        }
-        if rec.comments.is_sure {
-            self.comments.retain(|c| {
-                let rev = ReviewComment::from(c.clone());
-                !rec.comments.taken().iter().any(|taken| taken.is_same_revision(&rev))
-            });
-        }
-        if self.is_empty() && self.tier == rec.submission.tier {
-            self.tier = None;
-        }
-        if self.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id)) {
-            self.returned_submission = None;
-        }
-    }
-}
-
 impl UnsentTexts {
-    /// What the document `bytes` keeps (strictly version `3`; older or unreadable documents keep nothing).
+    /// What the document `bytes` keeps. One of another version, or that cannot be read, keeps nothing.
     pub fn decode(bytes: &[u8]) -> Self {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { new_chat, chats, outgoing, .. } = read.unwrap_or_default();
-        let texts = chats.into_iter().map(|(session, text)| (Some(session), text));
-        let chats = texts.chain(new_chat.map(|text| (None, text))).filter(|(_, kept)| !kept.is_empty()).collect();
+        let Document { mut drafts, outgoing, .. } = read.unwrap_or_default();
+        drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Self { chats, outgoing }
+        Self { drafts, outgoing, deleted: BTreeSet::new() }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let (new_chat, chats): (Vec<_>, Vec<_>) = self.chats.iter().partition(|(chat, _)| chat.is_none());
-        let document = Document {
-            v: VERSION,
-            new_chat: new_chat.first().map(|(_, text)| (*text).clone()),
-            chats: chats.into_iter().filter_map(|(chat, text)| Some((chat.clone()?, text.clone()))).collect(),
-            outgoing: self.outgoing.values().cloned().collect(),
-        };
+        let is_there = |chat: &Option<SessionId>| chat.as_ref().is_none_or(|chat| !self.deleted.contains(chat));
+        let drafts = self.drafts.iter().filter(|(_, kept)| is_there(&kept.key.session));
+        let drafts = drafts.map(|(id, kept)| (*id, kept.clone())).collect();
+        let outgoing = self.outgoing.values();
+        let outgoing = outgoing.filter(|rec| is_there(&rec.key.session) && is_there(&rec.submission.session_id));
+        let document = Document { v: VERSION, drafts, outgoing: outgoing.cloned().collect() };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
+    /// What was typed last in `chat` (`None` = a new one) and is not sent.
     pub fn of(&self, chat: Option<&SessionId>) -> Option<&str> {
-        self.chats.get(&chat.cloned()).map(|kept| kept.unsent.text.as_str()).filter(|text| !text.is_empty())
+        let of_chat = self.drafts.values().filter(|kept| kept.key.session.as_ref() == chat);
+        let written = of_chat.filter(|kept| !kept.written.draft.text.is_empty());
+        written.max_by_key(|kept| kept.typed).map(|kept| kept.written.draft.text.as_str())
     }
 
-    /// Whether an outgoing record with `id` is currently persisted in this snapshot.
+    /// Whether the message `id` is among those on their way.
     pub fn has_outgoing(&self, id: &MessageId) -> bool {
         self.outgoing.contains_key(id)
     }
 
+    /// The draft of `composer`, if that shows it as it is now.
+    fn shown_in(&self, composer: &Composer) -> Option<DraftId> {
+        composer.id.filter(|id| self.drafts.get(id).is_some_and(|kept| kept.revision == composer.revision))
+    }
+
+    /// Whatever is in the composer of `from`, or waits for it, does so in that of `to`.
+    fn moved(&mut self, from: &DraftKey, to: &DraftKey) {
+        self.drafts.values_mut().filter(|kept| &kept.key == from).for_each(|kept| kept.key.clone_from(to));
+    }
+
+    /// The messages that came back and wait for the composer of `key`.
+    pub(crate) fn waiting_for<'a>(&'a self, key: &'a DraftKey) -> impl Iterator<Item = &'a Draft> {
+        self.drafts.values().filter(move |kept| kept.waits && &kept.key == key).map(|kept| &kept.written.draft)
+    }
+
+    /// For the new chat `key`: the message that was sent first of those that came back into another new one, which wait
+    /// there for good once its window is closed.
+    fn left_new(&self, key: &DraftKey, is_closed: impl Fn(&WindowId) -> bool) -> Option<DraftId> {
+        let is_left = |kept: &KeptDraft| kept.waits && kept.key.session.is_none() && is_closed(&kept.key.window);
+        let left = self.drafts.iter().filter(|(_, kept)| key.session.is_none() && is_left(kept));
+        left.min_by_key(|(_, kept)| kept.written.back.last().map(|own| &own.message)).map(|(id, _)| *id)
+    }
+
+    /// `chat` was deleted: nothing of it is on the disk any more.
     pub(crate) fn forget(&mut self, chat: SessionId) {
-        self.chats.remove(&Some(chat.clone()));
-        self.outgoing.retain(|_, rec| {
-            rec.key.session.as_ref() != Some(&chat) && rec.submission.session_id.as_ref() != Some(&chat)
-        });
-    }
-
-    pub(crate) fn remove_chat(&mut self, chat: &Option<SessionId>) {
-        self.chats.remove(chat);
-    }
-
-    pub(crate) fn keep_parked(&mut self, chat: Option<SessionId>, parked: &ClosedChatDraft) {
-        let unsent = UnsentText::of_full(
-            &parked.draft,
-            &parked.comments,
-            parked.tier,
-            &parked.back,
-            parked.returned_submission.clone(),
-        );
-        let before_edit = self.chats.get(&chat).and_then(|k| k.before_edit.clone());
-        let kept = KeptChat { unsent, before_edit };
-        if kept.is_empty() {
-            self.chats.remove(&chat);
-        } else {
-            self.chats.insert(chat, kept);
-        }
-    }
-
-    /// Strips a `Here` or arrived [`OutgoingRecord`]'s text, attachments, revisions, comments, model, and tier
-    /// from `self.chats[chat]`, removing the entry when nothing unsent remains.
-    pub(crate) fn strip_record(
-        &mut self,
-        chat: Option<&SessionId>,
-        rec: &OutgoingRecord,
-        is_gone: impl Fn(&MessageId) -> bool,
-    ) {
-        let key = chat.cloned();
-        let mut remove = false;
-        if let Some(kept) = self.chats.get_mut(&key) {
-            let u = &mut kept.unsent;
-            if u.back.iter().any(|r| is_gone(&r.message)) {
-                let back_vec: Vec<Repeated> = u.back.iter().cloned().map(Repeated::from).collect();
-                u.text = crate::on_its_way::without(&u.text, &back_vec, &is_gone);
-            } else if !rec.confirmed.text.is_empty()
-                && let Some(rest) = since(&u.text, &rec.confirmed.text)
-            {
-                u.text = rest.to_owned();
-            }
-            u.strip_non_text_of(rec, is_gone);
-            remove = kept.is_empty();
-        }
-        if remove {
-            self.chats.remove(&key);
-        }
-    }
-
-    /// Removes any trace of a message matching `is_gone` from `self.chats` when no `OutgoingRecord` remains.
-    pub(crate) fn strip_by_id(&mut self, is_gone: impl Fn(&MessageId) -> bool) {
-        self.chats.retain(|_, kept| {
-            let u = &mut kept.unsent;
-            let matched_back = u.back.iter().any(|r| is_gone(&r.message));
-            let matched_sub = u.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id));
-            if matched_back || matched_sub {
-                if matched_back {
-                    let back_vec: Vec<Repeated> = u.back.iter().cloned().map(Repeated::from).collect();
-                    u.text = crate::on_its_way::without(&u.text, &back_vec, &is_gone);
-                    u.back.retain(|r| !is_gone(&r.message));
-                }
-                u.mentions = mentioned_in(&u.text, &u.mentions).into_iter().map(|(_, m)| m.clone()).collect();
-                if matched_sub {
-                    u.returned_submission = None;
-                }
-                if u.text.is_empty() && u.back.is_empty() {
-                    u.attachments.clear();
-                    u.revisions.clear();
-                    u.comments.clear();
-                    (u.model, u.variant, u.agent, u.tier) = (None, None, None, None);
-                }
-            }
-            !kept.is_empty()
-        });
-    }
-
-    fn keep(&mut self, chat: Option<SessionId>, entry: KeptDraft<'_>) {
-        let before_edit = entry
-            .aside
-            .filter(|aside| !aside.draft.text.is_empty())
-            .map(|aside| BeforeEdit { unsent: UnsentText::of(&aside.draft), edited: aside.edited.text.clone() });
-        let kept = KeptChat {
-            unsent: UnsentText::of_full(entry.draft, entry.comments, entry.tier, entry.back, entry.returned_submission),
-            before_edit,
-        };
-        if kept.is_empty() {
-            self.chats.remove(&chat);
-        } else {
-            self.chats.insert(chat, kept);
-        }
+        self.deleted.insert(chat);
     }
 }
 
-struct KeptDraft<'a> {
-    draft: &'a Draft,
-    comments: &'a [ReviewComment],
-    tier: Option<PermissionTier>,
-    back: &'a [Repeated],
-    returned_submission: Option<PromptSubmissionSnapshot>,
-    aside: Option<&'a Aside>,
+/// [`crate::outgoing`] calls these until its part is joined with this one. No draft has the words of a message on its
+/// way any more, so there is nothing for them to do.
+impl UnsentTexts {
+    pub(crate) fn strip_record(&mut self, _: Option<&SessionId>, _: &OutgoingRecord, _: impl Fn(&MessageId) -> bool) {}
+
+    pub(crate) fn strip_by_id(&mut self, _: impl Fn(&MessageId) -> bool) {}
+
+    pub(crate) fn remove_chat(&mut self, _: &Option<SessionId>) {}
+
+    pub(crate) fn keep_parked(&mut self, _: Option<SessionId>, _: &ClosedChatDraft) {}
 }
 
 /// Which chats a window showed since the kept texts are known.
@@ -572,18 +490,6 @@ pub(crate) struct ShownChats {
     /// The texts of earlier runs were read.
     is_read: bool,
     shown: BTreeSet<DraftKey>,
-}
-
-/// Which text of a chat is the newest. Every text that is typed gets a number; the draft it is in, the message
-/// sent from it and what is kept of its chat go by that.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TypedTexts {
-    last: u64,
-    /// The text in each draft.
-    drafts: BTreeMap<DraftKey, u64>,
-    /// The text each chat was left with, also when there is nothing of it any more. One of an earlier run has no
-    /// number yet and is older than all.
-    chats: BTreeMap<Option<SessionId>, u64>,
 }
 
 impl ShownChats {
@@ -597,322 +503,612 @@ impl ShownChats {
     }
 }
 
+/// Which draft a composer has.
+#[derive(Clone, Debug, Default)]
+struct Composer {
+    /// `None` while it is blank.
+    id: Option<DraftId>,
+    /// The revision it shows. Another window that has the same draft may have gone on with it since.
+    revision: u64,
+    typed: u64,
+    /// The draft as it was kept last.
+    was: Written,
+}
+
+/// The composers, and which of them was typed in last.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TypedTexts {
+    /// The last number that was given, to a draft or to what was typed.
+    last: u64,
+    composers: BTreeMap<DraftKey, Composer>,
+}
+
 impl TypedTexts {
     /// The user typed what is in the draft of `key`.
     pub(crate) fn typed(&mut self, key: &DraftKey) {
         self.last += 1;
-        self.drafts.insert(key.clone(), self.last);
+        self.composers.entry(key.clone()).or_default().typed = self.last;
     }
 
-    /// The draft of `key` was given what is kept of its chat.
+    /// There is a composer `key`.
     pub(crate) fn given(&mut self, key: DraftKey) {
-        let kept = self.chats.get(&key.session).copied().unwrap_or_default();
-        self.drafts.insert(key, kept);
+        self.composers.entry(key).or_default();
     }
 
-    /// The draft of `from` is that of `to` now.
-    pub(crate) fn moved(&mut self, from: &DraftKey, to: &DraftKey) {
-        if let Some(text) = self.of(from) {
-            self.drafts.insert(to.clone(), text);
+    /// The draft of `from` is that of `to` now, where nothing was written.
+    pub(crate) fn moved(&mut self, from: &DraftKey, to: &DraftKey, kept: &mut UnsentTexts) {
+        kept.moved(from, to);
+        if let Some(composer) = self.composers.remove(from) {
+            self.becomes(to, composer, kept);
         }
     }
 
+    /// The composer of `key` is `composer` now. What was chosen in the one before is chosen in this one.
+    fn becomes(&mut self, key: &DraftKey, composer: Composer, kept: &mut UnsentTexts) {
+        let before = self.composers.insert(key.clone(), composer);
+        before.and_then(|before| kept.shown_in(&before)).map(|id| kept.drafts.remove(&id));
+    }
+
     pub(crate) fn discarded(&mut self, key: &DraftKey) {
-        self.drafts.remove(key);
+        self.composers.remove(key);
     }
 
     /// The draft among those `of` names that was typed in last.
     pub(crate) fn last_typed(&self, of: impl Fn(&DraftKey) -> bool) -> Option<&DraftKey> {
-        let typed = self.drafts.iter().filter(|(key, _)| of(key));
-        typed.max_by_key(|(_, number)| **number).map(|(key, _)| key)
+        let typed = self.composers.iter().filter(|(key, _)| of(key));
+        typed.max_by_key(|(_, composer)| composer.typed).map(|(key, _)| key)
     }
 
-    /// The number of the text in the draft of `key`, if one was ever typed there.
+    /// The number of the text in the draft of `key`, if there is one.
     pub(crate) fn of(&self, key: &DraftKey) -> Option<u64> {
-        self.drafts.get(key).copied()
+        self.composers.get(key).map(|composer| composer.typed)
     }
 
-    /// Whether `key`'s typed text is at least as new as what is kept for its chat.
+    /// Whether there is a composer `key`: each has a draft of its own.
     pub(crate) fn is_current(&self, key: &DraftKey) -> bool {
-        self.of(key).is_some_and(|number| self.chats.get(&key.session).is_none_or(|kept| *kept <= number))
+        self.composers.contains_key(key)
+    }
+
+    /// The numbers of this run are higher than `last`, the last one of the run before.
+    fn go_on_from(&mut self, last: u64, kept: &mut UnsentTexts) {
+        self.last += last;
+        for composer in self.composers.values_mut() {
+            composer.typed += last;
+            composer.id = composer.id.map(|DraftId(id)| DraftId(id + last));
+        }
+        let drafts = std::mem::take(&mut kept.drafts).into_iter();
+        let later = |(DraftId(id), draft): (DraftId, KeptDraft)| {
+            (DraftId(id + last), KeptDraft { typed: draft.typed + last, ..draft })
+        };
+        kept.drafts = drafts.map(later).collect();
+    }
+
+    /// `now` is all there is of the draft of `key`. Every change of any part of any draft gets to the disk here and
+    /// nowhere else. A draft that was sent or emptied is none any more; what is chosen then is of the next one. One
+    /// that is in two windows is what it was changed to last, and the window that goes on with what it was before
+    /// has one of its own from then on.
+    fn keep(&mut self, key: &DraftKey, now: Written, after: Option<MessageId>, kept: &mut UnsentTexts) {
+        if now.is_blank() && !self.composers.contains_key(key) {
+            return;
+        }
+        let composer = self.composers.entry(key.clone()).or_default();
+        // What became of the messages in it is no part of what the user has there.
+        composer.was.unclear.clone_from(&now.unclear);
+        if composer.was == now {
+            if let Some(draft) = kept.shown_in(composer).and_then(|id| kept.drafts.get_mut(&id)) {
+                (draft.after, draft.written.unclear) = (after, now.unclear);
+            }
+            return;
+        }
+        let mut shown = kept.shown_in(composer);
+        if now.is_blank() || composer.was.has_content() && !now.has_content() {
+            shown.take().map(|id| kept.drafts.remove(&id));
+        }
+        composer.was.clone_from(&now);
+        if now.is_blank() {
+            composer.id = None;
+            return;
+        }
+        let id = shown.unwrap_or_else(|| {
+            self.last += 1;
+            DraftId(self.last)
+        });
+        composer.id = Some(id);
+        composer.revision += 1;
+        let Composer { revision, typed, .. } = *composer;
+        let (key, waits, is_left) = (key.clone(), false, false);
+        kept.drafts.insert(id, KeptDraft { revision, key, typed, after, waits, is_left, written: now });
+    }
+
+    /// [`Self::keep`] when not the user changed the draft of `key`, but what was heard of its messages. It is one draft
+    /// all the same in every window that has it, which are returned; a window that shows what a draft was before goes
+    /// on showing that.
+    fn keep_as_heard(
+        &mut self,
+        key: &DraftKey,
+        now: Written,
+        after: Option<MessageId>,
+        kept: &mut UnsentTexts,
+    ) -> Vec<DraftKey> {
+        let had = self.composers.get(key).map(|composer| (composer.id, composer.revision)).unwrap_or_default();
+        if let Some(composer) = self.composers.get_mut(key).filter(|_| had.0.is_some())
+            && kept.shown_in(composer).is_none()
+        {
+            composer.was = now;
+            return Vec::new();
+        }
+        self.keep(key, now, after, kept);
+        let Some(Composer { id, revision, was, .. }) = self.composers.get(key).cloned() else { return Vec::new() };
+        let is_same = |of: &Composer| had.0.is_some() && (of.id, of.revision) == had && had != (id, revision);
+        let same = self.composers.iter_mut().filter(|(_, of)| is_same(of));
+        let follows = same.map(|(key, of)| {
+            (of.id, of.revision, of.was) = (id, revision, was.clone());
+            key.clone()
+        });
+        follows.collect()
+    }
+}
+
+/// `value` is what `of` has for `key` now.
+fn set<V>(of: &mut BTreeMap<DraftKey, V>, key: &DraftKey, value: Option<V>) {
+    match value {
+        Some(value) => drop(of.insert(key.clone(), value)),
+        None => drop(of.remove(key)),
     }
 }
 
 impl Snapshot {
-    /// Synchronizes `self.unsent.outgoing` with `self.outgoing`.
+    /// Has the messages on their way on the disk as they are, and takes those that arrived, or that the user does
+    /// not want any more, out of the drafts.
     pub(crate) fn sync_outgoing_to_unsent(&mut self) {
-        self.unsent.outgoing = self
-            .outgoing
-            .iter()
-            .filter(|(_, rec)| {
-                let is_gone = rec
-                    .submission
-                    .session_id
-                    .as_ref()
-                    .or(rec.key.session.as_ref())
-                    .is_some_and(|ses| self.is_gone(ses));
-                !is_gone
-            })
-            .map(|(id, rec)| (id.clone(), PersistedOutgoing::from_record(rec)))
-            .collect();
-    }
-
-    /// Keeps what is typed in the draft of `key` as the unsent text of its chat, behind any `Here` outgoing
-    /// messages waiting to leave for an engine, and what an old message that is edited took the place of.
-    pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
-        self.keep_unsent_with_back(key, &[], typed);
-    }
-
-    pub(crate) fn keep_unsent_with_back(&mut self, key: &DraftKey, back: &[Repeated], typed: &mut TypedTexts) {
-        let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
-        let is_same_here = |rec: &&OutgoingRecord| {
-            rec.wish != OutgoingWish::Drop
-                && rec.persisted_place().is_here()
-                && !rec.is_in_draft()
-                && (&rec.key == key || key.session.is_some() && rec.submission.session_id == key.session)
+        let is_of_none = |rec: &OutgoingRecord| {
+            let session = rec.submission.session_id.as_ref().or(rec.key.session.as_ref());
+            session.is_some_and(|session| self.is_gone(session))
         };
-        for sent in self.outgoing.values().rev().filter(is_same_here) {
-            draft.put_before(
-                &sent.confirmed.text,
-                sent.confirmed.attachments.clone(),
-                sent.confirmed.mentions.clone(),
-                sent.confirmed.revisions.clone(),
-            );
-        }
-        // Unless a newer one is kept there.
-        let (chat, number) = (&key.session, typed.of(key));
-        let Some(number) = number.filter(|number| typed.chats.get(chat).is_none_or(|kept| kept <= number)) else {
-            return;
-        };
-        typed.chats.insert(chat.clone(), number);
-        let comments = self.comments_of(key).to_vec();
-        let is_empty = draft.text.is_empty() && draft.attachments.is_empty() && comments.is_empty();
-        let tier = (!is_empty || !back.is_empty()).then(|| self.chosen_tiers.get(key).copied()).flatten();
-        let returned_submission =
-            back.last().and_then(|r| self.submissions.get(&r.message)).map(|s| s.submission.clone());
-        let aside = self.aside.get(key).cloned();
-        // A chat that is gone gets none.
-        if is_empty || !chat.as_ref().is_some_and(|session| self.is_gone(session)) {
-            let entry = KeptDraft {
-                draft: &draft,
-                comments: &comments,
-                tier,
-                back,
-                returned_submission,
-                aside: aside.as_ref(),
-            };
-            self.unsent.keep(chat.clone(), entry);
-        }
-    }
-
-    /// The unsent text for the draft of `key`, whose window shows its chat now: only the first time, and
-    /// only while nothing is typed there. The one of the new chat goes to one new chat at a time, and what waits in
-    /// another window to be handed to the engine stays there. With it comes what an old message that is edited took
-    /// the place of.
-    pub(crate) fn unsent_for(&self, key: &DraftKey, shown: &mut ShownChats) -> Option<(UnsentText, Option<Aside>)> {
-        if !shown.is_read || !shown.shown.insert(key.clone()) {
-            return None;
-        }
-        let is_typed = |of: &DraftKey| {
-            self.drafts.get(of).is_some_and(|draft| !draft.text.is_empty() || !draft.attachments.is_empty())
-                || !self.comments_of(of).is_empty()
-        };
-        let is_elsewhere = key.session.is_none() && self.drafts.keys().any(|of| of.session.is_none() && is_typed(of));
-        if is_typed(key) || is_elsewhere {
-            return None;
-        }
-        let KeptChat { mut unsent, before_edit } = self.unsent.chats.get(&key.session).cloned()?;
-        for (id, sent) in self.outgoing.iter().filter(|(_, rec)| {
-            rec.wish != OutgoingWish::Drop
-                && rec.persisted_place().is_here()
-                && !rec.is_in_draft()
-                && rec.key.session == key.session
-        }) {
-            unsent.text = since(&unsent.text, &sent.confirmed.text)?.to_owned();
-            unsent.strip_non_text_of(sent, |m| m == id);
-        }
-        if let Some(parked) = self.closed_chat_drafts.get(&key.session) {
-            if let Some(rest) = since(&unsent.text, &parked.draft.text) {
-                unsent.text = rest.to_owned();
+        let outgoing = self.outgoing.iter().filter(|(_, rec)| !is_of_none(rec));
+        let outgoing = outgoing.map(|(id, rec)| (id.clone(), PersistedOutgoing::from_record(rec))).collect();
+        let mut drafts = std::mem::take(&mut self.unsent.drafts);
+        drafts.retain(|_, kept| {
+            if !kept.written.back.iter().any(|repeated| self.is_over(&repeated.message)) {
+                return true;
             }
-            if parked.draft.attachments == unsent.attachments {
-                unsent.attachments.clear();
-                unsent.revisions.clear();
-            }
-            if parked.comments.len() == unsent.comments.len() {
-                unsent.comments.clear();
-            }
-        }
-        let aside = before_edit.map(|BeforeEdit { unsent: UnsentText { text, mentions, .. }, edited }| Aside {
-            draft: Draft { text, mentions, ..Draft::default() },
-            comments: Vec::new(),
-            edited: Draft { text: edited, ..Draft::default() },
-            edited_comments: Vec::new(),
-            is_undone: true,
+            kept.written.lose(|id| self.is_over(id));
+            // Where it is in a composer this goes on with the change as its own.
+            kept.revision += u64::from(kept.waits || kept.is_left);
+            !kept.written.is_choice()
         });
-        (!unsent.is_empty() || aside.is_some()).then_some((unsent, aside))
+        (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
+        // It may be there again after all.
+        self.unsent.deleted.retain(|chat| self.gone.contains(chat));
+    }
+
+    /// Whether the message `id` arrived, or the user does not want it any more.
+    fn is_over(&self, id: &MessageId) -> bool {
+        self.is_admitted(id) || self.outgoing.get(id).is_some_and(|rec| rec.wish == OutgoingWish::Drop)
+    }
+
+    /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as
+    /// long as its text is.
+    pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
+        let text = self.drafts.get(key).map_or("", |draft| draft.text.as_str());
+        let known = typed.composers.get(key).filter(|composer| composer.was.draft.text == text);
+        let back = known.map(|composer| composer.was.back.clone()).unwrap_or_default();
+        let back: Vec<Repeated> = back.into_iter().map(Repeated::from).collect();
+        self.keep_unsent_with_back(key, &back, typed);
+    }
+
+    /// The draft of `key`, into which `back` came back, is what the disk is to have since a message was sent or
+    /// something was heard of one. What the user does to a draft [`SessionService::keep_draft`] keeps.
+    pub(crate) fn keep_unsent_with_back(&mut self, key: &DraftKey, back: &[Repeated], typed: &mut TypedTexts) {
+        let now = self.written(key, back);
+        if !self.may_keep(key, &now) {
+            return;
+        }
+        let after = self.last_press(key).cloned();
+        let was = typed.composers.get(key).map(|composer| composer.was.clone()).unwrap_or_default();
+        let is_over = was.back.iter().any(|repeated| self.is_over(&repeated.message));
+        if was.has_content() && !now.has_content() && !is_over {
+            // It was sent.
+            return typed.keep(key, now, after, &mut self.unsent);
+        }
+        let loses_words = is_over || was.back.iter().any(|repeated| !now.back.contains(repeated));
+        let same = typed.keep_as_heard(key, now.clone(), after, &mut self.unsent);
+        // Whoever takes the words of a message out does so in each of them.
+        same.iter().filter(|_| !loses_words).for_each(|of| self.shows(of, now.clone()));
+    }
+
+    /// A chat that is gone gets no new draft.
+    fn may_keep(&self, key: &DraftKey, now: &Written) -> bool {
+        now.is_blank() || !key.session.as_ref().is_some_and(|session| self.is_gone(session))
+    }
+
+    /// `now` is what was written and chosen in the composer of `key`.
+    fn shows(&mut self, key: &DraftKey, now: Written) {
+        let Written { draft, comments, tier, pick, .. } = now;
+        set(&mut self.drafts, key, (draft != Draft::default()).then_some(draft));
+        set(&mut self.comments, key, (!comments.is_empty()).then_some(comments));
+        set(&mut self.chosen_tiers, key, tier);
+        set(&mut self.picked_models, key, pick);
+    }
+
+    /// All there is of the draft of `key` now, into which `back` came back.
+    fn written(&self, key: &DraftKey, back: &[Repeated]) -> Written {
+        let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
+        let mentions = mentioned_in(&draft.text, &draft.mentions).into_iter().map(|(_, mention)| mention.clone());
+        draft.mentions = mentions.collect();
+        let aside = self.aside.get(key).filter(|aside| has_content(&aside.draft, &aside.comments));
+        Written {
+            draft,
+            comments: self.comments_of(key).to_vec(),
+            tier: self.chosen_tiers.get(key).copied(),
+            pick: self.picked_models.get(key).cloned(),
+            back: back.iter().map(PersistedRepeated::from).collect(),
+            unclear: self.unclear_of(back),
+            before_edit: aside.map(|aside| Aside { is_undone: true, ..aside.clone() }),
+        }
+    }
+
+    /// Those of the messages that came `back` nobody knows the outcome of.
+    fn unclear_of(&self, back: &[Repeated]) -> Vec<PersistedUnclear> {
+        let sent = back.iter().filter_map(|repeated| self.submissions.get(&repeated.message));
+        let unclear = sent.filter(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }));
+        let unclear = unclear.map(|sent| PersistedUnclear {
+            submission: sent.submission.clone(),
+            command: sent.command.clone(),
+            draft: sent.confirmed.clone(),
+            comments: PersistedClaim::from(&sent.comments),
+            repeats: sent.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
+        });
+        unclear.collect()
+    }
+
+    /// The last message anybody sent in the chat of `key`. An id says when it was made.
+    fn last_press(&self, key: &DraftKey) -> Option<&MessageId> {
+        let session = key.session.as_ref();
+        let is_here = |rec: &OutgoingRecord| {
+            &rec.key == key || session.is_some() && rec.submission.session_id.as_ref() == session
+        };
+        let sent = self.outgoing.iter().filter(|(_, rec)| is_here(rec)).map(|(id, _)| id);
+        let admitted = session.and_then(|session| self.admitted.get(session)).into_iter().flatten();
+        let known = session.and_then(|session| self.last_agents.get(session)).map(|last| &last.message_id);
+        sent.chain(admitted).chain(known).max()
+    }
+
+    /// Whether the message `message` came back while something newer was written. It is a draft of its own then and in
+    /// no composer.
+    #[cfg_attr(not(test), expect(dead_code, reason = "`Snapshot::came_back` asks once both parts are joined"))]
+    pub(crate) fn is_aside(&self, message: &MessageId) -> bool {
+        let mut asides = self.unsent.drafts.values().filter(|kept| kept.waits);
+        asides.any(|kept| kept.written.back.last().is_some_and(|own| &own.message == message))
     }
 }
 
 impl SessionService {
-    /// `texts` were kept by an earlier run. What was typed in a chat since goes first.
-    /// Rule 2: `Here` records are in their draft again with everything they had; every other place is placed
-    /// in `Snapshot::outgoing` (`from_restart = true`) to probe the engine read-only by id first (never sent
-    /// automatically).
+    /// Every draft and every message on its way is, as it is now, what the disk is to have; the host writes it. What
+    /// came back is in its composer by then if nothing is written there. Returns whether one has something else for
+    /// that.
+    pub fn keep_drafts(&mut self) -> bool {
+        for key in self.composers(|_| true) {
+            let back = self.back.get(&key).map(Vec::as_slice).unwrap_or_default();
+            self.snapshot.keep_unsent_with_back(&key, back, &mut self.typed);
+        }
+        self.snapshot.sync_outgoing_to_unsent();
+        self.choices_are_over();
+        let waiting = self.snapshot.unsent.drafts.iter().filter(|(_, kept)| kept.waits);
+        let waiting = waiting.filter_map(|(id, kept)| Some((&kept.written.back.last()?.message, *id, &kept.key)));
+        // The one that was sent first comes first.
+        let mut waiting: Vec<_> = waiting.map(|(message, id, key)| (message.clone(), id, key.clone())).collect();
+        waiting.sort();
+        let mut has_come = false;
+        for (_, id, key) in waiting {
+            if let Some(to) = self.free_composer(&key) {
+                self.take(id, &to);
+                has_come = true;
+            }
+        }
+        has_come
+    }
+
+    /// The user changed the draft of `key`: it is what the disk is to have, with everything in it.
+    pub(crate) fn keep_draft(&mut self, key: &DraftKey) {
+        let now = self.snapshot.written(key, self.back.get(key).map(Vec::as_slice).unwrap_or_default());
+        if self.snapshot.may_keep(key, &now) {
+            let after = self.snapshot.last_press(key).cloned();
+            self.typed.keep(key, now, after, &mut self.snapshot.unsent);
+        }
+    }
+
+    /// The composers `of` names that have anything.
+    pub(crate) fn composers(&self, of: impl Fn(&DraftKey) -> bool) -> BTreeSet<DraftKey> {
+        let Snapshot { drafts, comments, aside, chosen_tiers, picked_models, .. } = &self.snapshot;
+        let written = drafts.keys().chain(comments.keys()).chain(aside.keys());
+        let chosen = chosen_tiers.keys().chain(picked_models.keys());
+        let kept = self.typed.composers.iter().filter(|(_, composer)| composer.id.is_some()).map(|(key, _)| key);
+        written.chain(chosen).chain(kept).filter(|key| of(key)).cloned().collect()
+    }
+
+    /// Whether a composer of an open window has the draft `id` as it is now.
+    fn is_open(&self, id: DraftId) -> bool {
+        let mut open = self.typed.composers.iter().filter(|(key, _)| !self.closed.contains(&key.window));
+        open.any(|(_, composer)| self.snapshot.unsent.shown_in(composer) == Some(id))
+    }
+
+    /// Whether nothing is written in the composer of `key`.
+    pub(crate) fn is_empty(&self, key: &DraftKey) -> bool {
+        let draft = self.snapshot.drafts.get(key);
+        !draft.is_some_and(|draft| has_content(draft, &[])) && self.snapshot.comments_of(key).is_empty()
+    }
+
+    /// The composer for what came back into that of `key`, if nothing is written and no message edited there: one of
+    /// another window only when that of `key` is closed, and none that has a new chat of its own.
+    pub(crate) fn free_composer(&self, key: &DraftKey) -> Option<DraftKey> {
+        let is_free = |of: &DraftKey| self.is_empty(of) && !self.snapshot.aside.contains_key(of);
+        if !self.closed.contains(&key.window) {
+            return is_free(key).then(|| key.clone());
+        }
+        let is_for_it = |of: &&DraftKey| {
+            of.session.is_some() && of.session == key.session && !self.closed.contains(&of.window) && is_free(of)
+        };
+        let free = self.typed.composers.keys().filter(is_for_it);
+        free.max_by_key(|of| (of.workspace == key.workspace, self.typed.of(of))).cloned()
+    }
+
+    /// A window shows the chat of `key`. The first time, while nothing is written there, it goes on with a draft of
+    /// that chat: one no window has or else, but not in a new chat, the one another window has. That is one draft in
+    /// two windows until one of them goes on with it. What came back into a new chat whose window was closed is in the
+    /// next new one, whenever that is shown.
+    pub(crate) fn chat_shown(&mut self, key: &DraftKey) {
+        self.typed.given(key.clone());
+        let is_first = self.shown.is_read && self.shown.shown.insert(key.clone());
+        if !self.closed.contains(&key.window) && self.free_composer(key).is_some() {
+            let draft = if is_first { self.draft_for(key) } else { None };
+            let draft = draft.or_else(|| self.snapshot.unsent.left_new(key, |of| self.closed.contains(of)));
+            draft.into_iter().for_each(|id| self.take(id, key));
+        }
+        self.keep_drafts();
+    }
+
+    /// What was only chosen, in a window that is no more, counts until somebody sends a message in that chat.
+    fn choices_are_over(&mut self) {
+        let is_over = |id: DraftId, kept: &KeptDraft| {
+            let is_older = kept.after.as_ref() < self.snapshot.last_press(&kept.key);
+            is_older && kept.written.is_choice() && !self.is_open(id)
+        };
+        let over = self.snapshot.unsent.drafts.iter().filter(|(id, kept)| is_over(**id, kept));
+        let over: Vec<DraftId> = over.map(|(id, _)| *id).collect();
+        self.snapshot.unsent.drafts.retain(|id, _| !over.contains(id));
+    }
+
+    /// The draft for a window that shows the chat of `key` for the first time.
+    fn draft_for(&self, key: &DraftKey) -> Option<DraftId> {
+        // What was written behind the message that begins a chat goes along with that.
+        let begins = |of: &DraftKey| {
+            let is_with_an_engine = |rec: &OutgoingRecord| !rec.is_in_draft() && !rec.place.is_here();
+            let mut sent = self.snapshot.outgoing.values().filter(|rec| of.session.is_none() && &rec.key == of);
+            sent.any(is_with_an_engine)
+        };
+        let of_chat = self.snapshot.unsent.drafts.iter().filter(|(_, kept)| kept.key.session == key.session);
+        let (open, left): (Vec<_>, Vec<_>) = of_chat.partition(|(id, _)| self.is_open(**id));
+        let newest = |(id, kept): &(&DraftId, &KeptDraft)| {
+            let is_near = kept.key.workspace == key.workspace;
+            (!kept.is_left, !kept.written.is_choice(), is_near, kept.typed, **id)
+        };
+        let left = left.into_iter().filter(|(_, kept)| !kept.waits && !begins(&kept.key)).max_by_key(newest);
+        let open = open.into_iter().filter(|(_, kept)| key.session.is_some() && !kept.written.is_choice());
+        left.or_else(|| open.max_by_key(newest)).map(|(id, _)| *id)
+    }
+
+    /// The draft `id` is in the composer of `to` now, where nothing was written, with all there is of it. What was
+    /// chosen there already stays chosen. So does what was chosen in the chat after a message that comes back was
+    /// sent.
+    pub(crate) fn take(&mut self, id: DraftId, to: &DraftKey) {
+        let Some(kept) = self.snapshot.unsent.drafts.get(&id).cloned() else { return };
+        let KeptDraft { revision, key: from, typed, after, waits: is_as_sent, written, .. } = kept;
+        if is_as_sent {
+            // It comes alone, behind what was chosen where it was sent.
+            let is_choice = |(of, kept): &(&DraftId, &KeptDraft)| {
+                kept.key == from && &from != to && kept.written.is_choice() && !self.is_open(**of)
+            };
+            let choice = self.snapshot.unsent.drafts.iter().find(is_choice).map(|(id, _)| *id);
+            choice.into_iter().for_each(|choice| self.take(choice, to));
+            self.is_sent_from(&from, to, |message| written.back.iter().any(|repeated| &repeated.message == message));
+        } else if &from != to && self.closed.contains(&from.window) {
+            // The composer goes on in this one, with whatever was sent from it or waits for it.
+            self.snapshot.unsent.moved(&from, to);
+            self.is_sent_from(&from, to, |_| true);
+            self.empties(&from);
+        }
+        if let Some(kept) = self.snapshot.unsent.drafts.get_mut(&id) {
+            (kept.key, kept.waits, kept.is_left) = (to.clone(), false, false);
+        }
+        let mut now = written.clone();
+        let Draft { agent, model, variant, .. } = self.snapshot.drafts.get(to).cloned().unwrap_or_default();
+        now.draft.agent = agent.or(now.draft.agent);
+        if model.is_some() {
+            (now.draft.model, now.draft.variant) = (model, variant);
+        }
+        let is_chosen = !is_as_sent || self.snapshot.last_press(to) <= after.as_ref();
+        now.tier = self.snapshot.chosen_tiers.get(to).copied().or(now.tier.filter(|_| is_chosen));
+        now.pick = self.snapshot.picked_models.get(to).cloned().or(now.pick.filter(|_| is_chosen));
+        if let Some(aside) = now.before_edit.take() {
+            self.snapshot.aside.insert(to.clone(), aside);
+        }
+        let back: Vec<Repeated> = now.back.iter().cloned().map(Repeated::from).collect();
+        set(&mut self.back, to, (!back.is_empty()).then_some(back));
+        self.snapshot.shows(to, now);
+        let typed = typed.max(self.typed.of(to).unwrap_or_default());
+        let composer = Composer { id: Some(id), revision, typed, was: written };
+        self.typed.becomes(to, composer, &mut self.snapshot.unsent);
+        self.keep_draft(to);
+    }
+
+    /// The messages `of` names that were sent from the composer of `from` are of that of `to` now.
+    fn is_sent_from(&mut self, from: &DraftKey, to: &DraftKey, of: impl Fn(&MessageId) -> bool) {
+        self.snapshot.media.rebind(from, to);
+        let sent = self.snapshot.submissions.iter_mut().map(|(id, sent)| (id, &mut sent.key));
+        let keys = sent.chain(self.snapshot.outgoing.iter_mut().map(|(id, rec)| (id, &mut rec.key)));
+        keys.filter(|(id, key)| *key == from && of(id)).for_each(|(_, key)| key.clone_from(to));
+        if from != to && self.snapshot.latest.get(from).is_some_and(of) {
+            let latest = self.snapshot.latest.remove(from);
+            latest.map(|latest| self.snapshot.latest.entry(to.clone()).or_insert(latest));
+        }
+    }
+
+    /// The composer of `key` is none any more. What it had is among the drafts.
+    pub(crate) fn empties(&mut self, key: &DraftKey) {
+        self.snapshot.drafts.remove(key);
+        self.snapshot.clear_comments(key);
+        self.snapshot.chosen_tiers.remove(key);
+        self.snapshot.picked_models.remove(key);
+        self.snapshot.aside.remove(key);
+        self.typed.discarded(key);
+        self.shown.discarded(key);
+        self.back.remove(key);
+    }
+
+    /// The draft of `key`, whose window is closed, stays in the window that has it as well. What was only chosen goes
+    /// with the window when another one shows that chat.
+    pub(crate) fn leaves_draft(&mut self, key: &DraftKey) {
+        let is_open = |of: &DraftKey| of.session == key.session && !self.closed.contains(&of.window);
+        let composer = self.typed.composers.get(key);
+        let Some(id) = composer.and_then(|composer| self.snapshot.unsent.shown_in(composer)) else { return };
+        let has_it = |of: &DraftKey| self.snapshot.unsent.shown_in(&self.typed.composers[of]) == Some(id);
+        let other = self.typed.last_typed(|of| is_open(of) && has_it(of)).cloned();
+        let has_another = key.session.is_some() && self.typed.last_typed(is_open).is_some();
+        let drafts = &mut self.snapshot.unsent.drafts;
+        match (other, drafts.get_mut(&id)) {
+            (Some(other), Some(kept)) => kept.key = other,
+            (None, Some(kept)) if has_another && kept.written.is_choice() => drop(drafts.remove(&id)),
+            (None, Some(kept)) => kept.is_left = true,
+            _ => {}
+        }
+    }
+
+    /// The message `sent`, which went out from the composer of `from` as `draft` with `comments`, came back: it is a
+    /// draft of its own, whole, that waits for the composer of `to`. Its words begin with those of `repeats`.
+    pub(crate) fn is_a_draft_again(
+        &mut self,
+        (sent, from): (&PromptSubmissionSnapshot, &DraftKey),
+        (draft, comments, repeats): (Draft, Claim, Vec<Repeated>),
+        to: &DraftKey,
+    ) -> DraftId {
+        // Also when an engine that is gone said that it has it.
+        self.snapshot.admitted.values_mut().for_each(|messages| messages.retain(|message| message != &sent.message_id));
+        let own = repeats.iter().try_fold(draft.text.as_str(), |rest, before| since(rest, &before.text));
+        let own = Repeated { message: sent.message_id.clone(), text: own.unwrap_or(&draft.text).to_owned() };
+        let back: Vec<Repeated> = repeats.into_iter().chain([own]).collect();
+        // A message does not say who pays. The composer does, unless another model was picked since.
+        let model = (sent.model.clone(), &sent.variant);
+        let is_its = |pick: &&ModelPick| (Some(pick.model.engine_ref()), &pick.variant) == model;
+        let written = Written {
+            comments: if comments.is_sure { comments.taken } else { Vec::new() },
+            tier: sent.tier,
+            pick: self.snapshot.picked_models.get(from).filter(is_its).cloned(),
+            back: back.iter().map(PersistedRepeated::from).collect(),
+            unclear: self.snapshot.unclear_of(&back),
+            before_edit: None,
+            draft,
+        };
+        self.typed.last += 1;
+        let (id, after) = (DraftId(self.typed.last), Some(sent.message_id.clone()));
+        let (key, waits, is_left) = (to.clone(), true, false);
+        let kept = KeptDraft { revision: 1, key, typed: 0, after, waits, is_left, written };
+        self.snapshot.unsent.drafts.insert(id, kept);
+        id
+    }
+
+    /// `texts` were kept by an earlier run: its drafts and its messages are there as they were. No window has one of
+    /// those drafts until it shows the chat ([`Self::chat_shown`]), and what becomes of a message
+    /// [`crate::outgoing::plan_outgoing_steps`] says. What was typed in this run already is newer.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { chats, outgoing } = texts;
-        for (chat, kept) in chats {
-            self.snapshot.unsent.chats.entry(chat).or_insert(kept);
+        let UnsentTexts { drafts, outgoing, .. } = texts;
+        let last = drafts.iter().map(|(id, kept)| id.0.max(kept.typed)).max().unwrap_or_default();
+        self.typed.go_on_from(last, &mut self.snapshot.unsent);
+        // The windows of that run are closed, and none of this one is one of them.
+        let mut windows: BTreeMap<WindowId, WindowId> = BTreeMap::new();
+        let mut closed = |key: &mut DraftKey| {
+            let next = WindowId::new(u64::MAX - windows.len() as u64);
+            key.window = *windows.entry(key.window).or_insert(next);
+            self.closed.insert(key.window);
+        };
+        let mut numbers = Vec::new();
+        let mut unknown = Vec::new();
+        for (id, mut kept) in drafts {
+            closed(&mut kept.key);
+            let before = kept.written.before_edit.iter().flat_map(|aside| &aside.comments);
+            numbers.extend(kept.written.comments.iter().chain(before).map(|comment| comment.id.0));
+            unknown.extend(kept.written.unclear.iter().map(|sent| (kept.key.clone(), Unclear::from(sent.clone()))));
+            self.snapshot.unsent.drafts.insert(id, kept);
         }
-        const RESTART_WINDOW: codepuppy_contracts::entities::WindowId =
-            codepuppy_contracts::entities::WindowId::new(u64::MAX);
-        self.closed.insert(RESTART_WINDOW);
         for (id, persisted) in outgoing {
             if self.snapshot.outgoing.contains_key(&id) || self.snapshot.is_admitted(&id) {
                 continue;
             }
             let mut rec = persisted.into_record();
-            rec.key.window = RESTART_WINDOW;
-            match rec.place {
-                OutgoingPlace::Here { prior_engine: None } => {
-                    // Strip the prepended `Here` copy from `unsent.chats` before `put_back` (or dropping if `Drop`).
-                    self.snapshot.unsent.strip_record(rec.key.session.as_ref(), &rec, |m| m == &id);
-                    if rec.wish == OutgoingWish::Drop {
-                        continue;
-                    }
-                    if let Some(target) = self.first_open_draft_for(&rec.key) {
-                        rec.key = target;
-                    }
-                    self.put_back(rec.to_prepared());
+            closed(&mut rec.key);
+            numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
+            match (rec.place, rec.wish) {
+                (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => continue,
+                (OutgoingPlace::Unknown { engine, .. }, OutgoingWish::Drop) => {
+                    rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw };
                 }
-                OutgoingPlace::Unknown { engine, fence } => {
-                    self.snapshot.unsent.remove_chat(&rec.key.session);
-                    if rec.wish == OutgoingWish::Drop {
-                        rec.place = OutgoingPlace::Leaving { engine, step: crate::outgoing::LeavingStep::Withdraw };
-                        self.snapshot.outgoing.insert(id, rec);
-                        continue;
-                    }
-                    let _ = fence;
-                    if let Some(target) = self.first_open_draft_for(&rec.key) {
-                        rec.key = target;
-                    }
-                    let landed = self.put_back(rec.to_prepared());
-                    rec.key = landed.clone();
+                (OutgoingPlace::Unknown { .. }, _) => {
                     rec.is_unclear = true;
-                    let sub = SubmissionRecord {
-                        key: landed.clone(),
+                    let sent = Unclear {
                         submission: rec.submission.clone(),
-                        confirmed: rec.confirmed.clone(),
-                        state: SubmissionState::Unconfirmed { cause: AmbiguousSendCause::DurabilityUnconfirmed },
-                        unconfirmed: Some(AmbiguousSendCause::DurabilityUnconfirmed),
-                        seq: self.next_tier_seq(),
-                        sent_before: None,
-                        sent_before_seq: None,
-                        prior_unconfirmed_tier: None,
                         command: rec.command.clone(),
-                        repeats: rec.repeats.clone(),
-                        unclear: rec.unclear.clone(),
-                        ends_edit: rec.ends_edit,
-                        is_stopped: false,
+                        draft: rec.confirmed.clone(),
                         comments: rec.comments.clone(),
+                        repeats: rec.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
                     };
-                    self.snapshot.latest.insert(landed, id.clone());
-                    self.snapshot.submissions.insert(id.clone(), sub);
-                    self.snapshot.outgoing.insert(id, rec);
+                    unknown.push((rec.key.clone(), sent));
                 }
-                OutgoingPlace::Here { prior_engine: Some(_) }
-                | OutgoingPlace::Going { .. }
-                | OutgoingPlace::There { .. }
-                | OutgoingPlace::Leaving { .. } => {
-                    self.snapshot.unsent.strip_record(rec.key.session.as_ref(), &rec, |m| m == &id);
-                    self.snapshot.outgoing.insert(id, rec);
-                }
+                _ => {}
             }
+            self.snapshot.outgoing.insert(id, rec);
         }
+        self.comments_written = numbers.into_iter().fold(self.comments_written, u64::max);
+        unknown.into_iter().for_each(|(key, sent)| self.is_unknown_still(key, sent));
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// Applies an [`UnsentText`] loaded on first `ChatShown` into `key`'s composer draft, comments, tier, and
-    /// returned message identity.
-    pub(crate) fn apply_restored_unsent(&mut self, key: &DraftKey, text: UnsentText) {
-        let has_draft_fields = !text.text.is_empty()
-            || !text.attachments.is_empty()
-            || text.agent.is_some()
-            || text.model.is_some()
-            || text.variant.is_some();
-        if has_draft_fields {
-            let draft = self.snapshot.drafts.entry(key.clone()).or_default();
-            draft.text = text.text;
-            text.mentions.into_iter().for_each(|mention| draft.mention(mention));
-            draft.attachments = text.attachments;
-            draft.revisions = text.revisions;
-            draft.prune_revisions();
-            if draft.agent.is_none() {
-                draft.agent = text.agent;
-            }
-            if draft.model.is_none() {
-                (draft.model, draft.variant) = (text.model, text.variant);
-            }
+    /// Nobody knew in an earlier run what became of `sent`, which went out from the composer of `key`.
+    fn is_unknown_still(&mut self, key: DraftKey, sent: Unclear) {
+        let id = sent.submission.message_id.clone();
+        if self.snapshot.submissions.contains_key(&id) || self.snapshot.is_admitted(&id) {
+            return;
         }
-        if !text.comments.is_empty() {
-            let restored: Vec<ReviewComment> = text.comments.into_iter().map(ReviewComment::from).collect();
-            for c in &restored {
-                self.comments_written = self.comments_written.max(c.id.0);
-            }
-            self.snapshot.change_comments(key, |now| {
-                for comment in restored {
-                    if !now.iter().any(|existing| existing.id == comment.id) {
-                        now.push(comment);
-                    }
-                }
-            });
-        }
-        if let Some(tier) = text.tier
-            && !self.snapshot.chosen_tiers.contains_key(key)
-        {
-            self.snapshot.chosen_tiers.insert(key.clone(), tier);
-        }
-        if !text.back.is_empty() {
-            let restored_back: Vec<Repeated> = text.back.into_iter().map(Repeated::from).collect();
-            self.back.entry(key.clone()).or_default().extend(restored_back);
-        }
-        if let Some(submission) = text.returned_submission
-            && !self.snapshot.submissions.contains_key(&submission.message_id)
-        {
-            let id = submission.message_id.clone();
-            let confirmed = self.snapshot.drafts.get(key).cloned().unwrap_or_default();
-            let sub = SubmissionRecord {
-                key: key.clone(),
-                submission,
-                confirmed,
-                state: SubmissionState::Unconfirmed { cause: AmbiguousSendCause::DurabilityUnconfirmed },
-                unconfirmed: Some(AmbiguousSendCause::DurabilityUnconfirmed),
-                seq: self.next_tier_seq(),
-                sent_before: None,
-                sent_before_seq: None,
-                prior_unconfirmed_tier: None,
-                command: None,
-                repeats: Vec::new(),
-                unclear: Vec::new(),
-                ends_edit: false,
-                is_stopped: false,
-                comments: Claim {
-                    taken: self.snapshot.comments_of(key).to_vec(),
-                    is_sure: true,
-                    outdated: BTreeSet::new(),
-                },
-            };
-            self.snapshot.latest.insert(key.clone(), id.clone());
-            self.snapshot.submissions.insert(id, sub);
-        }
+        let rec = self.snapshot.outgoing.get(&id);
+        let (repeats, unclear) = rec.map(|rec| (rec.repeats.clone(), rec.unclear.clone())).unwrap_or_default();
+        let (ends_edit, cause) = (rec.is_some_and(|rec| rec.ends_edit), AmbiguousSendCause::DurabilityUnconfirmed);
+        let record = SubmissionRecord {
+            key: key.clone(),
+            submission: sent.submission,
+            confirmed: sent.draft,
+            state: SubmissionState::Unconfirmed { cause },
+            unconfirmed: Some(cause),
+            seq: self.next_tier_seq(),
+            sent_before: None,
+            sent_before_seq: None,
+            prior_unconfirmed_tier: None,
+            command: sent.command,
+            comments: sent.comments,
+            repeats,
+            unclear,
+            ends_edit,
+            is_stopped: false,
+        };
+        self.snapshot.latest.insert(key, id.clone());
+        self.snapshot.submissions.insert(id, record);
     }
 
-    fn first_open_draft_for(&self, key: &DraftKey) -> Option<DraftKey> {
-        if !self.closed.contains(&key.window) && self.shown.shown.contains(key) {
-            return Some(key.clone());
+    /// Goes on with the drafts of `since` that none of its composers has, which `typed` are.
+    pub(crate) fn drafts_join(&mut self, since: &UnsentTexts, typed: &TypedTexts) {
+        let is_shown = |id: DraftId| typed.composers.values().any(|composer| since.shown_in(composer) == Some(id));
+        for (_, kept) in since.drafts.iter().filter(|(id, _)| !is_shown(**id)) {
+            self.typed.last += 1;
+            self.snapshot.unsent.drafts.insert(DraftId(self.typed.last), kept.clone());
         }
-        let is_open = |of: &DraftKey| of.session == key.session && !self.closed.contains(&of.window);
-        self.typed.last_typed(is_open).or_else(|| self.shown.find(is_open)).cloned()
     }
 }

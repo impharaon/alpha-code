@@ -855,8 +855,8 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
 }
 
 /// A send the prompt queue cannot take leaves the draft where it was and says so; when the worker
-/// ends, every prompt it had accepted stays checkable and none is sent again on its own: what they said is in the
-/// composer again, in its order and before what was typed since.
+/// ends, every prompt it had accepted stays checkable and none is sent again on its own: what was typed since stays in
+/// the composer, and each of them is there again, whole and in its order, once that is empty.
 #[test]
 fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again() {
     let root = TempRoot::new("c1-prompts", BuildChannel::Dev);
@@ -900,13 +900,18 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     assert!(session.admitted.is_empty());
     assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
     // What the user sends next goes out: another worker is there.
-    let said = std::iter::once(String::from("first")).chain((0..=waiting).map(|at| format!("waiting {at}")));
-    let next = said.collect::<Vec<_>>().join("\n\n");
-    assert_eq!(host.draft(window), next);
-    host.conversation_action(window, ConversationAction::Send).unwrap();
-    host.flush_background();
+    let said = [format!("waiting {waiting}"), String::from("first")].into_iter();
+    let said: Vec<String> = said.chain((0..waiting).map(|at| format!("waiting {at}"))).collect();
+    for next in &said {
+        wait_until("the next one in the composer", || {
+            host.poll_background();
+            host.draft(window) == *next
+        });
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        host.flush_background();
+    }
     let sent: Vec<String> = transport.submitted().into_iter().map(|sent| sent.text).collect();
-    assert_eq!(sent, [String::from("first"), next]);
+    assert_eq!((sent[0].as_str(), &sent[1..]), ("first", &said[..]));
     assert_eq!(host.draft(window), "");
 }
 

@@ -34,8 +34,7 @@ impl ConversationScope {
             became: Vec::new(),
         };
         if !is_staged {
-            let texts = scope.kept.store.read();
-            scope.unsent_known(texts);
+            scope.unsent_known(scope.kept.store.read());
         }
         scope
     }
@@ -88,6 +87,7 @@ impl HostCore {
         step: Option<(MessageId, Option<EngineGeneration>, u64)>,
     ) -> Result<(Option<Receiver<bool>>, bool), ()> {
         let now = self.kernel.clock.monotonic();
+        self.conversation.session.keep_drafts().then(|| self.kernel.redraw());
         let texts = &self.conversation.session.snapshot().unsent;
         if step.is_some() && self.conversation.kept.texts.has_stored(texts)
             || step.is_none() && !self.conversation.kept.texts.is_to_write(now, |s| s == texts)

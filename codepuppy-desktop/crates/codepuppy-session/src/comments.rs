@@ -1,8 +1,7 @@
 //! What the user wrote on lines of the changes of a turn. It waits in the draft's window and goes behind the next
 //! message there, as the released client sends it (`stores/session-review-comments.ts`), and comes back with it when
 //! it does not arrive. A message that calls something goes without them: of what may be a call they stay until it is
-//! known that it was none, and are gone then unless they were changed meanwhile. Like a picked file they do not
-//! outlive the application.
+//! known that it was none, and are gone then unless they were changed meanwhile. They are kept with the draft.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +14,8 @@ use codepuppy_contracts::session::{
 use crate::{DraftKey, SessionService, Snapshot, slash_call};
 
 /// What the user wrote on one line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "crate::unsent::PersistedComment", into = "crate::unsent::PersistedComment")]
 pub struct ReviewComment {
     pub id: CommentId,
     /// Which of its texts this is.
@@ -272,15 +272,6 @@ impl Snapshot {
         self.change_comments(key, |comments| comments.retain(|comment| !is_taken(comment)));
     }
 
-    /// The comments of `claim` are over the composer of `key` again, before those written since.
-    pub(crate) fn comments_back(&mut self, key: &DraftKey, claim: &Claim) {
-        self.change_comments(key, |comments| {
-            let is_there = |taken: &&ReviewComment| comments.iter().any(|comment| comment.id == taken.id);
-            let back: Vec<_> = claim.taken.iter().filter(|taken| !is_there(taken)).cloned().collect();
-            comments.splice(..0, back);
-        });
-    }
-
     pub(crate) fn clear_comments(&mut self, key: &DraftKey) {
         self.comments.remove(key);
     }
@@ -300,6 +291,7 @@ impl SessionService {
         self.comments_written += 1;
         let id = CommentId(self.comments_written);
         self.snapshot.change_comments(key, |comments| comments.push(ReviewComment { id, revision: 0, line, note }));
+        self.keep_draft(key);
         id
     }
 
@@ -312,10 +304,12 @@ impl SessionService {
                 comment.revision += 1;
             }
         });
+        self.keep_draft(key);
     }
 
     pub fn remove_comment(&mut self, key: &DraftKey, id: CommentId) {
         self.snapshot.change_comments(key, |comments| comments.retain(|comment| comment.id != id));
+        self.keep_draft(key);
     }
 
     /// The engine has the message `message` from the draft of `key`, and with it what `claim` says.

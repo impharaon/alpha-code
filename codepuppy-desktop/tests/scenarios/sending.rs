@@ -425,11 +425,15 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
     run.ends();
     outside.engine.registers(&[(BYOK, CHAT)]);
     let starts = outside.engine.hold_starts();
-    let run = begin_held(&outside, &root, Surface::Conversation);
-    assert_eq!(
-        run.host.window_models(run.window).executable_target,
-        Some(model_key(ModelSource::Byok, BYOK, REASONER))
-    );
+    // The first window goes on with the new chat of the run before, and with what was picked there. That of the next
+    // one is new.
+    let first = begin_held(&outside, &root, Surface::Conversation);
+    let runs_on = |host: &DesktopHost, window| host.window_models(window).executable_target;
+    let default = Some(model_key(ModelSource::Byok, BYOK, REASONER));
+    assert_ne!(runs_on(&first.host, first.window), default);
+    let (window, rt) = open_drawn(&first.host, Surface::Conversation);
+    let run = Run { rt, window, host: first.host };
+    assert_eq!(runs_on(&run.host, run.window), default);
     press_send(&run.host, run.window, "on the default");
     starts.open();
     run.has_sent(&outside, &["with the engine that has it", "on the default"]);
@@ -633,8 +637,8 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
 }
 
 /// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
-/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is
-/// before what was typed since, in the window it was sent from.
+/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is in
+/// the window it was sent from, once what was typed there since is gone.
 #[test]
 fn what_is_composed_as_send_is_pressed_is_the_next_message() {
     let root = TempRoot::new("send-composed", BuildChannel::Dev);
@@ -673,7 +677,9 @@ fn what_is_composed_as_send_is_pressed_is_the_next_message() {
             press_only(&mut run.rt, STOP);
             starts.open();
             run.stops_waiting();
-            assert_eq!(run.draft(), format!("{sent}\n\n你好"));
+            assert_eq!(run.draft(), "你好", "what was typed since is as it was");
+            run.converse(ConversationAction::EditDraft(String::new()));
+            poll_until(&run.host, "the message in the composer", |_| run.draft() == sent);
         } else {
             starts.open();
             poll_until(&run.host, "the message", |_| outside.engine.prompts.submitted().len() == 2);

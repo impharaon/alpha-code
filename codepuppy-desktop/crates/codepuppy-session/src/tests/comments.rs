@@ -162,7 +162,7 @@ fn comments_are_enough_for_a_message_and_go_with_it_once_the_engine_has_it() {
 fn a_comment_written_after_the_press_is_for_the_next_message() {
     let ids = SequentialIdMint::default();
     let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
-    for (receipt, left) in [(PromptAdmission::Admitted.into(), vec!["two"]), (refused, vec!["one", "two"])] {
+    for (receipt, comes_back) in [(PromptAdmission::Admitted.into(), vec![]), (refused, vec!["one"])] {
         let (mut sessions, chat) = (SessionService::new(), key(1, Some("ses_1")));
         let comment = |sessions: &mut SessionService, note: &str| {
             sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), note.to_owned());
@@ -175,7 +175,11 @@ fn a_comment_written_after_the_press_is_for_the_next_message() {
         comment(&mut sessions, "two");
         sessions.begin_prompt_submission(sent);
         sessions.settle_prompt_submission(&message, receipt).unwrap();
-        assert_eq!(notes(&sessions, &chat), left);
+        assert_eq!(notes(&sessions, &chat), ["two"]);
+        let next = sessions.snapshot().comments_of(&chat)[0].id;
+        sessions.remove_comment(&chat, next);
+        sessions.keep_drafts();
+        assert_eq!(notes(&sessions, &chat), comes_back, "with its message");
     }
 }
 

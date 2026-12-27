@@ -364,8 +364,9 @@ pub enum MovingPhase {
     InFlight,
     /// Engine answered `Busy`; waiting for the engine's turn-ended event (never on a timer).
     WaitingForTurnEnd,
-    /// Answer was lost (`Unconfirmed`); waiting for a chat history read to see whether it took effect.
-    ReconcilingUnconfirmed,
+    /// Answer was lost (`Unconfirmed`); waiting for a chat history read to see whether it took effect. One that does
+    /// not say it is read once more.
+    ReconcilingUnconfirmed { is_read_again: bool },
 }
 
 /// A chat that goes back to one of its messages, or to its end again.
@@ -384,10 +385,24 @@ pub struct MovingChat {
     pub(crate) before_comments: Vec<ReviewComment>,
     /// Current phase of the go-back / undo wish.
     pub(crate) phase: MovingPhase,
+    /// What the user had said last and what the chat was taken back to as the wish was made.
+    pub(crate) since: (Option<MessageId>, Option<MessageId>),
     /// Engine generation of the timeline when the wish was created.
     pub(crate) generation: Option<EngineGeneration>,
     /// Number of retries already sent for this wish (at most 1 total across `Busy` and `Unconfirmed`).
     pub(crate) retries: u8,
+}
+
+impl MovingChat {
+    /// Whether its request is at the engine. Until it comes back nothing takes its place.
+    pub fn is_asked(&self) -> bool {
+        self.phase == MovingPhase::InFlight
+    }
+
+    /// Whether it waits for the turn of its chat to end.
+    pub fn waits_for_turn_end(&self) -> bool {
+        self.phase == MovingPhase::WaitingForTurnEnd
+    }
 }
 
 /// Immutable view published to windows.

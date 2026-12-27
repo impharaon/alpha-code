@@ -11,8 +11,8 @@ use crate::composer::mentioned_in;
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
-    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome,
-    MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
+    AttachmentPart, EventSeq, HistoryCheckpoint, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot,
+    LiveOutcome, MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
 };
 use crate::unsent::UnsentTexts;
 use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionTimeline};
@@ -40,7 +40,7 @@ fn history(checkpoint: Option<&str>) -> HistorySnapshot {
         ],
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
-        checkpoint: checkpoint.map(mid),
+        checkpoint: Some(checkpoint.map_or(HistoryCheckpoint::End, |id| HistoryCheckpoint::Before(mid(id)))),
         last_agent: None,
         last_model: None,
     }
@@ -691,6 +691,128 @@ fn revert_busy_retry_then_unconfirmed_in_running_turn_terminates_and_never_hangs
     event(&mut sessions, 14, TimelineEvent::ExecutionIdle);
     assert!(sessions.take_effects().is_empty());
     assert_eq!(draft(&sessions, &chat_key), (String::from("half a thought"), 1));
+}
+
+/// The history as of the event `seq`, where the user of another client said `later` since.
+fn with_later(seq: u64, checkpoint: Option<&str>, later: Option<&str>) -> HistorySnapshot {
+    let mut history = HistorySnapshot { seq: EventSeq::new(seq), ..history(checkpoint) };
+    let said = history.messages[0].clone();
+    history.messages.extend(later.map(|id| HistoryMessage { id: mid(id), ..said }));
+    history
+}
+
+/// Going back would take away what was said since the press: the wish ends then, whether its request came back busy or
+/// not at all, and whether the later message is heard of live, before the request came back, or read.
+#[test]
+fn a_message_said_since_the_press_ends_the_wish_to_go_back() {
+    use crate::CheckpointDropReason::ChatChanged;
+
+    let says = |sessions: &mut SessionService, seq| {
+        event(
+            sessions,
+            seq,
+            TimelineEvent::MessageStarted { message_id: mid("msg_5"), role: MessageRole::User, turn_id: None },
+        );
+    };
+    let seen = [
+        ("busy, then said", ControlFailure::Busy, false, true),
+        ("said, then busy", ControlFailure::Busy, true, true),
+        ("busy, then read", ControlFailure::Busy, false, false),
+        ("lost, then said", ControlFailure::Unconfirmed, false, true),
+        ("said, then lost", ControlFailure::Unconfirmed, true, true),
+        ("lost, then read", ControlFailure::Unconfirmed, false, false),
+    ]
+    .map(|(way, failure, is_first, is_live)| {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        if is_first {
+            says(&mut sessions, 12);
+        }
+        answered(&mut sessions, Err(failure));
+        if is_live && !is_first {
+            says(&mut sessions, 12);
+        }
+        if is_live {
+            event(&mut sessions, 13, TimelineEvent::ExecutionIdle);
+        }
+        read(&mut sessions, with_later(14, None, Some("msg_5")));
+        let told: Vec<_> = sessions.take_checkpoint_notices().into_iter().map(|notice| notice.reason).collect();
+        let sent = sessions.take_effects().len();
+        (way, sent, told, sessions.snapshot().moving.len(), draft(&sessions, &chat_key).0)
+    });
+    assert_eq!(seen, seen.clone().map(|(way, ..)| (way, 0, vec![ChatChanged], 0, String::from("half a thought"))));
+}
+
+/// What a history does not say of the chat is not that it was not taken back: it is read once more, and only when it says
+/// that is the request sent again.
+#[test]
+fn an_answer_that_was_lost_is_not_repeated_while_nobody_knows_where_the_chat_is_at() {
+    let lost = || {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+        sessions
+    };
+    let reads = |sessions: &mut SessionService, seq, checkpoint| {
+        let history = HistorySnapshot { seq: EventSeq::new(seq), checkpoint, ..history(None) };
+        let report = sessions.apply_history(session("ses_1"), history).unwrap();
+        (report.needs_another_snapshot, sessions.take_effects().len())
+    };
+    let words = |sessions: &SessionService| draft(sessions, &key(1, Some("ses_1"))).0;
+
+    let mut took_effect = lost();
+    let seen = (
+        reads(&mut took_effect, 11, None),
+        reads(&mut took_effect, 12, Some(HistoryCheckpoint::Before(mid("msg_3")))),
+        words(&took_effect),
+    );
+    assert_eq!(seen, ((true, 0), (false, 0), String::from("第二个问题")));
+
+    let mut did_not = lost();
+    let seen = (
+        reads(&mut did_not, 11, None),
+        reads(&mut did_not, 12, None),
+        reads(&mut did_not, 13, Some(HistoryCheckpoint::End)),
+        words(&did_not),
+    );
+    assert_eq!(seen, ((true, 0), (false, 0), (false, 1), String::from("half a thought")));
+
+    // It did, and what came after it was said in the chat it left.
+    let mut before_that = lost();
+    let later = TimelineEvent::MessageStarted { message_id: mid("msg_5"), role: MessageRole::User, turn_id: None };
+    event(&mut before_that, 11, later);
+    let mut history = with_later(12, None, Some("msg_5"));
+    history.messages.drain(2..4);
+    read(&mut before_that, history);
+    assert_eq!((before_that.take_checkpoint_notices().len(), words(&before_that)), (0, String::from("第二个问题")));
+
+    // Somebody else took it back further meanwhile.
+    let mut elsewhere = lost();
+    let seen = reads(&mut elsewhere, 11, Some(HistoryCheckpoint::Before(mid("msg_1"))));
+    let told: Vec<_> = elsewhere.take_checkpoint_notices().into_iter().map(|notice| notice.reason).collect();
+    assert_eq!((seen, told), ((false, 0), vec![crate::CheckpointDropReason::ChatChanged]));
+}
+
+/// The press on a new message is the later one, also while that message still waits for its engine.
+#[test]
+fn a_message_that_waits_takes_the_place_of_the_wish_to_go_back() {
+    let mut sessions = begin(None);
+    let chat_key = key(1, Some("ses_1"));
+    compose(&mut sessions, &chat_key);
+    event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+    answered(&mut sessions, Err(ControlFailure::Busy));
+    let ids = SequentialIdMint::default();
+    let (choice, how) = ((None, None, true), codepuppy_contracts::session::PromptDelivery::Queue);
+    sessions.prepare_outgoing_submission(&chat_key, choice, dir(), how, &ids, &[]).unwrap();
+    event(&mut sessions, 12, TimelineEvent::ExecutionIdle);
+    let told: Vec<_> = sessions.take_checkpoint_notices().into_iter().map(|notice| notice.reason).collect();
+    assert_eq!((sessions.take_effects().len(), told), (0, vec![crate::CheckpointDropReason::ChatChanged]));
 }
 
 #[test]

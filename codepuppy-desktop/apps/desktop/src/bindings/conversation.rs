@@ -31,8 +31,8 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, OnItsWay, OnItsWayPlace, ScrollAnchor,
-    SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
+    ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
@@ -787,7 +787,9 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
         };
         props.checkpoint =
             timeline.checkpoint().map(|_| CheckpointView { discards: timeline.discards(), detail: None });
-        props.moving = session.moving.contains_key(timeline.session_id());
+        let moving = session.moving.get(timeline.session_id());
+        props.moving = moving.is_some_and(MovingChat::is_asked);
+        props.goes_back_later = moving.is_some_and(MovingChat::waits_for_turn_end);
         props.queued = timeline
             .dock()
             .queue()

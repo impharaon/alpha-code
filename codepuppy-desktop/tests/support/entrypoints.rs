@@ -990,6 +990,8 @@ pub struct EngineState {
     pub refuses_next_message: bool,
     /// It does not say which messages it has, nor that one came.
     pub tells_nothing: bool,
+    /// A turn that is told to stop is still ending.
+    pub ends_slowly: bool,
     /// The folders it says it has open.
     pub folders: Vec<CanonicalDirectory>,
     /// Its connectors by name, with the state each is in.
@@ -1462,7 +1464,7 @@ impl Engine {
                 if std::mem::take(&mut state.lose_next_answer) { Reply::Lost } else { data(item) }
             }
             ("POST", ["interrupt"]) => {
-                if chat.running {
+                if chat.running && !state.ends_slowly {
                     state.end_turn(id, "interrupted");
                 }
                 // It goes on with what steers, and leaves the rest waiting.

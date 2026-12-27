@@ -282,6 +282,15 @@ pub enum HistoryExecution {
     },
 }
 
+/// Where a chat goes on from with its next prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryCheckpoint {
+    /// From its end: it was not taken back.
+    End,
+    /// From before this message, which it was taken back to.
+    Before(MessageId),
+}
+
 /// The engine's history of one session as of `seq` in `generation`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistorySnapshot {
@@ -290,8 +299,8 @@ pub struct HistorySnapshot {
     pub messages: Vec<HistoryMessage>,
     pub execution: HistoryExecution,
     pub inbox: Vec<QueuedPrompt>,
-    /// The message the chat was taken back to, until the next prompt; it goes on from before that one.
-    pub checkpoint: Option<MessageId>,
+    /// `None` when it could not be read: whether the chat was taken back is unknown then.
+    pub checkpoint: Option<HistoryCheckpoint>,
     /// The agent the user's last prompt went to. `None` when there is none, or the engine does not say.
     pub last_agent: Option<LastAgent>,
     /// The model the session works with, as of that prompt. `None` when there is none, or the engine does
@@ -482,9 +491,19 @@ impl SessionTimeline {
         self.checkpoint.as_ref()
     }
 
-    /// The engine said that the chat goes on from its end. Until its history is read or it moves nobody knows.
+    /// The engine said that the chat goes on from its end.
     pub(crate) fn is_at_end(&self) -> bool {
-        self.checkpoint_seq.is_some() && self.checkpoint.is_none()
+        self.is_checkpoint_known() && self.checkpoint.is_none()
+    }
+
+    /// Whether the engine said where the chat goes on from. Until its history is read or it moves nobody knows.
+    pub(crate) const fn is_checkpoint_known(&self) -> bool {
+        self.checkpoint_seq.is_some()
+    }
+
+    /// The message the user said last.
+    pub(crate) fn last_said(&self) -> Option<&MessageId> {
+        self.messages().iter().rev().find(|message| message.role == MessageRole::User).map(|message| &message.id)
     }
 
     /// How many messages of the user the next prompt discards. `None` for a chat that was not taken back,
@@ -713,7 +732,12 @@ impl SessionTimeline {
         let inbox = self.merge_inbox(snapshot.inbox, floor);
         self.dock.reset(inbox);
         if !same_generation || self.checkpoint_seq.is_none_or(|last| last <= floor) {
-            (self.checkpoint, self.checkpoint_seq) = (snapshot.checkpoint, Some(floor));
+            match snapshot.checkpoint {
+                Some(HistoryCheckpoint::End) => (self.checkpoint, self.checkpoint_seq) = (None, Some(floor)),
+                Some(HistoryCheckpoint::Before(id)) => (self.checkpoint, self.checkpoint_seq) = (Some(id), Some(floor)),
+                // What was known goes on showing. Whether it is still so nobody knows.
+                None => self.checkpoint_seq = None,
+            }
         }
 
         if same_generation {

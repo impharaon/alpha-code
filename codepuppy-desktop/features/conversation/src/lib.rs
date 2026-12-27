@@ -101,6 +101,8 @@ pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 pub const REVERTED: &str = "conversation/reverted";
 /// How much of the chat the next message discards.
 pub const REVERTED_DETAIL: &str = "conversation/reverted-detail";
+/// Says that the chat goes back to one of its messages once its turn ends.
+pub const GOES_BACK: &str = "conversation/goes-back";
 /// The button that leaves the chat as it was before it was taken back.
 pub const UNDO_EDIT: &str = "conversation/reverted-undo";
 const UNDO_EDIT_COMMAND: &str = "conversation.reverted.undo";
@@ -624,6 +626,8 @@ pub struct ViewProps {
     pub checkpoint: Option<CheckpointView>,
     /// Whether the engine is being asked to take the chat back or forward again.
     pub moving: bool,
+    /// It goes back to one of its messages once its turn ends. Another press takes the place of that.
+    pub goes_back_later: bool,
     pub approval: Option<InlineApprovalView>,
     /// What `approval` is about, when the engine asks.
     pub approval_subject: Option<ApprovalSubjectView>,
@@ -692,6 +696,7 @@ impl ViewProps {
             queued: Vec::new(),
             checkpoint: None,
             moving: false,
+            goes_back_later: false,
             approval: None,
             approval_subject: None,
             draft: String::new(),
@@ -1005,7 +1010,8 @@ pub fn view(props: &ViewProps) -> Node {
     let approval = props.approval.as_ref();
     let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
-    let asked = [approval, question, checkpoint].into_iter().flatten();
+    let goes_back = props.goes_back_later.then(|| DockLine::new(GOES_BACK, Message::ConversationGoesBackLater).into());
+    let asked = [approval, question, checkpoint, goes_back].into_iter().flatten();
     let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);

@@ -218,6 +218,7 @@ pub struct CloudLookUpdate {
     pub pause_settled: Option<(bool, bool)>,
     pub passes: Vec<(AutomationId, Vec<CloudPass>)>,
     pub runs: Vec<CloudRun>,
+    pub has_deferred_wishes: bool,
 }
 
 /// A task's schedule in the cloud as recorded in the ledger when a cloud look begins.
@@ -317,6 +318,15 @@ impl CloudLedgerRecord {
             .collect()
     }
 
+    /// Whether `fired` contains any job of `schedule` that is not yet recorded on disk in `self.runs`.
+    pub fn has_unrecorded_runs(
+        &self,
+        schedule: &CloudScheduleId,
+        fired: &[(CloudScheduleId, CloudJobId, UtcTimestamp)],
+    ) -> bool {
+        fired.iter().any(|(sid, job, _)| sid == schedule && !self.runs.contains_key(job))
+    }
+
     /// Classifies the outcome of switching cloud schedules for `pause_wish` (`Err(true)` = cloud refused,
     /// `Err(false)` = transient error leaving `pause_wish` open for the next look).
     pub const fn classify_pause_outcome(want: bool, outcome: Result<(), bool>) -> Option<(bool, bool)> {
@@ -392,6 +402,30 @@ impl TaskWishSnapshot {
             Some(CloudTaskWish::Remove { jobs }) => jobs.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// Returns an updated snapshot after `runs` have been persisted to disk.
+    pub fn with_persisted_runs(mut self, runs: &[CloudRun]) -> Self {
+        for run in runs {
+            match self.known_runs.iter_mut().find(|k| k.job == run.job) {
+                Some(slot) => *slot = run.clone(),
+                None => self.known_runs.push(run.clone()),
+            }
+        }
+        self
+    }
+
+    /// Builds the write-ahead [`CloudWishAnswer::PersistRunsFirst`] step before schedule deletion.
+    pub fn persist_runs_answer(
+        self,
+        owner: CloudOwner,
+        elsewhere: Option<String>,
+        runs: Vec<CloudRun>,
+        remove: bool,
+    ) -> CloudWishAnswer {
+        let next = Box::new(self.with_persisted_runs(&runs));
+        let action = if remove { OpenCloudWishAction::Remove(next) } else { OpenCloudWishAction::BringHome(next) };
+        CloudWishAnswer::PersistRunsFirst { runs, resume: Box::new(OpenCloudWish { owner, elsewhere, action }) }
     }
 }
 
@@ -545,6 +579,11 @@ pub enum CloudWishAnswer {
         id: AutomationId,
         runs: Vec<CloudRun>,
     },
+    /// Newly discovered run IDs must be persisted on disk before any schedule deletion leaves to the cloud.
+    PersistRunsFirst {
+        runs: Vec<CloudRun>,
+        resume: Box<OpenCloudWish>,
+    },
 }
 
 impl CloudWishAnswer {
@@ -567,6 +606,7 @@ pub struct SettledCloudWish {
     pub deleted: Option<AutomationId>,
     pub elsewhere: Option<String>,
     pub stale_epoch: bool,
+    pub continue_with: Option<Box<OpenCloudWish>>,
 }
 
 /// What a run found out, in words.
@@ -1238,6 +1278,16 @@ impl AutomationService {
                 }
                 (self.settle_bring_home(&id, runs, ctx).map(|()| SettledCloudWish::default()), None)
             }
+            CloudWishAnswer::PersistRunsFirst { runs, resume } => {
+                if !is_current {
+                    return (Ok(SettledCloudWish { stale_epoch: true, ..SettledCloudWish::default() }), None);
+                }
+                (
+                    self.record_cloud_runs(runs, ctx)
+                        .map(|()| SettledCloudWish { continue_with: Some(resume), ..SettledCloudWish::default() }),
+                    None,
+                )
+            }
         }
     }
 
@@ -1416,7 +1466,16 @@ impl AutomationService {
         update: CloudLookUpdate,
         ctx: &AutomationContext<'_>,
     ) -> Result<Vec<AutomationId>, DomainError> {
-        let CloudLookUpdate { places, orphans, removed_wishes, brought_home, pause_settled, passes, runs } = update;
+        let CloudLookUpdate {
+            places,
+            orphans,
+            removed_wishes,
+            brought_home,
+            pause_settled,
+            passes,
+            runs,
+            has_deferred_wishes: _,
+        } = update;
         self.cloud_has(account, &places, ctx);
         for (automation, remaining) in orphans {
             self.apply_orphan_outcome(account, &automation, remaining, ctx).ok();

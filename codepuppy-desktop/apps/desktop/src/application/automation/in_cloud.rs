@@ -106,8 +106,13 @@ fn look(desk: &CloudDesk, on_record: &CloudLedgerRecord) -> Said<CloudLookUpdate
         })
         .collect();
 
+    let mut has_deferred_wishes = false;
     let mut removed_wishes = Vec::new();
     for (automation, sid, jobs) in on_record.removal_wishes() {
+        if on_record.has_unrecorded_runs(&sid, &fired_triples) {
+            has_deferred_wishes = true;
+            continue;
+        }
         let progress =
             reconcile(OrphanSchedule { automation: automation.clone(), schedule: Some(sid.clone()), jobs }, &kept);
         if progress == OrphanProgress::Gone {
@@ -117,6 +122,10 @@ fn look(desk: &CloudDesk, on_record: &CloudLedgerRecord) -> Said<CloudLookUpdate
     }
     let mut brought_home = Vec::new();
     for (automation, sid) in on_record.bring_home_wishes() {
+        if on_record.has_unrecorded_runs(&sid, &fired_triples) {
+            has_deferred_wishes = true;
+            continue;
+        }
         if desk.run(|j, p, c| j.end_schedule(&sid, p, c)).is_ok() {
             kept.retain(|k| k.id != sid);
             brought_home.push(automation);
@@ -150,7 +159,16 @@ fn look(desk: &CloudDesk, on_record: &CloudLedgerRecord) -> Said<CloudLookUpdate
         })
         .collect();
     let places = kept.iter().map(|kept| place_of(kept, &on_record.owner)).collect();
-    Ok(CloudLookUpdate { places, orphans, removed_wishes, brought_home, pause_settled, passes, runs })
+    Ok(CloudLookUpdate {
+        places,
+        orphans,
+        removed_wishes,
+        brought_home,
+        pause_settled,
+        passes,
+        runs,
+        has_deferred_wishes,
+    })
 }
 
 /// Saves what `run` `says` and the files it made in its project. What the cloud does not hand over now, or what
@@ -227,8 +245,12 @@ fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAn
             let (kept, fired) =
                 (desk.run(|j, p, c| j.schedules(p, c))?, desk.run(|j, p, c| j.fired_jobs(snap.since, p, c))?);
             let triples: Vec<_> = fired.iter().map(|f| (f.schedule.clone(), f.job.clone(), f.at)).collect();
+            let newly_discovered = !snap.newly_fired(&triples).is_empty();
             let runs: Vec<CloudRun> =
                 snap.open_and_fired(&triples).into_iter().map(|r| query_and_save_run(desk, r)).collect();
+            if newly_discovered && !snap.place.is_gone() {
+                return Ok((snap.persist_runs_answer(owner, elsewhere, runs, true), None));
+            }
             let schedule = (!snap.place.is_gone()).then(|| snap.place.schedule.clone());
             let orphan = OrphanSchedule { automation: snap.id.clone(), schedule, jobs: snap.remove_jobs() };
             let progress = desk.run(|j, p, c| Ok(j.reconcile_orphan(&orphan, &kept, &fired, p, c)))?;
@@ -239,8 +261,11 @@ fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAn
             let triples: Vec<_> = fired.into_iter().map(|f| (f.schedule, f.job, f.at)).collect();
             let runs: Vec<CloudRun> =
                 snap.newly_fired(&triples).into_iter().map(|r| query_and_save_run(desk, r)).collect();
+            if !runs.is_empty() {
+                return Ok((snap.persist_runs_answer(owner, elsewhere, runs, false), None));
+            }
             desk.run(|jobs, plan, c| jobs.end_schedule(&snap.place.schedule, plan, c))?;
-            Ok((CloudWishAnswer::BringHome { id: snap.id, runs }, None))
+            Ok((CloudWishAnswer::BringHome { id: snap.id, runs: Vec::new() }, None))
         }
     }
 }
@@ -251,20 +276,14 @@ fn reconcile_orphan_now(effects: &mut Effects, desk: Arc<CloudDesk>, orphan: Cre
         return;
     }
     let CreatedOrphan { account, automation, schedule } = orphan;
-    let since = UtcTimestamp::from_epoch_millis(0);
+    let (saved, since) = (schedule.clone(), UtcTimestamp::from_epoch_millis(0));
     let target = OrphanSchedule { automation, schedule: Some(schedule), jobs: Vec::new() };
     let job = Job::on(LaneName::Cloud, move || -> Settle<AutomationScope> {
-        let progress = desk.is_current().then(|| {
-            desk.run(|j, p, c| {
-                let kept = j.schedules(p, c).unwrap_or_default();
-                let fired = j.fired_jobs(since, p, c).unwrap_or_default();
-                Ok(j.reconcile_orphan(&target, &kept, &fired, p, c))
-            })
-            .ok()
-        });
+        let progress =
+            desk.is_current().then(|| desk.run(|j, p, c| Ok(j.reconcile_orphan_live(&target, since, p, c))).ok());
         Box::new(move |own, _, effects| {
             effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
-            let rem = progress.flatten().and_then(orphan_remaining);
+            let rem = progress.flatten().map_or_else(|| Some((Some(saved), Vec::new())), orphan_remaining);
             let auto_id = target.automation;
             save_unasked(own, effects, move |s, c| s.apply_orphan_outcome(&account, &auto_id, rem, c));
             None
@@ -346,6 +365,20 @@ fn dispatch_open_wish(
                 }),
                 settled: Box::new(move |own, effects, res| {
                     let (done, orphan) = std::mem::take(&mut *res_out.lock().unwrap_or_else(PoisonError::into_inner));
+                    if res.is_ok()
+                        && !done.stale_epoch
+                        && let Some(next_open) = done.continue_with
+                    {
+                        effects.go_on(dispatch_open_wish(
+                            unwritten_desk,
+                            epoch,
+                            window,
+                            done_press,
+                            *next_open,
+                            settled,
+                        ));
+                        return None;
+                    }
                     finish_attempt(own, &done_tag);
                     let current_at_end = unwritten_desk.is_current();
                     if let Some(orphan) = orphan {
@@ -586,6 +619,7 @@ impl HostCore {
             Box::new(move |own, standing, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
                 let update = update.ok().filter(|_| standing.is_current() && desk.is_current())?;
+                let needs_follow_up = update.has_deferred_wishes;
                 let deleted_ids: Arc<Mutex<Vec<AutomationId>>> = Arc::default();
                 let deleted_out = Arc::clone(&deleted_ids);
                 let turn_guard = Arc::new(turn);
@@ -600,11 +634,15 @@ impl HostCore {
                         }
                         Ok(())
                     }),
-                    settled: Box::new(move |own, _, _| {
+                    settled: Box::new(move |own, effects, res| {
                         for id in deleted_out.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
                             own.left_by_all(&id);
                         }
                         drop(turn_guard);
+                        if res.is_ok() && needs_follow_up {
+                            own.view.look_at_schedules_now();
+                            effects.look_again(AutomationEffect::FollowCloudSchedules);
+                        }
                         None
                     }),
                 };

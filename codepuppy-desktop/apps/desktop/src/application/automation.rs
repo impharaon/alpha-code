@@ -255,6 +255,8 @@ pub(super) enum AutomationEffect {
     NotStarted(UtcTimestamp, RunFailureReason),
     /// An engine started for an automation: read its registered models before the job runs.
     EngineReady,
+    /// Newly discovered cloud runs were persisted to disk: immediately finish any deferred cloud schedule wish.
+    FollowCloudSchedules,
 }
 
 impl AutomationScope {
@@ -427,6 +429,9 @@ impl HostCore {
             AutomationEffect::EngineReady => {
                 self.engine_registered();
                 self.sync_automation_context();
+            }
+            AutomationEffect::FollowCloudSchedules => {
+                self.follow_cloud_schedules();
             }
             // One without a report is on the page as it ended.
             AutomationEffect::ShowRun { window, run } => {
@@ -6274,6 +6279,122 @@ mod tests {
         rest(&host);
         let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
         assert_eq!((loaded.pause_wish(), world.inbox().counts().0), (Some(true), 1));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn e_1_bring_home_persists_newly_discovered_run_ids_before_deleting_cloud_schedule() {
+        use codepuppy_automation::CloudTaskWish;
+
+        let world = World::new("e1-persist-runs-before-delete");
+        let id_now = AutomationId::new("auto_home_now").unwrap();
+        let id_rec = AutomationId::new("auto_home_rec").unwrap();
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(vec![
+            serde_json::json!({
+                "id": "sch_1", "name": "一", "cron": "0 9 * * *", "tz": "UTC+08:00",
+                "envelope": { "schema_version": 1, "idempotency_key": "cp-1", "autonomy": "pipeline",
+                              "kind": "research", "input": { "question": "检查" } },
+                "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+                "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+            }),
+            serde_json::json!({
+                "id": "sch_2", "name": "二", "cron": "0 9 * * *", "tz": "UTC+08:00",
+                "envelope": { "schema_version": 1, "idempotency_key": "cp-2", "autonomy": "pipeline",
+                              "kind": "research", "input": { "question": "检查" } },
+                "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+                "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+            }),
+        ]));
+        *world.cloud.fired_override.lock().unwrap() =
+            Some(Ok(vec![(String::from("sch_1"), String::from("job_new_1"), 1_765_000_010_000)]));
+        world.cloud.moves(job("job_new_1"), "running");
+        world.cloud.moves(job("job_new_2"), "running");
+
+        let on_disk_at_delete: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let seen = Arc::clone(&on_disk_at_delete);
+        let disk = world.disk.clone();
+        *world.cloud.on_schedule_end.lock().unwrap() = Some(Box::new(move || {
+            let loaded = codepuppy_automation::AutomationService::load(&disk).unwrap();
+            let ids: Vec<String> = ["job_new_1", "job_new_2"]
+                .into_iter()
+                .filter(|j| loaded.cloud_run(&CloudJobId::new(*j).unwrap()).is_some())
+                .map(str::to_owned)
+                .collect();
+            seen.lock().unwrap().push(ids);
+        }));
+
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        seed_cloud_task(&host, &id_now, "sch_1", "acct_a", true);
+        seed_cloud_task(&host, &id_rec, "sch_2", "acct_a", true);
+
+        // 1. Immediate BringHome path.
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(id_now), setting: feature_automation::Setting::InCloud(false) },
+        )
+        .unwrap();
+        rest(&host);
+
+        // 2. Recovery BringHome path (`look()`).
+        host.core
+            .borrow_mut()
+            .automation_inline(|h, ids, clock| {
+                h.in_ledger(ids, clock, |s, c| {
+                    s.begin_bring_home(&id_rec, Some(&AccountId::new("acct_a").unwrap()), c).map(|_| ())
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            codepuppy_automation::AutomationService::load(&world.disk)
+                .unwrap()
+                .cloud_place(&id_rec)
+                .and_then(|p| p.wish.clone()),
+            Some(CloudTaskWish::BringHome)
+        );
+        *world.cloud.fired_override.lock().unwrap() =
+            Some(Ok(vec![(String::from("sch_2"), String::from("job_new_2"), 1_765_000_020_000)]));
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+
+        let snapshots = on_disk_at_delete.lock().unwrap().clone();
+        assert_eq!(
+            snapshots,
+            vec![vec![String::from("job_new_1")], vec![String::from("job_new_1"), String::from("job_new_2")],]
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn e_2_orphan_teardown_keeps_pending_entry_when_fired_jobs_lookup_fails() {
+        let world = World::new("e2-orphan-fired-jobs-failure").with_hourly();
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        *world.cloud.fired_override.lock().unwrap() = Some(Err(false));
+        let disk = world.disk.clone();
+        *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
+            disk.fail_next_write.store(true, Ordering::SeqCst);
+        }));
+
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(hourly()), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+
+        let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        assert_eq!(
+            (world.cloud.schedule_deletes.load(Ordering::SeqCst), loaded.pending_cloud_schedules().len()),
+            (0, 1)
+        );
         host.shutdown(PATIENCE);
     }
 }

@@ -10,16 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
-use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
+use codepuppy_cloud::video_archive::{
+    ArchiveAttachment, ArchiveMessage, ArchiveMime, ArchivePass, ArchiveQueue, MAX_CLIP_BYTES, QueuedTurn,
+};
 use codepuppy_cloud::{
-    AccountNow, AdmissionCache, AfterNews, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, CallAnswer,
-    CallCertainty, CallsUnderWay, CancelSignal, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure,
-    CloudCallNext, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall,
-    CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, EngineCall,
-    FirstPartyCloudTool, GeneratedImage, Hearer, ImageSaveFailure, JobNews, JobStatus, ModerationRefresh,
-    ModerationVerdict, ReconcileFinding, RenewTarget, SendObservation, TaskFollower, TranscriptNews, TranscriptState,
-    TranscriptWork, Transcripts, UploadIntent, VideoAction, VideoAnswer, VideoFailure, VideoStanding, VideoTranscript,
-    caller_of,
+    AccountNow, AdmissionCache, AfterNews, ArtifactRef, CallAnswer, CallCertainty, CallsUnderWay, CancelSignal,
+    ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure,
+    CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest,
+    DispatchOutcome, DomainError as CloudError, EngineCall, FirstPartyCloudTool, GeneratedImage, Hearer,
+    ImageSaveFailure, JobNews, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, RenewTarget,
+    SendObservation, TaskFollower, TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent,
+    VideoAction, VideoAnswer, VideoFailure, VideoStanding, VideoTranscript, caller_of,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
@@ -79,7 +80,7 @@ pub(super) struct CloudHeld {
     /// each: a timeline names neither.
     sent: BTreeMap<MessageId, (AccountEpoch, EngineModelRef)>,
     /// The turns the archive did not take yet, oldest first.
-    due: VecDeque<FinishedTurn>,
+    due: ArchiveQueue<FinishedTurn>,
     /// The transcripts of attached videos that are not finished.
     transcripts: Transcripts<PrefetchKey>,
 }
@@ -94,8 +95,6 @@ fn transcript_call(url: &str, digest: Sha256Digest) -> Option<CloudToolCall> {
 /// A turn that ended in a chat of this host.
 #[derive(Clone)]
 struct FinishedTurn {
-    epoch: AccountEpoch,
-    session: SessionId,
     user: ArchiveMessage,
     assistant: ArchiveMessage,
     /// The files of both, and whether each is the assistant's.
@@ -107,9 +106,8 @@ impl FinishedTurn {
     /// The turn that `user` asked for and `assistant` answered on `model`. A summary the engine made
     /// is no answer, and a prompt that says nothing no question.
     fn of(
-        session: &SessionId,
         [user, assistant]: [&TimelineMessage; 2],
-        (epoch, model): (AccountEpoch, EngineModelRef),
+        model: &EngineModelRef,
         completed_at: UtcTimestamp,
     ) -> Option<Self> {
         let message = |message: &TimelineMessage| {
@@ -137,8 +135,6 @@ impl FinishedTurn {
             matches!(part.content, PartContent::CompactionSummary(_))
         };
         let turn = Self {
-            epoch,
-            session: session.clone(),
             user: message(user),
             assistant: message(assistant),
             files: [files(user, false), files(assistant, true)].concat(),
@@ -150,7 +146,11 @@ impl FinishedTurn {
 
     /// The turn as the archive takes it, with the bytes of its files. A file of a kind the archive
     /// does not keep, or that cannot be read any more, stays out: the texts are kept without it.
-    fn upload(&self, limits: &codepuppy_cloud::limits::ArchiveLimits) -> (ChatArchiveTurn, Vec<Arc<[u8]>>) {
+    fn upload(
+        &self,
+        session: SessionId,
+        limits: &codepuppy_cloud::limits::ArchiveLimits,
+    ) -> (ChatArchiveTurn, Vec<Arc<[u8]>>) {
         let read = |(on_assistant, file): &(bool, AttachmentPart)| {
             let mime = ArchiveMime::parse(&file.mime)?;
             let bytes = attachment_bytes(&file.url, limits.attachment_max_bytes)?;
@@ -159,7 +159,7 @@ impl FinishedTurn {
         };
         let most = usize::try_from(limits.attachments_per_turn_max).unwrap_or(usize::MAX);
         let (attachments, bytes) = self.files.iter().filter_map(read).take(most).unzip();
-        let (session, user, assistant) = (self.session.clone(), self.user.clone(), self.assistant.clone());
+        let (user, assistant) = (self.user.clone(), self.assistant.clone());
         (ChatArchiveTurn { session, title: None, user, assistant, attachments }, bytes)
     }
 }
@@ -404,42 +404,20 @@ impl CloudDesk {
             .unwrap_or_else(|error| TranscriptNews::Failed(error.to_string()))
     }
 
-    /// Uploads the turns that wait in `cloud` for the archive, oldest first within each chat.
-    /// When a turn waits (unreachable, unclear or rate-limited), ONLY its chat pauses for this
-    /// pass: other chats continue and nothing waiting is dropped (I-46).
+    /// Offers the turns that wait in `cloud` to the archive ([`ArchiveQueue`]).
     fn archive_due(&self, cloud: &CloudHost) {
         let Some(account) = self.line.archive_account() else { return };
-        let mut blocked: BTreeSet<SessionId> = BTreeSet::new();
+        let mut pass = ArchivePass::default();
         loop {
-            let turn = {
-                let held = cloud.held();
-                held.due.iter().find(|turn| turn.epoch == self.line.epoch && !blocked.contains(&turn.session)).cloned()
-            };
-            let Some(turn) = turn else { return };
-            let (upload, files) = turn.upload(&self.limits.table().archive);
+            let next = cloud.held().due.next(self.line.epoch, &pass);
+            let Some(offered) = next else { return };
+            let (turn, archive) = (&offered.turn, &self.limits.table().archive);
+            let (upload, files) = turn.upload(offered.session.clone(), archive);
             let _uploads = Arc::clone(&cloud.uploads).hold(files);
-            let archived =
+            let outcome =
                 self.run(|jobs, planner, ctx| jobs.archive_turn(&account, &upload, turn.completed_at, planner, ctx));
-            match archived {
-                Ok(ArchiveTurnOutcome::NotDue)
-                | Ok(ArchiveTurnOutcome::Sent(
-                    ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. },
-                ))
-                | Err(CloudError::Payload(_)) => {
-                    let mut held = cloud.held();
-                    if let Some(index) = held.due.iter().position(|queued| {
-                        queued.session == turn.session && queued.assistant.message_id == turn.assistant.message_id
-                    }) {
-                        held.due.remove(index);
-                    }
-                }
-                Err(CloudError::StaleEpoch) => return,
-                Ok(ArchiveTurnOutcome::Sent(
-                    ArchiveResponseClass::RetryLater { .. } | ArchiveResponseClass::StopUntilIdle,
-                ))
-                | Err(_) => {
-                    blocked.insert(turn.session);
-                }
+            if !cloud.held().due.offered(&offered, &outcome, &mut pass) {
+                return;
             }
         }
     }
@@ -580,7 +558,7 @@ impl CloudHost {
         let mut held = self.held();
         held.consents.retain_epoch(epoch);
         held.sent.retain(|_, (sent_by, _)| *sent_by == epoch);
-        held.due.retain(|turn| turn.epoch == epoch);
+        held.due.account_is(epoch);
     }
 
     /// The calls engines wait for.
@@ -1122,10 +1100,12 @@ impl HostCore {
             if (user.role, assistant.role) != (MessageRole::User, MessageRole::Assistant) {
                 continue;
             }
-            if let Some(sent) = snapshot.sent_as(session, &user.id).and_then(|message| held.sent.remove(message))
-                && let Some(turn) = FinishedTurn::of(session, [user, assistant], sent, completed_at)
+            if let Some((epoch, model)) =
+                snapshot.sent_as(session, &user.id).and_then(|message| held.sent.remove(message))
+                && let Some(turn) = FinishedTurn::of([user, assistant], &model, completed_at)
             {
-                held.due.push_back(turn);
+                let (session, assistant) = (session.clone(), assistant.id.clone());
+                held.due.push(QueuedTurn { epoch, session, assistant, turn });
                 ended = true;
             }
         }

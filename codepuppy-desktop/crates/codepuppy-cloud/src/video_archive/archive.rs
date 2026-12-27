@@ -8,7 +8,7 @@
 //! it. A missing or unreadable cursor also starts over from now, which skips history instead of
 //! backfilling it. Uploads use the archive credential only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, MessageId, RequestId, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
@@ -121,6 +121,73 @@ pub enum ArchiveTurnOutcome {
     NotDue,
     /// The upload's answer; only a final one moved the cursor.
     Sent(ArchiveResponseClass),
+}
+
+/// The turns the archive did not take yet, oldest first, each kept as the `T` its upload is made of.
+#[derive(Debug)]
+pub struct ArchiveQueue<T> {
+    due: VecDeque<QueuedTurn<T>>,
+}
+
+/// A turn that ended in `session` with `assistant` under `epoch`.
+#[derive(Clone, Debug)]
+pub struct QueuedTurn<T> {
+    pub epoch: AccountEpoch,
+    pub session: SessionId,
+    pub assistant: MessageId,
+    pub turn: T,
+}
+
+/// One go through the queue. A chat whose turn has to wait waits with all of its turns, and no other chat with it.
+#[derive(Debug, Default)]
+pub struct ArchivePass {
+    waiting: BTreeSet<SessionId>,
+}
+
+impl<T> Default for ArchiveQueue<T> {
+    fn default() -> Self {
+        Self { due: VecDeque::new() }
+    }
+}
+
+impl<T: Clone> ArchiveQueue<T> {
+    pub fn push(&mut self, turn: QueuedTurn<T>) {
+        self.due.push_back(turn);
+    }
+
+    /// `epoch` is who is signed in. The turns of whoever was before are not offered in that one's name.
+    pub fn account_is(&mut self, epoch: AccountEpoch) {
+        self.due.retain(|turn| turn.epoch == epoch);
+    }
+
+    /// The turn of `epoch` that is offered next in `pass`.
+    pub fn next(&self, epoch: AccountEpoch, pass: &ArchivePass) -> Option<QueuedTurn<T>> {
+        self.due.iter().find(|turn| turn.epoch == epoch && !pass.waiting.contains(&turn.session)).cloned()
+    }
+
+    /// The offer of `turn` came to `outcome`. What the archive took or will never take leaves the queue; anything
+    /// else stays in it for the next pass. Returns whether this one goes on: not without its account.
+    pub fn offered(
+        &mut self,
+        turn: &QueuedTurn<T>,
+        outcome: &Result<ArchiveTurnOutcome, DomainError>,
+        pass: &mut ArchivePass,
+    ) -> bool {
+        use ArchiveResponseClass::{Archived, RetryLater, StopUntilIdle, Terminal};
+        match outcome {
+            Ok(ArchiveTurnOutcome::NotDue | ArchiveTurnOutcome::Sent(Archived | Terminal { .. }))
+            | Err(DomainError::Payload(_)) => {
+                let is_it =
+                    |queued: &QueuedTurn<T>| (&queued.session, &queued.assistant) == (&turn.session, &turn.assistant);
+                self.due.iter().position(is_it).map(|index| self.due.remove(index));
+            }
+            Err(DomainError::StaleEpoch) => return false,
+            Ok(ArchiveTurnOutcome::Sent(RetryLater { .. } | StopUntilIdle)) | Err(_) => {
+                pass.waiting.insert(turn.session.clone());
+            }
+        }
+        true
+    }
 }
 
 /// How the transport's answer to an upload counts. What never left this machine is not a final

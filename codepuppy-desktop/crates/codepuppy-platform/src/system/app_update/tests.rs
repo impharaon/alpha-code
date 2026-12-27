@@ -123,6 +123,14 @@ fn manifest(said: &Said, archive: &[u8]) -> (String, String) {
     (text, signature)
 }
 
+/// The release `version`, of which nothing is on the disk.
+pub(super) fn offered(version: &'static str) -> OfferedRelease {
+    let (text, signature) = manifest(&Said { version, ..NEWER }, &[0; 1000]);
+    let clock = SystemClock::default();
+    let manifest = verify_release_manifest(text.as_bytes(), &signature, &trust(), &Ed25519Verifier, &clock).unwrap();
+    OfferedRelease::of(manifest).unwrap()
+}
+
 fn trust() -> ReleaseTrustRootV1 {
     let (key, _) = signed_by_the_key_of_one(b"");
     let (key_id, key) = (crypto::sha256(&key).to_hex(), crypto::encode_base64(&key));

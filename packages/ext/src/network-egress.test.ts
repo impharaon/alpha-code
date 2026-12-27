@@ -19,6 +19,7 @@ import { Session } from "../../core/src/session.ts"
 import { TestLLM } from "../../ai/src/testing"
 import { separatelyBundledNetworkEgress } from "./engine-runtime.harness"
 import * as sourceEgress from "./network-egress"
+import { running } from "./policy/running"
 import { engineProcess } from "./policy/running.harness"
 
 afterEach(() => void setSystemTime())
@@ -397,112 +398,123 @@ packageIt.live("the engine's own order: a Location that closes takes its command
   expect(sent.slice(2)).toEqual([`leave ${closed}`])
 }))
 
-test("a command whose owner nobody can name keeps the question until the next whole report names it", async () => {
-  const engine = engineProcess()
-  await engine.chat("ses_auto", "/a", "allow")
-  await engine.chat("ses_ask", "/b", "ask")
-  await engine.open("/a")
-  await engine.open("/b")
-  const call = engine.call("/a", "ses_auto", "call_1")
-  await engine.settled()
-  expect(await engine.passes()).toBe(true)
-
-  // The start does not say where it runs, and the look-up of its session fails.
-  engine.isLookUpBroken = true
-  engine.start("sh_own", "/b", "ses_ask")
-  await engine.settled()
-  expect(await engine.passes()).toBe(false)
-  const other = engine.call("/a", "ses_auto", "call_2")
-  await engine.settled()
-  expect(await engine.passes()).toBe(false)
-
-  engine.isLookUpBroken = false
-  await other.done()
-  await engine.settled()
-  expect(engine.shellsAtHost()).toEqual(["/b sh_own"])
-  engine.end("sh_own")
-  await engine.settled()
-  expect(await engine.passes()).toBe(true)
-  await call.done()
-})
-
-test("the end of a command whose owner nobody could name ends the question", async () => {
-  const engine = engineProcess()
-  await engine.chat("ses_auto", "/a", "allow")
-  await engine.chat("ses_ask", "/b", "ask")
-  await engine.open("/a")
-  await engine.open("/b")
-  const call = engine.call("/a", "ses_auto", "call_1")
-  engine.isLookUpBroken = true
-  engine.start("sh_own", "/b", "ses_ask")
-  await engine.settled()
-  expect(await engine.passes()).toBe(false)
-  engine.end("sh_own")
-  await engine.settled()
-  expect(await engine.passes()).toBe(true)
-  await call.done()
-})
-
-test("a command that ended before its start was heard is not running for a result that comes late", async () => {
+/** A chat that is asked, in `/a`, and one in Auto beside it, in `/c`, with a call at work: it is asked only for what runs of the first. */
+async function beside() {
   const engine = engineProcess()
   await engine.chat("ses_ask", "/a", "ask")
-  await engine.chat("ses_auto", "/b", "allow")
-  await engine.open("/a")
-  await engine.open("/b")
-  const beside = engine.call("/b", "ses_auto", "call_1")
-  const call = engine.call("/a", "ses_ask", "call_1")
-  engine.start("sh_quick", "/a", "ses_ask", { callID: "call_1", isHeard: false })
-  engine.end("sh_quick")
-  await engine.settled()
-  expect(await engine.passes()).toBe(false)
-  await call.done({ status: "running", shellID: "sh_quick" })
-  await engine.settled()
-  expect(await engine.passes()).toBe(true)
-  await beside.done()
+  await engine.chat("ses_auto", "/c", "allow")
+  const a = await engine.open("/a")
+  const c = await engine.open("/c")
+  const auto = engine.call(c, "ses_auto", "call_1")
+  /** Whether the next connection asks, once the host has the next whole report. */
+  const asks = async () => {
+    await engine.settled()
+    await engine.call("/c", "ses_auto", "call_2").done()
+    await engine.settled()
+    return !(await engine.passes())
+  }
+  expect(await asks()).toBe(false)
+  return { engine, a, c, auto, asks }
+}
+
+test("a command of which nobody says where it runs asks until its end, wherever its chat goes and whichever Location it is in then closes", async () => {
+  const { engine, a, asks } = await beside()
+  const b = await engine.open("/b")
+  engine.start("sh_own", a, "ses_ask", { saidBy: "nobody" })
+  // Its chat is in /b before anybody hears of the move.
+  engine.sessions.get("ses_ask")!.directory = "/b"
+  expect(await asks()).toBe(true)
+  engine.move("ses_ask", "/b")
+  await engine.close(b)
+  expect([engine.shells.has("sh_own"), await asks()]).toEqual([true, true])
+  engine.end("sh_own")
+  expect(await asks()).toBe(false)
 })
+
+test("a command of which nobody says where it runs is over when every Location is closed that was open when it began", async () => {
+  const { engine, a, c, auto, asks } = await beside()
+  engine.start("sh_own", a, "ses_ask", { saidBy: "nobody" })
+  await engine.settled()
+  await engine.close(a)
+  expect(await asks()).toBe(true)
+  engine.evict(c)
+  engine.call(await engine.open("/c"), "ses_auto", "call_1")
+  expect(await asks()).toBe(true)
+  await auto.done()
+  await engine.close(c)
+  expect(await asks()).toBe(false)
+})
+
+for (const saidBy of ["Location", "event", "nobody"] as const)
+  test(`an old and a new opening of one folder are two: a command of the new one asks after the old one closed (its start is said by ${saidBy})`, async () => {
+    const { engine, a, asks } = await beside()
+    const step = engine.call(a, "ses_ask", "call_1")
+    engine.evict(a)
+    const next = await engine.open("/a")
+    engine.start("sh_own", next, "ses_ask", { saidBy })
+    await engine.settled()
+    await step.done()
+    await engine.close(a)
+    expect([engine.shells.has("sh_own"), await asks()]).toEqual([true, true])
+    await engine.close(next)
+    // Only who says where it runs can say that it is over with that.
+    expect(await asks()).toBe(saidBy !== "Location")
+    engine.end("sh_own")
+    expect(await asks()).toBe(false)
+  })
+
+for (const isHeard of [true, false])
+  test(`a result that says "running" late does not begin a command again whose end was ${isHeard ? "heard" : "heard before its start"}, however many others ended since`, async () => {
+    const { engine, asks } = await beside()
+    const call = engine.call("/a", "ses_ask", "call_1")
+    engine.start("sh_quick", "/a", "ses_ask", { callID: "call_1", isHeard, saidBy: "event" })
+    engine.end("sh_quick")
+    for (let other = 0; other < 1_030; other++) engine.publish("shell.exited", { id: `sh_${other}` })
+    expect(await asks()).toBe(true)
+    await call.done({ status: "running", shellID: "sh_quick" })
+    expect([running().commands(), await asks()]).toEqual([[], false])
+  })
 
 test("a Location takes its own commands with it when it closes, and none when its extension alone is loaded again", async () => {
-  const engine = engineProcess()
-  await engine.chat("ses_ask", "/a", "ask")
-  await engine.chat("ses_auto", "/b", "allow")
-  const a = await engine.open("/a")
-  await engine.open("/b")
-  const calls = [engine.call("/a", "ses_ask", "call_1"), engine.call("/b", "ses_auto", "call_1")]
+  const { engine, a, asks } = await beside()
+  const call = engine.call("/a", "ses_ask", "call_1")
   engine.start("sh_a", "/a", "ses_ask", { callID: "call_1" })
   engine.start("sh_own", "/a", "ses_ask")
-  engine.start("sh_b", "/b", "ses_auto", { callID: "call_1" })
+  engine.start("sh_c", "/c", "ses_auto", { callID: "call_1" })
   await engine.settled()
-  await Promise.all(calls.map((call) => call.done()))
+  await call.done()
   await engine.loadAgain(a)
   await engine.settled()
-  expect(engine.shellsAtHost().toSorted()).toEqual(["/a sh_a", "/a sh_own", "/b sh_b"])
+  expect(engine.shellsAtHost().toSorted()).toEqual(["/a sh_a", "/a sh_own", "/c sh_c"])
 
   await engine.close(a)
-  await engine.settled()
-  expect([engine.shellsAtHost(), await engine.passes()]).toEqual([["/b sh_b"], true])
+  expect([await asks(), engine.shellsAtHost()]).toEqual([false, ["/c sh_c"]])
   await engine.open("/a")
-  await engine.settled()
-  expect([engine.shellsAtHost(), await engine.passes()]).toEqual([["/b sh_b"], true])
+  expect([await asks(), engine.shellsAtHost()]).toEqual([false, ["/c sh_c"]])
 })
 
 for (const isHeardByBoth of [false, true])
-  test(`a Location that is opened again while a step of the old one goes on keeps its commands apart (the old one closes ${isHeardByBoth ? "after" : "before"} that)`, async () => {
+  test(`a Location that is opened again while a step of the old one goes on keeps its commands apart (the engine says that it closes the old one ${isHeardByBoth ? "after" : "before"} that)`, async () => {
     const engine = engineProcess()
     await engine.chat("ses_old", "/a", "allow")
     await engine.chat("ses_new", "/a", "allow")
     const old = await engine.open("/a")
-    const step = engine.call("/a", "ses_old", "call_1", { location: old.context.location })
-    const shutdown = () => engine.publish("location.shutdown", {}, { directory: "/a" })
-    if (!isHeardByBoth) shutdown()
+    const step = engine.call(old, "ses_old", "call_1")
+    if (!isHeardByBoth) engine.evict(old)
     const next = await engine.open("/a")
-    if (isHeardByBoth) shutdown()
+    if (isHeardByBoth) engine.evict(old)
     // The same names in another chat: only the call that runs says which of the two has it.
-    const other = engine.call("/a", "ses_new", "call_1", { location: next.context.location })
-    engine.start("sh_old", "/a", "ses_old", { callID: "call_1" })
-    engine.start("sh_new", "/a", "ses_new", { callID: "call_1" })
+    const other = engine.call(next, "ses_new", "call_1")
+    engine.start("sh_old", old, "ses_old", { callID: "call_1", saidBy: "event" })
+    engine.start("sh_new", next, "ses_new", { callID: "call_1", saidBy: "event" })
     await engine.settled()
+    // The extension is loaded again in both. The step keeps the old one, so what that runs goes on.
+    await engine.loadAgain(old)
+    await engine.loadAgain(next)
+    await engine.settled()
+    expect(engine.shellsAtHost()).toEqual(["/a sh_old", "/a sh_new"])
     await step.done({ status: "running", shellID: "sh_old" })
-    await old.unload()
+    await engine.close(old)
     await engine.settled()
     expect(engine.shellsAtHost()).toEqual(["/a sh_new"])
     await engine.loadAgain(next)

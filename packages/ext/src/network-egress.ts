@@ -41,13 +41,12 @@ export function createNetworkEgress(deps: {
     : { ...activity, session: { ...activity.session, generation: generation ?? 0 } }
   const wireCommand = ({ shellID, sessionID, locations }: RunningCommand): NetworkActivity =>
     ({ kind: "shell", session: { generation: generation ?? 0, directory: locations[0]!.directory, sessionID }, shellID })
-  // While the owner of a command is unknown there is no whole report: the host goes on knowing that it does not know.
-  const synchronize = async () => {
-    if (running.unowned().length) await running.findOwners()
+  // While nobody said where a command runs there is no whole report: the host goes on knowing that it does not know.
+  const synchronize = () => {
     queue = queue.then(async () => {
       if (generation === undefined || running.unowned().length) return
       const current = generation
-      const activities = [...[...running.calls.values()].map((call) => wireActivity(call.activity)), ...[...running.commands.values()].map(wireCommand)]
+      const activities = [...[...running.calls.values()].map((call) => wireActivity(call.activity)), ...running.commands().map(wireCommand)]
       const reply = await deps.send((id) => ({ type: "codepuppy.network.snapshot", id, seq: ++seq, generation: current, activities }))
       if (!reply?.ok) deps.log("network egress: full activity snapshot unavailable")
     }).catch(() => { deps.log("network egress: full activity snapshot failed") })
@@ -66,7 +65,7 @@ export function createNetworkEgress(deps: {
     }).catch(() => { deps.log("network egress: activity delivery failed"); void synchronize() })
     return queue
   }
-  const running = createRunning((op, command) => void update(op, wireCommand(command), command.owner === "known"))
+  const running = createRunning((op, command) => void update(op, wireCommand(command), command.isKnown))
   // `#1757`:每个请求按它最后一次通知的态与原因取已登记的那一句;同一句只说一次。
   const notesFor = (session: SessionRef, requests: string[]) => {
     const current = notices.get(sessionRefKey(session))
@@ -173,13 +172,13 @@ export function createNetworkEgress(deps: {
     async run(directory: string, tool: string, context: Record<string, unknown>, execute: () => Promise<unknown>, location: Location = { directory }) {
       const activity = parseNetworkActivity({ kind: "tool", invocationID: randomUUID(), ref: { generation: generation ?? 0, directory, sessionID: context.sessionID, messageID: context.messageID, callID: context.id }, tool })
       if (activity?.kind !== "tool") return execute()
-      running.calls.set(activity.invocationID, { activity, location })
+      running.calls.set(activity.invocationID, { activity, location, ended: new Set() })
       await update("enter", activity)
       const outcome = await Promise.resolve().then(execute).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }))
       const metadata = outcome.ok ? (outcome.value as { metadata?: { status?: unknown; shellID?: unknown } } | undefined)?.metadata : undefined
       if (metadata?.status === "running" && typeof metadata.shellID === "string")
-        running.began({ shellID: metadata.shellID, sessionID: activity.ref.sessionID, callID: activity.ref.callID, locations: [location], owner: "known" })
-      running.calls.delete(activity.invocationID)
+        running.began({ shellID: metadata.shellID, sessionID: activity.ref.sessionID, callID: activity.ref.callID, locations: [location], isKnown: true })
+      running.returned(activity.invocationID)
       await update("leave", activity)
       if (!outcome.ok) throw stamp(activity, outcome.error, true)
       return stamp(activity, outcome.value, false)

@@ -54,6 +54,7 @@ import { declaredAddonCommands } from "../../host/shared/extension-runtime-snaps
 import { projectDirectoryIdentity } from "../project-config"
 import { createPackageToolLimitsReader } from "./package-limits"
 import type { ExecutionBinding } from "./execution"
+import { running } from "./running"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
@@ -727,7 +728,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     },
     seal: async () => {
       await context.shell.hook("create.before", (event) => secrets.command(event))
-      await context.shell.hook("capture", (event) => secrets.capture(event))
+      await context.shell.hook("capture", (event) => {
+        if (event.phase === "start") running().claims(event.id, context.location)
+        return secrets.capture(event)
+      })
       // Configured MCP servers as OpenCode will run them, after every earlier transform (the extension's cloud entry).
       await context.mcp.transform((editor) => {
         mcp.clear()

@@ -3556,6 +3556,26 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(lastText(later)).toBe(WRITE_APPROVED_RETRY_NOTE)
   }))
 
+  const startsInBackground = (sessionID: string, id: string) =>
+    shellCall(sessionID, { command: "sleep 60", background: true }, id).pipe(Effect.map((exit: any) => exit.value.metadata.shellID as string))
+
+  // An old and a new opening of one folder: the event of a start names only the folder.
+  it.live("the Location that runs a command says so itself, also beside another opening of its folder", () => Effect.gen(function* () {
+    const { running } = yield* Effect.promise(() => import("./running"))
+    const watching: (() => Promise<void>)[] = []
+    yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all(watching.map((stop) => stop()))))
+    let own: unknown
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, inside: async (ctx) => {
+      own = ctx.location
+      watching.push(running().watch(ctx), running().watch({ location: { ...ctx.location }, event: { async *subscribe() {} } } as never))
+    } })
+    yield* startsInBackground(session.id, "call_own")
+    const command = () => running().commands().find((command) => command.sessionID === session.id)
+    yield* until(() => command() !== undefined)
+    expect(command()).toMatchObject({ callID: "call_own", isKnown: true })
+    expect(command()!.locations.length === 1 && command()!.locations[0] === own).toBe(true)
+  }))
+
   // Scenes `engineRestart` and `cancel` of the permission matrix: a call that was cut off has no `execute.after`, the engine settles it.
   it.live("an install that was cut off says so to the model until it has looked; nothing else that was cut off does", () => Effect.gen(function* () {
     const { INSTALL_CUT_OFF_NOTE } = yield* Effect.promise(() => import("../context-injection"))

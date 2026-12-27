@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
-use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::permissions::{PermissionTier, READONLY_AGENT};
 
 use crate::egress_documents::{EgressPassBasis, EgressPassSession, EgressPassTier, EgressSessionRef};
 use crate::unfence::{EngineSessions, WorkOrigin};
@@ -202,7 +202,7 @@ impl EngineWork {
     /// Why connections nobody allowed pass now: everything that runs goes back to a step that works without asking.
     /// `None` when one asks, when what one goes back to is not known, and while nothing runs.
     pub fn basis_by_step(&self, sessions: &EngineSessions) -> Option<EgressPassBasis> {
-        self.basis_of(|work| sessions.tier_of(work.origin.as_ref()?))
+        self.basis_of(|work| step_tier(sessions, work.origin.as_ref()?))
     }
 
     fn basis_of(&self, tier: impl Fn(&RunningWork) -> Option<PermissionTier>) -> Option<EgressPassBasis> {
@@ -227,6 +227,34 @@ impl EngineWork {
 
 fn owned((is_shell, name): (bool, &str)) -> (bool, String) {
     (is_shell, name.to_owned())
+}
+
+const fn tier_rank(tier: PermissionTier) -> u8 {
+    match tier {
+        PermissionTier::ReadOnly => 0,
+        PermissionTier::Ask => 1,
+        PermissionTier::Auto => 2,
+        PermissionTier::FullUnsandboxed => 3,
+    }
+}
+
+const fn stricter_tier(left: PermissionTier, right: PermissionTier) -> PermissionTier {
+    if tier_rank(left) <= tier_rank(right) { left } else { right }
+}
+
+/// Resolves the effective tier of `origin`: where the user message (`origin.prompt`) and the step's tier-bearing
+/// agent (`origin.agent`) disagree, the stricter tier holds.
+fn step_tier(sessions: &EngineSessions, origin: &WorkOrigin) -> Option<PermissionTier> {
+    let tier = sessions.tier_of(origin)?;
+    let Some(of_agent) = PermissionTier::named_by_agent(&origin.agent) else {
+        return Some(tier);
+    };
+    let without_prompt = sessions.tier_of(&WorkOrigin { prompt: None, ..origin.clone() })?;
+    let tier = stricter_tier(tier, without_prompt);
+    let is_unattended =
+        sessions.tier_of(&WorkOrigin { prompt: None, agent: READONLY_AGENT.to_owned(), ..origin.clone() })
+            == Some(PermissionTier::Auto);
+    Some(if is_unattended { tier } else { stricter_tier(tier, of_agent) })
 }
 
 #[cfg(test)]
@@ -512,6 +540,73 @@ mod tests {
             // 4) End from `/project` -> stops counting at once.
             assert!(work.take(1, 5, WorkReport::Ended(project_shell)));
             assert!(work.basis_by_step(&sessions).is_some(), "end from /project stops counting at once");
+        }
+    }
+
+    #[test]
+    fn disagreement_between_message_and_step_agent_keeps_the_stricter_tier() {
+        let chat = SessionId::new("ses_chat").unwrap();
+        let dir = CanonicalDirectory::new("/project").unwrap();
+        let ref_chat = EgressSessionRef { generation: 1, session: chat.clone(), directory: dir };
+        let tier_agent = |tier: PermissionTier| tier.agent_name().unwrap_or("build");
+
+        let mut sessions = EngineSessions::default();
+        let prompts: Vec<(PermissionTier, MessageId)> = PermissionTier::ALL
+            .iter()
+            .enumerate()
+            .map(|(idx, &tier)| {
+                let id = MessageId::new(format!("msg_p{idx}")).unwrap();
+                sessions.prompted(&chat, Some(tier), Some(tier_agent(tier)), Some(&id));
+                sessions.turn_ended(&chat, false);
+                (tier, id)
+            })
+            .collect();
+
+        let expected_pass = |tier: PermissionTier| match tier {
+            PermissionTier::ReadOnly | PermissionTier::Ask => None,
+            PermissionTier::Auto => EgressPassBasis::new(
+                vec![EgressPassSession { session: ref_chat.clone(), tier: EgressPassTier::Allow }],
+                1,
+            ),
+            PermissionTier::FullUnsandboxed => EgressPassBasis::new(
+                vec![EgressPassSession { session: ref_chat.clone(), tier: EgressPassTier::Unsandboxed }],
+                1,
+            ),
+        };
+        let rank = |tier: PermissionTier| match tier {
+            PermissionTier::ReadOnly => 0_u8,
+            PermissionTier::Ask => 1,
+            PermissionTier::Auto => 2,
+            PermissionTier::FullUnsandboxed => 3,
+        };
+
+        for (msg_tier, msg_id) in &prompts {
+            for &agent_tier in &PermissionTier::ALL {
+                let stricter = if rank(*msg_tier) <= rank(agent_tier) { *msg_tier } else { agent_tier };
+                let mut running = RunningWork::new(
+                    WorkKind::Tool {
+                        invocation: "inv_1".into(),
+                        message: MessageId::new("msg_step").unwrap(),
+                        call: "call_1".into(),
+                        tool: "shell".into(),
+                    },
+                    ref_chat.clone(),
+                );
+                running.origin = Some(WorkOrigin {
+                    lineage: vec![chat.clone()],
+                    agent: tier_agent(agent_tier).to_owned(),
+                    is_driven: true,
+                    prompt: Some(msg_id.clone()),
+                });
+                let mut work = EngineWork::default();
+                assert!(work.take(1, 1, WorkReport::All(vec![running])));
+                let actual = work.basis_by_step(&sessions);
+                assert_eq!(
+                    actual,
+                    expected_pass(stricter),
+                    "message={msg_tier:?} vs agent={agent_tier:?} must keep stricter={stricter:?}"
+                );
+            }
         }
     }
 }

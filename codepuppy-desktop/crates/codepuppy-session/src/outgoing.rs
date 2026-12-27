@@ -1520,16 +1520,21 @@ impl SessionService {
         if let Some(mut sub) = self.snapshot.submissions.remove(id) {
             sub.forget_last_attempt();
             self.record_admitted(&sub);
-        } else if let Some(rec) = self.snapshot.outgoing.get(id).cloned()
-            && !self.snapshot.is_admitted(id)
-        {
-            let sub = self.make_admitted_submission_record(&rec);
-            self.record_admitted(&sub);
+        } else {
+            self.has_arrived_by_its_record(id);
         }
         let removed = self.snapshot.outgoing.remove(id);
         self.purge_draft_copies_by_id(id, removed.as_ref());
         self.goes_on_without(id);
         self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// An engine has `id`, of which this run knows no attempt: what goes on without it does so as after any other.
+    fn has_arrived_by_its_record(&mut self, id: &MessageId) {
+        let known = self.snapshot.outgoing.get(id).filter(|_| !self.snapshot.is_admitted(id));
+        if let Some(sent) = known.map(|rec| self.make_admitted_submission_record(rec)) {
+            self.record_admitted(&sent);
+        }
     }
 
     /// Takes an arrived message (and any earlier messages it repeated) by id out of every composer (`drafts`, `back`,
@@ -1613,6 +1618,8 @@ impl SessionService {
             let under_way = self.snapshot.outgoing.get(&id).and_then(|rec| rec.active_step);
             if self.snapshot.submissions.contains_key(&id) {
                 let _ = self.settle_prompt_submission(&id, PromptReceipt::from(PromptAdmission::Admitted));
+            } else {
+                self.has_arrived_by_its_record(&id);
             }
             let rec_for_purge = self.snapshot.outgoing.get(&id).filter(|r| r.is_in_draft()).cloned();
             if let Some(rec_copy) = rec_for_purge {

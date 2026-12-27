@@ -1833,3 +1833,44 @@ fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays(
     eprintln!("[outgoing_model] states and depth of two: {seen:?}");
     assert!(seen.is_ok(), "{seen:?}");
 }
+
+/// Orders that only a walk with a fourth trouble comes upon, each followed through everything its events can lead to.
+/// The engine that lets go of the first message takes the later one in, which only the queue says in the next run: the
+/// first is none any more then.
+#[test]
+fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
+    use Event::*;
+
+    let (fx, mut cache) = (Fixture::new(), DiskCache::default());
+    let mut unheard = arrived_unheard(&fx, &mut cache, &[TakenIn]);
+    unheard.troubles = 4;
+    let first_is_let_go = [
+        PressChanged,
+        Pump,
+        Pump,
+        Wish(OutgoingWish::BackToDraft),
+        Pump,
+        Wish(OutgoingWish::Now),
+        Enqueued,
+        Withdrawn { worked: true, ok: true },
+        TakenIn,
+        Restart,
+        EngineStarts,
+        Enqueued,
+    ];
+    let ways = [(unheard, first_is_let_go.to_vec())];
+    let wrong = ways.map(|(world, way)| {
+        let mut open = vec![(way.as_slice(), world)];
+        while let Some((way, world)) = open.pop() {
+            let next = world.check(&fx).and_then(|()| world.follows(&fx, &mut cache));
+            let (next, Some((event, rest))) =
+                (next.map_err(|wrong| wrong.chars().take(60).collect::<String>())?, way.split_first())
+            else {
+                continue;
+            };
+            open.extend(next.into_iter().filter(|(of, ..)| of == event).map(|(_, _, next)| (rest, next)));
+        }
+        Ok::<_, String>(())
+    });
+    assert_eq!(wrong, [Ok(())]);
+}

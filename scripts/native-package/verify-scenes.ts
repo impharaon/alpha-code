@@ -103,19 +103,34 @@ export const testsOf = (program: string) =>
     ),
   ].map((found) => found[1]!)
 
-const SUMMARY_BOUNDARY = /\r?\n(?:failures:\r?\n|test result: )/
-const NEXT_TEST_LINE = /\r?\ntest \S+(?: - should panic)? \.\.\. /
+/** Strips the outer runner's trailing `failures:` / `test result:` summary without truncating nested child test output. */
+function testLinesBody(out: string): string {
+  const lastSummary = out.lastIndexOf("\ntest result: ")
+  const beforeSummary = lastSummary >= 0 ? out.slice(0, lastSummary) : out
+  const failures = /\r?\nfailures:\r?\n(?:\r?\n---- [^\n]+ stdout ----[\s\S]*?)?(?:\r?\nfailures:\r?\n)?(?:\s+\S+\r?\n)*\s*$/.exec(
+    beforeSummary,
+  )
+  return failures ? beforeSummary.slice(0, failures.index) : beforeSummary
+}
 
-/** What the test program says of `test`, ending strictly before the next `test … ...` line. */
+const TEST_LINE = /^test (\S+)(?: - should panic)? \.\.\. /gm
+
+/** What the test program says of `test`, ending strictly before the next different `test … ...` line. */
 export function verdict(test: string, out: string): CaseVerdict {
   const escaped = test.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const boundary = SUMMARY_BOUNDARY.exec(out)
-  const body = boundary ? out.slice(0, boundary.index) : out
+  const body = testLinesBody(out)
   const start = new RegExp(`^test ${escaped}(?: - should panic)? \\.\\.\\. `, "m").exec(body)
   if (!start) return { status: "failed", reason: "not played" }
   const rest = body.slice(start.index + start[0].length)
-  const next = NEXT_TEST_LINE.exec(rest)
-  const slice = (next ? rest.slice(0, next.index) : rest).trimEnd()
+  TEST_LINE.lastIndex = 0
+  let nextIndex: number | undefined
+  for (let match = TEST_LINE.exec(rest); match; match = TEST_LINE.exec(rest)) {
+    if (match[1] !== test) {
+      nextIndex = match.index
+      break
+    }
+  }
+  const slice = (nextIndex !== undefined ? rest.slice(0, nextIndex) : rest).trimEnd()
   const firstLine = slice.split(/\r?\n/, 1)[0] ?? ""
   const ignored = /^ignored(?:,\s*(.*))?$/.exec(firstLine)
   if (ignored) {

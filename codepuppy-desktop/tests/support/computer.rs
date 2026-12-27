@@ -249,12 +249,82 @@ impl Computer {
     }
 
     /// The pyenv of this computer in the home of the user, with one version of Python, which every shell starts with.
-    /// Returns where that version is, when there is a pyenv and such a Python.
+    /// Falls back to a real-layout pyenv stand-in around the copied Python when pyenv is not installed on this machine.
     pub fn has_pyenv(&self) -> Option<PathBuf> {
-        let (pyenv, python) = (of_this_computer("pyenv")?, of_this_computer("python3.11")?);
+        let python = of_this_computer("python3.11")?;
         let root = self.home().join(".pyenv");
-        for part in ["bin", "libexec", "pyenv.d", "completions"] {
-            copied(&pyenv.ancestors().nth(2).unwrap().join(part), &root.join(part));
+        if let Some(pyenv) = of_this_computer("pyenv") {
+            for part in ["bin", "libexec", "pyenv.d", "completions"] {
+                copied(&pyenv.ancestors().nth(2).unwrap().join(part), &root.join(part));
+            }
+        } else {
+            // Real pyenv layout: `$PYENV_ROOT/bin/pyenv`, `$PYENV_ROOT/version`, `$PYENV_ROOT/versions/<ver>/bin`,
+            // and executable shims in `$PYENV_ROOT/shims/<prog>` starting with `#!/usr/bin/env bash` (matching real
+            // pyenv so `destinations::python_of` resolves to the sibling `python3` shim and `shims_of` opens `shims`).
+            script(
+                &root.join("bin/pyenv"),
+                r#"#!/bin/sh
+set -eu
+ROOT="${PYENV_ROOT:-$HOME/.pyenv}"
+VER="$(cat "$ROOT/version")"
+VBIN="$ROOT/versions/$VER/bin"
+SHIMS="$ROOT/shims"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  rehash)
+    mkdir -p "$SHIMS"
+    for f in "$SHIMS"/*; do
+      [ -e "$f" ] || continue
+      base="$(basename "$f")"
+      [ -x "$VBIN/$base" ] || rm -f "$f"
+    done
+    for f in "$VBIN"/*; do
+      [ -e "$f" ] && [ -x "$f" ] || continue
+      base="$(basename "$f")"
+      shim="$SHIMS/$base"
+      if [ ! -x "$shim" ]; then
+        printf '#!/usr/bin/env bash\nexec "%s/bin/pyenv" exec "%s" "$@"\n' "$ROOT" "$base" > "$shim"
+        chmod 755 "$shim"
+      fi
+    done
+    ;;
+  exec)
+    prog="$1"
+    shift
+    status=0
+    "$VBIN/$prog" "$@" || status=$?
+    needs_rehash=0
+    case "$prog" in
+      pip|pip3|pip3.11)
+        case "${1:-}" in install|uninstall) needs_rehash=1 ;; esac
+        ;;
+      python|python3|python3.11)
+        if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pip" ]; then
+          case "${3:-}" in install|uninstall) needs_rehash=1 ;; esac
+        fi
+        ;;
+    esac
+    if [ "$needs_rehash" = "1" ]; then
+      "$ROOT/bin/pyenv" rehash
+    fi
+    exit "$status"
+    ;;
+  which)
+    printf '%s\n' "$VBIN/$1"
+    ;;
+  prefix)
+    printf '%s\n' "$ROOT/versions/$VER"
+    ;;
+  version-name)
+    printf '%s\n' "$VER"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            );
         }
         let version = root.join("versions/3.11.0");
         copied(python.ancestors().nth(2).unwrap(), &version);
@@ -419,10 +489,17 @@ pub fn copied(from: &Path, to: &Path) {
     did(Command::new("/bin/cp").arg("-Rc").arg(from).arg(to));
 }
 
-/// The program `name` of whoever runs this, which is only read.
+/// The program `name` of whoever runs this, which is only read (never written or executed in place).
 pub fn of_this_computer(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path).find_map(|folder| folder.join(name).canonicalize().ok());
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".bun/bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    let found = dirs.into_iter().find_map(|folder| folder.join(name).canonicalize().ok());
     if found.is_none() {
         println!("there is no {name} on this computer: what it installs is not looked at");
     }

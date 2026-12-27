@@ -1601,7 +1601,7 @@ impl ExtensionsHost {
         let unreadable_limits =
             runtime.is_some_and(|rt| inspect_stored_tool_filter(&rt.options) == StoredToolFilter::Damaged);
         let quarantine = effective_quarantine(
-            self.supervisor.quarantine_state(&key.id),
+            self.supervisor.quarantine_state(key),
             (&key.id, &key.scope),
             self.store.quarantined_skills(),
             unreadable_limits,
@@ -1807,7 +1807,7 @@ impl ExtensionsHost {
         let stored_quarantines = quarantined
             .into_iter()
             .map(|q| StoredQuarantine {
-                package_id: q.package.id,
+                package: q.package,
                 reason: plugin_code::supervisor_reason(q.reason),
                 tripped_at: q.tripped_at,
                 crash_count: q.crash_count,
@@ -1817,7 +1817,7 @@ impl ExtensionsHost {
             .iter()
             .map(|load| BeginAttempt {
                 attempt_id: load.attempt.clone(),
-                package_id: load.package.id.clone(),
+                package: load.package.clone(),
                 generation: load.generation,
                 started_at: load.started_at,
             })
@@ -1999,7 +1999,7 @@ impl ExtensionsHost {
             },
         )?;
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
-        self.supervisor.package_upgraded(&record.package_id);
+        self.supervisor.package_upgraded(&key);
         self.settle(at)
     }
 

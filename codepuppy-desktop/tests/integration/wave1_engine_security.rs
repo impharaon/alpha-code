@@ -42,6 +42,7 @@ use codepuppy_extensions::catalog_trust::{
     SignatureVerifierPort, SignedDocument, TrustRoot,
 };
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::key::PackageKey;
 use codepuppy_extensions::package_validator::{
     AdmissionDiagnosticCode, AdmissionRequest, ArchiveEntry, ArchiveNode, ComponentDecl, Distribution, Ownership,
     PluginPackageV2, ScopeKind, SupportTier, package_content_digest, validate_package,
@@ -390,8 +391,8 @@ fn a_signed_catalog_that_rolls_back_is_refused_and_the_last_known_good_stays() {
     assert!(state.advance(&forged, &clock, &FakeEd25519, &store).is_err());
 }
 
-fn package(name: &str) -> PackageId {
-    PackageId::new(format!("opencode:{name}")).unwrap()
+fn package(name: &str) -> PackageKey {
+    PackageKey { id: PackageId::new(format!("opencode:{name}")).unwrap(), scope: InstallScope::Global }
 }
 
 #[test]
@@ -402,7 +403,7 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
         |supervisor: &mut HostCodeSupervisor, attempt: &str, generation: EngineGeneration, clock: &ManualClock| {
             supervisor.begin_attempt(BeginAttempt {
                 attempt_id: HostCodeAttemptId::new(attempt).unwrap(),
-                package_id: package("flaky"),
+                package: package("flaky"),
                 generation,
                 started_at: clock.now_utc(),
             })

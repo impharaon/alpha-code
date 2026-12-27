@@ -14,7 +14,8 @@
 //! * An attempt the last run of the host left under way quarantines its package at once
 //!   ([`TripReason::IncompleteStart`]): that run went without ending its engine.
 //! * A quarantined package stays excluded from every later engine generation until the user
-//!   re-enables it or a new version replaces it.
+//!   re-enables it or a new version replaces it. Installed for two it is two packages ([`PackageKey`]), as it is in the
+//!   ledger: what the code of one did is not held against the other, nor does what lets one off let off the other.
 //! * Code that does not return holds up everything of its engine, which gives no sign of life any more.
 //!   Whoever looks after the engine ends it for that, and it counts here like a crash of the engine
 //!   ([`TripReason::HeartbeatStall`]).
@@ -22,11 +23,13 @@
 //!   grace window so a closed lid never looks like a stalled import. A host that did not look for as
 //!   long as that window slept too, whether or not it was told.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId, PackageId};
+use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::UtcTimestamp;
+
+use crate::key::PackageKey;
 
 /// Closed set of reasons a host-code attempt fails or a package is quarantined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -98,7 +101,7 @@ impl Default for SupervisorPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeginAttempt {
     pub attempt_id: HostCodeAttemptId,
-    pub package_id: PackageId,
+    pub package: PackageKey,
     pub generation: EngineGeneration,
     pub started_at: UtcTimestamp,
 }
@@ -114,7 +117,7 @@ pub struct CrashReport {
 /// One attempt's record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptRecord {
-    pub package: PackageId,
+    pub package: PackageKey,
     pub generation: EngineGeneration,
     pub phase: AttemptPhase,
     pub started_at: UtcTimestamp,
@@ -135,7 +138,7 @@ struct GenerationRecord {
 pub enum SupervisorEvent {
     AttemptFailed {
         attempt: HostCodeAttemptId,
-        package: PackageId,
+        package: PackageKey,
         reason: TripReason,
     },
     AttemptHealthy {
@@ -143,7 +146,7 @@ pub enum SupervisorEvent {
     },
     /// Persist this quarantine; the next runtime snapshot must exclude the package.
     PackageQuarantined {
-        package: PackageId,
+        package: PackageKey,
         state: QuarantineState,
     },
     /// Stop this engine generation and start a new one without quarantined packages.
@@ -183,8 +186,8 @@ pub struct HostCodeSupervisor {
     policy: SupervisorPolicy,
     attempts: BTreeMap<HostCodeAttemptId, AttemptRecord>,
     generations: BTreeMap<EngineGeneration, GenerationRecord>,
-    crashes: BTreeMap<PackageId, Vec<UtcTimestamp>>,
-    quarantine: BTreeMap<PackageId, QuarantineState>,
+    crashes: HashMap<PackageKey, Vec<UtcTimestamp>>,
+    quarantine: HashMap<PackageKey, QuarantineState>,
     suspended: bool,
     /// When the host looked last ([`Self::look`]).
     looked_at: Option<UtcTimestamp>,
@@ -203,15 +206,15 @@ impl HostCodeSupervisor {
             policy,
             attempts: BTreeMap::new(),
             generations: BTreeMap::new(),
-            crashes: BTreeMap::new(),
-            quarantine: BTreeMap::new(),
+            crashes: HashMap::new(),
+            quarantine: HashMap::new(),
             suspended: false,
             looked_at: None,
         }
     }
 
     /// Restores quarantines recorded in the ledger.
-    pub fn with_quarantines(mut self, quarantines: impl IntoIterator<Item = (PackageId, QuarantineState)>) -> Self {
+    pub fn with_quarantines(mut self, quarantines: impl IntoIterator<Item = (PackageKey, QuarantineState)>) -> Self {
         for (package, state) in quarantines {
             if matches!(state, QuarantineState::Tripped { .. }) {
                 self.quarantine.insert(package, state);
@@ -224,12 +227,12 @@ impl HostCodeSupervisor {
         self.attempts.get(id)
     }
 
-    pub fn quarantine_state(&self, package: &PackageId) -> QuarantineState {
+    pub fn quarantine_state(&self, package: &PackageKey) -> QuarantineState {
         self.quarantine.get(package).copied().unwrap_or_default()
     }
 
     /// Packages every new engine generation must leave out.
-    pub fn excluded_packages(&self) -> BTreeSet<PackageId> {
+    pub fn excluded_packages(&self) -> HashSet<PackageKey> {
         self.quarantine.keys().cloned().collect()
     }
 
@@ -244,7 +247,7 @@ impl HostCodeSupervisor {
     }
 
     pub fn begin_attempt(&mut self, command: BeginAttempt) -> Result<(), SupervisorError> {
-        if self.quarantine.contains_key(&command.package_id) {
+        if self.quarantine.contains_key(&command.package) {
             return Err(SupervisorError::Quarantined);
         }
         if self.attempts.contains_key(&command.attempt_id) {
@@ -263,7 +266,7 @@ impl HostCodeSupervisor {
         self.attempts.insert(
             command.attempt_id,
             AttemptRecord {
-                package: command.package_id,
+                package: command.package,
                 generation: command.generation,
                 phase: AttemptPhase::Importing,
                 started_at: command.started_at,
@@ -422,14 +425,14 @@ impl HostCodeSupervisor {
     }
 
     /// The user explicitly re-enabled a quarantined package: clear the trip and its history.
-    pub fn reenable(&mut self, package: &PackageId) -> Result<(), SupervisorError> {
+    pub fn reenable(&mut self, package: &PackageKey) -> Result<(), SupervisorError> {
         self.quarantine.remove(package).ok_or(SupervisorError::NotQuarantined)?;
         self.crashes.remove(package);
         Ok(())
     }
 
     /// A new version replaced the package: the old version's quarantine and history no longer apply.
-    pub fn package_upgraded(&mut self, package: &PackageId) {
+    pub fn package_upgraded(&mut self, package: &PackageKey) {
         self.quarantine.remove(package);
         self.crashes.remove(package);
     }

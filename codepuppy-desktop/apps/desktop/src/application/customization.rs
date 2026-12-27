@@ -1897,7 +1897,8 @@ impl DesktopHost {
                 core.trust_project(window, project, directory)?;
             }
             CustomizationAction::ResetQuarantine(item) => {
-                core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
+                let key = key(item);
+                core.extensions_job(window, None, move |host, _| host.reset_quarantine(&key))?;
             }
             CustomizationAction::RefreshCatalog => {
                 let project = core.chat_project(window).map(|(project, ..)| project);
@@ -3379,7 +3380,7 @@ mod tests {
         let started_at = desk.clock.now_utc();
         host.begin_host_code(BeginAttempt {
             attempt_id: attempt_id.clone(),
-            package_id: id,
+            package: PackageKey { id, scope: InstallScope::Global },
             generation: GENERATION,
             started_at,
         })
@@ -3400,7 +3401,7 @@ mod tests {
         let host = host(&rt);
         host.begin_host_code(BeginAttempt {
             attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
-            package_id: PackageId::new("superpowers").unwrap(),
+            package: PackageKey { id: PackageId::new("superpowers").unwrap(), scope: InstallScope::Global },
             generation: GENERATION,
             started_at: desk.clock.now_utc(),
         })
@@ -3437,10 +3438,14 @@ mod tests {
         convert("/home/me/notes.json", LocalFile::Servers(servers)).unwrap()
     }
 
-    /// Imports `plugin` into the project `name` at `path`.
-    fn install_for(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, plugin: ConvertedPlugin) {
+    /// The project `name` at `path`, as the ledger knows it.
+    fn project_at(name: &str, path: &CanonicalDirectory) -> LedgerScope {
+        LedgerScope::Project { project: ProjectId::new(name).unwrap(), path: path.clone() }
+    }
+
+    /// Imports `plugin` for `scope`.
+    fn install_for(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) {
         let window = rt.state.window();
-        let scope = LedgerScope::Project { project: ProjectId::new(name).unwrap(), path: path.clone() };
         host(rt).core.borrow_mut().extensions_inline(|host, clock| {
             host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
@@ -3459,7 +3464,7 @@ mod tests {
             scope: InstallScope::Project { project_id: project.clone() },
         };
         let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
-        install_for(rt, name, path, plugin);
+        install_for(rt, project_at(name, path), plugin);
         host(rt).core.borrow_mut().extensions_inline(|host, clock| {
             let now = clock.now_utc();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
@@ -3754,7 +3759,7 @@ mod tests {
 
         decide(TrustDecision::Trusted);
         start(&of_a, &a);
-        install_for(&rt, "a", &a, notes_as("notes-2"));
+        install_for(&rt, project_at("a", &a), notes_as("notes-2"));
         ended(2, "it is another program now, for its project alone");
 
         hold_the_list(&desk);
@@ -4173,6 +4178,66 @@ mod tests {
         drop(is_busy);
         shows(&mut rt, Some(list + 2), &[]);
         assert_eq!(state(&rt, key), Some(PackageRuntimeState::NotLoaded), "nobody said that it runs by now");
+    }
+
+    /// Installed for everybody and for one project it is two packages. What the code of one did is not held against
+    /// the other, to let it run again switches nothing else on, and an update of the other lets it off nothing.
+    #[test]
+    fn what_the_code_of_a_package_did_is_held_against_it_where_it_is_installed_and_nowhere_else() {
+        let desk = Desk::new("two-copies");
+        let mut rt = desk.start();
+        let host = host(&rt);
+        let window = rt.state.window();
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-project").unwrap();
+        let project = project_at("a", &folder);
+        let [everywhere, here] = [LedgerScope::Global, project.clone()]
+            .map(|scope| ItemRef { id: id.clone(), scope: scope.install_scope() });
+        install_for(&rt, LedgerScope::Global, superpowers());
+        install_for(&rt, project.clone(), superpowers());
+        host.core.borrow_mut().extensions_inline(|host, clock| {
+            let now = clock.now_utc();
+            host.decide_project_trust(ProjectId::new("a").unwrap(), folder.clone(), TrustDecision::Trusted, now)
+                .unwrap();
+        });
+        let act = |rt: &mut Runtime<WindowShell>, action| {
+            host.customization_action(window, action).unwrap();
+            settle(rt);
+        };
+        // It takes the engine down while that loads it, which counts at once.
+        let break_it = |rt: &mut Runtime<WindowShell>, generation| {
+            let key = PackageKey { id: everywhere.id.clone(), scope: everywhere.scope.clone() };
+            let load = SidecarInbound::HostCodeBegin(load_request(&desk, &key));
+            let engine = AskingEngine { generation: EngineGeneration::new(generation), ..engine() };
+            let answers = host.sidecar_answers();
+            let admitted = answers.answer(&engine, &load);
+            assert!(
+                matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))),
+                "{admitted:?}"
+            );
+            answers.engine_broke(engine.generation, TripReason::SidecarUnexpectedExit);
+            settle(rt);
+        };
+        let stand = || {
+            [&everywhere, &here].map(|item| match host.package_state(&item.id, &item.scope) {
+                Some(PackageRuntimeState::Quarantined(_)) => "held back",
+                Some(PackageRuntimeState::Active) => "on",
+                Some(PackageRuntimeState::Disabled) => "off",
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(stand(), ["on", "on"]);
+        break_it(&mut rt, 11);
+        let broken = stand();
+        act(&mut rt, CustomizationAction::ToggleEnabled { item: here.clone(), enabled: false });
+        act(&mut rt, CustomizationAction::ResetQuarantine(everywhere.clone()));
+        let back_in = stand();
+        act(&mut rt, CustomizationAction::ToggleEnabled { item: here.clone(), enabled: true });
+        break_it(&mut rt, 12);
+        let mut next = superpowers();
+        next.definition["version"] = json!("99.0.0");
+        install_for(&rt, project, next);
+        assert_eq!([broken, back_in, stand()], [["held back", "on"], ["on", "off"], ["held back", "on"]]);
     }
 
     /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button

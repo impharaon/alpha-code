@@ -3,14 +3,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::ports::ManualClock;
 
 use super::*;
 
 const T0: i64 = 1_700_000_000_000;
 
-fn package(name: &str) -> PackageId {
-    PackageId::new(format!("opencode:{name}")).unwrap()
+fn package(name: &str) -> PackageKey {
+    PackageKey { id: PackageId::new(format!("opencode:{name}")).unwrap(), scope: InstallScope::Global }
 }
 
 fn attempt(name: &str) -> HostCodeAttemptId {
@@ -43,7 +44,7 @@ impl Rig {
     fn begin(&mut self, id: &str, pkg: &str, generation: EngineGeneration) -> Result<(), SupervisorError> {
         self.supervisor.begin_attempt(BeginAttempt {
             attempt_id: attempt(id),
-            package_id: package(pkg),
+            package: package(pkg),
             generation,
             started_at: self.now(),
         })
@@ -67,7 +68,7 @@ impl Rig {
     }
 }
 
-fn quarantined(events: &[SupervisorEvent]) -> Vec<(PackageId, QuarantineState)> {
+fn quarantined(events: &[SupervisorEvent]) -> Vec<(PackageKey, QuarantineState)> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -142,7 +143,7 @@ fn what_the_last_run_left_under_way_is_held_back_at_once() {
     let mut rig = Rig::new();
     let left = [("a1", "importing"), ("a2", "importing"), ("b1", "settled")].map(|(id, pkg)| BeginAttempt {
         attempt_id: attempt(id),
-        package_id: package(pkg),
+        package: package(pkg),
         generation: EngineGeneration::new(1),
         started_at: rig.now(),
     });
@@ -385,4 +386,35 @@ fn transitions_are_checked() {
         QuarantineState::Tripped { reason: TripReason::HeartbeatStall, tripped_at: rig.now(), attempts: 2 },
     )]);
     assert!(restored.excluded_packages().contains(&package("p")));
+}
+
+/// The same package for everybody and for one project is two of them. Each breaks, is let back in and is replaced by
+/// itself.
+#[test]
+fn a_package_that_is_installed_for_two_is_held_back_only_where_it_broke() {
+    let mut rig = Rig::new();
+    let everywhere = package("notes");
+    let project = InstallScope::Project { project_id: ProjectId::new("a").unwrap() };
+    let here = PackageKey { scope: project, ..everywhere.clone() };
+    let breaks = |rig: &mut Rig, generation: u64, package: &PackageKey| {
+        let generation = rig.start(generation);
+        let id = format!("load-{}", generation.get());
+        let (attempt_id, started_at) = (attempt(&id), rig.now());
+        let begun = BeginAttempt { attempt_id, package: package.clone(), generation, started_at };
+        rig.supervisor.begin_attempt(begun).unwrap();
+        rig.crash(generation, Some(&id), TripReason::ImportCrash)
+    };
+    let held = |rig: &Rig| [&everywhere, &here].map(|it| rig.supervisor.quarantine_state(it) != QuarantineState::Clear);
+
+    let events = breaks(&mut rig, 1, &everywhere);
+    assert_eq!(quarantined(&events).into_iter().map(|(package, _)| package).collect::<Vec<_>>(), [everywhere.clone()]);
+    assert_eq!(held(&rig), [true, false]);
+    // What replaces the other lets this one off nothing, and it cannot be let back in where it did not break.
+    rig.supervisor.package_upgraded(&here);
+    assert_eq!(rig.supervisor.reenable(&here), Err(SupervisorError::NotQuarantined));
+    assert_eq!(held(&rig), [true, false]);
+    breaks(&mut rig, 2, &here);
+    assert_eq!(held(&rig), [true, true]);
+    rig.supervisor.reenable(&everywhere).unwrap();
+    assert_eq!(held(&rig), [false, true]);
 }

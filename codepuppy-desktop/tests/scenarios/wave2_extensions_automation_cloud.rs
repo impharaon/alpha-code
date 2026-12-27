@@ -395,7 +395,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     host_of(&rt)
         .begin_host_code(BeginAttempt {
             attempt_id: attempt_id.clone(),
-            package_id: key.id.clone(),
+            package: key.clone(),
             generation: GENERATION,
             started_at: world.clock.now_utc(),
         })
@@ -408,7 +408,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, SupervisorEvent::PackageQuarantined { package, .. } if package == &key.id)),
+            .any(|event| matches!(event, SupervisorEvent::PackageQuarantined { package, .. } if package == &key)),
         "{events:?}"
     );
     let state = host_of(&rt).package_state(&key.id, &key.scope);
@@ -433,7 +433,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert_eq!(
         host.begin_host_code(BeginAttempt {
             attempt_id: HostCodeAttemptId::new("hca_2").unwrap(),
-            package_id: key.id.clone(),
+            package: key.clone(),
             generation: GENERATION,
             started_at: world.clock.now_utc(),
         }),
@@ -463,7 +463,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     let (generation, reason) = (GENERATION, TripReason::UncaughtException);
     let begun = BeginAttempt {
         attempt_id: attempt_id.clone(),
-        package_id: key.id.clone(),
+        package: key.clone(),
         generation,
         started_at: world.clock.now_utc(),
     };

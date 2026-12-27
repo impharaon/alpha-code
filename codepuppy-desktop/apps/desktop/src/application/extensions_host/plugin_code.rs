@@ -20,19 +20,6 @@ impl ExtensionsHost {
         Ok(self.supervisor.begin_attempt(attempt)?)
     }
 
-    /// Committed rows of `package` that carry host code, the rows a quarantine applies to.
-    fn host_code_keys(&self, package: &PackageId) -> Vec<PackageKey> {
-        self.committed
-            .packages
-            .iter()
-            .filter(|row| {
-                &row.key.id == package
-                    && row.components.iter().any(|component| component.kind == LedgerComponentKind::HostPlugin)
-            })
-            .map(|row| row.key.clone())
-            .collect()
-    }
-
     /// A host-code crash the engine adapter observed; repeated crashes quarantine the package. A
     /// quarantine is recorded in the ledger and the snapshot republished at once, so the engine
     /// stops loading the package now and after a restart.
@@ -130,11 +117,15 @@ impl ExtensionsHost {
                     _ => None,
                 })
                 .collect();
-            for key in self.host_code_keys(package) {
+            // One that was removed while the engine still ran its code has nothing on record.
+            let has_code = |row: &LedgerPackage| {
+                row.components.iter().any(|component| component.kind == LedgerComponentKind::HostPlugin)
+            };
+            if self.committed.packages.iter().any(|row| row.key == *package && has_code(row)) {
                 self.unsaved.push(HostCodeQuarantine {
-                    package: key,
+                    package: package.clone(),
                     reason: reason_given.unwrap_or(ledger_reason(*reason)),
-                    attempts: attempts.clone(),
+                    attempts,
                     at: *tripped_at,
                 });
             }
@@ -147,20 +138,19 @@ impl ExtensionsHost {
 
     /// Lets a quarantined package load again: clears host-code quarantine in the ledger or
     /// republishes committed rows so a repaired skill file returns to the snapshot.
-    pub fn reset_quarantine(&mut self, id: &PackageId) -> Result<(), CustomizationError> {
-        let is_supervisor_tripped = matches!(self.supervisor.quarantine_state(id), QuarantineState::Tripped { .. });
-        let is_skill_quarantined = self.store.quarantined_skills().iter().any(|(pkg, _)| pkg == id);
+    pub fn reset_quarantine(&mut self, key: &PackageKey) -> Result<(), CustomizationError> {
+        let is_supervisor_tripped = matches!(self.supervisor.quarantine_state(key), QuarantineState::Tripped { .. });
+        let mut unreadable = self.store.quarantined_skills().iter();
+        let is_skill_quarantined = unreadable.any(|(id, scope)| (id, scope) == (&key.id, &key.scope));
         if !is_supervisor_tripped && !is_skill_quarantined {
             return Err(SupervisorError::NotQuarantined.into());
         }
         let at = self.last_seen;
         if is_supervisor_tripped {
-            self.unsaved.retain(|quarantine| &quarantine.package.id != id);
-            for key in self.host_code_keys(id) {
-                self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
-                self.settle(at)?;
-            }
-            self.supervisor.reenable(id)?;
+            self.unsaved.retain(|quarantine| quarantine.package != *key);
+            self.db(at)?.clear_host_code_quarantine_tx(key, at)?;
+            self.settle(at)?;
+            self.supervisor.reenable(key)?;
         } else {
             self.reload()?;
             self.publish(at)?;
@@ -232,7 +222,7 @@ impl ExtensionsHost {
         let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()));
         let entry = entry.ok_or(unagreed)?;
         let binding = entry.host_code.as_ref().ok_or(unagreed)?;
-        match self.committed.allows(row, self.supervisor.quarantine_state(&key.id)) {
+        match self.committed.allows(row, self.supervisor.quarantine_state(&key)) {
             Err(Held::Broken(_)) => return Err(HostCodeError::Quarantined),
             _ if entry.tripped => return Err(HostCodeError::Quarantined),
             _ if !entry.enabled => return Err(unagreed),
@@ -282,7 +272,7 @@ impl ExtensionsHost {
         let db = self.db(at).map_err(|_| HostCodeError::TransactionFailed)?;
         db.record_host_code_attempt_tx(&record).map_err(|_| HostCodeError::TransactionFailed)?;
         self.attempts.insert(attempt.clone(), record);
-        let begun = BeginAttempt { attempt_id: attempt.clone(), package_id: key.id, generation, started_at: at };
+        let begun = BeginAttempt { attempt_id: attempt.clone(), package: key, generation, started_at: at };
         if let Err(refused) = self.supervisor.begin_attempt(begun) {
             self.record_phase(&attempt, HostCodePhase::PlannedStop).ok();
             return Err(match refused {

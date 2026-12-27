@@ -127,7 +127,7 @@ impl AccountScope {
             published_account,
             epoch_log: Vec::new(),
             renewing_epoch: None,
-            reads: AccountReads::default(),
+            reads: AccountReads::for_epoch(published_epoch),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipePlan::default(),
             wallet_page: parts.wallet_page,
@@ -139,6 +139,18 @@ impl AccountScope {
     /// The account epoch every subscriber was last told about.
     pub(super) const fn epoch(&self) -> AccountEpoch {
         self.published_epoch
+    }
+
+    /// Live epoch of the account domain; falls back to `published_epoch` in builds without one.
+    pub(super) fn live_epoch(&self) -> AccountEpoch {
+        self.service().map_or(self.published_epoch, |service| service.current_epoch())
+    }
+
+    /// Snapshot and epoch-verified readings in one place: anything not read for this snapshot's epoch is loading.
+    pub(super) fn shown(&self, known: bool) -> (Option<AccountSnapshot>, &AccountReads) {
+        let snapshot = self.service().filter(|_| known).map(|service| service.snapshot());
+        let reads = self.reads.shown(snapshot.as_ref().map(|s| s.epoch));
+        (snapshot, reads)
     }
 
     /// Whether what was asked under `epoch` is for whoever is signed in now. What was asked before the stored
@@ -303,9 +315,7 @@ impl HostCore {
         match effect {
             AccountEffect::CredentialsUsed(held) => self.credentials_used(held),
             AccountEffect::StatusFound { epoch, found } => {
-                if epoch == self.account.published_epoch {
-                    self.account.reads.end_status(found.is_ok());
-                }
+                self.account.reads.end_status(epoch, found.is_ok());
                 if let Ok(status) = found {
                     self.account_status_arrived(epoch, status);
                 }
@@ -426,13 +436,14 @@ impl HostCore {
 
     fn ask_account_status(&mut self) -> Result<(), HostError> {
         self.read_account_status()?;
-        self.account.reads.begin_status();
+        self.account.reads.begin_status(self.account.epoch());
         Ok(())
     }
 
     /// Whether the platform is being asked what the account has. Without the lane that asks nothing is.
     pub(super) fn is_reading_account_status(&self) -> bool {
-        self.account.reads.is_reading_status() && self.kernel.lanes.cloud.pending() > 0
+        self.account.reads.shown(Some(self.account.live_epoch())).is_reading_status()
+            && self.kernel.lanes.cloud.pending() > 0
     }
 
     /// The account page of `window`.
@@ -441,13 +452,12 @@ impl HostCore {
     }
 
     fn account_props(&self, locale: Locale) -> feature_account::ViewProps {
-        let host = self.account.host.as_ref();
-        let sign_in = host.filter(|_| self.start.account_known()).map(|account| account.service.snapshot());
-        let state = if host.is_some() && sign_in.is_none() {
+        let (sign_in, reads) = self.account.shown(self.start.account_known());
+        let state = if self.account.host.is_some() && sign_in.is_none() {
             feature_account::AccountViewState::Reading
         } else {
-            let nonce = sign_in.as_ref().and_then(|_| host.and_then(|account| account.service.pending_state_nonce()));
-            account_binding::state(sign_in.as_ref(), nonce.as_deref(), &self.account.reads, locale)
+            let nonce = sign_in.as_ref().and_then(|_| self.account.service()?.pending_state_nonce());
+            account_binding::state(sign_in.as_ref(), nonce.as_deref(), reads, locale)
         };
         feature_account::ViewProps { state, edition: self.account.edition().unwrap_or_default() }
     }
@@ -473,7 +483,7 @@ impl HostCore {
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
             let previous_account = std::mem::replace(&mut self.account.published_account, snapshot.account.clone());
-            self.account.reads = AccountReads::default();
+            self.account.reads = AccountReads::for_epoch(snapshot.epoch);
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view().pending.len();
@@ -845,6 +855,7 @@ mod tests {
         /// The refresh credentials a wallet session was asked for with.
         wallets: Mutex<Vec<String>>,
         refuses: Mutex<Option<GatewayError>>,
+        refuse_next: Mutex<Option<GatewayError>>,
         /// The next session is answered only once this says so.
         held: Mutex<Option<mpsc::Receiver<()>>>,
     }
@@ -888,7 +899,8 @@ mod tests {
             if let Some(held) = self.held.lock().unwrap().take() {
                 held.recv().unwrap();
             }
-            match *self.refuses.lock().unwrap() {
+            let refusal = self.refuse_next.lock().unwrap().take().or(*self.refuses.lock().unwrap());
+            match refusal {
                 Some(refusal) => Err(refusal),
                 None => Ok(WalletSession {
                     ticket: Redacted::new(format!("ticket-of-{}", refresh_token.expose_secret())),
@@ -1333,10 +1345,10 @@ mod tests {
         desktop.sign_in("a");
         let epoch = desktop.epoch();
 
-        // W1 opens TopUp; its session exchange is held and configured to fail.
+        // W1 opens TopUp; its session exchange is held and configured to fail once.
         let (release_w1, held_w1) = mpsc::channel();
         *desktop.website.held.lock().unwrap() = Some(held_w1);
-        *desktop.website.refuses.lock().unwrap() = Some(GatewayError::Unreachable);
+        *desktop.website.refuse_next.lock().unwrap() = Some(GatewayError::Unreachable);
         desktop.host.account_action(desktop.window, AccountAction::OpenWeb { page: WebPage::TopUp, epoch }).unwrap();
         let w1 = desktop.host.wallet_window().unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
@@ -1348,30 +1360,12 @@ mod tests {
 
         // User closes W1 and immediately opens W2 (Plans) whose session succeeds once W1 releases the Cloud lane.
         desktop.host.close_wallet_window(w1);
-        let (release_w2, held_w2) = mpsc::channel();
         desktop.host.account_action(desktop.window, AccountAction::OpenWeb { page: WebPage::Plans, epoch }).unwrap();
         let w2 = desktop.host.wallet_window().unwrap();
         assert_ne!(w1, w2);
 
-        // W1 finishes with Unreachable, then W2 runs with no refusal.
+        // W1 finishes with Unreachable, then W2 finishes cleanly: W1's failure must never pollute W2.
         release_w1.send(()).unwrap();
-        while desktop.website.wallets.lock().unwrap().len() < 2 {
-            assert!(Instant::now() < deadline);
-            if *desktop.website.refuses.lock().unwrap() == Some(GatewayError::Unreachable)
-                && desktop.website.wallets.lock().unwrap().len() == 1
-            {
-                // Hold W2 briefly until we clear `refuses` right after W1's return!
-                let mut h = desktop.website.held.lock().unwrap();
-                if h.is_none() {
-                    *h = Some(held_w2);
-                    break;
-                }
-            }
-            std::thread::yield_now();
-        }
-        // Pump W1's failed receipt onto the host BEFORE W2 finishes: W2 must stay clean (no account.unreachable)!
-        *desktop.website.refuses.lock().unwrap() = None;
-        release_w2.send(()).ok();
         desktop.settle();
         let w2_page = desktop.wallet_says().unwrap();
         assert_eq!(
@@ -1379,5 +1373,68 @@ mod tests {
             false,
             "W1's failure receipt must never pollute W2: {w2_page}"
         );
+    }
+
+    #[test]
+    fn switching_accounts_before_receipt_absorbs_shows_loading_instead_of_previous_accounts_data() {
+        use codepuppy_account::AccountOverview;
+        use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor};
+        use feature_account::{AccountViewState, Loaded};
+
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        desktop.sign_in("a");
+        desktop.open_wallet();
+        let wallet_win = desktop.host.wallet_window().unwrap();
+        let epoch_a = desktop.epoch();
+        {
+            let mut core = desktop.host.core.borrow_mut();
+            let clock = crate::bindings::wall_time::WallClock::read(core.kernel.clock.as_ref(), Vec::new());
+            let money = MoneyMinor::new(8_800, CurrencyCode::parse("CNY").unwrap());
+            let overview = AccountOverview { balance: money, plan: None, today_tokens: 42, daily_tokens: vec![20, 42] };
+            let said = crate::application::account::overview::Said {
+                what: overview,
+                at: UtcTimestamp::from_epoch_millis(0),
+                clock,
+            };
+            let now = core.kernel.clock.monotonic();
+            core.account.reads.begin_overview(epoch_a, now);
+            core.account.reads.settle_overview(epoch_a, Ok(said), false);
+            if let Some(w) = core.account.wallet.in_window_mut(wallet_win) {
+                w.flow.note_draw(false, Some(Message::AccountUnreachable));
+            }
+        }
+
+        // Background Account worker commits B in AccountService before the main thread absorbs AccountEffect::Ended.
+        let service = desktop.host.account_service().unwrap();
+        service
+            .begin_pkce_sign_in(
+                String::from("nb"),
+                Redacted::new(String::from("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")),
+                None,
+            )
+            .unwrap();
+        let ex = service
+            .accept_pkce_callback(PkceCallback {
+                state_nonce: String::from("nb"),
+                code: Redacted::new(String::from("c")),
+            })
+            .unwrap();
+        "b".clone_into(&mut desktop.website.next.lock().unwrap());
+        let grant_b = desktop.website.exchange(&ex).unwrap();
+        service.complete_pkce_exchange(&ex, grant_b).unwrap();
+        assert_ne!(service.current_epoch(), epoch_a);
+
+        // Before `poll_background` / `publish_account` runs, page, menu and wallet must ALREADY show loading for B, never A's ¥88.00 or trouble!
+        {
+            let core = desktop.host.core.borrow();
+            let AccountViewState::SignedIn(view) = core.account_page(desktop.window).state else { panic!() };
+            assert_eq!(view.overview, Loaded::Loading, "B's page must not show A's ¥88.00 balance");
+            let settings = core.settings.shared_snapshot();
+            let menu = core.account_menu(core.windows.get(&desktop.window).unwrap(), &settings);
+            assert_eq!(menu.summary, None, "B's menu must not show A's summary");
+        }
+        let wallet_node = format!("{:?}", desktop.host.wallet_page(wallet_win).unwrap());
+        assert_eq!(wallet_node.contains("account.unreachable"), false, "wallet must not show A's trouble under B");
     }
 }

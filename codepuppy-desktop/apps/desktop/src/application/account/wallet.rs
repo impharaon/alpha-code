@@ -33,23 +33,29 @@ pub(crate) struct WalletFrame {
     pub(crate) page: Option<Node>,
 }
 
-fn props_of(flow: &WalletFlow<WebPage, Message>) -> WalletProps {
-    let trouble = flow.trouble.map(|issue| match issue {
+fn props_of(flow: &WalletFlow<WebPage, Message>, shown_epoch: AccountEpoch) -> WalletProps {
+    let view = flow.view_for(shown_epoch);
+    let trouble = view.trouble.map(|issue| match issue {
         WalletIssue::SignInOver => WalletTrouble::SignInOver,
         WalletIssue::Failed(reason) => WalletTrouble::Failed(reason),
     });
     WalletProps {
-        page: flow.page,
-        epoch: flow.epoch,
+        page: view.page,
+        epoch: view.epoch,
         trouble,
-        has_page: flow.has_page,
-        needs_sign_in: flow.needs_sign_in,
+        has_page: view.has_page,
+        needs_sign_in: view.needs_sign_in,
     }
 }
 
 impl AccountScope {
     fn wallet_in(&mut self, window: WindowId) -> Option<&mut OpenWallet> {
         self.wallet.in_window_mut(window)
+    }
+
+    fn wallet_props(&mut self, window: WindowId) -> Option<WalletProps> {
+        let epoch = self.live_epoch();
+        self.wallet_in(window).map(|wallet| props_of(&wallet.flow, epoch))
     }
 
     pub(super) fn is_wallet(&self, window: WindowId) -> bool {
@@ -179,7 +185,7 @@ impl DesktopHost {
 
     /// What the window of the website's pages shows, if `window` is that and it is open.
     pub fn wallet_page(&self, window: WindowId) -> Option<Node> {
-        self.core.borrow_mut().account.wallet_in(window).map(|wallet| view(&props_of(&wallet.flow)))
+        self.core.borrow_mut().account.wallet_props(window).map(|props| view(&props))
     }
 
     /// What one frame of `window`, that of the website's pages, draws. It is white in every look, as the
@@ -213,7 +219,7 @@ impl DesktopHost {
 
     /// Takes a press in the window of the website's pages. What is in the way of what it asks for is said there.
     pub fn wallet_intent(&self, window: WindowId, intent: UiIntent) {
-        let shown = self.core.borrow_mut().account.wallet_in(window).map(|wallet| props_of(&wallet.flow));
+        let shown = self.core.borrow_mut().account.wallet_props(window);
         let Some(action) = shown.and_then(|shown| intent_action(&shown, intent)) else { return };
         if let Err(error) = self.account_action(window, action) {
             let mut core = self.core.borrow_mut();
@@ -240,7 +246,8 @@ impl DesktopHost {
         application_draws();
         let (pages, has_place) = {
             let mut core = self.core.borrow_mut();
-            let has_place = core.account.wallet_in(window)?.flow.has_slot_place();
+            let epoch = core.account.live_epoch();
+            let has_place = core.account.wallet_in(window)?.flow.has_slot_place_for(epoch);
             (core.account.wallet_page.clone()?, has_place)
         };
         let slot = slots.of(WALLET_VIEW_KEY).filter(|_| has_place);

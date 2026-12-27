@@ -37,6 +37,16 @@ pub enum WalletFollow<P> {
     Reopen(P),
 }
 
+/// Epoch-matched view of an open wallet window; a mismatching epoch projects an empty loading state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletView<P, R> {
+    pub page: P,
+    pub epoch: AccountEpoch,
+    pub trouble: Option<WalletIssue<R>>,
+    pub has_page: bool,
+    pub needs_sign_in: bool,
+}
+
 /// Domain state of the open wallet session, parameterized over page `P` and failure reason `R`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalletFlow<P, R> {
@@ -68,6 +78,24 @@ impl<P: Copy + Eq, R: Copy + Eq> WalletFlow<P, R> {
 
     pub const fn has_slot_place(&self) -> bool {
         self.trouble.is_none() || self.has_page
+    }
+
+    pub fn has_slot_place_for(&self, shown_epoch: AccountEpoch) -> bool {
+        self.epoch == shown_epoch && self.has_slot_place()
+    }
+
+    pub fn view_for(&self, shown_epoch: AccountEpoch) -> WalletView<P, R> {
+        if self.epoch == shown_epoch {
+            WalletView {
+                page: self.page,
+                epoch: self.epoch,
+                trouble: self.trouble,
+                has_page: self.has_page,
+                needs_sign_in: self.needs_sign_in,
+            }
+        } else {
+            WalletView { page: self.page, epoch: shown_epoch, trouble: None, has_page: false, needs_sign_in: false }
+        }
     }
 
     fn advance(&mut self, owner: AccountId, epoch: AccountEpoch, page: P, attempt: WalletAttemptId) {

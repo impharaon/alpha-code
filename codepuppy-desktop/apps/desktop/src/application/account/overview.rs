@@ -168,16 +168,16 @@ impl HostCore {
         if !self.account.is_signed_in() {
             return;
         }
+        let epoch = self.account.epoch();
         let now = self.kernel.clock.monotonic();
         let is_first = match what {
-            AccountRead::Overview => self.account.reads.begin_overview(now),
-            AccountRead::Ledger => self.account.reads.begin_ledger(),
+            AccountRead::Overview => self.account.reads.begin_overview(epoch, now),
+            AccountRead::Ledger => self.account.reads.begin_ledger(epoch),
         };
         if !is_first {
             return;
         }
         self.kernel.redraw();
-        let epoch = self.account.epoch();
         let asked = self.free_cloud_desk().map_err(drop).and_then(|desk| {
             let ask = move |desk: &CloudDesk| AccountAnswer::to(what, epoch, desk);
             let job = cloud_job(None, desk, ask, move |_: &mut Own<'_, AccountScope>, effects, answer| {
@@ -203,13 +203,15 @@ impl HostCore {
         }
         self.kernel.redraw();
         match answer {
-            AccountAnswer::Overview(answer) => match self.account.reads.settle_overview(answer, self.shows_account()) {
-                OverviewFollowUp::ReadOverviewAgain => self.read_account(AccountRead::Overview),
-                OverviewFollowUp::ReadLedger => self.read_account(AccountRead::Ledger),
-                OverviewFollowUp::None => {}
-            },
+            AccountAnswer::Overview(answer) => {
+                match self.account.reads.settle_overview(epoch, answer, self.shows_account()) {
+                    OverviewFollowUp::ReadOverviewAgain => self.read_account(AccountRead::Overview),
+                    OverviewFollowUp::ReadLedger => self.read_account(AccountRead::Ledger),
+                    OverviewFollowUp::None => {}
+                }
+            }
             AccountAnswer::Ledger(answer) => {
-                if self.account.reads.settle_ledger(answer) {
+                if self.account.reads.settle_ledger(epoch, answer) {
                     self.read_account(AccountRead::Ledger);
                 }
             }

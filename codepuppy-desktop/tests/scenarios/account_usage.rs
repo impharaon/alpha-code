@@ -337,20 +337,24 @@ fn what_is_not_answered_is_said_where_it_belongs_and_can_be_asked_for_again() {
 #[test]
 fn an_answer_that_takes_its_time_is_waited_for_and_never_shown_to_another_account() {
     let world = world("account-slow");
+    world.platform.state().wallets.insert("acct_a".into(), 500);
     world.platform.state().wallets.insert("acct_b".into(), 700);
     let host = world.start();
     let mut rt = window(&host, Surface::Account);
+
+    // First establish acct_a's settled balance and bills, then hold a refresh while switching to acct_b.
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    assert_eq!(balance(&rt), "¥5.00");
+
     let gate = std::sync::Arc::new(StepGate::default());
     world.platform.state().account_reads = Some(gate.clone());
-    world.platform.state().signing_in = "acct_a".into();
-    press(&mut rt, "account/sign-in");
-    let link = format!("codepuppy://auth/callback?state={}&code=code-a", world.browser.last_state());
-    host.ingest_deep_link(&link).unwrap();
+    world.clock.advance_millis(31_000);
+    rt.window_focus(false);
+    rt.window_focus(true);
     until(&mut rt, "the question", |_| gate.entered() == 1);
-    until(&mut rt, "the page", |rt| element(rt, "account/overview:loading").is_some());
-    assert_eq!(balance(&rt), "", "nothing is said of what is not known yet");
+    assert_eq!(balance(&rt), "¥5.00", "acct_a keeps its last known balance while its own refresh is in flight");
 
-    // Another account signs in while the answer for the first one is on its way.
+    // Another account signs in while acct_a's settled ¥5.00 is cached and its refresh is on its way.
     let second = std::sync::Arc::new(StepGate::default());
     world.platform.state().account_reads = Some(second.clone());
     world.platform.state().signing_in = "acct_b".into();
@@ -360,6 +364,7 @@ fn an_answer_that_takes_its_time_is_waited_for_and_never_shown_to_another_accoun
     let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
     host.ingest_deep_link(&link).unwrap();
     until(&mut rt, "the switch", |rt| production::account_of(host_of(rt)).as_deref() == Some("acct_b"));
+    assert_eq!(balance(&rt), "", "acct_b must never display acct_a's ¥5.00 balance");
     gate.open();
     until(&mut rt, "the question for the other account", |_| second.entered() == 1);
     for _ in 0..3 {
@@ -369,6 +374,7 @@ fn an_answer_that_takes_its_time_is_waited_for_and_never_shown_to_another_accoun
     // What became of the first question is nothing to the account that is there now.
     let shown = |key: &str| element(&rt, key).is_some();
     assert!(shown("account/overview:loading") && !shown("account/overview:retry"), "{:?}", drawn(&rt));
+    assert_eq!(balance(&rt), "");
     second.open();
     refresh(&mut rt);
     assert_eq!(balance(&rt), "¥7.00");

@@ -3,6 +3,7 @@
 //!
 //! Pure domain state: no I/O, no UI framework types, deterministic under `MonotonicInstant`.
 
+use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
@@ -57,11 +58,13 @@ pub struct Reading<T, C> {
 
 impl<T, C> Default for Reading<T, C> {
     fn default() -> Self {
-        Self { said: None, failed: None, is_due: false, is_wanted_again: false }
+        Self::EMPTY
     }
 }
 
 impl<T, C> Reading<T, C> {
+    pub const EMPTY: Self = Self { said: None, failed: None, is_due: false, is_wanted_again: false };
+
     pub const fn is_in_flight(&self) -> bool {
         self.is_due
     }
@@ -92,6 +95,7 @@ impl<T, C> Reading<T, C> {
 /// What the account service said to the account of one epoch.
 #[derive(Clone, Debug)]
 pub struct AccountReads<L, C> {
+    epoch: AccountEpoch,
     pub overview: Reading<AccountOverview, C>,
     pub ledger: Reading<L, C>,
     /// When the overview was asked for that is there.
@@ -104,17 +108,39 @@ pub struct AccountReads<L, C> {
 
 impl<L, C> Default for AccountReads<L, C> {
     fn default() -> Self {
-        Self {
-            overview: Reading::default(),
-            ledger: Reading::default(),
-            asked_at: None,
-            may_have_paid: false,
-            status_in_flight: 0,
-        }
+        Self::EMPTY
     }
 }
 
 impl<L, C> AccountReads<L, C> {
+    pub const EMPTY: Self = Self {
+        epoch: AccountEpoch::new(0),
+        overview: Reading::EMPTY,
+        ledger: Reading::EMPTY,
+        asked_at: None,
+        may_have_paid: false,
+        status_in_flight: 0,
+    };
+
+    pub const fn for_epoch(epoch: AccountEpoch) -> Self {
+        Self { epoch, ..Self::EMPTY }
+    }
+
+    pub const fn epoch(&self) -> AccountEpoch {
+        self.epoch
+    }
+
+    pub fn reset_to(&mut self, epoch: AccountEpoch) {
+        if self.epoch != epoch {
+            *self = Self::for_epoch(epoch);
+        }
+    }
+
+    /// Returns these readings only when they belong to `shown_epoch`; any other epoch sees loading (`Self::EMPTY`).
+    pub fn shown(&self, shown_epoch: Option<AccountEpoch>) -> &Self {
+        if shown_epoch == Some(self.epoch) { self } else { &Self::EMPTY }
+    }
+
     /// Notes that a payment surface opened, navigated, or closed: the next look must re-read.
     pub fn note_wallet_activity(&mut self) {
         self.may_have_paid = true;
@@ -126,7 +152,8 @@ impl<L, C> AccountReads<L, C> {
         std::mem::take(&mut self.may_have_paid) || !self.asked_at.is_some_and(is_fresh)
     }
 
-    pub fn begin_status(&mut self) {
+    pub fn begin_status(&mut self, epoch: AccountEpoch) {
+        self.reset_to(epoch);
         self.may_have_paid = false;
         self.status_in_flight = self.status_in_flight.saturating_add(1);
     }
@@ -136,7 +163,10 @@ impl<L, C> AccountReads<L, C> {
         self.asked_at = None;
     }
 
-    pub fn end_status(&mut self, succeeded: bool) {
+    pub fn end_status(&mut self, epoch: AccountEpoch, succeeded: bool) {
+        if self.epoch != epoch {
+            return;
+        }
         self.status_in_flight = self.status_in_flight.saturating_sub(1);
         if !succeeded {
             self.asked_at = None;
@@ -147,7 +177,8 @@ impl<L, C> AccountReads<L, C> {
         self.status_in_flight > 0
     }
 
-    pub fn begin_overview(&mut self, now: MonotonicInstant) -> bool {
+    pub fn begin_overview(&mut self, epoch: AccountEpoch, now: MonotonicInstant) -> bool {
+        self.reset_to(epoch);
         let first = self.overview.begin();
         if first {
             self.asked_at = Some(now);
@@ -155,15 +186,20 @@ impl<L, C> AccountReads<L, C> {
         first
     }
 
-    pub fn begin_ledger(&mut self) -> bool {
+    pub fn begin_ledger(&mut self, epoch: AccountEpoch) -> bool {
+        self.reset_to(epoch);
         self.ledger.begin()
     }
 
     pub fn settle_overview(
         &mut self,
+        epoch: AccountEpoch,
         answer: Result<Said<AccountOverview, C>, ReadFailure>,
         page_visible: bool,
     ) -> OverviewFollowUp {
+        if self.epoch != epoch {
+            return OverviewFollowUp::None;
+        }
         let is_said = answer.is_ok();
         if !is_said {
             self.asked_at = None;
@@ -177,7 +213,10 @@ impl<L, C> AccountReads<L, C> {
         }
     }
 
-    pub fn settle_ledger(&mut self, answer: Result<Said<L, C>, ReadFailure>) -> bool {
+    pub fn settle_ledger(&mut self, epoch: AccountEpoch, answer: Result<Said<L, C>, ReadFailure>) -> bool {
+        if self.epoch != epoch {
+            return false;
+        }
         self.ledger.end(answer)
     }
 }
@@ -204,72 +243,80 @@ mod tests {
 
     #[test]
     fn a_top_up_whose_end_failed_or_could_not_be_asked_retries_within_the_freshness_window() {
-        let mut reads = AccountReads::<Vec<u8>, ()>::default();
+        let e1 = AccountEpoch::new(1);
+        let mut reads = AccountReads::<Vec<u8>, ()>::for_epoch(e1);
 
         // Initial look at t = 1s succeeds.
-        reads.begin_status();
-        assert!(reads.begin_overview(ns(1)));
-        reads.end_status(true);
-        assert_eq!(reads.settle_overview(Ok(overview_said(100)), false), OverviewFollowUp::None);
+        reads.begin_status(e1);
+        assert!(reads.begin_overview(e1, ns(1)));
+        reads.end_status(e1, true);
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(100)), false), OverviewFollowUp::None);
         assert!(!reads.take_focus_refresh(ns(5)), "fresh within 30s without wallet activity");
 
         // Opening Top-Up arms one immediate focus refresh; once it succeeds without further wallet activity,
         // a second focus within 30s stays quiet.
         reads.note_wallet_activity();
         assert!(reads.take_focus_refresh(ns(7)));
-        reads.begin_status();
-        assert!(reads.begin_overview(ns(7)));
-        reads.end_status(true);
-        assert_eq!(reads.settle_overview(Ok(overview_said(100)), false), OverviewFollowUp::None);
+        reads.begin_status(e1);
+        assert!(reads.begin_overview(e1, ns(7)));
+        reads.end_status(e1, true);
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(100)), false), OverviewFollowUp::None);
         assert!(!reads.take_focus_refresh(ns(8)), "quiet after the post-open look settled");
 
         // Wallet closes after payment at t = 10s, but status dispatch is rejected (cloud lane busy/offline):
         // next focus within 30s must retry instead of trusting asked_at from overview alone.
         reads.note_wallet_activity();
-        assert!(reads.begin_overview(ns(10)));
+        assert!(reads.begin_overview(e1, ns(10)));
         reads.note_status_unasked();
-        assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
         assert!(
             reads.take_focus_refresh(ns(12)),
             "unasked status at wallet end must force a retry on next window focus within 30s"
         );
-        reads.begin_status();
-        assert!(reads.begin_overview(ns(12)));
-        reads.end_status(true);
-        assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
+        reads.begin_status(e1);
+        assert!(reads.begin_overview(e1, ns(12)));
+        reads.end_status(e1, true);
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
         assert!(!reads.take_focus_refresh(ns(25)));
         assert!(reads.take_focus_refresh(ns(43)), "stale after 30s");
 
         // Overlapping status reads stay in-flight until the last one settles, and a failed status invalidates freshness.
-        reads.begin_status();
-        reads.begin_status();
-        assert!(reads.begin_overview(ns(44)));
-        assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-        reads.end_status(true);
+        reads.begin_status(e1);
+        reads.begin_status(e1);
+        assert!(reads.begin_overview(e1, ns(44)));
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
+        reads.end_status(e1, true);
         assert!(reads.is_reading_status(), "second status read is still in flight");
-        reads.end_status(false);
+        reads.end_status(e1, false);
         assert!(!reads.is_reading_status());
         assert!(reads.take_focus_refresh(ns(45)), "failed status read must retry on next window focus");
     }
 
     #[test]
     fn overlapping_reads_coalesce_keep_last_good_value_on_failure_and_refresh_visible_ledger() {
-        let mut reads = AccountReads::<Vec<u8>, ()>::default();
-        assert!(reads.begin_overview(ns(1)));
-        assert!(!reads.begin_overview(ns(2)), "second ask while in flight coalesces");
-        assert_eq!(reads.settle_overview(Ok(overview_said(200)), true), OverviewFollowUp::ReadOverviewAgain);
-        assert!(reads.begin_overview(ns(3)));
+        let e1 = AccountEpoch::new(1);
+        let e2 = AccountEpoch::new(2);
+        let mut reads = AccountReads::<Vec<u8>, ()>::for_epoch(e1);
+        assert!(reads.begin_overview(e1, ns(1)));
+        assert!(!reads.begin_overview(e1, ns(2)), "second ask while in flight coalesces");
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(200)), true), OverviewFollowUp::ReadOverviewAgain);
+        assert!(reads.begin_overview(e1, ns(3)));
         assert_eq!(
-            reads.settle_overview(Ok(overview_said(300)), true),
+            reads.settle_overview(e1, Ok(overview_said(300)), true),
             OverviewFollowUp::ReadLedger,
             "visible account page refreshes bills after overview settles"
         );
 
         // Failed refresh preserves last good balance while recording failure and clearing freshness.
-        assert!(reads.begin_overview(ns(4)));
-        assert_eq!(reads.settle_overview(Err(ReadFailure::NoAnswer), true), OverviewFollowUp::None);
+        assert!(reads.begin_overview(e1, ns(4)));
+        assert_eq!(reads.settle_overview(e1, Err(ReadFailure::NoAnswer), true), OverviewFollowUp::None);
         assert_eq!(reads.overview.said.as_ref().unwrap().what.balance.amount_minor, 300);
         assert_eq!(reads.overview.failed, Some(ReadFailure::NoAnswer));
         assert!(reads.take_focus_refresh(ns(5)));
+
+        // Projections for another epoch return empty loading state, never e1's balance or failure.
+        assert!(reads.shown(Some(e1)).overview.said.is_some());
+        assert_eq!((&reads.shown(Some(e2)).overview.said, &reads.shown(Some(e2)).overview.failed), (&None, &None));
+        assert_eq!((&reads.shown(None).overview.said, &reads.shown(None).overview.failed), (&None, &None));
     }
 }

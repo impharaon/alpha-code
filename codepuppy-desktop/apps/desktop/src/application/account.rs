@@ -330,9 +330,6 @@ impl HostCore {
         Ok(())
     }
 
-    /// The data root was emptied: `AccountService::forget_all_credentials_by` already cleared the pending challenge.
-    pub(super) fn sign_in_cleared(&mut self) {}
-
     /// A call may have renewed the credentials, or learned that the sign-in is over: subscribers
     /// hear of it here, on the host's thread.
     pub(super) fn credentials_used(&mut self, held: Option<CredentialGeneration>) {
@@ -600,11 +597,6 @@ impl HostCore {
         let ended = self.kernel.lanes.account.finish_until(deadline);
         self.absorb_jobs(ended);
         !self.account.wipe.is_settled()
-    }
-
-    /// The services the user added that have a key, each at the address it is for.
-    pub(super) fn keyed_services(&self) -> BTreeSet<ServiceAt> {
-        self.account.keyed_services()
     }
 }
 

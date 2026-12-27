@@ -538,7 +538,7 @@ impl HostCore {
         if outcome.reread_custom {
             self.kernel.diagnostics.frame().note_blocking();
             let ticket = self.models.endpoints_restore_ticket();
-            let document = list_in(&self.models.endpoint_store.read_document(), &self.keyed_services());
+            let document = list_in(&self.models.endpoint_store.read_document(), &self.account.keyed_services());
             self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off: None, document });
         }
         if let Some(bytes) = outcome.keep_byok_bytes {
@@ -628,7 +628,7 @@ impl HostCore {
             ModelsEffect::KeyEdited { edit, stored } => return self.provider_key_edited(&edit, stored),
             ModelsEffect::SwitchStored(off) => self.apply_models_event(ModelsEvent::SwitchStored(off)),
             ModelsEffect::Restored((ticket, catalog), switches_off, custom) => {
-                let document = list_in(&custom, &self.keyed_services());
+                let document = list_in(&custom, &self.account.keyed_services());
                 self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off, document });
                 if self.start.account_known() {
                     self.forget_loose_keys();
@@ -638,7 +638,7 @@ impl HostCore {
                 }
             }
             ModelsEffect::EndpointsRead { ticket, custom } => {
-                let document = list_in(&custom, &self.keyed_services());
+                let document = list_in(&custom, &self.account.keyed_services());
                 self.apply_models_event(ModelsEvent::CustomEndpointsRead { ticket, document });
             }
             ModelsEffect::StoredModelsRead { ticket, stored, last_used } => {
@@ -670,7 +670,7 @@ impl HostCore {
         (self.models.custom_error, self.models.registers) = (None, None);
         self.models.keys = ByokKeyStatus::default();
         let (ticket, cat) = (self.models.endpoints_restore_ticket(), self.models.stored_catalog_ticket());
-        let document = list_in(&custom, &self.keyed_services());
+        let document = list_in(&custom, &self.account.keyed_services());
         self.apply_models_event(ModelsEvent::CustomEndpointsRestored {
             ticket,
             switches_off: Some(BTreeSet::new()),
@@ -845,7 +845,7 @@ impl HostCore {
     }
 
     fn sync_custom_credentials_only(&mut self) {
-        let keyed = self.keyed_services().into_iter().map(|at| (at.provider, at.address)).collect();
+        let keyed = self.account.keyed_services().into_iter().map(|at| (at.provider, at.address)).collect();
         self.models.sync_custom_credentials(&keyed);
     }
 
@@ -1307,7 +1307,7 @@ impl HostCore {
         let switches_off = switched_off(&self.models.app_state);
         self.kernel.diagnostics.frame().note_blocking();
         let ep_ticket = self.models.endpoints_restore_ticket();
-        let document = list_in(&self.models.endpoint_store.read_document(), &self.keyed_services());
+        let document = list_in(&self.models.endpoint_store.read_document(), &self.account.keyed_services());
         self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket: ep_ticket, switches_off, document });
         let ticket = self.models.stored_catalog_ticket();
         let (bytes, written_at) = read_stored_catalog(&catalog_path(self.data_clear.root(), LayoutKey::LiveModels));

@@ -13,11 +13,12 @@ import { below } from "./rust-walk"
 
 export const DEFAULT_HINT_BASE = "29fbb46e5b"
 export const LOOKED_THROUGH = [
+  "account/menu.rs", "account/overview.rs", "account/renewal.rs", "account/wallet.rs", "approval_desk.rs",
   "automation/changes.rs", "automation/in_cloud.rs", "automation/login.rs", "automation/model.rs",
   "automation_host.rs", "automation_wakes.rs", "background.rs", "cloud/runs.rs", "cloud/tasks.rs",
   "data_clear/host.rs", "memory_worker.rs", "receipts.rs", "runtimes.rs", "settings.rs", "settings/editors.rs",
   "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs", "settings/sounds.rs", "settings_writer.rs",
-  "sidecar_answers.rs", "startup.rs",
+  "sidecar_answers.rs", "startup.rs", "tool_rules.rs",
 ]
 export const HINT_ANSWERS = [
   "violation", "coordination of several domains", "window", "pure helper", "not clear",

@@ -192,7 +192,6 @@ impl HostCore {
     fn show_what_is_left(&mut self, shown: Option<Shown>) {
         self.data_clear.left = None;
         self.workspace.unsaved_is_uncertain();
-        self.sign_in_cleared();
         match shown {
             Some(Shown::Everything(domains)) => self.show_cleared(*domains),
             Some(Shown::Extensions(look)) => self.extensions_cleared(*look),

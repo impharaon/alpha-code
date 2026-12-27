@@ -329,6 +329,39 @@ impl DataTable {
         let cell = if self.is_set() { cell } else { cell.grow(width) };
         cell.child(inner)
     }
+
+    /// A row whose columns stand below each other when the chosen text size leaves too little room side by side.
+    fn drawn_stacked_row(&self, draw: &Draw<'_>, index: usize) -> El {
+        let palette = draw.palette();
+        let cells = self.columns.iter().enumerate().map(|(column, facts)| {
+            let cell = self.cell(index, column);
+            let mut nodes = draw.nodes(cell.children());
+            if self.is_selectable && nodes.is_empty() {
+                nodes.push(empty_cell(draw.style(TextSize::Label, Weight::Regular)));
+            }
+            let nodes = nodes.into_iter();
+            let nodes = nodes.map(|node| if facts.is_end { node.font_features([(*b"tnum", 1)]) } else { node });
+            let nodes = nodes.map(|node| if self.is_selectable { node.selectable(true) } else { node });
+            let inner = row().w(0.0).grow(1.0).min_w(0.0).items_center().gap(6.0).children(nodes);
+            let inner = if facts.is_end { inner.justify_end() } else { inner };
+            row()
+                .key(cell.key())
+                .role("cell")
+                .column_index(column + 1)
+                .w_full()
+                .min_w(0.0)
+                .px(SIDE)
+                .py(2.0)
+                .items_center()
+                .child(inner)
+        });
+        let line = col().key(item_key(&self.key, index)).role("row").w_full().min_w(0.0).py(6.0).gap(2.0).children(cells);
+        if self.rows[index].is_group {
+            line.fill(palette.subtle_background.color())
+        } else {
+            soft(line).hover_fill(palette.overlay_hover.color())
+        }
+    }
 }
 
 impl Part for DataTable {
@@ -360,30 +393,67 @@ impl Part for DataTable {
         let sorted = draw.memory.sorted(&self.key);
         let widths: Vec<f32> = (0..self.columns.len()).map(|column| self.width(draw, column)).collect();
         let least: f32 = widths.iter().map(|width| width + 2.0 * SIDE).sum();
+        let rows_key = format!("{}:rows", self.key);
+        let available = draw.memory.width_of(&rows_key);
+        let is_stacked = self.is_set() && (!draw.has_room_for_columns() || (available > 0.0 && least > available + 0.5));
 
-        let heads = self.columns.iter().enumerate().map(|(column, facts)| {
-            let head = self.head(draw, column, sorted);
-            let head = self.placed(draw, &self.head_key(column), head, column, &widths);
-            let way = sorted.filter(|(sorted, _)| *sorted == column).map(|(_, is_down)| !is_down);
-            head.role("columnheader").label(draw.say(&facts.label)).sorted(way)
-        });
-        let heads = row().role("row").row_index(1).w_full().items_center().min_h(32.0).children(heads);
-        let heads = heads.fill(palette.subtle_background.color()).border_sides([0.0, 0.0, 1.0, 0.0], faint);
         let count = self.rows.len();
-        let rows = self.order(draw, sorted).into_iter().enumerate().map(|(at, index)| {
-            let line = self.drawn_row(draw, index, &widths).row_index(at + 2);
-            if at + 1 < count { line.border_sides([0.0, 0.0, 1.0, 0.0], faint) } else { line }
-        });
-        let table = col().role(Role::Table.aria()).label(draw.say(&self.label)).w_full().min_w(least);
-        let table = table.row_count(count + 1).column_count(self.columns.len()).child(heads).children(rows);
+        let table = if is_stacked {
+            let heads = self.columns.iter().enumerate().map(|(column, facts)| {
+                let head = self.head(draw, column, sorted).shrink().min_w(0.0);
+                let way = sorted.filter(|(sorted, _)| *sorted == column).map(|(_, is_down)| !is_down);
+                row()
+                    .column_index(column + 1)
+                    .max_w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .role("columnheader")
+                    .label(draw.say(&facts.label))
+                    .sorted(way)
+                    .child(head)
+            });
+            let heads = wrapping_row()
+                .role("row")
+                .row_index(1)
+                .w_full()
+                .min_w(0.0)
+                .min_h(32.0)
+                .px(SIDE)
+                .py(6.0)
+                .gap(8.0)
+                .children(heads)
+                .fill(palette.subtle_background.color())
+                .border_sides([0.0, 0.0, 1.0, 0.0], faint);
+            let rows = self.order(draw, sorted).into_iter().enumerate().map(|(at, index)| {
+                let line = self.drawn_stacked_row(draw, index).row_index(at + 2);
+                if at + 1 < count { line.border_sides([0.0, 0.0, 1.0, 0.0], faint) } else { line }
+            });
+            let table = col().role(Role::Table.aria()).label(draw.say(&self.label)).w_full().min_w(0.0);
+            table.row_count(count + 1).column_count(self.columns.len()).child(heads).children(rows)
+        } else {
+            let heads = self.columns.iter().enumerate().map(|(column, facts)| {
+                let head = self.head(draw, column, sorted);
+                let head = self.placed(draw, &self.head_key(column), head, column, &widths);
+                let way = sorted.filter(|(sorted, _)| *sorted == column).map(|(_, is_down)| !is_down);
+                head.role("columnheader").label(draw.say(&facts.label)).sorted(way)
+            });
+            let heads = row().role("row").row_index(1).w_full().items_center().min_h(32.0).children(heads);
+            let heads = heads.fill(palette.subtle_background.color()).border_sides([0.0, 0.0, 1.0, 0.0], faint);
+            let rows = self.order(draw, sorted).into_iter().enumerate().map(|(at, index)| {
+                let line = self.drawn_row(draw, index, &widths).row_index(at + 2);
+                if at + 1 < count { line.border_sides([0.0, 0.0, 1.0, 0.0], faint) } else { line }
+            });
+            let table = col().role(Role::Table.aria()).label(draw.say(&self.label)).w_full().min_w(least);
+            table.row_count(count + 1).column_count(self.columns.len()).child(heads).children(rows)
+        };
 
         let places = [TITLE, ACTIONS, FOOTER].map(|at| self.places[at].children());
         let buttons = |at: usize| {
             (!places[at].is_empty()).then(|| row().items_center().gap(4.0).children(draw.nodes(places[at])))
         };
         let bar = (!places[TITLE].is_empty() || !places[ACTIONS].is_empty()).then(|| {
-            let title = draw.beside_buttons(row().items_center().gap(8.0)).children(draw.in_row(places[TITLE]));
-            let bar = wrapping_row().w_full().min_h(44.0).gap(8.0).pl(SIDE).pr(8.0).py(6.0);
+            let title = draw.beside_buttons(wrapping_row().min_w(0.0).gap(8.0)).min_w(0.0).children(draw.in_row(places[TITLE]));
+            let bar = wrapping_row().w_full().min_w(0.0).min_h(44.0).gap(8.0).pl(SIDE).pr(8.0).py(6.0);
             bar.border_sides([0.0, 0.0, 1.0, 0.0], faint).child(title).children(buttons(ACTIONS))
         });
         let foot = (self.footer.is_some() || !places[FOOTER].is_empty()).then(|| {
@@ -392,16 +462,17 @@ impl Part for DataTable {
                 words.font_features([(*b"tnum", 1)])
             });
             let foot = wrapping_row().key(format!("{}:foot", self.key)).role("none");
-            let foot = foot.w_full().min_h(40.0).gap(8.0).px(SIDE).py(4.0);
+            let foot = foot.w_full().min_w(0.0).min_h(40.0).gap(8.0).px(SIDE).py(4.0);
             foot.border_sides([1.0, 0.0, 0.0, 0.0], faint)
-                .child(draw.beside_buttons(row()).children(words))
+                .child(draw.beside_buttons(row().min_w(0.0)).min_w(0.0).children(words))
                 .children(buttons(FOOTER))
         });
         // The line has a place of its own around the rows.
-        let card = col().key(&*self.key).w_full().px(1.0).py(1.0).radius(radius::LG).clip_rounded(radius::LG);
+        let card = col().key(&*self.key).w_full().min_w(0.0).px(1.0).py(1.0).radius(radius::LG).clip_rounded(radius::LG);
         let card = outlined(card.fill(palette.panel_background.color()), palette.border);
         // What scrolls sideways is at least as wide as its place unless it says how wide it is itself.
-        let rows = col().key(format!("{}:rows", self.key)).w_full().scroll_x().child(col().child(table));
-        card.children(bar).child(rows).children(foot)
+        let rows = col().key(rows_key.clone()).w_full().min_w(0.0);
+        let rows = if is_stacked { rows.child(table) } else { rows.scroll_x().child(col().child(table)) };
+        card.children(bar).child(draw.measured(&rows_key, rows)).children(foot)
     }
 }

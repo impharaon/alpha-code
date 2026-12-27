@@ -663,25 +663,28 @@ fn a_message_that_is_sent_now_goes_on_in_the_tier_of_that_press() {
 }
 
 /// A retry that is refused for certain takes back only itself, and one nobody heard of nothing of the one before. What
-/// the first went out in counts until it is known, and is what the chat ran in once it is found.
+/// the first went out in counts until it is known, and is what the chat ran in once it is found. Of several nobody heard
+/// of the widest counts.
 #[test]
 fn a_later_attempt_leaves_what_the_one_before_went_out_in() {
     let (open, read) = (PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly);
     let refused = || definite(DefiniteSendError::SelectionFailed);
     let lost = || ambiguous(AmbiguousCause::Timeout);
     let ways = [
-        ("refused", vec![lost(), refused()]),
-        ("refused, then lost", vec![lost(), refused(), lost()]),
-        ("lost, then lost", vec![lost(), lost()]),
-        ("lost, then refused twice", vec![lost(), refused(), refused()]),
+        ("refused", [open, read], vec![lost(), refused()]),
+        ("refused, then lost", [open, read], vec![lost(), refused(), lost()]),
+        ("lost, then lost", [open, read], vec![lost(), lost()]),
+        ("lost, then refused twice", [open, read], vec![lost(), refused(), refused()]),
+        ("a wider one refused, then lost", [read, open], vec![lost(), refused(), lost()]),
+        ("a wider one lost, then lost", [read, open], vec![lost(), lost(), lost()]),
     ];
-    let seen = ways.map(|(way, answers)| {
+    let seen = ways.map(|(way, tiers, answers)| {
         let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
         let presses = answers.len();
         let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
         sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("reads and writes") }).unwrap();
         for press in 0..presses {
-            choose(&mut sessions, &chat, if press == 0 { open } else { read });
+            choose(&mut sessions, &chat, tiers.get(press).copied().unwrap_or(read));
             sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
         }
         let may_be_in = sessions.snapshot().submitted_tier(&chat);
@@ -691,6 +694,13 @@ fn a_later_attempt_leaves_what_the_one_before_went_out_in() {
         let snapshot = sessions.snapshot();
         (way, may_be_in, snapshot.submitted_tier(&chat), snapshot.tier(&chat))
     });
-    let expected = ["refused", "refused, then lost", "lost, then lost", "lost, then refused twice"];
-    assert_eq!(seen, expected.map(|way| (way, Some(open), Some(open), Some(read))));
+    let expected = [
+        ("refused", open),
+        ("refused, then lost", open),
+        ("lost, then lost", open),
+        ("lost, then refused twice", open),
+        ("a wider one refused, then lost", read),
+        ("a wider one lost, then lost", open),
+    ];
+    assert_eq!(seen, expected.map(|(way, tier)| (way, Some(tier), Some(tier), Some(read))));
 }

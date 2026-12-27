@@ -844,7 +844,7 @@ impl Snapshot {
         self.unsent.commands = commands.iter().filter(is_open).map(|(id, of)| (id.clone(), of.clone())).collect();
         self.commands = commands;
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear);
-        let unclear = unclear.filter(|sent| sent.refused.is_none()).map(|sent| &sent.submission);
+        let unclear = unclear.map(|sent| &sent.submission);
         let unknown = self.unsent.outgoing.values().map(|rec| &rec.submission).chain(unclear);
         let chats: BTreeSet<_> = unknown.filter_map(|sent| sent.session_id.as_ref()).collect();
         let says_nothing = |last: &LastPress| goes_on.contains_key(&last.message);

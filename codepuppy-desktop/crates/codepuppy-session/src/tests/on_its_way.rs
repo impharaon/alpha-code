@@ -1120,7 +1120,15 @@ fn a_changed_message_asks_for_the_one_it_was_made_of() {
         ("other words", "two"),
         ("nothing, and other words behind the file", ""),
         ("a paragraph behind it", "one\n\ntwo"),
+        ("nothing at all, and then others", " "),
     ];
+    let goes_with = |sent: &PromptSubmissionSnapshot| {
+        let url = |part: &PromptPartSnapshotV1| match part {
+            PromptPartSnapshotV1::File { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        (sent.text.clone(), sent.parts.iter().filter_map(url).collect::<Vec<_>>())
+    };
     let mut seen = Vec::new();
     for (what, text) in rows {
         for is_next_run in [false, true] {
@@ -1131,34 +1139,85 @@ fn a_changed_message_asks_for_the_one_it_was_made_of() {
             attach(&mut sessions, &chat, "a");
             sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
             let first = engine.sent_ids().remove(0);
-            says(&mut sessions, &chat, text);
-            if text.is_empty() {
+            says(&mut sessions, &chat, text.trim());
+            if text == " " {
+                sessions.apply(Command::SetDraftAttachments { key: chat.clone(), attachments: Vec::new() }).unwrap();
+            }
+            if text.trim().is_empty() {
                 says(&mut sessions, &chat, "three");
             }
+            // An answer that comes late says what became of the first, and that is all.
+            let is_heard_late = |sessions: &SessionService| {
+                let mut sessions = sessions.clone();
+                sessions.settle_reconcile_probe(&first, ReconcileOutcome::Accepted).ok();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+                (shown(&sessions, &chat), files(&sessions, &chat))
+            };
+            let mut late = is_heard_late(&sessions);
             if is_next_run {
                 sessions.keep_drafts();
                 let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
                 sessions = SessionService::new();
                 sessions.apply(Command::UnsentRead { texts }).unwrap();
+                late = is_heard_late(&sessions);
                 sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
             }
             engine.probed.lock().unwrap().clear();
             engine.set_probe(ReconcileOutcome::Accepted);
             sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
             let asked: Vec<_> = engine.probed.lock().unwrap().iter().map(|(_, id)| id == &first).collect();
-            let sent = engine.sent.lock().unwrap().iter().skip(1).map(|sent| sent.text.clone()).collect::<Vec<_>>();
-            seen.push((what, is_next_run, asked, sent));
+            let sent = engine.sent.lock().unwrap().iter().skip(1).map(goes_with).collect::<Vec<_>>();
+            seen.push((what, is_next_run, asked, late, sent));
         }
     }
+    // One that was changed goes whole, with its file. What is behind the first is without what went with that.
     let goes = |text| match text {
-        "" => "three",
-        "one\n\ntwo" => "two",
-        text => text,
+        "" => (true, "three", vec!["file:///a"]),
+        " " => (false, "three", Vec::new()),
+        "one\n\ntwo" => (true, "two", Vec::new()),
+        text => (true, text, vec!["file:///a"]),
     };
     let expected = rows.iter().flat_map(|(what, text)| {
-        [false, true].map(|is_next_run| (*what, is_next_run, vec![true], vec![goes(text).to_owned()]))
+        let (is_asked, text, files) = goes(*text);
+        let goes = (text.to_owned(), files.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        let asked = if is_asked { vec![true] } else { Vec::new() };
+        [false, true].map(|is_next_run| (*what, is_next_run, asked.clone(), goes.clone(), vec![goes.clone()]))
     });
     assert_eq!(seen, expected.collect::<Vec<_>>());
+}
+
+/// A message that was refused is known for as long as a draft says it, and no longer than until what was made of it goes,
+/// also when another one went out in between.
+#[test]
+fn a_refused_message_is_over_with_the_one_that_was_made_of_it() {
+    let chat = key(1, Some("ses_1"));
+    for is_beside in [false, true] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        says(&mut sessions, &chat, "one");
+        let sent = press(&mut sessions, &chat, &ids);
+        let first = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        if is_beside {
+            says(&mut sessions, &chat, "something else");
+        }
+        let refused = PromptReceipt::from(definite(DefiniteSendError::SelectionFailed));
+        sessions.settle_prompt_submission(&first, refused).unwrap();
+        if is_beside {
+            let between = press(&mut sessions, &chat, &ids);
+            let id = between.submission().message_id.clone();
+            sessions.begin_prompt_submission(between);
+            sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+            let item = sessions.snapshot().waiting_in(&chat).remove(0);
+            sessions.lift(&chat, &item, None).unwrap();
+        }
+        says(&mut sessions, &chat, "one, but better");
+        let is_known = |sessions: &SessionService| sessions.snapshot().submissions.contains_key(&first);
+        let was_known = is_known(&sessions);
+        let next = press(&mut sessions, &chat, &ids);
+        assert_ne!(next.submission().message_id, first);
+        sessions.begin_prompt_submission(next);
+        assert_eq!((was_known, is_known(&sessions)), (true, false), "{is_beside}");
+    }
 }
 
 /// The engine refused a message that came back while something else was written: it is the message it was, whole, when it

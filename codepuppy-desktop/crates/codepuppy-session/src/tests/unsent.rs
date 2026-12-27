@@ -1453,6 +1453,25 @@ fn the_tier_of_a_message_that_is_none_any_more_is_kept_as_what_the_user_chose() 
     }
 }
 
+/// That is so for one the engine lets go of because another message says what it does.
+#[test]
+fn a_message_another_one_says_leaves_its_tier_to_the_chat() {
+    let (mut sessions, ids, chat) =
+        (run_with(UnsentTexts::default()), SequentialIdMint::default(), key(1, Some("ses_1")));
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("one") }).unwrap();
+    let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let id = sent.submission().message_id.clone();
+    sessions.begin_prompt_submission(sent);
+    sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+    let rec = sessions.snapshot.outgoing.get_mut(&id).unwrap();
+    (rec.is_replaced, rec.place) = (true, crate::OutgoingPlace::Here { prior_engine: None });
+    sessions.finish_outgoing_return_to_draft(&id);
+    let tier = |sessions: &SessionService| sessions.snapshot().tier(&chat);
+    let next = run_with(kept(&sessions));
+    assert_eq!([tier(&sessions), tier(&next)], [Some(PermissionTier::ReadOnly); 2]);
+}
+
 /// The next run knows what the files of a message were as it was sent: one that changed meanwhile is another one there too.
 #[test]
 fn what_the_files_were_at_the_press_is_kept_with_the_message() {

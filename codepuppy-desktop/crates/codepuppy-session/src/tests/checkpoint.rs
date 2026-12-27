@@ -206,6 +206,43 @@ fn an_undone_edit_brings_back_nothing_that_was_sent_since() {
     assert_eq!(seen, expected.collect::<Vec<_>>());
 }
 
+/// What was chosen for a draft before the edit was chosen before the edited message went out: with that draft in the
+/// composer again the chat goes on in the tier of the message.
+#[test]
+fn the_tier_an_edited_message_was_sent_in_is_the_one_that_goes_on() {
+    use codepuppy_contracts::permissions::PermissionTier;
+
+    let (chat, ids) = (key(1, Some("ses_1")), SequentialIdMint::default());
+    let mut sessions = begin(None);
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+    let engine = ScriptedEngine::new([], ReconcileOutcome::StillUnknown);
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+    types(&mut sessions, &chat, "第二个问题");
+    edits(&mut sessions, &chat, 11, "msg_3");
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let there = (draft(&sessions, &chat).0, sessions.snapshot().tier(&chat));
+    assert_eq!(there, (String::from("第二个问题"), Some(PermissionTier::ReadOnly)));
+}
+
+/// Two windows had one draft as a message was edited in one of them, and then what was put aside before goes on: undone,
+/// the edit gives that draft back.
+#[test]
+fn an_undone_edit_brings_back_its_draft_where_an_earlier_service_goes_on() {
+    let (chat, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let mut since = begin(None);
+    since.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+    types(&mut since, &chat, "第二个问题");
+    since.apply(Command::ChatShown { key: there.clone() }).unwrap();
+    edits(&mut since, &chat, 11, "msg_3");
+    let mut sessions = begin(Some("msg_3"));
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+    sessions.go_on_after(since);
+    assert!(sessions.undo_edit(&chat).is_some());
+    answered(&mut sessions, Ok(()));
+    assert_eq!([&chat, &there].map(|key| draft(&sessions, key).0), ["第二个问题", "第二个问题"]);
+}
+
 /// What was in the composer waits while an old message is edited in its place.
 #[test]
 fn an_edit_that_is_taken_back_leaves_the_composer_as_it_was() {

@@ -87,7 +87,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     core.type_in_workspace(window, String::from("/project"));
     core.type_attachment(window, String::from("/project/a.png"));
     core.type_chat_search(window, String::from("定价"));
-    core.type_import(window, String::from("/project/plugin.zip"));
+    core.own::<ExtensionsScope>().type_import(window, String::from("/project/plugin.zip"));
     let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
     core.select_automation(window, Some(id));
     core.type_automation(window, feature_automation::TextInput::Sentence, String::from("summarise"));

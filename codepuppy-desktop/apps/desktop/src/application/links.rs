@@ -67,7 +67,8 @@ impl HostCore {
                         scope: package.key.scope.clone(),
                     })
                 });
-                self.show_package(window, tab.map(navigation::extension_channel), selected);
+                let channel = tab.map(navigation::extension_channel);
+                self.own::<ExtensionsScope>().show_package(window, channel, selected);
             }
             DeepLinkRoute::OpenAutomations { automation_id, run_id } => {
                 self.show_automation(window, automation_id.clone(), run_id.clone());

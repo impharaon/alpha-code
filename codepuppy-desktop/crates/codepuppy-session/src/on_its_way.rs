@@ -587,7 +587,7 @@ impl SessionService {
                 let stays = |rec: &&OutgoingRecord| !rec.is_taken_out();
                 let there = arrived.iter().filter_map(|id| Some((id.clone(), outgoing.get(id).filter(stays)?.wish)));
                 let there: Vec<_> = there.filter(|(_, wish)| *wish != rec.wish).collect();
-                there.iter().for_each(|(id, _)| _ = self.set_outgoing_wish(id, rec.wish));
+                there.iter().for_each(|(id, _)| _ = self.has_wish(id, rec.wish));
             }
             self.release_attachments(&prepared.key);
             self.let_go(&prepared.key);

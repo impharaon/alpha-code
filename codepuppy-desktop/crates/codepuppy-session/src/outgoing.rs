@@ -965,13 +965,19 @@ impl SessionService {
         true
     }
 
-    /// Records the user's wish (`Drop`, `BackToDraft`, `Now`) on `id`. Returns `true` if `id` is tracked.
+    /// Records the user's wish (`Drop`, `BackToDraft`, `Now`) on `id`, with which they go on. Returns `true` if `id` is
+    /// tracked.
     pub fn set_outgoing_wish(&mut self, id: &MessageId, wish: OutgoingWish) -> bool {
+        self.outlived.remove(id);
+        self.has_wish(id, wish)
+    }
+
+    /// [`Self::set_outgoing_wish`] by what became of another message: that is no press, so what rests goes on resting.
+    pub(crate) fn has_wish(&mut self, id: &MessageId, wish: OutgoingWish) -> bool {
         let mut purge_copy = None;
         let mut made_of = Vec::new();
         {
             let Some(record) = self.snapshot.outgoing.get_mut(id) else { return false };
-            self.outlived.remove(id);
             record.wish = wish;
             record.retry_at_ms = None;
             record.disk_dirty = true;
@@ -1000,7 +1006,7 @@ impl SessionService {
         };
         made_of.retain(|earlier| self.snapshot.outgoing.get(earlier).is_some_and(is_meant));
         for earlier in made_of {
-            self.set_outgoing_wish(&earlier, wish);
+            self.has_wish(&earlier, wish);
         }
         self.snapshot.sync_outgoing_to_unsent();
         true

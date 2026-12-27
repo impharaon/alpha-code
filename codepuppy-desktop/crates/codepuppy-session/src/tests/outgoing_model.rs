@@ -1773,6 +1773,11 @@ fn a_message_that_was_changed_is_carried_out_once_or_there_to_be_sent() {
 fn arrived_unheard(fx: &Fixture, cache: &mut DiskCache, is_there: &[Event]) -> World {
     let way = [Event::Press, Event::Pump, Event::Pump].iter().chain(is_there).chain(&[Event::SendLost]);
     let world = World { can_be_full: false, ..World::initial(1, TROUBLES, fx, cache) };
+    along(world, way, fx, cache)
+}
+
+/// `world` after what happens on this `way`.
+fn along<'a>(world: World, way: impl Iterator<Item = &'a Event>, fx: &Fixture, cache: &mut DiskCache) -> World {
     way.fold(world, |world, event| {
         let mut next = world.follows(fx, cache).unwrap().into_iter();
         next.find(|(of, ..)| of == event).unwrap_or_else(|| panic!("no {event:?}")).2
@@ -1796,4 +1801,27 @@ fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays(
     let seen = walk(&fx, |_| Pair::initial(&fx));
     eprintln!("[outgoing_model] states and depth of two: {seen:?}");
     assert!(seen.is_ok(), "{seen:?}");
+}
+
+/// In the run after, the engine that outlived the one before has the message. A folder is taken back, so that engine ends
+/// and the message is here again: it goes out once the user sends it, and not because "now" was pressed in the run before.
+#[test]
+fn a_message_found_in_another_run_does_not_go_on_by_itself_when_its_engine_ends() {
+    let (fx, mut cache) = (Fixture::new(), DiskCache::default());
+    let mut world = arrived_unheard(&fx, &mut cache, &[Event::TakenIn, Event::EngineLost { keeps_queue: true }]);
+    world.troubles = TROUBLES;
+    let way = [
+        Event::PressChanged,
+        Event::Wish(OutgoingWish::Now),
+        Event::Restart,
+        Event::EngineStarts,
+        Event::LookedUp,
+        Event::FenceTakenBack,
+        Event::EngineRetired,
+        Event::Pump,
+        Event::EngineStarts,
+    ];
+    let world = along(world, way.iter(), &fx, &mut cache);
+    let next = world.follows(&fx, &mut cache).map(|next| next.len()).err();
+    assert_eq!((next, world.record().map(OutgoingRecord::waits_for_user)), (None, Some(true)));
 }

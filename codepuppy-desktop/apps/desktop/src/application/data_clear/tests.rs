@@ -110,7 +110,7 @@ fn closing_the_asking_window_delivers_clear_outcome_to_the_next_settings_window(
             account: true,
             connectors: true,
             wallets: false,
-            extensions: Box::new(ExtensionsLook::default()),
+            shown: Shown::Extensions(Box::default()),
         };
         core.clear_effect(ClearDone::Step(ClearReceipt { ticket, ended: StepEnded::Forgotten(Box::new(forgotten)) }))
             .unwrap();

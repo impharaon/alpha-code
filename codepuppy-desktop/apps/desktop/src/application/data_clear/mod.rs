@@ -19,18 +19,17 @@ use codepuppy_storage::data_clear::{
     clear_abort_reason, went,
 };
 
-use super::extensions_host::ExtensionsLook;
 use super::sidecar_answers::ShutAnswers;
 use super::use_cases::WindowPart;
 use super::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
-use steps::{ClearedDomains, Running};
+use steps::{Running, Shown};
 
-type DesktopClearState = DataClearState<Running, Box<ClearedDomains>, Box<ExtensionsLook>, HostError>;
-pub(in crate::application) type DesktopClearReceipt = ClearReceipt<Box<ClearedDomains>, Box<ExtensionsLook>, HostError>;
-type DesktopClearEffect = ClearEffect<Running, Box<ClearedDomains>, Box<ExtensionsLook>>;
+type DesktopClearState = DataClearState<Running, Shown, HostError>;
+pub(in crate::application) type DesktopClearReceipt = ClearReceipt<Shown, HostError>;
+type DesktopClearEffect = ClearEffect<Running, Shown>;
 type DesktopClearFailure = ClearFailure<HostError>;
 
 /// The one-click data clear of the data root.

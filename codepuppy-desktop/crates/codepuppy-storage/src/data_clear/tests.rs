@@ -7,9 +7,9 @@ const PRESSED_IN: WindowId = WindowId::new(1);
 const LOST: &str = "the worker ended first";
 const READ: &str = "a first run";
 
-type State = DataClearState<(), &'static str, &'static str, &'static str>;
-type Ended = StepEnded<&'static str, &'static str, &'static str>;
-type Effect = ClearEffect<(), &'static str, &'static str>;
+type State = DataClearState<(), &'static str, &'static str>;
+type Ended = StepEnded<&'static str, &'static str>;
+type Effect = ClearEffect<(), &'static str>;
 type Failure = ClearFailure<&'static str>;
 
 /// A clear and what the host around it does meanwhile, without a host.
@@ -108,7 +108,7 @@ fn forgotten(left: ClearLeftBehind) -> Ended {
         account: !left.credentials,
         connectors: !left.connectors,
         wallets: !left.wallet,
-        extensions: READ,
+        shown: READ,
     }))
 }
 
@@ -153,7 +153,7 @@ fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
         clearing.queue_wipe(ticket);
     }
     let effects = clearing.settle(ticket, wiped_all());
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }]));
+    assert!(matches!(&effects[..], [ClearEffect::Show { shown: Some(_), .. }]));
     assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
 }
 
@@ -223,7 +223,7 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     clearing.around.host_unstopped.insert(Storage);
     clearing.pass(CLEAR_WITHIN);
     let effects = clearing.settle(ticket, wiped_all());
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::DeliverOutcome { .. }]));
+    assert!(matches!(&effects[..], [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { .. }]));
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
@@ -236,7 +236,7 @@ fn a_data_clear_names_what_stayed_without_hiding_one_part_behind_another() {
         let ticket = clearing.press();
         clearing.begin_wipe(ticket);
         let effects = clearing.settle(ticket, wiped(left));
-        assert!(matches!(&effects[0], ClearEffect::Show { domains: Some(_), .. }));
+        assert!(matches!(&effects[0], ClearEffect::Show { shown: Some(_), .. }));
         if left.is_empty() {
             assert_eq!((clearing.aborted(), effects.len()), (None, 1));
             continue;
@@ -259,11 +259,11 @@ fn a_clear_of_the_credentials_names_what_stays() {
         let effects = clearing.settle(ticket, quiesced([]));
         assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
         let effects = clearing.settle(ticket, forgotten(left));
-        assert!(matches!(&effects[..2], [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]));
+        assert!(matches!(&effects[0], ClearEffect::Show { shown: Some(_), .. }));
         if left.is_empty() {
-            assert_eq!((clearing.aborted(), effects.len()), (None, 2));
+            assert_eq!((clearing.aborted(), effects.len()), (None, 1));
         } else {
-            assert_eq!((clearing.aborted(), effects.len()), (Some(&ClearAbortReason::WipeFailed), 3));
+            assert_eq!((clearing.aborted(), effects.len()), (Some(&ClearAbortReason::WipeFailed), 2));
             assert_eq!(clearing.take_told(&effects), Some(ClearFailure::Stayed(left)));
         }
     }
@@ -287,7 +287,7 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     let effects = clearing.settle(ticket, wiped_all());
     assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(_)]));
     let effects = clearing.settle(ticket, kept(ClearWriterKind::Storage));
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::DeliverOutcome { .. }]));
+    assert!(matches!(&effects[..], [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { .. }]));
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
     let data = ClearLeftBehind { data: true, ..ClearLeftBehind::default() };
     assert_eq!(clearing.take_told(&effects), Some(ClearFailure::Stayed(data)));

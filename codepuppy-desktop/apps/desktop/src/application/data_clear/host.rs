@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use codepuppy_storage::data_clear::ClearFailure;
 use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
 
-use super::steps::{ClearedDomains, ClearedRoot, Running, forget_account, run_quiesce, run_wipe};
+use super::steps::{ClearedDomains, ClearedRoot, Running, Shown, forget_account, run_quiesce, run_wipe};
 use super::{
     Around, CLEAR_WITHIN, ClearDone, ClearEffect, ClearScope, ClearTicket, ClearWriterKind, DesktopClearEffect,
     DesktopClearReceipt, Left, TERMINALS_WITHIN, clear_abort_reason, went,
@@ -146,9 +146,8 @@ impl HostCore {
                     }
                     drop(running);
                 }
-                ClearEffect::ShowExtensions(look) => self.extensions_cleared(*look),
-                ClearEffect::Show { domains, running } => {
-                    self.show_what_is_left(domains);
+                ClearEffect::Show { shown, running } => {
+                    self.show_what_is_left(shown);
                     drop(running);
                 }
                 ClearEffect::DeliverOutcome { asked_window } => {
@@ -209,8 +208,7 @@ impl HostCore {
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
             let root = self.cleared_root();
             let forgotten = [root.forget_keys(&leave), root.forget_wallets()] == [true, true];
-            self.extensions_cleared(root.look());
-            (is_done.and(went(forgotten)), None)
+            (is_done.and(went(forgotten)), Some(root.look()))
         } else if let Some(_alone) = writes.shut(Instant::now()) {
             self.leave_data_root(true);
             self.reopen_extensions(self.extensions.source().unopened());
@@ -238,12 +236,14 @@ impl HostCore {
         Ok(phase)
     }
 
-    fn show_what_is_left(&mut self, domains: Option<Box<ClearedDomains>>) {
+    fn show_what_is_left(&mut self, shown: Option<Shown>) {
         self.data_clear.left = None;
         self.workspace.unsaved_is_uncertain();
         self.sign_in_cleared();
-        if let Some(domains) = domains {
-            self.show_cleared(*domains);
+        match shown {
+            Some(Shown::Everything(domains)) => self.show_cleared(*domains),
+            Some(Shown::Extensions(look)) => self.extensions_cleared(*look),
+            None => {}
         }
         self.kernel.redraw();
         self.publish_account();

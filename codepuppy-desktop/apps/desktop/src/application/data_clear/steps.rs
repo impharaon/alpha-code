@@ -151,8 +151,7 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
             ClearSubsystem::EngineSidecars
         };
         let ended = if signed_out.is_some() {
-            let extensions = Box::new(root.look());
-            let kept = ForgottenOutcome { account: false, connectors: false, wallets: false, extensions };
+            let kept = ForgottenOutcome { account: false, connectors: false, wallets: false, shown: root.look() };
             StepEnded::Forgotten(Box::new(kept))
         } else {
             StepEnded::Kept { subsystem, unstopped, domains: step.again.then(|| root.read()) }
@@ -170,7 +169,7 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
             account: credentials_gone,
             connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
             wallets: root.forget_wallets(),
-            extensions: Box::new(root.look()),
+            shown: root.look(),
         })),
     };
     DesktopClearReceipt { ticket: step.ticket, ended }
@@ -206,6 +205,12 @@ fn sign_out_connectors<'gate>(
             return (Some(false), until, alone, BTreeSet::new());
         }
     }
+}
+
+/// What the windows show once a clear is over with the disk.
+pub(in crate::application) enum Shown {
+    Everything(Box<ClearedDomains>),
+    Extensions(Box<ExtensionsLook>),
 }
 
 /// Every domain of an emptied data root as read right after.
@@ -262,8 +267,8 @@ impl ClearedRoot {
         self.wiper.wipe_package_keys(authorization).is_ok() && forgotten
     }
 
-    pub(super) fn look(&self) -> ExtensionsLook {
-        self.extensions().look()
+    pub(super) fn look(&self) -> Shown {
+        Shown::Extensions(Box::new(self.extensions().look()))
     }
 
     fn extensions(&self) -> MutexGuard<'_, ExtensionsHost> {
@@ -291,11 +296,7 @@ impl ClearedRoot {
     /// Empties everything `authorization` allows after checking [`RootOwnership::is_of`] and
     /// wiping through the opened root handle. If another folder stands at the root path, nothing
     /// is deleted or created there.
-    pub(super) fn empty(
-        &self,
-        authorization: &WipeAuthorization,
-        log_held: &AtomicBool,
-    ) -> EmptiedOutcome<Box<ClearedDomains>> {
+    pub(super) fn empty(&self, authorization: &WipeAuthorization, log_held: &AtomicBool) -> EmptiedOutcome<Shown> {
         self.diagnostics.frame().note_blocking();
         if self.ownership.as_ref().is_some_and(|owner| !owner.is_of(self.wiper.root())) && self.wiper.root().exists() {
             return EmptiedOutcome {
@@ -356,7 +357,7 @@ impl ClearedRoot {
         }
     }
 
-    pub(super) fn read(&self) -> Box<ClearedDomains> {
+    pub(super) fn read(&self) -> Shown {
         self.diagnostics.frame().note_blocking();
         self.settings.reload().ok();
         let mut approvals = ApprovalDesk::new(self.fence.clone(), Some(self.journal.clone()));
@@ -369,12 +370,12 @@ impl ClearedRoot {
             host.view()
         };
         self.cloud.reset();
-        Box::new(ClearedDomains {
+        Shown::Everything(Box::new(ClearedDomains {
             engine: self.registration.snapshot(),
             custom: self.custom.read_document(),
             approvals,
             extensions: self.reopen_ledger(self.packages.open()),
             automation,
-        })
+        }))
     }
 }

@@ -16,6 +16,11 @@ use crate::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 
 /// The engine's approval replies. A persistent scope never reaches the engine as `always`.
 pub trait ApprovalReplyPort: Send + Sync {
+    /// Whether the engine that asked under `fence` is there to hear an answer. Once it is gone nobody waits for one, and
+    /// nothing may be written down for it.
+    fn is_there(&self, _fence: &EpochFence) -> bool {
+        true
+    }
     fn reply_once(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Result<(), MutationFailure<DomainError>>;
     fn reply_reject(&self, request: &ApprovalRequestId, fence: &EpochFence)
     -> Result<(), MutationFailure<DomainError>>;

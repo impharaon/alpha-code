@@ -351,6 +351,22 @@ impl ApprovalDesk {
         self.drop_ended();
     }
 
+    /// Whether anybody waits for the answer to `pending`. If its deadline passed, its client left or its engine is gone,
+    /// nothing may be remembered for it: the card goes, unless something is still to be taken back, and the policy stays
+    /// as it is.
+    fn still_awaited(&mut self, pending: &PendingApproval, stores: &DecisionStores<'_>) -> Result<(), ApprovalError> {
+        let is_held = |egress: &EgressDesk| egress.is_held(&pending.request);
+        let is_over = match pending.asker {
+            ApprovalAsker::Egress if !self.egress.as_deref().is_some_and(is_held) => ApprovalError::Unknown,
+            ApprovalAsker::Engine if stores.replies.is_some_and(|engine| !engine.is_there(&pending.fence)) => {
+                PermissionsError::StaleFence.into()
+            }
+            ApprovalAsker::Egress | ApprovalAsker::Engine => return Ok(()),
+        };
+        self.settled_by_engine(&pending.request, None);
+        if self.get(&pending.request).is_some() { Ok(()) } else { Err(is_over) }
+    }
+
     /// The cards go whose request is over. One stays while something is to be taken back that was changed for it.
     fn drop_ended(&mut self) {
         let service = &self.service;
@@ -461,15 +477,7 @@ impl ApprovalDesk {
         ids: &dyn IdMintPort,
     ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
         let pending = self.get(&target.request).cloned().ok_or(ApprovalError::Unknown)?;
-        let is_held = |egress: &EgressDesk| egress.is_held(&pending.request);
-        if pending.asker == ApprovalAsker::Egress && !self.egress.as_deref().is_some_and(is_held) {
-            // Its deadline passed or its client left. Nothing may be remembered for a connection that
-            // was refused, so the card goes and the policy stays as it is.
-            self.settled_by_engine(&pending.request, None);
-            if self.get(&pending.request).is_none() {
-                return Err(ApprovalError::Unknown);
-            }
-        }
+        self.still_awaited(&pending, stores)?;
         if pending.fingerprint != target.fingerprint {
             return Err(PermissionsError::FingerprintMismatch.into());
         }
@@ -543,6 +551,10 @@ impl ApprovalDesk {
             self.computer_use.revoke(lease);
         }
         self.drop_ended();
+        if result.is_err() {
+            // Whoever asked may have gone meanwhile, and then nobody is left to answer again.
+            self.still_awaited(&pending, stores)?;
+        }
         Ok(result?)
     }
 

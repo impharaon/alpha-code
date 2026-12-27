@@ -29,6 +29,7 @@ impl ToolRules for Tools {
         place: &ToolRulePlace,
         about: &ToolPolicySelector,
         rule: Option<&ToolPolicyRecord>,
+        _: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let mut rules = lock(&self.0);
         rules.retain(|(at, rule)| at != place || rule.selector() != about);
@@ -235,7 +236,7 @@ fn a_tool_goes_by_the_rule_it_had_when_nobody_took_the_answer() {
     let mut world = World::new("press-tool");
     let (off, on) = (about(ToolPolicyState::Disabled), about(ToolPolicyState::Enabled));
     let place = ToolRulePlace { directory: Some(origin().directory), is_everywhere: false };
-    world.tools.set(&place, off.selector(), Some(&off)).unwrap();
+    world.tools.set(&place, off.selector(), Some(&off), false).unwrap();
 
     let card = world.asks_tool("per_cancelled");
     *lock(&world.replies.refusal) = Some(PermissionsError::UnknownRequest);

@@ -350,8 +350,8 @@ impl PermissionsService {
     }
 
     /// The engine did not take a reply to `request`, because of `error`. When it knows of nobody who waits, the request
-    /// is over: an engine that stops a call says nothing of the question the call had asked. The card stays while
-    /// something could not be taken back: every press on it tries that again.
+    /// is over: an engine that stops a call says nothing of the question the call had asked. So it is when the engine
+    /// that asked is gone. The card stays while something could not be taken back: every press on it tries that again.
     pub(crate) fn not_taken(
         &mut self,
         request: &ApprovalRequestId,
@@ -361,15 +361,11 @@ impl PermissionsService {
     ) -> DomainError {
         // The durable record may stay as it was; that only refuses other decisions.
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
-        let is_over = *error == DomainError::UnknownRequest;
+        let is_over = matches!(error, DomainError::UnknownRequest | DomainError::StaleFence);
         if is_over {
             self.withdraw(request, None);
         }
-        if self.undo(request, ports, folders) && is_over {
-            DomainError::UnknownRequest
-        } else {
-            DomainError::ReplyRefused
-        }
+        if self.undo(request, ports, folders) && is_over { error.clone() } else { DomainError::ReplyRefused }
     }
 
     /// What a press on a card says whose request is over: it only takes back what is left of that.

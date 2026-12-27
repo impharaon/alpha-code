@@ -1408,6 +1408,8 @@ mod tests {
         connection: Option<(EngineConnections, EngineConnectionHandle)>,
         /// Where its tool-policy documents are persisted on disk (`TOOL_POLICY_FOLDER`).
         tool_policy_dir: Mutex<Option<PathBuf>>,
+        /// Which of its generations was told to keep a rule about a tool.
+        tool_rules: Mutex<Vec<u64>>,
     }
 
     /// A connection to an engine that says nothing any more.
@@ -1502,14 +1504,27 @@ mod tests {
     }
 
     impl ApprovalReplyPort for Handle {
-        fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
-            self.0.answers.lock().unwrap().push((request.as_str().to_owned(), true));
+        fn reply_once(&self, request: &ApprovalRequestId, of: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.hears(request, of, true)?;
             if self.0.is_silent.load(Ordering::SeqCst) { Err(unanswered()) } else { Ok(()) }
         }
 
-        fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
-            self.0.answers.lock().unwrap().push((request.as_str().to_owned(), false));
-            Ok(())
+        fn reply_reject(&self, request: &ApprovalRequestId, of: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.hears(request, of, false)
+        }
+    }
+
+    impl Engine {
+        /// An answer to what another engine asked is refused, as the connection does it.
+        fn hears(
+            &self,
+            request: &ApprovalRequestId,
+            of: &EpochFence,
+            is_allowed: bool,
+        ) -> Result<(), MutationFailure<Refusal>> {
+            self.answers.lock().unwrap().push((request.as_str().to_owned(), is_allowed));
+            let is_of_it = *self.generation.lock().unwrap() == Some(of.engine_generation);
+            is_of_it.then_some(()).ok_or(MutationFailure::definite(Refusal::StaleFence))
         }
     }
 
@@ -1599,6 +1614,7 @@ mod tests {
             use codepuppy_engine::sidecar_wire::{ToolPolicyWriteReply, ToolPolicyWriteRequest};
             use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord};
 
+            self.0.tool_rules.lock().unwrap().extend(self.0.generation.lock().unwrap().map(|told| told.get()));
             let Some(folder) = self.0.tool_policy_dir.lock().unwrap().clone() else {
                 return Err(codepuppy_engine::ToolRulesError::Starting);
             };
@@ -2712,6 +2728,70 @@ mod tests {
             settle(&host);
             assert_eq!(whose_card(&host, window), None, "{run}");
         }
+    }
+
+    /// The user allows for good while the desk is still at something else, and the engine that asked is gone before
+    /// their turn comes. Nobody waits for that answer: nothing is kept of it, no other engine hears of it and none is
+    /// started for it.
+    #[test]
+    fn an_answer_for_good_that_comes_after_its_engine_is_gone_changes_nothing() {
+        const KINDS: [&str; 3] = ["tool", "command", "folder"];
+        const NEXT: [&str; 3] = ["no other", "another", "another account"];
+        let mut seen = Vec::new();
+        for kind in KINDS {
+            for next in NEXT {
+                let (host, engine, window) = chat(&format!("gone-{kind}-{}", next.replace(' ', "-")));
+                let here = host.chat(window).unwrap().directory;
+                let asks = |what| ask_from(&host, &engine, ("ses_1", &here), "per_1", what, None);
+                match kind {
+                    "tool" => {
+                        let mut says = gate("mcp:github:create_issue", "policy");
+                        says["policy"]["bindingDigest"] = format!("sha256:{}", "a".repeat(64)).into();
+                        asks(("mcp:github:create_issue", &["call:1"], says));
+                    }
+                    "command" => asks(("shell", &["ls"], serde_json::Value::Null)),
+                    _ => {
+                        let folder = CanonicalDirectory::new(folder_beside(&host, "written")).unwrap();
+                        ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &folder);
+                    }
+                }
+                settle(&host);
+                let (go_on, waits_for_it) = std::sync::mpsc::channel::<()>();
+                let is_busy = move |_: &mut ApprovalDesk| {
+                    waits_for_it.recv().ok();
+                    Ok(())
+                };
+                host.core.borrow_mut().submit_desk_work(Box::new(is_busy)).unwrap();
+                host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+
+                let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+                match next {
+                    "another account" => lazy.account_changed(AccountEpoch::new(2)),
+                    _ => lazy.end_running(EngineDemand::user("test")),
+                }
+                if next == "another" {
+                    let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+                    lazy.give_back(next);
+                    host.poll_background();
+                }
+                go_on.send(()).unwrap();
+                settle(&host);
+                let rules = host.core.borrow().approvals.policy().rules().unwrap();
+                seen.push((
+                    (kind, next),
+                    (engine.tool_rules.lock().unwrap().clone(), answered(&engine), *engine.starts.lock().unwrap()),
+                    (waits(&host), rules == Default::default(), host.job_error(window)),
+                ));
+            }
+        }
+        let ways = KINDS.into_iter().flat_map(|kind| NEXT.map(|next| (kind, next)));
+        let nothing = |(kind, next)| {
+            let is_followed = next == "another";
+            // Where another engine runs already the window has moved on with it.
+            let said = (!is_followed).then_some(HostError::from(ApprovalError::from(Refusal::StaleFence)));
+            ((kind, next), (Vec::new(), Vec::new(), 1 + usize::from(is_followed)), (Vec::new(), true, said))
+        };
+        assert_eq!(seen, ways.map(nothing).collect::<Vec<_>>());
     }
 
     // ── computer use ────────────────────────────────────────────────────────────────────────

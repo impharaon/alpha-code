@@ -246,12 +246,14 @@ pub trait ToolRules: Send + Sync {
         place: &ToolRulePlace,
         about: &ToolPolicySelector,
     ) -> Result<Option<ToolPolicyRecord>, StorageFailure>;
-    /// Writes `rule` at `place`, or takes the one about this away.
+    /// Writes `rule` at `place`, or takes the one about this away. The rule of an answer (`is_answer`) is written by
+    /// whoever asked, and by nobody once they are gone; what stood there before is put back by whoever keeps the rules.
     fn set(
         &self,
         place: &ToolRulePlace,
         about: &ToolPolicySelector,
         rule: Option<&ToolPolicyRecord>,
+        is_answer: bool,
     ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
@@ -273,7 +275,7 @@ impl ToolRuleChange {
         rule: ToolPolicyRecord,
     ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
         let before = rules.rule(&place, rule.selector()).map_err(PersistPolicyFailure::Definite)?;
-        let written = rules.set(&place, rule.selector(), Some(&rule));
+        let written = rules.set(&place, rule.selector(), Some(&rule), true);
         let change = Self { place, before, written: rule, turn: 0 };
         let tool_rules = Needed { added: vec![change], ..Needed::default() };
         let delta = PolicyWriteDelta { tool_rules, ..PolicyWriteDelta::default() };
@@ -290,7 +292,7 @@ impl ToolRuleChange {
         if now.is_some_and(|now| now != self.written) {
             return Ok(());
         }
-        rules.set(&self.place, self.written.selector(), self.before.as_ref())
+        rules.set(&self.place, self.written.selector(), self.before.as_ref(), false)
     }
 
     /// Whether this was written over `earlier`.

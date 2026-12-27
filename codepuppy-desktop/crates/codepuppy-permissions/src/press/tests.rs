@@ -77,6 +77,8 @@ enum Act {
     Settle(Trouble),
     /// The user changes the rule in the settings.
     ByHand,
+    /// The engine ended, and nobody has said so yet.
+    EngineEnds,
     EngineGone,
     Clear,
 }
@@ -102,6 +104,7 @@ struct Facts {
     held: OpenedDirectories,
     is_open: bool,
     generation: u64,
+    has_ended: bool,
     calls: [Call; 2],
     /// The user changed the rule in the settings.
     is_by_hand: bool,
@@ -136,6 +139,15 @@ impl Facts {
         let call = &mut self.calls[self.asking.0];
         call.written = Some(true);
         call.kept = call.kept.and(call.written);
+    }
+
+    /// What nobody had heard of goes with the engine: the user is asked again rather than never.
+    fn end(&mut self) {
+        (self.has_ended, self.held, self.is_open) = (true, OpenedDirectories::default(), false);
+        for call in &mut self.calls {
+            call.is_over = true;
+            call.took = call.took.filter(|_| call.is_heard);
+        }
     }
 }
 
@@ -183,6 +195,9 @@ impl World {
 
     fn reply(&self, answer: Answer) -> Result<(), MutationFailure<DomainError>> {
         let mut facts = self.facts();
+        if facts.has_ended {
+            return Err(MutationFailure::definite(DomainError::StaleFence));
+        }
         let (trouble, at) = (facts.trouble, facts.asking.0);
         let call = &mut facts.calls[at];
         if trouble == Trouble::Refused {
@@ -301,14 +316,15 @@ impl ToolRules for World {
         _: &ToolRulePlace,
         _: &ToolPolicySelector,
         rule: Option<&ToolPolicyRecord>,
+        is_answer: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let (is_written, is_seen) = self.writes();
-        if !is_written {
+        let mut facts = self.facts();
+        if !is_written || (is_answer && facts.has_ended) {
             return Err(MutationFailure::definite(FULL));
         }
-        let mut facts = self.facts();
         facts.tool = rule.cloned();
-        if !facts.is_undoing {
+        if is_answer {
             facts.writes();
         }
         if is_seen { Ok(()) } else { Err(unseen("tool")) }
@@ -332,6 +348,9 @@ impl DirectoryApprovalPorts for World {
         );
         let outcome = self.revise();
         let mut facts = self.facts();
+        if facts.has_ended {
+            return Err(unseen("fence"));
+        }
         let OpenFencePlan::Revise(plan) = facts.held.plan_open(directories, |_| false, |_| true) else { return Ok(()) };
         if outcome != FenceRevisionOutcome::Refused {
             facts.is_open = !plan.minimal().is_empty();
@@ -347,7 +366,7 @@ impl DirectoryApprovalPorts for World {
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         let outcome = self.revise();
         let mut facts = self.facts();
-        if fence.engine_generation.get() != facts.generation {
+        if facts.has_ended || fence.engine_generation.get() != facts.generation {
             return Ok(());
         }
         let CloseFencePlan::Revise(plan) = facts.held.plan_close(directories, |_| true) else { return Ok(()) };
@@ -425,6 +444,7 @@ impl Moment {
             held: OpenedDirectories::default(),
             is_open: false,
             generation: 1,
+            has_ended: false,
             calls: [Call::default(), Call::default()],
             is_by_hand: false,
         };
@@ -578,17 +598,12 @@ impl Moment {
                     }
                 }
             }
+            Act::EngineEnds => self.world.facts().end(),
             Act::EngineGone | Act::Clear => {
                 let next = {
                     let mut facts = self.world.facts();
-                    facts.generation += 1;
-                    facts.held = OpenedDirectories::default();
-                    facts.is_open = false;
-                    for call in &mut facts.calls {
-                        // What nobody had heard of goes with it: the user is asked again rather than never.
-                        call.is_over = true;
-                        call.took = call.took.filter(|_| call.is_heard);
-                    }
+                    facts.end();
+                    (facts.has_ended, facts.generation) = (false, facts.generation + 1);
                     of_generation(facts.generation)
                 };
                 if matches!(act, Act::Clear) {
@@ -632,6 +647,7 @@ impl Moment {
         // A folder is open for as long as the engine it was opened for.
         let is_open = facts.kind == Kind::Folder
             && facts.generation == 1
+            && !facts.has_ended
             && facts.calls.iter().any(|call| is_carried_out(call) && call.is_kept_open);
         (rule, is_open)
     }
@@ -662,7 +678,7 @@ impl Moment {
 fn acts(kind: Kind) -> Vec<Act> {
     use Trouble::*;
     let fence: &[Trouble] = if kind == Kind::Folder { &[FenceRefuses, FenceUnseen] } else { &[] };
-    let mut acts = vec![Act::LookUp, Act::ByHand, Act::EngineGone, Act::Clear];
+    let mut acts = vec![Act::LookUp, Act::ByHand, Act::EngineEnds, Act::EngineGone, Act::Clear];
     acts.extend([Nothing, WriteStuck].iter().chain(fence).map(|trouble| Act::Settle(*trouble)));
     for at in [0, 1] {
         acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at)]);

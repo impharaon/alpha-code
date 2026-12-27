@@ -30,17 +30,26 @@ use super::look_ups::LookUpOf;
 use super::tool_rules::ToolRulesEffect;
 use super::*;
 use crate::bindings::{allowed, status};
-use crate::composition::engine::{AllowedInstallGrant, EngineDemand};
+use crate::composition::engine::{AllowedInstallGrant, EngineDemand, EngineLivePort};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 use crate::windows::ChatSlot;
 
-/// The rules of the tools, as the extension of the engine keeps them: the one that runs, or one started for it.
-struct EngineToolRules<'a>(Option<&'a LazyEngine>);
+/// The rules of the tools of the account under `fence`, as the extension of its engine keeps them.
+struct EngineToolRules<'a> {
+    engine: Option<&'a LazyEngine>,
+    fence: &'a EpochFence,
+}
 
 const TOOL_RULES: EngineDemand = EngineDemand::user("approvals.tool_policy");
 
 const fn rules_of(place: &ToolRulePlace) -> ToolRulesOf {
     if place.is_everywhere { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder }
+}
+
+impl EngineToolRules<'_> {
+    fn on_engine<T>(&self, is_answer: bool, call: impl FnOnce(&dyn EngineLivePort) -> Option<T>) -> Option<T> {
+        self.engine?.on_live_under(self.fence, is_answer, TOOL_RULES, call).flatten()
+    }
 }
 
 impl ToolRules for EngineToolRules<'_> {
@@ -50,7 +59,7 @@ impl ToolRules for EngineToolRules<'_> {
         about: &ToolPolicySelector,
     ) -> Result<Option<ToolPolicyRecord>, StorageFailure> {
         let read = |engine: &EngineConnectionHandle| engine.tool_inventory(place.directory.as_ref(), rules_of(place));
-        let read = self.0.and_then(|engine| engine.on_connection(TOOL_RULES, read)).transpose();
+        let read = self.on_engine(false, |engine| engine.connection().map(read)).transpose();
         let rules = read.map_err(|_| StorageFailure::Other)?;
         Ok(rules.and_then(|rules| rules.record_of(about).cloned()))
     }
@@ -60,12 +69,13 @@ impl ToolRules for EngineToolRules<'_> {
         place: &ToolRulePlace,
         about: &ToolPolicySelector,
         rule: Option<&ToolPolicyRecord>,
+        is_answer: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let (directory, of) = (place.directory.as_ref(), rules_of(place));
         let take_away = |engine: &EngineConnectionHandle| engine.remove_tool_rule(directory, of, about);
-        let done = self.0.and_then(|engine| match rule {
-            Some(rule) => Some(engine.save_tool_rule(TOOL_RULES, directory, of, rule)),
-            None => engine.on_connection(TOOL_RULES, take_away),
+        let done = self.on_engine(is_answer, |engine| match rule {
+            Some(rule) => Some(engine.set_tool_rule(directory, of, rule)),
+            None => engine.connection().map(take_away),
         });
         done.unwrap_or(Err(ToolRulesError::Starting)).map_err(|error| match error {
             // It may have been written all the same.
@@ -83,22 +93,26 @@ struct DeskStores {
     replies: Option<Arc<dyn ApprovalReplyPort>>,
     protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
     account: Option<AccountId>,
+    /// The account and the engine that counted as the job was queued.
+    fence: EpochFence,
     engine: Option<Arc<LazyEngine>>,
 }
 
 impl DeskStores {
-    /// `work` with them, about a project the engine calls `engines` and folders that were `found` before.
+    /// `work` with them: for an answer to `target`, whose folders were `found` before, or for what is left of others.
     fn with<T>(
         &self,
-        engines: Option<ProjectId>,
+        target: Option<&PresentedApproval>,
         found: FoldersFound,
         work: impl FnOnce(&DecisionStores<'_>) -> T,
     ) -> T {
         let local = LocalDirectoryApprovals { stores: &self.policy, account: self.account.clone() };
+        let engines = target.and_then(|target| target.origin.as_ref()?.engines.clone());
         let project = ProjectDirectoryApprovals { local, engines, engine: self.engine.clone() };
+        let fence = target.map_or(&self.fence, |target| &target.fence);
         work(&DecisionStores {
             policy: &self.policy,
-            tools: Some(&EngineToolRules(self.engine.as_deref())),
+            tools: Some(&EngineToolRules { engine: self.engine.as_deref(), fence }),
             replies: self.replies.as_ref(),
             directory: &LookedAt { project, found },
             protected: &protected_for_user((self.protected)()),
@@ -628,6 +642,7 @@ impl HostCore {
             replies: self.approvals.replies.clone(),
             protected: Arc::clone(&self.approvals.protected),
             account: self.account.signed_in(),
+            fence: self.fence(),
             engine: self.server.engine().cloned(),
         }
     }
@@ -1048,11 +1063,10 @@ impl HostCore {
         let decided = Some((target.request.clone(), card));
         let decision = self.approvals.desk_job(self.desk_stores(), window, decided, remembers, move |desk, stores| {
             let context = DecisionContext { account: stores.account.clone() };
-            let engines = target.origin.as_ref().and_then(|origin| origin.engines.clone());
             let installs = desk.installs_of(&target.request);
             let commands =
                 desk.get(&target.request).map(|pending| pending.facts.normalized_resources.clone()).unwrap_or_default();
-            let result = stores.with(engines, found, |stores| {
+            let result = stores.with(Some(&target), found, |stores| {
                 desk.decide(&target, choice, &context, stores, clock.as_ref(), ids.as_ref())
             });
             if let (Ok(Some(_)), Some(engine), true) = (&result, &stores.engine, remembers && !installs.is_empty()) {

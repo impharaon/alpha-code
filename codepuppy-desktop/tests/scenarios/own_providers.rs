@@ -931,3 +931,468 @@ fn what_another_program_wrote_into_the_endpoints_is_there_when_the_page_is_opene
     assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     world.nothing_left_this_computer();
 }
+
+type RawDiskState = (Vec<(String, String, Vec<String>)>, Vec<(String, String, String)>, bool);
+
+fn raw_disk_state(world: &World, credentials: &codepuppy_storage::CredentialFileStore) -> RawDiskState {
+    let ep_path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders));
+    let endpoints = std::fs::read(&ep_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| v["providers"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| {
+            let id = entry["id"].as_str().unwrap().to_owned();
+            let url = entry["baseURL"].as_str().unwrap().to_owned();
+            let models = entry["models"].as_array().unwrap().iter().map(|m| m.as_str().unwrap().to_owned()).collect();
+            (id, url, models)
+        })
+        .collect();
+    let table = credentials.read_keys().unwrap();
+    let has_staged = table.has_staged();
+    let active_keys = table
+        .services()
+        .map(|(at, k)| (at.provider.as_str().to_owned(), at.address.clone(), k.expose_secret().clone()))
+        .collect();
+    (endpoints, active_keys, has_staged)
+}
+
+fn active_engine_services(
+    world: &World,
+    link: &codepuppy_desktop::composition::account_link::AccountLink,
+) -> Vec<(String, String, Vec<String>, String)> {
+    let state = world.engine.state();
+    let Some((&instance, _)) = state.open.iter().next_back() else { return Vec::new() };
+    let epoch = state.starts[instance.0 as usize - 1].account_epoch;
+    let Some(Some(doc)) = state.read.get(&instance).map(|[endpoints, _]| endpoints.as_ref()) else {
+        return Vec::new();
+    };
+    let access = link.model_access(epoch).unwrap_or_default();
+    let parsed: Value = serde_json::from_slice(doc).unwrap();
+    parsed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.to_owned();
+            let url = entry["baseURL"].as_str()?.to_owned();
+            let models: Vec<String> =
+                entry["models"].as_array()?.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+            let key = access
+                .service_keys
+                .iter()
+                .find(|(at, _)| at.provider.as_str() == id && at.address == url)
+                .map(|(_, k)| k.expose_secret().clone())?;
+            Some((id, url, models, key))
+        })
+        .collect()
+}
+
+fn settle_host_idle(host: &DesktopHost) {
+    let deadline = std::time::Instant::now() + PATIENCE;
+    loop {
+        host.poll_background();
+        let busy =
+            host.pending_background_jobs() > 0 || host.pending_settings_writes() > 0 || host.pending_memory_jobs() > 0;
+        if !busy || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn draw_settled(rt: &mut Runtime<WindowShell>) {
+    let host = host_of(rt).clone();
+    loop {
+        settle_host_idle(&host);
+        refresh(rt);
+        if host.pending_background_jobs() == 0 && host.pending_settings_writes() == 0 && host.pending_memory_jobs() == 0
+        {
+            break;
+        }
+    }
+}
+
+#[inline(never)]
+fn start_world_host(
+    world: &World,
+) -> (
+    DesktopHost,
+    Arc<codepuppy_desktop::composition::account_link::AccountLink>,
+    codepuppy_storage::CredentialFileStore,
+    codepuppy_storage::CustomProvidersFileStore,
+) {
+    let composed = world.compose();
+    let credentials = composed.composition.credentials.clone();
+    let endpoints = composed.composition.custom_providers.clone();
+    let link = composed.environment.account_link.clone().unwrap();
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    (host, link, credentials, endpoints)
+}
+
+/// Saving or switching an own service redraws viewer windows on the models page without redrawing an unrelated
+/// Settings window (once outstanding work of other lanes is settled), updates untouched fields of a second editing
+/// window while voiding its old-key test, and migrates a blank key across a confirmed 3-way clash.
+#[test]
+fn two_windows_editing_an_own_service_redraw_viewers_only_and_migrate_the_key_across_a_clash() {
+    use feature_models::providers::ProvidersAction;
+
+    const SECOND_HOST: &str = "second.example.com";
+    const THIRD_HOST: &str = "third.example.com";
+    const THIRD_KEY: &str = "sk-third-0003";
+
+    std::thread::Builder::new()
+        .name(String::from("own-providers-two-windows"))
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            // 1. Committed own-service save redraws viewer windows and never redraws an unrelated Settings window
+            // while engine takeover is held apart, after draining provoked viewed-folder work by outstanding count.
+            {
+                let engine = production::CountingEngine::managed();
+                let outside = production::Outside::new(Arc::clone(&engine));
+                let root = TempRoot::new("providers-held-engine", codepuppy_contracts::layout::BuildChannel::Dev);
+                let host = outside.start(&root);
+                let (w1, mut rt1) = production::open_drawn(&host, Surface::Settings);
+                show_providers(&mut rt1);
+                let (_, mut rt2) = production::open_drawn(&host, Surface::Settings);
+                show_providers(&mut rt2);
+                let (w3, mut rt3) = production::open_drawn(&host, Surface::Settings);
+                draw_settled(&mut rt1);
+                draw_settled(&mut rt2);
+                draw_settled(&mut rt3);
+
+                add_gateway(&mut rt1);
+                saves(&mut rt1);
+                draw_settled(&mut rt1);
+                draw_settled(&mut rt2);
+                draw_settled(&mut rt3);
+
+                edits_gateway(&mut rt1);
+                outside.clock.advance_millis(5 * 60_000 + 1);
+                refresh(&mut rt3);
+                draw_settled(&mut rt3);
+                assert!(!host.is_stale(w3));
+
+                edits_gateway(&mut rt2);
+                retypes(&mut rt2, ADDRESS, &address(MOVED));
+                fill(&mut rt2, TYPED_KEY, NEW_KEY);
+                let hold_start = engine.hold_starts();
+                press_only(&mut rt2, SAVE);
+                production::poll_until(&host, "the save to reach engine start", |_| hold_start.entered() == 1);
+                assert!(host.is_stale(w1), "viewer w1 must redraw on committed save");
+                assert!(!host.is_stale(w3), "unrelated Settings w3 must not redraw on committed save");
+                hold_start.open();
+                host.shutdown(PATIENCE);
+                drop((rt1, rt2, rt3, host));
+            }
+
+            // 2. Two-window form merge, old-key test invalidation, switch viewer-only redraw, 3-way clash & restart.
+            let world = World::new("providers-two-windows-table");
+            world.platform.state().services =
+                [(GATEWAY.to_owned(), vec![KEY.to_owned()]), (MOVED.to_owned(), vec![NEW_KEY.to_owned()])].into();
+            let (host, link, credentials, _) = start_world_host(&world);
+
+            let mut rt1 = window(&host);
+            add_gateway(&mut rt1);
+            saves(&mut rt1);
+
+            let mut rt2 = window(&host);
+            let mut rt3 = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+            draw_settled(&mut rt1);
+            draw_settled(&mut rt2);
+            draw_settled(&mut rt3);
+            let (w1, w2, w3) = (id_of(&rt1), id_of(&rt2), id_of(&rt3));
+            assert!(!host.is_stale(w2) && !host.is_stale(w3));
+
+            edits_gateway(&mut rt2);
+            press(&mut rt2, TEST_TYPED);
+            until_says(&mut rt2, "Connected in ");
+            draw_settled(&mut rt2);
+            draw_settled(&mut rt3);
+
+            edits_gateway(&mut rt1);
+            retypes(&mut rt1, ADDRESS, &address(MOVED));
+            fill(&mut rt1, TYPED_KEY, NEW_KEY);
+            saves(&mut rt1);
+            settle_host_idle(&host);
+            assert!(host.is_stale(w2), "viewer w2 must redraw on own-service save");
+            draw_settled(&mut rt2);
+            draw_settled(&mut rt3);
+            assert!(element(&rt1, DIALOG).is_none());
+            assert_eq!(value(&rt2, ADDRESS), address(MOVED));
+            assert!(!says_now(&rt2, "Connected in "), "key rotation marks form behind and voids old test");
+
+            let company = ProviderId::new("company-llm").unwrap();
+            host.providers_action(w1, ProvidersAction::Switch { id: company.clone(), is_on: false }).unwrap();
+            settle_host_idle(&host);
+            assert!(host.is_stale(w2) && !host.is_stale(w3), "switch redraws viewers only");
+            host.providers_action(w1, ProvidersAction::Switch { id: company, is_on: true }).unwrap();
+            draw_settled(&mut rt1);
+            draw_settled(&mut rt2);
+            draw_settled(&mut rt3);
+            assert_eq!(
+                active_engine_services(&world, &link),
+                vec![(
+                    String::from("company-llm"),
+                    address(MOVED),
+                    vec![String::from("gpt-5-mini")],
+                    NEW_KEY.to_owned(),
+                )]
+            );
+            assert_eq!(
+                raw_disk_state(&world, &credentials),
+                (
+                    vec![(String::from("company-llm"), address(MOVED), vec![String::from("gpt-5-mini")])],
+                    vec![(String::from("company-llm"), address(MOVED), NEW_KEY.to_owned())],
+                    false,
+                )
+            );
+
+            key(&mut rt2, Key::Escape, Mods::NONE);
+            edits_gateway(&mut rt1);
+            retypes(&mut rt1, NAME, "我的实验室二号");
+            press(&mut rt1, "models/custom-images");
+            draw_settled(&mut rt3);
+
+            edits_gateway(&mut rt2);
+            retypes(&mut rt2, NAME, "二窗实验室");
+            retypes(&mut rt2, ADDRESS, &address(SECOND_HOST));
+            retypes(&mut rt2, "models/custom-model", "gpt-5-mini, qwen-vl");
+            fill(&mut rt2, TYPED_KEY, THIRD_KEY);
+            saves(&mut rt2);
+            settle_host_idle(&host);
+            assert!(host.is_stale(w1), "viewer w1 must redraw");
+            draw_settled(&mut rt1);
+            assert!(element(&rt2, DIALOG).is_none());
+            assert_eq!(value(&rt1, NAME), "我的实验室二号");
+            assert_eq!(value(&rt1, ADDRESS), address(SECOND_HOST));
+            assert_eq!(value(&rt1, "models/custom-model"), "gpt-5-mini, qwen-vl");
+            assert_eq!(
+                active_engine_services(&world, &link),
+                vec![(
+                    String::from("company-llm"),
+                    address(SECOND_HOST),
+                    vec![String::from("gpt-5-mini"), String::from("qwen-vl")],
+                    THIRD_KEY.to_owned(),
+                )]
+            );
+
+            draw_settled(&mut rt3);
+            retypes(&mut rt1, ADDRESS, &address(THIRD_HOST));
+            press(&mut rt1, SAVE);
+            until_says(&mut rt1, "二窗实验室");
+            settle_host_idle(&host);
+            assert!(!host.is_stale(w3), "Settings window must not redraw on own-service clash/rollback");
+            assert_eq!(
+                active_engine_services(&world, &link),
+                vec![(
+                    String::from("company-llm"),
+                    address(SECOND_HOST),
+                    vec![String::from("gpt-5-mini"), String::from("qwen-vl")],
+                    THIRD_KEY.to_owned(),
+                )],
+                "3-way clash rolls back staged key"
+            );
+            assert!(!raw_disk_state(&world, &credentials).2, "no staged key left after clash");
+
+            saves(&mut rt1);
+            settle_host_idle(&host);
+            let expected_third = vec![(
+                String::from("company-llm"),
+                address(THIRD_HOST),
+                vec![String::from("gpt-5-mini"), String::from("qwen-vl")],
+                THIRD_KEY.to_owned(),
+            )];
+            assert_eq!(active_engine_services(&world, &link), expected_third);
+            let (eps, keys_before, staged_before) = raw_disk_state(&world, &credentials);
+            assert_eq!(
+                (eps.len(), keys_before.clone(), staged_before),
+                (1, vec![(String::from("company-llm"), address(THIRD_HOST), THIRD_KEY.to_owned())], false)
+            );
+            host.shutdown(PATIENCE);
+            drop((rt1, rt2, rt3, host));
+
+            let restarted = world.start();
+            let mut rtr = window(&restarted);
+            draw_settled(&mut rtr);
+            let (_, keys_after, staged_after) = raw_disk_state(&world, &credentials);
+            assert_eq!((keys_after, staged_after), (keys_before, false));
+            restarted.shutdown(PATIENCE);
+            drop((rtr, restarted));
+            world.nothing_left_this_computer();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Covers `KeyStoreLocked`, `StoreFailed`, `CrashBetween` (both URL move and same-URL rotation), `RefreshLate`
+/// catalog persistence, and `ServiceDeletedMeanwhile` across the active engine and raw disk before/after cold restart.
+#[test]
+fn failed_locked_deleted_interrupted_or_late_refresh_saves_keep_engine_and_disk_whole() {
+    use codepuppy_account::ServiceAt;
+    use codepuppy_contracts::primitives::Redacted;
+    use feature_models::providers::ProvidersAction;
+
+    std::thread::Builder::new()
+        .name(String::from("own-providers-disk-restart"))
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let world = World::new("providers-failures-and-crash");
+            let (host, link, credentials, endpoint_store) = start_world_host(&world);
+
+            let mut rt1 = window(&host);
+            add_gateway(&mut rt1);
+            saves(&mut rt1);
+            let mut rt2 = window(&host);
+            draw_settled(&mut rt1);
+            draw_settled(&mut rt2);
+            let baseline_engine =
+                vec![(String::from("company-llm"), address(GATEWAY), vec![String::from("gpt-5-mini")], KEY.to_owned())];
+            let baseline_disk = (
+                vec![(String::from("company-llm"), address(GATEWAY), vec![String::from("gpt-5-mini")])],
+                vec![(String::from("company-llm"), address(GATEWAY), KEY.to_owned())],
+                false,
+            );
+            assert_eq!(active_engine_services(&world, &link), baseline_engine);
+            assert_eq!(raw_disk_state(&world, &credentials), baseline_disk);
+
+            // KeyStoreLocked: both blank key (moving existing key) and typed NEW_KEY fail without touching disk or engine.
+            edits_gateway(&mut rt2);
+            edits_gateway(&mut rt1);
+            retypes(&mut rt1, ADDRESS, &address(MOVED));
+            for typed_key in ["", NEW_KEY] {
+                empty(&mut rt1, TYPED_KEY);
+                if !typed_key.is_empty() {
+                    fill(&mut rt1, TYPED_KEY, typed_key);
+                }
+                world.keys.locked.store(true, Ordering::SeqCst);
+                press(&mut rt1, SAVE);
+                settle_host_idle(&host);
+                world.keys.locked.store(false, Ordering::SeqCst);
+                refresh(&mut rt1);
+                assert!(says_now(&rt1, text(Message::AppKeychainUnavailable)), "locked key={typed_key}");
+                assert_eq!(value(&rt1, ADDRESS), address(MOVED));
+            }
+            assert_eq!(value(&rt2, ADDRESS), address(GATEWAY));
+            assert_eq!(active_engine_services(&world, &link), baseline_engine);
+            assert_eq!(raw_disk_state(&world, &credentials), baseline_disk);
+
+            // StoreFailed: endpoint document write blocked after key staging rolls back staged key and preserves draft.
+            empty(&mut rt1, TYPED_KEY);
+            fill(&mut rt1, TYPED_KEY, NEW_KEY);
+            let ep_path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders));
+            let original_ep_bytes = std::fs::read(&ep_path).unwrap();
+            endpoint_store.set_aside().unwrap();
+            std::fs::create_dir_all(ep_path.join("in-the-way")).unwrap();
+            press(&mut rt1, SAVE);
+            settle_host_idle(&host);
+            refresh(&mut rt1);
+            assert!(says_now(&rt1, text(Message::AppDataBlocked)));
+            assert_eq!(value(&rt1, ADDRESS), address(MOVED));
+            assert_eq!(value(&rt1, TYPED_KEY).chars().count(), NEW_KEY.len());
+            assert_eq!(value(&rt2, ADDRESS), address(GATEWAY));
+            assert_eq!(host.models_snapshot().custom_providers.unwrap().entries()[0].base_url, address(GATEWAY));
+            assert_eq!(active_engine_services(&world, &link), baseline_engine);
+            assert_eq!(raw_disk_state(&world, &credentials).1, baseline_disk.1);
+            assert!(!raw_disk_state(&world, &credentials).2, "staged key aborted on StoreFailed");
+            std::fs::remove_dir_all(&ep_path).unwrap();
+            std::fs::write(&ep_path, &original_ep_bytes).unwrap();
+            host.shutdown(PATIENCE);
+            drop((rt1, rt2, host));
+
+            // CrashBetween: stage service key on disk (1. URL move, 2. same-URL models+key rotation) and crash before endpoint write.
+            for (op_no, target_url) in [(91_u64, address(MOVED)), (92_u64, address(GATEWAY))] {
+                let (host_c, link_c, _, _) = start_world_host(&world);
+                let mut rtc = window(&host_c);
+                draw_settled(&mut rtc);
+                let company = ProviderId::new("company-llm").unwrap();
+                let staged_entry = codepuppy_models::CustomProviderEntryV1 {
+                    provider_id: company.clone(),
+                    display_name: String::from("Company LLM"),
+                    protocol: codepuppy_models::ProviderProtocol::OpenAiCompatible,
+                    base_url: target_url.clone(),
+                    models: vec![codepuppy_models::CustomModelEntryV1 {
+                        id: codepuppy_contracts::models::ModelId::new("lab-v2").unwrap(),
+                        image_input: false,
+                    }],
+                    enabled: true,
+                    has_credential: true,
+                };
+                host_c
+                    .account_service()
+                    .unwrap()
+                    .apply(codepuppy_account::Command::StageServiceKey {
+                        op: op_no,
+                        service: ServiceAt { provider: company.clone(), address: target_url },
+                        fingerprint: staged_entry.pair_digest(),
+                        api_key: Some(Redacted::new(NEW_KEY.to_owned())),
+                        move_from: None,
+                    })
+                    .unwrap();
+                assert_eq!(active_engine_services(&world, &link_c), baseline_engine, "engine before crash op={op_no}");
+                let (pre_eps, pre_keys, pre_staged) = raw_disk_state(&world, &credentials);
+                assert_eq!((pre_eps, pre_keys, pre_staged), (baseline_disk.0.clone(), baseline_disk.1.clone(), true));
+                host_c.shutdown(PATIENCE);
+                drop((rtc, host_c));
+
+                let (restarted, link_r, _, _) = start_world_host(&world);
+                let mut rtr = window(&restarted);
+                draw_settled(&mut rtr);
+                edits_gateway(&mut rtr);
+                assert_eq!(value(&rtr, ADDRESS), address(GATEWAY));
+                assert_eq!(active_engine_services(&world, &link_r), baseline_engine, "engine after crash op={op_no}");
+                assert_eq!(raw_disk_state(&world, &credentials), baseline_disk, "raw disk AFTER restart op={op_no}");
+                restarted.shutdown(PATIENCE);
+                drop((rtr, restarted));
+            }
+
+            // RefreshLate + ServiceDeletedMeanwhile on disk and engine.
+            let (host_d, link_d, _, _) = start_world_host(&world);
+            let mut rtd1 = window(&host_d);
+            let mut rtd2 = window(&host_d);
+            draw_settled(&mut rtd1);
+            draw_settled(&mut rtd2);
+
+            let newer_cat = {
+                let mut cat = sample(MODEL_CATALOG);
+                cat["data"].as_array_mut().unwrap().retain(|m| m["id"] == "deepseek-v4-pro");
+                cat.to_string().into_bytes()
+            };
+            host_d.apply_platform_catalog_bytes(&newer_cat).unwrap();
+            settle_host_idle(&host_d);
+            let live_path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::LiveModels));
+            assert_eq!(std::fs::read(&live_path).unwrap(), newer_cat);
+
+            edits_gateway(&mut rtd1);
+            retypes(&mut rtd1, "models/custom-model", "lab-next");
+            fill(&mut rtd1, TYPED_KEY, NEW_KEY);
+            host_d
+                .providers_action(id_of(&rtd2), ProvidersAction::Remove(ProviderId::new("company-llm").unwrap()))
+                .unwrap();
+            settle_host_idle(&host_d);
+            refresh(&mut rtd2);
+            assert!(element(&rtd2, DIALOG).is_none());
+
+            press(&mut rtd1, SAVE);
+            until_says(&mut rtd1, text(Message::ModelsCustomGone));
+            settle_host_idle(&host_d);
+            assert_eq!(value(&rtd1, "models/custom-model"), "lab-next");
+            assert!(active_engine_services(&world, &link_d).is_empty());
+            assert_eq!(raw_disk_state(&world, &credentials), (Vec::new(), Vec::new(), false));
+            host_d.shutdown(PATIENCE);
+            drop((rtd1, rtd2, host_d));
+
+            let (host_end, _, _, _) = start_world_host(&world);
+            let mut rte = window(&host_end);
+            draw_settled(&mut rte);
+            assert_eq!(raw_disk_state(&world, &credentials), (Vec::new(), Vec::new(), false));
+            host_end.shutdown(PATIENCE);
+            drop((rte, host_end));
+            world.nothing_left_this_computer();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

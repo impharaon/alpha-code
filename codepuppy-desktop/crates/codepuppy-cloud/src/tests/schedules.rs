@@ -9,7 +9,7 @@ use super::{Harness, job};
 use crate::DomainError;
 use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
 use crate::limits::CheckedLimits;
-use crate::schedules::ScheduleForm;
+use crate::schedules::{OrphanProgress, OrphanSchedule, ScheduleForm};
 use crate::tools::{CloudRequestPlanner, CloudRoute, HttpMethod, IdempotencyKey, UploadConsentLedger};
 
 fn schedule(id: &str) -> CloudScheduleId {
@@ -337,4 +337,19 @@ fn c3_11_fired_jobs_paginates_oldest_first_with_limit_100_without_duplicates() {
     );
     assert_eq!(fired.len(), 105, "each of the 105 jobs must be returned once without duplicate job_99");
     assert_eq!((fired.first().unwrap().job.as_str(), fired.last().unwrap().job.as_str()), ("job_0", "job_104"));
+}
+
+#[test]
+fn e_2_reconcile_orphan_live_keeps_remaining_without_deleting_when_lookup_fails() {
+    let harness = Harness::new(1);
+    has(&harness, json!([view("sch_1", &key())]));
+    harness.transport.answer(lost());
+    let orphan = OrphanSchedule { automation: weekly(), schedule: Some(schedule("sch_1")), jobs: Vec::new() };
+    let progress = ask(&harness, |jobs, planner, ctx| {
+        jobs.reconcile_orphan_live(&orphan, UtcTimestamp::from_epoch_millis(0), planner, ctx)
+    });
+    assert_eq!(
+        (progress, harness.transport.sent_on(CloudRoute::ScheduleEnd)),
+        (OrphanProgress::Remaining { schedule: Some(schedule("sch_1")), jobs: Vec::new() }, 0)
+    );
 }

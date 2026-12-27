@@ -4,9 +4,9 @@
 
 use codepuppy_automation::{
     AutomationService, CloudJobState, CloudPass, CloudRun, CronDays, EndedRun, GONE, Hindrance, LinkedCloudJob,
-    LocalTime, LocalZone, OpenRun, Plan, Ran, Repeat, RunFailureReason, RunPhase, RunRecord, RunState, RunWaitReason,
-    SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, run_id_for, upcoming,
-    upcoming_in_cloud,
+    LocalTime, LocalZone, OpenRun, PendingTaskWish, Plan, Ran, Repeat, RunFailureReason, RunPhase, RunRecord, RunState,
+    RunWaitReason, SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, run_id_for,
+    upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::models::EngineModelRef;
@@ -323,6 +323,10 @@ impl Shown<'_> {
         String::from(if self.locale == Locale::ZhCn { zh } else { en })
     }
 
+    fn word(&self, message: Message) -> String {
+        I18nCatalog::new(self.locale).text(message).to_owned()
+    }
+
     /// `02:14`: how long a run goes on.
     fn elapsed(&self, since: UtcTimestamp) -> String {
         clock_text(self.now.epoch_millis().saturating_sub(since.epoch_millis()))
@@ -330,12 +334,11 @@ impl Shown<'_> {
 
     /// The dot of an automation in the list and the words under its name.
     fn row_words(&self, task: &TaskSummary) -> (Status, String) {
-        if task.is_removing {
-            return (Status::Running, self.said("正在停止", "Stopping"));
-        }
         match task.standing() {
+            TaskStanding::Wish(PendingTaskWish::Removing) => (Status::Running, self.word(Message::AutomationStopping)),
+            TaskStanding::Wish(_) => (Status::Pending, self.word(Message::AutomationRunUnknown)),
             TaskStanding::Open(run) => (standing(run.state).status, self.goes_on(run)),
-            TaskStanding::Paused => (Status::Idle, self.said("已暂停", "Paused")),
+            TaskStanding::Paused => (Status::Idle, self.word(Message::AutomationPaused)),
             TaskStanding::Failed(at) => match self.view.zone() {
                 Some(zone) => {
                     let LocalTime { month, day, .. } = zone.local(at);
@@ -423,12 +426,13 @@ impl Shown<'_> {
         let (service, id) = (self.view.service()?, &known.id);
         let task = service.task(id)?;
         let page = self.part.page(id);
+        let is_removing = known.open_wish == Some(PendingTaskWish::Removing);
         let state = match known.standing() {
-            _ if known.is_removing => match run_id_for(id, self.now) {
+            TaskStanding::Wish(PendingTaskWish::Removing) => match run_id_for(id, self.now) {
                 Ok(run) => TaskState::Running {
                     run,
                     status: Status::Running,
-                    words: self.said("正在停止", "Stopping"),
+                    words: self.word(Message::AutomationStopping),
                     is_stopping: true,
                 },
                 Err(_) => TaskState::Waiting,
@@ -440,7 +444,7 @@ impl Shown<'_> {
                 is_stopping: run.is_stopping || self.is_being_stopped(&run.run),
             },
             TaskStanding::Paused => TaskState::Paused,
-            TaskStanding::Failed(_) | TaskStanding::Rests(_) => TaskState::Waiting,
+            TaskStanding::Wish(_) | TaskStanding::Failed(_) | TaskStanding::Rests(_) => TaskState::Waiting,
         };
         let succeeded = match (known.counts.ended, known.counts.all()) {
             (0, 0) => None,
@@ -463,18 +467,19 @@ impl Shown<'_> {
                 },
             })
             .collect();
-        if known.is_bringing_home && !rows.iter().any(|item| item.row == feature_automation::Row::Place) {
+        if known.open_wish.is_some_and(PendingTaskWish::moves_place)
+            && !rows.iter().any(|item| item.row == feature_automation::Row::Place)
+        {
             rows.push(RowState { row: feature_automation::Row::Place, status: SaveStatus::Saving, why: None });
         }
         let settings =
             Settings::of(service, id, page, self.instant).with_effective_model(service, id, self.model.as_ref());
         let typed = |typed: Option<&String>, saved: &str| typed.cloned().unwrap_or_else(|| saved.to_owned());
-        let next_run = if known.is_removing {
-            self.said("正在停止", "Stopping")
-        } else if known.is_paused {
-            self.said("已暂停", "Paused")
-        } else {
-            self.next_run(known)
+        let next_run = match known.open_wish {
+            Some(PendingTaskWish::Removing) => self.word(Message::AutomationStopping),
+            _ if known.is_paused => self.word(Message::AutomationPaused),
+            Some(_) => self.word(Message::AutomationRunUnknown),
+            None => self.next_run(known),
         };
         Some(TaskView {
             id: id.clone(),
@@ -483,8 +488,8 @@ impl Shown<'_> {
             state,
             schedule: schedule_label(&task.schedule, self.view.zone(), self.locale),
             enabled: Toggle {
-                is_on: !known.is_removing && task.enabled,
-                is_busy: known.is_removing || self.part.waits_for(&Press::Enable(id.clone())),
+                is_on: !is_removing && task.enabled,
+                is_busy: is_removing || self.part.waits_for(&Press::Enable(id.clone())),
             },
             is_starting: self.part.waits_for(&Press::Run(id.clone())),
             remark: self.elsewhere(id).or_else(|| self.remark(known)),
@@ -564,8 +569,9 @@ impl Shown<'_> {
         for (count, zh, en) in parts.into_iter().filter(|(count, ..)| *count > 0) {
             words.push_str(&self.said(zh, en).replace("{}", &count.to_string()));
         }
+        let is_removing = task.open_wish == Some(PendingTaskWish::Removing);
         RunsView {
-            rows: runs.into_iter().take(listed).map(|run| self.run_view(run, task.is_removing)).collect(),
+            rows: runs.into_iter().take(listed).map(|run| self.run_view(run, is_removing)).collect(),
             counts: (counts.all() > 0).then_some(words),
             is_cut,
         }

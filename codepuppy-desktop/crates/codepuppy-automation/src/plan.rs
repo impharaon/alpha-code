@@ -524,6 +524,15 @@ impl PendingScheduleQuestion {
     }
 }
 
+/// Engine schedule questions in `open` that no window in `waited` still awaits and are not yet in `ending`.
+pub fn abandoned_questions(
+    open: &[StagedPromptRef],
+    waited: &[StagedPromptRef],
+    ending: &[StagedPromptRef],
+) -> Vec<StagedPromptRef> {
+    open.iter().filter(|s| !waited.contains(s) && !ending.contains(s)).cloned().collect()
+}
+
 /// How long one run may take, in minutes: what is on offer, with `chosen`.
 pub fn limits(chosen: u16) -> Vec<u16> {
     with(&LIMITS, chosen)
@@ -779,5 +788,18 @@ mod tests {
         for minutes in [15, 60, 720] {
             assert!(ScheduleSpec::cron(&every(minutes).unwrap()).is_ok());
         }
+    }
+
+    #[test]
+    fn abandoned_questions_excludes_waited_and_already_ending() {
+        use codepuppy_contracts::entities::{AutomationRunId, MessageId, SessionId};
+
+        let staged = |n: u8| StagedPromptRef {
+            run_id: AutomationRunId::new(format!("run_q{n}")).unwrap(),
+            session_id: SessionId::new(format!("ses_q{n}")).unwrap(),
+            message_id: MessageId::new(format!("msg_q{n}")).unwrap(),
+        };
+        let (q1, q2, q3) = (staged(1), staged(2), staged(3));
+        assert_eq!(abandoned_questions(&[q1.clone(), q2.clone(), q3.clone()], &[q1], &[q2]), vec![q3]);
     }
 }

@@ -63,9 +63,10 @@ pub use links::{LinkTarget, link_target};
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
     MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES,
-    MemoryCommitError, MemoryContextKey, MemoryDocument, MemoryEditOutcome, MemoryEntry, MemoryEntryId, MemoryError,
-    MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
-    encode_memory, memory_context_limit, memory_revision,
+    MemoryBatchRecord, MemoryCommitError, MemoryContextKey, MemoryDocument, MemoryDoneRecord, MemoryEditOutcome,
+    MemoryEntry, MemoryEntryId, MemoryError, MemoryInjection, MemoryJobRecord, MemoryPorts, MemoryProjection,
+    MemoryRefreshKind, MemoryRequest, MemoryScope, MemoryService, MemorySyncRecord, MemoryWorkerState,
+    SettledMemoryItem, build_injection, decode_memory, encode_memory, memory_context_limit, memory_revision,
 };
 pub use produced::{FinishedFile, ToolWrite, WriteKind};
 pub use projects::{OpenedProjects, ProjectChange};

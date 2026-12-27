@@ -486,6 +486,22 @@ impl CloudJobService {
         Ok(all)
     }
 
+    /// Queries `schedules` and `fired_jobs(since)` and reconciles `orphan`; if either lookup fails,
+    /// returns [`OrphanProgress::Remaining`] without deleting the schedule ("a failed question is not none").
+    pub fn reconcile_orphan_live(
+        &self,
+        orphan: &OrphanSchedule,
+        since: UtcTimestamp,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> OrphanProgress {
+        let rem = || OrphanProgress::Remaining { schedule: orphan.schedule.clone(), jobs: orphan.jobs.clone() };
+        let (Ok(kept), Ok(fired)) = (self.schedules(planner, ctx), self.fired_jobs(since, planner, ctx)) else {
+            return rem();
+        };
+        self.reconcile_orphan(orphan, &kept, &fired, planner, ctx)
+    }
+
     /// Reconciles one orphan cloud schedule owned by this machine in strict teardown order:
     /// gather all its jobs, stop each active one, verify each has reached a terminal state, and only
     /// then delete the schedule. A refused or unconfirmed stop keeps the entry and its job list.

@@ -251,3 +251,285 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     service.delete_task(&id, &harness.ctx()).unwrap();
     assert_eq!(service.cloud_run(&done.job), None);
 }
+
+#[test]
+fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and_queries_runs() {
+    use crate::runner::{
+        BeginCloudWish, CloudCreateReply, CloudWish, CloudWishAnswer, CreatedOrphan, OpenCloudWishAction, TaskOptions,
+    };
+
+    let harness = Harness::at(START);
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let id = automation("auto_make");
+    let task = AutomationTask {
+        id: id.clone(),
+        name: String::from("每日早报"),
+        prompt: String::from("总结"),
+        enabled: true,
+        schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+        catch_up: CatchUpPolicy::default(),
+        anchor: at(START),
+        next_due: None,
+    };
+    let wish = CloudWish::Make { task: Box::new(task), project: None, options: TaskOptions::default() };
+
+    // 1. begin_cloud_wish persists PendingCloudSchedule BEFORE POST leaves; Unclear keeps it, CertainlyNotMade clears it.
+    let BeginCloudWish::Open(open) =
+        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+    else {
+        panic!("expected Open");
+    };
+    assert_eq!(AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules().len(), 1);
+    let OpenCloudWishAction::CreateSchedule { on, purpose, .. } = open.action else {
+        panic!("expected CreateSchedule")
+    };
+    assert!(on);
+
+    let (res, orphan) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose: purpose.clone(),
+            reply: CloudCreateReply::Unclear,
+        },
+        true,
+        &harness.ctx(),
+    );
+    assert!(res.is_ok() && orphan.is_none());
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules().len(),
+        1,
+        "Unclear reply keeps pending entry on disk"
+    );
+
+    let (res, _) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose: purpose.clone(),
+            reply: CloudCreateReply::CertainlyNotMade,
+        },
+        true,
+        &harness.ctx(),
+    );
+    assert!(res.is_ok());
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules(),
+        &[],
+        "definite refusal clears pending entry on disk"
+    );
+
+    // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
+    service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap();
+    let (res, orphan) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose: purpose.clone(),
+            reply: CloudCreateReply::Made(Box::new(place("sch_9"))),
+        },
+        false,
+        &harness.ctx(),
+    );
+    assert!(res.unwrap().stale_epoch && orphan.is_none() && service.task(&id).is_none());
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules()[0].schedule,
+        Some(CloudScheduleId::new("sch_9").unwrap())
+    );
+
+    // 3. Made arriving under current epoch when storage fails returns CreatedOrphan for immediate teardown.
+    harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    let (res, orphan) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose,
+            reply: CloudCreateReply::Made(Box::new(place("sch_10"))),
+        },
+        true,
+        &harness.ctx(),
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        orphan,
+        Some(CreatedOrphan {
+            account: account("acct_a"),
+            automation: id,
+            schedule: CloudScheduleId::new("sch_10").unwrap(),
+        })
+    );
+
+    // 4. CloudRun::with_queried_state maps 404 -> Failed, transient -> kept, terminal -> never regresses.
+    let active = run("job_q", START, CloudJobState::Running);
+    assert_eq!(active.clone().with_queried_state(Err(false)).state, CloudJobState::Running);
+    assert_eq!(active.with_queried_state(Err(true)).state, CloudJobState::Failed);
+    let ended = run("job_done", START, CloudJobState::Completed);
+    assert_eq!(ended.with_queried_state(Ok(CloudJobState::Running)).state, CloudJobState::Completed);
+}
+
+#[test]
+fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
+    use crate::runner::{BeginCloudWish, CloudTaskWish, CloudWish, CloudWishAnswer, OpenCloudWishAction};
+
+    let harness = Harness::at(START);
+    let acct = account("acct_a");
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let rem_id = automation("auto_rem");
+    let home_id = automation("auto_home");
+    let keep_id = automation("auto_keep");
+    for (id, sch) in [(&rem_id, "sch_rem"), (&home_id, "sch_home"), (&keep_id, "sch_keep")] {
+        let mut task = AutomationTask {
+            id: id.clone(),
+            name: id.as_str().to_owned(),
+            prompt: String::from("p"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::default(),
+            anchor: at(START),
+            next_due: None,
+        };
+        task.next_due = None;
+        service.add_in_cloud(task, None, crate::TaskOptions::default(), place(sch), &harness.ctx()).unwrap();
+    }
+    let active_job = CloudJobId::new("job_stopping").unwrap();
+    service
+        .record_cloud_runs(
+            vec![CloudRun {
+                automation: rem_id.clone(),
+                state: CloudJobState::Cancelling,
+                ..run("job_stopping", START, CloudJobState::Cancelling)
+            }],
+            &harness.ctx(),
+        )
+        .unwrap();
+    service.begin_remove_wish(&rem_id, owner(), Some(&acct), &harness.ctx()).unwrap();
+    service.begin_bring_home_wish(&home_id, owner(), Some(&acct), &harness.ctx()).unwrap();
+
+    // PauseAll must exclude tasks with open Remove/BringHome wishes from `turns`, and settling PauseAll
+    // (or updating a place via `move_task`) must never wipe an open wish on that schedule.
+    let BeginCloudWish::Open(open) =
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap()
+    else {
+        panic!("expected Open PauseAll");
+    };
+    let OpenCloudWishAction::PauseAll { turns, .. } = open.action else { panic!("expected PauseAll") };
+    let turned_ids: Vec<_> = turns.iter().map(|t| t.id.clone()).collect();
+    let (res, _) = service.settle_cloud_wish(
+        CloudWishAnswer::PauseAll {
+            paused: true,
+            places: vec![
+                (rem_id.clone(), CloudPlace { enabled: false, ..place("sch_rem") }),
+                (home_id.clone(), CloudPlace { enabled: false, ..place("sch_home") }),
+                (keep_id.clone(), CloudPlace { enabled: false, ..place("sch_keep") }),
+            ],
+            settled: Some((true, true)),
+            elsewhere: None,
+        },
+        true,
+        &harness.ctx(),
+    );
+    res.unwrap();
+
+    assert_eq!(
+        (
+            turned_ids,
+            service.cloud_place(&rem_id).and_then(|p| p.wish.clone()),
+            service.cloud_place(&home_id).and_then(|p| p.wish.clone()),
+        ),
+        (vec![keep_id], Some(CloudTaskWish::Remove { jobs: vec![active_job] }), Some(CloudTaskWish::BringHome),)
+    );
+}
+
+#[test]
+fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_missed_policy_on_refusal() {
+    use crate::runner::{CloudCreateReply, CloudWish, CloudWishAnswer, CreatedSchedulePurpose};
+
+    // 2026-12-28 08:59:55 UTC+8 -> due at 09:00:00 UTC+8 (+5_000 ms).
+    const T_0859_55: i64 = 1_798_419_595_000;
+    let harness = Harness::at(T_0859_55);
+    let acct = account("acct_a");
+    harness.engine.set_account(Some(acct.clone()));
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let moved_id = automation("auto_moved");
+    let skip_refused_id = automation("auto_skip_refused");
+    let catch_refused_id = automation("auto_catch_refused");
+    for (id, policy) in [
+        (&moved_id, CatchUpPolicy::RunOnceOnWake),
+        (&skip_refused_id, CatchUpPolicy::SkipMissed),
+        (&catch_refused_id, CatchUpPolicy::RunOnceOnWake),
+    ] {
+        service
+            .upsert_task(
+                AutomationTask {
+                    id: id.clone(),
+                    name: id.as_str().to_owned(),
+                    prompt: String::from("daily"),
+                    enabled: true,
+                    schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                    catch_up: policy,
+                    anchor: at(T_0859_55),
+                    next_due: None,
+                },
+                &harness.ctx(),
+            )
+            .unwrap();
+    }
+
+    // Begin moving all three to the cloud at 08:59:55 (before 09:00:00).
+    for id in [&moved_id, &skip_refused_id, &catch_refused_id] {
+        service
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .unwrap();
+    }
+
+    // Reload from disk (proving restart persistence) and advance to 09:03:00 (past 09:00 + 2-min grace)
+    // while all three move wishes are still open/unknown: this machine must start NOTHING!
+    let mut reloaded = AutomationService::load(&harness.storage).unwrap();
+    harness.clock.advance_millis(185_000);
+    let due_while_moving = reloaded.due_at_for(&harness.clock, &harness.zone, Some(&acct));
+    let tick_while_moving = reloaded.tick(&harness.ctx()).unwrap();
+    assert_eq!(
+        (due_while_moving, tick_while_moving.started.len(), harness.engine.execution_count()),
+        (DueWork::Nothing, 0, 0)
+    );
+
+    // `moved_id` succeeds in cloud -> attached in cloud, 0 local runs.
+    let (res, _) = reloaded.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: acct.clone(),
+            id: moved_id.clone(),
+            purpose: CreatedSchedulePurpose::MoveToCloud,
+            reply: CloudCreateReply::Made(Box::new(place("sch_moved"))),
+        },
+        true,
+        &harness.ctx(),
+    );
+    res.unwrap();
+
+    // `skip_refused_id` and `catch_refused_id` are definitely refused -> local execution resumes and
+    // applies each plan's missed-time CatchUpPolicy (`SkipMissed` skips 09:00; `RunOnceOnWake` catches up once).
+    for id in [&skip_refused_id, &catch_refused_id] {
+        let (res, _) = reloaded.settle_cloud_wish(
+            CloudWishAnswer::Created {
+                account: acct.clone(),
+                id: id.clone(),
+                purpose: CreatedSchedulePurpose::MoveToCloud,
+                reply: CloudCreateReply::CertainlyNotMade,
+            },
+            true,
+            &harness.ctx(),
+        );
+        res.unwrap();
+    }
+    let after_refusal = reloaded.tick(&harness.ctx()).unwrap();
+    assert_eq!(
+        (
+            after_refusal.skipped_missed,
+            reloaded.history(&moved_id).len(),
+            reloaded.history(&skip_refused_id).len(),
+            reloaded.history(&catch_refused_id).len(),
+            reloaded.history(&catch_refused_id).first().map(|r| r.catch_up),
+        ),
+        (1, 0, 0, 1, Some(true))
+    );
+}

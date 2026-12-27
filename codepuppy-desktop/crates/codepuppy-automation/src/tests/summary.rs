@@ -335,3 +335,64 @@ fn open_cloud_wishes_decide_what_the_summary_offers_once() {
     assert_eq!((summary.is_paused, summary.is_pausing), (false, true));
     assert!(!summary.tasks[0].is_paused && !summary.tasks[2].is_paused && !summary.tasks[3].is_paused);
 }
+
+#[test]
+fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_unkept_next_time() {
+    use crate::PendingTaskWish;
+    use crate::runner::PendingCloudSchedule;
+
+    let mut home = in_cloud("home");
+    home.cloud.as_mut().unwrap().wish = Some(crate::CloudTaskWish::BringHome);
+    let mut removing = in_cloud("removing");
+    removing.cloud.as_mut().unwrap().wish =
+        Some(crate::CloudTaskWish::Remove { jobs: vec![CloudJobId::new("job_1").unwrap()] });
+    let moving = task("moving");
+    let plain = task("plain");
+    let acct = AccountId::new("acct_a").unwrap();
+
+    // Moving, bringing home, and removing while unpaused: one `open_wish` reading, `next_run` is None for every open wish.
+    let harness = Harness::at(START);
+    let doc = AutomationsDocument {
+        tasks: vec![moving.clone(), home.clone(), removing.clone(), plain.clone()],
+        pending_cloud_schedules: vec![PendingCloudSchedule {
+            account: acct.clone(),
+            automation: automation("moving"),
+            schedule: None,
+            jobs: Vec::new(),
+            moving_to_cloud: true,
+        }],
+        ..AutomationsDocument::default()
+    };
+    harness.storage.put(&serde_json::to_vec(&doc).unwrap());
+    let summary = AutomationService::load(&harness.storage).unwrap().summary();
+    let wishes: Vec<_> = summary.tasks.iter().map(|t| (t.open_wish, t.next_run(at(START)))).collect();
+    assert_eq!(
+        wishes,
+        vec![
+            (Some(PendingTaskWish::MovingToCloud), None),
+            (Some(PendingTaskWish::BringingHome), None),
+            (Some(PendingTaskWish::Removing), None),
+            (None, Some(at(START + 60 * MINUTE))),
+        ]
+    );
+    assert_eq!(summary.tasks[0].standing(), TaskStanding::Wish(PendingTaskWish::MovingToCloud));
+    assert_eq!(summary.tasks[1].standing(), TaskStanding::Wish(PendingTaskWish::BringingHome));
+    assert_eq!(summary.tasks[2].standing(), TaskStanding::Wish(PendingTaskWish::Removing));
+
+    // Open pause-all (`Some(true)`) and resume-all (`Some(false)`) also hide any unkept next time.
+    let doc_pausing = AutomationsDocument { pause_wish: Some(true), tasks: vec![plain.clone()], ..doc.clone() };
+    harness.storage.put(&serde_json::to_vec(&doc_pausing).unwrap());
+    let s_pausing = AutomationService::load(&harness.storage).unwrap().summary();
+    assert_eq!(
+        (s_pausing.tasks[0].open_wish, s_pausing.tasks[0].next_run(at(START))),
+        (Some(PendingTaskWish::Pausing), None)
+    );
+
+    let doc_resuming = AutomationsDocument { paused: true, pause_wish: Some(false), tasks: vec![plain], ..doc };
+    harness.storage.put(&serde_json::to_vec(&doc_resuming).unwrap());
+    let s_resuming = AutomationService::load(&harness.storage).unwrap().summary();
+    assert_eq!(
+        (s_resuming.tasks[0].open_wish, s_resuming.tasks[0].standing(), s_resuming.tasks[0].next_run(at(START))),
+        (Some(PendingTaskWish::Resuming), TaskStanding::Wish(PendingTaskWish::Resuming), None)
+    );
+}

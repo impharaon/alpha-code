@@ -7,8 +7,12 @@
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
+#[path = "../support/processes.rs"]
+mod processes;
 #[path = "../support/production.rs"]
 mod production;
 #[path = "../support/rail.rs"]
@@ -20,9 +24,12 @@ mod wave2;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
@@ -38,6 +45,7 @@ use serde_json::{Value, json};
 
 use crate::entrypoints::*;
 use crate::packages::repo;
+use crate::processes::Started;
 use crate::support::*;
 
 /// Has the operating system hand over the link to the chat `session` of the open folder.
@@ -287,6 +295,59 @@ fn a_folder_is_chosen_in_the_dialog_of_the_system_and_gone_back_to_from_the_list
     assert_eq!(dialog(&mut rt), (FileDialogKind::Folder, None, None), "it opens all the same");
     answer(&mut rt, None);
     fs::remove_dir_all(default.parent().unwrap()).unwrap();
+}
+
+/// A folder is the same one whatever it is called, here by way of a link to the user's home. The default one is made
+/// when they type it below `~`, and one that the start named stays closed. Only a process of its own can have another
+/// home, so the test starts itself again.
+#[test]
+fn a_folder_is_the_same_one_whatever_it_is_called() {
+    const INNER: &str = "CODEPUPPY_FILES_LINKED_HOME";
+    if std::env::var_os(INNER).is_none() {
+        let place = TempRoot::new("files-called", BuildChannel::Dev);
+        let [real, link, said] = ["real", "link", "said.txt"].map(|name| place.path.join(name));
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut inner = Command::new(std::env::current_exe().unwrap());
+        inner.args(["--exact", "a_folder_is_the_same_one_whatever_it_is_called", "--nocapture"]).env(INNER, "1");
+        let output = fs::File::create(&said).unwrap();
+        home::live_in(&mut inner, &link).stdout(output.try_clone().unwrap()).stderr(output);
+        let ended = Started(inner.spawn().unwrap()).ended(PATIENCE * 4, || {});
+        let said = fs::read_to_string(&said).unwrap();
+        assert!(ended.is_some_and(|ended| ended.success()) && said.contains("1 passed"), "{ended:?}\n{said}");
+        return;
+    }
+    let world = World::new("files-called");
+    let home = codepuppy_platform::user_home().unwrap();
+    let [default, project] = ["code-puppy", "project"].map(|name| fs::canonicalize(&home).unwrap().join(name));
+    fs::create_dir(&project).unwrap();
+    let start = |named: Option<&str>| {
+        let mut composed = world.compose();
+        composed.environment.user_files = UserFiles { system: None, default_folder: Some(home.join("code-puppy")) };
+        let named = named.map(|name| CanonicalDirectory::new(home.join(name).to_str().unwrap()).unwrap());
+        composed.desktop_host(world.config(named))
+    };
+    let window = |host: &DesktopHost| {
+        opened(host.open_window(Surface::Workspace).headless((1280.0, 2400.0), Env::new(false, 2.0)))
+    };
+
+    // Something else has the place of the default one, until the user puts it away.
+    fs::write(&default, "a file").unwrap();
+    let mut rt = window(&start(None));
+    until(&mut rt, "the refusal", |rt| error(rt) == refused(Message::WorkspaceDefaultFolderFailed));
+    fs::remove_file(&default).unwrap();
+    fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, "~/code-puppy");
+    press(&mut rt, "workspace/open-folder");
+    until(&mut rt, "the default folder", |rt| directory(rt).as_ref() == Some(&default));
+    assert!(default.is_dir());
+    drop(rt);
+
+    let host = start(Some("project"));
+    let mut rt = window(&host);
+    until(&mut rt, "the project", |rt| directory(rt).as_ref() == Some(&project));
+    host.workspace_action(id_of(&rt), WorkspaceAction::CloseWorkspace).unwrap();
+    let mut beside = window(&host);
+    until(&mut beside, "the default folder", |rt| directory(rt).as_ref() == Some(&default));
 }
 
 /// The file of the preview goes to the application that is meant, shows in its folder and is copied where

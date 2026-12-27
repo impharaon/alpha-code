@@ -512,7 +512,12 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             Command::Attach { owner, endpoint, directory, window } => {
                 let request = DirectoryRequest { owner, endpoint, raw: directory };
                 let location = resolve_location(&self.ports, &request, self.options).map_err(DomainError::Identity)?;
-                (Some(self.registry().attach(location, window)?), Released::default())
+                let attached = self.registry().attach(location, window)?;
+                // From now on the folder of the start is the one that its name led to.
+                if let Some((first, _)) = self.first().now.as_mut().filter(|(first, _)| first.as_str() == request.raw) {
+                    first.clone_from(&attached.directory);
+                }
+                (Some(attached), Released::default())
             }
             Command::SwitchActive { workspace, window } => (None, self.registry().switch_active(&workspace, window)?),
             Command::Detach { workspace, window } => {
@@ -1875,6 +1880,12 @@ mod tests {
         let named = start(Some(folder("/named")));
         assert_eq!(named.first_folder(), Some((folder("/named"), true)));
         assert!(!named.start_restoring(), "nobody asked for the one of the last run");
+        // Named through a link it is the folder that the link leads to.
+        let named = start(Some(folder("/link")));
+        attach(&named, "/link", 1);
+        assert_eq!(named.first_folder(), Some((folder("/repo"), true)));
+        named.folder_closed(&folder("/repo"));
+        assert_eq!((named.first_folder(), named.take_unstored_folder()), (None, Some(None)));
 
         let service = start(None);
         assert!(service.start_restoring());

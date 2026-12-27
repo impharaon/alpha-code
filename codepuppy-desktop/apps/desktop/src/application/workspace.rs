@@ -839,16 +839,17 @@ impl HostCore {
                 self.open_waiting(window);
             } else {
                 let found = self.attach(&default, window, false);
-                self.begun(window, &default, found);
+                self.begun(window, found);
             }
         }
     }
 
-    /// The folder `asked` a window begins in was looked up.
-    fn begun(&mut self, window: WindowId, asked: &CanonicalDirectory, found: FolderFound) {
+    /// The folder a window begins in was looked up.
+    fn begun(&mut self, window: WindowId, found: FolderFound) {
+        let is_default = self.windows.get(&window).is_some_and(|state| state.parts.workspace().was_begun);
         match found {
             Ok((workspace, directory)) => self.take_folder(window, workspace, directory),
-            Err(error) if self.workspace.folders.default_folder() == Some(asked) => self.windows.tell(window, error),
+            Err(error) if is_default => self.windows.tell(window, error),
             // The one the start named is not there: the window begins like one nobody named a folder for.
             Err(_) => {}
         }
@@ -972,7 +973,7 @@ impl HostCore {
         let asked = state.opening.pop_front();
         self.workspace.sync_roots();
         match (asked, found) {
-            (Some(Opening::Folder { directory: asked, .. }), found) => self.begun(window, &asked, found),
+            (Some(Opening::Folder { .. }), found) => self.begun(window, found),
             (Some(Opening::Link { route, .. }), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
             }

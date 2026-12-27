@@ -5470,13 +5470,20 @@ mod tests {
                 press_only(&mut rt, &update);
             }
             until(&mut rt, "it is not asked for", |_| desk.web.times(&next.address()) > fetched);
+            let removed = {
+                let host = host(&rt);
+                let core = host.core.borrow();
+                let name = customization_binding::package_name(&core.extensions.view, &key.id, core.kernel.locale);
+                Said::done(Message::CustomizationRemoved, name)
+            };
             let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
             host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item)).unwrap();
             until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
             desk.web.stall(None);
             settle(&mut rt);
             assert_eq!(error(&rt), None, "the user removed it: nothing failed");
-            assert_eq!(notice(&rt).as_deref(), Some("已移除『音视频理解』"), "nor was it updated");
+            let said = host(&rt).core.borrow().windows.get(&rt.state.window()).unwrap().parts.extensions().notice();
+            assert_eq!(said, Some(removed), "nor was it updated");
             assert_eq!((state(&rt, &key), generation(&desk, &key)), (None, None), "by chat: {by_chat}");
             assert!(!desk.tree(&next.definition).exists(), "nor are its files left");
             if let Some(asking) = asking {

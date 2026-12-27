@@ -99,7 +99,11 @@ impl CloudPlace {
     /// The same schedule as it is known now, after it was known as `before`.
     fn after(self, before: Option<&Self>, now: UtcTimestamp) -> Self {
         let same = before.filter(|before| before.schedule == self.schedule);
-        Self { was_due: self.was_due || same.is_some_and(|before| before.was_due_by(now)), ..self }
+        Self {
+            was_due: self.was_due || same.is_some_and(|before| before.was_due_by(now)),
+            wish: self.wish.or_else(|| before.and_then(|before| before.wish.clone())),
+            ..self
+        }
     }
 
     /// Whether the cloud does not have it any more, as its own account heard.
@@ -340,6 +344,7 @@ impl CloudLedgerRecord {
     ) -> Vec<(AutomationId, CloudScheduleId, bool)> {
         self.tasks
             .iter()
+            .filter(|(_, task)| task.wish.is_none())
             .filter_map(|(sid, task)| {
                 let (_, cur_enabled, is_stopped) = kept.iter().find(|(id, _, _)| id == sid)?;
                 if *is_stopped {
@@ -509,12 +514,37 @@ pub struct CreatedOrphan {
 /// What the cloud answered for an [`OpenCloudWish`], ready for the ledger to settle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudWishAnswer {
-    Created { account: AccountId, id: AutomationId, purpose: CreatedSchedulePurpose, reply: CloudCreateReply },
-    Changed { id: AutomationId, edit: Box<TaskEdit>, place: Box<CloudPlace> },
-    Turned { id: AutomationId, enabled: bool, place: Box<CloudPlace> },
-    PauseAll { paused: bool, places: Vec<(AutomationId, CloudPlace)>, succeeded: bool, elsewhere: Option<String> },
-    Remove { id: AutomationId, remaining: OrphanRemaining, runs: Vec<CloudRun> },
-    BringHome { id: AutomationId, runs: Vec<CloudRun> },
+    Created {
+        account: AccountId,
+        id: AutomationId,
+        purpose: CreatedSchedulePurpose,
+        reply: CloudCreateReply,
+    },
+    Changed {
+        id: AutomationId,
+        edit: Box<TaskEdit>,
+        place: Box<CloudPlace>,
+    },
+    Turned {
+        id: AutomationId,
+        enabled: bool,
+        place: Box<CloudPlace>,
+    },
+    PauseAll {
+        paused: bool,
+        places: Vec<(AutomationId, CloudPlace)>,
+        settled: Option<(bool, bool)>,
+        elsewhere: Option<String>,
+    },
+    Remove {
+        id: AutomationId,
+        remaining: OrphanRemaining,
+        runs: Vec<CloudRun>,
+    },
+    BringHome {
+        id: AutomationId,
+        runs: Vec<CloudRun>,
+    },
 }
 
 impl CloudWishAnswer {
@@ -739,8 +769,8 @@ impl AutomationService {
         let (mut turns, mut stays) = (Vec::new(), None);
         for (id, place) in self.in_the_cloud() {
             let on = !paused && self.task(id).is_some_and(|task| task.enabled);
-            // One the cloud stopped by itself stays untouched.
-            if place.enabled == on || place.stopped_by.is_some() {
+            // One the cloud stopped by itself, or that already carries an open Remove/BringHome wish, stays untouched.
+            if place.enabled == on || place.stopped_by.is_some() || place.wish.is_some() {
                 continue;
             }
             if place.is_of(asker) {
@@ -1166,7 +1196,7 @@ impl AutomationService {
                     None,
                 )
             }
-            CloudWishAnswer::PauseAll { paused, places, succeeded, elsewhere } => {
+            CloudWishAnswer::PauseAll { paused, places, settled, elsewhere } => {
                 if !is_current {
                     return (
                         self.finish_pause_wish(paused, false, ctx)
@@ -1179,13 +1209,16 @@ impl AutomationService {
                         return (Err(err), None);
                     }
                 }
-                (
-                    self.finish_pause_wish(paused, succeeded, ctx).map(|()| SettledCloudWish {
-                        elsewhere: succeeded.then_some(elsewhere).flatten(),
-                        ..SettledCloudWish::default()
-                    }),
-                    None,
-                )
+                match settled {
+                    Some((want, succeeded)) => (
+                        self.finish_pause_wish(want, succeeded, ctx).map(|()| SettledCloudWish {
+                            elsewhere: succeeded.then_some(elsewhere).flatten(),
+                            ..SettledCloudWish::default()
+                        }),
+                        None,
+                    ),
+                    None => (Ok(SettledCloudWish::default()), None),
+                }
             }
             CloudWishAnswer::Remove { id, remaining, runs } => {
                 if !is_current {
@@ -1422,8 +1455,7 @@ impl AutomationService {
             let now = kept.iter().find(|kept| kept.schedule == place.schedule).cloned();
             let gone =
                 || CloudPlace { enabled: false, next_due: None, stopped_by: Some(GONE.to_owned()), ..place.clone() };
-            let mut now = now.unwrap_or_else(gone).after(Some(&*place), time);
-            now.wish = place.wish.clone();
+            let now = now.unwrap_or_else(gone).after(Some(&*place), time);
             changed |= now != *place;
             *place = now;
         }

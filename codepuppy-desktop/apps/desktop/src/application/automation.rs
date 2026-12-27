@@ -6162,4 +6162,36 @@ mod tests {
         );
         host.shutdown(PATIENCE);
     }
+
+    #[test]
+    fn d_1_ambiguous_pause_all_keeps_pause_wish_so_waiting_runs_do_not_start() {
+        let world = World::new("d1-pause-unknown-keeps-wish").with_hourly();
+        let y_id = AutomationId::new("auto_y").unwrap();
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        host.upsert_automation(AutomationTask { id: y_id.clone(), name: String::from("排队项"), ..world.hourly() })
+            .unwrap();
+        seed_cloud_task(&host, &cloud_id, "sch_1", "acct_a", true);
+
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "X running", runs_now);
+        let x_run = only_run(&host);
+        host.automation_action(window, AutomationAction::RunNow(y_id)).unwrap();
+        drive(&host, "Y queued", |host| runs(host).len() == 2);
+
+        world.cloud.schedule_change_ambiguous.store(true, Ordering::SeqCst);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        rest(&host);
+
+        world.inbox().finish(&x_run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        assert_eq!((loaded.pause_wish(), world.inbox().counts().0), (Some(true), 1));
+        host.shutdown(PATIENCE);
+    }
 }

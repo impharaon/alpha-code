@@ -217,7 +217,11 @@ fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAn
             let (stand, turned) =
                 desk.run(|j, p, c| Ok(j.turn_schedules(&pairs, p, c))).unwrap_or_else(|e| (Vec::new(), Err(e)));
             let places = stand.into_iter().map(|(id, kept)| (id, place_of(&kept, &owner))).collect();
-            Ok((CloudWishAnswer::PauseAll { paused, places, succeeded: turned.is_ok(), elsewhere }, turned.err()))
+            let settled = CloudLedgerRecord::classify_pause_outcome(
+                paused,
+                turned.as_ref().copied().map_err(|e| matches!(e, CloudError::Refused(_))),
+            );
+            Ok((CloudWishAnswer::PauseAll { paused, places, settled, elsewhere }, turned.err()))
         }
         OpenCloudWishAction::Remove(snap) => {
             let (kept, fired) =

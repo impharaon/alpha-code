@@ -356,6 +356,79 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 }
 
 #[test]
+fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
+    use crate::runner::{BeginCloudWish, CloudTaskWish, CloudWish, CloudWishAnswer, OpenCloudWishAction};
+
+    let harness = Harness::at(START);
+    let acct = account("acct_a");
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let rem_id = automation("auto_rem");
+    let home_id = automation("auto_home");
+    let keep_id = automation("auto_keep");
+    for (id, sch) in [(&rem_id, "sch_rem"), (&home_id, "sch_home"), (&keep_id, "sch_keep")] {
+        let mut task = AutomationTask {
+            id: id.clone(),
+            name: id.as_str().to_owned(),
+            prompt: String::from("p"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::default(),
+            anchor: at(START),
+            next_due: None,
+        };
+        task.next_due = None;
+        service.add_in_cloud(task, None, crate::TaskOptions::default(), place(sch), &harness.ctx()).unwrap();
+    }
+    let active_job = CloudJobId::new("job_stopping").unwrap();
+    service
+        .record_cloud_runs(
+            vec![CloudRun {
+                automation: rem_id.clone(),
+                state: CloudJobState::Cancelling,
+                ..run("job_stopping", START, CloudJobState::Cancelling)
+            }],
+            &harness.ctx(),
+        )
+        .unwrap();
+    service.begin_remove_wish(&rem_id, owner(), Some(&acct), &harness.ctx()).unwrap();
+    service.begin_bring_home_wish(&home_id, owner(), Some(&acct), &harness.ctx()).unwrap();
+
+    // PauseAll must exclude tasks with open Remove/BringHome wishes from `turns`, and settling PauseAll
+    // (or updating a place via `move_task`) must never wipe an open wish on that schedule.
+    let BeginCloudWish::Open(open) =
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap()
+    else {
+        panic!("expected Open PauseAll");
+    };
+    let OpenCloudWishAction::PauseAll { turns, .. } = open.action else { panic!("expected PauseAll") };
+    let turned_ids: Vec<_> = turns.iter().map(|t| t.id.clone()).collect();
+    let (res, _) = service.settle_cloud_wish(
+        CloudWishAnswer::PauseAll {
+            paused: true,
+            places: vec![
+                (rem_id.clone(), CloudPlace { enabled: false, ..place("sch_rem") }),
+                (home_id.clone(), CloudPlace { enabled: false, ..place("sch_home") }),
+                (keep_id.clone(), CloudPlace { enabled: false, ..place("sch_keep") }),
+            ],
+            settled: Some((true, true)),
+            elsewhere: None,
+        },
+        true,
+        &harness.ctx(),
+    );
+    res.unwrap();
+
+    assert_eq!(
+        (
+            turned_ids,
+            service.cloud_place(&rem_id).and_then(|p| p.wish.clone()),
+            service.cloud_place(&home_id).and_then(|p| p.wish.clone()),
+        ),
+        (vec![keep_id], Some(CloudTaskWish::Remove { jobs: vec![active_job] }), Some(CloudTaskWish::BringHome),)
+    );
+}
+
+#[test]
 fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_missed_policy_on_refusal() {
     use crate::runner::{CloudCreateReply, CloudWish, CloudWishAnswer, CreatedSchedulePurpose};
 

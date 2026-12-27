@@ -571,6 +571,91 @@ fn what_nobody_knows_of_is_asked_for_before_it_is_said_again() {
     assert_eq!(sessions.snapshot().submissions.len(), 0);
 }
 
+/// Another engine is to get the first message while a later one that was made of it is a draft again. The user removes
+/// the first: that is no word about what is in the composer, which stays as it is until the first arrives after all.
+#[test]
+fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() {
+    let chat = key(1, Some("ses_1"));
+    let engine = EngineGeneration::new(1);
+    let next_run = |sessions: &SessionService| {
+        let mut sessions = sessions.clone();
+        sessions.keep_drafts();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        next
+    };
+    let (mut sessions, _, ids, first) = unclear(true);
+    let later = press(&mut sessions, &chat, &ids);
+    let id = later.submission().message_id.clone();
+    sessions.begin_prompt_submission(later);
+    let step = crate::outgoing::LeavingStep::Withdraw;
+    sessions.snapshot.outgoing.get_mut(&first).unwrap().place = crate::OutgoingPlace::Leaving { engine, step };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    sessions.settle_prompt_submission(&id, refused).unwrap();
+    let there = |sessions: &SessionService| (shown(sessions, &chat), files(sessions, &chat));
+    let mut seen = vec![there(&sessions)];
+    let item = InboxItemId::new(first.as_str()).unwrap();
+    assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None));
+    seen.extend([there(&sessions), there(&next_run(&sessions))]);
+    let mut arrived = sessions.clone();
+    sessions.finish_outgoing_drop(&first);
+    seen.extend([there(&sessions), there(&next_run(&sessions))]);
+    let whole = (String::from("one\n\ntwo"), vec![String::from("file:///a"), String::from("file:///b")]);
+    assert_eq!(seen, vec![whole; 5]);
+
+    arrived.settle_outgoing_delivered(&first);
+    let left = (String::from("two"), vec![String::from("file:///b")]);
+    assert_eq!([there(&arrived), there(&next_run(&arrived))], [left.clone(), left]);
+}
+
+/// The engine has the first message waiting as the one that was made of it is on its way there, and the user removes the
+/// first. That the engine has all the later one says is nothing then: it goes out once the first is out of it.
+#[test]
+fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
+    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, plan_outgoing_steps};
+
+    let chat = key(1, Some("ses_1"));
+    let engine = EngineGeneration::new(1);
+    let (mut sessions, _, ids, first) = unclear(true);
+    says(&mut sessions, &chat, "one");
+    let attachment = AttachmentRef { mime: String::new(), url: String::from("file:///a"), filename: None };
+    sessions.apply(Command::SetDraftAttachments { key: chat.clone(), attachments: vec![attachment] }).unwrap();
+    let on =
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("v5").unwrap() };
+    let picks = Command::SetDraftModel { key: chat.clone(), model: Some(on), variant: None };
+    sessions.apply(picks).unwrap();
+    let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+    assert_ne!(id, first);
+    sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine });
+    let item = InboxItemId::new(first.as_str()).unwrap();
+    let queued = QueuedPrompt { id: item.clone(), text: String::from("one"), delivery: PromptDelivery::Queue };
+    let enqueued = TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued });
+    sessions.apply_live_event(session("ses_1"), live(1, 1, enqueued));
+    assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None));
+    let found = PromptReceipt { arrived: vec![first.clone()], ..PromptReceipt::unanswered() };
+    sessions.settle_prompt_submission(&id, found).unwrap();
+
+    let next = |sessions: &SessionService| {
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
+            retiring_fences: &BTreeSet::new(),
+            engine_of: &|_| EnginePresence::Running { fence_taken_back: false },
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
+        steps.iter().any(
+            |step| matches!(step, OutgoingStep::Save { id: of, .. } | OutgoingStep::Send { id: of, .. } if *of == id),
+        )
+    };
+    let goes_first = next(&sessions);
+    sessions.finish_outgoing_drop(&first);
+    let sent = sessions.snapshot().outgoing.get(&id).map(|rec| rec.submission.text.clone());
+    assert_eq!((goes_first, next(&sessions), sent), (false, true, Some(String::from("one"))));
+}
+
 /// What is left of a message says where it mentions somebody by its own text, and fails with that text alone.
 #[test]
 fn what_is_left_of_a_message_is_a_message_of_its_own() {

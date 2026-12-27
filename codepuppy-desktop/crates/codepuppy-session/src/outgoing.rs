@@ -549,9 +549,11 @@ impl OutgoingRecord {
         self.from_restart
     }
 
-    /// Whether it is on its way out of the engine that has it, which may not have heard of that yet.
+    /// Whether it is on its way out of the engine that has it, which may not have heard of that yet: one the user removed
+    /// is, whatever that engine says of it before it is at it.
     pub(crate) fn is_taken_out(&self) -> bool {
-        matches!(self.place, OutgoingPlace::Leaving { .. })
+        self.wish == OutgoingWish::Drop
+            || matches!(self.place, OutgoingPlace::Leaving { .. })
             || matches!(self.active_step, Some(ActiveStep::Withdraw { .. }))
     }
 
@@ -632,8 +634,15 @@ pub fn plan_outgoing_steps(
         let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
         earlier.any(|earlier| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
     };
+    // Whether an engine lets go of one the user removed is known first: what says it goes out whole then, or without it.
+    let is_removed =
+        |repeated: &Repeated| records.get(&repeated.message).is_some_and(|rec| rec.wish == OutgoingWish::Drop);
     let world = OutgoingWorld {
-        blocked_by_call: &|id, rec| rec.wish != OutgoingWish::Now && is_behind(rec) || (world.blocked_by_call)(id, rec),
+        blocked_by_call: &|id, rec| {
+            rec.repeats.iter().any(is_removed)
+                || rec.wish != OutgoingWish::Now && is_behind(rec)
+                || (world.blocked_by_call)(id, rec)
+        },
         ..*world
     };
     ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, &world)).collect()
@@ -1012,7 +1021,7 @@ impl SessionService {
             }
         }
         if let Some(rec_copy) = purge_copy {
-            self.purge_draft_copies_of(id, &rec_copy);
+            self.removes_draft_of(id, &rec_copy);
         }
         // An engine may have it as the message it was before the user sent it again: that is taken back with it, and no more
         // once it is to go out after all.
@@ -1352,15 +1361,20 @@ impl SessionService {
                         timeline.dock_mut().apply(InboxEvent::Cancelled { id: item });
                     }
                 }
+                let is_removed = wish == OutgoingWish::Drop;
                 match wish {
-                    OutgoingWish::Drop => self.finish_outgoing_drop(id),
-                    OutgoingWish::BackToDraft => {
-                        if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(|_| !already_in_draft) {
+                    OutgoingWish::Drop | OutgoingWish::BackToDraft => {
+                        let rec = self.snapshot.outgoing.get_mut(id);
+                        if let Some(rec) = rec.filter(|_| is_removed || !already_in_draft) {
                             // Nobody has it: sent once more it is another message.
                             rec.place = OutgoingPlace::Here { prior_engine: None };
                             rec.is_unclear = false;
                         }
-                        self.finish_outgoing_return_to_draft(id);
+                        if is_removed {
+                            self.finish_outgoing_drop(id);
+                        } else {
+                            self.finish_outgoing_return_to_draft(id);
+                        }
                     }
                     OutgoingWish::None | OutgoingWish::Now => {
                         if from_restart || was_there_on_gone {
@@ -1414,11 +1428,13 @@ impl SessionService {
         }
     }
 
-    /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and any draft.
+    /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and its draft. Where a
+    /// later draft says it and an engine may have it after all, it is asked for before that one goes out.
     pub(crate) fn finish_outgoing_drop(&mut self, id: &MessageId) {
         self.stops_before_it_goes(id);
+        let mut unknown = None;
         if let Some(rec) = self.snapshot.outgoing.remove(id) {
-            self.purge_draft_copies_of(id, &rec);
+            self.removes_draft_of(id, &rec);
             if let Some(session) = &rec.submission.session_id {
                 self.snapshot.forget_admitted(session, id);
             }
@@ -1428,9 +1444,15 @@ impl SessionService {
             {
                 self.snapshot.chat_not_begun(session);
             }
+            if (rec.place.engine().is_some() || rec.is_unclear) && self.snapshot.is_in_a_draft(id) {
+                let cause = codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed;
+                let (state, unconfirmed) = (SubmissionState::Unconfirmed { cause }, Some(cause));
+                unknown = Some(SubmissionRecord { state, unconfirmed, ..self.make_admitted_submission_record(&rec) });
+            }
         }
         self.snapshot.submissions.remove(id);
         self.release_unused_latest(id);
+        self.snapshot.submissions.extend(unknown.map(|sent| (id.clone(), sent)));
         self.snapshot.sync_outgoing_to_unsent();
     }
 
@@ -1541,7 +1563,7 @@ impl SessionService {
             self.has_arrived_by_its_record(id);
         }
         let removed = self.snapshot.outgoing.remove(id);
-        self.purge_draft_copies_by_id(id, removed.as_ref());
+        self.purge_draft_copies_by_id(id, removed.as_ref(), false);
         self.goes_on_without(id);
         self.snapshot.sync_outgoing_to_unsent();
     }
@@ -1557,10 +1579,15 @@ impl SessionService {
     /// Takes an arrived message (and any earlier messages it repeated) by id out of every composer (`drafts`, `back`,
     /// `comments`). The drafts no composer has lose it in [`crate::Snapshot::sync_outgoing_to_unsent`].
     pub(crate) fn purge_draft_copies_of(&mut self, message: &MessageId, rec: &OutgoingRecord) {
-        self.purge_draft_copies_by_id(message, Some(rec));
+        self.purge_draft_copies_by_id(message, Some(rec), false);
     }
 
-    pub(crate) fn purge_draft_copies_by_id(&mut self, message: &MessageId, rec: Option<&OutgoingRecord>) {
+    /// The user does not want the message `rec` any more: the draft it is goes. One that was made of it is another one.
+    pub(crate) fn removes_draft_of(&mut self, message: &MessageId, rec: &OutgoingRecord) {
+        self.purge_draft_copies_by_id(message, Some(rec), true);
+    }
+
+    fn purge_draft_copies_by_id(&mut self, message: &MessageId, rec: Option<&OutgoingRecord>, is_removed: bool) {
         let is_gone =
             |id: &MessageId| id == message || rec.is_some_and(|r| r.repeats.iter().any(|rep| &rep.message == id));
 
@@ -1576,6 +1603,9 @@ impl SessionService {
 
         for key in keys_to_clean {
             let back = self.back_in(&key);
+            if is_removed && back.last().is_some_and(|own| own.message != *message) {
+                continue;
+            }
             let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
             let is_back = there_in(&draft.text, &back).iter().any(is_gone);
             if is_back {
@@ -1708,7 +1738,7 @@ impl SessionService {
                 if let Some(rec) = self.snapshot.outgoing.remove(id)
                     && rec.wish == OutgoingWish::Drop
                 {
-                    self.purge_draft_copies_of(id, &rec);
+                    self.removes_draft_of(id, &rec);
                 }
             }
             SubmitOutcome::Unconfirmed { .. } => {
@@ -1728,7 +1758,7 @@ impl SessionService {
                     }
                 }
                 if let Some(rec_copy) = drop_copy {
-                    self.purge_draft_copies_of(id, &rec_copy);
+                    self.removes_draft_of(id, &rec_copy);
                 }
             }
         }

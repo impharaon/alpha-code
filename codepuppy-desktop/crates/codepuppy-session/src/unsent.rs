@@ -815,10 +815,11 @@ impl Snapshot {
         let outgoing = outgoing.map(|(id, rec)| (id.clone(), PersistedOutgoing::from_record(rec))).collect();
         let mut drafts = std::mem::take(&mut self.unsent.drafts);
         drafts.retain(|_, kept| {
-            if !kept.written.back.iter().any(|repeated| self.is_over(&repeated.message)) {
+            let over = self.over_in(&kept.written.back);
+            if over.is_empty() {
                 return true;
             }
-            kept.written.lose(|id| self.is_over(id));
+            kept.written.lose(|id| over.contains(id));
             // Where it is in a composer this goes on with the change as its own.
             kept.revision += u64::from(kept.waits.is_some() || kept.is_left);
             !kept.written.is_choice()
@@ -857,9 +858,13 @@ impl Snapshot {
         self.unsent.deleted.retain(|chat| self.gone.contains(chat));
     }
 
-    /// Whether the message `id` arrived, or the user does not want it any more.
-    fn is_over(&self, id: &MessageId) -> bool {
-        self.stays_there(id) || self.outgoing.get(id).is_some_and(|rec| rec.wish == OutgoingWish::Drop)
+    /// The messages that are over in the draft `back` came back into: they arrived, or it is that message which the user
+    /// does not want any more. One that was made of that message is another one, and whole.
+    fn over_in(&self, back: &[PersistedRepeated]) -> BTreeSet<MessageId> {
+        let is_removed = |id: &MessageId| self.outgoing.get(id).is_some_and(|rec| rec.wish == OutgoingWish::Drop);
+        let own = back.last().map(|own| &own.message).filter(|own| is_removed(own));
+        let arrived = back.iter().map(|repeated| &repeated.message).filter(|id| self.stays_there(id));
+        arrived.chain(own).cloned().collect()
     }
 
     /// Whether the message `id` arrived and is not on its way out of the engine again.
@@ -891,7 +896,7 @@ impl Snapshot {
         }
         let after = self.last_pressed(key);
         let was = typed.composers.get(key).map(|composer| composer.was.clone()).unwrap_or_default();
-        let is_over = was.back.iter().any(|repeated| self.is_over(&repeated.message));
+        let is_over = !self.over_in(&was.back).is_empty();
         if was.has_content() && !now.has_content() && !is_over {
             // It was sent, with all that was chosen in it, from every window that had it.
             let same = typed.shown_too(key, &self.unsent);

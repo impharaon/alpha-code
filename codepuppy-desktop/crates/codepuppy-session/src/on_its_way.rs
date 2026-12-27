@@ -525,8 +525,13 @@ impl SessionService {
         self.back.get(key).cloned().unwrap_or_default()
     }
 
-    /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]).
+    /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]). One the user removed stays only
+    /// once the engine is at it ([`Self::settle_outgoing_delivered`]).
     pub(crate) fn has_arrived(&mut self, sent: &SubmissionRecord) {
+        let rec = self.snapshot.outgoing.get(&sent.submission.message_id);
+        if rec.is_some_and(|rec| rec.wish == OutgoingWish::Drop) {
+            return;
+        }
         let temp_rec = OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
         self.purge_draft_copies_of(&sent.submission.message_id, &temp_rec);
         // The drafts it was made of are none any more.
@@ -604,6 +609,15 @@ impl SessionService {
         let Some(prepared) = of else { return true };
         let Some(left) = prepared.without(&prepared.arrived(arrived)) else {
             submissions.remove(message);
+            // The user removed one of those meanwhile: this goes out once that is out of the engine, and was not sent now.
+            let is_removed = |id: &MessageId| outgoing.get(id).is_some_and(|rec| rec.wish == OutgoingWish::Drop);
+            if arrived.iter().any(is_removed)
+                && let Some(rec) = outgoing.get_mut(message).filter(|rec| rec.wish != OutgoingWish::Drop)
+            {
+                (rec.place, rec.active_step) = (OutgoingPlace::Here { prior_engine: None }, None);
+                (rec.saved_for, rec.disk_dirty) = (None, true);
+                return false;
+            }
             if let Some(rec) = outgoing.remove(message) {
                 // One that is on its way out of the engine goes on with that.
                 let stays = |rec: &&OutgoingRecord| !rec.is_taken_out();

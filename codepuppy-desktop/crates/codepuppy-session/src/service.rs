@@ -965,7 +965,7 @@ impl SessionService {
                 }
             }
             if let Some(rec_copy) = drop_copy {
-                self.purge_draft_copies_of(message_id, &rec_copy);
+                self.removes_draft_of(message_id, &rec_copy);
             }
         }
         self.snapshot.sync_outgoing_to_unsent();
@@ -1005,7 +1005,10 @@ impl SessionService {
         receipt: PromptReceipt,
     ) -> Result<SubmitOutcome, DomainError> {
         let outcome = self.settle_prompt_submission_inner(message_id, receipt)?;
-        self.sync_outgoing_after_send_settled(message_id, &outcome);
+        // All of it can be with the one it repeats, and that is settled.
+        if !matches!(&outcome, SubmitOutcome::Admitted { message_id: of, .. } if of != message_id) {
+            self.sync_outgoing_after_send_settled(message_id, &outcome);
+        }
         Ok(outcome)
     }
 

@@ -30,7 +30,7 @@ use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError,
 
 use super::{ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
-use crate::on_its_way::Unclear;
+use crate::on_its_way::{Repeated, Unclear};
 use crate::outgoing::{
     ActiveStep, EnginePresence, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
     QueuedProbe, plan_outgoing_steps,
@@ -580,6 +580,7 @@ impl World {
         let of = |world: &Self| world.sessions.snapshot().outgoing.get(&id).cloned();
         let was = of(self);
         let is_unclear = was.as_ref().is_some_and(|rec| rec.is_unclear);
+        let is_removed = was.as_ref().is_some_and(|rec| rec.wish == OutgoingWish::Drop);
         let unclear = was.iter().flat_map(|rec| &rec.unclear);
         let unclear = unclear.map(|sent| fx.number(sent.submission.message_id.as_str())).collect();
         if let OutgoingStep::Send { engine, .. } = step {
@@ -587,7 +588,7 @@ impl World {
             let written = self.disk_digest.outgoing[usize::from(message) - 1];
             let is_written = matches!(written, Some((place, _, true)) if place.engine() == Some(*engine));
             for (is_wrong, what) in [
-                (self.drop_wished, "I3: it goes out though it was taken away"),
+                (self.drop_wished || is_removed, "I3: it goes out though it was taken away"),
                 (self.is_stopped, "I3: it goes out though it was stopped"),
                 (is_revoked, "I4: it goes to an engine that still has a folder that was taken back"),
                 (self.rests, "K: it goes out by itself in another run, for another account or after a loss"),
@@ -653,7 +654,9 @@ impl World {
             _ => true,
         };
         let presses = [Event::Press, Event::PressChanged].into_iter().filter(|event| is_sent(*event));
-        for event in presses.filter(|_| is_there_to_send && rec.is_none_or(OutgoingRecord::is_in_draft)) {
+        // The one it was made of can be on its way out of the engine still, as the user removed that.
+        let is_no_other = |rec: &OutgoingRecord| rec.is_in_draft() || rec.wish == OutgoingWish::Drop;
+        for event in presses.filter(|_| is_there_to_send && rec.is_none_or(is_no_other)) {
             let mut next = self.clone();
             if event == Event::PressChanged {
                 next.changes -= 1;
@@ -718,6 +721,9 @@ impl World {
             assert_eq!((self.sessions.take_effects(), &self.sessions.snapshot().outgoing), (Vec::new(), &before));
             return;
         }
+        // A draft that is a later message is there as before, and to be sent.
+        let is_later = |own: &Repeated| own.message != *id;
+        let is_in_later_one = self.drafts.open_any && self.sessions.back_in(&key).last().is_some_and(is_later);
         match wish {
             OutgoingWish::Drop => assert_eq!(self.sessions.delete_waiting(&key, &item), Ok(None)),
             OutgoingWish::Now if self.queued(fx) == message => {
@@ -735,7 +741,8 @@ impl World {
             }
             _ => assert!(self.sessions.set_outgoing_wish(id, wish)),
         }
-        (self.drop_wished, self.is_stopped) = (wish == OutgoingWish::Drop, wish == OutgoingWish::BackToDraft);
+        self.drop_wished = wish == OutgoingWish::Drop && !is_in_later_one;
+        self.is_stopped = wish == OutgoingWish::BackToDraft;
         self.rests &= wish != OutgoingWish::Now;
     }
 
@@ -1866,9 +1873,14 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     let mut both_come_back = vec![PressChanged, Pump, Pump, Wish(OutgoingWish::BackToDraft), Enqueued];
     both_come_back.extend([EngineLost { keeps_queue: false }, SendLost, EngineStarts, Pump, Asked { known: true }]);
     both_come_back.extend([Pump, Restart]);
+    // The user removes the first, which another engine is to get, while the later one is a draft again. That one is whole
+    // for as long as the first did not arrive after all.
+    let mut first_is_removed = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, Pump, EngineRetired, SendLost];
+    first_is_removed.extend([LookedUp, Wish(OutgoingWish::Drop), Restart, EngineStarts, Delivered]);
     let ways = [
         (unheard.clone(), first_is_let_go.to_vec()),
-        (unheard, both_come_back),
+        (unheard.clone(), both_come_back),
+        (unheard, first_is_removed),
         (World::initial(1, 3, &fx, &mut cache), writes_late),
     ];
     let wrong = ways.map(|(world, way)| {
@@ -1884,5 +1896,5 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         }
         Ok::<_, String>(())
     });
-    assert_eq!(wrong, [Ok(()), Ok(()), Ok(())]);
+    assert_eq!(wrong, [Ok(()), Ok(()), Ok(()), Ok(())]);
 }

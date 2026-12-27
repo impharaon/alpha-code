@@ -64,6 +64,14 @@ pub(crate) struct ScriptedEngine {
     probe: Mutex<ReconcileOutcome>,
     pub(crate) sent: Mutex<Vec<PromptSubmissionSnapshot>>,
     pub(crate) probed: Mutex<Vec<(SessionId, MessageId)>>,
+    /// Both of them in the order they came in.
+    pub(crate) heard: Mutex<Vec<Heard>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Heard {
+    Asked(MessageId),
+    Sent(MessageId),
 }
 
 impl ScriptedEngine {
@@ -73,6 +81,7 @@ impl ScriptedEngine {
             probe: Mutex::new(probe),
             sent: Mutex::new(Vec::new()),
             probed: Mutex::new(Vec::new()),
+            heard: Mutex::new(Vec::new()),
         }
     }
 
@@ -96,6 +105,7 @@ impl ScriptedEngine {
 impl PromptTransportPort for ScriptedEngine {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.sent.lock().unwrap().push(submission.clone());
+        self.heard.lock().unwrap().push(Heard::Sent(submission.message_id.clone()));
         self.answers.lock().unwrap().pop_front().unwrap_or(PromptAdmission::Admitted)
     }
 }
@@ -103,6 +113,7 @@ impl PromptTransportPort for ScriptedEngine {
 impl PromptReconcilePort for ScriptedEngine {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.probed.lock().unwrap().push((session.clone(), message.clone()));
+        self.heard.lock().unwrap().push(Heard::Asked(message.clone()));
         *self.probe.lock().unwrap()
     }
 }

@@ -13,7 +13,7 @@ use codepuppy_contracts::session::{
     ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
 };
 
-use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use super::{Heard, ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome, send_prepared};
@@ -432,20 +432,23 @@ fn run_row(row: &Row) {
                 );
             }
         }
-        FirstState::UnknownStillUnknown
-            if row.expect.id == IdRel::Same || matches!(row.change, Change::TypeAndBackspace) =>
-        {
-            assert!(
-                engine.probed.lock().unwrap().iter().any(|(_, id)| id == &first_sub.message_id),
-                "{}: the first one is asked for read-only before its words go out again",
-                row.name
-            );
-        }
         FirstState::RefusedForCertain => {
             assert_eq!(engine.probe_count(), 0, "{}: definite refusal needs no probe", row.name);
         }
         _ => {}
     }
+
+    // Each attempt by itself: the first one is asked for once its answer is lost, and once more before anything made of
+    // it goes out. That is counted for each of the two, as the look-up of one says nothing of the other.
+    let (first, second) = (first_sub.message_id.clone(), sent.last().unwrap().message_id.clone());
+    let is_unknown = matches!(row.state, FirstState::UnknownStillUnknown | FirstState::UnknownFoundAdmitted);
+    let asks = |is_asked: bool| is_asked.then(|| Heard::Asked(first.clone()));
+    let first_attempt = [Some(Heard::Sent(first.clone())), asks(is_unknown)];
+    let is_sent_again = row.state != FirstState::UnknownFoundAdmitted;
+    let second_attempt =
+        [asks(is_unknown && !matches!(row.change, Change::Chat(_))), is_sent_again.then_some(Heard::Sent(second))];
+    let heard: Vec<_> = first_attempt.into_iter().chain(second_attempt).flatten().collect();
+    assert_eq!(*engine.heard.lock().unwrap(), heard, "{}: what the engine hears, in its order", row.name);
 
     let effective = sent.last().unwrap();
     assert_eq!(effective.agent.as_deref(), row.expect.agent, "{}: outgoing agent", row.name);

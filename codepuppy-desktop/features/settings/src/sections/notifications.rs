@@ -1,6 +1,6 @@
 //! 通知: what the system tells while the window is not looked at, and the sounds.
 
-use codepuppy_contracts::settings::{NotificationSettings, SoundSettings};
+use codepuppy_contracts::settings::{CodePuppySettings, NotificationSettings, SoundSettings};
 use codepuppy_ui::components::{Button, Item, Select, SettingGroup, SettingRow};
 use codepuppy_ui::{Message, Node, nodes};
 
@@ -128,6 +128,24 @@ impl AlertKind {
             Self::Errors => &sounds.errors,
         }
     }
+
+    /// What the user notices when it happens, as `ui` has it; `None` while the settings cannot be read. The two are
+    /// decided apart: the sound is heard wherever the user is, and a notice is left out in front of what it is about
+    /// (`is_seen`), unless they want to know of it wherever they are (`is_always_shown`).
+    pub fn told(self, ui: Option<&CodePuppySettings>, is_always_shown: bool, is_seen: bool) -> Told {
+        let sound = ui.filter(|ui| self.sound_enabled(&ui.sounds)).map(|ui| self.sound(&ui.sounds).to_owned());
+        let is_wanted = ui.is_some_and(|ui| self.notified(&ui.notifications)) && !is_seen;
+        Told { sound, is_shown: is_always_shown || is_wanted }
+    }
+}
+
+/// What the user notices of something that happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    /// The sound they hear.
+    pub sound: Option<String>,
+    /// Whether they are shown a notice.
+    pub is_shown: bool,
 }
 
 pub(super) fn contents() -> Vec<Message> {

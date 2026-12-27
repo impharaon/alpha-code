@@ -27,8 +27,10 @@ use serde_json::{Map, Value};
 use crate::jsonc::{EditError, JsoncError, parse_object, remove_member, set_member};
 use crate::sha256::revision_of;
 
+mod draft;
 mod merge;
 
+pub use draft::CapabilityDraft;
 pub use merge::ClashingPlace;
 use merge::Merged;
 

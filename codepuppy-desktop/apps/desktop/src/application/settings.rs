@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
-use codepuppy_settings::{CapabilityDocument, CapabilityEditError, ClashingPlace};
+use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
@@ -70,10 +70,8 @@ pub(crate) struct SettingsWindow {
     /// The scheme picked in this window while the settings could not be read. It holds, for this window
     /// only, as long as they cannot.
     unsaved_scheme: Option<ThemeChoice>,
-    /// What the window typed into text fields and has not applied.
-    text_drafts: BTreeMap<SettingsTextField, String>,
-    /// What its capability text is an edit of, from the first letter until it is saved.
-    typed_over: Option<TypedOver>,
+    /// What the window typed over the capability document, from the first letter until it is saved.
+    capability: Option<CapabilityDraft>,
     /// The input method's open composition in a text field.
     composing: Option<(SettingsTextField, String)>,
     /// Why the window's last edit was refused, until a later edit commits. A row that says so itself is none of
@@ -81,19 +79,6 @@ pub(crate) struct SettingsWindow {
     refused: LastRefusal<HostError>,
     rows: RowEdits,
     recorder: Option<Recorder>,
-}
-
-/// The capability document as a window showed it when the user began to type.
-struct TypedOver {
-    base: String,
-    /// Where a save found it changed otherwise since.
-    clashes: Vec<ClashingPlace>,
-}
-
-impl TypedOver {
-    const fn new(base: String) -> Self {
-        Self { base, clashes: Vec::new() }
-    }
 }
 
 impl WindowPart for SettingsWindow {
@@ -108,12 +93,7 @@ impl WindowPart for SettingsWindow {
             self.memory = left.memory;
         }
         self.unsaved_scheme = self.unsaved_scheme.or(left.unsaved_scheme);
-        if !self.text_drafts.contains_key(&SettingsTextField::Capability) {
-            self.typed_over = left.typed_over;
-        }
-        for (field, typed) in left.text_drafts {
-            self.text_drafts.entry(field).or_insert(typed);
-        }
+        self.capability = self.capability.take().or(left.capability);
         if self.refused.error().is_none() {
             self.refused = left.refused;
         }
@@ -317,15 +297,15 @@ impl SettingsScope {
 }
 
 impl Own<'_, SettingsScope> {
-    /// `window` typed `text` into `field`.
-    pub(super) fn type_setting(&mut self, window: WindowId, field: SettingsTextField, text: String) {
-        let shown = self.writer.capability.stored().ok().filter(|_| field == SettingsTextField::Capability);
-        let shown = shown.map(str::to_owned);
+    /// `window` typed `text` over the capability document, which nobody can before it was read.
+    pub(super) fn type_capability(&mut self, window: WindowId, text: String) {
+        let shown = self.writer.capability.stored().ok().map(str::to_owned);
         if let Some(part) = self.window(window) {
-            if let (None, Some(shown)) = (&part.typed_over, shown) {
-                part.typed_over = Some(TypedOver::new(shown));
+            match (&mut part.capability, shown) {
+                (Some(draft), _) => draft.type_on(text),
+                (draft @ None, Some(shown)) => *draft = Some(CapabilityDraft::over(shown, text)),
+                (None, None) => {}
             }
-            part.text_drafts.insert(field, text);
         }
         self.redraw(window);
     }
@@ -522,11 +502,9 @@ impl Own<'_, SettingsScope> {
         }
         let Some(service) = desk.service() else { return Err(unread) };
         desk.stored()?;
-        self.type_setting(window, SettingsTextField::Capability, text.clone());
+        self.type_capability(window, text);
         let part = self.window(window).ok_or(HostError::UnknownWindow)?;
-        let Some(TypedOver { base, clashes }) = &mut part.typed_over else { return Err(unread) };
-        clashes.clear();
-        let base = base.clone();
+        let (base, text) = part.capability.as_mut().ok_or(unread)?.hand_over();
         self.writer.capability.begin_save(window, text.clone());
         let seq = self.writer.number_edit();
         let save = move || -> Settle<SettingsScope> {
@@ -557,27 +535,10 @@ impl Own<'_, SettingsScope> {
     fn capability_saved(&mut self, window: WindowId, seq: u64, text: String, saved: Result<(), CapabilityEditError>) {
         self.writer.capability.save_ended(window);
         let Some(part) = self.window(window) else { return };
-        let is_all = part.text_drafts.get(&SettingsTextField::Capability).is_none_or(|typed| *typed == text);
+        part.capability = part.capability.take().and_then(|draft| draft.after(text, &saved));
         match saved {
-            Ok(()) => {
-                part.refused.committed(seq);
-                // What was typed since stays, as an edit of what was handed over.
-                part.typed_over = (!is_all).then(|| TypedOver::new(text));
-                if is_all {
-                    part.text_drafts.remove(&SettingsTextField::Capability);
-                }
-            }
-            Err(error) => {
-                if let (CapabilityEditError::Clash(clash), Some(typed_over)) = (&error, &mut part.typed_over) {
-                    typed_over.clashes.clone_from(&clash.places);
-                    if is_all {
-                        // The window has seen what is stored: saving again is its answer to that.
-                        typed_over.base.clone_from(&clash.stored);
-                        part.text_drafts.insert(SettingsTextField::Capability, clash.text.clone());
-                    }
-                }
-                part.refused.refused(seq, error.into());
-            }
+            Ok(()) => part.refused.committed(seq),
+            Err(error) => part.refused.refused(seq, error.into()),
         }
     }
 }
@@ -625,11 +586,11 @@ impl HostCore {
             can_try_sounds: self.system.sounds().is_some(),
             recording: part.recorder.as_ref().map(|recorder| recorder.shown.clone()),
             memory: settings_binding::memory_view(&part.memory),
-            capability: self.settings.writer.capability.view(
-                part.text_drafts.get(&SettingsTextField::Capability),
-                part.typed_over.as_ref().map_or(&[], |typed_over| &typed_over.clashes),
-                self.extensions.view().configuration,
-            ),
+            capability: self
+                .settings
+                .writer
+                .capability
+                .view(part.capability.as_ref(), self.extensions.view().configuration),
             tools: tools.unwrap_or_default(),
             allowed,
             sites,
@@ -1600,7 +1561,7 @@ mod tests {
     /// Types `text` over the capability document `window` shows.
     fn typed(host: &DesktopHost, window: WindowId, text: &str) {
         let mut core = host.core.borrow_mut();
-        core.own::<SettingsScope>().type_setting(window, SettingsTextField::Capability, text.to_owned());
+        core.own::<SettingsScope>().type_capability(window, text.to_owned());
     }
 
     fn capability_text(host: &DesktopHost, window: WindowId) -> Option<String> {

@@ -1,11 +1,11 @@
 //! What tells the user of something while they look elsewhere: an answer that is there or went wrong, an
 //! approval that waits, what became of an automation or of a job of the cloud, a copy of the chats. This is the
-//! one place that decides, by the switches of the settings, whether a notice is shown and which sound is
-//! heard; whoever has something to tell says only what happened.
+//! one place that knows what the user looks at; whether a notice is shown and which sound is heard is the
+//! settings' to say ([`AlertKind::told`]), and whoever has something to tell says only what happened.
 //!
-//! As in the released client the two are decided apart: the sound is heard wherever the user is, and a notice
-//! about a chat is left out only in front of a window that has it. What happens without a chat is always told: an
-//! automation has a switch of its own, and a job of the cloud and a copy of the chats have none.
+//! A notice about a chat is left out only in front of a window that has it, as in the released client. What happens
+//! without a chat is always told: an automation has a switch of its own, and a job of the cloud and a copy of the
+//! chats have none.
 
 use std::path::Path;
 
@@ -15,7 +15,7 @@ use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
 use codepuppy_session::timeline::{ExecutionStatus, PartContent};
-use feature_settings::AlertKind;
+use feature_settings::{AlertKind, Told};
 
 use super::*;
 use crate::bindings::cloud_task::kind_name;
@@ -102,10 +102,7 @@ impl HostCore {
             settings.reload().ok();
             let snapshot = settings.shared_snapshot();
             let ui = snapshot.ui.as_ref().map(|ui| &ui.value);
-            let sound =
-                ui.map(|ui| &ui.sounds).filter(|cfg| kind.sound_enabled(cfg)).map(|cfg| kind.sound(cfg).to_owned());
-            let is_wanted = ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !is_seen;
-            let is_shown = is_always_shown || is_wanted;
+            let Told { sound, is_shown } = kind.told(ui, is_always_shown, is_seen);
             notice.sound = sound.is_some() && sounds.is_none();
             // It is only an addition: one that is not heard is no failure.
             if let (Some(player), Some(sound)) = (sounds, sound) {

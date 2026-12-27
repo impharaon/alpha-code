@@ -322,7 +322,7 @@ impl DesktopHost {
             self.set_memory_draft(window, &text).ok();
             return;
         }
-        self.core.borrow_mut().own::<SettingsScope>().type_setting(window, field, text);
+        self.core.borrow_mut().own::<SettingsScope>().type_capability(window, text);
     }
 
     /// The page text field `focused` names in `window`, with its current text.

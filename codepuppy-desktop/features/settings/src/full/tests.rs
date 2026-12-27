@@ -19,7 +19,7 @@ use codepuppy_ui::{
 use super::*;
 use crate::tool_rules::tests::{rules, view as tools};
 use crate::{
-    CAPABILITY_CLASHES, ComponentAction, ComponentState, DocumentHealth, NO_OS_SANDBOX, ShortcutProblem,
+    CAPABILITY_CLASHES, ComponentAction, ComponentState, DocumentHealth, NO_OS_SANDBOX, ShortcutProblem, Told,
     shortcut_taken_by,
 };
 
@@ -416,6 +416,54 @@ fn landed(props: &ViewProps, action: &FeatureAction) -> ViewProps {
     let mut next = props.clone();
     assert!(action.edit_ui(next.settings.as_mut().unwrap()), "{action:?}");
     next
+}
+
+/// What the user notices is the switches' to say, one for the notice and one for the sound.
+#[test]
+fn a_notice_and_a_sound_go_by_their_own_switches() {
+    let sound = |told: Told| told.sound;
+    for kind in AlertKind::ALL {
+        for (notified, heard) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut ui = settings();
+            for change in [FeatureAction::SetNotification(kind, notified), FeatureAction::SetSoundEnabled(kind, heard)]
+            {
+                assert!(change.edit_ui(&mut ui));
+            }
+            let told = |is_always_shown, is_seen| kind.told(Some(&ui), is_always_shown, is_seen);
+            // It is heard wherever the user is.
+            let chosen = heard.then(|| kind.sound(&ui.sounds).to_owned());
+            for (always, seen) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(sound(told(always, seen)), chosen, "{kind:?}");
+            }
+            assert_eq!(told(false, false).is_shown, notified, "{kind:?}");
+            assert!(!told(false, true).is_shown, "{kind:?}: they look at it");
+            assert!(told(true, false).is_shown && told(true, true).is_shown, "{kind:?}");
+        }
+        // While the settings cannot be read nobody knows what they want to hear.
+        assert_eq!(kind.told(None, false, false), Told { sound: None, is_shown: false });
+        assert_eq!(kind.told(None, true, true), Told { sound: None, is_shown: true });
+    }
+}
+
+#[test]
+fn the_memory_that_goes_along_may_be_another_one_after_its_own_changes_and_after_a_look_at_the_file() {
+    for action in [
+        FeatureAction::SetMemoryInject(true),
+        FeatureAction::SetMemoryInject(false),
+        FeatureAction::SetMemoryMaxItems(7),
+        FeatureAction::Repair,
+        FeatureAction::Reload,
+    ] {
+        assert!(action.sets_memory(), "{action:?}");
+    }
+    for action in [
+        FeatureAction::SetFontSize(14),
+        FeatureAction::ResetKeybinds,
+        FeatureAction::SetNotification(AlertKind::Agent, true),
+        FeatureAction::SetLanguage(Locale::EnUs),
+    ] {
+        assert!(!action.sets_memory(), "{action:?}");
+    }
 }
 
 #[test]

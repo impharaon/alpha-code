@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use codepuppy_cloud::{PreparedTask, RunActivity, RunPhase, Stopping, TaskAdmission, TaskControl, TaskForm};
+use codepuppy_cloud::{PreparedTask, Retry, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_ui::I18nCatalog;
@@ -126,6 +126,22 @@ fn task_send_job(
 }
 
 impl Own<'_, CloudScope> {
+    /// Changes what `window` has in the form `key`; `None` when it is closed.
+    fn on_task<T>(&mut self, window: WindowId, key: &TaskKey, change: impl FnOnce(&mut TaskPage) -> T) -> Option<T> {
+        self.window(window).map(|part| change(part.tasks.entry(key.clone()).or_default()))
+    }
+
+    fn fill_in_task(&mut self, window: WindowId, key: &TaskKey, field: String, value: Option<String>) {
+        self.on_task(window, key, |page| {
+            match value {
+                Some(value) => page.typed.insert(field, value),
+                None => page.typed.remove(&field),
+            };
+            page.is_quiet = false;
+        });
+        self.redraw(window);
+    }
+
     /// What the cloud said as it was told to stop the tasks of these requests: the forms that sent them say why one
     /// goes on.
     pub(super) fn heard_of_stops(&mut self, stops: &[(RequestId, Stopping)]) {
@@ -261,28 +277,11 @@ impl HostCore {
         Some((PageTextField::CloudTask { field: index, is_long }, text))
     }
 
-    /// Changes what `window` has in the form `key`; `None` when it is closed.
-    fn on_task<T>(&mut self, window: WindowId, key: &TaskKey, change: impl FnOnce(&mut TaskPage) -> T) -> Option<T> {
-        let mut own = self.own::<CloudScope>();
-        own.window(window).map(|part| change(part.tasks.entry(key.clone()).or_default()))
-    }
-
     /// Puts `text` in the field at `index` of the page of `window`.
     pub(in crate::application) fn type_in_task(&mut self, window: WindowId, index: usize, text: String) {
         if let Some((key, field)) = self.task_field(window, index) {
-            self.fill_in_task(window, &key, field.name, Some(text));
+            self.own::<CloudScope>().fill_in_task(window, &key, field.name, Some(text));
         }
-    }
-
-    fn fill_in_task(&mut self, window: WindowId, key: &TaskKey, field: String, value: Option<String>) {
-        self.on_task(window, key, |page| {
-            match value {
-                Some(value) => page.typed.insert(field, value),
-                None => page.typed.remove(&field),
-            };
-            page.is_quiet = false;
-        });
-        self.windows.redraw(window);
     }
 
     /// Asks for the folder of the results of the task at `index`, and sends it then.
@@ -293,7 +292,7 @@ impl HostCore {
         };
         let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         let runs = self.runs_of_mine();
-        let is_begun = self.on_task(window, &key, |page| {
+        let is_begun = self.own::<CloudScope>().on_task(window, &key, |page| {
             let run = page.run_for_form(&form, current.id.as_ref(), &runs);
             let is_busy = matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending)
                 || run.is_some_and(|r| !r.may_begin_from_form());
@@ -313,30 +312,22 @@ impl HostCore {
 
     /// The folder for the results of the task `key` was chosen, or none was.
     fn send_task(&mut self, window: WindowId, key: TaskKey, folder: Option<PathBuf>) -> Result<(), HostError> {
-        let step = self.on_task(window, &key, |page| std::mem::take(&mut page.step));
+        let step = self.own::<CloudScope>().on_task(window, &key, |page| std::mem::take(&mut page.step));
         let (Some(TaskStep::Choosing { prepared }), Some(folder)) = (step, folder) else { return Ok(()) };
         let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         prepared.check_current(&current).map_err(HostError::Cloud)?;
         let account = prepared.account().clone();
-        let resend_of = prepared.resend_of().cloned();
         let desk = self.cloud_desk()?;
         let catalog = I18nCatalog::new(self.kernel.locale);
         let work = move |desk: &CloudDesk| {
             let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
                 return binding::Sent::Failed(binding::no_folder());
             };
-            let (_, call) = match prepared.authorize(&desk.current_account(), folder) {
-                Ok(authorized) => authorized,
-                Err(error) => return binding::sent(Err(error), &catalog),
-            };
-            let res = match &resend_of {
-                Some(id) => desk.run(|jobs, planner, ctx| jobs.send_again(id, &call, planner, ctx)),
-                None => desk.send(&call),
-            };
-            binding::sent(res, &catalog)
+            let sent = desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx));
+            binding::sent(sent, &catalog)
         };
         self.submit(task_send_job(window, Some(key.clone()), account, desk, work))?;
-        self.on_task(window, &key, |page| page.step = TaskStep::Sending);
+        self.own::<CloudScope>().on_task(window, &key, |page| page.step = TaskStep::Sending);
         Ok(())
     }
 
@@ -414,7 +405,8 @@ impl HostCore {
         let (key, run) = self.task_run(window, index)?;
         let (job, request, account) = (run.job?, run.request_id, run.account);
         if let Some(key) = key {
-            self.on_task(window, &key, |p| (p.step, p.failure) = (TaskStep::Sent { request, account }, None));
+            self.own::<CloudScope>()
+                .on_task(window, &key, |p| (p.step, p.failure) = (TaskStep::Sent { request, account }, None));
         }
         Some(job)
     }
@@ -424,26 +416,25 @@ impl HostCore {
         self.bind_task_job(window, index).map_or(Ok(()), |job| self.stop_job(Some(window), job))
     }
 
-    /// Retries an unheard task under its persisted key/body, or delivers pending files/images immediately.
-    fn retry_task_files(&mut self, window: WindowId, index: usize) {
-        let Some((key, run)) = self.task_run(window, index) else { return };
-        if run.phase == RunPhase::Unconfirmed && run.request_body.is_some() {
-            let Ok(desk) = self.cloud_desk() else { return };
-            let (request_id, catalog) = (run.request_id, I18nCatalog::new(self.kernel.locale));
-            let job = task_send_job(window, key.clone(), run.account, desk, move |desk| {
-                binding::sent(desk.run(|j, p, c| j.resend_persisted(&request_id, p, c)), &catalog)
-            });
-            if self.submit(job).is_ok()
-                && let Some(ref k) = key
-            {
-                self.on_task(window, k, |page| page.step = TaskStep::Sending);
+    /// Has the task at `index` tried again ([`CloudJobService::retry`]).
+    fn retry_task(&mut self, window: WindowId, index: usize) {
+        let Some(((key, run), jobs)) = self.task_run(window, index).zip(self.cloud.host.read()) else { return };
+        let retry = jobs.retry(&run);
+        let Retry::AskAgain(request_id) = retry else {
+            self.bind_task_job(window, index);
+            if retry == Retry::Fetch {
+                self.follow_cloud_tasks();
             }
             return;
-        }
-        if self.bind_task_job(window, index).zip(self.cloud.host.read()).is_some_and(|(job, jobs)| jobs.hurry(&job))
-            || self.cloud.host.read().is_some_and(|jobs| jobs.hurry_request(&run.request_id))
+        };
+        let (Ok(desk), catalog) = (self.cloud_desk(), I18nCatalog::new(self.kernel.locale)) else { return };
+        let job = task_send_job(window, key.clone(), run.account, desk, move |desk| {
+            binding::sent(desk.run(|j, p, c| j.resend_persisted(&request_id, p, c)), &catalog)
+        });
+        if self.submit(job).is_ok()
+            && let Some(key) = &key
         {
-            self.follow_cloud_tasks();
+            self.own::<CloudScope>().on_task(window, key, |page| page.step = TaskStep::Sending);
         }
     }
 
@@ -453,7 +444,7 @@ impl HostCore {
         self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
         match key {
             Some(key) => {
-                self.on_task(window, &key, |page| page.is_copied = true);
+                self.own::<CloudScope>().on_task(window, &key, |page| page.is_copied = true);
             }
             None if let Some(part) = self.own::<CloudScope>().window(window) => {
                 part.copied.insert(run.request_id);
@@ -490,7 +481,7 @@ impl DesktopHost {
                     && let TaskControl::Choice { options, .. } = &field.control
                 {
                     let value = option.and_then(|option| options.get(option)).map(|(value, _)| value.clone());
-                    core.fill_in_task(window, &key, field.name, value);
+                    core.own::<CloudScope>().fill_in_task(window, &key, field.name, value);
                 }
                 Ok(())
             }
@@ -504,7 +495,7 @@ impl DesktopHost {
                         .map_err(HostError::Cloud)?
                 {
                     if let Some(key) = key {
-                        core.on_task(window, &key, |p| *p = TaskPage::default());
+                        core.own::<CloudScope>().on_task(window, &key, |p| *p = TaskPage::default());
                     }
                     if let Some(part) = core.own::<CloudScope>().window(window) {
                         part.copied.remove(&run.request_id);
@@ -518,7 +509,7 @@ impl DesktopHost {
             }
             CloudTaskAction::OpenFile { task, file } => core.open_task_file(window, task, file),
             CloudTaskAction::GoOn { task, way: CloudTaskWay::Retry } => {
-                core.retry_task_files(window, task);
+                core.retry_task(window, task);
                 Ok(())
             }
             CloudTaskAction::GoOn { way: CloudTaskWay::TopUp, .. } => core.open_web(window, WebPage::TopUp),
@@ -538,7 +529,7 @@ impl DesktopHost {
         let done = match chosen {
             Ok(folder) => core.send_task(window, key, folder),
             Err(_) => {
-                core.on_task(window, &key, |page| {
+                core.own::<CloudScope>().on_task(window, &key, |page| {
                     (page.step, page.failure) = (TaskStep::Open, Some(binding::no_folder()))
                 });
                 Ok(())

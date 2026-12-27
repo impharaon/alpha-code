@@ -3,10 +3,19 @@
 
 use std::collections::BTreeMap;
 
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use serde_json::{Value, json};
 
+use super::{Harness, account, epoch, job};
+use crate::activity::{RunActivity, RunPhase};
+use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, ReconcileFinding};
+use crate::limits::CheckedLimits;
 use crate::preflight::{TaskAdmission, Verdict};
-use crate::tasks::{Lacks, TaskControl, TaskForm};
+use crate::tasks::{Lacks, PreparedTask, Retry, TaskControl, TaskForm, TaskOrder};
+use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
+use crate::{AccountEpochPort, Attempt, DomainError, Hearer};
 
 /// The entry `id` of the package of cloud tasks as alpha-web published it.
 fn published(id: &str) -> Value {
@@ -130,8 +139,8 @@ fn the_platform_says_what_the_account_has_and_whether_the_task_is_taken() {
 
 #[test]
 fn i46_prepared_task_authorizes_only_exact_originating_account_and_epoch() {
-    use crate::{AccountNow, DomainError};
-    use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory};
+    use crate::AccountNow;
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 
     let form = TaskForm::of(&described()).unwrap();
     let values = filled(&[("prompt", "summarize")]);
@@ -154,4 +163,98 @@ fn i46_prepared_task_authorizes_only_exact_originating_account_and_epoch() {
     let (authorized_acct, call) = prepared.authorize(&a_epoch1, folder.clone()).unwrap();
     assert_eq!(authorized_acct, acct_a);
     assert_eq!(call.order.unwrap().folder, folder);
+}
+
+/// The task of the described form, which `service` sends for the first account with `said` for the cloud's answer.
+fn send(
+    h: &Harness,
+    service: &CloudJobService,
+    (prepared, folder): (PreparedTask, &str),
+    said: Result<CloudAnswer, MutationFailure<CloudFailure>>,
+) -> Result<DispatchOutcome, DomainError> {
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    h.transport.answer(said);
+    let folder = CanonicalDirectory::new(folder).unwrap();
+    service.send_task(prepared, folder, &CloudRequestPlanner::new(&limits, &consents), &h.ctx())
+}
+
+#[test]
+fn a_task_asked_again_keeps_its_identity_and_a_new_wish_is_a_task_of_its_own() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let (form, values) = (TaskForm::of(&described()).unwrap(), filled(&[("prompt", "summarize")]));
+    let entry = || service.activity(&account(1));
+    let identity = |index: usize| {
+        let sent = h.transport.sent(index);
+        (sent.request_id().clone(), sent.idempotency_key().cloned(), sent.body().to_vec())
+    };
+    let lost = || Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout });
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    let first = form.prepare(&values, &h.account.current()).unwrap();
+    send(&h, &service, (first.clone(), "/work/out"), lost()).unwrap();
+    let unheard = entry().pop().unwrap();
+    assert_eq!(service.retry(&unheard), Retry::AskAgain(unheard.request_id.clone()));
+
+    let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
+    send(&h, &service, (again, "/work/elsewhere"), Ok(CloudAnswer::Accepted { job: job("job_1") })).unwrap();
+    assert_eq!((identity(1), entry().len()), (identity(0), 1), "one wish, one key, one entry, wherever its files go");
+    assert_eq!(service.retry(&entry()[0]), Retry::Nothing, "it runs: there is nothing to ask for");
+
+    let next = form.prepare_or_reask(&values, Some(&entry()[0]), &h.account.current()).unwrap();
+    send(&h, &service, (next, "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_2") })).unwrap();
+    assert_ne!(identity(2).1, identity(0).1);
+    assert_eq!(entry().len(), 2, "two equal wishes stay two");
+
+    // Also one a chat sent and got no answer for is asked again as it was, and not paid for as the form's own.
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let caller = Some(crate::caller_of("/work/out", "ses_1", "build", "call_1", "msg_1"));
+    let of_chat = CloudToolCall { caller, ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, b"{}".to_vec()) };
+    h.transport.answer(lost());
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    service.call(&of_chat, Hearer::Engine, &CloudRequestPlanner::new(&limits, &consents), &h.ctx()).unwrap();
+    let unheard = entry().into_iter().find(|run| run.phase == RunPhase::Unconfirmed).unwrap();
+    let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
+    send(&h, &service, (again, "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_3") })).unwrap();
+    assert_eq!((identity(4), entry().len()), (identity(3), 3));
+
+    // It was composed for a sign-in that is gone: nothing leaves.
+    h.account.switch_to(2);
+    assert_eq!(send(&h, &service, (first, "/work/out"), lost()), Err(DomainError::StaleEpoch));
+    assert_eq!(h.transport.send_count(), 5);
+}
+
+#[test]
+fn trying_again_fetches_what_was_paid_for_and_sends_nothing() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let prepared = TaskForm::of(&described()).unwrap().prepare(&filled(&[("prompt", "p")]), &h.account.current());
+    send(&h, &service, (prepared.unwrap(), "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_1") })).unwrap();
+    let said = json!({ "schema_version": 1, "job_id": "job_1", "status": "completed", "result": null, "error": null });
+    h.transport.answer(Ok(CloudAnswer::Body(said.to_string().into_bytes())));
+    service.query(&job("job_1"), &planner, &h.ctx()).unwrap();
+    let failed = |attempt| {
+        let now = h.clock.monotonic();
+        service.attempted(&job("job_1"), epoch(1), attempt, now, h.account.as_ref(), h.storage.as_ref()).unwrap();
+        assert!(service.due(&account(1), now).is_empty());
+        service.activity(&account(1)).pop().unwrap()
+    };
+    for attempt in [Attempt::Unanswered, Attempt::Failed] {
+        let entry = failed(attempt);
+        assert_eq!(service.retry(&entry), Retry::Fetch, "{attempt:?}");
+        assert_eq!(service.due(&account(1), h.clock.monotonic()).len(), 1);
+    }
+
+    let mut image = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, b"{}".to_vec());
+    let folder = CanonicalDirectory::new("/work/out").unwrap();
+    image.order = Some(TaskOrder { kind: None, folder, session: None });
+    h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
+    let answer = service.call(&image, Hearer::Engine, &planner, &h.ctx()).unwrap();
+    let is_image = |entry: &RunActivity| entry.tool == FirstPartyCloudTool::ImageGenerate;
+    let entry = service.activity(&account(1)).into_iter().find(is_image).unwrap();
+    assert_eq!(service.retry(&entry), Retry::Nothing, "it is on its way");
+    drop(answer);
+    assert_eq!(service.retry(&entry), Retry::Fetch);
+    assert_eq!(h.transport.send_count(), 3, "nothing is asked for a second time");
 }

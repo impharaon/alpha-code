@@ -357,11 +357,6 @@ impl CloudDesk {
         codepuppy_cloud::AccountEpochPort::current_epoch(&self.live) == self.line.epoch
     }
 
-    /// The live account identity and epoch as currently observed.
-    pub(super) fn current_account(&self) -> AccountNow {
-        codepuppy_cloud::AccountEpochPort::current(&self.live)
-    }
-
     /// Ends `schedule`, which was made at this desk, ONLY while its account is still signed in (I-46).
     /// After an account switch, the old operation is frozen and no stale-credential DELETE is sent.
     pub(super) fn take_back(&self, schedule: &CloudScheduleId) {
@@ -901,6 +896,14 @@ pub(super) enum CloudEffect {
 }
 
 impl CloudScope {
+    /// The account is the one of `epoch` now. What is on record of the cloud stays; it is each account's own.
+    pub(super) fn account_is(&self, epoch: AccountEpoch) {
+        self.host.retain_consents(epoch);
+        if let Some(jobs) = self.host.read() {
+            jobs.account_changed(epoch);
+        }
+    }
+
     /// The domain over `state`, whose runs are read later ([`HostCore::read_cloud_runs`]) or by
     /// [`Self::read_here`].
     pub(super) fn start(
@@ -972,14 +975,6 @@ impl HostCore {
     /// How many runs wait until their own account signs in again.
     pub(super) fn cloud_waiting(&self) -> usize {
         self.cloud.host.read().map_or(0, |jobs| jobs.waiting_for_others(self.cloud_account().as_ref()))
-    }
-
-    /// The account is the one of `epoch` now. What is on record of the cloud stays; it is each account's own.
-    pub(super) fn cloud_follows(&self, epoch: AccountEpoch) {
-        self.cloud.host.retain_consents(epoch);
-        if let Some(jobs) = self.cloud.host.read() {
-            jobs.account_changed(epoch);
-        }
     }
 
     pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {

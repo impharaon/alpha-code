@@ -56,7 +56,7 @@ pub use preflight::{Admission, AdmissionCache, AdmissionSaid, TaskAdmission, Ver
 pub use schedules::{
     FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };
-pub use tasks::{Lacks, PreparedTask, TaskControl, TaskField, TaskForm, TaskOrder};
+pub use tasks::{Lacks, PreparedTask, Retry, TaskControl, TaskField, TaskForm, TaskOrder};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,

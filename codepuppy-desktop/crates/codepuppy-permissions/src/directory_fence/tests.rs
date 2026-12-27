@@ -688,4 +688,15 @@ fn literal_directory_coverage_matches_whole_path_components_and_collapses_subfol
             (path == "/Users/me/work/out").then(|| dir("/Volumes/Data/private"))
         });
     assert_eq!(resolved_reads, ["/Volumes/Data/private/*", "*"]);
+
+    // Audit A-2: a saved folder is an identity, never re-resolved; if `/outside/one` is later replaced by a
+    // symlink pointing to `/outside/secret`, neither `still_opened` nor `remembers` transfers the grant.
+    let replaced_stat =
+        DirectoryStat { canonical_dir: dir("/outside/secret"), device_id: 1, inode_id: 99, is_there: true };
+    assert_eq!(replaced_stat.still_opened("/outside/one", &ProtectedRoots::default()), None);
+    assert!(!doc.remembers(&part, &write_facts(target("/outside/one/a.txt", "/outside/secret", 1, 99))));
+    let now_resolved = canonical_folder_resources(&[String::from("/outside/one/*")], |path| {
+        (path == "/outside/one").then(|| dir("/outside/secret"))
+    });
+    assert!(!doc.remembers_action(&part, EXTERNAL_DIRECTORY_ACTION, &now_resolved));
 }

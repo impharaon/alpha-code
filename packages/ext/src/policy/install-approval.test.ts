@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { approvedBefore as tries, type CommandEnd, recordInstallApproval, recordInstallOutcome, settleInstall, takeInstallApproval, installedProgramFolders } from "./install-approval"
@@ -213,6 +213,15 @@ test("a compound install saved per command in capability-rules.json is read by l
     expect(capabilityRulesAllow(readSaved(), "external_directory_read", [`${linkToAllowed}/*`])).toBe(true)
     expect(capabilityRulesAllow(readSaved(), "external_directory", [`${escapeInsideAllowed}/*`])).toBe(false)
     expect(capabilityRulesAllow(readSaved(), "external_directory_read", [`${escapeInsideAllowed}/secret.txt`])).toBe(false)
+
+    // Audit A-2: a saved folder rule is a fixed real-directory identity, never a path to re-resolve later.
+    // Replacing the granted directory path with a symlink to `otherReal` transfers no grant to `otherReal`.
+    renameSync(realAllowed, `${realAllowed}-moved`)
+    symlinkSync(otherReal, realAllowed)
+    expect(capabilityRulesAllow(readSaved(), "external_directory", [`${otherReal}/*`])).toBe(false)
+    expect(capabilityRulesAllow(readSaved(), "external_directory_read", [`${otherReal}/*`])).toBe(false)
+    expect(capabilityRulesAllow(readSaved(), "external_directory", [`${realAllowed}/*`])).toBe(false)
+    expect(capabilityRulesAllow(readSaved(), "external_directory_read", [`${realAllowed}/*`])).toBe(false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

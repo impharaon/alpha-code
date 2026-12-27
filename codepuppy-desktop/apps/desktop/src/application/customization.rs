@@ -16,7 +16,7 @@ use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, Catal
 use codepuppy_extensions::conversion::ConvertedPlugin;
 pub use codepuppy_extensions::foreign_import::ForeignFailure;
 use codepuppy_extensions::foreign_import::{
-    ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession,
+    ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
 use codepuppy_extensions::supervisor::SupervisorEvent;
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -833,6 +833,7 @@ impl ExtensionsScope {
     fn foreign_scan_job(
         &self,
         window: WindowId,
+        scan: ForeignScanToken,
         project: Option<(ProjectId, CanonicalDirectory)>,
         preserve_selection: bool,
     ) -> Job<Self> {
@@ -846,9 +847,9 @@ impl ExtensionsScope {
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
                 if let Some(page) = own.window(window) {
                     if standing.is_current() {
-                        page.foreign.apply_scan(project, scanned, &existing, removals, preserve_selection);
+                        page.foreign.apply_scan(scan, project, scanned, &existing, removals, preserve_selection);
                     } else {
-                        page.foreign.cancel_scan();
+                        page.foreign.cancel_scan(scan);
                     }
                 }
                 None
@@ -860,7 +861,7 @@ impl ExtensionsScope {
             .the_latest("customization.foreign.scan")
             .if_lost(move |own, _, _| {
                 if let Some(page) = own.window(window) {
-                    page.foreign.cancel_scan();
+                    page.foreign.cancel_scan(scan);
                 }
             })
     }
@@ -897,9 +898,9 @@ impl ExtensionsScope {
                             page.close(dialog);
                         }
                         page.tell(customization_binding::foreign_outcome_notice(settled.outcome).map(Said::of));
-                        if settled.rescan {
+                        if let Some(scan) = settled.rescan {
                             let project = page.foreign.project().cloned();
-                            effects.go_on(own.foreign_scan_job(window, project, true));
+                            effects.go_on(own.foreign_scan_job(window, scan, project, true));
                         }
                     }
                 }
@@ -1674,15 +1675,15 @@ impl HostCore {
     /// Starts an off-frame scan of Claude Code and Codex locations for `window`.
     fn start_foreign_scan(&mut self, window: WindowId, preserve_selection: bool) -> Result<(), HostError> {
         let project = self.chat_project(window).map(|(project, _, directory)| (project, directory));
-        if !self.own::<ExtensionsScope>().window(window).is_some_and(|page| page.foreign.begin_scan()) {
+        let Some(scan) = self.own::<ExtensionsScope>().window(window).and_then(|page| page.foreign.begin_scan()) else {
             return Ok(());
-        }
-        let job = self.extensions.foreign_scan_job(window, project, preserve_selection);
+        };
+        let job = self.extensions.foreign_scan_job(window, scan, project, preserve_selection);
         let result = self.submit(job).map_err(HostError::from);
         if result.is_err()
             && let Some(page) = self.own::<ExtensionsScope>().window(window)
         {
-            page.foreign.cancel_scan();
+            page.foreign.cancel_scan(scan);
         }
         self.windows.redraw(window);
         result
@@ -7654,6 +7655,47 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let expected_words =
             codepuppy_ui::i18n::I18nCatalog::new(props.locale).filled(Message::CustomizationRemoved, "agent_b");
         assert_eq!(row_b.failure, Some(expected_words.into()), "removed row must tell the user what happened");
+    }
+
+    #[test]
+    fn foreign_import_stale_scan_receipt_never_ends_active_loading_or_reopens_old_rows() {
+        let fx = ForeignFixture::new("audit-b-stale-scan");
+        let desk = Desk::new("foreign-audit-b-stale-scan");
+        fx.put(&fx.home.join(".claude/agents/ephemeral.md"), b"---\nname: ephemeral\n---\nTemporary agent.\n");
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        assert_eq!(props_of(&rt).foreign.phase, ForeignPhase::Ready);
+        assert_eq!(props_of(&rt).foreign.rows.len(), 1);
+
+        // Delete the source, start a rescan, close & reopen Import before the earlier scan returns.
+        codepuppy_platform::own_files::remove_folder(&fx.home.join(".claude/agents")).unwrap();
+        let release_1 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshForeign).unwrap();
+        let release_2 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::CloseDialog).unwrap();
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Open(PageDialog::Import)).unwrap();
+
+        // Let the superseded earlier scan finish while the newer scan is still blocked.
+        release_1.send(()).unwrap();
+        until(&mut rt, "stale scan receipt settled", |rt| host(rt).pending_background_jobs() == 2);
+
+        assert_eq!(
+            props_of(&rt).foreign.phase,
+            ForeignPhase::Loading,
+            "stale scan receipt must never end the newer scan's Loading state"
+        );
+        assert!(page(&rt).find(FOREIGN_IMPORT_KEY).is_none(), "import button must stay hidden while Loading");
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ImportForeign).unwrap();
+        assert_eq!(desk.installed_count(), 0, "deleted old item must not be importable");
+
+        // Now let the active scan finish: deleted source is gone and phase reaches Ready cleanly.
+        release_2.send(()).unwrap();
+        settle(&mut rt);
+        assert_eq!(props_of(&rt).foreign.phase, ForeignPhase::Ready);
+        assert!(props_of(&rt).foreign.rows.is_empty());
+        assert_eq!(desk.installed_count(), 0);
     }
 
     #[test]

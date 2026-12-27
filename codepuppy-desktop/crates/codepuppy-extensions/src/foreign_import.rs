@@ -625,6 +625,11 @@ pub struct ForeignBatchItem {
     pub removal_stamp: RemovalStamp,
 }
 
+/// Token identifying one in-flight foreign scan; only the scan currently under way may end
+/// [`ForeignImportPhase::Loading`] or replace the session's report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForeignScanToken(u64);
+
 /// Terminal summary once every item in a [`ForeignBatchRunner`] has settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForeignBatchOutcome {
@@ -638,7 +643,7 @@ pub enum ForeignBatchOutcome {
 pub struct ForeignBatchSettlement {
     pub outcome: ForeignBatchOutcome,
     pub close_dialog: bool,
-    pub rescan: bool,
+    pub rescan: Option<ForeignScanToken>,
 }
 
 /// Deduplicated collision category of one foreign row, owned by the domain for pure binding translation.
@@ -745,6 +750,8 @@ impl ForeignBatchRunner {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignImportSession {
     phase: ForeignImportPhase,
+    scan_seq: u64,
+    active_scan: Option<ForeignScanToken>,
     project: Option<(ProjectId, CanonicalDirectory)>,
     report: Option<ScanReport>,
     missing_env: BTreeMap<ForeignIdentity, Vec<String>>,
@@ -779,35 +786,55 @@ impl ForeignImportSession {
         &self.failures
     }
 
-    /// Starts a scan unless an import batch is already running.
-    pub fn begin_scan(&mut self) -> bool {
+    fn allocate_scan(&mut self) -> ForeignScanToken {
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        let token = ForeignScanToken(self.scan_seq);
+        self.active_scan = Some(token);
+        token
+    }
+
+    /// Starts a scan unless an import batch is already running, returning the token that owns
+    /// this scan's loading state.
+    pub fn begin_scan(&mut self) -> Option<ForeignScanToken> {
         if self.phase == ForeignImportPhase::Importing {
-            return false;
+            return None;
         }
         self.phase = ForeignImportPhase::Loading;
         self.failures.clear();
-        true
+        Some(self.allocate_scan())
     }
 
-    /// Rolls back a scan whose background job could not be queued.
-    pub fn cancel_scan(&mut self) {
+    /// Rolls back a scan whose background job could not be queued or was superseded/lost.
+    /// A late receipt of an earlier scan (`token != active_scan`) changes nothing.
+    pub fn cancel_scan(&mut self, token: ForeignScanToken) -> bool {
+        if self.active_scan != Some(token) {
+            return false;
+        }
+        self.active_scan = None;
         if self.phase == ForeignImportPhase::Loading {
             self.phase = if self.report.is_some() { ForeignImportPhase::Ready } else { ForeignImportPhase::Idle };
         }
+        true
     }
 
-    /// Applies a fresh [`ScannedPlaces`] for `project`, settles install names, agent references
-    /// and fingerprints against `existing`, reconciles selection (preserving choices on rescan and
-    /// re-selecting failed entries that are still importable so the user's next press retries only
-    /// what failed), and moves to [`ForeignImportPhase::Ready`].
+    /// Applies a fresh [`ScannedPlaces`] for `project` ONLY when `token` matches the active scan,
+    /// settles install names, agent references and fingerprints against `existing`, reconciles
+    /// selection (preserving choices on rescan and re-selecting failed entries that are still
+    /// importable so the user's next press retries only what failed), and moves to
+    /// [`ForeignImportPhase::Ready`].
     pub fn apply_scan(
         &mut self,
+        token: ForeignScanToken,
         project: Option<(ProjectId, CanonicalDirectory)>,
         scanned: ScannedPlaces,
         existing: &[ExistingEntry],
         removals: RemovalTracker,
         preserve_selection: bool,
-    ) {
+    ) -> bool {
+        if self.active_scan != Some(token) {
+            return false;
+        }
+        self.active_scan = None;
         let ScannedPlaces { mut report, missing_env } = scanned;
         settle_batch(&mut report.entries, existing);
         let install_names: BTreeMap<ForeignIdentity, String> = report
@@ -843,6 +870,7 @@ impl ForeignImportSession {
         self.selected = selected;
         self.report = Some(report);
         self.phase = ForeignImportPhase::Ready;
+        true
     }
 
     /// Projects every discovered entry with its settled status, deduplicated conflict kinds,
@@ -976,11 +1004,12 @@ impl ForeignImportSession {
         match completion.outcome {
             ForeignBatchOutcome::AllSucceeded { .. } => {
                 self.phase = ForeignImportPhase::Ready;
-                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: true, rescan: false }
+                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: true, rescan: None }
             }
             ForeignBatchOutcome::Partial { .. } | ForeignBatchOutcome::AllFailed { .. } => {
                 self.phase = ForeignImportPhase::Loading;
-                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: false, rescan: true }
+                let rescan = Some(self.allocate_scan());
+                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: false, rescan }
             }
         }
     }
@@ -1341,20 +1370,21 @@ mod tests {
 
         let mut session = ForeignImportSession::default();
         let proj = (ProjectId::new("proj").unwrap(), CanonicalDirectory::new("/proj").unwrap());
-        assert!(session.begin_scan());
-        session.apply_scan(
+        let scan_1 = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan_1,
             Some(proj.clone()),
             ScannedPlaces { report: report_1.clone(), missing_env: BTreeMap::new() },
             &[],
             RemovalTracker::default(),
             false,
-        );
+        ));
         assert_eq!(session.selected().len(), 2);
 
         let (first, runner) = session.take_batch().expect("first press starts batch");
         assert_eq!(session.phase(), ForeignImportPhase::Importing);
         assert!(session.take_batch().is_none(), "second press while importing is a no-op");
-        assert!(!session.begin_scan(), "scan cannot interrupt an active batch");
+        assert!(session.begin_scan().is_none(), "scan cannot interrupt an active batch");
 
         // First entry fails, second entry still runs and succeeds.
         assert_eq!(
@@ -1371,7 +1401,8 @@ mod tests {
         };
         assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
         let settled = session.finish_batch(completion);
-        assert!(settled.rescan && !settled.close_dialog);
+        let rescan = settled.rescan.expect("partial failure allocates a rescan token");
+        assert!(!settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
 
         // Rescan sees second entry already committed (Unchanged) and first entry still New.
@@ -1398,13 +1429,14 @@ mod tests {
             files: vec![file],
             existing: existing_after.clone(),
         });
-        session.apply_scan(
+        assert!(session.apply_scan(
+            rescan,
             Some(proj),
             ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
             &existing_after,
             RemovalTracker::default(),
             true,
-        );
+        ));
         assert_eq!(session.phase(), ForeignImportPhase::Ready);
         assert_eq!(session.selected().len(), 1);
         assert!(session.selected().contains(&first.identity), "only the failed entry is selected for the second press");
@@ -1460,14 +1492,15 @@ mod tests {
         let report =
             scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
         let mut session = ForeignImportSession::default();
-        assert!(session.begin_scan());
-        session.apply_scan(
+        let scan = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan,
             None,
             ScannedPlaces { report, missing_env: BTreeMap::new() },
             &[],
             RemovalTracker::default(),
             false,
-        );
+        ));
         let (first, runner) = session.take_batch().unwrap();
         assert_eq!(first.target_scope, Err(ForeignFailure::ProjectClosed));
         let ForeignBatchProgress::Continue { next: second, runner } =
@@ -1479,7 +1512,7 @@ mod tests {
             panic!("expected finished batch");
         };
         let settled = session.finish_batch(completion);
-        assert!(settled.rescan && !settled.close_dialog);
+        assert!(settled.rescan.is_some() && !settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
         assert!(!session.selected().contains(&second.identity), "succeeded item must leave selection on settle");
         assert!(session.take_batch().is_none(), "must not build a batch from stale report while Loading");
@@ -1502,13 +1535,15 @@ mod tests {
             fingerprint: None,
         }];
         let mut session = ForeignImportSession::default();
-        session.apply_scan(
+        let scan = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan,
             None,
             ScannedPlaces { report, missing_env: BTreeMap::new() },
             &existing,
             RemovalTracker::default(),
             false,
-        );
+        ));
         let (item, _) = session.take_batch().unwrap();
         assert_eq!(item.install_name, "docs-project");
         let accepted = item.plugin.unwrap().accept().unwrap();
@@ -1581,7 +1616,9 @@ mod tests {
         });
         let proj_entry_id = report.entries.iter().find(|e| e.scope == ForeignScope::Project).unwrap().identity.clone();
         let mut session = ForeignImportSession::default();
-        session.apply_scan(
+        let scan = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan,
             Some(proj.clone()),
             ScannedPlaces {
                 report,
@@ -1590,7 +1627,7 @@ mod tests {
             &existing,
             RemovalTracker::default(),
             false,
-        );
+        ));
         let rows = session.rows();
         assert_eq!(rows.len(), 3);
         let proj_row = rows.iter().find(|r| r.entry.identity == proj_entry_id).unwrap();
@@ -1612,7 +1649,7 @@ mod tests {
             succeeded: BTreeSet::new(),
             failures: BTreeMap::new(),
         });
-        assert!(settled.close_dialog && !settled.rescan);
+        assert!(settled.close_dialog && settled.rescan.is_none());
         assert_eq!(session.phase(), ForeignImportPhase::Ready);
     }
 
@@ -1667,14 +1704,15 @@ mod tests {
 
         let mut tracker = RemovalTracker::default();
         let mut session = ForeignImportSession::default();
-        assert!(session.begin_scan());
-        session.apply_scan(
+        let scan_1 = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan_1,
             None,
             ScannedPlaces { report: report_1, missing_env: BTreeMap::new() },
             &[],
             tracker.clone(),
             false,
-        );
+        ));
         let (first, runner) = session.take_batch().unwrap();
         let ForeignBatchProgress::Continue { next: second, runner } =
             runner.record_step(first.identity.clone(), Ok(true))
@@ -1696,16 +1734,80 @@ mod tests {
         };
         assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
         let settled = session.finish_batch(completion);
-        assert!(settled.rescan && !settled.close_dialog);
+        let rescan = settled.rescan.expect("removed item triggers rescan");
+        assert!(!settled.close_dialog);
         assert!(
             !session.selected().contains(&second.identity),
             "removed entry must leave selection immediately on finish_batch"
         );
 
         let report_2 = scan(&ScanInput { open_project: None, files: vec![file_a, file_b], existing: Vec::new() });
-        session.apply_scan(None, ScannedPlaces { report: report_2, missing_env: BTreeMap::new() }, &[], tracker, true);
+        assert!(session.apply_scan(
+            rescan,
+            None,
+            ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
+            &[],
+            tracker,
+            true,
+        ));
         let row_b = session.rows().into_iter().find(|r| r.entry.identity == second.identity).unwrap();
         assert!(!row_b.selected, "removed entry must not auto-reselect after rescan");
         assert_eq!(row_b.failure, Some(ForeignFailure::Removed));
+    }
+
+    #[test]
+    fn stale_scan_receipt_changes_neither_phase_nor_rows_nor_selection() {
+        let old_file = cmd_source(PlaceId::ClaudeUserAgents, "old.md", "---\nname: old\n---\nOld.\n");
+        let new_file = cmd_source(PlaceId::ClaudeUserAgents, "fresh.md", "---\nname: fresh\n---\nFresh.\n");
+        let report_initial =
+            scan(&ScanInput { open_project: None, files: vec![old_file.clone()], existing: Vec::new() });
+        let report_stale = scan(&ScanInput { open_project: None, files: vec![old_file], existing: Vec::new() });
+        let report_current = scan(&ScanInput { open_project: None, files: vec![new_file], existing: Vec::new() });
+
+        let mut session = ForeignImportSession::default();
+        let initial = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            initial,
+            None,
+            ScannedPlaces { report: report_initial, missing_env: BTreeMap::new() },
+            &[],
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(session.phase(), ForeignImportPhase::Ready);
+
+        // Two overlapping scans: scan_1 is superseded by scan_2 before either finishes.
+        let scan_1 = session.begin_scan().unwrap();
+        let scan_2 = session.begin_scan().unwrap();
+        assert_ne!(scan_1, scan_2);
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+
+        // Stale cancel_scan and stale apply_scan must both be ignored completely.
+        assert!(!session.cancel_scan(scan_1));
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+        assert!(session.take_batch().is_none());
+        assert!(!session.apply_scan(
+            scan_1,
+            None,
+            ScannedPlaces { report: report_stale, missing_env: BTreeMap::new() },
+            &[],
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+        assert_eq!(session.rows()[0].entry.name, "old");
+
+        // Only the active scan ends Loading and updates rows.
+        assert!(session.apply_scan(
+            scan_2,
+            None,
+            ScannedPlaces { report: report_current, missing_env: BTreeMap::new() },
+            &[],
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(session.phase(), ForeignImportPhase::Ready);
+        assert_eq!(session.rows().len(), 1);
+        assert_eq!(session.rows()[0].entry.name, "fresh");
     }
 }

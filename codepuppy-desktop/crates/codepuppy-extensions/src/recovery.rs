@@ -85,7 +85,7 @@ pub fn plan_startup_recovery(
 }
 
 /// Tells `supervisor` about every host-code load attempt left under way by the prior run, returning
-/// the resulting supervisor events to persist.
+/// what it makes of them.
 pub fn settle_left_over_attempts(
     supervisor: &mut HostCodeSupervisor,
     left: Vec<BeginAttempt>,

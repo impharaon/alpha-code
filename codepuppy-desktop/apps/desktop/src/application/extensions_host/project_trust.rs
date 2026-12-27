@@ -56,7 +56,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         let record =
             ProjectTrustRecord { project, path, decision, prompt_version: TRUST_PROMPT_VERSION, decided_at: at };
         self.db(at)?.record_project_trust_tx(&record)?;

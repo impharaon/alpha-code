@@ -115,7 +115,7 @@ use codepuppy_extensions::standing::{
 };
 use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
-    TripReason,
+    TripReason, Unrecorded,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::{
@@ -1187,7 +1187,7 @@ pub struct ExtensionsHost {
     /// The files the windows showed when they were last looked at.
     shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
-    /// Host-code attempts the engine asked for, as the ledger last recorded them.
+    /// What code each load of an engine is of. How it went the supervisor knows.
     attempts: HashMap<HostCodeAttemptId, HostCodeAttemptRecord>,
     /// The committed rows and their runtime snapshot as last read after a recovery or a commit.
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
@@ -1852,9 +1852,8 @@ impl ExtensionsHost {
         let on = self.decide_usable();
         self.turns.starts_with(on);
         if !disposition.tell_left_under_way.is_empty() {
-            let events = settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
-            self.attempts.extend(left_attempts.into_iter().map(|load| (load.attempt.clone(), load)));
-            self.record(&events, now);
+            settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
+            self.record(now);
         }
     }
 
@@ -2012,7 +2011,7 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         self.observe(at);
         let mut record = admit(install).map_err(CustomizationError::Refused)?;
-        self.save_quarantines(at);
+        self.save_loads(at);
         let key = PackageKey { id: record.package_id.clone(), scope: record.scope.install_scope() };
         if let Some(previous) = self.committed.packages.iter().find(|row| row.key == key) {
             // An update keeps the components the user switched; host code follows its consent.
@@ -2062,7 +2061,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         let mut rows = self.committed.packages.iter();
         if enabled && rows.any(|row| row.key == *key && self.awaits_code_consent(row)) {
             return Err(CustomizationError::CodeNotAllowed);
@@ -2081,7 +2080,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
@@ -2119,10 +2118,11 @@ impl ExtensionsHost {
     /// behind the user's back.
     pub fn uninstall(&mut self, key: &PackageKey, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         self.db(at)?.uninstall_package_tx(key, at)?;
         // Of what they agreed to before, nothing may bring it back.
         self.removals.record_removal(key.clone());
+        self.supervisor.package_removed(key);
         self.settle(at)
     }
 

@@ -1529,7 +1529,8 @@ impl HostCore {
     }
 
     /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after
-    /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code.
+    /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code. What the
+    /// ledger did not take so far of how the code went is told again.
     pub(super) fn follow_plugin_code(&mut self) {
         let now = self.kernel.clock.monotonic();
         if self.extensions.looked.is_some_and(|last| now.saturating_elapsed_since(last) < LOOK_NANOS) {
@@ -1543,11 +1544,9 @@ impl HostCore {
             host.look_at_code(engine.running_generation(), clock.as_ref())
         };
         self.extensions.looked = Some(now);
-        if found.is_empty() {
-            return;
-        }
+        let Some(found) = found else { return };
         let record = move || -> Settle<ExtensionsScope> {
-            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc()));
+            let ((), look) = act_and_look(&host, |host| host.record(clock.now_utc()));
             // Only now: the next engine finds held back what is not to be loaded any more.
             for event in found {
                 if let SupervisorEvent::GenerationFailed { generation, .. } = event {
@@ -3432,7 +3431,8 @@ mod tests {
         let judged = |after: u32| {
             desk.clock.advance_millis(after);
             host.flush_background();
-            host.core.borrow_mut().extensions_inline(|host, clock| host.look_at_code(Some(GENERATION), clock))
+            let looked = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.look_at_code(Some(GENERATION), clock);
+            host.core.borrow_mut().extensions_inline(looked).unwrap_or_default()
         };
         assert_eq!(judged(0), []);
         host.power_changed(PowerChange::WillSleep);
@@ -4537,6 +4537,8 @@ mod tests {
             let held = desk.ledger().load_quarantined_packages().unwrap();
             let held: Vec<_> = held.into_iter().map(|row| row.package).collect();
             assert_eq!(held, [keys[1 - gone].clone()], "{gone} is gone");
+            let looks = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.look_at_code(None, clock);
+            assert_eq!(host(&rt).core.borrow_mut().extensions_inline(looks), None, "nothing is left to record");
         }
     }
 

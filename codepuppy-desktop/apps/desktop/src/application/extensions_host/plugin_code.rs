@@ -4,11 +4,20 @@
 use super::*;
 
 impl ExtensionsHost {
-    /// Records what broke and is not on record yet, and has the engines go by it. What the ledger refuses now is
-    /// tried again before the next change, and counts all the same.
-    pub(super) fn save_quarantines(&mut self, at: UtcTimestamp) {
+    /// Records what became of the code that was loaded, as far as that is not on record yet, and has the engines go by
+    /// what broke. What the ledger refuses now is tried again before the next change and at the next look, and counts
+    /// all the same.
+    pub(super) fn save_loads(&mut self, at: UtcTimestamp) {
         let Ok(Some(ledger)) = self.store.existing() else { return };
-        if self.supervisor.record_trips(|trip| ledger.record_host_code_quarantine_tx(trip).is_ok()) {
+        let has_tripped = self.supervisor.record(|what| match what {
+            Unrecorded::Trip(trip) => ledger.record_host_code_quarantine_tx(trip).is_ok(),
+            // What is not installed any more is not in there either.
+            Unrecorded::Attempt(load, phase) => matches!(
+                ledger.record_host_code_phase_tx(load, phase.into(), at),
+                Ok(()) | Err(PackagesDbError::NotInstalled)
+            ),
+        });
+        if has_tripped {
             self.settle(at).ok();
         }
     }
@@ -24,23 +33,14 @@ impl ExtensionsHost {
     /// stops loading the package now and after a restart.
     pub fn host_code_crashed(&mut self, report: &CrashReport, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
         let events = self.supervisor.report_crash(report, clock);
-        self.record(&events, clock.now_utc());
+        self.record(clock.now_utc());
         events
     }
 
     /// The host has the engine of `generation` end: that is how the loads end that are still in it.
     pub(in crate::application) fn host_code_let_go(&mut self, generation: EngineGeneration) {
         self.supervisor.planned_stop(generation);
-        self.end_loads_of(generation);
-    }
-
-    /// Records that the loads the engine of `generation` still has end with it as planned.
-    fn end_loads_of(&mut self, generation: EngineGeneration) {
-        let of_it = self.attempts.iter().filter(|(_, load)| load.generation == generation);
-        let loads: Vec<HostCodeAttemptId> = of_it.map(|(load, _)| load.clone()).collect();
-        for load in loads {
-            self.record_phase(&load, HostCodePhase::PlannedStop).ok();
-        }
+        self.save_loads(self.last_seen);
     }
 
     /// The computer goes to sleep: the code of a package is not held to what it does not do meanwhile.
@@ -53,14 +53,15 @@ impl ExtensionsHost {
         self.supervisor.notify_system_wake(clock);
     }
 
-    /// What the supervisor makes of the code of the packages in the engine that is `running`. It is for
-    /// [`Self::record`] to keep, which needs the disk.
+    /// What the supervisor makes of the code of the packages in the engine that is `running`, while there is anything
+    /// for [`Self::record`] to keep, which needs the disk.
     pub(in crate::application) fn look_at_code(
         &mut self,
         running: Option<EngineGeneration>,
         clock: &dyn ClockPort,
-    ) -> Vec<SupervisorEvent> {
-        self.supervisor.look(running, clock)
+    ) -> Option<Vec<SupervisorEvent>> {
+        let found = self.supervisor.look(running, clock);
+        (!self.supervisor.is_recorded()).then_some(found)
     }
 
     /// Whether the engine of `generation` has code of a package in it.
@@ -69,22 +70,9 @@ impl ExtensionsHost {
     }
 
     /// Records what the supervisor found `at` that time.
-    pub(in crate::application) fn record(&mut self, events: &[SupervisorEvent], at: UtcTimestamp) {
+    pub(in crate::application) fn record(&mut self, at: UtcTimestamp) {
         self.observe(at);
-        for event in events {
-            match event {
-                SupervisorEvent::AttemptFailed { attempt, .. } => {
-                    self.record_phase(attempt, HostCodePhase::Failed).ok();
-                }
-                SupervisorEvent::AttemptHealthy { attempt } => {
-                    self.record_phase(attempt, HostCodePhase::Healthy).ok();
-                }
-                // It ends for one of them, and so do the others that are in it.
-                SupervisorEvent::GenerationFailed { generation, .. } => self.end_loads_of(*generation),
-                SupervisorEvent::PackageQuarantined { .. } => {}
-            }
-        }
-        self.save_quarantines(at);
+        self.save_loads(at);
         self.note_turned();
     }
 
@@ -103,9 +91,7 @@ impl ExtensionsHost {
             self.settle(at)?;
             self.supervisor.reenable(key)?;
         } else {
-            self.reload()?;
-            self.publish(at)?;
-            self.load_noted();
+            self.go_by_committed(at)?;
         }
         self.note_turned();
         Ok(())
@@ -219,32 +205,18 @@ impl ExtensionsHost {
             started_at: at,
             phase: HostCodePhase::Importing,
         };
-        self.save_quarantines(at);
+        self.save_loads(at);
         let db = self.db(at).map_err(|_| HostCodeError::TransactionFailed)?;
         db.record_host_code_attempt_tx(&record).map_err(|_| HostCodeError::TransactionFailed)?;
-        let begun = record.begun();
-        self.attempts.insert(attempt.clone(), record);
-        if let Err(refused) = self.supervisor.begin_attempt(begun) {
-            self.record_phase(&attempt, HostCodePhase::PlannedStop).ok();
+        if let Err(refused) = self.supervisor.begin_attempt(record.begun()) {
+            self.save_loads(at);
             return Err(match refused {
                 SupervisorError::Quarantined => HostCodeError::Quarantined,
                 _ => HostCodeError::RuntimeUnavailable,
             });
         }
+        self.attempts.insert(attempt.clone(), record);
         Ok(attempt)
-    }
-
-    /// Records the next phase of an attempt the engine asked for.
-    fn record_phase(&mut self, attempt: &HostCodeAttemptId, phase: HostCodePhase) -> Result<(), CustomizationError> {
-        if !self.attempts.contains_key(attempt) {
-            return Ok(());
-        }
-        let at = self.last_seen;
-        self.db(at)?.record_host_code_phase_tx(attempt, phase, at)?;
-        if matches!(phase, HostCodePhase::Failed | HostCodePhase::PlannedStop) {
-            self.attempts.remove(attempt);
-        }
-        Ok(())
     }
 
     /// The engine of `attempt` runs the code it was started for, which counts for the package while that is what is
@@ -269,23 +241,28 @@ impl ExtensionsHost {
     }
 
     /// How a load ended, as the engine reports it. A load that failed quarantines the package at
-    /// once; `ok` is whether the outcome was taken.
+    /// once; `ok` is whether the outcome was taken. The engine takes back code whose outcome was not, so that waits for
+    /// no ledger.
     pub fn host_code_settle(
         &mut self,
         generation: EngineGeneration,
         request: &HostCodeSettleRequest,
         clock: &dyn ClockPort,
     ) -> HostCodeSettleReply {
-        self.observe(clock.now_utc());
+        let at = clock.now_utc();
+        self.observe(at);
         let attempt = &request.attempt_id;
-        if self.attempts.get(attempt).is_none_or(|record| record.generation != generation) {
+        if self.supervisor.attempt(attempt).is_none_or(|load| load.generation != generation) {
             return HostCodeSettleReply { ok: false };
         }
         let ok = match &request.outcome {
             HostCodeOutcome::SetupComplete => {
-                self.see_loaded(attempt);
-                self.supervisor.import_settled(attempt, clock).is_ok()
-                    && self.record_phase(attempt, HostCodePhase::Active).is_ok()
+                let is_taken = self.supervisor.import_settled(attempt, clock).is_ok();
+                if is_taken {
+                    self.see_loaded(attempt);
+                }
+                self.save_loads(at);
+                is_taken
             }
             HostCodeOutcome::LoadFailed { reason, .. } => {
                 let reason = match reason {
@@ -293,7 +270,7 @@ impl ExtensionsHost {
                     HostCodeLoadFailure::ReservedId => TripReason::ReservedId,
                 };
                 let report = CrashReport { generation, attempt: Some(attempt.clone()), reason };
-                !self.host_code_crashed(&report, clock).is_empty() && self.supervisor.is_recorded()
+                !self.host_code_crashed(&report, clock).is_empty()
             }
         };
         HostCodeSettleReply { ok }

@@ -530,7 +530,8 @@ impl AccountService {
     }
 
     /// The same where `remove` takes each slot away as [`Ports::clear`] does: a clear of the data root knows
-    /// which file is in it.
+    /// which file is in it. The stored sign-in is noted to be over before it goes, so it is over in the next run
+    /// wherever the application ends.
     pub fn forget_all_credentials_by(&self, remove: impl Fn(CredentialSlot) -> Persisted) -> Applied {
         let mut state = self.state();
         state.next_epoch();
@@ -542,10 +543,13 @@ impl AccountService {
         state.byok = ByokKeyTable::default();
         state.byok_known = true;
         state.env_secrets = AllowedEnvSecrets::default();
+        let left = self.ports.note_sign_in_over(state.epoch).map_or(SignInLeft::Unnoted, |()| SignInLeft::Noted);
         let mut persisted = Ok(());
         for slot in CredentialSlot::ALL {
-            let cleared =
-                if slot == CredentialSlot::Auth { self.end_stored(&mut state, &remove) } else { remove(slot) };
+            let cleared = remove(slot);
+            if slot == CredentialSlot::Auth {
+                state.left = cleared.is_err().then_some(left);
+            }
             if persisted.is_ok() {
                 persisted = cleared;
             }
@@ -609,14 +613,14 @@ impl AccountService {
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
-        let persisted = self.end_stored(&mut state, |slot| self.ports.clear(slot));
+        let persisted = self.end_stored(&mut state);
         self.applied(&state, persisted)
     }
 
-    /// Has `remove` take the stored sign-in away, whose epoch has ended: who signed out stays signed out in every
-    /// later run. One that cannot be removed is noted to be over and stays due for [`Self::remove_what_is_left`].
-    fn end_stored(&self, state: &mut State, remove: impl Fn(CredentialSlot) -> Persisted) -> Persisted {
-        let removed = remove(CredentialSlot::Auth);
+    /// Removes the stored sign-in, whose epoch has ended: who signed out stays signed out in every later run. One
+    /// that cannot be removed is noted to be over and stays due for [`Self::remove_what_is_left`].
+    fn end_stored(&self, state: &mut State) -> Persisted {
+        let removed = self.ports.clear(CredentialSlot::Auth);
         state.left = removed.is_err().then(|| match self.ports.note_sign_in_over(state.epoch) {
             Ok(()) => SignInLeft::Noted,
             Err(_) => SignInLeft::Unnoted,
@@ -633,7 +637,7 @@ impl AccountService {
     pub fn remove_what_is_left(&self) -> Option<SignInLeft> {
         let mut state = self.state();
         if state.left.is_some() {
-            self.end_stored(&mut state, |slot| self.ports.clear(slot)).ok();
+            self.end_stored(&mut state).ok();
         }
         state.left
     }
@@ -719,7 +723,7 @@ impl AccountService {
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
                 state.next_epoch();
                 state.auth = AuthState::ReauthRequired;
-                let persisted = self.end_stored(&mut state, |slot| self.ports.clear(slot));
+                let persisted = self.end_stored(&mut state);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::UnusableResponse }) => {

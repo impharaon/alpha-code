@@ -70,8 +70,8 @@ impl PlatformOwnedRootWiper {
 }
 
 impl RootWipePort for PlatformOwnedRootWiper {
-    fn wipe_root(&self, root: &Path) -> RootWipeOutcome {
-        Self::translate(codepuppy_platform::system::wipe::wipe_owned_root(root, self.0.as_ref()))
+    fn wipe_root(&self, root: &Path, keeps: Option<&Path>) -> RootWipeOutcome {
+        Self::translate(codepuppy_platform::system::wipe::wipe_owned_root(root, keeps, self.0.as_ref()))
     }
 
     fn wipe_subpath(&self, root: &Path, relative: &Path) -> RootWipeOutcome {

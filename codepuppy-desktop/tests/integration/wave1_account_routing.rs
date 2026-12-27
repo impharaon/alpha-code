@@ -1368,6 +1368,50 @@ fn who_signed_out_stays_signed_out_in_later_runs_although_the_stored_sign_in_cou
     assert_eq!(is_in(&host), (AuthState::SignedIn, Some(String::from("acct_a"))));
 }
 
+/// The same with everything cleared: what says that the sign-in is over goes no sooner than the sign-in, so the
+/// application may end wherever the clear is.
+#[cfg(unix)]
+#[test]
+fn who_cleared_everything_is_signed_out_in_later_runs_although_the_stored_sign_in_could_not_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("w1-cleared-out", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let stored = composition.layout.path(LayoutKey::Auth).to_path_buf();
+    let hold = |mode| fs::set_permissions(stored.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+    let is_in = |host: &DesktopHost| {
+        let account = host.account_snapshot().unwrap();
+        (account.auth_state, account.account.map(|account| account.as_str().to_owned()))
+    };
+    let out = (AuthState::SignedOut, None);
+
+    let rt = signed_in(&composition, &Arc::new(Website::default()), false);
+    hold(0o500);
+    host_of(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
+    // The application ends after the files went and before it heard of that.
+    let deadline = std::time::Instant::now() + StepGate::PATIENCE;
+    while !(matches!(host_of(&rt).clear_phase(), ClearPhase::Wiping { .. })
+        && host_of(&rt).runtime_diagnostics().lane_loads()["engine"].unread == 1)
+    {
+        assert!(std::time::Instant::now() < deadline, "{:?}", host_of(&rt).clear_phase());
+        if !matches!(host_of(&rt).clear_phase(), ClearPhase::Wiping { .. }) {
+            host_of(&rt).poll_background();
+        }
+        std::thread::yield_now();
+    }
+    drop(rt);
+    assert!(stored.exists());
+
+    for is_held in [true, false] {
+        hold(if is_held { 0o500 } else { 0o700 });
+        let host = connected(&composition, &Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+        let _rt = runtime(host.open_window(Surface::Account), false);
+        host.poll_background();
+        host.flush_background();
+        assert_eq!(is_in(&host), out, "held: {is_held}");
+        assert_eq!(stored.exists(), is_held);
+    }
+}
+
 // ── the user's own provider keys (EP-06) ────────────────────────────────────────────────────
 
 fn provider(id: &str) -> ProviderId {

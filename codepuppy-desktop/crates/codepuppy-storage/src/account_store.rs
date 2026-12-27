@@ -33,6 +33,7 @@ use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailu
 use serde_json::{Map, Value, json};
 
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
+use crate::layout::relative_path;
 
 /// Version of the sealed credential envelope.
 const ENVELOPE_VERSION: u64 = 1;
@@ -41,7 +42,7 @@ const DISCOVERY_SCHEMA: u64 = 1;
 /// Version of the note about a sign-in that is over.
 const OVER_SCHEMA: u64 = 1;
 /// Below the state folder, so it can be written where the credentials cannot be: `{"v":1,"epoch":<epoch>}`.
-pub(crate) const OVER_FILE: &str = "signed-out.json";
+const OVER_FILE: &str = "signed-out.json";
 /// Purpose name of the archive credential inside a sealed auth record.
 const ARCHIVE_PURPOSE: &str = "archive";
 
@@ -53,6 +54,11 @@ pub(crate) const fn key_of(slot: CredentialSlot) -> LayoutKey {
         CredentialSlot::ByokKeys => LayoutKey::ByokKeys,
         CredentialSlot::EnvAllowlist => LayoutKey::EnvFile,
     }
+}
+
+/// Where in the data root it is noted that a stored sign-in is over.
+pub(crate) fn over_note() -> PathBuf {
+    Path::new(relative_path(LayoutKey::State)).join(OVER_FILE)
 }
 
 /// What a cold start found in the credential files.
@@ -90,7 +96,7 @@ impl CredentialFileStore {
     ) -> Self {
         Self {
             auth: layout.path(key_of(CredentialSlot::Auth)).to_path_buf(),
-            over: layout.path(LayoutKey::State).join(OVER_FILE),
+            over: layout.root().join(over_note()),
             pkce: layout.path(key_of(CredentialSlot::Pkce)).to_path_buf(),
             byok: layout.path(key_of(CredentialSlot::ByokKeys)).to_path_buf(),
             env: layout.path(key_of(CredentialSlot::EnvAllowlist)).to_path_buf(),

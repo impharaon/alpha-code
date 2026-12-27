@@ -13,7 +13,7 @@ use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_workspace::{ClearLevel, WipeAuthorization};
 
-use crate::account_store::key_of;
+use crate::account_store::{key_of, over_note};
 use crate::io::WriteHardening;
 use crate::layout::relative_path;
 
@@ -26,10 +26,24 @@ pub enum RootWipeOutcome {
     ForeignRoot,
 }
 
+impl RootWipeOutcome {
+    /// Both, one after the other.
+    fn and(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Wiped { removed, mut remaining }, Self::Wiped { removed: more, remaining: left }) => {
+                remaining.extend(left);
+                Self::Wiped { removed: removed + more, remaining }
+            }
+            _ => Self::ForeignRoot,
+        }
+    }
+}
+
 /// Platform-backed directory wiper that verifies data-root ownership right before opening the root
 /// handle and deletes entries strictly relative to that opened handle.
 pub trait RootWipePort: Send + Sync {
-    fn wipe_root(&self, root: &Path) -> RootWipeOutcome;
+    /// Removes everything but `keeps` and what leads to it, which is not named.
+    fn wipe_root(&self, root: &Path, keeps: Option<&Path>) -> RootWipeOutcome;
     /// Removes `relative`, a link as itself. What is only reached through one stays, and is named.
     fn wipe_subpath(&self, root: &Path, relative: &Path) -> RootWipeOutcome;
 }
@@ -127,7 +141,18 @@ impl DataRootWiper {
                 DataWipeError::ForeignRoot => StorageFailure::OutsideDataRoot,
                 _ => StorageFailure::Other,
             })
-        })
+        })?;
+        if slot == CredentialSlot::Auth {
+            // One that stays is about no later sign-in.
+            self.wipe_subpath(&over_note());
+        }
+        Ok(())
+    }
+
+    /// Whether a stored sign-in is still there, or may be.
+    fn holds_sign_in(&self) -> bool {
+        let found = fs::symlink_metadata(self.root.join(relative_path(LayoutKey::Auth)));
+        !found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// Removes `relative` from the folder of the credentials. Where a link stands in the place of that folder, the
@@ -160,7 +185,8 @@ impl DataRootWiper {
     }
 
     /// Removes every entry inside the root and classifies any remaining entries between connector
-    /// credentials (`credentials/packages`, `opencode.db`) and general app data.
+    /// credentials (`credentials/packages`, `opencode.db`) and general app data. The note that a stored
+    /// sign-in is over goes no sooner than that sign-in.
     pub fn wipe_classified(
         &self,
         authorization: &WipeAuthorization,
@@ -171,10 +197,15 @@ impl DataRootWiper {
         if self.root.parent().is_none() {
             return Err(DataWipeError::UnsafeRoot);
         }
-        let outcome = match &self.wiper {
-            Some(wiper) => wiper.wipe_root(&self.root),
-            None => fallback_wipe_root(&self.root),
+        let note = over_note();
+        let keeps = self.holds_sign_in().then_some(note.as_path());
+        let mut outcome = match &self.wiper {
+            Some(wiper) => wiper.wipe_root(&self.root, keeps),
+            None => fallback_wipe_root(&self.root, keeps),
         };
+        if keeps.is_some() && !self.holds_sign_in() {
+            outcome = outcome.and(self.wipe_subpath(Path::new(relative_path(LayoutKey::State))));
+        }
         let (removed, remaining) = match outcome {
             RootWipeOutcome::ForeignRoot => return Err(DataWipeError::ForeignRoot),
             RootWipeOutcome::Wiped { removed, remaining } => (removed, remaining),
@@ -198,7 +229,7 @@ impl DataRootWiper {
     }
 }
 
-fn fallback_remove_relative(base: &Path, rel: &Path, remaining: &mut Vec<PathBuf>) -> bool {
+fn fallback_remove_relative(base: &Path, rel: &Path, keeps: Option<&Path>, remaining: &mut Vec<PathBuf>) -> bool {
     let full = base.join(rel);
     let meta = match fs::symlink_metadata(&full) {
         Ok(meta) => meta,
@@ -209,22 +240,16 @@ fn fallback_remove_relative(base: &Path, rel: &Path, remaining: &mut Vec<PathBuf
         }
     };
     if meta.file_type().is_dir() {
-        let before = remaining.len();
-        match fs::read_dir(&full) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => {
-                            let child = rel.join(entry.file_name());
-                            fallback_remove_relative(base, &child, remaining);
-                        }
-                        Err(_) => remaining.push(rel.to_path_buf()),
-                    }
-                }
+        let children: Vec<_> = match fs::read_dir(&full).and_then(Iterator::collect) {
+            Ok(children) => children,
+            Err(_) => {
+                remaining.push(rel.to_path_buf());
+                return false;
             }
-            Err(_) => remaining.push(rel.to_path_buf()),
-        }
-        if remaining.len() > before {
+        };
+        let gone = |child: fs::DirEntry| fallback_remove_relative(base, &rel.join(child.file_name()), keeps, remaining);
+        // Each is tried, whatever became of the one before.
+        if children.into_iter().map(gone).filter(|is_gone| !is_gone).count() > 0 {
             return false;
         }
         if fs::remove_dir(&full).is_ok() {
@@ -233,6 +258,8 @@ fn fallback_remove_relative(base: &Path, rel: &Path, remaining: &mut Vec<PathBuf
             remaining.push(rel.to_path_buf());
             false
         }
+    } else if keeps.is_some_and(|keeps| keeps.starts_with(rel)) {
+        false
     } else if fs::remove_file(&full).is_ok() {
         true
     } else {
@@ -241,7 +268,7 @@ fn fallback_remove_relative(base: &Path, rel: &Path, remaining: &mut Vec<PathBuf
     }
 }
 
-fn fallback_wipe_root(root: &Path) -> RootWipeOutcome {
+fn fallback_wipe_root(root: &Path, keeps: Option<&Path>) -> RootWipeOutcome {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -255,7 +282,7 @@ fn fallback_wipe_root(root: &Path) -> RootWipeOutcome {
         match entry {
             Ok(entry) => {
                 let rel = PathBuf::from(entry.file_name());
-                if fallback_remove_relative(root, &rel, &mut remaining) {
+                if fallback_remove_relative(root, &rel, keeps, &mut remaining) {
                     removed += 1;
                 }
             }
@@ -281,7 +308,7 @@ fn fallback_wipe_subpath(root: &Path, relative: &Path) -> RootWipeOutcome {
         }
         _ => {}
     }
-    let removed = usize::from(fallback_remove_relative(root, relative, &mut remaining));
+    let removed = usize::from(fallback_remove_relative(root, relative, None, &mut remaining));
     RootWipeOutcome::Wiped { removed, remaining }
 }
 
@@ -342,6 +369,35 @@ mod tests {
         assert_eq!(fs::read(neighbour.join("keep.txt")).unwrap(), b"keep");
         assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), Ok(0), "an empty root is already clear");
         fs::remove_dir_all(&neighbour).unwrap();
+    }
+
+    /// A sign-in that cannot be removed is over only as long as the note says so: that one goes behind it.
+    #[cfg(unix)]
+    #[test]
+    fn the_note_that_a_sign_in_is_over_stays_as_long_as_the_sign_in_does() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, layout, hardening) = root("wipe-noted");
+        let wiper = DataRootWiper::new(&layout, hardening);
+        let (login, note) = (layout.path(LayoutKey::Auth), root.0.join("state/signed-out.json"));
+        let write = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"{}").unwrap();
+        };
+        [login, &note, &root.0.join("state/app.json")].into_iter().for_each(write);
+        let hold = |mode| fs::set_permissions(login.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+        hold(0o500);
+        let stays = Err(DataWipeError::Incomplete { remaining: vec![login.to_path_buf()] });
+        assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), stays);
+        assert!(note.exists() && !root.0.join("state/app.json").exists(), "the note is all that is kept");
+        assert!(wiper.wipe_credential(&authorize(ClearLevel::Data), CredentialSlot::Auth).is_err() && note.exists());
+
+        hold(0o700);
+        wiper.wipe_credential(&authorize(ClearLevel::Credentials), CredentialSlot::Auth).unwrap();
+        assert!(!login.exists() && !note.exists());
+        // It goes in one step where the sign-in does.
+        [login, &note].into_iter().for_each(write);
+        assert_eq!((wiper.wipe(&authorize(ClearLevel::Data)), fs::read_dir(&root.0).unwrap().count()), (Ok(2), 0));
     }
 
     /// What a link in the data root points to is not ours: of either level, the clear takes the link.

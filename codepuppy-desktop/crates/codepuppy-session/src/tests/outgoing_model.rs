@@ -421,15 +421,14 @@ impl World {
             self.drafts = DraftFlags { open_intact, open_any, ..DraftFlags::default() };
             return;
         }
-        let is_parked = snapshot.closed_chat_drafts.contains_key(&fx.some_session);
         self.drafts = DraftFlags::default();
-        if is_parked || snapshot.unsent.of(Some(&fx.session_id)).is_some() {
+        if snapshot.unsent.of(Some(&fx.session_id)).is_some() {
             let mut opened = self.sessions.clone();
             opened.apply(Command::ChatShown { key: fx.probe_key_98.clone() }).unwrap();
             self.drafts.parked_intact = fx.draft_matches_intact(&opened, &fx.probe_key_98);
-            self.drafts.parked_any = is_parked
-                || opened.snapshot().drafts.get(&fx.probe_key_98).is_some_and(|draft| !draft.is_blank())
-                || !opened.snapshot().comments_of(&fx.probe_key_98).is_empty();
+            self.drafts.parked_any =
+                opened.snapshot().drafts.get(&fx.probe_key_98).is_some_and(|draft| !draft.is_blank())
+                    || !opened.snapshot().comments_of(&fx.probe_key_98).is_empty();
         }
     }
 
@@ -970,7 +969,9 @@ struct Pair {
     engine_runs: bool,
     queue: Vec<u8>,
     delivered: BTreeSet<u8>,
-    /// The second one went out before the first, which was still going to.
+    /// The first one was refused, and the user sent it once more, after the second one.
+    is_again: bool,
+    /// The later one went out before the earlier one, which was still going to.
     overtook: bool,
 }
 
@@ -979,6 +980,7 @@ const SAID: [&str; 2] = ["first of all", "and then this"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PairEvent {
     Press,
+    PressAgain,
     GoesOn,
     Wish(u8, OutgoingWish),
     Pump,
@@ -999,7 +1001,7 @@ enum PairEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PairKey {
-    facts: [bool; 3],
+    facts: [bool; 4],
     pressed: u8,
     troubles: u8,
     engine: u8,
@@ -1028,7 +1030,7 @@ impl Pair {
         }
         let (queue, delivered, jobs) = (Vec::new(), BTreeSet::new(), Vec::new());
         let (engine, engine_runs, troubles) = (1, true, TROUBLES - 1);
-        let (pressed, queue_full, now_ms, seq, overtook) = (0, false, 0, 1, false);
+        let (pressed, queue_full, now_ms, seq, is_again, overtook) = (0, false, 0, 1, false, false);
         Self {
             sessions,
             key,
@@ -1042,6 +1044,7 @@ impl Pair {
             engine_runs,
             queue,
             delivered,
+            is_again,
             overtook,
         }
     }
@@ -1058,8 +1061,19 @@ impl Pair {
         self.sessions.snapshot().drafts.get(&self.key).map_or("", |draft| draft.text.as_str())
     }
 
+    /// Whether `said` is there to be sent: in the composer, or beside it as a message that came back.
+    fn is_to_be_sent(&self, said: &str) -> bool {
+        let mut waiting = self.sessions.snapshot().unsent.waiting_for(&self.key);
+        self.typed().contains(said) || waiting.any(|draft| draft.text.contains(said))
+    }
+
     fn record(&self, fx: &Fixture, number: u8) -> Option<&OutgoingRecord> {
         self.sessions.snapshot().outgoing.get(fx.id(number))
+    }
+
+    /// The two, the one that was sent last behind the other one.
+    const fn in_their_order(&self) -> [u8; 2] {
+        if self.is_again { [2, 1] } else { [1, 2] }
     }
 
     fn plan(&self) -> Vec<OutgoingStep> {
@@ -1123,6 +1137,9 @@ impl Pair {
                     });
                 }
             }
+            // One is handed over after the other.
+            ActiveStep::Send { .. }
+                if self.jobs[..index].iter().any(|(before, _)| matches!(before, ActiveStep::Send { .. })) => {}
             ActiveStep::Send { engine } => {
                 let sent = |next: &mut Self, receipt: PromptReceipt| {
                     next.sessions.end_outgoing_send(id, Some(engine), receipt, true);
@@ -1147,7 +1164,8 @@ impl Pair {
                     matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
                         && !matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
                 };
-                next.overtook |= number == 2 && !is_now && self.record(fx, 1).is_some_and(is_going);
+                let [earlier, later] = self.in_their_order();
+                next.overtook |= number == later && !is_now && self.record(fx, earlier).is_some_and(is_going);
                 out.push((PairEvent::TakenIn(number), true, next));
             }
             ActiveStep::Withdraw { engine } => ends(PairEvent::Withdrawn(number), true, &mut |next| {
@@ -1183,7 +1201,7 @@ impl Walked for Pair {
         let snapshot = self.sessions.snapshot();
         let each = [1, 2].map(|number| fx.id(number));
         PairKey {
-            facts: [self.engine_runs, self.queue_full, self.overtook],
+            facts: [self.engine_runs, self.queue_full, self.is_again, self.overtook],
             pressed: self.pressed,
             troubles: self.troubles,
             engine: self.engine,
@@ -1193,7 +1211,7 @@ impl Walked for Pair {
             records: each.map(|id| snapshot.outgoing.get(id).map(|rec| RecordDigest::of(rec, self.now_ms))),
             sent: each.map(|id| snapshot.submissions.get(id).map(SentDigest::of)),
             outlived: each.map(|id| self.sessions.outlived.contains(id)),
-            is_in_draft: SAID.map(|said| self.typed().contains(said)),
+            is_in_draft: SAID.map(|said| self.is_to_be_sent(said)),
             lost: self.sessions.lost_engines.len(),
         }
     }
@@ -1211,6 +1229,18 @@ impl Walked for Pair {
                 next.sessions.apply(Command::EditDraft { key, text: String::from(SAID[1]) }).unwrap();
             }
             out.push((PairEvent::Press, true, next));
+        }
+        let is_back = self.record(fx, 1).is_none() && self.typed() == SAID[0];
+        if self.pressed == 2 && is_back && !self.is_again && !self.delivered.contains(&1) {
+            let (mut next, ids) = (self.clone(), SequentialIdMint::default());
+            (0..self.pressed).for_each(|_| drop(ids.mint_message_id()));
+            let folder = fx.directory.clone();
+            next.sessions.prepare_prompt_submission(&self.key, folder, PromptOrigin::Composer, &ids).unwrap();
+            next.is_again = true;
+            // A message nobody has is another one when it is sent again.
+            if next.record(fx, 1).is_some() {
+                out.push((PairEvent::PressAgain, true, next));
+            }
         }
         let snapshot = self.sessions.snapshot();
         if snapshot.outgoing.values().any(OutgoingRecord::waits_for_user) {
@@ -1284,11 +1314,11 @@ impl Walked for Pair {
 
     fn check(&self, fx: &Fixture) -> Result<(), String> {
         if self.overtook {
-            return Err(String::from("E: the second went before the first, which was still to go"));
+            return Err(String::from("E: the later one went before the earlier one, which was still to go"));
         }
         for (number, said) in (1..=self.pressed).zip(SAID) {
             let is_there = self.queue.contains(&number) || self.delivered.contains(&number);
-            let is_in_the_draft = self.typed().contains(said);
+            let is_in_the_draft = self.is_to_be_sent(said);
             if self.record(fx, number).is_none() && !is_there && !is_in_the_draft {
                 return Err(format!("I2: {number} is nowhere"));
             }
@@ -1300,10 +1330,11 @@ impl Walked for Pair {
         let waits = |rec: &OutgoingRecord| rec.active_step.is_some() || rec.retry_at_ms.is_some();
         let is_out_of_the_way =
             |rec: &OutgoingRecord| matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. });
+        let [earlier, later] = self.in_their_order();
         let is_free_to_go = self.engine_runs
-            && self.record(fx, 1).is_none_or(is_out_of_the_way)
-            && self.record(fx, 2).is_some_and(|rec| rec.place.is_here() && !waits(rec));
-        let second = fx.id(2);
+            && self.record(fx, earlier).is_none_or(is_out_of_the_way)
+            && self.record(fx, later).is_some_and(|rec| rec.place.is_here() && !waits(rec));
+        let later = fx.id(later);
         let begins = |step: &OutgoingStep| match step {
             OutgoingStep::DropLocal { .. } | OutgoingStep::ResetToHere { .. } => false,
             OutgoingStep::PrepareEngine { id }
@@ -1311,17 +1342,17 @@ impl Walked for Pair {
             | OutgoingStep::Save { id, .. }
             | OutgoingStep::Send { id, .. }
             | OutgoingStep::Withdraw { id, .. }
-            | OutgoingStep::Ask { id, .. } => id == second,
+            | OutgoingStep::Ask { id, .. } => id == later,
         };
         if is_free_to_go && !self.plan().iter().any(begins) {
-            return Err(String::from("E: the second waits for a first that goes nowhere by itself"));
+            return Err(String::from("E: the later one waits for an earlier one that goes nowhere by itself"));
         }
         Ok(())
     }
 
     fn is_ended(&self, fx: &Fixture) -> bool {
         let is_somewhere = |(number, said): (u8, &str)| {
-            self.record(fx, number).is_none() && self.delivered.contains(&number) != self.typed().contains(said)
+            self.record(fx, number).is_none() && self.delivered.contains(&number) != self.is_to_be_sent(said)
         };
         self.queue.is_empty() && (1..=2).zip(SAID).all(is_somewhere)
     }

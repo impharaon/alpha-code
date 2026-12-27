@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use codepuppy_contracts::entities::MessageId;
 pub use codepuppy_contracts::session::CallKind;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 use serde::{Deserialize, Serialize};
@@ -519,6 +520,31 @@ pub struct SentCommand {
     pub messages: BTreeSet<String>,
     /// The chats that worked for its chat, by theirs.
     pub helpers: BTreeSet<String>,
+    /// The commands that went to its chat while nobody knew what became of this one, by their messages here, each with
+    /// what the chat had more by then: what came after that can be theirs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub others: BTreeMap<MessageId, SentCommand>,
+}
+
+impl SentCommand {
+    /// Whether its chat had `id`, of a message or of a chat that works for it, before this command.
+    pub fn had(&self, id: &str) -> bool {
+        self.messages.contains(id) || self.helpers.contains(id)
+    }
+
+    /// Whether `id`, which its chat did not have before, is there because of this command and of no other one: it was
+    /// there before every other one went to the chat, or it `names` this one and that one is called something else.
+    pub fn has_made(&self, id: &str, names: bool) -> bool {
+        self.others.values().all(|other| other.had(id) || names && other.name != self.name)
+    }
+
+    /// `other` goes to its chat as `message`.
+    pub(crate) fn is_followed_by(&mut self, message: &MessageId, other: &Self) {
+        let since = |had: &BTreeSet<String>, before: &BTreeSet<String>| had.difference(before).cloned().collect();
+        let (messages, helpers) = (since(&other.messages, &self.messages), since(&other.helpers, &self.helpers));
+        let other = Self { name: other.name.clone(), messages, helpers, others: BTreeMap::new() };
+        self.others.insert(message.clone(), other);
+    }
 }
 
 /// What is known of the command a message goes out as, before it does.

@@ -185,13 +185,15 @@ pub struct SubmissionRecord {
     pub state: SubmissionState,
     /// How sending this very message ended before, when nobody knows that yet.
     pub unconfirmed: Option<AmbiguousSendCause>,
-    /// Monotonic sequence number of when this submission attempt was sent.
-    pub(crate) seq: u64,
+    /// The press this attempt is of: the id made then, which is its own the first time ([`PreparedPrompt`]).
+    pub(crate) pressed: Press,
+    /// When this submission attempt was sent.
+    pub(crate) seq: HandOver,
     /// The submission actually sent in an earlier unconfirmed attempt of this same id, kept while a retry is
     /// on its way so finding it already admitted settles the tier and execution agent that really ran.
     pub(crate) sent_before: Option<PromptSubmissionSnapshot>,
-    /// Sequence number of the earlier unconfirmed attempt in `sent_before` (or `prior_unconfirmed_tier`).
-    pub(crate) sent_before_seq: Option<u64>,
+    /// When the earlier unconfirmed attempt in `sent_before` (or `prior_unconfirmed_tier`) was sent.
+    pub(crate) sent_before_seq: Option<HandOver>,
     /// Widest tier of any earlier unconfirmed attempt of this same message id, preserved even if a retry also
     /// ends unconfirmed so a narrower unanswered retry never hides a wider earlier attempt.
     pub(crate) prior_unconfirmed_tier: Option<PermissionTier>,
@@ -214,7 +216,7 @@ impl SubmissionRecord {
     pub(crate) fn forget_last_attempt(&mut self) -> bool {
         let Some(previous) = self.sent_before.take() else { return false };
         self.submission = previous;
-        self.seq = self.sent_before_seq.take().unwrap_or(self.seq);
+        self.seq = self.sent_before_seq.take().unwrap_or_else(|| self.seq.clone());
         true
     }
 
@@ -256,6 +258,74 @@ pub(crate) fn wider_tier(a: Option<PermissionTier>, b: Option<PermissionTier>) -
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
+}
+
+/// A press of send, in the order of that. The id made then says when it was within the runs that were before, and so
+/// it does within this one, which is after them whatever the clock says. Of a message nobody here sent it says
+/// nothing, and that is before all of them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "MessageId", into = "MessageId")]
+pub(crate) struct Press {
+    of: PressedIn,
+    id: MessageId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PressedIn {
+    NobodyKnows,
+    AnEarlierRun,
+    ThisRun,
+}
+
+impl Press {
+    /// The user presses now.
+    pub(crate) const fn now(id: MessageId) -> Self {
+        Self { of: PressedIn::ThisRun, id }
+    }
+
+    pub(crate) const fn id(&self) -> &MessageId {
+        &self.id
+    }
+}
+
+/// Whatever is written down was pressed before.
+impl From<MessageId> for Press {
+    fn from(id: MessageId) -> Self {
+        Self { of: PressedIn::AnEarlierRun, id }
+    }
+}
+
+impl From<Press> for MessageId {
+    fn from(press: Press) -> Self {
+        press.id
+    }
+}
+
+/// When something went to an engine, in the order of that: by the count of this run or, in an earlier one, which is
+/// before all of it, by the press it was of. The default is before everything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HandOver {
+    count: u64,
+    earlier: Option<Press>,
+}
+
+impl HandOver {
+    /// It was in an earlier run, with the press `pressed`.
+    pub(crate) const fn earlier(pressed: Press) -> Self {
+        Self { count: 0, earlier: Some(pressed) }
+    }
+
+    pub(crate) const fn is_of_this_run(&self) -> bool {
+        self.count > 0
+    }
+}
+
+/// The last message of a chat the engine got, and the tier the user sent it in, or one before it that said so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LastPress {
+    pub(crate) pressed: Press,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tier: Option<PermissionTier>,
 }
 
 /// The agent a session works with since one of its user messages.
@@ -336,8 +406,6 @@ pub struct Snapshot {
     pub outgoing: BTreeMap<MessageId, OutgoingRecord>,
     /// Engine generations whose directory fence had a folder taken back.
     pub(crate) retiring_fences: BTreeSet<EngineGeneration>,
-    /// Returned messages of chats (`None` = new chat) that had no open window when they came back.
-    pub(crate) closed_chat_drafts: BTreeMap<Option<SessionId>, on_its_way::ClosedChatDraft>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
@@ -349,16 +417,15 @@ pub struct Snapshot {
     commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
     /// Monotonic counter ordering sends and confirmed tier switches.
     tier_seq: u64,
-    /// The number of the last press whose tier each chat got. With it is that tier where the engine went on to another
-    /// one since, with a message the user had sent before.
-    last_press: BTreeMap<SessionId, (u64, Option<PermissionTier>)>,
-    /// Sequence number of the latest confirmed tier on each session (admitted tier-naming prompt, confirmed
-    /// `SendNow`, or confirmed `Compact`). Unanswered sends at or before this sequence are superseded.
-    confirmed_tier_seq: BTreeMap<SessionId, u64>,
-    /// Pending `SendNow` tier switches, keyed by `(session, item)`, recording their `tier_seq`.
-    pending_send_now_seq: BTreeMap<(SessionId, InboxItemId), u64>,
-    /// Pending `Compact` tier switches, keyed by `session`, recording `(key, tier_seq)`.
-    pending_compact_tier: BTreeMap<SessionId, (DraftKey, u64)>,
+    /// The last press whose tier each chat got, in whatever tier the engine is since.
+    last_press: BTreeMap<SessionId, LastPress>,
+    /// When the latest confirmed tier of each session went there (admitted tier-naming prompt, confirmed `SendNow`, or
+    /// confirmed `Compact`). Unanswered sends at or before that are superseded.
+    confirmed_tier_seq: BTreeMap<SessionId, HandOver>,
+    /// Pending `SendNow` tier switches, keyed by `(session, item)`, with when they were asked for.
+    pending_send_now_seq: BTreeMap<(SessionId, InboxItemId), HandOver>,
+    /// Pending `Compact` tier switches, keyed by `session`, with when they were asked for.
+    pending_compact_tier: BTreeMap<SessionId, (DraftKey, HandOver)>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
@@ -476,8 +543,42 @@ impl Snapshot {
     /// the chat's last user message. A new chat is [`PermissionTier::Auto`]. `None` for a session whose
     /// last message this host does not know: it goes on as the engine has it until a tier is chosen.
     pub fn tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        let last_pressed = || self.last_press.get(key.session.as_ref()?)?.1;
-        self.chosen_tiers.get(key).copied().or_else(last_pressed).or_else(|| self.submitted_tier(key))
+        let chosen = self.chosen_tiers.get(key).copied();
+        chosen.or_else(|| self.pressed_tier(key)).or_else(|| self.submitted_tier(key))
+    }
+
+    /// The tier the user sent the last message of the chat of `key` in, whether the engine has it or nobody knows.
+    /// It is what they chose, in this run or in an earlier one, and not what an engine may still be in
+    /// ([`Self::submitted_tier`]).
+    fn pressed_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
+        let unanswered = self.submissions.values().filter(|sent| self.may_be_taken(sent, key));
+        let unanswered = unanswered.map(|sent| (&sent.pressed, tier_of_submission(&sent.submission)));
+        let goes_out = |rec: &&OutgoingRecord| rec.wish != OutgoingWish::Drop && !rec.is_in_draft();
+        let on_its_way = self.outgoing.values().filter(goes_out).filter(|rec| rec.belongs_to_chat(key));
+        let on_its_way = on_its_way.map(|rec| (&rec.pressed, tier_of_submission(&rec.submission)));
+        let last = key.session.as_ref().and_then(|session| self.last_press.get(session));
+        let last = last.map(|last| (&last.pressed, last.tier));
+        let presses = unanswered.chain(on_its_way).chain(last).filter(|(_, tier)| tier.is_some());
+        presses.max_by_key(|(pressed, _)| *pressed)?.1
+    }
+
+    /// The press `message` is of, as far as anybody here knows.
+    pub(crate) fn press_of(&self, message: &MessageId) -> Press {
+        let sent = self.submissions.get(message).map(|sent| &sent.pressed);
+        let sent = sent.or_else(|| Some(&self.outgoing.get(message)?.pressed));
+        let last = || self.last_press.values().map(|last| &last.pressed).find(|press| press.id == *message);
+        sent.or_else(last).cloned().unwrap_or_else(|| {
+            let is_ours = TimestampedIdMint::is_formed_here(message.as_str());
+            let of = if is_ours { PressedIn::AnEarlierRun } else { PressedIn::NobodyKnows };
+            Press { of, id: message.clone() }
+        })
+    }
+
+    /// Whether an engine may have `record`, which nobody confirmed, in the chat of `key`.
+    fn may_be_taken(&self, record: &SubmissionRecord, key: &DraftKey) -> bool {
+        let session = key.session.as_ref();
+        !matches!(record.state, SubmissionState::Rejected { .. })
+            && (record.key == *key || session.is_some() && record.submission.session_id.as_ref() == session)
     }
 
     /// The narrowest and widest permission tiers the engine may currently be in for the chat of `key`.
@@ -486,7 +587,8 @@ impl Snapshot {
     /// whenever this range is not guaranteed to be exactly the user's choice.
     pub(crate) fn engine_tier_bounds(&self, key: &DraftKey) -> Option<(PermissionTier, PermissionTier)> {
         let session = key.session.as_ref();
-        let confirmed_seq = session.and_then(|session| self.confirmed_tier_seq.get(session).copied()).unwrap_or(0);
+        let confirmed_seq =
+            session.and_then(|session| self.confirmed_tier_seq.get(session)).cloned().unwrap_or_default();
         let mut bounds: Option<(PermissionTier, PermissionTier)> = None;
         let mut include = |tier: PermissionTier| {
             bounds = Some(match bounds {
@@ -500,18 +602,13 @@ impl Snapshot {
         if let Some(last) = session.and_then(|session| self.last_agents.get(session)) {
             include(PermissionTier::from_agent_name(last.agent.as_deref()));
         }
-        let for_chat = |record: &&SubmissionRecord| {
-            !matches!(record.state, SubmissionState::Rejected { .. })
-                && (record.key == *key
-                    || session.is_some_and(|session| record.submission.session_id.as_ref() == Some(session)))
-        };
-        for record in self.submissions.values().filter(for_chat) {
+        for record in self.submissions.values().filter(|record| self.may_be_taken(record, key)) {
             if record.seq > confirmed_seq
                 && let Some(tier) = tier_of_submission(&record.submission)
             {
                 include(tier);
             }
-            if record.sent_before_seq.unwrap_or(record.seq) > confirmed_seq
+            if *record.sent_before_seq.as_ref().unwrap_or(&record.seq) > confirmed_seq
                 && let Some(tier) =
                     record.sent_before.as_ref().and_then(tier_of_submission).or(record.prior_unconfirmed_tier)
             {
@@ -542,16 +639,28 @@ impl Snapshot {
 
     /// The model the chat of `key` works with and its variant: that of the prompt on its way, whoever
     /// changed the session meanwhile, else that of the last one its session took. A prompt that was refused
-    /// started nothing. `None` for a new chat, and for a session this host knows no model of.
+    /// started nothing, and one nobody knows the outcome of came back with its own, which goes with it. `None` for a new
+    /// chat, and for a session this host knows no model of.
     pub fn bound_model(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
-        let sent =
-            self.latest_submission(key).filter(|record| !matches!(record.state, SubmissionState::Rejected { .. }));
+        let is_back = |record: &SubmissionRecord| {
+            let has_its_own = self.drafts.get(key).is_some_and(|draft| draft.model.is_some());
+            matches!(record.state, SubmissionState::Unconfirmed { .. }) && has_its_own
+        };
+        let sent = self.latest_submission(key).filter(|record| record.is_on_its_way() || is_back(record));
         if let Some(submission) = sent.map(|record| &record.submission)
             && let Some(model) = &submission.model
         {
             return Some((model, submission.variant.as_ref()));
         }
         self.last_models.get(key.session.as_ref()?).map(|last| (&last.model, last.variant.as_ref()))
+    }
+
+    /// The model the next message of `key` goes on when none is picked for it, and its variant, which is who pays. A
+    /// message that came back into the composer has its own for as long as anything of it is there; whatever else is
+    /// written goes on the one of the chat.
+    pub fn next_model(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
+        let came_back = self.drafts.get(key).and_then(|draft| Some((draft.model.as_ref()?, draft.variant.as_ref())));
+        came_back.or_else(|| self.bound_model(key))
     }
 
     pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {

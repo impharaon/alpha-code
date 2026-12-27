@@ -220,6 +220,82 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
     );
 }
 
+/// A command stands on its way until the engine took it in. The turn of another message says nothing of that, neither
+/// one that runs already nor one that begins while the command is looked after, written down or held up by the disk.
+#[test]
+fn a_command_is_on_its_way_until_the_engine_took_it_in() {
+    use crate::OnItsWayPlace;
+    use crate::composer::SentCommand;
+    use crate::service::HeldBack;
+
+    let on = EngineGeneration::new(1);
+    let shows = |sessions: &SessionService, chat: &DraftKey| {
+        let sent = sessions.snapshot().on_its_way(chat).into_iter();
+        sent.map(|sent| (sent.said.text.clone(), sent.place, sent.waits)).collect::<Vec<_>>()
+    };
+    let heard = |sessions: &mut SessionService, seq, event| {
+        sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+    };
+    let waits = [(String::from("/review"), OnItsWayPlace::InQueue, true)];
+    for takes_in in ["a message in the queue", "a message in the chat", "a turn"] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        types(&mut sessions, &chat, "one");
+        let one = press(&mut sessions, &chat, &ids);
+        let first = one.submission().message_id.clone();
+        sessions.begin_prompt_submission(one);
+        sessions.settle_prompt_submission(&first, PromptAdmission::Admitted.into()).unwrap();
+        let started = |turn: &str| TimelineEvent::ExecutionStarted {
+            turn_id: Some(codepuppy_contracts::entities::TurnId::new(turn).unwrap()),
+        };
+        let echo = TimelineEvent::MessageStarted { message_id: first.clone(), role: MessageRole::User, turn_id: None };
+        heard(&mut sessions, 1, echo);
+        heard(&mut sessions, 2, started(first.as_str()));
+
+        types(&mut sessions, &chat, "/review");
+        let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+        let send = OutgoingStep::Send { id: id.clone(), engine: on };
+        let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(on) };
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&send);
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: its chat is looked at");
+        let look = SentCommand { name: "review".into(), messages: [first.to_string()].into(), ..Default::default() };
+        sessions.end_outgoing_send(&id, Some(on), PromptReceipt::held_back(HeldBack::Command(look)), true);
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: it is to be written down");
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), false, 0);
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: the disk did not take it");
+        heard(&mut sessions, 3, TimelineEvent::ExecutionIdle);
+        heard(&mut sessions, 4, started("msg_of_the_engine"));
+        assert_eq!(shows(&sessions, &chat), waits, "{takes_in}: that turn is not its own");
+
+        heard(&mut sessions, 5, TimelineEvent::ExecutionIdle);
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&send);
+        let goes = shows(&sessions, &chat);
+        assert_eq!(goes.len(), 1, "{takes_in}: it goes out");
+        let made = "msg_made_by_the_engine";
+        let event = match takes_in {
+            "a turn" => started(made),
+            "a message in the chat" => TimelineEvent::MessageStarted {
+                message_id: MessageId::new(made).unwrap(),
+                role: MessageRole::User,
+                turn_id: None,
+            },
+            _ => TimelineEvent::Inbox(InboxEvent::Enqueued {
+                item: QueuedPrompt {
+                    id: InboxItemId::new(made).unwrap(),
+                    text: String::from("Review the changes"),
+                    delivery: PromptDelivery::Queue,
+                },
+            }),
+        };
+        heard(&mut sessions, 6, event);
+        assert_eq!(shows(&sessions, &chat), [], "{takes_in}: the engine took it in");
+    }
+}
+
 /// Nobody knows whether a message arrived, and it goes out again in another tier: until that is known it is shown in
 /// the tier it may run in by now, as its chat is.
 /// The engine took the message in, and nothing it reported shows it yet: neither the queue nor the chat. It is the
@@ -484,6 +560,33 @@ fn a_late_answer_takes_only_what_came_back() {
     assert_eq!((shown(&sessions, &chat).as_str(), files(&sessions, &chat)), ("two", vec!["file:///b".into()]));
 }
 
+/// A message is not its words. The same ones sent while it waits beside the composer are another one: with its id they
+/// would be gone with the first of the two that arrives.
+#[test]
+fn the_words_of_a_message_that_waits_are_another_message_when_they_are_sent_again() {
+    let nobody_knows = PromptReceipt::from(ambiguous(AmbiguousCause::Transport));
+    let nobody_knows = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..nobody_knows };
+    for (chat, receipt) in [
+        (Some("ses_1"), definite(DefiniteSendError::Conflict).into()),
+        (Some("ses_1"), nobody_knows.clone()),
+        (None, nobody_knows),
+    ] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, chat), SequentialIdMint::default());
+        types(&mut sessions, &chat, "go on");
+        let first = press(&mut sessions, &chat, &ids);
+        let id = first.submission().message_id.clone();
+        sessions.begin_prompt_submission(first);
+        types(&mut sessions, &chat, "go on");
+        sessions.settle_prompt_submission(&id, receipt).unwrap();
+        assert!(sessions.snapshot().is_aside(&id));
+        let is_new = sessions.snapshot().composed_submission(&chat).is_none();
+        let second = press(&mut sessions, &chat, &ids);
+        assert_ne!(second.submission().message_id, id);
+        assert!(is_new, "what is in the composer was not sent");
+        assert!(sessions.snapshot().is_aside(&id), "it waits on");
+    }
+}
+
 /// Two windows have the same chat. What is written in the one is not in the way of what the other sent, and once that
 /// one is closed, what did not arrive is where the chat still is open.
 #[test]
@@ -512,4 +615,80 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
     sessions.give_back(sent);
     assert_eq!(sessions.snapshot().unsent.of(chat.session.as_ref()), Some("said"));
     assert!(sessions.snapshot().drafts.is_empty());
+}
+
+/// The application ends while the first message of a chat waits or is on its way, and no engine comes up in the next
+/// run: the engine has no such chat, and no window is on it. The message is where the next new chat is begun, once and whole,
+/// beside what was written behind it, and the user can send it. It stays there when he begins another chat. As soon as
+/// an engine says what became of it, that counts.
+#[test]
+fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
+    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+
+    let on = EngineGeneration::new(1);
+    let went = [None, Some(QueuedProbe::Delivered), Some(QueuedProbe::Absent)].map(|found| (true, found));
+    let all = went.into_iter().chain([(false, None)]);
+    for (went, found, behind) in all.flat_map(|(went, found)| ["", "and then"].map(|behind| (went, found, behind))) {
+        let (mut before, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, None));
+        before.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+        types(&mut before, &chat, "first of all");
+        attach(&mut before, &chat, "a");
+        let sent = press(&mut before, &chat, &ids);
+        let id = sent.submission().message_id.clone();
+        if went {
+            before.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+            before.settle_outgoing_save(&id, Some(on), true, 0);
+            before.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        }
+        types(&mut before, &chat, behind);
+        before.keep_drafts();
+
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&before.snapshot().unsent.encode()) }).unwrap();
+        let windows = [key(7, None), key(8, None), key(9, None)];
+        for window in &windows {
+            next.apply(Command::ChatShown { key: window.clone() }).unwrap();
+        }
+        let seen = |sessions: &SessionService| {
+            let snapshot = sessions.snapshot();
+            // The chat it began in the first one, with an engine that has it.
+            let begun = chat_of(&windows[0], &sent);
+            let begun = snapshot.is_admitted(&id).then_some(&begun);
+            let seen = windows.iter().chain(begun).flat_map(|key| {
+                let on_its_way = snapshot.on_its_way(key).into_iter().map(|sent| sent.said.text.clone());
+                let beside = snapshot.unsent.waiting_for(key).map(|said| said.text.clone());
+                [shown(sessions, key)].into_iter().chain(beside).chain(on_its_way).collect::<Vec<_>>()
+            });
+            seen.filter(|text| !text.is_empty()).collect::<Vec<String>>()
+        };
+        let both: Vec<_> = [behind, "first of all"].into_iter().filter(|text| !text.is_empty()).collect();
+        assert_eq!(seen(&next), both, "{went} {found:?}");
+        assert_eq!(next.leave_here_or_unanswered(&windows[0]), None);
+        assert_eq!(seen(&next), both, "{found:?}: another new chat");
+        let engine = found.map(|_| LiveEngine { generation: EngineGeneration::new(2), fence_taken_back: false });
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: engine,
+            retiring_fences: &BTreeSet::new(),
+            engine_of: &|_| EnginePresence::Gone,
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
+        let Some(found) = found else {
+            // By hand it goes out again as the message it is.
+            if behind.is_empty() {
+                assert_eq!(files(&next, &windows[0]), ["file:///a"]);
+                let again = press(&mut next, &windows[0], &ids);
+                assert_eq!((again.submission().message_id == id, shown(&next, &windows[0])), (went, String::new()));
+            }
+            continue;
+        };
+        let [ask @ OutgoingStep::Ask { engine, .. }] = steps.as_slice() else { panic!("{steps:?}") };
+        next.begin_outgoing_step(ask);
+        next.settle_outgoing_ask(&id, *engine, found, false, 0);
+        let is_there = found == QueuedProbe::Delivered;
+        assert_eq!(next.snapshot().is_admitted(&id), is_there);
+        let left: Vec<_> = both.into_iter().filter(|text| !is_there || *text == behind).collect();
+        assert_eq!(seen(&next), left);
+    }
 }

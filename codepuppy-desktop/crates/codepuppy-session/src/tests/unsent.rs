@@ -15,8 +15,8 @@ use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{
-    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, QueuedProbe, ReconcileOutcome,
-    UnsentTexts,
+    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, QueuedProbe,
+    ReconcileOutcome, UnsentTexts,
 };
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -57,10 +57,55 @@ fn a_text_is_there_again_the_first_time_its_chat_is_shown() {
     assert_eq!(shown(&mut sessions, &key(7, Some("ses_2"))), "");
     assert_eq!(shown(&mut sessions, &key(7, None)), "a new idea");
     assert_eq!(shown(&mut sessions, &key(8, None)), "", "one new chat has it, not all of them");
-    // Taken away, it does not come back where the chat was shown before.
+    // Taken away, it does not come back where the chat was shown before, and the other window has it still.
     write(&mut sessions, &key(8, Some("ses_1")), "");
     assert_eq!(shown(&mut sessions, &key(8, Some("ses_1"))), "");
-    assert_eq!(kept(&sessions).of(Some(&session("ses_1"))), None, "the last window that typed has the say");
+    assert_eq!(kept(&sessions).of(Some(&session("ses_1"))), Some("半句话 🚀"), "one window shows it");
+    write(&mut sessions, &key(7, Some("ses_1")), "");
+    assert_eq!(shown(&mut sessions, &key(7, Some("ses_1"))), "");
+    assert_eq!(kept(&sessions).of(Some(&session("ses_1"))), None, "none has it any more");
+}
+
+/// A new chat begins as the settings say, and one that exists as its last message does. What was only chosen, with
+/// nothing written, is of its window and ends with it: neither the next run nor another window has it. What was chosen
+/// for words stays with them.
+#[test]
+fn what_is_only_chosen_ends_with_its_window() {
+    let model = ModelKey {
+        source: ModelSource::Platform,
+        provider_id: ProviderId::new("codepuppy").unwrap(),
+        model_id: ModelId::new("large").unwrap(),
+    };
+    let chosen = |sessions: &SessionService, key: &DraftKey| {
+        let snapshot = sessions.snapshot();
+        (snapshot.chosen_tiers.get(key).copied(), snapshot.picked_models.contains_key(key))
+    };
+    let (all, nothing) = ((Some(PermissionTier::ReadOnly), true), (None, false));
+    for (chat, text, stays) in [
+        (None, "", nothing),
+        (None, "a new idea", all),
+        // Written and taken away again.
+        (None, "\0", nothing),
+        (Some("ses_1"), "", nothing),
+        (Some("ses_1"), "a new idea", all),
+        (Some("ses_1"), "\0", nothing),
+    ] {
+        let (mut before, first) = (run_with(UnsentTexts::default()), key(1, chat));
+        shown(&mut before, &first);
+        before.apply(Command::SelectTier { key: first.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+        let pick = ModelPick { model: model.clone(), variant: None };
+        before.apply(Command::PickModel { key: first.clone(), pick }).unwrap();
+        write(&mut before, &first, text);
+        let text = text.trim_matches('\0');
+        write(&mut before, &first, text);
+        before.keep_drafts();
+        assert_eq!(chosen(&before, &first), all, "in its own window it counts");
+
+        let mut next = run_with(kept(&before));
+        assert_eq!((shown(&mut next, &key(7, chat)).as_str(), chosen(&next, &key(7, chat))), (text, stays));
+        before.apply(Command::WindowClosed { window: first.window }).unwrap();
+        assert_eq!((shown(&mut before, &key(8, chat)).as_str(), chosen(&before, &key(8, chat))), (text, stays));
+    }
 }
 
 /// Shown before the texts of the last run were read, a chat has its own once they are; what was typed
@@ -230,6 +275,58 @@ fn the_same_words_typed_again_outlive_the_message_that_had_them() {
     }
 }
 
+/// Two windows show one draft with all there is of it. One of them goes on with it, in whatever part, and the other one
+/// is left as it is: a restart gives both back, each as it was.
+#[test]
+fn a_draft_of_two_windows_that_is_changed_in_one_of_them_is_two_drafts() {
+    let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let of = |sessions: &SessionService, key: &DraftKey| {
+        let snapshot = sessions.snapshot();
+        let draft = snapshot.drafts.get(key).cloned().unwrap_or_default();
+        (draft.text, draft.attachments.len(), format!("{:?}", snapshot.chosen_tiers.get(key)))
+    };
+    type Change = fn(&mut SessionService, &DraftKey);
+    let changes: [(&str, Change); 4] = [
+        ("its words", |sessions, key| write(sessions, key, "B")),
+        ("its picture", |sessions, key| {
+            let url = String::from("file:///a.png");
+            sessions.apply(Command::RemoveDraftAttachment { key: key.clone(), url }).unwrap();
+        }),
+        ("its tier", |sessions, key| {
+            sessions.apply(Command::SelectTier { key: key.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+        }),
+        ("all of it", |sessions, key| {
+            sessions.apply(Command::SetDraftAttachments { key: key.clone(), attachments: Vec::new() }).unwrap();
+            write(sessions, key, "");
+        }),
+    ];
+    for (what, change) in changes {
+        for changed in [&first, &second] {
+            let mut sessions = run_with(UnsentTexts::default());
+            write(&mut sessions, &first, "A");
+            let attachment = AttachmentRef { mime: "image/png".into(), url: "file:///a.png".into(), filename: None };
+            sessions.apply(Command::AttachToDraft { key: first.clone(), attachment, content: None }).unwrap();
+            assert_eq!(shown(&mut sessions, &second), "A");
+            assert_eq!(of(&sessions, &first), of(&sessions, &second));
+            change(&mut sessions, changed);
+            let mut had = [of(&sessions, &first), of(&sessions, &second)];
+            assert_ne!(had[0], had[1], "{what}");
+            let mut next = run_with(kept(&sessions));
+            for window in [&first, &second] {
+                next.apply(Command::ChatShown { key: window.clone() }).unwrap();
+            }
+            let mut has = [of(&next, &first), of(&next, &second)];
+            had.sort();
+            has.sort();
+            if what == "all of it" {
+                // One draft is left, which both windows are given.
+                had[0] = had[1].clone();
+            }
+            assert_eq!(has, had, "{what}");
+        }
+    }
+}
+
 /// A text a window was given is the one that was typed: sent from there it does not come back.
 #[test]
 fn a_text_that_was_given_to_another_window_ends_as_it_is_sent_there() {
@@ -241,6 +338,8 @@ fn a_text_that_was_given_to_another_window_ends_as_it_is_sent_there() {
     assert_eq!(shown(&mut sessions, &second), "said");
     sessions.submit_prompt(&second, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
     assert_eq!(kept(&sessions).of(first.session.as_ref()), None);
+    // It was one draft, and that is a message now: it is not there to be sent once more.
+    assert_eq!(sessions.snapshot().drafts.get(&first), None);
 }
 
 /// A deleted chat takes along what was typed in it, and what a window that still has it says later. One that was
@@ -415,7 +514,7 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read = UnsentTexts::decode(
-        br#"{"v":4,"drafts":{
+        br#"{"v":5,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     );
@@ -523,27 +622,10 @@ struct There {
 }
 
 impl There {
-    /// Whether `next` has the same. A message that waits may be in a composer there in which something was chosen, but
-    /// nothing written: what is chosen counts then.
+    /// Whether `next`, the run after it, has the same. What was only chosen is of a window of this one.
     fn is_kept_in(&self, next: &Self) -> bool {
-        let comes_into = |choice: &Said, waits: &Said| Said {
-            agent: choice.agent.clone().or(waits.agent.clone()),
-            tier: choice.tier.clone().or(waits.tier.clone()),
-            model: choice.model.clone().or(waits.model.clone()),
-            ..waits.clone()
-        };
-        let has_come = || {
-            let choices = self.drafts.iter().filter(|choice| !choice.has_content());
-            let waiting = || self.drafts.iter().filter(|waits| !waits.back.is_empty());
-            let mut both = choices.flat_map(|choice| waiting().map(move |waits| (choice, waits)));
-            both.any(|(choice, waits)| {
-                let mut drafts = without(&self.drafts, &[choice.clone(), waits.clone()]);
-                drafts.push(comes_into(choice, waits));
-                drafts.sort();
-                drafts == next.drafts
-            })
-        };
-        self.messages == next.messages && (self.drafts == next.drafts || has_come())
+        let drafts = self.drafts.iter().filter(|said| said.has_content());
+        self.messages == next.messages && drafts.eq(&next.drafts)
     }
 
     fn contents(&self) -> Vec<(String, Vec<String>, Vec<String>)> {
@@ -568,15 +650,12 @@ struct Desk {
     windows: u64,
     /// Both windows show one draft, which nobody changed since the second one was given it.
     is_shared: bool,
-    /// This one shows what that draft was before the other one went on with it.
-    stale: Option<u64>,
 }
 
 impl Desk {
     fn new(chat: Option<&'static str>) -> Self {
         let sessions = run_with(UnsentTexts::default());
-        let (open, is_shared, stale) = (BTreeMap::new(), false, None);
-        let mut desk = Self { sessions, presses: 0, chat, open, windows: 0, is_shared, stale };
+        let mut desk = Self { sessions, presses: 0, chat, open: BTreeMap::new(), windows: 0, is_shared: false };
         [1, 2].into_iter().for_each(|window| desk.opens(window));
         desk
     }
@@ -596,8 +675,7 @@ impl Desk {
     /// The next run with what is kept now, with as many windows on the chat as there are now.
     fn restarted(&self) -> Self {
         let sessions = run_with(kept(&self.sessions));
-        let (open, is_shared, stale) = (BTreeMap::new(), false, None);
-        let mut next = Self { sessions, open, windows: 0, is_shared, stale, ..self.clone() };
+        let mut next = Self { sessions, open: BTreeMap::new(), windows: 0, is_shared: false, ..self.clone() };
         self.open.keys().for_each(|window| next.opens(*window));
         next
     }
@@ -655,12 +733,13 @@ impl Desk {
 
     fn there(&self) -> There {
         let is_same = self.is_shared && self.draft(1) == self.draft(2);
-        let is_counted = |window: &u64| self.stale != Some(*window) && !(is_same && *window == 2);
-        let mut drafts: Vec<Said> =
-            self.open.keys().filter(|window| is_counted(window)).map(|w| self.draft(*w)).collect();
+        let counted = self.open.keys().filter(|window| !(is_same && **window == 2));
+        let mut drafts: Vec<Said> = counted.map(|window| self.draft(*window)).collect();
         drafts.append(&mut self.left());
         drafts.retain(|said| *said != Said::default());
         drafts.sort();
+        // The same is chosen in both for whatever is written next, and nothing is: that is no more than once.
+        drafts.dedup_by(|one, other| one == other && !one.has_content());
         let sent = self.sessions.snapshot().outgoing.iter().filter(|(_, sent)| !sent.is_in_draft());
         let messages = sent.map(|(id, sent)| {
             let said = Said {
@@ -696,11 +775,9 @@ impl Desk {
             matches!(act, Act::HandOver | Act::Admit | Act::Refuse | Act::NobodyKnows | Act::TakeBack | Act::Ask(_));
         if is_heard || matches!(act, Act::Restart | Act::Open(_)) {
             // Nobody went on with anything.
-        } else if next.is_shared && changed.len() == 1 {
+        } else if changed.len() == 1 {
+            // The other one goes on showing what it did, which is a draft of its own from then on.
             next.is_shared = false;
-            next.stale = next.open.keys().copied().find(|window| *window != changed[0]);
-        } else if next.stale.is_some_and(|stale| changed.contains(&stale)) {
-            next.stale = None;
         }
         Some(next)
     }
@@ -774,15 +851,7 @@ impl Desk {
             }
             Act::WorkAs(_) if now.agent.is_none() => Command::SetDraftAgent { key, agent: Some("reviewer".into()) },
             Act::Send(_) if now.has_content() && self.presses < 2 => {
-                // The same words as those of a message that waits beside them are only told from it once
-                // `Snapshot::came_back` asks `Snapshot::is_aside`.
-                let snapshot = sessions.snapshot();
-                let is_aside = |id: &&MessageId| snapshot.is_aside(id);
-                let same = snapshot.submissions.iter().filter(|(id, _)| is_aside(id));
-                if same.into_iter().any(|(_, sent)| sent.confirmed.text == now.text) {
-                    return false;
-                }
-                let pick = snapshot.picked_models.get(&key).cloned();
+                let pick = sessions.snapshot().picked_models.get(&key).cloned();
                 let (model, variant) =
                     (pick.as_ref().map(|pick| pick.model.engine_ref()), pick.and_then(|pick| pick.variant));
                 sessions.apply(Command::SetDraftModel { key: key.clone(), model, variant }).unwrap();
@@ -794,7 +863,7 @@ impl Desk {
             }
             Act::Close(_) => {
                 self.open.remove(&window);
-                (self.is_shared, self.stale) = (false, self.stale.filter(|stale| *stale != window));
+                self.is_shared = false;
                 Command::WindowClosed { window: key.window }
             }
             _ => return false,
@@ -827,6 +896,9 @@ impl Desk {
                 return true;
             }
             Act::Ask(found) => {
+                let chat = session(self.chat.unwrap());
+                let engine = EngineGeneration::new(1);
+                self.sessions.begin_outgoing_step(&OutgoingStep::Ask { id: id.clone(), engine, session: chat });
                 self.sessions.settle_outgoing_ask(&id, EngineGeneration::new(1), found, false, 0);
                 return true;
             }
@@ -845,7 +917,7 @@ impl Desk {
         let sent: Vec<_> = snapshot.outgoing.iter().map(|(id, sent)| (id, sent.place, sent.from_restart)).collect();
         let known: Vec<_> = snapshot.submissions.iter().map(|(id, sent)| (id, sent.state)).collect();
         let (left, admitted) = (self.left(), &snapshot.admitted);
-        format!("{drafts:?}{left:?}{sent:?}{known:?}{admitted:?}{}{:?}{}", self.is_shared, self.stale, self.presses)
+        format!("{drafts:?}{left:?}{sent:?}{known:?}{admitted:?}{}{}", self.is_shared, self.presses)
     }
 }
 
@@ -871,20 +943,36 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
     }
     let (had, has) = (before.there().contents(), was.contents());
     let (gone, new) = (without(&had, &has), without(&has, &had));
-    // A window that goes on with what a draft was before has one of its own from then on, or has sent that.
-    let own = before.stale.filter(|stale| after.stale != Some(*stale) && after.open.contains_key(stale));
-    let own = own.map(|own| [before, after].map(|desk| desk.draft(own).content()));
-    let is_own = |new: &(String, Vec<String>, Vec<String>)| own.as_ref().is_some_and(|own| own.contains(new));
     let snapshot = before.sessions.snapshot();
     let asked = before.message(|sent| sent.from_restart && !sent.place.is_here());
     let is_asked = |gone: &(String, Vec<String>, Vec<String>)| {
         asked.as_ref().is_some_and(|asked| snapshot.outgoing[asked].confirmed.text == gone.0)
     };
+    if let (Act::Ask(found), Some(asked)) = (act, &asked) {
+        // The answer is heard, and says what becomes of this very message.
+        let of = |back: &String| back == asked.as_str();
+        let is_in_a_draft = after.open.keys().map(|window| after.draft(*window)).chain(after.left());
+        let is_in_a_draft = is_in_a_draft.into_iter().any(|said| said.back.iter().any(of));
+        let snapshot = after.sessions.snapshot();
+        let (has_it, goes_on) =
+            (snapshot.is_admitted(asked), snapshot.outgoing.get(asked).is_some_and(|sent| !sent.place.is_here()));
+        let is_as_said = match found {
+            QueuedProbe::Delivered => has_it && !is_in_a_draft,
+            // One that had come back already may have been made another text since.
+            _ => !has_it && !goes_on && (is_in_a_draft || before.sessions.snapshot().outgoing[asked].is_in_draft()),
+        };
+        if !is_as_said {
+            return Err(format!("{asked} is {found:?}: engine {has_it}, goes on {goes_on}, draft {is_in_a_draft}"));
+        }
+    }
     // Whatever such a message says is in the chat already.
     let is_said = |gone: &(String, Vec<String>, Vec<String>)| {
         let repeats = |sent: &OutgoingRecord| sent.repeats.iter().any(|before| snapshot.is_admitted(&before.message));
         snapshot.outgoing.values().any(|sent| sent.confirmed.text == gone.0 && repeats(sent))
     };
+    // What is chosen in one of the windows that show a draft is chosen there: the other one has it as it was.
+    let is_one = before.is_shared && before.draft(1) == before.draft(2) && !after.is_shared;
+    let shared: Vec<_> = is_one.then(|| before.draft(1).content()).into_iter().collect();
     let is_kept = match act {
         // It is there: its words go, wherever nobody changed them. What was attached or noted behind them stays.
         Act::Ask(QueuedProbe::Delivered) => {
@@ -900,7 +988,7 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
         | Act::Detach(window)
         | Act::Note(window)
         | Act::Rewrite(window) => gone.is_empty() || gone == [before.draft(window).content()],
-        _ => gone.iter().all(is_said) && new.iter().all(is_own),
+        _ => gone.iter().all(is_said) && (new.is_empty() || new == shared),
     };
     is_kept.then_some(()).ok_or_else(|| format!("what was there before it\n  was {had:?}\n  is  {has:?}"))
 }

@@ -435,6 +435,57 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
             let engine = Losing { ran: Mutex::default(), looked: Mutex::default(), found: found.into() };
             assert_eq!(probe_outgoing(&engine, &kept), asked);
         }
+
+        // Nothing says that it ran, however often that is asked: it is in the composer again, with what the user can do
+        // about a message of unknown outcome.
+        for asked in 1..=3 {
+            assert!(later.snapshot().drafts.is_empty(), "it is asked for the {asked}. time");
+            let ask = OutgoingStep::Ask { id: id.clone(), engine, session: session("ses_1") };
+            later.begin_outgoing_step(&ask);
+            later.settle_outgoing_ask(&id, engine, QueuedProbe::StillUnknown, false, 0);
+        }
+        later.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(later.snapshot().drafts[&chat].text, "/deploy now");
+        assert!(matches!(later.snapshot().submissions[&id].state, SubmissionState::Unconfirmed { .. }));
+    }
+}
+
+/// While nobody knows whether the engine is still at a command of this run, what comes into the chat proves nothing of
+/// the next one either.
+#[test]
+fn what_comes_while_two_commands_may_run_is_of_neither() {
+    let (chat, on) = (key(1, Some("ses_1")), EngineGeneration::new(1));
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let goes = |sessions: &mut SessionService, text: &str| {
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let id = sent.submission().message_id.clone();
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        let command = SentCommand { name: text.trim_start_matches('/').to_owned(), ..SentCommand::default() };
+        sessions.end_outgoing_send(&id, Some(on), PromptReceipt::held_back(HeldBack::Command(command)), true);
+        // What it is known by gets to the disk before it goes.
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        id
+    };
+    let first = goes(&mut sessions, "/deploy");
+    sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine: on });
+    let receipt = PromptReceipt {
+        probed: Some(ReconcileOutcome::StillUnknown),
+        ..PromptReceipt::from(ambiguous(AmbiguousCause::Timeout))
+    };
+    sessions.end_outgoing_send(&first, Some(on), receipt, true);
+    let known = |sessions: &SessionService, id: &MessageId| {
+        let snapshot = sessions.snapshot();
+        let sent = snapshot.outgoing.get(id).and_then(|sent| sent.command.clone());
+        sent.or_else(|| snapshot.submissions[id].command.clone()).unwrap()
+    };
+    assert!(known(&sessions, &first).has_made("msg_new", false));
+    let second = goes(&mut sessions, "/review");
+    for (id, name) in [(&first, "deploy"), (&second, "review")] {
+        let command = known(&sessions, id);
+        assert_eq!((command.name.as_str(), command.has_made("msg_new", false)), (name, false));
+        assert!(command.has_made("msg_new", true), "its own name says it");
     }
 }
 

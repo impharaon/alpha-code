@@ -24,7 +24,10 @@ use crate::dock::InboxEvent;
 use crate::on_its_way::{Repeated, Unclear, without};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
-use crate::{Command, ControlFailure, DomainError, Draft, DraftKey, StartedChat, SubmissionRecord, SubmissionState};
+use crate::{
+    Command, ControlFailure, DomainError, Draft, DraftKey, Press, Snapshot, StartedChat, SubmissionRecord,
+    SubmissionState,
+};
 
 /// Maximum backoff between retries of a failed step (30 seconds).
 pub const MAX_BACKOFF_MS: u64 = 30_000;
@@ -320,6 +323,8 @@ impl RetryWait {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutgoingRecord {
     pub key: DraftKey,
+    /// The press it is of ([`PreparedPrompt`]).
+    pub(crate) pressed: Press,
     pub submission: PromptSubmissionSnapshot,
     pub confirmed: Draft,
     pub(crate) comments: Claim,
@@ -338,6 +343,8 @@ pub struct OutgoingRecord {
     pub(crate) active_step: Option<ActiveStep>,
     pub(crate) failures: u32,
     pub(crate) retry_at_ms: Option<RetryWait>,
+    /// The engine began what it calls ([`SessionService::call_begins`]).
+    pub(crate) has_begun: bool,
 }
 
 impl OutgoingRecord {
@@ -345,6 +352,7 @@ impl OutgoingRecord {
         let model_decided = prepared.submission.model.is_some();
         Self {
             key: prepared.key.clone(),
+            pressed: prepared.pressed.clone(),
             submission: prepared.submission.clone(),
             confirmed: prepared.confirmed.clone(),
             comments: prepared.comments.clone(),
@@ -363,6 +371,7 @@ impl OutgoingRecord {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
+            has_begun: false,
         }
     }
 
@@ -373,6 +382,7 @@ impl OutgoingRecord {
         }
         PreparedPrompt {
             key: self.key.clone(),
+            pressed: self.pressed.clone(),
             submission,
             confirmed: self.confirmed.clone(),
             starts_chat: self.starts_chat,
@@ -432,6 +442,12 @@ impl OutgoingRecord {
         self.disk_dirty = true;
     }
 
+    /// Whether it is a command of an earlier run that was asked for often enough: an engine that could not be read just
+    /// now was read by then.
+    const fn is_never_known(&self) -> bool {
+        self.from_restart && self.command.is_some() && self.failures >= 2
+    }
+
     pub(crate) fn note_failure(&mut self, now_ms: u64) {
         self.active_step = None;
         self.failures = self.failures.saturating_add(1);
@@ -464,9 +480,11 @@ impl OutgoingRecord {
     }
 
     /// Whether it is still to be handed over: it is not taken back, not in the draft, and none an earlier run left,
-    /// which is only asked for.
+    /// which is only asked for. What is behind one that is being handed over goes after it by itself, for that is done
+    /// one after the other.
     fn goes_out(&self) -> bool {
         !matches!(self.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
+            && !matches!(self.active_step, Some(ActiveStep::Send { .. }))
             && matches!(self.wish, OutgoingWish::None | OutgoingWish::Now)
             && !self.from_restart
     }
@@ -487,10 +505,12 @@ impl OutgoingRecord {
     }
 
     /// Whether no engine can be told to have it: it is being taken back or asked for, or its engine `is_gone` or goes.
-    /// What is being handed over ends with its own answer, and what is in the draft is the user's.
+    /// What is being handed over ends with its own answer, and what is in the draft is the user's: of that only the
+    /// answer of an earlier run is waited for.
     pub(crate) fn is_looked_for(&self, is_gone: impl FnOnce(EngineGeneration) -> bool) -> bool {
         match self.place {
-            OutgoingPlace::Here { .. } | OutgoingPlace::Unknown { .. } => false,
+            OutgoingPlace::Here { .. } => false,
+            OutgoingPlace::Unknown { .. } => self.from_restart,
             OutgoingPlace::Leaving { .. } => true,
             OutgoingPlace::Going { .. } => !matches!(self.active_step, Some(ActiveStep::Send { .. })),
             OutgoingPlace::There { engine } => {
@@ -566,14 +586,14 @@ pub fn plan_outgoing_steps(
     world: &OutgoingWorld<'_>,
 ) -> Vec<OutgoingStep> {
     let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
-    ordered.sort_by_key(|(id, rec)| (rec.wish != OutgoingWish::Now, *id));
-    let is_behind = |id: &MessageId, rec: &OutgoingRecord| {
-        records.range::<MessageId, _>(..id).any(|(_, earlier)| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
+    // In the order they were sent in: one that is sent once more is behind those sent since.
+    ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, &rec.pressed));
+    let is_behind = |rec: &OutgoingRecord| {
+        let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
+        earlier.any(|earlier| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
     };
     let world = OutgoingWorld {
-        blocked_by_call: &|id, rec| {
-            rec.wish != OutgoingWish::Now && is_behind(id, rec) || (world.blocked_by_call)(id, rec)
-        },
+        blocked_by_call: &|id, rec| rec.wish != OutgoingWish::Now && is_behind(rec) || (world.blocked_by_call)(id, rec),
         ..*world
     };
     ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, &world)).collect()
@@ -901,21 +921,11 @@ impl SessionService {
                     };
                     record.place = OutgoingPlace::Leaving { engine, step };
                 }
-                purge_copy = Some((was_in_draft, copy));
+                purge_copy = was_in_draft.then_some(copy);
             }
         }
-        if let Some((was_in_draft, rec_copy)) = purge_copy {
-            if was_in_draft {
-                self.purge_draft_copies_of(id, &rec_copy);
-            } else {
-                let key = &rec_copy.key;
-                if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
-                    let back = self.back.get(&owner).map(Vec::as_slice).unwrap_or_default();
-                    self.snapshot.keep_unsent_with_back(&owner, back, &mut self.typed);
-                } else {
-                    self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == id);
-                }
-            }
+        if let Some(rec_copy) = purge_copy {
+            self.purge_draft_copies_of(id, &rec_copy);
         }
         self.snapshot.sync_outgoing_to_unsent();
         true
@@ -935,33 +945,19 @@ impl SessionService {
     pub fn begin_outgoing_step(&mut self, step: &OutgoingStep) {
         match step {
             OutgoingStep::Save { id, for_engine } => {
-                let mut strip_rec = None;
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
-                    let was_here = rec.persisted_place().is_here();
                     rec.active_step = Some(ActiveStep::Save { for_engine: *for_engine });
                     // Written is the record as it is now. What changes from here on is not.
                     rec.disk_dirty = false;
-                    if was_here && !rec.persisted_place().is_here() && !rec.is_in_draft() {
-                        strip_rec = Some(rec.clone());
-                    }
                 }
-                if let Some(rec_copy) = strip_rec {
-                    let key = &rec_copy.key;
-                    if self.typed.of(key).is_some() && self.typed.is_current(key) {
-                        self.snapshot.keep_unsent(key, &mut self.typed);
-                    } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
-                        self.snapshot.keep_unsent(&owner, &mut self.typed);
-                    } else {
-                        self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == id);
-                    }
-                }
+                self.another_command_goes(id);
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::Send { id, engine } => {
                 let prepared = self.snapshot.outgoing.get(id).map(OutgoingRecord::to_prepared);
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     rec.place = OutgoingPlace::Going { engine: *engine };
-                    rec.active_step = Some(ActiveStep::Send { engine: *engine });
+                    (rec.active_step, rec.has_begun) = (Some(ActiveStep::Send { engine: *engine }), false);
                 }
                 if let Some(prepared) = prepared {
                     self.begin_prompt_submission(prepared);
@@ -1015,6 +1011,42 @@ impl SessionService {
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::PrepareEngine { .. } => {}
+        }
+    }
+
+    /// A turn began in `chat`, which is that of the message `of`, if the engine says so. A command that is with the
+    /// engine has begun with it, unless it is the turn of a message of its own.
+    pub(crate) fn call_begins(&mut self, chat: &SessionId, of: Option<&str>) {
+        if of.is_some_and(|of| self.snapshot.is_from_here(of)) {
+            return;
+        }
+        let here = self.snapshot.outgoing.values_mut().filter(|rec| rec.submission.session_id.as_ref() == Some(chat));
+        let with_the_engine = here.filter(|rec| matches!(rec.active_step, Some(ActiveStep::Send { .. })));
+        with_the_engine.for_each(|rec| rec.has_begun = may_call(&rec.submission));
+    }
+
+    /// The command `id` goes to its chat once that is written down. The engine does not say which command a message is
+    /// of, so what comes there from now on proves nothing of a command before it whose outcome nobody knows, and
+    /// nothing of this one while the engine may still be at that.
+    fn another_command_goes(&mut self, id: &MessageId) {
+        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
+        let Some(rec) = outgoing.get_mut(id) else { return };
+        let (Some(command), chat) = (&mut rec.command, rec.submission.session_id.clone()) else { return };
+        let is_before = |of: &PromptSubmissionSnapshot| chat.is_some() && of.session_id == chat && &of.message_id != id;
+        let is_at_it = |sent: &&SubmissionRecord| is_before(&sent.submission) && sent.seq.is_of_this_run();
+        for sent in submissions.values().filter(is_at_it) {
+            let name = sent.command.as_ref().map(|before| before.name.clone());
+            let as_named = name.map(|name| SentCommand { name, ..SentCommand::default() });
+            command.others.extend(as_named.map(|before| (sent.submission.message_id.clone(), before)));
+        }
+        let goes = command.clone();
+        let sent = submissions.values_mut().filter(|sent| is_before(&sent.submission));
+        sent.filter_map(|sent| sent.command.as_mut()).for_each(|before| before.is_followed_by(id, &goes));
+        for rec in outgoing.values_mut() {
+            let unclear = rec.unclear.iter_mut().filter(|sent| is_before(&sent.submission));
+            unclear.filter_map(|sent| sent.command.as_mut()).for_each(|before| before.is_followed_by(id, &goes));
+            let before = rec.command.as_mut().filter(|_| is_before(&rec.submission));
+            before.into_iter().for_each(|before| before.is_followed_by(id, &goes));
         }
     }
 
@@ -1118,6 +1150,11 @@ impl SessionService {
             return self.finish_outgoing_return_to_draft(id);
         }
         match outcome {
+            // It took no id along, so nobody may ever know. The user says what becomes of it then.
+            QueuedProbe::StillUnknown if rec.is_never_known() => match rec.wish {
+                OutgoingWish::Drop => self.finish_outgoing_drop(id),
+                _ => self.finish_outgoing_return_to_draft(id),
+            },
             QueuedProbe::StillUnknown => {
                 rec.note_failure(now_ms);
                 self.snapshot.sync_outgoing_to_unsent();
@@ -1215,7 +1252,7 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// Completes returning `id` to its draft (open window or `closed_chat_drafts`, plus `unsent` on disk)
+    /// Completes returning `id` to its draft (in the composer, or beside it while something newer is written)
     /// and removes `id` from `outgoing`. If `id` had already been sent toward an engine (e.g. restored after
     /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord` so resending reuses `id`.
     pub fn finish_outgoing_return_to_draft(&mut self, id: &MessageId) {
@@ -1261,18 +1298,19 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    fn release_unused_latest(&mut self, id: &MessageId) {
+    pub(crate) fn release_unused_latest(&mut self, id: &MessageId) {
         self.snapshot.latest.retain(|_, latest| latest != id || self.snapshot.submissions.contains_key(id));
     }
 
     fn make_admitted_submission_record(&self, rec: &OutgoingRecord) -> SubmissionRecord {
         SubmissionRecord {
             key: rec.key.clone(),
+            pressed: rec.pressed.clone(),
             submission: rec.submission.clone(),
             confirmed: rec.confirmed.clone(),
             state: SubmissionState::Sending,
             unconfirmed: None,
-            seq: self.handed_over_at(&rec.submission.message_id),
+            seq: self.handed_over_at(&rec.submission.message_id, &rec.pressed),
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,
@@ -1286,7 +1324,7 @@ impl SessionService {
     }
 
     /// Settles `id` as delivered (seen as a user message of the chat): updates admission projection,
-    /// purges any open draft, parked `closed_chat_drafts`, and `unsent` copies by id, and ends `outgoing`.
+    /// purges the drafts by id, and ends `outgoing`.
     pub(crate) fn settle_outgoing_delivered(&mut self, id: &MessageId) {
         if let Some(mut sub) = self.snapshot.submissions.remove(id) {
             sub.forget_last_attempt();
@@ -1302,10 +1340,8 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// ONE function that removes an arrived message (and any earlier messages it repeated) by id from:
-    /// 1. Every open window draft (`drafts`, `back`, `comments`),
-    /// 2. Any parked windowless draft (`closed_chat_drafts`), and
-    /// 3. The persisted unsent texts (`unsent`).
+    /// Takes an arrived message (and any earlier messages it repeated) by id out of every composer (`drafts`, `back`,
+    /// `comments`). The drafts no composer has lose it in [`crate::Snapshot::sync_outgoing_to_unsent`].
     pub(crate) fn purge_draft_copies_of(&mut self, message: &MessageId, rec: &OutgoingRecord) {
         self.purge_draft_copies_by_id(message, Some(rec));
     }
@@ -1314,7 +1350,6 @@ impl SessionService {
         let is_gone =
             |id: &MessageId| id == message || rec.is_some_and(|r| r.repeats.iter().any(|rep| &rep.message == id));
 
-        // 1. Open window drafts (`drafts`, `back`, `comments`).
         let mut keys_to_clean: BTreeSet<DraftKey> = self
             .back
             .iter()
@@ -1370,80 +1405,6 @@ impl SessionService {
             }
             self.release_attachments(&key);
         }
-
-        // 2. Parked windowless draft (`closed_chat_drafts`).
-        let slots: Vec<Option<SessionId>> = self
-            .snapshot
-            .closed_chat_drafts
-            .iter()
-            .filter(|(_, parked)| {
-                parked.back.iter().any(|r| is_gone(&r.message))
-                    || parked.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id))
-            })
-            .map(|(slot, _)| slot.clone())
-            .collect();
-        for slot in slots {
-            let mut remove_slot = false;
-            if let Some(parked) = self.snapshot.closed_chat_drafts.get_mut(&slot) {
-                parked.draft.text = without(&parked.draft.text, &parked.back, is_gone);
-                parked.back.retain(|repeated| !is_gone(&repeated.message));
-                if parked.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id)) {
-                    parked.returned_submission = None;
-                }
-                if let Some(rec) = rec {
-                    parked.draft.attachments.retain(|file| {
-                        !rec.confirmed.attachments.contains(file)
-                            || !crate::prompt::same_revision(
-                                rec.confirmed.revisions.get(&file.url),
-                                parked.draft.revisions.get(&file.url),
-                            )
-                    });
-                    parked.draft.prune_revisions();
-                    if (&parked.draft.model, &parked.draft.variant) == (&rec.confirmed.model, &rec.confirmed.variant) {
-                        (parked.draft.model, parked.draft.variant) = (None, None);
-                    }
-                    if parked.draft.agent == rec.confirmed.agent {
-                        parked.draft.agent = None;
-                    }
-                    if rec.comments.is_sure {
-                        parked.comments.retain(|c| !rec.comments.taken().iter().any(|taken| taken.is_same_revision(c)));
-                    }
-                    if parked.back.is_empty() && parked.tier == rec.submission.tier {
-                        parked.tier = None;
-                    }
-                } else if parked.draft.text.is_empty() && parked.back.is_empty() {
-                    parked.draft = Draft::default();
-                    parked.comments.clear();
-                    parked.tier = None;
-                }
-                remove_slot = parked.draft.is_blank() && parked.comments.is_empty() && parked.back.is_empty();
-            }
-            if remove_slot {
-                self.snapshot.closed_chat_drafts.remove(&slot);
-            }
-            let has_open_typed = self.typed.last_typed(|k| k.session == slot).is_some();
-            if has_open_typed {
-                // Open window already synced `unsent`.
-            } else if let Some(parked) = self.snapshot.closed_chat_drafts.get(&slot) {
-                self.snapshot.unsent.keep_parked(slot, parked);
-            } else {
-                self.snapshot.unsent.remove_chat(&slot);
-            }
-        }
-
-        // 3. Synchronize or purge `unsent.chats` entries.
-        if let Some(rec) = rec {
-            for slot in [rec.key.session.clone(), rec.submission.session_id.clone()] {
-                if let Some(open_key) = self.typed.last_typed(|k| k.session == slot).cloned() {
-                    let back = self.back.get(&open_key).map(Vec::as_slice).unwrap_or_default();
-                    self.snapshot.keep_unsent_with_back(&open_key, back, &mut self.typed);
-                } else if !self.snapshot.closed_chat_drafts.contains_key(&slot) {
-                    self.snapshot.unsent.strip_record(slot.as_ref(), rec, is_gone);
-                }
-            }
-        } else {
-            self.snapshot.unsent.strip_by_id(is_gone);
-        }
     }
 
     /// Engine SSE reported `InboxEvent::Enqueued` for `item` on `generation`. What still hands it over ends with its own
@@ -1454,7 +1415,7 @@ impl SessionService {
             matches!(
                 rec.place,
                 OutgoingPlace::Going { engine } | OutgoingPlace::Unknown { engine, .. } if engine == generation
-            ) || (rec.from_restart && matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Going { .. }))
+            ) || (rec.from_restart && !matches!(rec.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. }))
         });
         if should_admit {
             let under_way = self.snapshot.outgoing.get(&id).and_then(|rec| rec.active_step);

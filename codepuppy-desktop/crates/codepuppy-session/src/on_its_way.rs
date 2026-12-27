@@ -11,30 +11,21 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
-use crate::comments::{Claim, ReviewComment, is_comments};
+use crate::comments::{Claim, is_comments};
 use crate::composer::{Looked, SentCommand, mention_parts};
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
+use crate::timeline::MessageRole;
 use crate::{
-    Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
+    Draft, DraftKey, Press, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
     SubmissionState, slash_call, tier_of_submission,
 };
 
 /// What stands between a text that comes back and what was written since.
 const BETWEEN: &str = "\n\n";
-
-/// A returned draft parked for a chat (`None` = new chat) that had no open window when its send did not go
-/// out; restored with everything it was sent with when any window opens that chat again.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ClosedChatDraft {
-    pub(crate) draft: Draft,
-    pub(crate) comments: Vec<ReviewComment>,
-    pub(crate) back: Vec<Repeated>,
-    pub(crate) tier: Option<PermissionTier>,
-    pub(crate) returned_submission: Option<PromptSubmissionSnapshot>,
-}
 
 /// A message that came back, with its words as they are at the beginning of a text, behind those of the one before.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +37,8 @@ pub(crate) struct Repeated {
 /// A message whose words another one repeats and of which nobody knows whether it arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unclear {
+    /// The press it went out with last.
+    pub(crate) pressed: Press,
     pub(crate) submission: PromptSubmissionSnapshot,
     pub(crate) command: Option<SentCommand>,
     pub(crate) draft: Draft,
@@ -215,26 +208,43 @@ impl Snapshot {
         };
         let session = self.session_of(key);
         let chat = session.as_ref().and_then(|session| self.timeline(session));
-        let runs = chat.is_some_and(SessionTimeline::is_running);
         let at_work = chat.is_some_and(SessionTimeline::is_at_work);
         let active_call = session.as_ref().and_then(|id| self.call_in(id)).map(|call| &call.submission.message_id);
-        let is_the_turn = |rec: &OutgoingRecord| {
-            runs && matches!(rec.place, OutgoingPlace::Going { .. }) && slash_call(&rec.submission.text).is_some()
-        };
+        let queue = chat.map(|chat| chat.dock().queue()).unwrap_or_default();
         let is_reported = |message: &MessageId| {
-            let queue = chat.map(|chat| chat.dock().queue()).unwrap_or_default();
             chat.is_some_and(|chat| chat.message(message).is_some())
                 || queue.iter().any(|queued| queued.id.as_str() == message.as_str())
         };
-        let mut messages: Vec<_> = self
+        // The engine gives what a command says an id of its own.
+        let is_made =
+            |command: &SentCommand, id: &str| !self.is_from_here(id) && !command.had(id) && command.has_made(id, false);
+        let has_begun = |rec: &OutgoingRecord| {
+            let is_sent = matches!(rec.active_step, Some(ActiveStep::Send { .. }));
+            let command = rec.command.as_ref().filter(|_| is_sent && slash_call(&rec.submission.text).is_some());
+            let users = |chat: &SessionTimeline, command| {
+                let mut said = chat.from_the_first().filter(|message| message.role == MessageRole::User);
+                said.any(|message| is_made(command, message.id.as_str()))
+            };
+            matches!(rec.place, OutgoingPlace::Going { .. })
+                && (rec.has_begun
+                    || command.is_some_and(|command| {
+                        chat.is_some_and(|chat| users(chat, command))
+                            || queue.iter().any(|queued| is_made(command, queued.id.as_str()))
+                    }))
+        };
+        let mut sent: Vec<_> = self
             .outgoing
             .iter()
             .filter(|(id, rec)| {
                 !rec.is_in_draft()
                     && is_here(&rec.key, rec.submission.session_id.as_ref())
-                    && !is_the_turn(rec)
                     && !is_reported(id)
+                    && !has_begun(rec)
             })
+            .collect();
+        sent.sort_by_key(|(_, rec)| &rec.pressed);
+        let mut messages: Vec<_> = sent
+            .into_iter()
             .map(|(message, rec)| {
                 let tier = self
                     .submissions
@@ -255,8 +265,6 @@ impl Snapshot {
                 }
             })
             .collect();
-        // An id says when it was made.
-        messages.sort_by_key(|sent| sent.message);
         for (index, sent) in messages.iter_mut().enumerate() {
             let in_queue = at_work || active_call.is_some_and(|call| call != sent.message);
             sent.place = if in_queue { OnItsWayPlace::InQueue } else { OnItsWayPlace::InChat };
@@ -265,12 +273,20 @@ impl Snapshot {
         messages
     }
 
+    /// Whether `id` is that of a message of this application.
+    pub(crate) fn is_from_here(&self, id: &str) -> bool {
+        let is_known = |id: MessageId| self.outgoing.contains_key(&id) || self.is_admitted(&id);
+        TimestampedIdMint::is_formed_here(id) || MessageId::new(id).is_ok_and(is_known)
+    }
+
     /// The last submission of `key` for as long as it is what the composer is about. What is written while one is on
     /// its way is the next message, which can be sent as well.
     pub fn composed_submission(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
         let is_next = |draft: &Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
         let is_begun = self.drafts.get(key).is_some_and(is_next);
-        self.latest_submission(key).filter(|sent| !(sent.is_on_its_way() && is_begun))
+        let is_another =
+            |sent: &SubmissionRecord| sent.is_on_its_way() && is_begun || self.is_aside(&sent.submission.message_id);
+        self.latest_submission(key).filter(|sent| !is_another(sent))
     }
 
     /// The drafts sent from that of `key` that did not arrive yet.
@@ -283,9 +299,11 @@ impl Snapshot {
             .map(|rec| &rec.confirmed)
     }
 
-    /// Whether what `sent` said is in its draft again, and was not sent once more since.
+    /// Whether what `sent` said is in the composer again, and was not sent once more since. One that waits beside it is
+    /// another message than the same words there.
     pub(crate) fn came_back(&self, sent: &SubmissionRecord) -> bool {
-        !sent.is_on_its_way() && self.outgoing.get(&sent.submission.message_id).is_none_or(OutgoingRecord::is_in_draft)
+        let id = &sent.submission.message_id;
+        !sent.is_on_its_way() && !self.is_aside(id) && self.outgoing.get(id).is_none_or(OutgoingRecord::is_in_draft)
     }
 
     /// The session the new chat `key` in `directory` becomes with what was sent from it and did not arrive yet.
@@ -312,6 +330,7 @@ impl SessionService {
         let unclear = |repeated: &Repeated| {
             let sent = self.snapshot.submissions.get(&repeated.message)?;
             matches!(sent.state, SubmissionState::Unconfirmed { .. }).then(|| Unclear {
+                pressed: sent.pressed.clone(),
                 submission: sent.submission.clone(),
                 command: sent.command.clone(),
                 draft: sent.confirmed.clone(),
@@ -327,7 +346,6 @@ impl SessionService {
     /// message. The agent chosen for it is chosen for the chat until the engine has it with the message.
     pub(crate) fn take_for_sending(&mut self, prepared: &PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, comments, .. } = prepared;
-        self.pressed(&submission.message_id);
         let previous = self.snapshot.outgoing.get(&submission.message_id);
         let prior_engine = previous.and_then(|previous| previous.place.engine());
         let left = previous.map(|previous| previous.key.clone()).filter(|left| left != key);
@@ -358,7 +376,11 @@ impl SessionService {
         if self.typed.of(key).is_none() {
             self.typed.given(key.clone());
         }
-        self.snapshot.keep_unsent(key, &mut self.typed);
+        // Whatever other window had that draft has nothing of it either.
+        for same in self.snapshot.keep_unsent(key, &mut self.typed) {
+            self.back.remove(&same);
+            self.release_attachments(&same);
+        }
         self.snapshot.sync_outgoing_to_unsent();
     }
 
@@ -372,22 +394,21 @@ impl SessionService {
         }
     }
 
-    /// Moves `Here` new-chat outgoing records across a data clear when `written_since` is true, returning
-    /// every other `Here` outgoing record in `before` back to its draft.
-    pub fn transfer_outgoing_across_clear(&mut self, before: &mut SessionService, written_since: bool) {
-        let ids: Vec<MessageId> = before.snapshot.outgoing.keys().cloned().collect();
-        for id in ids {
-            let keep = before
-                .snapshot
-                .outgoing
-                .get(&id)
-                .is_some_and(|rec| written_since && rec.key.session.is_none() && rec.place.is_here());
-            if keep {
-                if let Some(rec) = before.snapshot.outgoing.remove(&id) {
-                    self.goes_on_outgoing(id, rec);
-                }
-            } else if before.snapshot.outgoing.get(&id).is_some_and(|rec| rec.place.is_here()) {
+    /// The data root was emptied, and every chat that `before` has went with it. When that is not the first time, what
+    /// was written for new chats is `written_since` then and of none of them: this one goes on with it as it is, on its
+    /// way or not. Every other message that waits in `before` is a draft there again.
+    pub fn goes_on_since_clear(&mut self, before: &mut SessionService, written_since: bool) {
+        if written_since {
+            self.takes_over_new_chats(before);
+        }
+        let is_kept = |rec: &OutgoingRecord| written_since && rec.key.session.is_none();
+        let waits = before.snapshot.outgoing.iter().filter(|(_, rec)| rec.place.is_here());
+        let waits: Vec<_> = waits.map(|(id, rec)| (id.clone(), is_kept(rec))).collect();
+        for (id, is_kept) in waits {
+            if !is_kept {
                 before.finish_outgoing_return_to_draft(&id);
+            } else if let Some(rec) = before.snapshot.outgoing.remove(&id) {
+                self.goes_on_outgoing(id, rec);
             }
         }
         before.snapshot.sync_outgoing_to_unsent();
@@ -441,7 +462,8 @@ impl SessionService {
             self.snapshot.media.rebind(key, &to);
         }
         if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {
-            let draft = self.is_a_draft_again((&prepared.submission, key), (confirmed, comments, repeats), &to);
+            let sent = (&prepared.submission, &prepared.pressed, key);
+            let draft = self.is_a_draft_again(sent, (confirmed, comments, repeats), &to);
             // An edit that was sent comes back while it is one still.
             let is_free = self.is_empty(&to) && (prepared.ends_edit || self.free_composer(&to).is_some());
             if is_free && !self.closed.contains(&to.window) {
@@ -465,8 +487,7 @@ impl SessionService {
         });
     }
 
-    /// The engine has `sent`: purges any open draft, parked `closed_chat_drafts`, and kept `unsent` copies
-    /// via the single unified function [`Self::purge_draft_copies_of`].
+    /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]).
     pub(crate) fn has_arrived(&mut self, sent: &SubmissionRecord) {
         let temp_rec = OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
         self.purge_draft_copies_of(&sent.submission.message_id, &temp_rec);

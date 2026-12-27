@@ -282,25 +282,7 @@ impl ConversationScope {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
         }
         self.unsent_known(UnsentTexts::default());
-        let SessionSnapshot { drafts, picked_models, chosen_tiers, .. } = before.snapshot().clone();
-        let mut keep = |key: &DraftKey, command| {
-            if written_since && key.session.is_none() {
-                // Taken as it was before.
-                self.session.apply(command).ok();
-            }
-        };
-        for (key, draft) in drafts {
-            let (of, attachments) = (key.clone(), draft.attachments);
-            keep(&key, codepuppy_session::Command::EditDraft { key: of.clone(), text: draft.text });
-            keep(&key, codepuppy_session::Command::SetDraftAttachments { key: of, attachments });
-        }
-        for (key, pick) in picked_models {
-            keep(&key, codepuppy_session::Command::PickModel { key: key.clone(), pick });
-        }
-        for (key, tier) in chosen_tiers {
-            keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
-        }
-        self.session.transfer_outgoing_across_clear(&mut before, written_since);
+        self.session.goes_on_since_clear(&mut before, written_since);
         self.host_sends.retain(|id, _| self.session.snapshot().outgoing.contains_key(id));
         LeftChats { session: before, usages, unsent, unsent_by_session }
     }

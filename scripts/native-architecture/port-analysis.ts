@@ -644,10 +644,7 @@ export function analyzePortDetails(
 
     const recordCall = (call: ConsumerCall) => {
       const list = callsByPackage.get(fn.package) ?? []
-      if (!list.some(c => c.at.file === call.at.file && c.at.line === call.at.line && c.method === call.method)) {
-        list.push(call)
-        callsByPackage.set(fn.package, list)
-      }
+      if (!list.some(c => c.at.file === call.at.file && c.at.line === call.at.line && c.method === call.method)) callsByPackage.set(fn.package, [...list, call])
     }
     const wiringModeFor = (impl: ImplRecord, handed: boolean): WiringMode => {
       if (["compose_test", "compose_development", "compose"].includes(fn.name)) return "dev-or-fallback"
@@ -751,7 +748,14 @@ export function analyzePortDetails(
         }
         const segs = expr.callee.segments
         const last = segs.at(-1)!
-        const resolved = resolveInNode(index, fn.node, expr.callee.offset, segs, selfPath)
+        const resolved = resolveAlias(index, resolveInNode(index, fn.node, expr.callee.offset, segs, selfPath))
+        const tupleImpl = concreteImplTypes.get(resolved)
+        if (tupleImpl && index.decls.get(resolved)?.item.kind === "struct") {
+          const allNone = handed && expr.args.length > 0 && expr.args.every(a => a.kind === "path" && a.segments.at(-1) === "None")
+          const mode: WiringMode = allNone ? (tupleImpl.package === definer.name ? "dev-or-fallback" : "no-op") : wiringModeFor(tupleImpl, handed)
+          addWiring({ mode, handedOn: handed, package: fn.package, enclosing, implType: tupleImpl.typeName, at })
+          return
+        }
         const ownerPath = resolveAlias(index, resolved.split("::").slice(0, -1).join("::"))
         const implCtor = concreteImplTypes.get(ownerPath)
         if (implCtor && (last === "new" || last === "open" || !targetMethodSet.has(last))) {
@@ -833,10 +837,7 @@ export function analyzePortDetails(
     }
   }
 
-  const builtNotHandedOnly = new Set(
-    wiring.filter(w => !w.handedOn).map(w => w.implType)
-      .filter(t => !wiring.some(w => w.implType === t && w.handedOn)),
-  )
+  const builtNotHandedOnly = new Set(wiring.filter(w => !w.handedOn).map(w => w.implType).filter(t => !wiring.some(w => w.implType === t && w.handedOn && w.mode !== "no-op")))
   const dedupedWriters = new Map<string, FinalWriteTarget>()
   for (const d of delegations) {
     if (builtNotHandedOnly.has(d.type)) continue
@@ -886,7 +887,10 @@ export function analyzePortDetails(
     for (const hop of d.hops) {
       const pkg = model.packages.get(hop.package)
       if (pkg?.layer !== "adapter") continue
-      const hopType = shortName(hop.to.split("::").slice(0, -1).join("::"))
+      const hopOwner = hop.to.split("::").slice(0, -1).join("::")
+      const hopFn = index.callableByPath.get(hop.to) ?? index.methodsByType.get(hopOwner)?.get(hop.to.split("::").at(-1)!)?.[0]
+      if (hop.kind === "call" && hopFn && !getSignature(index, hopFn).hasSelf) continue
+      const hopType = shortName(hopOwner)
       if (["DocumentFile", "PolicyDocument", "io", "layout"].includes(hopType)) continue
       const key = `${hop.package}::${hopType}`
       if (!delegatedProviderMap.has(key)) delegatedProviderMap.set(key, { package: hop.package, layer: pkg.layer, type: hopType, via: [`${d.type}::${d.method} -> ${hop.to}`], at: hop.at })
@@ -896,22 +900,14 @@ export function analyzePortDetails(
   const uniqueConsumerUnknowns = dedupeUnknowns(consumerUnknowns)
   const uniqueDelegationUnknowns = dedupeUnknowns(delegationUnknowns)
   return {
-    traitPath,
-    targetMethods,
+    traitPath, targetMethods, callsByPackage, unresolvedByPackage, wiring, delegations,
     prodImpls: prodImpls.map(impl => ({ package: impl.package, layer: impl.layer, type: impl.typeName, ...implMeta.get(impl)!, at: impl.at })),
-    callsByPackage,
-    unresolvedByPackage,
-    wiring,
-    delegations,
     delegatedProviders: [...delegatedProviderMap.values()],
     finalWriters: {
       kind: (uniqueDelegationUnknowns.length > 0 ? "unknown" : finalWriteTargets.length > 0 ? "writes" : "none") as "writes" | "none" | "unknown",
-      targets: finalWriteTargets,
-      conflicts,
-      compared: { file: true, sqlite: "not-compared" as const },
+      targets: finalWriteTargets, conflicts, compared: { file: true, sqlite: "not-compared" as const },
     },
     unknowns: dedupeUnknowns([...uniqueConsumerUnknowns, ...uniqueDelegationUnknowns]),
-    consumerUnknowns: uniqueConsumerUnknowns,
-    delegationUnknowns: uniqueDelegationUnknowns,
+    consumerUnknowns: uniqueConsumerUnknowns, delegationUnknowns: uniqueDelegationUnknowns,
   }
 }

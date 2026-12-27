@@ -5923,8 +5923,8 @@ pub(super) mod tests {
         let store_dir = Folder::new("p0-folder-away-store");
         let parent = Folder::new("p0-folder-away-parent");
         let project = parent.0.join("proj");
-        let moved_away = parent.0.join("disconnected");
-        std::fs::create_dir_all(&project).unwrap();
+        use crate::application::input::tests::run_tool;
+        run_tool("/bin/mkdir", &["-p", "proj"], &parent.0);
         let shared_clock = clock();
 
         // 1. Paid image fails initial artifact download -> unsaved paid image recorded on disk.
@@ -5951,7 +5951,7 @@ pub(super) mod tests {
         drop(host1);
 
         // 2. Move the destination project folder away while network is back; clock stands still!
-        std::fs::rename(&project, &moved_away).unwrap();
+        run_tool("/bin/mv", &["proj", "disconnected"], &parent.0);
         can_download.store(true, Ordering::SeqCst);
         artifact_gets.store(0, Ordering::SeqCst);
 
@@ -5994,7 +5994,7 @@ pub(super) mod tests {
         assert!(window_has_text(&rt3, "磁盘没有读写成功，请重试"), "after restart, row must still show its reason");
 
         // 4. Folder comes back and the clock goes on: saved by itself, no second charge, gone from the ledger!
-        std::fs::rename(&moved_away, &project).unwrap();
+        run_tool("/bin/mv", &["disconnected", "proj"], &parent.0);
         shared_clock.advance_millis(1_100);
         host3.on_system_wake();
         let _ = settle_window_bounded(&mut rt3, 12);
@@ -6004,7 +6004,6 @@ pub(super) mod tests {
         assert!(host3.cloud_snapshot().unwrap().pending.is_empty(), "gone from the ledger once saved");
 
         // 5. Named path that now leaves the project: failed with its reason, zero cloud fetches, kept across restart, retry & put aside.
-        #[cfg(unix)]
         {
             can_download.store(false, Ordering::SeqCst);
             let sym_store = Folder::new("p0-outside-store");
@@ -6036,7 +6035,7 @@ pub(super) mod tests {
             );
             drop(hs1);
 
-            std::os::unix::fs::symlink(&outside.0, sym_proj.0.join("assets")).unwrap();
+            run_tool("/bin/ln", &["-s", outside.0.to_str().unwrap(), "assets"], &sym_proj.0);
             can_download.store(true, Ordering::SeqCst);
             artifact_gets.store(0, Ordering::SeqCst);
 

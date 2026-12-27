@@ -525,13 +525,14 @@ impl SessionService {
         self.back.get(key).cloned().unwrap_or_default()
     }
 
-    /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]). One the user removed stays only
+    /// The engine has `sent`: no draft says it or has its comments any more. One the user removed stays only
     /// once the engine is at it ([`Self::settle_outgoing_delivered`]).
     pub(crate) fn has_arrived(&mut self, sent: &SubmissionRecord) {
         let rec = self.snapshot.outgoing.get(&sent.submission.message_id);
         if rec.is_some_and(|rec| rec.wish == OutgoingWish::Drop) {
             return;
         }
+        self.comments_sent(&sent.submission.message_id, &sent.key, sent.comments.clone());
         let temp_rec = OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
         self.purge_draft_copies_of(&sent.submission.message_id, &temp_rec);
         // The drafts it was made of are none any more.

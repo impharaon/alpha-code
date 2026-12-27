@@ -1877,6 +1877,10 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     // for as long as the first did not arrive after all.
     let mut first_is_removed = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, Pump, EngineRetired, SendLost];
     first_is_removed.extend([LookedUp, Wish(OutgoingWish::Drop), Restart, EngineStarts, Delivered]);
+    // Nor does it take its comments along when the queue has it, which it is about to leave.
+    let mut removed_is_queued = vec![PressChanged, Pump, Pump, LookedUp, EngineLost { keeps_queue: true }, SendLost];
+    removed_is_queued.extend([LookedUp, Wish(OutgoingWish::Drop), Restart, EngineStarts, Enqueued, Pump]);
+    removed_is_queued.extend([Withdrawn { worked: true, ok: true }, Pump, Asked { known: true }]);
     // Nobody knows whether the removed one is with the engine that is gone. It is asked for however often the later one
     // is taken back and sent.
     let outlived = arrived_unheard(&fx, &mut cache, &[TakenIn, EngineLost { keeps_queue: true }]);
@@ -1889,6 +1893,7 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     let ways = [
         (World { troubles: 4, ..outlived }, is_asked_for),
         (unheard.clone(), later_is_there),
+        (unheard.clone(), removed_is_queued),
         (unheard.clone(), first_is_let_go.to_vec()),
         (unheard.clone(), both_come_back),
         (unheard, first_is_removed),
@@ -1907,5 +1912,5 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         }
         Ok::<_, String>(())
     });
-    assert_eq!(wrong, [const { Ok(()) }; 6]);
+    assert_eq!(wrong, [const { Ok(()) }; 7]);
 }

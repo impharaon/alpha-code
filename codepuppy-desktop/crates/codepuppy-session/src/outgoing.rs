@@ -1563,6 +1563,9 @@ impl SessionService {
             self.has_arrived_by_its_record(id);
         }
         let removed = self.snapshot.outgoing.remove(id);
+        if let Some(rec) = removed.as_ref().filter(|rec| rec.wish == OutgoingWish::Drop) {
+            self.comments_sent(id, &rec.key, rec.comments.clone());
+        }
         self.purge_draft_copies_by_id(id, removed.as_ref(), false);
         self.goes_on_without(id);
         self.snapshot.sync_outgoing_to_unsent();

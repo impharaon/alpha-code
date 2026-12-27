@@ -2128,7 +2128,7 @@ impl SessionService {
     /// same words typed again are another message. The first message of a new chat makes it a session.
     pub(crate) fn record_admitted(&mut self, admitted: &SubmissionRecord) {
         let sent = admitted;
-        let SubmissionRecord { key, submission, confirmed, ends_edit, comments, .. } = sent;
+        let SubmissionRecord { key, submission, confirmed, ends_edit, .. } = sent;
         let message_id = &submission.message_id;
         if let Some(session) = &submission.session_id {
             let admitted = self.snapshot.admitted.entry(session.clone()).or_default();
@@ -2176,7 +2176,6 @@ impl SessionService {
             self.snapshot.latest.remove(key);
         }
         self.snapshot.media.mark_sent(key, message_id, &confirmed.attachments);
-        self.comments_sent(message_id, key, comments.clone());
         self.has_arrived(sent);
         if *ends_edit {
             // What waited for the edited message to go out is still unsent.

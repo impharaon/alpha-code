@@ -10,12 +10,14 @@
 // time counts. With `--slot` each step waits for that file, so that other work of this computer gets in between. With one for each build
 // they go beside each other: each has folders of its own, but the numbers are then those of a computer with more to do.
 //
-// What the steps found lies in `<out>/evidence/<build>/`, what they printed in `<out>/logs/<build>/`. With `--records`, and only when
+// What the steps found lies in `<out>/runs/<runId>/evidence/<build>/`, what they printed in `<out>/runs/<runId>/logs/<build>/`. With `--records`, and only when
 // everything held, the findings of the build that is shipped take the place of the ones in `docs/verification`. That takes three steps
 // more for this build: its numbers, what `bun install` leaves out (`scripts/native-prepare.sh`, Electron among it), and the cases the T24
 // list rests on, some of which need that. T24 has to count every entry on what was found. The readiness
 // report and the pages there are written from it as well: `readiness.ts` says what. What the report concludes stays with whoever wrote
 // it. The sources stay as they are until the command is done, for a record of a run on others proves nothing.
+import { randomUUID } from "node:crypto"
+import { put } from "./evidence/journal"
 import { execFileSync } from "node:child_process"
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
@@ -157,12 +159,17 @@ async function main() {
   // The numbers of the build that is shipped are a part of what is kept.
   const measured = (build: BuildId) => values.benchmarks || (values.records && build === SHIPPED)
   const builds = (values.build ?? Object.keys(BUILDS)) as BuildId[]
+  if (new Set(builds).size !== builds.length || !builds.length || builds.some(b => !Object.hasOwn(BUILDS,b))) throw new Error("empty, repeated or unknown build")
+  const runId = randomUUID()
+  const archive = join(out, "runs", runId)
+  mkdirSync(archive, {recursive:true})
+  console.log("Diagnostic evidence:", archive)
   if (values.records && !builds.includes(SHIPPED)) throw new Error(`the records are those of ${SHIPPED}`)
 
   /** Every step of `build`, one after the other, each behind `slot`. */
   const prove = async (build: BuildId, slot?: string) => {
     const steps: Step[] = []
-    const [evidence, logs] = [join(out, "evidence", build), join(out, "logs", build)]
+    const [evidence, logs] = [join(archive, "evidence", build), join(archive, "logs", build)]
     for (const folder of [evidence, logs]) mkdirSync(folder, { recursive: true })
     // What is known of the other platforms stays beside what is found here.
     cpSync(join(placeOf(EVIDENCE_FILE), EVIDENCE_FILE), join(evidence, EVIDENCE_FILE))
@@ -192,7 +199,15 @@ async function main() {
       await step("cases", "verify-cases.ts", "--bundle", bundle, "--evidence", evidence)
     }
     const numbers = measured(build) && (await step("benchmarks", "run-benchmarks.ts", "--bundle", bundle, "--evidence", evidence)) ? ["--benchmarks", join(evidence, REPORT_FILE)] : []
-    for (let journey = 1; journey <= journeys; journey++) await step(`journey-${journey}`, "verify-t22-t25.ts", "--bundle", bundle, "--evidence", evidence, ...numbers)
+    for (let journey = 1; journey <= journeys; journey++) {
+      const folder = join(evidence, `journey-${journey}`)
+      if (await step(`journey-${journey}`, "verify-t22-t25.ts", "--bundle", bundle, "--evidence", folder, ...numbers)) {
+        const file = join(folder, JOURNEY_FILE)
+        const fact = JSON.parse(readFileSync(file, "utf8"))
+        if (fact.status !== "passed") throw new Error("journey lacks a successful complete record")
+        if (journey === journeys) cpSync(file, join(evidence, JOURNEY_FILE), {errorOnExist:true, force:false})
+      }
+    }
     return steps
   }
   const steps: Step[] = []
@@ -207,13 +222,13 @@ async function main() {
   })
   // The logs lie on this computer only.
   const summary = { candidates: sizes, steps: steps.map(({ log: _, ...one }) => one) }
-  writeFileSync(join(out, "evidence", SUMMARY_FILE), `${JSON.stringify(summary, null, 2)}\n`)
+  put(join(archive, "evidence", SUMMARY_FILE), { ...summary, runId, stage:"diagnostic" })
   console.table(summary.candidates)
   console.table(summary.steps)
   const failed = steps.filter((one) => !one.held)
   if (failed.length > 0) throw new Error(`${failed.length} of ${steps.length} steps failed:\n${failed.map((one) => `${one.build} ${one.step}: ${one.log}`).join("\n")}`)
   if (!values.records) return
-  keepRecords(join(out, "evidence", SHIPPED), summary)
+  keepRecords(join(archive, "evidence", SHIPPED), summary)
   console.log(`the records in docs/verification are those of ${SHIPPED} at ${sizes.find((one) => one.build === SHIPPED)!.sourceCommit}`)
 }
 

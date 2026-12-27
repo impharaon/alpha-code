@@ -1,0 +1,9 @@
+# 原生验收证据
+
+G12 通过只证明采集与误判反例成立。项目要求来自原生升级的完成判定。协调仓生成的 requirements.json 绑定证明表，执行时显式提供文件，无需将私有协调仓复制到本仓、CI 或客户端。另备一份从构建清单和设备独立核对的目标文件：revision、platform、environment、candidate（包 SHA-256，非包可为 null）与 inputs（依赖、配置及样本指纹）。单条要求只描述一次连续执行。测试程序输出的 Execution 见 journal.ts；缺少关键观察记录为部分或待证，不能从进程退出推断 asserted。
+
+`bun scripts/native-package/evidence/collect.ts --requirements "$REQ" --target "$TARGET" --run "$RUN" --out "$OUT"`
+
+应从受控运行器取得 RUN，保留原始观察，在候选摘要或版本、平台、运行号、要求标识下独占写入。每项列出实际与预期值、断言是否执行和状态。遇到跳过、失败或异常，收集器保存能取得的诊断并返回非零。复验换运行号并关联原证据。摘要不包含凭据或本机路径。`governance acceptance validate --requirements "$REQ" --target "$TARGET" --receipt "$BUNDLE" --requirement "$ID"` 只检查指定范围，不能据此宣称其他入口通过。正式结论还需要独立验收人核对来源、真实入口、完整覆盖和反例。
+
+候选包批量运行按 runs/运行号 分离，保留每次 journey 的独立报告。最后一次只有在整批步骤成功时才可用于既有记录输出。程序输出的检测成功不自动变成产品验收。仅编译、缺屏幕或测试设备时沿用项目待证规则，分别记录各平台。

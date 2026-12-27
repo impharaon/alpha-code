@@ -226,6 +226,9 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
       - if: needs.detect.outputs.code == 'true'
         run: bun install
+      - name: G12 evidence controls
+        if: needs.detect.outputs.code == 'true'
+        run: bun scripts/native-architecture/g12.ts
       # REQ-027: same flag-order constraint as the typecheck job.
       # REQ-062: ext tests carry the prompt-rebrand drift lock (curated substrings asserted against
       # the upstream base prompts — a sync that rewrites them turns this red, per ADR-015 合并验证).

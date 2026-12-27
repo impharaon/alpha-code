@@ -16,6 +16,7 @@ import { parseArgs } from "node:util"
 import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
+import { checkSummary } from "./evidence/runner"
 import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
@@ -122,7 +123,7 @@ async function main() {
       const seconds = Math.round((performance.now() - began) / 100) / 10
       const seen = foreign(what, await watched.end(), folder, developerFolders())
       // All it said: a run that went wrong is told by the order of what happened in it, and not tried again.
-      expect(exit === 0 && out.includes(`test result: ok. ${tests} passed; 0 failed`), `${what} ended with ${exit}:\n${out}${err}`)
+      expect(checkSummary(out, tests, exit), `${what} ended with ${exit}:\n${out}${err}`)
       return { out, pid: child.pid, facts: { test: `codepuppy-desktop/tests/scenarios/${name}.rs`, testProgramSha256: program.sha256, exit, seconds, environment: Object.keys(environment).sort(), ...seen } }
     }
     const { out, pid, facts: played } = await play("the journey", JOURNEY, journey, 1, WALK, "--exact")

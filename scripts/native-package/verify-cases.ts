@@ -14,6 +14,7 @@
 // OpenCode are red by design, because a decision of ours takes the place of what they expect: they are named in the record with that
 // decision, and prove none. And a signal that ends `bun` is no result of a case: the file runs once more, the record has both runs, and
 // one that is ended twice does not hold. A Rust test program that a signal ends is our own code, and does not run again.
+import { outcomes } from "./evidence/runner"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { constants, tmpdir } from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
@@ -37,10 +38,7 @@ export function fullName(listed: readonly string[], module: string, name: string
 
 /** What a Rust test program said became of its cases. What a case printed comes after that, and counts for nothing. */
 export function saidByRust(out: string): Map<string, string> {
-  const said = new Map<string, string>()
-  for (const [, name, became] of out.matchAll(/^test (\S+)(?: - should panic)? \.\.\. (ok|ignored|FAILED)\b/gm))
-    if (!said.has(name!)) said.set(name!, became!)
-  return said
+  return outcomes(out)
 }
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }
@@ -159,6 +157,7 @@ async function main() {
 
   const began = Date.now()
   const cited = citedCases().filter((test) => !values.only || values.only.some((part) => test.slice(0, test.indexOf("::")).includes(part)))
+  if (!cited.length) throw new Error("empty case selection")
   const files = Map.groupBy(cited, (test) => test.slice(0, test.indexOf("::")))
   const metadata = JSON.parse((await ask(["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1", "--manifest-path", "codepuppy-desktop/Cargo.toml"])).out) as Metadata
   const cases: Record<string, string> = {}

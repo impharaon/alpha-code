@@ -3424,29 +3424,41 @@ mod tests {
 
     /// The connector `notes` of a file of another tool: a process that is given a key.
     fn notes_plugin() -> ConvertedPlugin {
+        notes_as("notes")
+    }
+
+    /// [`notes_plugin`] with the program `command`.
+    fn notes_as(command: &str) -> ConvertedPlugin {
         let servers =
-            json!({ "mcpServers": { "notes": { "command": "notes", "env": { "NOTES_TOKEN": "FAKE-old" } } } });
+            json!({ "mcpServers": { "notes": { "command": command, "env": { "NOTES_TOKEN": "FAKE-old" } } } });
         convert("/home/me/notes.json", LocalFile::Servers(servers)).unwrap()
     }
 
-    /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
-    fn notes_in(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, trusted: bool) -> PackageKey {
+    /// Imports `plugin` into the project `name` at `path`.
+    fn install_for(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, plugin: ConvertedPlugin) {
         let window = rt.state.window();
-        let project = ProjectId::new(name).unwrap();
-        let scope = LedgerScope::Project { project: project.clone(), path: path.clone() };
+        let scope = LedgerScope::Project { project: ProjectId::new(name).unwrap(), path: path.clone() };
         host(rt).core.borrow_mut().extensions_inline(|host, clock| {
-            let (now, plugin) = (clock.now_utc(), notes_plugin());
-            let key = PackageKey {
-                id: PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap(),
-                scope: scope.install_scope(),
-            };
-            let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
             host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
             let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
                 panic!("it is new")
             };
-            host.install_files(fetch.run().unwrap(), now).unwrap();
+            host.install_files(fetch.run().unwrap(), clock.now_utc()).unwrap();
+        });
+    }
+
+    /// Imports [`notes_plugin`] into the project at `path`, enters its key and, when `trusted`, trusts the project.
+    fn notes_in(rt: &Runtime<WindowShell>, name: &str, path: &CanonicalDirectory, trusted: bool) -> PackageKey {
+        let (project, plugin) = (ProjectId::new(name).unwrap(), notes_plugin());
+        let key = PackageKey {
+            id: PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap(),
+            scope: InstallScope::Project { project_id: project.clone() },
+        };
+        let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
+        install_for(rt, name, path, plugin);
+        host(rt).core.borrow_mut().extensions_inline(|host, clock| {
+            let now = clock.now_utc();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             host.save_options(&key, &typed, now).unwrap();
             if trusted {
@@ -3644,6 +3656,109 @@ mod tests {
         assert!(asked.elapsed() < PATIENCE, "the sign-in was waited for");
         assert_eq!((desk.connections(), notice(&rt)), (Vec::new(), None));
         assert_eq!(state(&rt, &offer.key()), Some(PackageRuntimeState::Disabled));
+    }
+
+    /// Nor does it go on where the change that ends it could not be published, or for a service the package is not at
+    /// any more.
+    #[test]
+    fn a_sign_in_that_waits_ends_once_nothing_can_come_of_it() {
+        let mut elsewhere = Offer::next();
+        elsewhere.definition["entries"][0]["oauth"]["serviceId"] = json!("elsewhere");
+        for is_held in [true, false] {
+            let desk = Desk::new(if is_held { "sign-in-ends-unpublished" } else { "sign-in-elsewhere" });
+            let offer = Offer::connector(false);
+            desk.web.publish(1, std::slice::from_ref(&offer));
+            let mut rt = desk.start();
+            install_connector(&mut rt);
+            desk.web.publish(2, std::slice::from_ref(&elsewhere));
+            refresh(&mut rt);
+            let key = offer.key();
+            let ask = |rt: &Runtime<WindowShell>| {
+                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None)).unwrap()
+            };
+            let finished = ask(&rt).run().unwrap();
+
+            desk.user.stays.store(true, Ordering::SeqCst);
+            let waiting = std::thread::spawn({
+                let pending = ask(&rt);
+                move || pending.run().err()
+            });
+            let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+            let change = if is_held {
+                hold_the_list(&desk);
+                CustomizationAction::ToggleEnabled { item, enabled: false }
+            } else {
+                CustomizationAction::Install(item)
+            };
+            let changed = std::time::Instant::now();
+            host(&rt).customization_action(rt.state.window(), change).unwrap();
+            settle(&mut rt);
+            assert_eq!(
+                waiting.join().unwrap(),
+                Some(CustomizationError::Authorization(AuthorizationFailure::Cancelled))
+            );
+            assert!(changed.elapsed() < PATIENCE, "it was waited for");
+            if !is_held {
+                // One the user had just finished is of the service they signed in with.
+                let late = host(&rt)
+                    .core
+                    .borrow_mut()
+                    .extensions_inline(|host, clock| host.record_authorization(finished, clock.now_utc()));
+                assert_eq!(late, Err(AuthorizationFailure::Cancelled.into()));
+                assert_eq!(desk.connections(), Vec::new());
+            }
+        }
+    }
+
+    /// Whatever it is that takes a connector out of use or sets it to something else: what was started of it ends at
+    /// once, and nothing else does.
+    #[test]
+    fn what_was_started_of_a_connector_ends_as_soon_as_it_is_not_on_as_it_was() {
+        let desk = Desk::new("out-of-use");
+        let rt = desk.start();
+        let host = host(&rt);
+        let window = rt.state.window();
+        let [a, b] = ["a", "b"].map(|name| CanonicalDirectory::new(format!("/tmp/cp-hub-{name}")).unwrap());
+        let (of_a, of_b) = (notes_in(&rt, "a", &a, true), notes_in(&rt, "b", &b, true));
+        let extensions = Arc::clone(&host.core.borrow().extensions.host);
+        let start = |key: &PackageKey, folder: &CanonicalDirectory| {
+            let project = (WorkspaceId::new(folder.as_str()).unwrap(), folder.clone());
+            let test = extensions.lock().unwrap().connection_test(key, None, window, Some(&project)).unwrap();
+            let outcome = test.run();
+            assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
+        };
+        let ended = |count: usize, why: &str| {
+            let waited = std::time::Instant::now();
+            while desk.launcher.stopped.load(Ordering::SeqCst) < count {
+                assert!(waited.elapsed() < Duration::from_secs(5), "{why}: it still runs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Another that is to end does so on a thread of its own as well.
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(desk.launcher.stopped.load(Ordering::SeqCst), count, "{why}: nothing else ends");
+        };
+        let decide = |decision| {
+            let InstallScope::Project { project_id } = of_a.scope.clone() else { panic!("a project's") };
+            host.core.borrow_mut().extensions_inline(|host, clock| {
+                host.decide_project_trust(project_id, a.clone(), decision, clock.now_utc()).unwrap();
+            });
+        };
+        start(&of_a, &a);
+        start(&of_b, &b);
+        ended(0, "both are on");
+        decide(TrustDecision::Denied);
+        ended(1, "its project is not trusted any more");
+
+        decide(TrustDecision::Trusted);
+        start(&of_a, &a);
+        install_for(&rt, "a", &a, notes_as("notes-2"));
+        ended(2, "it is another program now, for its project alone");
+
+        hold_the_list(&desk);
+        let item = ItemRef { id: of_b.id, scope: of_b.scope };
+        host.customization_action(window, CustomizationAction::ToggleEnabled { item, enabled: false }).unwrap();
+        host.flush_background();
+        ended(3, "it is switched off, though no engine could be told");
     }
 
     #[test]

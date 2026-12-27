@@ -130,7 +130,6 @@ impl ExtensionsHost {
                     _ => None,
                 })
                 .collect();
-            self.end_connectors(|key, _| key.id == *package);
             for key in self.host_code_keys(package) {
                 self.unsaved.push(HostCodeQuarantine {
                     package: key,

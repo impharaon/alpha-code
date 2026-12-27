@@ -116,8 +116,8 @@ impl ExtensionsHost {
         held.collect()
     }
 
-    /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: what
-    /// they were started from is replaced or switched off. Their authorization stays.
+    /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: they
+    /// were started without what the user signed in to since, or with what they took back.
     pub(super) fn forget_connectors(&mut self, is_meant: impl Fn(&PackageKey, &str) -> bool) {
         self.seen.retain(|(key, entry), _| !is_meant(key, entry));
         if let Some(runtime) = &self.runtime {
@@ -126,14 +126,27 @@ impl ExtensionsHost {
         }
     }
 
-    /// [`Self::forget_connectors`] of those that are taken out of use. A sign-in for one that still waits for the
-    /// user ends as cancelled.
-    pub(super) fn end_connectors(&mut self, is_meant: impl Fn(&PackageKey, &str) -> bool) {
-        self.forget_connectors(&is_meant);
-        if self.signing_in.take_if(|(key, entry)| is_meant(key, entry)).is_some()
-            && let Some(authorizer) = &self.services.authorizer
-        {
-            authorizer.take_turn();
+    /// Ends the instances of the connectors that are not on any more as they were started, drops what was found of
+    /// them, and ends the sign-in that waits for the user as cancelled once nothing can come of it. The change that did
+    /// it may be of any kind, and whether it could be published makes no difference.
+    pub(super) fn end_what_is_out_of_use(&mut self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.retire(|launch| !launch.turned_on().is_some_and(|was| self.turns.keeps(&was)));
+        }
+        let live = |package: &RuntimePackage| {
+            let live = package.entries.iter().filter(|entry| entry.live());
+            let key = key_of(package);
+            live.filter_map(|entry| Some((key.clone()?, id_of(entry)?.to_owned()))).collect::<Vec<_>>()
+        };
+        let in_use: HashSet<_> = self.in_use().flat_map(live).collect();
+        self.seen.retain(|part, _| in_use.contains(part));
+        let goes_on = self.signing_in.as_ref().is_none_or(|(key, entry, login)| {
+            let mut packages = self.in_use().filter(|package| key_of(package).as_ref() == Some(key));
+            packages.any(|package| still_wants(&connectors_of(package), entry, login))
+        });
+        if !goes_on {
+            self.signing_in = None;
+            self.end_sign_in();
         }
     }
 
@@ -145,40 +158,26 @@ impl ExtensionsHost {
         part: Option<&str>,
     ) -> Result<PendingAuthorization, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let is_meant = |connector: &ConnectorDefinition| part.is_none_or(|part| part == connector.entry_id);
         let mut unmet = self.unmet(key);
-        unmet.retain(|(connector, _)| is_meant(connector));
-        let declared = unmet.iter().find_map(|(connector, needs)| Some((connector.clone(), needs.login.clone()?)));
-        // Its service refused what is held, or asks for a sign-in nobody announced. That stays so with another engine.
-        let asked_for = || {
-            let is_asked = |entry: &String| {
-                let seen = self.seen.get(&(key.clone(), entry.clone()));
-                seen.is_some_and(|seen| seen.works == Works::NeedsSignIn)
-            };
-            let mut wants = connectors_of(package)
-                .into_iter()
-                .filter(|connector| is_meant(connector) && is_asked(&connector.entry_id));
-            wants.find_map(|connector| {
-                let ConnectorEndpoint::Http { url: Some(server_url), .. } = connector.endpoint.clone() else {
-                    return None;
-                };
-                let digest = Sha256Digest::hash_bytes(server_url.as_bytes()).to_hex();
-                let unannounced = LoginNeed { service_id: format!("server-{}", &digest[..16]), server_url };
-                let login = connector.needs.login.clone().unwrap_or(unannounced);
-                Some((connector, login))
-            })
-        };
-        let (connector, login) = declared.or_else(asked_for).ok_or(if unmet.is_empty() {
-            CustomizationError::NothingToAuthorize
-        } else {
-            CustomizationError::SecretsMissing
-        })?;
+        let meant = connectors_of(package).into_iter();
+        let candidates =
+            meant.filter(|connector| part.is_none_or(|part| part == connector.entry_id)).map(|connector| {
+                let waits = unmet.iter().position(|(own, _)| *own == connector);
+                let seen = self.seen.get(&(key.clone(), connector.entry_id.clone()));
+                SignInCandidate {
+                    waits_for: waits.map(|at| unmet.swap_remove(at).1).unwrap_or_default(),
+                    // That stays so with another engine.
+                    is_asked: seen.is_some_and(|seen| seen.works == Works::NeedsSignIn),
+                    connector,
+                }
+            });
+        let (connector, login) = next_sign_in(candidates.collect())?;
         let authorizer =
             self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
         let project = project_of(package);
-        self.signing_in = Some((key.clone(), connector.entry_id.clone()));
+        self.signing_in = Some((key.clone(), connector.entry_id.clone(), login.clone()));
         let request = AuthorizationRequest {
             package: key.id.clone(),
             entry_id: connector.entry_id,
@@ -198,8 +197,12 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         self.observe(at);
         let GrantedAuthorization { key, request, account } = granted;
-        // The package may have been removed while the user was signing in.
-        self.runtime_package(&key).ok_or(DomainError::NotInstalled)?;
+        // The package may have been removed while the user was signing in, or be at another service by now.
+        let package = self.runtime_package(&key).ok_or(DomainError::NotInstalled)?;
+        let entries: Vec<Value> = package.entries.iter().map(|entry| entry.entry.clone()).collect();
+        if !still_wants(&connector_definitions(&entries, &package.secrets), &request.entry_id, &request.login) {
+            return Err(AuthorizationFailure::Cancelled.into());
+        }
         let record = ConnectionRecordV1::ready(account, (&key.id, &key.scope), &request.entry_id, at)?;
         if !record.authorizes(&request.entry_id, &request.login, at) {
             // An account of another service, or one that is over already, connects nothing.
@@ -300,6 +303,7 @@ impl ExtensionsHost {
         for (entry, _, seen) in found {
             self.hear(&key, &entry, seen);
         }
+        self.end_what_is_out_of_use();
         if verdict == Verdict::Unknown { Err(CustomizationError::Untestable) } else { Ok(verdict) }
     }
 

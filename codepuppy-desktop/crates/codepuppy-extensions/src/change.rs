@@ -241,6 +241,12 @@ impl Turns {
         self.on.iter().any(|is| is.name == name)
     }
 
+    /// Whether what was started of a connector that was on as `was` goes on: only as long as that one is on as it was
+    /// then, whichever change it is that set it to something else or took it out of use.
+    pub fn keeps(&self, was: &ConnectorTurn) -> bool {
+        self.on.contains(was)
+    }
+
     /// The connectors an engine is to be told of.
     pub fn turned(&self) -> &[ConnectorTurn] {
         &self.turned
@@ -966,6 +972,25 @@ mod tests {
         assert_eq!(turns.turned(), [turn("docs", "2", true)]);
         assert!(turns.again());
         assert_eq!(turns.turned(), [turn("docs", "2", true), turn("notes", "2", false)]);
+    }
+
+    #[test]
+    fn what_was_started_of_a_connector_goes_on_only_while_that_one_is_on_as_it_was() {
+        let turn = |name: &str, project: Option<&str>, setup: &str| ConnectorTurn {
+            name: name.to_owned(),
+            project: project.map(|path| CanonicalDirectory::new(path).unwrap()),
+            setup: digest(setup),
+            is_on: true,
+        };
+        let (of_a, of_b) = (turn("notes", Some("/a"), "1"), turn("notes", Some("/b"), "1"));
+        let mut turns = Turns::default();
+        turns.now_on(vec![of_a.clone(), of_b.clone()]);
+        assert!(turns.keeps(&of_a) && turns.keeps(&of_b));
+        // It is set to something else for one project, and is off for the other: each by itself.
+        turns.now_on(vec![turn("notes", Some("/a"), "2"), of_b.clone()]);
+        assert!(!turns.keeps(&of_a) && turns.keeps(&of_b));
+        turns.now_on(vec![turn("notes", Some("/a"), "2")]);
+        assert!(!turns.keeps(&of_b) && turns.keeps(&turn("notes", Some("/a"), "2")));
     }
 
     #[test]

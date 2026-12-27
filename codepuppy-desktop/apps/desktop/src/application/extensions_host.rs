@@ -75,7 +75,7 @@ pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
-    ConnectorAuthorizerPort, outstanding,
+    ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, still_wants,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
@@ -255,6 +255,15 @@ impl From<LedgerStoreError> for CustomizationError {
         match error {
             LedgerStoreError::Unavailable(error) => Self::LedgerUnavailable(error),
             LedgerStoreError::Ledger(error) => Self::Ledger(error),
+        }
+    }
+}
+
+impl From<NoSignIn> for CustomizationError {
+    fn from(none: NoSignIn) -> Self {
+        match none {
+            NoSignIn::Nothing => Self::NothingToAuthorize,
+            NoSignIn::KeysFirst => Self::SecretsMissing,
         }
     }
 }
@@ -1178,7 +1187,7 @@ pub struct ExtensionsHost {
     /// Their connectors, and those an engine has still to hear of.
     turns: Turns,
     /// The package the user was last asked to sign in for.
-    signing_in: Option<(PackageKey, String)>,
+    signing_in: Option<(PackageKey, String, LoginNeed)>,
     /// The files the windows showed when they were last looked at.
     shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
@@ -1675,6 +1684,7 @@ impl ExtensionsHost {
     fn note_turned(&mut self) {
         let on = self.decide_usable();
         self.turns.now_on(on);
+        self.end_what_is_out_of_use();
     }
 
     /// The connectors that turned, if any did, and what tells the engine of them. They are on their way once
@@ -1990,7 +2000,6 @@ impl ExtensionsHost {
         )?;
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&record.package_id);
-        self.forget_connectors(|key, _| key.id == record.package_id);
         self.settle(at)
     }
 
@@ -1998,7 +2007,7 @@ impl ExtensionsHost {
     /// ledger's own rows and commits it through the ledger.
     pub fn set_enabled(&mut self, key: &PackageKey, enabled: bool, at: UtcTimestamp) -> Result<(), CustomizationError> {
         let command = ExtensionsCommand::SetEnabled { id: key.id.clone(), scope: key.scope.clone(), enabled };
-        self.switch(key, None, command, enabled, at)
+        self.switch(key, command, enabled, at)
     }
 
     /// Switches one component of a package on or off, by its id in the definition. One that goes on takes its
@@ -2010,14 +2019,13 @@ impl ExtensionsHost {
         enabled: bool,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
-        let (id, scope, part) = (key.id.clone(), key.scope.clone(), entry.clone());
-        self.switch(key, Some(&part), ExtensionsCommand::SetComponentEnabled { id, scope, entry, enabled }, enabled, at)
+        let (id, scope) = (key.id.clone(), key.scope.clone());
+        self.switch(key, ExtensionsCommand::SetComponentEnabled { id, scope, entry, enabled }, enabled, at)
     }
 
     fn switch(
         &mut self,
         key: &PackageKey,
-        part: Option<&str>,
         command: ExtensionsCommand,
         enabled: bool,
         at: UtcTimestamp,
@@ -2030,11 +2038,7 @@ impl ExtensionsHost {
         }
         let db = self.db(at)?;
         apply_command(&mut db.extension_snapshot()?, command, db)?;
-        self.settle(at)?;
-        if !enabled {
-            self.end_connectors(|own, entry| own == key && part.is_none_or(|part| part == entry));
-        }
-        Ok(())
+        self.settle(at)
     }
 
     /// Saves what the user `typed` for the settings of a package, by the key of each: all of it or, when
@@ -2053,7 +2057,6 @@ impl ExtensionsHost {
         let options = entered.options.into_iter().map(|(option, value)| (option, value.to_string())).collect();
         let config = PackageConfig { options, secrets: entered.secrets };
         self.db(at)?.save_package_config(key, &config, at)?;
-        self.forget_connectors(|own, _| own == key);
         self.settle(at)
     }
 
@@ -2087,7 +2090,6 @@ impl ExtensionsHost {
         self.db(at)?.uninstall_package_tx(key, at)?;
         // Of what they agreed to before, nothing may bring it back.
         self.removals.record_removal(key.clone());
-        self.end_connectors(|own, _| own == key);
         self.settle(at)
     }
 

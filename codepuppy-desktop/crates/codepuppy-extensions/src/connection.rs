@@ -10,7 +10,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId}
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::definition::{ConnectorNeeds, LoginNeed};
+use crate::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed};
 use crate::encoding::{format_iso_utc, parse_iso_utc};
 
 const SCHEMA: &str = "codepuppy.connection-record.v1";
@@ -265,6 +265,51 @@ impl ConnectionRecordV1 {
     }
 }
 
+/// What `connector` signs in with: the service its definition names or, where it announces none, the one at its
+/// address, which may ask for a sign-in all the same.
+pub fn sign_in_of(connector: &ConnectorDefinition) -> Option<LoginNeed> {
+    connector.needs.login.clone().or_else(|| {
+        let ConnectorEndpoint::Http { url: Some(server_url), .. } = &connector.endpoint else { return None };
+        let digest = Sha256Digest::hash_bytes(server_url.as_bytes()).to_hex();
+        Some(LoginNeed { service_id: format!("server-{}", &digest[..16]), server_url: server_url.clone() })
+    })
+}
+
+/// Whether one of `connectors`, as they are now, still wants what the user was asked to sign in with for `entry`.
+/// Nothing comes of it for one that is gone, is switched off or is at another service by now.
+pub fn still_wants(connectors: &[ConnectorDefinition], entry: &str, login: &LoginNeed) -> bool {
+    connectors.iter().any(|connector| connector.entry_id == entry && sign_in_of(connector).as_ref() == Some(login))
+}
+
+/// A connector the user may be asked to sign in for.
+#[derive(Clone, Debug)]
+pub struct SignInCandidate {
+    pub connector: ConnectorDefinition,
+    /// What it still waits for ([`outstanding`]).
+    pub waits_for: ConnectorNeeds,
+    /// Its service refused what is held, or asks for a sign-in nobody announced.
+    pub is_asked: bool,
+}
+
+/// Why there is nobody to sign in for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSignIn {
+    Nothing,
+    /// What is there waits for a key the user has to enter.
+    KeysFirst,
+}
+
+/// Which of `candidates` the user signs in for, and with what: the first that waits for a sign-in, or else the first
+/// whose service asked for one.
+pub fn next_sign_in(candidates: Vec<SignInCandidate>) -> Result<(ConnectorDefinition, LoginNeed), NoSignIn> {
+    let waits = candidates.iter().any(|one| !one.waits_for.is_empty());
+    let found = candidates.iter().find_map(|one| Some((&one.connector, one.waits_for.login.clone()?)));
+    let asked = || candidates.iter().filter(|one| one.is_asked);
+    let found = found.or_else(|| asked().find_map(|one| Some((&one.connector, sign_in_of(&one.connector)?))));
+    let (connector, login) = found.ok_or(if waits { NoSignIn::KeysFirst } else { NoSignIn::Nothing })?;
+    Ok((connector.clone(), login))
+}
+
 /// What a connector still has to be given: the needs of its definition no authorization covers.
 /// `secrets` are the ids of the secrets the ledger holds a credential reference for, which is where
 /// the engine reads them from.
@@ -424,5 +469,67 @@ mod tests {
         let signed_in = outstanding("mcp:notes", &needs, [], std::slice::from_ref(&record), NOON);
         assert_eq!((signed_in.secrets.as_slice(), signed_in.login), (&held[..], None), "the key is still missing");
         assert!(outstanding("mcp:notes", &needs, &held, &[record], NOON).is_empty());
+    }
+
+    /// A remote connector at `url`, whose definition names `service` when it announces a sign-in.
+    fn remote(entry: &str, url: &str, service: Option<&str>) -> ConnectorDefinition {
+        let login = service.map(|service| LoginNeed { service_id: service.to_owned(), server_url: url.to_owned() });
+        ConnectorDefinition {
+            entry_id: entry.to_owned(),
+            name: entry.to_owned(),
+            endpoint: ConnectorEndpoint::Http { url: Some(url.to_owned()), event_stream: false },
+            needs: ConnectorNeeds { secrets: Vec::new(), login },
+        }
+    }
+
+    #[test]
+    fn a_sign_in_is_of_use_only_while_its_connector_is_at_the_service_it_was_asked_for() {
+        let announced = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
+        let silent = remote("mcp:docs", "https://docs.example/mcp", None);
+        let [asked, asked_silent] = [&announced, &silent].map(|connector| sign_in_of(connector).unwrap());
+        assert_eq!(asked, announced.needs.login.clone().unwrap());
+        assert!(
+            asked_silent.service_id.starts_with("server-") && asked_silent.server_url == "https://docs.example/mcp"
+        );
+        let now = [announced.clone(), silent];
+        assert!(still_wants(&now, "mcp:notes", &asked) && still_wants(&now, "mcp:docs", &asked_silent));
+        assert!(!still_wants(&now, "mcp:docs", &asked), "it is another connector's");
+        for moved in [
+            remote("mcp:notes", "https://notes.example/mcp", Some("others")),
+            remote("mcp:notes", "https://elsewhere.example/mcp", Some("notes")),
+            remote("mcp:notes", "https://notes.example/mcp", None),
+        ] {
+            assert!(!still_wants(&[moved], "mcp:notes", &asked), "it is at another service now");
+        }
+        assert!(!still_wants(&[], "mcp:notes", &asked), "it is gone, or switched off");
+        let process = ConnectorEndpoint::Stdio { command: vec![Some(String::from("notes"))] };
+        assert_eq!(
+            sign_in_of(&ConnectorDefinition { endpoint: process, needs: ConnectorNeeds::default(), ..announced }),
+            None
+        );
+    }
+
+    #[test]
+    fn the_user_signs_in_for_what_waits_for_it_before_what_was_refused_and_after_its_keys() {
+        let candidate = |connector: ConnectorDefinition, waits_for: ConnectorNeeds, is_asked| SignInCandidate {
+            connector,
+            waits_for,
+            is_asked,
+        };
+        let none = ConnectorNeeds::default;
+        let docs = remote("mcp:docs", "https://docs.example/mcp", None);
+        let notes = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
+        let found =
+            |candidates| next_sign_in(candidates).map(|(connector, login)| (connector.entry_id, login.service_id));
+        assert_eq!(found(vec![candidate(docs.clone(), none(), false)]), Err(NoSignIn::Nothing));
+        let refused = candidate(docs.clone(), none(), true);
+        let waits = candidate(notes.clone(), notes.needs.clone(), false);
+        assert_eq!(found(vec![refused.clone(), waits]).unwrap(), (String::from("mcp:notes"), String::from("notes")));
+        let (first, service) = found(vec![candidate(notes.clone(), none(), false), refused]).unwrap();
+        assert!(first == "mcp:docs" && service.starts_with("server-"), "{first} {service}");
+        let key = ConnectorNeeds { secrets: vec![String::from("TOKEN")], login: None };
+        assert_eq!(found(vec![candidate(docs, key, false)]), Err(NoSignIn::KeysFirst));
+        // One whose sign-in is recorded already is signed in to again once its service says so.
+        assert_eq!(found(vec![candidate(notes, none(), true)]).unwrap().1, "notes");
     }
 }

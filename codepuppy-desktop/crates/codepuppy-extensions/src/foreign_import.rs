@@ -22,7 +22,8 @@ use crate::definition::is_builtin_command;
 use crate::foreign::{
     EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, FileContent, ForeignEntry, ForeignIdentity,
     ForeignKind, ForeignScope, ForeignTool, NameConflict, PlaceId, PlaceLayout, PlaceRoot, ScanInput, ScanReport,
-    SourceFile, SourceToolFilter, UnimportableReason, UnmappedField, codex_referenced_agent_files, places, scan,
+    SourceFile, SourceToolFilter, StoredToolFilter, UnimportableReason, UnmappedField, codex_referenced_agent_files,
+    places, scan,
 };
 use crate::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, McpSkillConsentState, RemovalStamp, RemovalTracker,
@@ -370,7 +371,7 @@ pub struct CommittedForeignPackage<'a> {
     pub committed_need_refs: &'a BTreeMap<String, String>,
     pub held_credentials: PackageSecretView<'a>,
     pub stored_fingerprint_hex: Option<&'a str>,
-    pub stored_tool_filter_json: Option<&'a str>,
+    pub stored_tool_filter: StoredToolFilter,
     /// False while a committed transaction for this package has not yet published its runtime snapshot.
     pub is_published: bool,
 }
@@ -410,8 +411,13 @@ fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256
     if !package.is_published || !package.key.id.as_str().starts_with("local:") {
         return None;
     }
+    let stored_filter_json = match &package.stored_tool_filter {
+        StoredToolFilter::Absent => None,
+        StoredToolFilter::Valid(filter) => filter.canonical_json_opt(),
+        StoredToolFilter::Damaged => return None,
+    };
     if package.declared_need_ids.is_empty() {
-        return Some(content_fingerprint_of_with_filter(package.manifest_digest, &[], package.stored_tool_filter_json));
+        return Some(content_fingerprint_of_with_filter(package.manifest_digest, &[], stored_filter_json.as_deref()));
     }
     // Every declared secret must still have a live reference in `package_secrets`; clearing
     // credentials removes references while leaving options untouched, so never mask that with fallback.
@@ -435,7 +441,7 @@ fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256
         return Some(content_fingerprint_of_with_filter(
             package.manifest_digest,
             &digests,
-            package.stored_tool_filter_json,
+            stored_filter_json.as_deref(),
         ));
     }
     package.stored_fingerprint_hex.and_then(|hex| Sha256Digest::parse_hex(hex).ok())
@@ -588,11 +594,12 @@ pub struct ForeignInstallPlan {
 
 /// Plans the desired enabled state, package options (`FOREIGN_FINGERPRINT_OPTION` and
 /// `FOREIGN_TOOL_FILTER_OPTION`), and validated secret values for a foreign install or update.
-/// Updating an existing package preserves what the user switched on or off.
+/// Updating an existing package preserves what the user switched on or off. Both valid and
+/// damaged stored filters are explicitly cleared when the new source carries no tool limits.
 pub fn plan_foreign_install_config(
     existing_enabled: Option<bool>,
     enabled_in_source: bool,
-    had_stored_filter: bool,
+    stored_filter: &StoredToolFilter,
     secrets: &[ExtractedSecret],
     tool_filter: &SourceToolFilter,
     content_fingerprint: Sha256Digest,
@@ -604,7 +611,7 @@ pub fn plan_foreign_install_config(
     }
     if let Some(filter_json) = tool_filter.canonical_json_opt() {
         options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!(filter_json).to_string());
-    } else if had_stored_filter {
+    } else if *stored_filter != StoredToolFilter::Absent {
         options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!("").to_string());
     }
     Ok(ForeignInstallPlan { enabled: existing_enabled.unwrap_or(enabled_in_source), options, secrets: secret_map })
@@ -1268,7 +1275,7 @@ mod tests {
             committed_need_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: None,
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         let expected_fp = content_fingerprint_of(
@@ -1309,7 +1316,7 @@ mod tests {
             committed_need_refs: &refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(projected_off[0].fingerprint, Some(expected_fp));
@@ -1324,7 +1331,7 @@ mod tests {
             committed_need_refs: &cleared_refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(projected_cleared[0].fingerprint, None);
@@ -1421,7 +1428,7 @@ mod tests {
             committed_need_refs: &empty_refs,
             held_credentials: empty_secrets.of(&second_key),
             stored_fingerprint_hex: None,
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         let report_2 = scan(&ScanInput {
@@ -1476,7 +1483,7 @@ mod tests {
             committed_need_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: Some(&stored_fp),
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(projected[0].fingerprint, None, "unreadable secret must not be treated as still present");
@@ -1560,7 +1567,7 @@ mod tests {
             committed_need_refs: &empty_refs,
             held_credentials: PackageSecrets::default().of(&key),
             stored_fingerprint_hex: None,
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(
@@ -1662,7 +1669,8 @@ mod tests {
             value: crate::foreign::SecretValue::new(Redacted::new(String::from("FAKE-val"))),
         };
         let filter = SourceToolFilter { enabled_tools: Some(vec![String::from("read")]), disabled_tools: Vec::new() };
-        let plan = plan_foreign_install_config(Some(false), true, false, &[secret], &filter, fp).unwrap();
+        let plan =
+            plan_foreign_install_config(Some(false), true, &StoredToolFilter::Absent, &[secret], &filter, fp).unwrap();
         assert!(!plan.enabled, "updating a user-disabled package must preserve disabled state");
         assert_eq!(plan.options.get(FOREIGN_FINGERPRINT_OPTION), Some(&json!(fp.to_hex()).to_string()));
         assert_eq!(
@@ -1671,10 +1679,53 @@ mod tests {
         );
         assert_eq!(plan.secrets.len(), 1);
 
-        let cleared = plan_foreign_install_config(None, true, true, &[], &SourceToolFilter::default(), fp).unwrap();
-        assert!(cleared.enabled);
-        assert!(!cleared.options.contains_key(FOREIGN_FINGERPRINT_OPTION));
-        assert_eq!(cleared.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+        let cleared_valid = plan_foreign_install_config(
+            None,
+            true,
+            &StoredToolFilter::Valid(filter.clone()),
+            &[],
+            &SourceToolFilter::default(),
+            fp,
+        )
+        .unwrap();
+        assert!(cleared_valid.enabled);
+        assert!(!cleared_valid.options.contains_key(FOREIGN_FINGERPRINT_OPTION));
+        assert_eq!(cleared_valid.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+
+        // A damaged stored filter is NOT treated as absent: re-importing without limits clears it,
+        // and re-importing with limits replaces it in the same transaction.
+        let cleared_damaged = plan_foreign_install_config(
+            Some(true),
+            true,
+            &StoredToolFilter::Damaged,
+            &[],
+            &SourceToolFilter::default(),
+            fp,
+        )
+        .unwrap();
+        assert_eq!(cleared_damaged.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+        let replaced_damaged =
+            plan_foreign_install_config(Some(true), true, &StoredToolFilter::Damaged, &[], &filter, fp).unwrap();
+        assert_eq!(
+            replaced_damaged.options.get(FOREIGN_TOOL_FILTER_OPTION),
+            Some(&json!("{\"enabled_tools\":[\"read\"]}").to_string())
+        );
+
+        // Damaged stored filter never produces a committed fingerprint, so re-import always commits.
+        let key = PackageKey { id: PackageId::new("local:0123456789abcdef").unwrap(), scope: InstallScope::Global };
+        let empty_refs = BTreeMap::new();
+        let damaged_projected = project_existing_entries(&[CommittedForeignPackage {
+            key: &key,
+            manifest_digest: fp,
+            components: &[(LedgerEntryKind::Mcp, String::from("scoped"))],
+            declared_need_ids: &[],
+            committed_need_refs: &empty_refs,
+            held_credentials: PackageSecrets::default().of(&key),
+            stored_fingerprint_hex: Some(&fp.to_hex()),
+            stored_tool_filter: StoredToolFilter::Damaged,
+            is_published: true,
+        }]);
+        assert_eq!(damaged_projected[0].fingerprint, None);
 
         assert_eq!(
             ForeignFailure::from_install_error(ForeignInstallErrorKind::Storage(StorageFailure::KeyStoreUnavailable)),

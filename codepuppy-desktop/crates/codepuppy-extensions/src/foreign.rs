@@ -176,10 +176,27 @@ impl SourceToolFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnreadableToolFilter;
 
-/// Returns `true` when `options` carries a `_codepuppy_foreign_tool_filter` entry that cannot be
-/// decoded strictly as a valid [`SourceToolFilter`] (fail-closed quarantine signal).
-pub fn has_unreadable_tool_filter(options: &BTreeMap<String, Value>) -> bool {
-    SourceToolFilter::decode_option(options.get(FOREIGN_TOOL_FILTER_OPTION)).is_err()
+/// Three-state reading of a stored `_codepuppy_foreign_tool_filter` package option.
+/// A damaged value is never collapsed into [`StoredToolFilter::Absent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredToolFilter {
+    /// Option absent, `null`, or explicitly cleared (`""`).
+    Absent,
+    /// Strictly decoded non-empty [`SourceToolFilter`].
+    Valid(SourceToolFilter),
+    /// Present option that cannot be decoded strictly (corrupt JSON, wrong JSON type like `{}`,
+    /// empty filter object `"{}"`, unknown key, or invalid tool name).
+    Damaged,
+}
+
+/// Classifies a package's stored `_codepuppy_foreign_tool_filter` option into [`StoredToolFilter::Absent`],
+/// [`StoredToolFilter::Valid`], or [`StoredToolFilter::Damaged`].
+pub fn inspect_stored_tool_filter(options: &BTreeMap<String, Value>) -> StoredToolFilter {
+    match SourceToolFilter::decode_option(options.get(FOREIGN_TOOL_FILTER_OPTION)) {
+        Ok(None) => StoredToolFilter::Absent,
+        Ok(Some(filter)) => StoredToolFilter::Valid(filter),
+        Err(_) => StoredToolFilter::Damaged,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

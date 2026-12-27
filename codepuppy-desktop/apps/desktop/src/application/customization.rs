@@ -7699,6 +7699,84 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
     }
 
     #[test]
+    fn foreign_import_damaged_object_tool_filter_stays_quarantined_until_reimported_cleanly() {
+        use codepuppy_extensions::foreign_import::FOREIGN_TOOL_FILTER_OPTION;
+        use codepuppy_storage::packages_db::PackageConfig;
+
+        let fx = ForeignFixture::new("audit-c-damaged-obj");
+        let desk = Desk::new("foreign-audit-c-damaged-obj");
+        let codex = fx.put(
+            &fx.home.join(".codex/config.toml"),
+            b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-v1\"]\ndisabled_tools = [\"delete\"]\n",
+        );
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        let key = desk.ledger().installed_packages().unwrap()[0].key.clone();
+        drop(rt);
+
+        let corrupt_filter = |raw_json: String, ts: i64| {
+            let now = UtcTimestamp::from_epoch_millis(ts);
+            let db = desk.ledger();
+            db.recover_incomplete_transactions(now).unwrap();
+            let tx = db
+                .save_package_config(
+                    &key,
+                    &PackageConfig {
+                        options: BTreeMap::from([(FOREIGN_TOOL_FILTER_OPTION.to_owned(), raw_json)]),
+                        secrets: BTreeMap::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            db.finish(tx, now).unwrap();
+        };
+
+        // 1. Store a non-string JSON object `{}` and restart: connector stays isolated.
+        corrupt_filter(json!({}).to_string(), NOW + 500);
+        let mut rt2 = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt2, "app/customize-connectors");
+        assert!(
+            matches!(state(&rt2, &key), Some(PackageRuntimeState::Quarantined(_))),
+            "damaged JSON object limit must isolate the connector"
+        );
+
+        // Explicit re-import WITHOUT tool limits clears the damaged object limit in the same write.
+        fx.put(&codex, b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-v2\"]\n");
+        open_foreign_import(&mut rt2);
+        press(&mut rt2, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt2).dialog, None);
+        assert_eq!(
+            state(&rt2, &key),
+            Some(PackageRuntimeState::Active),
+            "explicit re-import without tool limits must clear damaged object limit and restore Active"
+        );
+        let pkg = desk.published_package(&key).unwrap();
+        assert_eq!(pkg["options"][FOREIGN_TOOL_FILTER_OPTION], json!(""));
+        drop(rt2);
+
+        // 2. Corrupt again with `{}` and restart; explicit re-import WITH a new limit replaces it atomically.
+        corrupt_filter(json!({}).to_string(), NOW + 1_000);
+        let mut rt3 = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt3, "app/customize-connectors");
+        assert!(matches!(state(&rt3, &key), Some(PackageRuntimeState::Quarantined(_))));
+
+        fx.put(
+            &codex,
+            b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-v3\"]\nenabled_tools = [\"read\"]\n",
+        );
+        open_foreign_import(&mut rt3);
+        press(&mut rt3, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt3).dialog, None);
+        assert_eq!(state(&rt3, &key), Some(PackageRuntimeState::Active));
+        let pkg2 = desk.published_package(&key).unwrap();
+        assert_eq!(pkg2["options"][FOREIGN_TOOL_FILTER_OPTION], json!("{\"enabled_tools\":[\"read\"]}"));
+    }
+
+    #[test]
     fn an_unreadable_skill_quarantines_only_its_package_and_returns_when_repaired() {
         let desk = Desk::new("custody-skill-quarantine-host");
         let mut rt = desk.start();

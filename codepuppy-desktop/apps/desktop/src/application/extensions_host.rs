@@ -85,11 +85,11 @@ use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
     connector_definitions,
 };
-use codepuppy_extensions::foreign::{ExistingEntry, has_unreadable_tool_filter};
+use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
-    CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, ForeignBatchItem, ForeignFailure,
-    ForeignInstallDecision, ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install,
-    plan_foreign_install_config, project_existing_entries,
+    CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, ForeignBatchItem, ForeignFailure, ForeignInstallDecision,
+    ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
+    project_existing_entries,
 };
 use codepuppy_extensions::governance::{
     AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
@@ -1591,7 +1591,8 @@ impl ExtensionsHost {
         let runtime = self.committed.runtime(key);
         let live = runtime.iter().flat_map(|runtime| runtime.entries.iter().map(move |entry| (*runtime, entry)));
         let parts = live.filter(|(_, entry)| entry.live()).map(|(runtime, entry)| self.works(key, runtime, entry));
-        let unreadable_limits = runtime.is_some_and(|rt| has_unreadable_tool_filter(&rt.options));
+        let unreadable_limits =
+            runtime.is_some_and(|rt| inspect_stored_tool_filter(&rt.options) == StoredToolFilter::Damaged);
         let quarantine = effective_quarantine(
             self.supervisor.quarantine_state(&key.id),
             (&key.id, &key.scope),
@@ -2719,9 +2720,8 @@ impl ExtensionsHost {
                     stored_fingerprint_hex: runtime
                         .and_then(|rt| rt.options.get(FOREIGN_FINGERPRINT_OPTION))
                         .and_then(Value::as_str),
-                    stored_tool_filter_json: runtime
-                        .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
-                        .and_then(Value::as_str),
+                    stored_tool_filter: runtime
+                        .map_or(StoredToolFilter::Absent, |rt| inspect_stored_tool_filter(&rt.options)),
                     is_published: !self.has_unpublished(&row.key),
                 }
             })
@@ -2760,15 +2760,12 @@ impl ExtensionsHost {
             ForeignInstallDecision::Commit => {}
         }
         let existing_enabled = self.committed.packages.iter().find(|row| row.key == key).map(|row| row.enabled);
-        let had_stored_filter = self
-            .committed
-            .runtime(&key)
-            .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
-            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+        let stored_filter =
+            self.committed.runtime(&key).map_or(StoredToolFilter::Absent, |rt| inspect_stored_tool_filter(&rt.options));
         let plan = plan_foreign_install_config(
             existing_enabled,
             item.enabled_in_source,
-            had_stored_filter,
+            &stored_filter,
             &item.extracted,
             &item.tool_filter,
             item.content_fingerprint,

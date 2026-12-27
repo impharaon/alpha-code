@@ -1,7 +1,7 @@
 //! What the settings page lists of the egress desk: the sites that are allowed for good, what was let through
 //! for this run, and the destinations a tier let through without a question.
 
-use codepuppy_permissions::egress_documents::{EgressLogRecord, read_passes};
+use codepuppy_permissions::egress_documents::EgressLogRecord;
 use codepuppy_permissions::egress_held::summarize_passes;
 
 pub(crate) use codepuppy_permissions::egress_held::{PassedDestination as Passes, RunGrant, egress_place as place};
@@ -38,13 +38,9 @@ impl EgressDesk {
         // Whatever is written now is on the disk after this.
         let _writing = lock(&self.writing);
         let sites = self.read_sites();
-        let log = match self.documents.read(PolicyDocument::EgressPasses) {
-            Ok(RawReadOutcome::Missing) => Some(Vec::new()),
-            Ok(RawReadOutcome::Bytes(bytes)) => read_passes(&bytes).ok(),
-            Err(_) => None,
-        };
+        let log = self.documents.egress_passes();
         let state = lock(&self.state);
-        let is_unsaved = sites.is_err() || log.is_none() || state.is_unsaved || !state.unwritten.is_empty();
+        let is_unsaved = sites.is_err() || log.is_err() || state.is_unsaved || !state.unwritten.is_empty();
         let unwritten = state.unwritten.iter().filter_map(EgressLogRecord::as_pass);
         let open = state.open_fences();
         EgressListing {

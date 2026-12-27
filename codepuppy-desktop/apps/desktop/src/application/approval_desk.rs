@@ -26,7 +26,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
-use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::sidecar_wire::{
     WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteApprovalKind, WriteProbeOutcome, WriteScopeOutcome,
     WriteScopeReply, WriteScopeRequest, WriteScopeResult, WriteScopeTarget,
@@ -37,7 +37,7 @@ use codepuppy_permissions::egress_cua::{
 };
 use codepuppy_permissions::egress_documents::{
     EgressDialRecord, EgressDialResult, EgressGrantRecord, EgressLogRecord, EgressPassBasis, EgressSite,
-    EgressSitesDocument, LogLines, log_lines,
+    EgressSitesDocument,
 };
 use codepuppy_permissions::egress_held::{EgressProxyIdentity, EgressState, HeldGateVerdict};
 use codepuppy_permissions::egress_notice::EgressNotice;
@@ -57,9 +57,7 @@ use codepuppy_platform::proxy::{
     DialFailure, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
     EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
 };
-use codepuppy_storage::{
-    ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyDocument, PolicyJsonStores, UnresolvedDecisions,
-};
+use codepuppy_storage::{ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyJsonStores, UnresolvedDecisions};
 
 pub use codepuppy_permissions::egress_held::{HELD_CONNECTION_MILLIS, HeldConnection};
 pub use codepuppy_permissions::free_writes::WriteFence;
@@ -976,41 +974,26 @@ impl EgressDesk {
         self.held().iter().any(|held| &held.request == request)
     }
 
-    /// The remembered sites, read when they were not yet. A document that cannot be read is refused:
-    /// it is never taken for an empty one, nor written over.
+    /// The remembered sites, read when they were not yet. What cannot be read is not written over either.
     fn read_sites(&self) -> Result<EgressSitesDocument, StorageFailure> {
         if let Some(sites) = lock(&self.state).policy.sites().cloned() {
             return Ok(sites);
         }
-        let sites = match self.documents.read(PolicyDocument::EgressSites)? {
-            RawReadOutcome::Missing => EgressSitesDocument::default(),
-            RawReadOutcome::Bytes(bytes) => {
-                EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable)?
-            }
-        };
-        let mut state = lock(&self.state);
-        let open = state.open_fences();
-        let notices = state.policy.adopt(sites.clone(), self.clock.as_ref(), &open);
-        state.deliver(notices);
+        let sites = self.documents.egress_sites()?;
+        self.adopt(sites.clone());
         Ok(sites)
     }
 
+    /// Puts `sites` in force.
+    fn adopt(&self, sites: EgressSitesDocument) {
+        let mut state = lock(&self.state);
+        let open = state.open_fences();
+        let notices = state.policy.adopt(sites, self.clock.as_ref(), &open);
+        state.deliver(notices);
+    }
+
     fn save_sites(&self, sites: &EgressSitesDocument) -> Result<(), MutationFailure<StorageFailure>> {
-        let bytes = sites.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        let saved = match self.documents.commit(PolicyDocument::EgressSites, &bytes) {
-            Ok(()) => Ok(()),
-            Err(failure @ MutationFailure::Ambiguous { .. }) => {
-                match self.documents.read(PolicyDocument::EgressSites) {
-                    Ok(RawReadOutcome::Bytes(kept))
-                        if EgressSitesDocument::decode(&kept).ok().as_ref() == Some(sites) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(failure),
-                }
-            }
-            Err(definite) => Err(definite),
-        };
+        let saved = self.documents.save_egress_sites(sites);
         let mut state = lock(&self.state);
         state.is_unsaved = saved.is_err();
         state.policy.bump_revision();
@@ -1029,12 +1012,7 @@ impl EgressDesk {
         let _writing = lock(&self.writing);
         let mut sites = self.read_sites().map_err(MutationFailure::definite)?;
         sites.forget(site);
-        {
-            let mut state = lock(&self.state);
-            let open = state.open_fences();
-            let notices = state.policy.adopt(sites.clone(), self.clock.as_ref(), &open);
-            state.deliver(notices);
-        }
+        self.adopt(sites.clone());
         self.close_refused();
         self.save_sites(&sites)
     }
@@ -1064,12 +1042,7 @@ impl EgressDesk {
                 },
             });
         }
-        {
-            let mut state = lock(&self.state);
-            let open = state.open_fences();
-            let notices = state.policy.adopt(sites, self.clock.as_ref(), &open);
-            state.deliver(notices);
-        }
+        self.adopt(sites);
         self.changed.notify_all();
         Ok((site, added))
     }
@@ -1077,16 +1050,13 @@ impl EgressDesk {
     fn rollback_added_site(&self, added: &EgressGrantRecord) -> Result<(), MutationFailure<StorageFailure>> {
         let _writing = lock(&self.writing);
         let mut sites = self.read_sites().map_err(MutationFailure::definite)?;
-        if !sites.rollback_added(added) {
+        if sites.rollback_added(added) {
+            self.adopt(sites.clone());
+            self.close_refused();
+        } else if !lock(&self.state).is_unsaved {
+            // Else the disk may still hold it, although it is not in force here.
             return Ok(());
         }
-        {
-            let mut state = lock(&self.state);
-            let open = state.open_fences();
-            let notices = state.policy.adopt(sites.clone(), self.clock.as_ref(), &open);
-            state.deliver(notices);
-        }
-        self.close_refused();
         self.save_sites(&sites)
     }
 
@@ -1222,7 +1192,7 @@ impl EgressDesk {
             // Whoever wrote before this took it along.
             return;
         }
-        let written = self.log_records(&records, end);
+        let written = self.documents.log_egress(&records, end);
         let mut state = lock(&self.state);
         // After a failure it is read once more: it may hold half of a line, or be another one.
         state.log_end = written.ok();
@@ -1230,22 +1200,6 @@ impl EgressDesk {
             state.unwritten.drain(..records.len());
         }
         state.policy.bump_revision();
-    }
-
-    /// Adds `records` to the pass log, whose whole lines end at `end` where that is known. Returns where they
-    /// end then. A log that cannot be read is left as it is.
-    fn log_records(&self, records: &[EgressLogRecord], end: Option<usize>) -> Result<usize, StorageFailure> {
-        let log = match end {
-            Some(_) => Vec::new(),
-            None => match self.documents.read(PolicyDocument::EgressPasses)? {
-                RawReadOutcome::Missing => Vec::new(),
-                RawReadOutcome::Bytes(bytes) => bytes,
-            },
-        };
-        let LogLines { end: whole, lines } = log_lines(&log, records).map_err(|_| StorageFailure::Unreadable)?;
-        let end = end.unwrap_or(whole);
-        self.documents.append(PolicyDocument::EgressPasses, end, &lines)?;
-        Ok(end + lines.len())
     }
 }
 
@@ -1371,6 +1325,7 @@ mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, MAX_COMPUTER_USE_SESSION_MILLIS};
     use codepuppy_permissions::egress_documents::EgressSessionRef;
     use codepuppy_permissions::egress_notice::EgressWord;
@@ -1378,6 +1333,7 @@ mod tests {
     use codepuppy_permissions::partitions::AddedCapabilityRules;
     use codepuppy_platform::OsSecretSource;
     use codepuppy_platform::proxy::DirectDialer;
+    use codepuppy_storage::PolicyDocument;
 
     use super::*;
     use crate::application::input::tests::run_tool;
@@ -1689,6 +1645,25 @@ mod tests {
         egress.proxy.advance_fence(T2);
         assert_eq!(egress.answer(&mut desk, &card, ApprovalChoice::Once), Err(ApprovalError::Unknown));
         assert_eq!(connection.join().unwrap(), denied(EgressDenyReason::Unregistered));
+    }
+
+    /// The disk fails as a site is taken back. That counts at once, and the next try sees to the disk although nothing
+    /// is left to take back here: else the site was allowed again at the next start.
+    #[test]
+    fn a_site_that_the_disk_did_not_let_go_of_is_taken_off_it_by_the_next_try() {
+        let egress = Egress::new();
+        let (site, at) = (EgressDestination::new("registry.example", 443).unwrap(), egress.clock.now_utc());
+        let (_, added) = egress.desk.remember_added(&site, SavedAt::from_utc(at)).unwrap();
+        assert_eq!(egress.decide(&to("registry.example", 443)), ALLOWED);
+        let documents = &egress.desk.documents;
+        let folder = documents.path(PolicyDocument::EgressSites).parent().unwrap().to_string_lossy().into_owned();
+        let may = |mode: &str| run_tool("/bin/chmod", &[mode, &folder], &std::env::temp_dir());
+        may("500");
+        assert!(egress.desk.rollback_added_site(added.as_ref().unwrap()).is_err());
+        assert!(asks(&egress.decide(&to("registry.example", 443))));
+        may("700");
+        egress.desk.rollback_added_site(added.as_ref().unwrap()).unwrap();
+        assert_eq!(documents.egress_sites(), Ok(EgressSitesDocument::default()));
     }
 
     #[test]

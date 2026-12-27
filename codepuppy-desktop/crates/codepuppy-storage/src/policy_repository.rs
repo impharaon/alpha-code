@@ -4,12 +4,18 @@
 //! Each change reads the document, changes its part and commits the whole. No other change of the same
 //! data root runs in between, whichever thread or clone it comes from. A document this build cannot read
 //! allows nothing and is never written over.
+//!
+//! The sites the connections of the engines may go to are V1's too, and so is the log of those a permission mode
+//! let through. Whoever serves the connections holds the sites that are in force, and has them written whole.
 
 use std::sync::PoisonError;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_permissions::egress_documents::{
+    EgressLogRecord, EgressPassRecord, EgressSitesDocument, LogLines, log_lines, read_passes,
+};
 use codepuppy_permissions::partitions::{AddedCapabilityRules, PersistRulesFailure};
 use codepuppy_permissions::rules::{
     AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, SHELL_ACTION,
@@ -152,6 +158,46 @@ impl PolicyJsonStores {
     pub fn folders_in(&self, partitions: &[PolicyPartition]) -> Vec<CanonicalDirectory> {
         self.rules().map(|document| document.folders_in(partitions)).unwrap_or_default()
     }
+
+    /// The sites that are allowed for good; none before the first is saved. A document that cannot be read is an
+    /// error, never an empty one.
+    pub fn egress_sites(&self) -> Result<EgressSitesDocument, StorageFailure> {
+        match self.read(PolicyDocument::EgressSites)? {
+            RawReadOutcome::Missing => Ok(EgressSitesDocument::default()),
+            RawReadOutcome::Bytes(bytes) => EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable),
+        }
+    }
+
+    /// Saves `sites` in place of those on the disk, which is looked at again when the write cannot vouch for itself.
+    pub fn save_egress_sites(&self, sites: &EgressSitesDocument) -> Result<(), MutationFailure<StorageFailure>> {
+        let bytes = sites.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        match self.commit(PolicyDocument::EgressSites, &bytes) {
+            Err(MutationFailure::Ambiguous { .. }) if self.egress_sites().as_ref() == Ok(sites) => Ok(()),
+            written => written,
+        }
+    }
+
+    /// The connections the log says a permission mode let through.
+    pub fn egress_passes(&self) -> Result<Vec<EgressPassRecord>, StorageFailure> {
+        read_passes(&self.egress_log()?).map_err(|_| StorageFailure::Unreadable)
+    }
+
+    /// Adds `records` to the log, whose whole lines end at `end` where that is known. Returns where they end then.
+    /// A log that cannot be read is left as it is.
+    pub fn log_egress(&self, records: &[EgressLogRecord], end: Option<usize>) -> Result<usize, StorageFailure> {
+        let log = if end.is_some() { Vec::new() } else { self.egress_log()? };
+        let LogLines { end: whole, lines } = log_lines(&log, records).map_err(|_| StorageFailure::Unreadable)?;
+        let end = end.unwrap_or(whole);
+        self.append(PolicyDocument::EgressPasses, end, &lines)?;
+        Ok(end + lines.len())
+    }
+
+    fn egress_log(&self) -> Result<Vec<u8>, StorageFailure> {
+        match self.read(PolicyDocument::EgressPasses)? {
+            RawReadOutcome::Missing => Ok(Vec::new()),
+            RawReadOutcome::Bytes(bytes) => Ok(bytes),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -163,7 +209,9 @@ mod tests {
     use std::thread;
 
     use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
+    use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_permissions::directory_fence::folder_rule;
+    use codepuppy_permissions::egress_documents::{EgressDialRecord, EgressDialResult, EgressSite, read_log};
     use codepuppy_permissions::partitions::{account_partition, partition_of, partitions_of};
     use codepuppy_permissions::rules::{CapabilityGrant, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 
@@ -264,6 +312,39 @@ mod tests {
         assert!(policy.save_rules(&user, &[rule("ls")]).is_err());
         assert!(policy.take_back_rule(&user, "shell", "ls").is_err());
         assert_eq!(policy.read(PolicyDocument::CapabilityRules), Ok(RawReadOutcome::Bytes(newer.to_vec())));
+    }
+
+    #[test]
+    fn sites_are_saved_once_the_disk_has_them_and_a_log_that_cannot_be_read_stays_as_it_is() {
+        let (_root, layout, hardening) = root("policy-egress");
+        let unsure = PolicyJsonStores::new(&layout, Arc::new(Failing { writes: true }));
+        assert_eq!(unsure.egress_sites(), Ok(EgressSitesDocument::default()));
+        let mut sites = EgressSitesDocument::default();
+        sites.remember(EgressSite::of("example.com").unwrap(), SavedAt::from_utc(UtcTimestamp::from_epoch_millis(0)));
+        unsure.save_egress_sites(&sites).unwrap();
+        assert_eq!(unsure.egress_sites(), Ok(sites.clone()));
+        let full = PolicyJsonStores::new(&layout, Arc::new(Failing { writes: false }));
+        let refused = full.save_egress_sites(&EgressSitesDocument::default());
+        assert_eq!(refused, Err(MutationFailure::definite(StorageFailure::StorageFull)));
+
+        let policy = PolicyJsonStores::new(&layout, hardening);
+        let dialled = |number| EgressLogRecord::Dial(EgressDialRecord::new([7; 16], number, EgressDialResult::Connected));
+        policy.log_egress(&[dialled(1)], None).unwrap();
+        // Where it ends is not known: it is read, and holds the first already.
+        let end = policy.log_egress(&[dialled(1), dialled(2)], None).unwrap();
+        policy.log_egress(&[dialled(3)], Some(end)).unwrap();
+        let RawReadOutcome::Bytes(log) = policy.read(PolicyDocument::EgressPasses).unwrap() else { panic!() };
+        assert_eq!(read_log(&log).unwrap(), [dialled(1), dialled(2), dialled(3)]);
+        assert_eq!(policy.egress_passes(), Ok(Vec::new()));
+
+        let newer = b"{\"v\":2}\n";
+        for document in [PolicyDocument::EgressSites, PolicyDocument::EgressPasses] {
+            policy.commit(document, newer).unwrap();
+        }
+        assert_eq!(policy.egress_sites(), Err(StorageFailure::Unreadable));
+        assert_eq!(policy.egress_passes(), Err(StorageFailure::Unreadable));
+        assert_eq!(policy.log_egress(&[dialled(4)], None), Err(StorageFailure::Unreadable));
+        assert_eq!(policy.read(PolicyDocument::EgressPasses), Ok(RawReadOutcome::Bytes(newer.to_vec())));
     }
 
     #[test]

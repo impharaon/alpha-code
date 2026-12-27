@@ -832,7 +832,11 @@ impl Desk {
     fn left(&self) -> Vec<Said> {
         let kept: Value = serde_json::from_slice(&self.sessions.snapshot().unsent.encode()).unwrap();
         let all = || kept["drafts"].as_object().into_iter().flatten();
-        let edited_over = |id: &String| all().find(|(_, draft)| draft["beforeEdit"]["before"].to_string() == *id);
+        let edited_over = |id: &String| {
+            all().find(|(_, draft)| {
+                draft["beforeEdit"]["before"].as_u64().is_some_and(|before| id.parse() == Ok(before))
+            })
+        };
         let is_open = |draft: &&Value| self.open.values().any(|window| draft["key"]["window"] == json!(window));
         let list = |of: &Value, name: &str| -> Vec<String> {
             of.as_array().into_iter().flatten().map(|of| said(&of[name])).collect()

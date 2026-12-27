@@ -2,7 +2,7 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,8 +23,8 @@ use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_session::composer::ENGINE_AGENT;
 use codepuppy_session::prompt::{agent_of_tier, agent_to_select};
 use codepuppy_session::{
-    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
+    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, MadeKind,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
 use crate::connection::history::{
-    EngineReadError, find_in_folder, read, read_helpers, read_helpers_at_work, read_inbox, read_since,
+    EngineReadError, find_in_folder, read, read_back_to, read_helpers, read_helpers_at_work, read_inbox, read_last_few,
 };
 use crate::connection::left_work::next_of_user;
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
@@ -50,8 +50,8 @@ const ENDS_POLL: Duration = Duration::from_millis(25);
 /// How the engine names a command that ended with an error, which it states with the status of its own failures
 /// (`packages/protocol/src/errors.ts`).
 const COMMAND_FAILED: &str = "CommandExecutionError";
-/// The types of the messages a command makes.
-const COMMAND_MAKES: [&str; 2] = ["user", "synthetic"];
+/// The messages a command makes and their types.
+const COMMAND_MAKES: [(MadeKind, &str); 2] = [(MadeKind::Said, "user"), (MadeKind::Notice, "synthetic")];
 
 pub(crate) use self::automation::RUN_METADATA_KEY;
 
@@ -470,20 +470,14 @@ impl EngineConnectionHandle {
     /// Whether the chat of `submission` has something now that `sent` made. A command makes a message of the
     /// user, a notice that names it, or a chat of a subagent under its own name. The prompts of this application
     /// are known by the form of their ids. What is there but can be of another command ([`SentCommand::has_made`])
-    /// says nothing of this one, and not that it did nothing either.
+    /// says nothing of this one, and not that it did nothing either. Nor does a chat that does not stand any more where it
+    /// stood at the press ([`SentCommand::came_since`]).
     fn made_by(
         &self,
         submission: &PromptSubmissionSnapshot,
         sent: &SentCommand,
     ) -> Result<ReconcileOutcome, EngineReadError> {
         let Some(session) = &submission.session_id else { return Ok(ReconcileOutcome::Absent) };
-        let mut found = ReconcileOutcome::Absent;
-        let mut look = |entry: &Value, names: bool| {
-            let Some(id) = text(entry, "id").filter(|id| !sent.had(id)) else { return false };
-            let is_its = sent.has_made(id, names);
-            found = if is_its { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown };
-            is_its
-        };
         let is_notice = |entry: &Value| text(entry, "type") == Some("synthetic");
         let may_be = |entry: &Value| match text(entry, "type") {
             Some("user") => text(entry, "id").is_some_and(|id| !TimestampedIdMint::is_formed_here(id)),
@@ -495,27 +489,44 @@ impl EngineConnectionHandle {
             }
             _ => false,
         };
-        if read_inbox(self, session)?.iter().filter(|entry| may_be(entry)).any(|entry| look(entry, is_notice(entry))) {
-            return Ok(ReconcileOutcome::Accepted);
+        // Whether each of those that came since is its own.
+        let its = |entry: &Value, names: bool| {
+            let id = text(entry, "id").filter(|id| !sent.had(id))?;
+            Some(sent.has_made(id, names))
+        };
+        let waits = read_inbox(self, session)?;
+        let mut found: Vec<bool> =
+            waits.iter().filter(|entry| may_be(entry)).filter_map(|entry| its(entry, is_notice(entry))).collect();
+        for (kind, of_type) in COMMAND_MAKES {
+            if found.contains(&true) {
+                break;
+            }
+            let messages = read_back_to(self, session, of_type, sent.last.get(&kind).map(String::as_str))?;
+            let id = |message| text(message, "id");
+            let came = sent.came_since(kind, messages.iter().filter_map(id));
+            let may_be: BTreeSet<_> = messages.iter().filter(|message| may_be(message)).filter_map(id).collect();
+            found.extend(came.ids.into_iter().filter(|(id, _)| may_be.contains(id)).map(|(_, is_its)| is_its));
+            // What is missing may have been its own.
+            found.extend((!came.is_all).then_some(false));
         }
-        for kind in COMMAND_MAKES {
-            let since = read_since(self, session, kind, &sent.messages)?;
-            if since.iter().filter(|entry| may_be(entry)).any(|entry| look(entry, is_notice(entry))) {
-                return Ok(ReconcileOutcome::Accepted);
+        if !found.contains(&true) {
+            let mut helpers = read_helpers(self, session)?;
+            helpers.retain(|helper| its(helper, true).is_some() && text(helper, "title").is_some());
+            if !helpers.is_empty() {
+                let folder = self.directories().to_engine(&submission.directory);
+                let title = self.command_title(&folder.map_err(|_| EngineReadError::Refused)?, &sent.name)?;
+                let is_called = |helper: &&Value| {
+                    let known = text(helper, "title");
+                    title.as_deref() == known || sent.name.rsplit(':').next() == known
+                };
+                found.extend(helpers.iter().filter(is_called).filter_map(|helper| its(helper, true)));
             }
         }
-        let mut helpers = read_helpers(self, session)?;
-        helpers.retain(|helper| text(helper, "id").is_some_and(|id| !sent.had(id)) && text(helper, "title").is_some());
-        if !helpers.is_empty() {
-            let folder = self.directories().to_engine(&submission.directory).map_err(|_| EngineReadError::Refused)?;
-            let title = self.command_title(&folder, &sent.name)?;
-            let is_called = |helper: &&Value| {
-                let known = text(helper, "title");
-                title.as_deref() == known || sent.name.rsplit(':').next() == known
-            };
-            helpers.iter().filter(is_called).any(|helper| look(helper, true));
-        }
-        Ok(found)
+        Ok(match (found.contains(&true), found.is_empty()) {
+            (true, _) => ReconcileOutcome::Accepted,
+            (_, true) => ReconcileOutcome::Absent,
+            _ => ReconcileOutcome::StillUnknown,
+        })
     }
 
     /// Sends `submission` once, as the `call` it is or as it was written.
@@ -636,11 +647,16 @@ impl PromptReconcilePort for EngineConnectionHandle {
         let session = submission.session_id.as_ref()?;
         let chat = || -> Result<SentCommand, EngineReadError> {
             let mut messages = ids(read_inbox(self, session)?);
-            for kind in COMMAND_MAKES {
-                messages.extend(ids(read_since(self, session, kind, &BTreeSet::new())?));
+            let mut last = BTreeMap::new();
+            for (kind, of_type) in COMMAND_MAKES {
+                let few = read_last_few(self, session, of_type)?;
+                if let Some(newest) = few.first() {
+                    last.insert(kind, text(newest, "id").ok_or(EngineReadError::Malformed)?.to_owned());
+                }
+                messages.extend(ids(few));
             }
             let helpers = ids(read_helpers(self, session)?);
-            Ok(SentCommand { name: name.to_owned(), messages, helpers, ..SentCommand::default() })
+            Ok(SentCommand { name: name.to_owned(), messages, last, helpers, ..SentCommand::default() })
         };
         match chat() {
             // It starts with this command.

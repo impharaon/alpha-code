@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 
 /// A message the user edits in a composer, and what that had before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

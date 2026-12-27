@@ -21,10 +21,10 @@ use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use crate::comments::{Claim, is_comments};
-use crate::composer::{Looked, SentCommand, mention_parts};
+use crate::composer::{Looked, MadeKind, SentCommand, mention_parts};
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish, may_call};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
-use crate::timeline::MessageRole;
+
 use crate::{
     Draft, DraftKey, Press, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
     SubmissionState, tier_of_submission,
@@ -254,9 +254,9 @@ impl Snapshot {
         let has_begun = |id: &MessageId, rec: &OutgoingRecord| {
             let is_sent = matches!(rec.active_step, Some(ActiveStep::Send { .. }));
             let command = self.command_of(id).filter(|_| is_sent);
-            let users = |chat: &SessionTimeline, command| {
-                let mut said = chat.from_the_first().filter(|message| message.role == MessageRole::User);
-                said.any(|message| is_made(command, message.id.as_str()))
+            let users = |chat: &SessionTimeline, command: &SentCommand| {
+                let came = command.came_since(MadeKind::Said, chat.said_from_the_last());
+                came.ids.iter().any(|(id, is_its)| *is_its && !self.is_from_here(id))
             };
             matches!(rec.place, OutgoingPlace::Going { .. })
                 && (rec.has_begun

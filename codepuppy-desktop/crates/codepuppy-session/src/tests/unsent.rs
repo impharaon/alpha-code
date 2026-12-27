@@ -518,13 +518,13 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         b"[]",
         b"{\"v\":4,\"drafts\":",
         b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
-        b"{\"v\":7,\"drafts\":{}}",
+        b"{\"v\":8,\"drafts\":{}}",
         b"{\"v\":4,\"drafts\":{\"1\":{\"text\":\"x\"}}}",
     ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read = UnsentTexts::decode(
-        br#"{"v":8,"pressed":3,"drafts":{
+        br#"{"v":9,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     );

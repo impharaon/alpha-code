@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::{ReviewComment, said};
-pub use composer::{CallKind, Looked, SentCommand, SlashCall, slash_call};
+pub use composer::{CallKind, CameSince, Looked, MadeKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -582,7 +582,14 @@ impl Snapshot {
         }
         let is_on_its_way = |id: &MessageId| self.outgoing.get(id).is_some_and(|rec| !rec.is_in_draft());
         let went_out = self.commands.iter().filter(|(id, of)| &of.chat == session && !is_on_its_way(id));
-        let made_it = went_out.filter(|(_, of)| !of.sent.had(message.as_str())).max_by_key(|(_, of)| of.pressed);
+        let has_come_since = |sent: &SentCommand| match self.timeline(session) {
+            Some(chat) => {
+                let came = sent.came_since(MadeKind::Said, chat.said_from_the_last());
+                came.ids.iter().any(|(id, _)| *id == message.as_str())
+            }
+            None => !sent.had(message.as_str()),
+        };
+        let made_it = went_out.filter(|(_, of)| has_come_since(&of.sent)).max_by_key(|(_, of)| of.pressed);
         made_it.map(|(command, _)| command).filter(|command| self.is_admitted(command))
     }
 

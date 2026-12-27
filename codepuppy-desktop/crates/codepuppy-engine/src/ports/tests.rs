@@ -1858,6 +1858,20 @@ struct ChatNow {
     leaves: Vec<Value>,
     /// It says nothing of its chat.
     silent: bool,
+    /// Nobody said anything there yet, so it has no such chat.
+    is_new: bool,
+}
+
+/// A page of `all`, newest first, as the engine cuts it (`packages/server/src/handlers/message.ts`,
+/// `packages/core/src/session/store.ts`): the next one is named by the last entry of this one, also when nothing comes
+/// after it, and is empty once that entry is gone.
+fn page_of(all: Vec<Value>, query: &str) -> Reply {
+    let asked = |name: &str| query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+    let from = asked("cursor").map_or(Some(0), |last| Some(all.iter().position(|entry| entry["id"] == last)? + 1));
+    let limit = asked("limit").unwrap().parse().unwrap();
+    let page: Vec<_> = all.into_iter().skip(from.unwrap_or(usize::MAX)).take(limit).collect();
+    let next = page.last().map(|entry| entry["id"].clone());
+    Reply::Json(200, json!({ "data": page, "cursor": { "next": next } }))
 }
 
 fn chat_server(chat: &Arc<Mutex<ChatNow>>) -> LoopbackServer {
@@ -1876,14 +1890,19 @@ fn chat_server(chat: &Arc<Mutex<ChatNow>>) -> LoopbackServer {
             ("GET", "/api/session/ses_1/message" | "/api/session/ses_1/inbox") if chat.silent => {
                 error(500, "UnknownError")
             }
+            ("GET", "/api/session/ses_1/message" | "/api/session/ses_1/inbox") if chat.is_new => {
+                error(404, "SessionNotFoundError")
+            }
             ("GET", "/api/session/ses_1/message") => {
-                assert!(query.contains("order=desc") && (of("user") || of("synthetic")), "{query}");
-                ok(chat.messages.iter().filter(|message| of(message["type"].as_str().unwrap())).cloned().collect())
+                assert!(of("user") || of("synthetic"), "{query}");
+                assert_ne!(query.contains("order=desc"), query.contains("cursor="), "{query}");
+                let is_asked = |message: &&Value| of(message["type"].as_str().unwrap());
+                page_of(chat.messages.iter().filter(is_asked).cloned().collect(), query)
             }
             ("GET", "/api/session/ses_1/inbox") => ok(chat.inbox.clone().into()),
             ("GET", "/api/session") => {
                 assert!(query.contains("parentID=ses_1"), "{query}");
-                ok(chat.helpers.clone().into())
+                page_of(chat.helpers.clone(), query)
             }
             _ => folder(request),
         }
@@ -1979,6 +1998,89 @@ fn a_command_is_known_by_what_it_left_in_its_chat() {
         *chat.lock().unwrap() = now;
         assert_eq!(engine.probe_command(&submission(), &sent), outcome, "{what}");
     }
+}
+
+/// A command is looked for back to where its chat stood at the press, however much came after it. Where that is not there
+/// any more, as after a revert past it, nobody knows: it is not taken for one that did nothing, and what was there before
+/// it is not taken for its own.
+#[test]
+fn a_command_is_looked_for_back_to_where_its_chat_stood() {
+    let ours = |at: u64| said(&format!("msg_01a2961cce80_000000000000001f_{at:012x}"));
+    let some = |of: std::ops::Range<u64>| of.rev().map(ours).collect::<Vec<_>>();
+    let twelve = |from: u64| some(from..from + 12);
+    let notice =
+        |id: u64, of: &str| json!({ "id": format!("msg_n{id}"), "type": "synthetic", "metadata": { "source": of } });
+    let helper = |id: u64, title: &str| json!({ "id": format!("ses_h{id}"), "title": title });
+    let chat = |messages: &[Vec<Value>]| ChatNow { messages: messages.concat(), ..ChatNow::default() };
+    let new = ChatNow { is_new: true, ..ChatNow::default() };
+    let (its, before_it) = (vec![said("msg_its")], vec![said("msg_of_before")]);
+    let long = chat(&[twelve(0), before_it.clone()]);
+    let waits = json!({ "id": ours(20)["id"], "type": "user", "payload": { "text": "said" }, "delivery": "queue" });
+    let queue = ChatNow { inbox: vec![waits], ..chat(&[vec![ours(0)]]) };
+    let notices = |ids: std::ops::Range<u64>| ids.rev().map(|id| notice(id, "subagent")).collect::<Vec<_>>();
+    let helpers = |all: &[Vec<Value>]| ChatNow { helpers: all.concat(), ..chat(&[vec![ours(0)]]) };
+    let looks = |ids: std::ops::Range<u64>| ids.rev().map(|id| helper(id, "Look around")).collect::<Vec<_>>();
+    let many = helpers(&[looks(0..200), vec![helper(900, "Review")]]);
+
+    let (found, none, unknown) = (ReconcileOutcome::Accepted, ReconcileOutcome::Absent, ReconcileOutcome::StillUnknown);
+    let cases = [
+        ("a new chat: twelve came after it", &new, chat(&[twelve(0), its.clone()]), found),
+        ("a new chat: only the twelve", &new, chat(&[twelve(0)]), none),
+        ("a new chat: its notice", &new, chat(&[notices(1..13), vec![notice(0, "review")]]), found),
+        ("what waited came in after it", &queue, chat(&[vec![ours(20)], its.clone(), vec![ours(0)]]), found),
+        ("what waited came in", &queue, chat(&[vec![ours(20)], vec![ours(0)]]), none),
+        (
+            "a long chat: twelve came after it",
+            &long,
+            chat(&[twelve(20), its.clone(), twelve(0), before_it.clone()]),
+            found,
+        ),
+        ("a long chat: only the twelve", &long, chat(&[twelve(20), twelve(0), before_it.clone()]), none),
+        ("taken back past it", &long, chat(&[vec![ours(0)], before_it.clone()]), unknown),
+        ("taken back to one that is known", &long, chat(&[some(0..6), before_it.clone()]), unknown),
+        ("the same, and then it ran", &long, chat(&[its.clone(), some(0..6), before_it.clone()]), found),
+        ("taken back to its beginning", &long, chat(&[]), unknown),
+        ("taken back past it: twelve came after", &long, chat(&[twelve(20), vec![ours(0)], before_it]), unknown),
+        ("many helpers: an old one goes on", &many, helpers(&[vec![helper(900, "Review")], looks(0..200)]), none),
+        ("two hundred helpers after its own", &queue, helpers(&[looks(0..200), vec![helper(900, "Review")]]), found),
+    ];
+    let now = Arc::new(Mutex::new(new.clone()));
+    let server = chat_server(&now);
+    let engine = external(&server);
+    let mut wrong = Vec::new();
+    for (what, before, after, outcome) in cases {
+        *now.lock().unwrap() = before.clone();
+        let sent = engine.before_command(&submission(), "review").unwrap();
+        *now.lock().unwrap() = after;
+        let found = engine.probe_command(&submission(), &sent);
+        wrong.extend((found != outcome).then(|| format!("{what}: left {found:?} right {outcome:?}")));
+    }
+
+    // Another command goes there long after it: what was there by then is none of that one's.
+    *now.lock().unwrap() = chat(&[vec![ours(0)]]);
+    let mut sent = engine.before_command(&submission(), "review").unwrap();
+    *now.lock().unwrap() = chat(&[twelve(20), vec![said("msg_its")], vec![ours(0)]]);
+    let other = engine.before_command(&submission(), "review").unwrap();
+    sent.others.insert(MessageId::new("msg_other").unwrap(), other);
+    for (what, newer, of_first) in [("nothing more", None, found), ("one more", Some("msg_of_other"), found)] {
+        now.lock().unwrap().messages.splice(0..0, newer.map(said));
+        let found = engine.probe_command(&submission(), &sent);
+        wrong.extend(
+            (found != of_first).then(|| format!("another one after it, {what}: left {found:?} right {of_first:?}")),
+        );
+    }
+    *now.lock().unwrap() = chat(&[vec![said("msg_of_other")], twelve(20), vec![ours(0)]]);
+    let found = engine.probe_command(&submission(), &sent);
+    wrong.extend((found != unknown).then(|| format!("only the other one's: left {found:?} right {unknown:?}")));
+    // Both went out after the user took back the last ones it had, and nobody knows whose the one that is there is.
+    *now.lock().unwrap() = chat(&[twelve(0)]);
+    let mut sent = engine.before_command(&submission(), "review").unwrap();
+    let other = SentCommand { messages: BTreeSet::new(), ..sent.clone() };
+    sent.others.insert(MessageId::new("msg_other").unwrap(), other);
+    *now.lock().unwrap() = chat(&[vec![said("msg_of_one")], some(0..6)]);
+    let found = engine.probe_command(&submission(), &sent);
+    wrong.extend((found != unknown).then(|| format!("of one of two: left {found:?} right {unknown:?}")));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Another window runs a command in a chat where an earlier one was only written down when the application ended. What

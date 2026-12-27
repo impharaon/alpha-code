@@ -358,6 +358,118 @@ fn a_command_that_was_held_back_has_not_begun() {
     }
 }
 
+/// A chat in which more was said than a command keeps the ids of. What was there long before the command is no sign that
+/// it began, and was not sent as it. Neither is anything where the chat does not stand any more as the command knew it.
+#[test]
+fn what_a_chat_had_long_before_a_command_is_none_of_it() {
+    use crate::composer::{MadeKind, SentCommand};
+    use crate::service::HeldBack;
+
+    let (on, chat) = (EngineGeneration::new(1), key(1, Some("ses_1")));
+    let mid = |id: &str| MessageId::new(id).unwrap();
+    for taken_back_to in [None, Some("msg_9"), Some("msg_2")] {
+        let (mut sessions, ids, mut seq) = (SessionService::new(), SequentialIdMint::default(), 0);
+        let mut heard = |sessions: &mut SessionService, event| {
+            seq += 1;
+            sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+        };
+        let said =
+            |id: &str| TimelineEvent::MessageStarted { message_id: mid(id), role: MessageRole::User, turn_id: None };
+        (0..=12).for_each(|at| heard(&mut sessions, said(&format!("msg_{at}"))));
+        types(&mut sessions, &chat, "/review");
+        let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+        let send = OutgoingStep::Send { id: id.clone(), engine: on };
+        let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(on) };
+        let writes = |sessions: &mut SessionService| {
+            sessions.begin_outgoing_step(&save);
+            sessions.settle_outgoing_save(&id, Some(on), true, 0);
+            sessions.begin_outgoing_step(&send);
+        };
+        let command = SentCommand {
+            name: "review".into(),
+            messages: (3..=12).map(|at| format!("msg_{at}")).collect(),
+            last: [(MadeKind::Said, "msg_12".to_owned())].into(),
+            ..Default::default()
+        };
+        writes(&mut sessions);
+        let looked = PromptReceipt::held_back(HeldBack::Command(command.clone()));
+        sessions.end_outgoing_send(&id, Some(on), looked, true);
+        writes(&mut sessions);
+        if let Some(back) = taken_back_to {
+            heard(&mut sessions, TimelineEvent::HistoryCut { message_id: mid(back) });
+        }
+        let shows = |sessions: &SessionService| sessions.snapshot().on_its_way(&chat).len();
+        assert_eq!(shows(&sessions), 1, "{taken_back_to:?}: it is on its way");
+        heard(&mut sessions, said("msg_its"));
+        let is_known = taken_back_to != Some("msg_2");
+        assert_eq!(shows(&sessions), usize::from(!is_known), "{taken_back_to:?}: something came");
+
+        let receipt = PromptReceipt { command: Some(command), ..PromptAdmission::Admitted.into() };
+        sessions.end_outgoing_send(&id, Some(on), receipt, true);
+        let sent_as = |of: &str| sessions.snapshot().sent_as(&session("ses_1"), &mid(of)).cloned();
+        for before in ["msg_0", "msg_1", "msg_2", "msg_5"] {
+            assert_eq!(sent_as(before), None, "{taken_back_to:?}: {before}");
+        }
+        assert_eq!(sent_as("msg_its"), is_known.then(|| id.clone()), "{taken_back_to:?}");
+    }
+}
+
+/// Two commands went to one chat. What was there as the second one went is of the first, however much was said since. What
+/// came later can be of either: it says of none that it began.
+#[test]
+fn what_another_command_can_have_made_is_no_sign_of_one() {
+    use crate::composer::{MadeKind, SentCommand};
+    use crate::service::HeldBack;
+
+    let (on, of) = (EngineGeneration::new(1), session("ses_1"));
+    for is_long_after in [false, true] {
+        let (mut sessions, ids, mut seq) = (SessionService::new(), SequentialIdMint::default(), 0);
+        let mut heard = |sessions: &mut SessionService, id: &str| {
+            seq += 1;
+            let message_id = MessageId::new(id).unwrap();
+            let said = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+            sessions.apply_live_event(session("ses_1"), live(1, seq, said));
+        };
+        let goes = |sessions: &mut SessionService, window: u64, text: &str, has: Vec<String>| {
+            let chat = key(window, Some("ses_1"));
+            types(sessions, &chat, text);
+            let id = press(sessions, &chat, &ids).submission().message_id.clone();
+            let last = [(MadeKind::Said, has.last().unwrap().clone())].into();
+            let command =
+                SentCommand { name: text[1..].into(), messages: has.into_iter().collect(), last, ..Default::default() };
+            let mut looks = Some(PromptReceipt::held_back(HeldBack::Command(command)));
+            for _ in ["it looks", "it goes"] {
+                sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+                sessions.settle_outgoing_save(&id, Some(on), true, 0);
+                sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+                looks.take().map(|looked| sessions.end_outgoing_send(&id, Some(on), looked, true));
+            }
+            id
+        };
+        let names = |from: usize| (from..=12).map(|at| format!("msg_{at}")).collect::<Vec<_>>();
+        heard(&mut sessions, "msg_0");
+        let first = goes(&mut sessions, 1, "/review", vec!["msg_0".into()]);
+        if is_long_after {
+            heard(&mut sessions, "msg_its");
+            names(1).iter().for_each(|id| heard(&mut sessions, id));
+        }
+        goes(&mut sessions, 2, "/ask", if is_long_after { names(3) } else { vec!["msg_0".into()] });
+        heard(&mut sessions, "msg_of_one");
+        let snapshot = sessions.snapshot();
+        let shown: Vec<_> =
+            snapshot.on_its_way(&key(1, Some("ses_1"))).iter().map(|sent| sent.said.text.clone()).collect();
+        let came = snapshot.command_of(&first).unwrap();
+        let came = came.came_since(MadeKind::Said, snapshot.timeline(&of).unwrap().said_from_the_last());
+        let (its, one) = (came.ids.iter().find(|(id, _)| *id == "msg_its"), came.ids.first());
+        if is_long_after {
+            assert_eq!((shown, its), (vec!["/ask".to_owned()], Some(&("msg_its", true))));
+        } else {
+            assert_eq!((shown, its), (vec!["/review".to_owned(), "/ask".to_owned()], None));
+        }
+        assert_eq!(one, Some(&("msg_of_one", false)));
+    }
+}
+
 /// Nobody knows whether a message arrived, and it goes out again in another tier: until that is known it is shown in
 /// the tier it may run in by now, as its chat is.
 /// The engine took the message in, and nothing it reported shows it yet: neither the queue nor the chat. It is the

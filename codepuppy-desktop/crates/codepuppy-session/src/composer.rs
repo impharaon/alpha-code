@@ -511,13 +511,35 @@ pub struct SlashCall<'a> {
     pub said: &'a str,
 }
 
+/// What a command makes in its chat, besides the subagents that it has work for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MadeKind {
+    /// A message of the user.
+    Said,
+    /// A notice, which names it.
+    Notice,
+}
+
+/// What came to a chat since a command, of one kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameSince<'a> {
+    /// The ids, the newest first, each with whether it is there because of that command and of no other one.
+    pub ids: Vec<(&'a str, bool)>,
+    /// Whether nothing is missing. The chat may not have any more what it had last before the command, as after a revert.
+    /// More can have gone with that, so nobody can say then what did not come.
+    pub is_all: bool,
+}
+
 /// A command that goes to its chat. The engine takes no id for one and says nothing of the message it makes, so
 /// what one did is seen by what its chat has now and did not have before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentCommand {
     pub name: String,
-    /// The messages its chat had, those that waited included, by their ids.
+    /// The messages its chat had, by their ids: the last few of each kind and all that waited.
     pub messages: BTreeSet<String>,
+    /// Where its chat stood: the last message of each kind there. It had none of a kind that is missing.
+    pub last: BTreeMap<MadeKind, String>,
     /// The chats that worked for its chat, by theirs.
     pub helpers: BTreeSet<String>,
     /// The commands that went to its chat while nobody knew what became of this one, by their messages here, each with
@@ -538,6 +560,40 @@ impl SentCommand {
         self.others.values().all(|other| other.had(id) || names && other.name != self.name)
     }
 
+    /// What came since this command of `chat`, the ids of the messages of `kind` that its chat has, the newest first.
+    /// Those before the `last` one of them that it had are not looked at.
+    pub fn came_since<'a>(&self, kind: MadeKind, chat: impl Iterator<Item = &'a str> + Clone) -> CameSince<'a> {
+        let (ids, is_all) = self.since(kind, chat.clone());
+        let others: Vec<_> = self.others.values().map(|other| (other, other.since(kind, chat.clone()))).collect();
+        let can_be_of = |(other, (since, is_all)): &(&Self, (Vec<&str>, bool)), id: &str| {
+            let has_come = !other.had(id) && (since.contains(&id) || !is_all);
+            has_come && (kind == MadeKind::Said || other.name == self.name)
+        };
+        let is_its = |id| !others.iter().any(|other| can_be_of(other, id));
+        let ids = ids.into_iter().filter(|id| !self.had(id)).map(|id| (id, is_its(id))).collect();
+        CameSince { ids, is_all }
+    }
+
+    /// The same with those that waited before it, and whatever another command made. One that is newer than any that is
+    /// known of before came since, for those are the last few it had.
+    fn since<'a>(&self, kind: MadeKind, chat: impl Iterator<Item = &'a str>) -> (Vec<&'a str>, bool) {
+        let last = self.last.get(&kind).map(String::as_str);
+        let (mut ids, mut known) = (Vec::new(), 0);
+        for id in chat {
+            if last == Some(id) {
+                return (ids, true);
+            }
+            ids.push(id);
+            if self.messages.contains(id) {
+                known = ids.len();
+            }
+        }
+        if last.is_some() {
+            ids.truncate(known);
+        }
+        (ids, last.is_none())
+    }
+
     /// Whether its chat has by now what it had before this command.
     pub(crate) fn has_seen_all(&self, now: &Self) -> bool {
         (&self.name, &self.messages, &self.helpers) == (&now.name, &now.messages, &now.helpers)
@@ -552,7 +608,8 @@ impl SentCommand {
     pub(crate) fn is_followed_by(&mut self, message: &MessageId, other: &Self) {
         let since = |had: &BTreeSet<String>, before: &BTreeSet<String>| had.difference(before).cloned().collect();
         let (messages, helpers) = (since(&other.messages, &self.messages), since(&other.helpers, &self.helpers));
-        let other = Self { name: other.name.clone(), messages, helpers, others: BTreeMap::new() };
+        let (name, last) = (other.name.clone(), other.last.clone());
+        let other = Self { name, messages, last, helpers, others: BTreeMap::new() };
         self.others.insert(message.clone(), other);
     }
 }

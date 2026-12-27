@@ -584,14 +584,14 @@ pub fn plan_outgoing_steps(
     world: &OutgoingWorld<'_>,
 ) -> Vec<OutgoingStep> {
     let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
-    ordered.sort_by_key(|(id, rec)| (rec.wish != OutgoingWish::Now, *id));
-    let is_behind = |id: &MessageId, rec: &OutgoingRecord| {
-        records.range::<MessageId, _>(..id).any(|(_, earlier)| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
+    // In the order they were sent in: one that is sent once more is behind those sent since.
+    ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, &rec.pressed));
+    let is_behind = |rec: &OutgoingRecord| {
+        let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
+        earlier.any(|earlier| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
     };
     let world = OutgoingWorld {
-        blocked_by_call: &|id, rec| {
-            rec.wish != OutgoingWish::Now && is_behind(id, rec) || (world.blocked_by_call)(id, rec)
-        },
+        blocked_by_call: &|id, rec| rec.wish != OutgoingWish::Now && is_behind(rec) || (world.blocked_by_call)(id, rec),
         ..*world
     };
     ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, &world)).collect()

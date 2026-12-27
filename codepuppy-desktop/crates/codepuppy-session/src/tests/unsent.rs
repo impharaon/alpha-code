@@ -15,8 +15,8 @@ use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{
-    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, QueuedProbe, ReconcileOutcome,
-    UnsentTexts,
+    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, QueuedProbe,
+    ReconcileOutcome, UnsentTexts,
 };
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -877,6 +877,9 @@ impl Desk {
                 return true;
             }
             Act::Ask(found) => {
+                let chat = session(self.chat.unwrap());
+                let engine = EngineGeneration::new(1);
+                self.sessions.begin_outgoing_step(&OutgoingStep::Ask { id: id.clone(), engine, session: chat });
                 self.sessions.settle_outgoing_ask(&id, EngineGeneration::new(1), found, false, 0);
                 return true;
             }
@@ -926,6 +929,23 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
     let is_asked = |gone: &(String, Vec<String>, Vec<String>)| {
         asked.as_ref().is_some_and(|asked| snapshot.outgoing[asked].confirmed.text == gone.0)
     };
+    if let (Act::Ask(found), Some(asked)) = (act, &asked) {
+        // The answer is heard, and says what becomes of this very message.
+        let of = |back: &String| back == asked.as_str();
+        let is_in_a_draft = after.open.keys().map(|window| after.draft(*window)).chain(after.left());
+        let is_in_a_draft = is_in_a_draft.into_iter().any(|said| said.back.iter().any(of));
+        let snapshot = after.sessions.snapshot();
+        let (has_it, goes_on) =
+            (snapshot.is_admitted(asked), snapshot.outgoing.get(asked).is_some_and(|sent| !sent.place.is_here()));
+        let is_as_said = match found {
+            QueuedProbe::Delivered => has_it && !is_in_a_draft,
+            // One that had come back already may have been made another text since.
+            _ => !has_it && !goes_on && (is_in_a_draft || before.sessions.snapshot().outgoing[asked].is_in_draft()),
+        };
+        if !is_as_said {
+            return Err(format!("{asked} is {found:?}: engine {has_it}, goes on {goes_on}, draft {is_in_a_draft}"));
+        }
+    }
     // Whatever such a message says is in the chat already.
     let is_said = |gone: &(String, Vec<String>, Vec<String>)| {
         let repeats = |sent: &OutgoingRecord| sent.repeats.iter().any(|before| snapshot.is_admitted(&before.message));

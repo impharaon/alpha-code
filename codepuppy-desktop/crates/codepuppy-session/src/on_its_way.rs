@@ -243,7 +243,7 @@ impl Snapshot {
                             || queue.iter().any(|queued| is_made(command, queued.id.as_str()))
                     }))
         };
-        let mut messages: Vec<_> = self
+        let mut sent: Vec<_> = self
             .outgoing
             .iter()
             .filter(|(id, rec)| {
@@ -252,6 +252,10 @@ impl Snapshot {
                     && !is_reported(id)
                     && !has_begun(rec)
             })
+            .collect();
+        sent.sort_by_key(|(_, rec)| &rec.pressed);
+        let mut messages: Vec<_> = sent
+            .into_iter()
             .map(|(message, rec)| {
                 let tier = self
                     .submissions
@@ -272,8 +276,6 @@ impl Snapshot {
                 }
             })
             .collect();
-        // An id says when it was made.
-        messages.sort_by_key(|sent| sent.message);
         for (index, sent) in messages.iter_mut().enumerate() {
             let in_queue = at_work || active_call.is_some_and(|call| call != sent.message);
             sent.place = if in_queue { OnItsWayPlace::InQueue } else { OnItsWayPlace::InChat };

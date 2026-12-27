@@ -970,7 +970,9 @@ struct Pair {
     engine_runs: bool,
     queue: Vec<u8>,
     delivered: BTreeSet<u8>,
-    /// The second one went out before the first, which was still going to.
+    /// The first one was refused, and the user sent it once more, after the second one.
+    is_again: bool,
+    /// The later one went out before the earlier one, which was still going to.
     overtook: bool,
 }
 
@@ -979,6 +981,7 @@ const SAID: [&str; 2] = ["first of all", "and then this"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PairEvent {
     Press,
+    PressAgain,
     GoesOn,
     Wish(u8, OutgoingWish),
     Pump,
@@ -999,7 +1002,7 @@ enum PairEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PairKey {
-    facts: [bool; 3],
+    facts: [bool; 4],
     pressed: u8,
     troubles: u8,
     engine: u8,
@@ -1028,7 +1031,7 @@ impl Pair {
         }
         let (queue, delivered, jobs) = (Vec::new(), BTreeSet::new(), Vec::new());
         let (engine, engine_runs, troubles) = (1, true, TROUBLES - 1);
-        let (pressed, queue_full, now_ms, seq, overtook) = (0, false, 0, 1, false);
+        let (pressed, queue_full, now_ms, seq, is_again, overtook) = (0, false, 0, 1, false, false);
         Self {
             sessions,
             key,
@@ -1042,6 +1045,7 @@ impl Pair {
             engine_runs,
             queue,
             delivered,
+            is_again,
             overtook,
         }
     }
@@ -1066,6 +1070,11 @@ impl Pair {
 
     fn record(&self, fx: &Fixture, number: u8) -> Option<&OutgoingRecord> {
         self.sessions.snapshot().outgoing.get(fx.id(number))
+    }
+
+    /// The two, the one that was sent last behind the other one.
+    const fn in_their_order(&self) -> [u8; 2] {
+        if self.is_again { [2, 1] } else { [1, 2] }
     }
 
     fn plan(&self) -> Vec<OutgoingStep> {
@@ -1156,7 +1165,8 @@ impl Pair {
                     matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
                         && !matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
                 };
-                next.overtook |= number == 2 && !is_now && self.record(fx, 1).is_some_and(is_going);
+                let [earlier, later] = self.in_their_order();
+                next.overtook |= number == later && !is_now && self.record(fx, earlier).is_some_and(is_going);
                 out.push((PairEvent::TakenIn(number), true, next));
             }
             ActiveStep::Withdraw { engine } => ends(PairEvent::Withdrawn(number), true, &mut |next| {
@@ -1192,7 +1202,7 @@ impl Walked for Pair {
         let snapshot = self.sessions.snapshot();
         let each = [1, 2].map(|number| fx.id(number));
         PairKey {
-            facts: [self.engine_runs, self.queue_full, self.overtook],
+            facts: [self.engine_runs, self.queue_full, self.is_again, self.overtook],
             pressed: self.pressed,
             troubles: self.troubles,
             engine: self.engine,
@@ -1220,6 +1230,18 @@ impl Walked for Pair {
                 next.sessions.apply(Command::EditDraft { key, text: String::from(SAID[1]) }).unwrap();
             }
             out.push((PairEvent::Press, true, next));
+        }
+        let is_back = self.record(fx, 1).is_none() && self.typed() == SAID[0];
+        if self.pressed == 2 && is_back && !self.is_again && !self.delivered.contains(&1) {
+            let (mut next, ids) = (self.clone(), SequentialIdMint::default());
+            (0..self.pressed).for_each(|_| drop(ids.mint_message_id()));
+            let folder = fx.directory.clone();
+            next.sessions.prepare_prompt_submission(&self.key, folder, PromptOrigin::Composer, &ids).unwrap();
+            next.is_again = true;
+            // A message nobody has is another one when it is sent again.
+            if next.record(fx, 1).is_some() {
+                out.push((PairEvent::PressAgain, true, next));
+            }
         }
         let snapshot = self.sessions.snapshot();
         if snapshot.outgoing.values().any(OutgoingRecord::waits_for_user) {
@@ -1293,7 +1315,7 @@ impl Walked for Pair {
 
     fn check(&self, fx: &Fixture) -> Result<(), String> {
         if self.overtook {
-            return Err(String::from("E: the second went before the first, which was still to go"));
+            return Err(String::from("E: the later one went before the earlier one, which was still to go"));
         }
         for (number, said) in (1..=self.pressed).zip(SAID) {
             let is_there = self.queue.contains(&number) || self.delivered.contains(&number);
@@ -1309,10 +1331,11 @@ impl Walked for Pair {
         let waits = |rec: &OutgoingRecord| rec.active_step.is_some() || rec.retry_at_ms.is_some();
         let is_out_of_the_way =
             |rec: &OutgoingRecord| matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. });
+        let [earlier, later] = self.in_their_order();
         let is_free_to_go = self.engine_runs
-            && self.record(fx, 1).is_none_or(is_out_of_the_way)
-            && self.record(fx, 2).is_some_and(|rec| rec.place.is_here() && !waits(rec));
-        let second = fx.id(2);
+            && self.record(fx, earlier).is_none_or(is_out_of_the_way)
+            && self.record(fx, later).is_some_and(|rec| rec.place.is_here() && !waits(rec));
+        let later = fx.id(later);
         let begins = |step: &OutgoingStep| match step {
             OutgoingStep::DropLocal { .. } | OutgoingStep::ResetToHere { .. } => false,
             OutgoingStep::PrepareEngine { id }
@@ -1320,10 +1343,10 @@ impl Walked for Pair {
             | OutgoingStep::Save { id, .. }
             | OutgoingStep::Send { id, .. }
             | OutgoingStep::Withdraw { id, .. }
-            | OutgoingStep::Ask { id, .. } => id == second,
+            | OutgoingStep::Ask { id, .. } => id == later,
         };
         if is_free_to_go && !self.plan().iter().any(begins) {
-            return Err(String::from("E: the second waits for a first that goes nowhere by itself"));
+            return Err(String::from("E: the later one waits for an earlier one that goes nowhere by itself"));
         }
         Ok(())
     }

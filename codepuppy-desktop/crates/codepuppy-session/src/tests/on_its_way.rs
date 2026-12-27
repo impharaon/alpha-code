@@ -589,3 +589,75 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
     assert_eq!(sessions.snapshot().unsent.of(chat.session.as_ref()), Some("said"));
     assert!(sessions.snapshot().drafts.is_empty());
 }
+
+/// The application ends while the first message of a chat is on its way, and no engine comes up in the next run: the
+/// engine has no such chat, and no window is on it. The message is where the next new chat is begun, once and whole,
+/// beside what was written behind it, and the user can send it. It stays there when he begins another chat. As soon as
+/// an engine says what became of it, that counts.
+#[test]
+fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
+    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+
+    let on = EngineGeneration::new(1);
+    let found = [None, Some(QueuedProbe::Delivered), Some(QueuedProbe::Absent)];
+    for (found, behind) in found.into_iter().flat_map(|found| [(found, ""), (found, "and then")]) {
+        let (mut before, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, None));
+        before.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+        types(&mut before, &chat, "first of all");
+        attach(&mut before, &chat, "a");
+        let sent = press(&mut before, &chat, &ids);
+        let id = sent.submission().message_id.clone();
+        before.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+        before.settle_outgoing_save(&id, Some(on), true, 0);
+        before.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        types(&mut before, &chat, behind);
+        before.keep_drafts();
+
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&before.snapshot().unsent.encode()) }).unwrap();
+        let windows = [key(7, None), key(8, None), key(9, None)];
+        for window in &windows {
+            next.apply(Command::ChatShown { key: window.clone() }).unwrap();
+        }
+        let seen = |sessions: &SessionService| {
+            let snapshot = sessions.snapshot();
+            // The chat it began in the first one, with an engine that has it.
+            let begun = chat_of(&windows[0], &sent);
+            let seen = windows.iter().chain([&begun]).flat_map(|key| {
+                let on_its_way = snapshot.on_its_way(key).into_iter().map(|sent| sent.said.text.clone());
+                let beside = snapshot.unsent.waiting_for(key).map(|said| said.text.clone());
+                [shown(sessions, key)].into_iter().chain(beside).chain(on_its_way).collect::<Vec<_>>()
+            });
+            seen.filter(|text| !text.is_empty()).collect::<Vec<String>>()
+        };
+        let both: Vec<_> = [behind, "first of all"].into_iter().filter(|text| !text.is_empty()).collect();
+        assert_eq!(seen(&next), both, "{found:?}");
+        assert_eq!(next.leave_here_or_unanswered(&windows[0]), None);
+        assert_eq!(seen(&next), both, "{found:?}: another new chat");
+        let engine = found.map(|_| LiveEngine { generation: EngineGeneration::new(2), fence_taken_back: false });
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: engine,
+            retiring_fences: &BTreeSet::new(),
+            engine_of: &|_| EnginePresence::Gone,
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
+        let Some(found) = found else {
+            // By hand it goes out again as the message it is.
+            if behind.is_empty() {
+                assert_eq!(files(&next, &windows[0]), ["file:///a"]);
+                let again = press(&mut next, &windows[0], &ids);
+                assert_eq!((again.submission().message_id.clone(), shown(&next, &windows[0])), (id, String::new()));
+            }
+            continue;
+        };
+        let [ask @ OutgoingStep::Ask { engine, .. }] = steps.as_slice() else { panic!("{steps:?}") };
+        next.begin_outgoing_step(ask);
+        next.settle_outgoing_ask(&id, *engine, found, false, 0);
+        let is_there = found == QueuedProbe::Delivered;
+        assert_eq!(next.snapshot().is_admitted(&id), is_there);
+        let left: Vec<_> = both.into_iter().filter(|text| !is_there || *text == behind).collect();
+        assert_eq!(seen(&next), left);
+    }
+}

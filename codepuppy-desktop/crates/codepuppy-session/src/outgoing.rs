@@ -505,10 +505,12 @@ impl OutgoingRecord {
     }
 
     /// Whether no engine can be told to have it: it is being taken back or asked for, or its engine `is_gone` or goes.
-    /// What is being handed over ends with its own answer, and what is in the draft is the user's.
+    /// What is being handed over ends with its own answer, and what is in the draft is the user's: of that only the
+    /// answer of an earlier run is waited for.
     pub(crate) fn is_looked_for(&self, is_gone: impl FnOnce(EngineGeneration) -> bool) -> bool {
         match self.place {
-            OutgoingPlace::Here { .. } | OutgoingPlace::Unknown { .. } => false,
+            OutgoingPlace::Here { .. } => false,
+            OutgoingPlace::Unknown { .. } => self.from_restart,
             OutgoingPlace::Leaving { .. } => true,
             OutgoingPlace::Going { .. } => !matches!(self.active_step, Some(ActiveStep::Send { .. })),
             OutgoingPlace::There { engine } => {
@@ -1515,7 +1517,7 @@ impl SessionService {
             matches!(
                 rec.place,
                 OutgoingPlace::Going { engine } | OutgoingPlace::Unknown { engine, .. } if engine == generation
-            ) || (rec.from_restart && matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Going { .. }))
+            ) || (rec.from_restart && !matches!(rec.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. }))
         });
         if should_admit {
             let under_way = self.snapshot.outgoing.get(&id).and_then(|rec| rec.active_step);

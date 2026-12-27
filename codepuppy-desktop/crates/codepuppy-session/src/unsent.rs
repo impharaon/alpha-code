@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::comments::{Claim, ReviewComment};
 use crate::composer::{SentCommand, mentioned_in};
 use crate::on_its_way::{ClosedChatDraft, Repeated, Unclear, since, without};
-use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
+use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::{
     Draft, DraftKey, LastPress, ModelPick, Press, SessionService, Snapshot, SubmissionRecord, SubmissionState,
 };
@@ -494,7 +494,7 @@ impl UnsentTexts {
     fn left_new(&self, key: &DraftKey, is_closed: impl Fn(&WindowId) -> bool) -> Option<DraftId> {
         let is_left = |kept: &KeptDraft| kept.waits && kept.key.session.is_none() && is_closed(&kept.key.window);
         let left = self.drafts.iter().filter(|(_, kept)| key.session.is_none() && is_left(kept));
-        left.min_by_key(|(_, kept)| kept.written.back.last().map(|own| &own.message)).map(|(id, _)| *id)
+        left.min_by_key(|(_, kept)| &kept.after).map(|(id, _)| *id)
     }
 
     /// `chat` was deleted: nothing of it is on the disk any more.
@@ -1123,7 +1123,7 @@ impl SessionService {
             self.closed.insert(key.window);
         };
         let mut numbers = Vec::new();
-        let mut unknown = Vec::new();
+        let (mut unknown, mut not_begun) = (Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
             let before = kept.written.before_edit.iter().flat_map(|aside| &aside.comments);
@@ -1137,6 +1137,16 @@ impl SessionService {
             }
             let mut rec = persisted.into_record();
             closed(&mut rec.key);
+            if let (OutgoingPlace::Going { engine } | OutgoingPlace::Leaving { engine, .. }, None) =
+                (rec.place, &rec.key.session)
+                && rec.wish != OutgoingWish::Drop
+            {
+                // No engine said that it has this chat, so no page shows it: until one says what became of the message
+                // it is a draft for the next new chat, and the user can send it.
+                (rec.place, rec.wish) =
+                    (OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched }, OutgoingWish::None);
+                not_begun.push(id.clone());
+            }
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
             match (rec.place, rec.wish) {
                 (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => continue,
@@ -1161,6 +1171,7 @@ impl SessionService {
         }
         self.comments_written = numbers.into_iter().fold(self.comments_written, u64::max);
         unknown.into_iter().for_each(|(key, sent)| self.is_unknown_still(key, sent));
+        not_begun.iter().for_each(|id| self.comes_back(id));
         self.snapshot.sync_outgoing_to_unsent();
     }
 

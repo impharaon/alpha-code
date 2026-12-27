@@ -1161,11 +1161,13 @@ impl SessionService {
 
     /// The user goes on to another new chat while the one started from `slot` has no answer yet. That one is
     /// its session's from now on, with everything it left in the slot, and its answer touches the slot no
-    /// more. A prompt that was refused started nothing and stays to be corrected. Returns the session.
+    /// more. A prompt that was refused started nothing and stays to be corrected, and so does one of an earlier run
+    /// whose chat no engine has shown yet: nobody could go back to it. Returns the session.
     pub fn leave_unanswered_chat(&mut self, slot: &DraftKey) -> Option<SessionId> {
         let sent = self.snapshot.latest_submission(slot);
         let unanswered = sent.filter(|record| !matches!(record.state, SubmissionState::Rejected { .. }));
         let session = unanswered.and_then(|record| record.submission.session_id.clone())?;
+        self.snapshot.chats.get(&session)?;
         self.bind_chat(slot, &session);
         Some(session)
     }

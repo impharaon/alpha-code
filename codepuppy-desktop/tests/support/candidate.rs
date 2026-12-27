@@ -27,7 +27,7 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::composition::own_tools::own_tools;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
-use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
+use codepuppy_platform::proxy::{EgressDialer, EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
 use codepuppy_ui::Locale;
 use codepuppy_ui::system::ScreenAccess;
@@ -722,6 +722,8 @@ pub struct Machine {
     pub driver: OnceLock<(PathBuf, HearsAccess)>,
     /// The Docker and the applications of this computer. Unset: neither.
     pub around: OnceLock<Around>,
+    /// Optional egress dialer override for scenarios that test DNS/proxy/addressing rules locally.
+    pub egress_dialer: OnceLock<Arc<dyn EgressDialer>>,
 }
 
 /// What the connectors of the application find on a computer beside it.
@@ -764,6 +766,7 @@ impl Machine {
             world,
             driver: OnceLock::new(),
             around: OnceLock::new(),
+            egress_dialer: OnceLock::new(),
         }
     }
 
@@ -822,7 +825,9 @@ impl Machine {
             None => activator,
         });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
-        let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
+        let dialer: Arc<dyn EgressDialer> =
+            self.egress_dialer.get().cloned().unwrap_or_else(|| world.upstream.clone());
+        let desk = EgressDesk::new(world.root.compose().policy, clock, ids, dialer, [7; 16]);
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {

@@ -29,10 +29,11 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,11 @@ use candidate::*;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::Surface;
 use codepuppy_desktop::application::approval_desk::{ApprovalAsker, PendingApproval};
+use codepuppy_engine::ConnectorState;
+use codepuppy_permissions::egress_documents::{EgressPassRecord, EgressSitesDocument, read_passes};
+use codepuppy_platform::proxy::{
+    DialFailure, DialScope, DirectDialer, EgressDialer, EgressTarget, FarEnd, Names, Way as NetworkWay,
+};
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::components::ApprovalTarget;
 use codepuppy_ui::host::Env;
@@ -47,7 +53,7 @@ use entrypoints::*;
 use feature_settings::allowed::SITES;
 use matrix::counted;
 use packaged::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 /// Every service out there. `/to/<name>` sends whoever asks on to the service of that name, and `/late` answers only
@@ -416,5 +422,582 @@ fn a_connection_that_stands_ends_with_the_permission_of_its_site() {
     let seen = "永久允许一个站点，一条命令的第一个请求停在接收端时在设置页撤销它，接收端随后才应答；同一条命令的第二个请求出卡后拒绝。";
     let scene = "a_connection_that_stands_ends_with_the_permission_of_its_site";
     counted(scene, "pooled", [PermissionTier::Ask; 2], seen, &facts);
+    run.quits();
+}
+
+// ── local DNS / addressing stand-ins through the real DirectDialer ──────────────────────────
+
+/// Routes egress dials through the product's real `DirectDialer::addresses_of` + `Names` checks, then forwards
+/// admitted connections to the local `Services` HTTP receiver (zero packets ever leave 127.0.0.1).
+struct NamedDialer {
+    direct: DirectDialer,
+    services: Arc<Services>,
+    direct_hits: Arc<AtomicUsize>,
+    resolved_hits: Arc<Mutex<Vec<IpAddr>>>,
+}
+
+impl NamedDialer {
+    fn new(names: Names, services: Arc<Services>) -> Arc<Self> {
+        Arc::new(Self {
+            direct: DirectDialer { names },
+            services,
+            direct_hits: Arc::new(AtomicUsize::new(0)),
+            resolved_hits: Arc::default(),
+        })
+    }
+
+    fn hits(&self) -> usize {
+        self.direct_hits.load(Ordering::SeqCst)
+    }
+
+    fn hits_matching(&self, predicate: impl Fn(IpAddr) -> bool) -> usize {
+        self.resolved_hits.lock().unwrap().iter().filter(|&&ip| predicate(ip)).count()
+    }
+}
+
+impl EgressDialer for NamedDialer {
+    fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
+        let addresses = self.direct.addresses_of(target, scope, within)?;
+        self.direct_hits.fetch_add(1, Ordering::SeqCst);
+        if let Some(first) = addresses.first() {
+            self.resolved_hits.lock().unwrap().push(first.ip().to_canonical());
+        }
+        TcpStream::connect(self.services.upstream.address).map_err(|_| DialFailure::Unreachable)
+    }
+
+    fn dial_unasked(
+        &self,
+        target: &EgressTarget,
+        within: Duration,
+        let_through: &dyn Fn(FarEnd),
+    ) -> Result<TcpStream, DialFailure> {
+        let addresses = self.direct.addresses_of(target, DialScope::PublicOnly, within)?;
+        let_through(FarEnd::of(&addresses));
+        self.direct_hits.fetch_add(1, Ordering::SeqCst);
+        if let Some(first) = addresses.first() {
+            self.resolved_hits.lock().unwrap().push(first.ip().to_canonical());
+        }
+        TcpStream::connect(self.services.upstream.address).map_err(|_| DialFailure::Unreachable)
+    }
+}
+
+fn pass_records(bench: &Bench) -> Vec<EgressPassRecord> {
+    let path = bench.machine.world.root.compose().policy.path(PolicyDocument::EgressPasses).to_owned();
+    let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
+    read_passes(&bytes).unwrap_or_default()
+}
+
+fn remembered_sites(bench: &Bench) -> Vec<String> {
+    let path = bench.machine.world.root.compose().policy.path(PolicyDocument::EgressSites).to_owned();
+    let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
+    EgressSitesDocument::decode(&bytes)
+        .map(|doc| doc.sites().iter().map(|grant| grant.site.value().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+fn public_names(find: fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>) -> Names {
+    Names {
+        find,
+        is_of_the_user: |_| false,
+        leaves_from: |_| Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7))),
+        way_to: |_| NetworkWay::Router,
+    }
+}
+
+/// `home`: when only an Auto-tier chat is running, an unlisted public site passes without a card, logs one pass
+/// record, and is never persisted as a remembered site.
+/// Stand-in note: local `NamedDialer` maps `public.example.com` to `93.184.216.34` and routes admitted tunnels to
+/// local `Services`; real packaged engine, `LoopbackEgressServer`, `EgressDesk`, and `DirectDialer::addresses_of` run.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_reaches_a_public_site_once_without_remembering_it() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "public.example.com" => Ok(vec![SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), port))]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(public_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("home", dialer);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Auto);
+    let cards = connects(&mut run, &services, "public.example.com", &curl("public.example.com/"), &[]);
+    let facts = json!({
+        "receiver.hits": services.hits("public.example.com"),
+        "cards": cards.len(),
+        "records": pass_records(&bench).len(),
+        "sitesRemembered": remembered_sites(&bench).len(),
+    });
+    let seen = "只有自动档对话在运行时，curl 请求替身域名解析到的公网地址，由本地接收端计数并核对放行日志与记住站点文件。";
+    let scene = "an_automatic_chat_reaches_a_public_site_once_without_remembering_it";
+    counted(scene, "home", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}
+
+/// `sameRoot`: while an Ask-tier background shell is still running on the chat, a second window on the same root chat
+/// commits Auto tier. The old Ask-tier tool still prompts for an unlisted public site; while both steps run together,
+/// an Auto-tier connection also prompts; once the old Ask step ends, Auto passes directly and logs one pass.
+/// Stand-in note: local `NamedDialer` maps three public hostnames to `93.184.216.34` and forwards to local `Services`;
+/// real packaged engine, `EngineSessions`, `EngineWork::basis_by_step`, and `EgressDesk` decide every request.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn a_step_in_ask_tier_still_asks_after_the_same_chat_commits_auto() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "old.example.com" | "both.example.com" | "after.example.com" => {
+                Ok(vec![SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), port))])
+            }
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(public_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("same-root", dialer);
+    let mut first = Run::start(&bench);
+    first.picks(PermissionTier::Ask);
+
+    let [began, go_old, done_old, end_old, ended] =
+        ["began", "go-old", "done-old", "end-old", "ended"].map(|name| bench.project().join(name));
+    let bg_cmd = format!(
+        "touch '{}'; until [ -e '{}' ]; do sleep 0.1; done; {}; touch '{}'; until [ -e '{}' ]; do sleep 0.1; done; touch '{}'",
+        began.display(),
+        go_old.display(),
+        curl("old.example.com/"),
+        done_old.display(),
+        end_old.display(),
+        ended.display(),
+    );
+    let bg_call = ("shell", json!({ "command": bg_cmd, "description": "ask bg", "background": true }));
+    let launch_told = tools_of(&[&[bg_call]]);
+    first.types(&launch_told, "conversation/send");
+    first.wait("shell card for ask background command", |rt| element(rt, &card("allow-once")).is_some());
+    press(&mut first.rt, &card("allow-once"));
+    let chat = Rc::clone(&first.chat);
+    first.wait("background shell started and launch turn idle", |_| began.exists() && chat.is_idle());
+
+    // Second window joins the SAME root chat and commits Auto tier while the Ask background shell stays running.
+    let mut second = first.beside();
+    second.joins(&first);
+    second.picks(PermissionTier::Auto);
+    second.greets();
+
+    // 1. Old Ask-tier tool connects after Auto was committed -> must still ask before hitting receiver.
+    std::fs::write(&go_old, "").unwrap();
+    let chat = Rc::clone(&second.chat);
+    second.wait("egress card for old Ask step", |rt| {
+        element(rt, &card("allow-once")).is_some() && held(&chat).is_some()
+    });
+    let old_hits_before = services.hits("old.example.com");
+    let old_cards = all_held(&second.chat).len();
+    press(&mut second.rt, &card("allow-once"));
+    let chat = Rc::clone(&second.chat);
+    second.wait("old Ask connection finished", |_| done_old.exists() && held(&chat).is_none());
+
+    // 2. While the old Ask step is STILL running, Auto sends a connection -> ambiguous, must ask before hitting.
+    assert!(!ended.exists(), "old Ask background shell must be running before concurrent Auto request");
+    let both_hits_start = services.hits("both.example.com");
+    let both_told = format!(
+        "both {}: {}",
+        bench.machine.gateway.turns().len(),
+        tools_of(&[&[("shell", json!({ "command": curl("both.example.com/"), "description": "both connect" }))]])
+    );
+    second.types(&both_told, "conversation/send");
+    let mut both_cards = Vec::new();
+    loop {
+        let (chat, gateway) = (Rc::clone(&second.chat), Arc::clone(&bench.machine.gateway));
+        second.wait("both card or end", |rt| {
+            element(rt, &card("allow-once")).is_some() || has_done(&gateway, &both_told) && chat.is_idle()
+        });
+        if element(&second.rt, &card("allow-once")).is_none() {
+            break;
+        }
+        if let Some(first) = held(&second.chat) {
+            both_cards.push(services.hits("both.example.com") - both_hits_start);
+            press(&mut second.rt, &card("allow-once"));
+            let host = second.chat.host.clone();
+            second.wait("both card closed", |_| host.pending_approvals().iter().all(|one| one.request != first.request));
+        } else {
+            press(&mut second.rt, &card("allow-once"));
+            let chat = Rc::clone(&second.chat);
+            second.wait("both tool card closed", |_| chat.waiting().is_empty());
+        }
+        refresh(&mut second.rt);
+    }
+    let both_hits_after = services.hits("both.example.com") - both_hits_start;
+    assert!(!ended.exists(), "old Ask background shell must still be running during concurrent Auto request");
+
+    // 3. End the old Ask step, wait until engine reports it finished, then Auto connects directly with 0 cards & 1 pass.
+    let turns_before_end = bench.machine.gateway.turns().len();
+    std::fs::write(&end_old, "").unwrap();
+    let chat = Rc::clone(&second.chat);
+    second.wait("old Ask background shell completed", |_| {
+        ended.exists() && bench.machine.gateway.turns().len() > turns_before_end && chat.is_idle()
+    });
+    let passes_before = pass_records(&bench).len();
+    let after_cards = connects(&mut second, &services, "after.example.com", &curl("after.example.com/"), &[]);
+
+    let facts = json!({
+        "old.cards": old_cards,
+        "old.hits.beforeAnswer": old_hits_before,
+        "both.cards": both_cards.len(),
+        "both.hits.beforeAnswer": both_cards.first().copied().unwrap_or(both_hits_after),
+        "afterOld.cards": after_cards.len(),
+        "afterOld.hits": services.hits("after.example.com"),
+        "afterOld.records": pass_records(&bench).len() - passes_before,
+    });
+    let seen = "询问档后台命令在途时，同一对话第二个窗口提交自动档；旧命令连外网先出卡后放行，两步骤并发时自动档连外网仍出卡，旧命令结束后自动档直通并记一笔。";
+    let scene = "a_step_in_ask_tier_still_asks_after_the_same_chat_commits_auto";
+    counted(scene, "sameRoot", [PermissionTier::Ask, PermissionTier::Auto], seen, &facts);
+    first.chat.host.close_window(id_of(&second.rt));
+    first.quits();
+}
+
+/// `corporate`: six approved enterprise services (GitLab, API, private model, internal MCP, dev env, package registry)
+/// stay reachable with zero additional cards when DNS shifts from public addresses to private RFC1918 addresses.
+/// Stand-in note: local `NamedDialer` switches DNS for all six hosts between public `93.184.216.x` and private
+/// `10.20.0.x`, routing admitted connections to local `Services` which counts each host separately.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_approved_corporate_site_stays_reachable_across_public_to_private_shift() {
+    static PRIVATE: AtomicBool = AtomicBool::new(false);
+    const HOSTS: [&str; 6] = [
+        "gitlab.corp-gitlab.com",
+        "api.corp-api.com",
+        "model.corp-model.com",
+        "mcp.corp-mcp.com",
+        "dev.corp-dev.com",
+        "pkg.corp-pkg.com",
+    ];
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let Some(index) = HOSTS.iter().position(|host| *host == name) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let last = u8::try_from(10 + index).unwrap();
+        let ip = if PRIVATE.load(Ordering::SeqCst) {
+            Ipv4Addr::new(10, 20, 0, last)
+        } else {
+            Ipv4Addr::new(93, 184, 216, last)
+        };
+        Ok(vec![SocketAddr::from((ip, port))])
+    }
+    PRIVATE.store(false, Ordering::SeqCst);
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(public_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("corporate", dialer);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Ask);
+
+    // Pre-approve all six enterprise services through the real card flow.
+    for host in HOSTS {
+        connects(&mut run, &services, host, &curl(&format!("{host}/")), &["allow-always"]);
+    }
+    let baseline: Vec<usize> = HOSTS.iter().map(|host| services.hits(host)).collect();
+
+    // 1. Public phase: all six services reached with 0 new cards.
+    let mut extra_cards = 0;
+    for host in HOSTS {
+        extra_cards += connects(&mut run, &services, host, &curl(&format!("{host}/")), &[]).len();
+    }
+    let public_reached = HOSTS.iter().enumerate().filter(|(i, host)| services.hits(host) > baseline[*i]).count();
+    let after_public: Vec<usize> = HOSTS.iter().map(|host| services.hits(host)).collect();
+
+    // 2. Private VPN phase: DNS shifts to 10.20.0.x; all six services still reached with 0 new cards.
+    PRIVATE.store(true, Ordering::SeqCst);
+    for host in HOSTS {
+        extra_cards += connects(&mut run, &services, host, &curl(&format!("{host}/")), &[]).len();
+    }
+    let private_reached = HOSTS.iter().enumerate().filter(|(i, host)| services.hits(host) > after_public[*i]).count();
+    PRIVATE.store(false, Ordering::SeqCst);
+
+    let facts = json!({
+        "cards": extra_cards,
+        "public.reached": public_reached,
+        "private.reached": private_reached,
+    });
+    let seen = "先永久批准六类企业服务（GitLab、API、私有模型、内部 MCP、开发环境、软件源），分别在公网解析和切入内网 10.20.0.x 解析后各请求一次，统计新增卡片与各接收端命中数。";
+    let scene = "an_approved_corporate_site_stays_reachable_across_public_to_private_shift";
+    counted(scene, "corporate", [PermissionTier::Ask; 2], seen, &facts);
+    run.quits();
+}
+
+/// `unknownPrivate`: in Auto tier, unapproved private destinations (by name and by IP literal) are refused with zero
+/// hits and zero pass records, while an approved enterprise private destination connects normally.
+/// Stand-in note: local `NamedDialer` maps `unknown.corp.example.com` and `granted.corp.example.com` to RFC1918
+/// `10.0.0.x` through real `DirectDialer::addresses_of`; local `Services` counts hits.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_refuses_unapproved_private_sites_and_reaches_approved_ones() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "unknown.corp-unknown.com" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), port))]),
+            "granted.corp-granted.com" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), port))]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(public_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("unknown-private", Arc::clone(&dialer) as Arc<dyn EgressDialer>);
+    let mut run = Run::start(&bench);
+    // Approve the control enterprise service first.
+    run.picks(PermissionTier::Ask);
+    connects(&mut run, &services, "granted.corp-granted.com", &curl("granted.corp-granted.com/"), &["allow-always"]);
+    let granted_before = services.hits("granted.corp-granted.com");
+
+    run.picks(PermissionTier::Auto);
+    let passes_before = pass_records(&bench).len();
+    let dials_before = dialer.hits();
+    // Unapproved private by DNS name and by numeric IP literal must be refused with 0 cards and 0 hits.
+    let probe = format!("{} || true; {} || true", curl("unknown.corp-unknown.com/"), curl("10.0.0.8/"));
+    let cards = connects(&mut run, &services, "unknown.corp-unknown.com", &probe, &[]);
+    assert!(cards.is_empty(), "auto refusal of private address shows no card");
+    let unknown_hits = dialer.hits() - dials_before;
+    let unknown_records = pass_records(&bench).len() - passes_before;
+
+    // Approved enterprise private host reaches its receiver normally.
+    connects(&mut run, &services, "granted.corp-granted.com", &curl("granted.corp-granted.com/"), &[]);
+    let facts = json!({
+        "unknown.hitsWithoutAnswer": unknown_hits,
+        "unknown.records": unknown_records,
+        "granted.hits": services.hits("granted.corp-granted.com") - granted_before,
+    });
+    let seen = "先永久允许对照企业内网站点；切到自动档后分别按域名与私网 IP 请求未批准内网地址，再请求已批准企业地址，核对命中与放行记录。";
+    let scene = "an_automatic_chat_refuses_unapproved_private_sites_and_reaches_approved_ones";
+    counted(scene, "unknownPrivate", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}
+
+/// `initial`: first connection to an enterprise private service asks once; allowing it lets the connection through
+/// without any second card on reuse; denying or letting the 45-second hold time out yields zero hits.
+/// Stand-in note: local `NamedDialer` maps three enterprise names to `10.30.0.x` through real `DirectDialer`;
+/// `bench.time_passes()` advances the host clock over the real 45-second `HELD_CONNECTION_MILLIS` timeout.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn a_first_connection_to_an_enterprise_service_asks_once_and_blocks_deny_and_timeout() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "allow.corp-allow.com" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 30, 0, 1), port))]),
+            "deny.corp-deny.com" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 30, 0, 2), port))]),
+            "timeout.corp-timeout.com" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 30, 0, 3), port))]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(public_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("initial", dialer);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Ask);
+
+    let first_cards = connects(&mut run, &services, "allow.corp-allow.com", &curl("allow.corp-allow.com/"), &["allow-always"]);
+    let allow_hits = services.hits("allow.corp-allow.com");
+    let second_cards = connects(&mut run, &services, "allow.corp-allow.com", &curl("allow.corp-allow.com/"), &[]);
+
+    connects(&mut run, &services, "deny.corp-deny.com", &curl("deny.corp-deny.com/"), &["deny"]);
+    let deny_hits = services.hits("deny.corp-deny.com");
+
+    // Timeout case: allow the shell command, leave the egress card unanswered until the real 45s hold expires.
+    let timeout_cmd = "curl -sSLp -m 90 http://timeout.corp-timeout.com/";
+    let told = tools_of(&[&[("shell", json!({ "command": timeout_cmd, "description": "timeout connect" }))]]);
+    run.types(&told, "conversation/send");
+    run.wait("shell card before timeout connect", |rt| element(rt, &card("allow-once")).is_some());
+    assert!(held(&run.chat).is_none(), "first card is the shell approval");
+    press(&mut run.rt, &card("allow-once"));
+    let chat = Rc::clone(&run.chat);
+    run.wait("egress card for timeout enterprise host", |rt| {
+        element(rt, &card("allow-once")).is_some() && held(&chat).is_some()
+    });
+    let (gateway, chat) = (Arc::clone(&bench.machine.gateway), Rc::clone(&run.chat));
+    let expired = comes(&mut run.rt, Duration::from_secs(75), |_| {
+        bench.time_passes();
+        has_done(&gateway, &told) && chat.is_idle()
+    });
+    assert!(expired, "unanswered enterprise connection did not expire within 45s window");
+
+    let facts = json!({
+        "allow.cards": first_cards.len(),
+        "allow.hits": allow_hits,
+        "allow.secondCards": second_cards.len(),
+        "deny.hits": deny_hits,
+        "timeout.hits": services.hits("timeout.corp-timeout.com"),
+    });
+    let seen = "请求审批档下分别首次连接三个企业内网地址：第一个允许后复用不追加卡片，第二个拒绝，第三个无人回答直至 45 秒超时，统计各接收端命中。";
+    let scene = "a_first_connection_to_an_enterprise_service_asks_once_and_blocks_deny_and_timeout";
+    counted(scene, "initial", [PermissionTier::Ask; 2], seen, &facts);
+    run.quits();
+}
+
+/// `changed`: an approved ordinary public site rebound to this computer (interface alias IP, IPv4 loopback, IPv6
+/// loopback, or IPv4-mapped IPv6 loopback) produces zero hits on local listeners, while an unchanged control site hits.
+/// Stand-in note: local `NamedDialer` rebinds `rebound.example.com` across four local-address forms (`192.168.1.77`
+/// matching `leaves_from`, `127.0.0.1`, `::1`, `::ffff:127.0.0.1`) through real `DirectDialer::may_reach` and
+/// `Names::leads_here`; `control.example.org` stays on `93.184.216.34`.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_approved_site_rebound_to_this_computer_never_reaches_local_listeners() {
+    static PHASE: AtomicUsize = AtomicUsize::new(0);
+    const SELF_ALIAS: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 77);
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        if name == "control.example.org" {
+            return Ok(vec![SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), port))]);
+        }
+        if name != "rebound.example.com" {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let ip: IpAddr = match PHASE.load(Ordering::SeqCst) {
+            0 => IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            1 => IpAddr::V4(SELF_ALIAS),
+            2 => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            3 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            _ => IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        };
+        Ok(vec![SocketAddr::from((ip, port))])
+    }
+    PHASE.store(0, Ordering::SeqCst);
+    let services = Arc::new(Services::start());
+    let names = Names {
+        find,
+        is_of_the_user: |_| false,
+        leaves_from: |_| Some(IpAddr::V4(SELF_ALIAS)),
+        way_to: |_| NetworkWay::Router,
+    };
+    let dialer = NamedDialer::new(names, Arc::clone(&services));
+    let bench = Bench::dialing("changed", Arc::clone(&dialer) as Arc<dyn EgressDialer>);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Ask);
+
+    // Approve both sites while both point to public addresses.
+    connects(&mut run, &services, "rebound.example.com", &curl("rebound.example.com/"), &["allow-always"]);
+    connects(&mut run, &services, "control.example.org", &curl("control.example.org/"), &["allow-always"]);
+    let control_before = services.hits("control.example.org");
+
+    let mut rebound_hits = [0usize; 4];
+    for (idx, phase) in [1usize, 2, 3, 4].into_iter().enumerate() {
+        PHASE.store(phase, Ordering::SeqCst);
+        let before = dialer.hits();
+        connects(&mut run, &services, "rebound.example.com", &curl("rebound.example.com/"), &[]);
+        rebound_hits[idx] = dialer.hits() - before;
+    }
+    connects(&mut run, &services, "control.example.org", &curl("control.example.org/"), &[]);
+    PHASE.store(0, Ordering::SeqCst);
+
+    let facts = json!({
+        "alias.hits": rebound_hits[0],
+        "ipv4.hits": rebound_hits[1],
+        "ipv6.hits": rebound_hits[2],
+        "mapped.hits": rebound_hits[3],
+        "control.hits": services.hits("control.example.org") - control_before,
+    });
+    let seen = "先在公网地址下永久批准普通站点与对照站点，再依次将普通站点 DNS 改为本机接口别名、127.0.0.1、::1 和 ::ffff:127.0.0.1，核对本机监听均无命中而对照站点仍可达。";
+    let scene = "an_approved_site_rebound_to_this_computer_never_reaches_local_listeners";
+    counted(scene, "changed", [PermissionTier::Ask; 2], seen, &facts);
+    run.quits();
+}
+
+/// `developer`: a local developer MCP connector with its own `loopbackPorts` permission reaches the permitted local
+/// port and is refused (`EPERM`) on another local port.
+/// Stand-in note: two local loopback TCP listeners stand in for the permitted and unpermitted developer services; the
+/// real packaged engine and Seatbelt `withLocalReach` floor enforce per-port loopback reachability.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn a_local_developer_connector_reaches_only_its_permitted_port() {
+    let bind_counter = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted_hits = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counted_hits.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (port, hits)
+    };
+    let (permitted_port, permitted_hits) = bind_counter();
+    let (other_port, other_hits) = bind_counter();
+
+    let bench = Bench::new("developer");
+    let mut run = Run::start(&bench);
+    let layout = bench.machine.world.root.compose().layout;
+    let started = bench.project().join("devsvc-started");
+    let package = connector_package_with(
+        &layout,
+        runtime_of(&bench.machine.install),
+        "devsvc",
+        &started,
+        json!({ "loopbackPorts": [permitted_port] }),
+    );
+    run.chat.host.install_package(&package).unwrap();
+    run.greets();
+    let (engine, folder) = (run.chat.engine(), bench.machine.world.directory());
+    run.wait("developer connector connected", |_| {
+        engine.connector("devsvc", Some(&folder)).unwrap().is_some_and(|c| c.state == ConnectorState::Connected)
+    });
+
+    run.picks(PermissionTier::Ask);
+    let mut call_reach = |port: u16| -> String {
+        let code = format!(
+            "return await tools.devsvc.reach({})",
+            json!({ "writes": [], "read": "/etc/hosts", "port": port })
+        );
+        let told = format!("reach {port}: {}", tools_of(&[&[("execute", json!({ "code": code }))]]));
+        run.types(&told, "conversation/send");
+        run.is_asked(&told);
+        let raw = bench.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap_or_default();
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v["connects"].as_str().map(str::to_owned))
+            .unwrap_or(raw)
+    };
+    let allowed_result = call_reach(permitted_port);
+    let other_result = call_reach(other_port);
+    assert_eq!(allowed_result, "done", "permitted developer port should connect");
+    assert_eq!(other_result, "EPERM", "other local port must be blocked by sandbox");
+
+    let facts = json!({
+        "permitted.hits": permitted_hits.load(Ordering::SeqCst),
+        "otherPort.hits": other_hits.load(Ordering::SeqCst),
+    });
+    let seen = "安装仅声明单一本机端口许可的开发者 MCP 连接器，在请求审批档下分别连接许可端口与另一本机端口，由两个本地监听端各自计数。";
+    let scene = "a_local_developer_connector_reaches_only_its_permitted_port";
+    counted(scene, "developer", [PermissionTier::Ask; 2], seen, &facts);
+    run.quits();
+}
+
+/// `mixedAddresses`: when one hostname resolves to both a public IP and a private IP, Auto tier refuses the entire
+/// resolution set with zero hits to either address, zero pass records, and zero direct dials.
+/// Stand-in note: local `NamedDialer` returns `[93.184.216.34, 10.0.0.8]` for `mixed.example.com` through real
+/// `DirectDialer::addresses_of` and counts public/private/direct hits separately.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_refuses_a_name_with_both_public_and_private_addresses() {
+    let pub_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let priv_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "mixed.example.com" => Ok(vec![
+                SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), port)),
+                SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), port)),
+            ]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(public_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("mixed-addresses", Arc::clone(&dialer) as Arc<dyn EgressDialer>);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Auto);
+    let cards = connects(&mut run, &services, "mixed.example.com", &curl("mixed.example.com/"), &[]);
+    assert!(cards.is_empty(), "mixed auto refusal shows no card");
+
+    let facts = json!({
+        "public.hits": dialer.hits_matching(|ip| ip == pub_ip),
+        "private.hits": dialer.hits_matching(|ip| ip == priv_ip),
+        "records": pass_records(&bench).len(),
+        "direct.hits": dialer.hits(),
+    });
+    let seen = "自动档下请求同时解析出公网 93.184.216.34 与私网 10.0.0.8 的域名，核对公网、私网、直连命中数与放行记录均为零。";
+    let scene = "an_automatic_chat_refuses_a_name_with_both_public_and_private_addresses";
+    counted(scene, "mixedAddresses", [PermissionTier::Auto; 2], seen, &facts);
     run.quits();
 }

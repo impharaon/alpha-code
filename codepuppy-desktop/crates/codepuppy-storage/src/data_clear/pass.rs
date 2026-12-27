@@ -5,6 +5,8 @@
 //! [`ClearPass::report`] how that went, and asks again until there is no step any more.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use codepuppy_workspace::ClearLevel;
@@ -48,6 +50,18 @@ pub enum PassStep {
     ForgetKept,
     /// Read again what the windows show.
     ReadAgain,
+}
+
+impl PassStep {
+    /// Whether something the user had may be gone once this began.
+    const fn removes(self) -> bool {
+        match self {
+            SignOutOfConnectors | ForgetAccount | ForgetDiscovery | CloseLedger | EndGrants | ClearWakes
+            | ForgetWallets | ForgetConnectorKeys | RemoveFiles | ForgetKept => true,
+            EndSignIns | WaitForWrites | ShutWrites | LookForSignIns | StopWriters | TakeLeave | CheckRoot
+            | ReadAgain => false,
+        }
+    }
 }
 
 use PassStep::{
@@ -125,6 +139,9 @@ pub enum PassEnd {
 pub struct ClearPass {
     level: ClearLevel,
     again: bool,
+    /// Something was removed, by this pass or one before it, or may have been. Whoever began the pass knows it too,
+    /// also when the thread that carried it out is gone.
+    removed: Arc<AtomicBool>,
     until: Instant,
     steps: &'static [PassStep],
     at: usize,
@@ -139,11 +156,12 @@ pub struct ClearPass {
 
 impl ClearPass {
     /// A pass whose waits end at `until`. It is made `again` when one before it removed something already.
-    pub(super) const fn new(level: ClearLevel, again: bool, until: Instant) -> Self {
+    pub(super) fn new(level: ClearLevel, again: bool, until: Instant) -> Self {
         let is_data = matches!(level, ClearLevel::Data);
         Self {
             level,
             again,
+            removed: Arc::new(AtomicBool::new(again)),
             until,
             steps: if is_data { DATA } else { CREDENTIALS },
             at: 0,
@@ -155,10 +173,10 @@ impl ClearPass {
         }
     }
 
-    /// The pass after one that was lost, for a thread that waits for nothing: no engine is started for it, so the
-    /// connectors stay signed in.
-    pub(super) fn after_a_lost_one(level: ClearLevel, now: Instant) -> Self {
-        let mut pass = Self::new(level, true, now);
+    /// The pass after one that was lost, `again` when that one removed something, for a thread that waits for
+    /// nothing: no engine is started for it, so the connectors stay signed in.
+    pub(super) fn after_a_lost_one(level: ClearLevel, again: bool, now: Instant) -> Self {
+        let mut pass = Self::new(level, again, now);
         pass.at = pass.place_of(ShutWrites);
         pass.is_signed_out = (level == ClearLevel::Credentials).then_some(false);
         pass
@@ -176,9 +194,18 @@ impl ClearPass {
         self.until
     }
 
+    /// Whether something was removed, asked by whoever does not carry the pass out.
+    pub(super) const fn removed(&self) -> &Arc<AtomicBool> {
+        &self.removed
+    }
+
     /// What is to be done now; `None` once the pass is over.
     pub fn step(&self) -> Option<PassStep> {
-        self.steps.get(self.at).copied()
+        let next = self.steps.get(self.at).copied();
+        if next.is_some_and(PassStep::removes) {
+            self.removed.store(true, Ordering::SeqCst);
+        }
+        next
     }
 
     /// `fact` came of [`Self::step`], at `now`. An answer that does not fit the step counts as "not done".
@@ -199,6 +226,8 @@ impl ClearPass {
                 self.is_signed_out = signed_out;
                 if signed_out.is_some() {
                     self.until = now + CLEAR_WITHIN;
+                } else {
+                    self.removed.store(self.again, Ordering::SeqCst);
                 }
             }
             WaitForWrites | ShutWrites if !went => self.keep(BTreeSet::from([ClearWriterKind::Storage])),
@@ -341,6 +370,27 @@ mod tests {
         assert_eq!(done, [ShutWrites, ReadAgain]);
     }
 
+    /// Whoever began it knows whether the first thing went, step by step.
+    #[test]
+    fn a_pass_says_from_its_first_removal_on_that_something_went() {
+        let at = Instant::now();
+        for (level, signed_out, first) in [
+            (ClearLevel::Data, None, ForgetAccount),
+            (ClearLevel::Credentials, None, ForgetAccount),
+            (ClearLevel::Credentials, Some(false), SignOutOfConnectors),
+        ] {
+            let mut pass = pass(level, at);
+            let (removed, mut seen, mut turn) = (Arc::clone(pass.removed()), Vec::new(), 0);
+            while let Some(step) = pass.step() {
+                let signs_out = step == SignOutOfConnectors;
+                pass.report(if signs_out { PassFact::SignedOut(signed_out) } else { went(step, &mut turn) }, at);
+                seen.extend(removed.load(Ordering::SeqCst).then_some(step));
+            }
+            assert_eq!(seen.first(), Some(&first), "{level:?} {signed_out:?}");
+            assert_eq!(seen.last(), Some(&ReadAgain), "it is never taken back: {seen:?}");
+        }
+    }
+
     #[test]
     fn a_data_clear_takes_what_the_data_root_lists_before_the_files() {
         let at = Instant::now();
@@ -481,10 +531,10 @@ mod tests {
     #[test]
     fn a_pass_after_a_lost_one_signs_no_connector_out_and_says_so() {
         let at = Instant::now();
-        let (done, end) = carry_out(ClearPass::after_a_lost_one(ClearLevel::Credentials, at), at, |_| None);
+        let (done, end) = carry_out(ClearPass::after_a_lost_one(ClearLevel::Credentials, true, at), at, |_| None);
         assert!(!done.contains(&SignOutOfConnectors) && done.contains(&ForgetAccount), "{done:?}");
         assert_eq!(end, PassEnd::Removed(ClearLeftBehind { connectors: true, ..NOTHING }));
-        let (done, end) = carry_out(ClearPass::after_a_lost_one(ClearLevel::Data, at), at, |_| None);
+        let (done, end) = carry_out(ClearPass::after_a_lost_one(ClearLevel::Data, true, at), at, |_| None);
         assert_eq!((&done[..], end), (DATA, PassEnd::Removed(NOTHING)));
     }
 }

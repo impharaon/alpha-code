@@ -2,6 +2,7 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::ports::MonotonicInstant;
 
 use super::*;
+use crate::data_wipe::WipeReport;
 
 const PRESSED_IN: WindowId = WindowId::new(1);
 const LOST: &str = "the worker ended first";
@@ -182,6 +183,57 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::DeliverOutcome { .. }]));
     assert_eq!(clearing.take_told(&effects), Some(ClearFailure::ForeignRoot));
     clearing.press();
+}
+
+/// Carries the pass of `step` out as a thread would, where `other` answers what does not go as it should. Returns
+/// what it reports.
+fn carried_out<R>(mut step: WipeStep<R>, mut other: impl FnMut(PassStep) -> Option<PassFact>) -> Ended {
+    let mut shown = None;
+    while let Some(next) = step.pass.step() {
+        shown = shown.or((next == PassStep::ReadAgain).then_some(READ));
+        let went = match next {
+            PassStep::EndSignIns | PassStep::LookForSignIns => PassFact::SignIns(1),
+            PassStep::SignOutOfConnectors => PassFact::SignedOut(Some(true)),
+            PassStep::StopWriters => PassFact::Writing(BTreeSet::new()),
+            PassStep::RemoveFiles => PassFact::Removed(Ok(WipeReport::default())),
+            _ => PassFact::Went(true),
+        };
+        step.pass.report(other(next).unwrap_or(went), step.pass.until());
+    }
+    StepEnded::Passed { end: step.pass.end(), shown }
+}
+
+/// The thread that empties the data root is lost after some steps, and something may still write as the clear goes on
+/// without it.
+#[test]
+fn the_windows_go_back_to_what_they_held_unless_something_went_before_the_loss() {
+    for (last, comes_back) in [(PassStep::CheckRoot, true), (PassStep::ForgetAccount, false)] {
+        let mut clearing = Clearing::new();
+        let ticket = clearing.press();
+        let effects = clearing.settle(ticket, quiesced([]));
+        let [ClearEffect::Leave { again: false }, ClearEffect::Wipe(step)] = &effects[..] else {
+            panic!("the windows leave first")
+        };
+        let mut pass = step.pass.clone();
+        while let Some(step) = pass.step() {
+            let stops = step == PassStep::StopWriters;
+            pass.report(if stops { PassFact::Writing(BTreeSet::new()) } else { PassFact::Went(true) }, pass.until());
+            if step == last {
+                break;
+            }
+        }
+        let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(LOST)));
+        let Some(ClearEffect::WipeHere(step)) = effects.pop() else { panic!("the clear goes on") };
+        let writing = PassFact::Writing(BTreeSet::from([ClearWriterKind::Storage]));
+        let ended = carried_out(step, |step| (step == PassStep::StopWriters).then(|| writing.clone()));
+        let effects = clearing.settle(ticket, ended);
+        let returns = matches!(&effects[..], [ClearEffect::Return, ClearEffect::DeliverOutcome { .. }]);
+        assert_eq!(returns, comes_back, "lost after {last:?}");
+        if comes_back {
+            assert_eq!(clearing.take_told(&effects), Some(ClearFailure::Other(LOST)));
+        }
+        clearing.press();
+    }
 }
 
 #[test]

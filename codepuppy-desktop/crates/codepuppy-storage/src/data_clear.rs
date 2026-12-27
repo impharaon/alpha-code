@@ -10,6 +10,7 @@
 mod pass;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -362,8 +363,8 @@ struct ActiveClear<R, Err> {
     until: Instant,
     running: Arc<R>,
     held: HeldWipe,
-    /// A pass removed something already, or may have.
-    is_emptied: bool,
+    /// A pass removed something already, or may have: the last one itself says so.
+    removed: Arc<AtomicBool>,
     /// Nothing else happens while a pass runs: it is done on the thread that draws.
     is_here: bool,
     wiped_at: Option<u64>,
@@ -380,7 +381,7 @@ impl<R, Err> ActiveClear<R, Err> {
             until,
             running,
             held: HeldWipe::default(),
-            is_emptied: false,
+            removed: Arc::default(),
             is_here: false,
             wiped_at: None,
             stayed: ClearLeftBehind::default(),
@@ -398,7 +399,12 @@ impl<R, Err> ActiveClear<R, Err> {
         }
     }
 
-    fn wipe(&self, pass: ClearPass, pause: Duration) -> WipeStep<R> {
+    fn has_removed(&self) -> bool {
+        self.removed.load(Ordering::SeqCst)
+    }
+
+    fn wipe(&mut self, pass: ClearPass, pause: Duration) -> WipeStep<R> {
+        self.removed = Arc::clone(pass.removed());
         let (running, held) = (Arc::clone(&self.running), Arc::clone(&self.held));
         WipeStep { ticket: self.ticket, pass, pause, running, held }
     }
@@ -636,7 +642,7 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         if writers.is_empty() { self.phase_failure() } else { ClearFailure::NotStopped(writers) }
     }
 
-    /// Part of it may be gone when a pass was lost, so what is left goes at once; the loss is told in any case.
+    /// What is left goes at once, whether part of it is gone already or none; the loss is told in any case.
     fn lost(
         &mut self,
         mut active: ActiveClear<R, Err>,
@@ -653,8 +659,8 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         };
         active.lost = Some(error.map_or_else(|| self.phase_failure(), ClearFailure::Other));
         active.held = Arc::new(Mutex::new(Some(leave)));
-        (active.is_emptied, active.is_here) = (true, true);
-        let pass = ClearPass::after_a_lost_one(active.level, at);
+        active.is_here = true;
+        let pass = ClearPass::after_a_lost_one(active.level, active.has_removed(), at);
         effects.push(ClearEffect::WipeHere(active.wipe(pass, Duration::ZERO)));
         self.active = Some(active);
     }
@@ -673,13 +679,14 @@ impl<R, D, Err> DataClearState<R, D, Err> {
                 effects.push(ClearEffect::Return);
                 self.tell(active.ticket, ClearFailure::ForeignRoot, effects);
             }
-            PassEnd::Kept(writers) if !active.is_emptied => {
+            PassEnd::Kept(writers) if !active.has_removed() => {
                 if let Some(leave) = take_held(&active.held) {
                     self.coordinator.stopped(leave, held_up_by(&writers)).ok();
                 }
                 self.sync_gate_end();
                 effects.push(ClearEffect::Return);
-                self.tell(active.ticket, self.not_stopped(writers), effects);
+                let failure = active.lost.unwrap_or_else(|| self.not_stopped(writers));
+                self.tell(active.ticket, failure, effects);
             }
             PassEnd::Kept(_) => {
                 active.stayed.data = true;
@@ -692,7 +699,7 @@ impl<R, D, Err> DataClearState<R, D, Err> {
                         || (around.host_unstopped.is_empty()
                             && !around.terminals
                             && active.wiped_at == Some(around.submitted));
-                    active.is_emptied = true;
+                    active.removed.store(true, Ordering::SeqCst);
                     if !is_alone && around.at < active.until {
                         effects.push(ClearEffect::Leave { again: true });
                         let pass = ClearPass::new(active.level, true, active.until);

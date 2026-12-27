@@ -1483,12 +1483,23 @@ mod tests {
     #[test]
     fn what_was_done_before_a_clear_lost_its_worker_does_not_come_back_with_its_receipt() {
         for (lane, stays) in [(LaneName::Files, false), (LaneName::Automation, true)] {
-            loses_its_worker_beside(lane, stays);
+            loses_its_worker_beside("clear-late", lane, stays);
         }
     }
 
-    fn loses_its_worker_beside(lane: LaneName, stays: bool) {
-        let root = Root::new("clear-late");
+    /// Nothing had gone when the worker did, so the windows have what they held, typed text and all; what is really
+    /// gone is not shown again.
+    #[test]
+    fn what_was_typed_comes_back_when_a_clear_lost_its_worker_before_anything_went() {
+        assert_eq!(loses_its_worker_beside("clear-late-typed", LaneName::Automation, true), TYPED);
+        assert_eq!(loses_its_worker_beside("clear-late-typed", LaneName::Files, false), "");
+    }
+
+    const TYPED: &str = "/project/plugin.zip";
+
+    /// Returns what a window has of [`TYPED`], which it did not save, once the clear is over.
+    fn loses_its_worker_beside(name: &str, lane: LaneName, stays: bool) -> String {
+        let root = Root::new(name);
         let ((mut tell, told), (hear, heard), (begin, begun)) = (channel(), channel::<()>(), channel());
         let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
         let (host, _) = clearing_host(&root, &terminals, &Idle::default());
@@ -1504,6 +1515,7 @@ mod tests {
                 host.poll_background();
             }
         };
+        host.core.borrow_mut().type_import(window, String::from(TYPED));
         host.clear_as_asked(window, ClearLevel::Data).unwrap();
         // The clear may look at the terminals more than once before it wipes, and does as it begins to.
         for looks in 1.. {
@@ -1532,6 +1544,7 @@ mod tests {
         drop(hear);
         host.flush_background();
         assert_eq!((tasks(), host.pending_background_jobs()), (left, 0), "it ended, and brought nothing back");
+        host.core.borrow().windows.get(&window).unwrap().parts.extensions().import_input().to_owned()
     }
 
     fn hourly(anchor: UtcTimestamp) -> AutomationTask {

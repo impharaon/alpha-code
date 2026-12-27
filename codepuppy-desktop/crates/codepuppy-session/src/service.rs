@@ -39,7 +39,7 @@ use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
-use crate::prompt::{PromptInput, PromptOrigin, prepare_submission, same_revision};
+use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
@@ -100,6 +100,17 @@ pub struct PreparedPrompt {
 }
 
 impl PreparedPrompt {
+    /// `read` says what is in its files where a message it repeats may have arrived: what is the same is not sent again.
+    /// Returns that ([`PromptReceipt::files`]).
+    pub fn compares_files(
+        &mut self,
+        read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
+    ) -> BTreeMap<String, FileVersion> {
+        let files = if self.unclear.is_empty() { BTreeMap::new() } else { read(&self.confirmed.revisions) };
+        self.confirmed.files_read(&files);
+        files
+    }
+
     /// The draft it was made from.
     pub const fn key(&self) -> &DraftKey {
         &self.key
@@ -199,6 +210,8 @@ pub struct PromptReceipt {
     pub held_back: Option<HeldBack>,
     /// Read-only probe found an earlier attempt of this id already admitted, so nothing was sent again.
     pub found_before_send: bool,
+    /// What was in its files, where that was read before it went out.
+    pub files: BTreeMap<String, FileVersion>,
 }
 
 impl From<PromptAdmission> for PromptReceipt {
@@ -211,6 +224,7 @@ impl From<PromptAdmission> for PromptReceipt {
             called: None,
             held_back: None,
             found_before_send: false,
+            files: BTreeMap::new(),
         }
     }
 }
@@ -862,7 +876,6 @@ impl SessionService {
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,
-                files_at_press: BTreeMap::new(),
                 is_replaced: false,
                 has_begun: false,
                 beside: BTreeSet::new(),
@@ -1747,29 +1760,29 @@ impl SessionService {
                 draft.attachments.push(attachment);
             }
         });
-        self.content_known(&key, &url, content);
+        self.content_known(&key, &url, content.map(FileVersion::from));
     }
 
     /// The file `url` was read for the composer `asked`: whoever has it from there is told.
-    fn attachment_read(&mut self, asked: &DraftKey, url: &str, content: Option<Sha256Digest>) {
+    fn attachment_read(&mut self, asked: &DraftKey, url: &str, content: Option<FileVersion>) {
         for key in self.snapshot.media.reading_drafts(asked, url) {
             self.snapshot.media.set_reading(&key, url, false);
             self.content_known(&key, url, content);
         }
     }
 
-    /// Records the content digest of an attached file, and starts or joins the transcript of an audio or video file.
-    fn content_known(&mut self, key: &DraftKey, url: &str, content: Option<Sha256Digest>) {
-        let Some(digest) = content else { return };
+    /// Records what an attached file is, and starts or joins the transcript of an audio or video file.
+    fn content_known(&mut self, key: &DraftKey, url: &str, content: Option<FileVersion>) {
+        let Some(version) = content else { return };
         let media = {
             let Some(draft) = self.snapshot.drafts.get_mut(key) else { return };
             let Some(held) = draft.attachments.iter().find(|held| held.url == url) else { return };
             let media = classify_attachment(held.filename.as_deref().unwrap_or(&held.url), &held.mime).media();
-            draft.revisions.insert(url.to_owned(), digest);
+            draft.revisions.insert(url.to_owned(), version);
             media
         };
         self.keep_draft(key);
-        if let Some(kind) = media {
+        if let Some((kind, digest)) = media.zip(version.read) {
             let effects = self.snapshot.media.attach(key, url, kind, digest);
             self.effects.extend(effects.into_iter().map(SessionEffect::Prefetch));
         }
@@ -1862,8 +1875,10 @@ impl SessionService {
                 };
                 parts.next().filter(is_transcript).cloned()
             };
+            // One that may be another one by now keeps it: only who reads the file knows.
             let had = |sent: &&&SubmissionRecord| {
-                same_revision(sent.confirmed.revisions.get(&file.url), draft.revisions.get(&file.url))
+                let [was, now] = [&sent.confirmed, draft].map(|draft| draft.revisions.get(&file.url));
+                was.is_none_or(|was| now.is_some_and(|now| was.may_be_still(*now)))
             };
             before.iter().filter(had).find_map(of)
         };

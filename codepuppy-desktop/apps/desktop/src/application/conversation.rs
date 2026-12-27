@@ -12,7 +12,7 @@ use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
-    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal,
+    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, FileVersion,
     MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
@@ -488,7 +488,7 @@ impl Own<'_, ConversationScope> {
     fn attachment_read(
         &mut self,
         file: &ReadingFile,
-        read: Result<Option<Sha256Digest>, FileRefusal>,
+        read: Result<Option<FileVersion>, FileRefusal>,
         effects: &mut Effects,
     ) {
         match read {
@@ -993,7 +993,10 @@ impl HostCore {
 
         let (asked, unread, check) = (reading.clone(), reading.clone(), self.file_check());
         let read = move || -> Settle<ConversationScope> {
+            // As it was before it was read: one that is written meanwhile is another one at the press.
+            let told = codepuppy_engine::version_now(&asked.url, None).and_then(|now| now.told);
             let read = read_attachment(&check, &path, media);
+            let read = read.map(|read| read.map(|read| FileVersion { told, read: Some(read), before: None }));
             Box::new(move |own, _, effects| {
                 own.attachment_read(&asked, read, effects);
                 None

@@ -126,7 +126,7 @@ impl Fixture {
         draft.text == MSG_TEXT
             && draft.attachments.len() == 1
             && draft.attachments[0] == self.pdf
-            && draft.revisions.get(PDF_URL) == Some(&self.pdf_digest)
+            && draft.revisions.get(PDF_URL) == Some(&self.pdf_digest.into())
             && draft.model.as_ref() == Some(&self.model)
             && draft.variant.as_ref() == Some(&self.variant)
             && svc.snapshot().comments_of(key).len() == 1

@@ -663,7 +663,7 @@ fn a_file_that_changes_while_its_message_waits_does_not_go_out_for_the_one_that_
     press_send(&run.host, run.window, "read this");
     let is_noted = |host: &DesktopHost| {
         let snapshot = host.session_snapshot();
-        snapshot.outgoing.values().any(|sent| !sent.files_at_press.is_empty())
+        snapshot.outgoing.values().any(|sent| !sent.confirmed.revisions.is_empty())
     };
     poll_until(&run.host, "the file as it is sent", |host| gate.entered() == 1 && is_noted(host));
     write("something else");
@@ -679,6 +679,98 @@ fn a_file_that_changes_while_its_message_waits_does_not_go_out_for_the_one_that_
     poll_until(&run.host, "the message with its file", |_| outside.engine.prompts.submitted().len() == 1);
     run.host.flush_background();
     assert_eq!((outside.engine.prompts.submitted().len(), run.draft().as_str()), (1, ""));
+    run.ends();
+}
+
+/// Pressed again a message takes its files as they are by then, whatever became of the attempt before: one that was
+/// edited is not the one an engine may have, and the copy made of it then is none of it. The same files are the same
+/// message, also when the system says something else of them, and so is a document nobody has any more.
+#[test]
+fn a_message_that_is_pressed_again_takes_its_files_as_they_are_by_then() {
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Now {
+        Edited,
+        Touched,
+        Untouched,
+        Gone,
+    }
+    let root = TempRoot::new("send-again-edited", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    let prompts = &outside.engine.prompts;
+    let refused = PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::Conflict) };
+    let lost = ambiguous(AmbiguousCause::Timeout);
+    let files_of = |sent: &codepuppy_contracts::session::PromptSubmissionSnapshot| -> Vec<String> {
+        let names = sent.parts.iter().filter_map(|part| match part {
+            PromptPartSnapshotV1::File { filename, .. } => filename.clone(),
+            _ => None,
+        });
+        names.collect()
+    };
+    let mut row = 0;
+    for kind in ["txt", "png", "pdf"] {
+        for (became, probe) in [
+            (&lost, ReconcileOutcome::Accepted),
+            (&lost, ReconcileOutcome::Absent),
+            (&refused, ReconcileOutcome::Absent),
+        ] {
+            for now in [Now::Edited, Now::Touched, Now::Untouched, Now::Gone] {
+                if now == Now::Gone && kind != "pdf" {
+                    continue;
+                }
+                row += 1;
+                let (name, words) = (format!("file{row}.{kind}"), format!("read this {row}"));
+                let case = format!("{name}, {became:?}, then {probe:?}, {now:?}");
+                run.attach(&root.path, &name);
+                let path = root.path.join(&name);
+                prompts.probes.lock().unwrap().clear();
+                prompts.admissions.lock().unwrap().push_back(became.clone());
+                let before = prompts.submitted().len();
+                press_send(&run.host, run.window, &words);
+                poll_until(&run.host, &format!("{case}: it is a draft again"), |host| {
+                    prompts.submitted().len() == before + 1
+                        && run.draft() == words
+                        && host.pending_background_jobs() == 0
+                });
+                match now {
+                    Now::Edited => std::fs::write(&path, "the second version").unwrap(),
+                    Now::Touched => std::fs::write(&path, &name).unwrap(),
+                    Now::Untouched => {}
+                    Now::Gone => std::fs::remove_file(&path).unwrap(),
+                }
+                prompts.probes.lock().unwrap().push_back(probe);
+                run.converse(ConversationAction::Send);
+                poll_until(&run.host, &format!("{case}: it is sent"), |host| {
+                    run.draft().is_empty() && host.pending_background_jobs() == 0
+                });
+                let sent = prompts.submitted().split_off(before);
+                let again: Vec<_> = sent[1..].iter().map(|sent| (sent.text.as_str(), files_of(sent))).collect();
+                let expected = match (probe, now) {
+                    (ReconcileOutcome::Accepted, Now::Edited) => vec![("", vec![name.clone()])],
+                    (ReconcileOutcome::Accepted, _) => vec![],
+                    _ => vec![(words.as_str(), vec![name.clone()])],
+                };
+                assert_eq!(again, expected, "{case}");
+                let is_new = |last: &codepuppy_contracts::session::PromptSubmissionSnapshot| {
+                    last.message_id != sent[0].message_id
+                };
+                if let Some(last) = sent[1..].last().filter(|_| now != Now::Touched) {
+                    assert_eq!(is_new(last), now == Now::Edited, "{case}");
+                }
+                if let Some(last) = sent[1..].last().filter(|_| kind == "pdf") {
+                    let copies = Path::new(last.directory.as_str()).join(".codepuppy/attachments");
+                    let newest = std::fs::read_dir(copies).unwrap().map(|copy| copy.unwrap().path().join(&name));
+                    let has: Vec<_> = newest.filter_map(|copy| std::fs::read_to_string(copy).ok()).collect();
+                    let version = if now == Now::Edited { "the second version" } else { name.as_str() };
+                    assert!(has.contains(&version.to_owned()), "{case}: {has:?}");
+                }
+            }
+        }
+    }
     run.ends();
 }
 

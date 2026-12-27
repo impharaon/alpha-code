@@ -1,11 +1,13 @@
 //! #233 audio/video transcript prefetch: started on attach, deduplicated by content, bound into the
 //! first prompt that carries the file, cancelled when removed before any send.
 
-use codepuppy_contracts::entities::{CloudJobId, MessageId, WorkspaceId};
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{CloudJobId, EngineGeneration, MessageId, WorkspaceId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
-use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptPartSnapshotV1};
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1};
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
 use crate::composer::{Mention, Mentioned, Picked, Then};
@@ -13,8 +15,11 @@ use crate::media_prefetch::{
     AttachmentClass, MediaKind, PrefetchEffect, PrefetchKey, TranscriptPrefetchState, classify_attachment,
 };
 use crate::prompt::PromptOrigin;
-use crate::service::{SessionService, SubmitOutcome};
-use crate::{AttachmentRef, Command, DraftKey, ReconcileOutcome, SessionEffect, UnsentTexts};
+use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
+use crate::{
+    AttachmentRef, Command, DraftKey, FileVersion, OutgoingStep, ReconcileOutcome, SessionEffect, UnsentTexts,
+    send_what_did_not_arrive,
+};
 
 fn video() -> AttachmentRef {
     AttachmentRef {
@@ -209,7 +214,10 @@ fn start(byte: u8, attachment: &AttachmentRef, kind: MediaKind) -> SessionEffect
 fn a_file_is_on_the_draft_while_it_is_read_and_its_digest_starts_the_transcript_where_the_draft_is_by_then() {
     let mut sessions = SessionService::new();
     let slot = key(1, None);
-    let read = |content| Command::AttachmentRead { key: key(1, None), url: video().url, content };
+    let read = |content: Option<Sha256Digest>| {
+        let content = content.map(FileVersion::from);
+        Command::AttachmentRead { key: key(1, None), url: video().url, content }
+    };
     sessions.apply(Command::AttachUnread { key: slot.clone(), attachment: video() }).unwrap();
     assert_eq!(sessions.snapshot().drafts[&slot].attachments, [video()], "it is attached before it was read");
     assert!(sessions.snapshot().media.is_reading(&slot, &video().url));
@@ -523,8 +531,121 @@ fn a_file_is_read_for_the_message_that_came_back_in_another_window() {
     has.is_refused(&said);
     has.shows(&second);
     assert_eq!(has.sessions.snapshot().drafts[&second].text, "said");
-    let read = Command::AttachmentRead { key: first.clone(), url: audio().url, content: Some(digest(0x03)) };
+    let read = Command::AttachmentRead { key: first.clone(), url: audio().url, content: Some(digest(0x03).into()) };
     has.sessions.apply(read).unwrap();
     let is_reading = [&first, &second].map(|key| has.sessions.snapshot().media.is_reading(key, &audio().url));
     assert_eq!((is_reading, has.holds(&first), has.holds(&second)), ([false; 2], vec![0x03], vec![0x03]));
+}
+
+/// What the system says of a file as it was told the `told`. time, where `was` is what is known of it: what the engine
+/// crate makes of that.
+fn told(told: u8) -> impl Fn(&str, Option<FileVersion>) -> Option<FileVersion> {
+    move |_, was| {
+        let now = Some(digest(told));
+        let is_as_told = was.filter(|was| was.told == now);
+        let before = was.and_then(|was| was.read.or(was.before));
+        is_as_told.or(Some(FileVersion { told: now, read: None, before }))
+    }
+}
+
+/// A message that came back is pressed again as the system says something else of its clip. Nobody knows then whether that
+/// is another one by now: it goes out as another message, with the transcript somebody paid for. So it does in the next
+/// run, and one that is known to be another has none of it.
+#[test]
+fn a_clip_that_may_be_another_one_goes_out_with_its_transcript() {
+    let chat = key(1, Some("ses_1"));
+    for (says, is_read, is_it, with) in
+        [(0x21, false, true, vec![0x03]), (0x22, false, false, vec![0x03]), (0x22, true, false, vec![])]
+    {
+        let mut has = Windows::new();
+        has.writes_with(&chat, "said", (audio(), 0x03));
+        has.sessions.look_at_files(&chat, &told(0x21));
+        let (said, _) = has.sends(&chat);
+        has.sessions.note_files_read(&said, &version_of(0x21, 0x03));
+        has.is_refused(&said);
+        let texts = UnsentTexts::decode(&has.sessions.snapshot().unsent.encode());
+        has.sessions = SessionService::new();
+        has.sessions.apply(Command::UnsentRead { texts }).unwrap();
+        has.shows(&chat);
+        assert_eq!(has.sessions.snapshot().drafts[&chat].text, "said");
+        let read = |_: &str, _| version_of(0x22, 0x05).into_values().next();
+        let is_told = told(says);
+        has.sessions.look_at_files(&chat, if is_read { &read } else { &is_told });
+        let (again, heard) = has.sends(&chat);
+        assert_eq!((again == said, heard), (is_it, with), "{says:x}, read: {is_read}");
+    }
+}
+
+/// The clip as it was told the `told`. time, with `read` in it.
+fn version_of(told: u8, read: u8) -> BTreeMap<String, FileVersion> {
+    let version = FileVersion { told: Some(digest(told)), read: Some(digest(read)), before: None };
+    BTreeMap::from([(audio().url, version)])
+}
+
+/// A file nobody read yet is the same as long as the system says the same of it: so is its message.
+#[test]
+fn a_message_with_a_file_that_was_never_read_is_the_same_again() {
+    let chat = key(1, Some("ses_1"));
+    let mut has = Windows::new();
+    has.writes(&chat, "said");
+    has.sessions.apply(Command::AttachUnread { key: chat.clone(), attachment: audio() }).unwrap();
+    let mut ids = Vec::new();
+    for says in [0x21, 0x21, 0x22] {
+        has.sessions.look_at_files(&chat, &told(says));
+        ids.push(has.sends(&chat).0);
+        has.is_refused(ids.last().unwrap());
+    }
+    assert_eq!((ids[0] == ids[1], ids[1] == ids[2]), (true, false));
+}
+
+/// One draft that came back is in two windows as it is pressed again with an edited file: it is one draft still, and gone
+/// from both.
+#[test]
+fn a_look_at_the_files_makes_no_two_drafts_of_one() {
+    let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let mut has = Windows::new();
+    has.writes_with(&first, "said", (audio(), 0x03));
+    has.sessions.look_at_files(&first, &told(0x21));
+    let (said, _) = has.sends(&first);
+    has.is_refused(&said);
+    has.shows(&second);
+    assert_eq!(has.sessions.snapshot().drafts.len(), 2);
+    has.sessions.look_at_files(&second, &told(0x22));
+    let (choice, how) = ((None, None, true), PromptDelivery::Queue);
+    let again = has.sessions.prepare_outgoing_submission(&second, choice, dir(), how, &has.ids, &[]).unwrap();
+    assert_ne!(again, said);
+    let texts = [&first, &second].map(|key| has.sessions.snapshot().drafts.get(key).map(|draft| draft.text.clone()));
+    assert_eq!(texts, [None, None]);
+}
+
+/// Of a message pressed again with a file nobody knows to be the same the engine has the attempt before: once the file was
+/// read there is nothing left of it when it is, else the file as it is now.
+#[test]
+fn what_was_in_a_file_says_what_is_left_of_a_message_whose_attempt_before_arrived() {
+    let (chat, on) = (key(1, Some("ses_1")), EngineGeneration::new(1));
+    for (read, left) in [(0x03, None), (0x05, Some((String::new(), 1)))] {
+        let mut has = Windows::new();
+        has.writes_with(&chat, "said", (audio(), 0x03));
+        has.sessions.look_at_files(&chat, &told(0x21));
+        let (said, _) = has.sends(&chat);
+        has.sessions.note_files_read(&said, &version_of(0x21, 0x03));
+        has.sessions.settle_prompt_submission(&said, ambiguous(AmbiguousCause::Timeout).into()).unwrap();
+        has.sessions.look_at_files(&chat, &told(0x22));
+        let sent = has.sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &has.ids).unwrap();
+        let again = sent.submission().message_id.clone();
+        has.sessions.begin_outgoing_step(&OutgoingStep::Send { id: again.clone(), engine: on });
+        let mut prepared = has.sessions.snapshot().prepared(&again).unwrap();
+        let files = prepared.compares_files(|_| version_of(0x22, read));
+        let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Accepted);
+        let went = std::cell::RefCell::new(None);
+        let receipt = send_what_did_not_arrive(&engine, &prepared, |left, _| {
+            let is_file = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { .. });
+            *went.borrow_mut() = Some((left.text.clone(), left.parts.iter().filter(is_file).count()));
+            PromptAdmission::Admitted.into()
+        });
+        assert_eq!(went.into_inner(), left, "{read:x}");
+        has.sessions.end_outgoing_send(&again, Some(on), PromptReceipt { files, ..receipt }, true);
+        let is_there = has.sessions.snapshot().outgoing.contains_key(&again);
+        assert_eq!((is_there, has.sessions.snapshot().drafts.len()), (left.is_some(), 0), "{read:x}");
+    }
 }

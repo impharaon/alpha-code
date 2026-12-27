@@ -57,7 +57,7 @@ pub use outgoing::{
     OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, UnknownFence, backoff_ms, plan_outgoing_steps,
 };
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
-pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
+pub use prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
     FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_outgoing,
@@ -109,9 +109,10 @@ pub struct Draft {
     /// so what the user takes out and brings back goes along again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<composer::Mention>,
-    /// Content revisions of attachments in this draft, by attachment URL.
+    /// What its files are, by their addresses: of a draft as they were attached or as it was sent last, of a message as
+    /// they were at the press. One of which nothing is known goes out as it is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) revisions: BTreeMap<String, Sha256Digest>,
+    pub revisions: BTreeMap<String, FileVersion>,
     /// The message it is, which came back and which the user changed nothing of since: pressed again it is that one and
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,17 +138,26 @@ impl Draft {
         text: &str,
         mut attachments: Vec<AttachmentRef>,
         mentions: Vec<composer::Mention>,
-        revisions: BTreeMap<String, Sha256Digest>,
+        revisions: BTreeMap<String, FileVersion>,
     ) {
         (self.text, self.made_of) = (on_its_way::joined(text, &self.text), None);
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
         mentions.into_iter().for_each(|mention| self.mention(mention));
-        for (url, digest) in revisions {
-            self.revisions.entry(url).or_insert(digest);
+        for (url, version) in revisions {
+            self.revisions.entry(url).or_insert(version);
         }
         self.prune_revisions();
+    }
+
+    /// What was in its files is known now, as far as those are the ones it has.
+    fn files_read(&mut self, files: &BTreeMap<String, FileVersion>) {
+        for (url, known) in &mut self.revisions {
+            if let Some(read) = files.get(url).filter(|read| read.told == known.told) {
+                *known = *read;
+            }
+        }
     }
 
     /// Drops content revisions of attachments no longer in the draft.
@@ -875,7 +885,7 @@ pub enum Command {
     AttachmentRead {
         key: DraftKey,
         url: String,
-        content: Option<Sha256Digest>,
+        content: Option<FileVersion>,
     },
     /// Removes a file from a draft; a prefetch nothing holds any more is cancelled.
     RemoveDraftAttachment {

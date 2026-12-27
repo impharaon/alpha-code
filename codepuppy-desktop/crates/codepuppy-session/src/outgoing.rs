@@ -14,7 +14,6 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{EngineModelRef, PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
-use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
@@ -24,7 +23,7 @@ use crate::comments::Claim;
 use crate::composer::{ENGINE_AGENT, SentCommand};
 use crate::dock::InboxEvent;
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
-use crate::prompt::{PromptOrigin, agent_of_tier};
+use crate::prompt::{FileVersion, PromptOrigin, agent_of_tier, same_revision};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
 use crate::{
     Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, LastPress, Press, SessionEffect,
@@ -403,8 +402,6 @@ pub struct OutgoingRecord {
     pub(crate) active_step: Option<ActiveStep>,
     pub(crate) failures: u32,
     pub(crate) retry_at_ms: Option<RetryWait>,
-    /// What its files were at the press, by their addresses. One of which nothing is known goes out as it is.
-    pub files_at_press: BTreeMap<String, Sha256Digest>,
     /// An engine has another message that says the same: out of its own engine it comes back into no draft.
     pub(crate) is_replaced: bool,
     /// The engine began what it calls ([`SessionService::call_begins`]).
@@ -437,7 +434,6 @@ impl OutgoingRecord {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
-            files_at_press: BTreeMap::new(),
             is_replaced: false,
             has_begun: false,
             beside: BTreeSet::new(),
@@ -965,19 +961,37 @@ impl SessionService {
         }
     }
 
-    /// Records what the files of `id` were as it was sent, where `known` is what is known of them so far: what another
-    /// press of it found is none of this one.
-    pub fn note_files_at_press(
-        &mut self,
-        id: &MessageId,
-        known: &BTreeMap<String, Sha256Digest>,
-        files: BTreeMap<String, Sha256Digest>,
-    ) {
-        let is_of_press = |rec: &&mut OutgoingRecord| !files.is_empty() && rec.files_at_press == *known;
-        if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(is_of_press) {
-            (rec.files_at_press, rec.disk_dirty) = (files, true);
-            self.snapshot.sync_outgoing_to_unsent();
+    /// The files of the draft of `key` are what `now` says of each, given what was known of it: that is how they go out.
+    /// One that is not known to be the same makes the draft another message than the one that came back into it.
+    pub fn look_at_files(&mut self, key: &DraftKey, now: &dyn Fn(&str, Option<FileVersion>) -> Option<FileVersion>) {
+        let back = self.back_in(key);
+        let Some(draft) = self.snapshot.drafts.get_mut(key) else { return };
+        let known = std::mem::take(&mut draft.revisions);
+        for url in draft.attachments.iter().map(|file| &file.url) {
+            let version = now(url, known.get(url).copied());
+            if !same_revision(known.get(url), version.as_ref()) {
+                draft.made_of = None;
+            }
+            version.map(|version| draft.revisions.insert(url.clone(), version));
         }
+        self.snapshot.keep_unsent_with_back(key, &back, &mut self.typed);
+    }
+
+    /// What was in the files of `id` as it was sent, where that was read since. What is known of a file as it was at another
+    /// press says nothing of this one.
+    pub fn note_files_read(&mut self, id: &MessageId, files: &BTreeMap<String, FileVersion>) {
+        if files.is_empty() {
+            return;
+        }
+        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
+        let of_record = outgoing.get_mut(id).map(|rec| {
+            rec.disk_dirty = true;
+            &mut rec.confirmed
+        });
+        for draft in of_record.into_iter().chain(submissions.get_mut(id).map(|sent| &mut sent.confirmed)) {
+            draft.files_read(files);
+        }
+        self.snapshot.sync_outgoing_to_unsent();
     }
 
     /// Records whether the model of `id` was already resolved at press time.
@@ -1904,6 +1918,7 @@ impl SessionService {
         if !self.outgoing_awaits_send_from(id, sent_engine) {
             return EndedOutgoingSend::default();
         }
+        self.note_files_read(id, &receipt.files);
         let is_there = |rec: &&mut OutgoingRecord| matches!(rec.place, OutgoingPlace::There { .. });
         if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(is_there) {
             // The engine said so before.

@@ -88,13 +88,10 @@ impl ExtensionsHost {
         let at = self.last_seen;
         if is_supervisor_tripped {
             self.db(at)?.clear_host_code_quarantine_tx(key, at)?;
-            self.settle(at)?;
+            // It is so from here on, whether the engines can be told now or with the next change.
             self.supervisor.reenable(key)?;
-        } else {
-            self.go_by_committed(at)?;
         }
-        self.note_turned();
-        Ok(())
+        self.go_by_committed(at)
     }
 
     /// Admits one load of a package's host code, or says why not, and records the attempt so a crash

@@ -2,7 +2,6 @@
 //! platform catalog.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use codepuppy_account::{ByokKeyStatus, PlatformPurposeScope, ServiceAt, TokenPurpose};
@@ -82,30 +81,14 @@ pub(super) struct ModelsStart {
     pub(super) is_staged: bool,
 }
 
-#[derive(Clone, Default)]
-struct ReadEndpoint(Arc<Mutex<Option<CustomProviderEntryV1>>>);
-
-impl ReadEndpoint {
-    fn of(endpoint: Option<CustomProviderEntryV1>) -> Self {
-        Self(Arc::new(Mutex::new(endpoint)))
-    }
-
-    fn get(&self) -> Option<CustomProviderEntryV1> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    fn put(&self, stored: Option<&CustomProviderEntryV1>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = stored.cloned();
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ModelsWindow {
     early_pick: Option<ModelPick>,
     picker_query: String,
     form: Option<CustomProviderForm>,
-    read: ReadEndpoint,
+    read: Option<CustomProviderEntryV1>,
     revisions: EndpointRevisions,
+    saving_at: Option<(u64, u64)>,
     key_changed_at: Option<u64>,
     providers: ProvidersWindow,
 }
@@ -118,8 +101,8 @@ impl WindowPart for ModelsWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         self.early_pick = self.early_pick.take().or(left.early_pick);
         if self.form.is_none() {
-            (self.form, self.read, self.revisions, self.key_changed_at) =
-                (left.form, left.read, left.revisions, left.key_changed_at);
+            (self.form, self.read, self.revisions, self.saving_at, self.key_changed_at) =
+                (left.form, left.read, left.revisions, left.saving_at, left.key_changed_at);
         }
         put_back(&mut self.picker_query, left.picker_query);
     }
@@ -139,8 +122,8 @@ impl ModelsWindow {
     }
 
     fn open_form_over(&mut self, read: Option<CustomProviderEntryV1>, form: Option<CustomProviderForm>) {
-        (self.form, self.read, self.revisions, self.key_changed_at) =
-            (form, ReadEndpoint::of(read), EndpointRevisions::default(), None);
+        (self.form, self.read, self.revisions, self.saving_at, self.key_changed_at) =
+            (form, read, EndpointRevisions::default(), None, None);
         self.providers.dialog_changed();
     }
 
@@ -152,6 +135,23 @@ impl ModelsWindow {
             })
     }
 
+    fn sync_dirty(&mut self) {
+        let Some(form) = self.form.as_ref() else { return };
+        let baseline = self.read.as_ref().map(models_binding::form_of);
+        for field in CustomProviderField::ALL {
+            let differs = match (&baseline, field) {
+                (_, CustomProviderField::ApiKey) => !form.api_key.expose_secret().is_empty(),
+                (Some(was), _) => form.text(field) != was.text(field),
+                (None, _) => !form.text(field).is_empty(),
+            };
+            self.revisions.set_dirty(endpoint_field(field), differs);
+        }
+        let proto_diff = baseline.as_ref().is_none_or(|was| was.protocol != form.protocol);
+        let img_diff = baseline.as_ref().is_none_or(|was| was.images != form.images);
+        self.revisions.set_dirty(EndpointField::Part(EndpointPart::Protocol), proto_diff);
+        self.revisions.set_dirty(EndpointField::Part(EndpointPart::Images), img_diff);
+    }
+
     fn type_text(&mut self, field: CustomProviderField, text: String) {
         let Some(form) = self.form.as_mut() else { return };
         if (form.built_in.is_some() && field != CustomProviderField::ApiKey)
@@ -160,7 +160,7 @@ impl ModelsWindow {
             return;
         }
         form.set_text(field, text);
-        let baseline = self.read.get().map(|entry| models_binding::form_of(&entry));
+        let baseline = self.read.as_ref().map(models_binding::form_of);
         let differs = match (&baseline, field) {
             (_, CustomProviderField::ApiKey) => !form.api_key.expose_secret().is_empty(),
             (Some(was), _) => form.text(field) != was.text(field),
@@ -173,7 +173,7 @@ impl ModelsWindow {
     pub(super) fn set_protocol(&mut self, protocol: EndpointProtocol) {
         if let Some(form) = self.form.as_mut() {
             form.set_protocol(protocol);
-            let differs = self.read.get().is_none_or(|entry| models_binding::form_of(&entry).protocol != protocol);
+            let differs = self.read.as_ref().is_none_or(|entry| models_binding::form_of(entry).protocol != protocol);
             self.revisions.record(EndpointField::Part(EndpointPart::Protocol), differs);
             self.providers.dialog_changed();
         }
@@ -182,7 +182,7 @@ impl ModelsWindow {
     pub(super) fn set_images(&mut self, on: bool) {
         if let Some(form) = self.form.as_mut() {
             form.set_images(on);
-            let differs = self.read.get().is_none_or(|entry| models_binding::form_of(&entry).images != form.images);
+            let differs = self.read.as_ref().is_none_or(|entry| models_binding::form_of(entry).images != form.images);
             self.revisions.record(EndpointField::Part(EndpointPart::Images), differs);
             self.providers.dialog_changed();
         }
@@ -191,33 +191,30 @@ impl ModelsWindow {
     pub(super) fn choose_provider(&mut self, provider: Option<ProviderId>) {
         if let Some(form) = self.form.as_mut() {
             form.choose(provider);
-            (self.revisions, self.key_changed_at) = (EndpointRevisions::default(), None);
+            (self.revisions, self.saving_at, self.key_changed_at) = (EndpointRevisions::default(), None, None);
             self.providers.dialog_changed();
         }
     }
 
-    fn follow(&mut self, now: &CustomProviderEntryV1) -> bool {
-        let form = self.form.clone().filter(|form| form.editing.as_ref() == Some(&now.provider_id));
-        let (Some(mut form), Some(mut read)) = (form, self.read.get()) else { return false };
+    fn apply_parts(&mut self, now: &CustomProviderEntryV1, allow: impl Fn(EndpointPart) -> bool) -> bool {
+        let Some(mut form) = self.form.clone().filter(|f| f.editing.as_ref() == Some(&now.provider_id)) else {
+            return false;
+        };
         let is = models_binding::form_of(now);
-        read.follow_untouched(now, &self.revisions);
-        if self.revisions.is_untouched(EndpointPart::Name) {
+        if allow(EndpointPart::Name) {
             form.name = is.name;
         }
-        if self.revisions.is_untouched(EndpointPart::Protocol) {
+        if allow(EndpointPart::Protocol) {
             form.protocol = is.protocol;
         }
-        if self.revisions.is_untouched(EndpointPart::BaseUrl) {
+        if allow(EndpointPart::BaseUrl) {
             form.base_url = is.base_url;
         }
-        if self.revisions.is_untouched(EndpointPart::Models) {
+        if allow(EndpointPart::Models) {
             form.model = is.model;
         }
-        if self.revisions.is_untouched(EndpointPart::Images) {
+        if allow(EndpointPart::Images) {
             form.images = is.images;
-        }
-        if self.read.get().as_ref() != Some(&read) {
-            self.read = ReadEndpoint::of(Some(read));
         }
         let changed = self.form.as_ref() != Some(&form);
         if changed {
@@ -235,6 +232,27 @@ impl ModelsWindow {
             }
         }
         changed
+    }
+
+    fn follow(&mut self, now: &CustomProviderEntryV1) -> bool {
+        if self.form.as_ref().and_then(|f| f.editing.as_ref()) != Some(&now.provider_id) {
+            return false;
+        }
+        let Some(mut read) = self.read.clone() else { return false };
+        let in_flight = self.saving_at.map(|(_, at)| at);
+        let revs = self.revisions;
+        read.follow_allowed(now, |part| revs.can_follow_external(part, in_flight));
+        self.read = Some(read);
+        let changed = self.apply_parts(now, |part| revs.can_follow_external(part, in_flight));
+        self.sync_dirty();
+        changed
+    }
+
+    fn on_own_save_committed(&mut self, now: &CustomProviderEntryV1, pressed_rev: u64) {
+        self.read = Some(now.clone());
+        let revs = self.revisions;
+        self.apply_parts(now, |part| revs.untouched_since(part, pressed_rev));
+        self.sync_dirty();
     }
 }
 
@@ -268,8 +286,9 @@ pub(super) struct FormSave {
     window: WindowId,
     seq: u64,
     op: u64,
+    pressed_rev: u64,
     typed: CustomProviderEntryV1,
-    read: ReadEndpoint,
+    read: Option<CustomProviderEntryV1>,
     service: ServiceAt,
     staged_key: bool,
     changed_key: bool,
@@ -458,19 +477,12 @@ impl ModelsScope {
 
     fn form_write(&self, save: FormSave) -> Job<ModelsScope> {
         let FormSave { window, typed, read, changed_key, .. } = save.clone();
-        let write = self.custom_write({
-            let (read, typed) = (read.clone(), typed.clone());
-            move |stored| match read.get() {
-                read if changed_key => stored.with_its_key(read.as_ref(), typed),
-                read => stored.with(read.as_ref(), typed),
-            }
+        let write = self.custom_write(move |stored| {
+            if changed_key { stored.with_its_key(read.as_ref(), typed) } else { stored.with(read.as_ref(), typed) }
         });
         let (save, lost) = (Box::new(save.clone()), Box::new(save));
         models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let written = write();
-            if written.1.is_ok() {
-                read.put(Some(&typed));
-            }
             Box::new(move |_, _, effects| {
                 effects.settle(ModelsEffect::FormWritten { save, written });
                 None
@@ -1064,8 +1076,8 @@ impl HostCore {
             own.redraw(window);
             return Ok(());
         }
-        let read = part.read.clone();
-        let typed = match models_binding::endpoint_in(&known, &taken, read.get().as_ref(), &form) {
+        let (read, pressed_rev) = (part.read.clone(), part.revisions.current());
+        let typed = match models_binding::endpoint_in(&known, &taken, read.as_ref(), &form) {
             Ok(typed) => typed,
             Err(field) => return Err(own.refuse_form(window, field)),
         };
@@ -1087,11 +1099,14 @@ impl HostCore {
             self.models.begin_service_save(service.provider.clone(), service.address.clone(), staged_key, changed_key);
         let seq = self.kernel.submitted;
         form.editing = Some(service.provider.clone());
-        if let Some(open) = self.own::<ModelsScope>().form_mut(window) {
-            open.editing.clone_from(&form.editing);
-            (open.saving, open.problem) = (Some(seq), None);
+        if let Some(open) = self.own::<ModelsScope>().window(window) {
+            open.saving_at = Some((seq, pressed_rev));
+            if let Some(f) = open.form.as_mut() {
+                f.editing.clone_from(&form.editing);
+                (f.saving, f.problem) = (Some(seq), None);
+            }
         }
-        let save = FormSave { window, seq, op: pending.op, typed, read, service, staged_key, changed_key };
+        let save = FormSave { window, seq, op: pending.op, pressed_rev, typed, read, service, staged_key, changed_key };
         let begun = if staged_key {
             self.store_form_key(save.clone(), typed_key, move_from)
         } else {
@@ -1205,14 +1220,23 @@ impl HostCore {
         let known = self.models.latest_custom_list().unwrap_or_default();
         let mut is_id_taken = false;
         if let Some(part) = self.own::<ModelsScope>().window(save.window) {
+            if part.saving_at.is_some_and(|(seq, _)| seq == save.seq) {
+                part.saving_at = None;
+            }
             part.form = part.form.take().filter(|f| ended.is_err() || !f.is_saving(None, save.seq));
+            if ended.is_ok()
+                && part.form.is_some()
+                && let Some(now) = known.get(provider)
+            {
+                part.on_own_save_committed(now, save.pressed_rev);
+            }
             if let (Err(error), Some(form)) = (&ended, part.form.as_mut()) {
                 if let HostError::CustomProvidersNotSaved(None) = error {
-                    part.read.put(known.get(provider));
+                    part.read = known.get(provider).cloned();
                 }
                 if form.is_saving(None, save.seq) {
                     if let HostError::Models(ModelsError::CustomProvider(CustomProviderError::Changed(clash))) = error {
-                        part.read.put(clash.stored.as_ref());
+                        part.read.clone_from(&clash.stored);
                         let mut seen = form.seen;
                         if clash.typed.base_url != form.base_url {
                             seen.address += 1;
@@ -1229,9 +1253,10 @@ impl HostCore {
                     form.saving = None;
                     form.problem = form.problem.take().or(Some(problem_after(error)));
                 }
-                if part.read.get().is_none() && form.editing.as_ref() == Some(provider) {
+                if part.read.is_none() && form.editing.as_ref() == Some(provider) {
                     form.editing = None;
                 }
+                part.sync_dirty();
             }
         }
         self.windows.redraw(save.window);
@@ -4365,5 +4390,42 @@ mod tests {
             (stale_probes, shown_after, dialog_test_after_second_key_change),
             (Vec::new(), Some((NEW_URL.to_owned(), KEY_FOR_OLD.to_owned())), None)
         );
+    }
+
+    #[test]
+    fn a6_repair_d_input_back_to_old_value_after_save_press_stays_in_draft() {
+        use feature_models::providers::ProvidersAction;
+
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, true), StartOrder::BeforeFirstFrame);
+        let lab = ProviderId::new("my-lab").unwrap();
+        let mut p1 = Page::open(&host);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+
+        host.core.borrow_mut().show_providers(p1.window);
+        p1.settle();
+        host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
+        p1.draw();
+        let orig_name = p1.form().unwrap().name;
+
+        let hold = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Name, format!("{orig_name}2"));
+        p1.draw();
+        p1.click("models/provider-save");
+        // Before save settles, user edits Name back to orig_name.
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Name, orig_name.clone());
+        p1.draw();
+
+        drop(hold);
+        host.flush_background();
+        host.poll_background();
+
+        let disk_name = root.stored()[0]["name"].as_str().unwrap().to_owned();
+        let draft_name = p1.form().map(|f| f.name);
+        assert_eq!((disk_name, draft_name), (format!("{orig_name}2"), Some(orig_name)));
     }
 }

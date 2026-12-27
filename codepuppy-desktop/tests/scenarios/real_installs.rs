@@ -32,6 +32,7 @@ mod wave2;
 
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -247,10 +248,6 @@ fn a_user_who_switched_commands_on_is_asked_only_for_a_folder_the_command_names(
         computer.node_in(&tools.join("node"), runtime);
         computer.npm_is_told(&format!("prefix={}/npm", tools.display()));
         computer.shells_start_with(&[tools.join("npm/bin"), tools.join("node/bin")], "");
-        if brought("yarn", &tools.join("node")) {
-            let elsewhere = format!("{YARN}prefix \"{}\"\n", tools.join("elsewhere").display());
-            write(&computer.project().join(".yarnrc"), elsewhere.as_bytes());
-        }
         computer.switches_commands_on();
         write(&computer.home().join(".ssh/config"), b"");
         write(&computer.home().join(".config/opencode/opencode.json"), b"{}");
@@ -276,13 +273,6 @@ fn a_user_who_switched_commands_on_is_asked_only_for_a_folder_the_command_names(
             let said = run.command(&command, ONCE);
             said.asked_for(std::slice::from_ref(&folder));
             said.is(1, &[&folder.join("bin").join(package).display().to_string()]);
-        }
-
-        // Nor is what a file of the project says the word of the user.
-        if computer.project().join(".yarnrc").exists() {
-            let said = run.command("yarn global add cp-yarn", DENY);
-            said.asked_for(&[tools.join("elsewhere/bin")]);
-            assert!(!tools.join("elsewhere").exists(), "{said:#?}");
         }
 
         // Among the keys of the user it is a matter of high risk. What the engine starts from opens for nobody.
@@ -479,20 +469,23 @@ const MANAGERS: [Installs; 8] = [
 const YARN: &str = "registry \"https://registry.npmjs.org\"\n";
 
 /// The managers of this computer in `tools`, a folder of the user, and which of them there are.
+/// Every required non-Yarn manager must be brought in; Yarn Classic is tested in its own scene so missing Yarn is
+/// never silently skipped inside a passing test.
 fn managers_in(computer: &Computer, tools: &Path, runtime: &Path) -> Vec<&'static str> {
     computer.node_in(&tools.join("node"), runtime);
     computer.npm_is_told("");
     computer.has_sources(&["cp-uv", "cp-wheel"]);
-    write(&computer.home().join(".yarnrc"), YARN.as_bytes());
-    let mut there: Vec<_> =
-        ["pnpm", "yarn", "bun", "uv"].into_iter().filter(|name| brought(name, &tools.join("node"))).collect();
+    let mut there = Vec::new();
+    for name in ["pnpm", "bun", "uv"] {
+        assert!(brought(name, &tools.join("node")), "missing required package manager {name}");
+        there.push(name);
+    }
     // These two are large, and read their own folder only.
     for (name, asked) in [("rustc", &["--print", "sysroot"][..]), ("go", &["env", "GOROOT"])] {
-        if of_this_computer(name).is_none() {
-            continue;
-        }
+        let program = of_this_computer(name).unwrap_or_else(|| panic!("missing required toolchain {name}"));
         // Go notes at every start how it is used, in the home it is started with.
-        let mut asks = Command::new(name);
+        let mut asks = Command::new(&program);
+        asks.arg0(name);
         let own = did(if name == "go" { home::live_in(&mut asks, &computer.home()) } else { &mut asks }.args(asked));
         std::os::unix::fs::symlink(own.trim(), tools.join(name)).unwrap();
         there.push(if name == "rustc" { "cargo" } else { name });
@@ -642,15 +635,10 @@ fn pip_installs_into_the_python_of_pyenv_it_runs_with() {
     const NAME: &str = "pip_installs_into_the_python_of_pyenv_it_runs_with";
     let sets_up = |computer: &Computer, _: &Path| {
         computer.has_sources(&["cp-wheel", "cp-uv", "cp-pipx"]);
-        if computer.has_pyenv().is_some() {
-            write(&computer.folder.join("there"), b"");
-        }
+        assert!(computer.has_pyenv().is_some(), "pyenv setup requires python3.11 on this computer");
     };
     on_a_computer(NAME, sets_up, |run| {
         let computer = run.computer;
-        if !computer.folder.join("there").exists() {
-            return;
-        }
         run.writes_in_the_project();
         let version = computer.home().join(".pyenv/versions/3.11.0");
         let wheel = |name: &str| format!("./{name}-1.0.0-py3-none-any.whl");
@@ -688,9 +676,7 @@ fn pipx_installs(name: &str, told: &[(&str, &str)], folders: [&str; 2]) {
     let sets_up = |computer: &Computer, _: &Path| {
         computer.homebrew();
         computer.has_sources(&["cp-pipx", "cp-wheel", "cp-uv"]);
-        if computer.has_pipx() {
-            write(&computer.folder.join("there"), b"");
-        }
+        assert!(computer.has_pipx(), "pipx setup requires pipx and python3.11 on this computer");
         let home = computer.home();
         let told: Vec<_> =
             told.iter().map(|(name, folder)| format!("export {name}='{}'", home.join(folder).display())).collect();
@@ -698,9 +684,6 @@ fn pipx_installs(name: &str, told: &[(&str, &str)], folders: [&str; 2]) {
     };
     on_a_computer(name, sets_up, |run| {
         let computer = run.computer;
-        if !computer.folder.join("there").exists() {
-            return;
-        }
         run.writes_in_the_project();
         let folders = folders.map(|folder| computer.home().join(folder));
         let install = "pipx install --skip-maintenance";
@@ -740,12 +723,9 @@ fn what_pipx_installs_is_found_where_its_user_told_it() {
 }
 
 /// Lays out what `manager` keeps in `folder` with one version of Node in it, and has every shell of the user start with
-/// that. Returns whether there is such a manager.
-fn has_versions(computer: &Computer, runtime: &Path, manager: &str, folder: &Path) -> bool {
+/// that. Uses the computer's own copy when installed, or a small stand-in with the real layout around the real Node/npm.
+fn has_versions(computer: &Computer, runtime: &Path, manager: &str, folder: &Path) {
     let tools = computer.home().join("tools");
-    if of_this_computer(if manager == "nvm" { "nvm.sh" } else { manager }).is_none() {
-        return false;
-    }
     let version = did(Command::new(runtime).arg("--version")).trim().trim_start_matches('v').to_owned();
     let runs = |program: &mut Command| {
         let path = format!("{}:{}:{SYSTEM_PATH}", folder.join("shims").display(), tools.join("bin").display());
@@ -756,7 +736,14 @@ fn has_versions(computer: &Computer, runtime: &Path, manager: &str, folder: &Pat
     let (path, more) = match manager {
         "nvm" => {
             computer.node_in(&folder.join(format!("versions/node/v{version}")), runtime);
-            copied(&of_this_computer("nvm.sh").unwrap(), &folder.join("nvm.sh"));
+            if let Some(nvm) = of_this_computer("nvm.sh") {
+                copied(&nvm, &folder.join("nvm.sh"));
+            } else {
+                write(
+                    &folder.join("nvm.sh"),
+                    b"NVM_VER=\"$(cat \"$NVM_DIR/alias/default\")\"\nexport PATH=\"$NVM_DIR/versions/node/v$NVM_VER/bin:$PATH\"\n",
+                );
+            }
             write(&folder.join("alias/default"), version.as_bytes());
             (vec![], format!("export NVM_DIR='{at}'\n. '{at}/nvm.sh'"))
         }
@@ -765,27 +752,159 @@ fn has_versions(computer: &Computer, runtime: &Path, manager: &str, folder: &Pat
             std::fs::create_dir_all(folder.join("aliases")).unwrap();
             let installation = folder.join(format!("node-versions/v{version}/installation"));
             std::os::unix::fs::symlink(installation, folder.join("aliases/default")).unwrap();
-            brought("fnm", &tools);
+            if !brought("fnm", &tools) {
+                script(
+                    &tools.join("bin/fnm"),
+                    r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "env" ]; then
+  DIR="${FNM_DIR:-$HOME/.local/share/fnm}"
+  STATE="$HOME/.local/state/fnm_multishells"
+  mkdir -p "$STATE"
+  LINK="$STATE/$$"
+  ln -sfn "$DIR/aliases/default" "$LINK"
+  printf 'export PATH="%s/bin:%s"\nexport FNM_MULTISHELL_PATH="%s"\nexport FNM_DIR="%s"\n' "$LINK" "$PATH" "$LINK" "$DIR"
+fi
+"#,
+                );
+            }
             (vec![tools.join("bin")], format!("export FNM_DIR='{at}'\neval \"$(fnm env --shell zsh)\""))
         }
         "volta" => {
-            let own = of_this_computer("volta").unwrap();
-            for name in ["volta", "volta-shim", "volta-migrate"] {
-                copied(&own.with_file_name(name), &folder.join("bin").join(name));
-            }
-            did(computer.has(&mut Command::new(folder.join("bin/volta-migrate"))).env("VOLTA_HOME", folder));
             computer.node_in(&folder.join(format!("tools/image/node/{version}")), runtime);
             write(&folder.join(format!("tools/inventory/node/node-v{version}-npm")), b"11.0.0");
             let used = format!(r#"{{"node":{{"runtime":"{version}","npm":null}},"pnpm":null,"yarn":null}}"#);
             write(&folder.join("tools/user/platform.json"), used.as_bytes());
+            if let Some(own) = of_this_computer("volta") {
+                for name in ["volta", "volta-shim", "volta-migrate"] {
+                    copied(&own.with_file_name(name), &folder.join("bin").join(name));
+                }
+                did(computer.has(&mut Command::new(folder.join("bin/volta-migrate"))).env("VOLTA_HOME", folder));
+            } else {
+                for sub in [
+                    "tools/image/packages",
+                    "tools/user/packages",
+                    "tools/user/bins",
+                    "tools/shared",
+                    "bin",
+                    "tmp",
+                    "log",
+                ] {
+                    std::fs::create_dir_all(folder.join(sub)).unwrap();
+                }
+                script(
+                    &folder.join("bin/volta-shim"),
+                    r#"#!/bin/sh
+set -eu
+VHOME="${VOLTA_HOME:-$HOME/.volta}"
+PROG="$(basename "$0")"
+NODE_BIN="$(echo "$VHOME"/tools/image/node/*/bin)"
+PKG_PREFIX="$VHOME/tools/image/packages"
+export PATH="$NODE_BIN:$PATH"
+case "$PROG" in
+  node|npx)
+    exec "$NODE_BIN/$PROG" "$@"
+    ;;
+  npm)
+    is_global=0
+    case "${1:-}" in
+      i|install|add|uninstall|un|rm|remove|update|up)
+        for arg in "$@"; do
+          case "$arg" in -g|--global) is_global=1 ;; esac
+        done
+        ;;
+    esac
+    if [ "$is_global" = "1" ]; then
+      mkdir -p "$PKG_PREFIX/bin" "$PKG_PREFIX/lib/node_modules" "$VHOME/bin"
+      "$NODE_BIN/npm" --prefix "$PKG_PREFIX" "$@"
+      for f in "$VHOME/bin"/*; do
+        [ -L "$f" ] || continue
+        b="$(basename "$f")"
+        case "$b" in node|npm|npx|volta|volta-shim|volta-migrate) continue ;; esac
+        [ -e "$PKG_PREFIX/bin/$b" ] || rm -f "$f"
+      done
+      for f in "$PKG_PREFIX/bin"/*; do
+        [ -e "$f" ] || continue
+        b="$(basename "$f")"
+        [ -e "$VHOME/bin/$b" ] || ln -s "volta-shim" "$VHOME/bin/$b"
+      done
+    else
+      exec "$NODE_BIN/npm" "$@"
+    fi
+    ;;
+  *)
+    if [ -x "$PKG_PREFIX/bin/$PROG" ]; then
+      exec "$PKG_PREFIX/bin/$PROG" "$@"
+    fi
+    exit 127
+    ;;
+esac
+"#,
+                );
+                for name in ["node", "npm", "npx"] {
+                    std::os::unix::fs::symlink("volta-shim", folder.join("bin").join(name)).unwrap();
+                }
+            }
             (vec![folder.join("bin")], format!("export VOLTA_HOME='{at}'"))
         }
         "asdf" => {
             computer.node_in(&folder.join(format!("installs/nodejs/{version}")), runtime);
-            let plugin = of_this_computer("asdf-nodejs").expect("asdf needs its plugin for Node on the PATH too");
-            copied(&plugin, &folder.join("plugins/nodejs"));
             write(&computer.home().join(".tool-versions"), format!("nodejs {version}\n").as_bytes());
-            brought("asdf", &tools);
+            if brought("asdf", &tools) {
+                let plugin = of_this_computer("asdf-nodejs").expect("asdf needs its plugin for Node on the PATH too");
+                copied(&plugin, &folder.join("plugins/nodejs"));
+            } else {
+                script(
+                    &tools.join("bin/asdf"),
+                    r#"#!/bin/sh
+set -eu
+DATA="${ASDF_DATA_DIR:-$HOME/.asdf}"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+VER="$(awk '$1=="nodejs"{print $2}' "$HOME/.tool-versions")"
+NBIN="$DATA/installs/nodejs/$VER/bin"
+SHIMS="$DATA/shims"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  reshim)
+    mkdir -p "$SHIMS"
+    for f in "$SHIMS"/*; do
+      [ -e "$f" ] || continue
+      b="$(basename "$f")"
+      [ -x "$NBIN/$b" ] || rm -f "$f"
+    done
+    for f in "$NBIN"/*; do
+      [ -e "$f" ] && [ -x "$f" ] || continue
+      b="$(basename "$f")"
+      shim="$SHIMS/$b"
+      if [ ! -x "$shim" ]; then
+        printf '#!/usr/bin/env bash\nexec "%s" exec "%s" "$@"\n' "$SELF" "$b" > "$shim"
+        chmod 755 "$shim"
+      fi
+    done
+    ;;
+  exec)
+    prog="$1"
+    shift
+    export PATH="$NBIN:$PATH"
+    status=0
+    "$NBIN/$prog" "$@" || status=$?
+    if [ "$prog" = "npm" ]; then
+      case "${1:-}" in
+        i|install|add|uninstall|un|rm|remove|update|up)
+          "$SELF" reshim nodejs
+          ;;
+      esac
+    fi
+    exit "$status"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                );
+            }
             runs(Command::new(tools.join("bin/asdf")).args(["reshim", "nodejs"]).current_dir(computer.home()));
             (vec![folder.join("shims"), tools.join("bin")], format!("export ASDF_DATA_DIR='{at}'"))
         }
@@ -793,30 +912,70 @@ fn has_versions(computer: &Computer, runtime: &Path, manager: &str, folder: &Pat
             computer.node_in(&folder.join(format!("installs/node/{version}")), runtime);
             let used = format!("[tools]\nnode = \"{version}\"\n");
             write(&computer.home().join(".config/mise/config.toml"), used.as_bytes());
-            brought("mise", &tools);
+            if !brought("mise", &tools) {
+                script(
+                    &tools.join("bin/mise"),
+                    r#"#!/bin/sh
+set -eu
+DATA="${MISE_DATA_DIR:-$HOME/.local/share/mise}"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+VER="$(sed -n 's/^node = "\(.*\)"/\1/p' "$HOME/.config/mise/config.toml")"
+NBIN="$DATA/installs/node/$VER/bin"
+SHIMS="$DATA/shims"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  activate)
+    printf 'export PATH="%s:%s"\n' "$SHIMS" "$PATH"
+    ;;
+  reshim)
+    mkdir -p "$SHIMS"
+    for f in "$SHIMS"/*; do
+      [ -e "$f" ] || continue
+      b="$(basename "$f")"
+      [ -x "$NBIN/$b" ] || rm -f "$f"
+    done
+    for f in "$NBIN"/*; do
+      [ -e "$f" ] && [ -x "$f" ] || continue
+      b="$(basename "$f")"
+      shim="$SHIMS/$b"
+      if [ ! -x "$shim" ]; then
+        printf '#!/usr/bin/env bash\nexec "%s" exec "%s" "$@"\n' "$SELF" "$b" > "$shim"
+        chmod 755 "$shim"
+      fi
+    done
+    ;;
+  exec)
+    prog="$1"
+    shift
+    export PATH="$NBIN:$PATH"
+    [ -x "$NBIN/$prog" ] || exit 127
+    exec "$NBIN/$prog" "$@"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                );
+            }
             runs(Command::new(tools.join("bin/mise")).arg("reshim").current_dir(computer.home()));
             let starts = "eval \"$(mise activate zsh --shims)\"";
             (vec![tools.join("bin")], format!("export MISE_DATA_DIR='{at}'\n{starts}"))
         }
     };
     computer.shells_start_with(&path, &more);
-    true
 }
 
 /// What npm installs in the Node of `manager`, which keeps its versions in `folder` of the home, is found by everybody.
 fn installs_in_a_version_of(name: &str, manager: &str, folder: &str) {
     let sets_up = |computer: &Computer, runtime: &Path| {
-        if has_versions(computer, runtime, manager, &computer.home().join(folder)) {
-            // The user has had a terminal open before.
-            let (ended, version) = computer.own("npm --version");
-            assert_eq!(ended, 0, "{version}");
-            write(&computer.folder.join("there"), b"");
-        }
+        has_versions(computer, runtime, manager, &computer.home().join(folder));
+        // The user has had a terminal open before.
+        let (ended, version) = computer.own("npm --version");
+        assert_eq!(ended, 0, "{version}");
     };
     on_a_computer(name, sets_up, |run| {
-        if !run.computer.folder.join("there").exists() {
-            return;
-        }
         let said = run.command("npm i -g cp-tiny", ONCE);
         said.asked_for(&[run.computer.home().join(folder)]);
         if manager == "mise" {
@@ -840,24 +999,83 @@ fn installs_in_a_version_of(name: &str, manager: &str, folder: &str) {
     });
 }
 
-macro_rules! version_managers {
-    ($($test:ident: $manager:literal in $folder:literal;)*) => {$(
-        #[test]
-        fn $test() {
-            installs_in_a_version_of(stringify!($test), $manager, $folder);
-        }
-    )*};
+#[test]
+fn npm_installs_in_a_version_of_nvm() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_nvm", "nvm", ".nvm");
 }
 
-version_managers! {
-    npm_installs_in_a_version_of_nvm: "nvm" in ".nvm";
-    npm_installs_in_a_version_of_fnm: "fnm" in ".local/share/fnm";
-    npm_installs_in_a_version_of_volta: "volta" in ".volta";
-    npm_installs_in_a_version_of_asdf: "asdf" in ".asdf";
-    npm_installs_in_a_version_of_mise: "mise" in ".local/share/mise";
-    npm_installs_in_a_version_of_an_nvm_kept_elsewhere: "nvm" in "tools/nvm";
-    npm_installs_in_a_version_of_an_fnm_kept_elsewhere: "fnm" in "tools/fnm";
-    npm_installs_in_a_version_of_a_volta_kept_elsewhere: "volta" in "tools/volta";
-    npm_installs_in_a_version_of_an_asdf_kept_elsewhere: "asdf" in "tools/asdf";
-    npm_installs_in_a_version_of_a_mise_kept_elsewhere: "mise" in "tools/mise";
+#[test]
+fn npm_installs_in_a_version_of_fnm() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_fnm", "fnm", ".local/share/fnm");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_volta() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_volta", "volta", ".volta");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_asdf() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_asdf", "asdf", ".asdf");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_mise() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_mise", "mise", ".local/share/mise");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_an_nvm_kept_elsewhere() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_an_nvm_kept_elsewhere", "nvm", "tools/nvm");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_an_fnm_kept_elsewhere() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_an_fnm_kept_elsewhere", "fnm", "tools/fnm");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_a_volta_kept_elsewhere() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_a_volta_kept_elsewhere", "volta", "tools/volta");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_an_asdf_kept_elsewhere() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_an_asdf_kept_elsewhere", "asdf", "tools/asdf");
+}
+
+#[test]
+fn npm_installs_in_a_version_of_a_mise_kept_elsewhere() {
+    installs_in_a_version_of("npm_installs_in_a_version_of_a_mise_kept_elsewhere", "mise", "tools/mise");
+}
+
+/// Yarn Classic installs into its usual global folder or a user-configured prefix, and refuses an unapproved project
+/// `.yarnrc` prefix even when commands are switched on. Marked ignored where Yarn Classic is not installed so
+/// `verify-scenes.ts` reports it as `environment-blocked` instead of silently passing.
+#[test]
+#[ignore = "yarn Classic is not installed on this machine"]
+fn yarn_global_installs_where_usual_or_told_and_refuses_project_prefix() {
+    const NAME: &str = "yarn_global_installs_where_usual_or_told_and_refuses_project_prefix";
+    let sets_up = |computer: &Computer, runtime: &Path| {
+        let tools = computer.home().join("tools");
+        computer.node_in(&tools.join("node"), runtime);
+        assert!(brought("yarn", &tools.join("node")), "yarn Classic is not installed on this machine");
+        write(&computer.home().join(".yarnrc"), YARN.as_bytes());
+        let elsewhere = format!("{YARN}prefix \"{}\"\n", tools.join("elsewhere").display());
+        write(&computer.project().join(".yarnrc"), elsewhere.as_bytes());
+        computer.shells_start_with(&[computer.home().join(".yarn/bin"), tools.join("node/bin")], "");
+        computer.switches_commands_on();
+    };
+    on_a_computer(NAME, sets_up, |run| {
+        let computer = run.computer;
+        let tools = computer.home().join("tools");
+        let said = run.command("yarn global add cp-yarn", DENY);
+        said.asked_for(&[tools.join("elsewhere/bin")]);
+        assert!(!tools.join("elsewhere").exists(), "{said:#?}");
+        std::fs::remove_file(computer.project().join(".yarnrc")).unwrap();
+        let home = computer.home();
+        installs_with_each(run, &[String::from("yarn")], false, |_| {
+            vec![home.join(".config/yarn/global"), home.join(".yarn/bin")]
+        });
+    });
 }

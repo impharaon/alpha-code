@@ -187,6 +187,11 @@ impl Pair {
         })
     }
 
+    /// Shell calls that append one line to each file, so a duplicate run leaves two lines.
+    pub fn appends(&self) -> [(&'static str, Value); 2] {
+        self.0.each_ref().map(|file| notes("", file))
+    }
+
     /// What became of them, and how often the user was `asked` for each. A call has the place it had in its step.
     pub fn effect(&self, asked: &[String]) -> Value {
         let of = |at: &str| asked.iter().filter(|call| call.ends_with(at)).count();

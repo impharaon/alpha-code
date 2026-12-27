@@ -34,17 +34,60 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec};
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, EngineGeneration, MessageId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_desktop::{NoticeClicks, Notices, Surface};
+use codepuppy_engine::life::{Fact as LifeFact, Life, Need as LifeNeed, Next as LifeNext};
 use codepuppy_platform::system::notifications::NotificationTarget;
+use codepuppy_session::timeline::{HistorySnapshot, MessageRole, PartPayload};
+use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::host::Env;
 use entrypoints::*;
-use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP};
+use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP};
 use packaged::*;
 use serde_json::{Value, json};
 use support::*;
 use told::Told;
+
+/// The automatic recovery pauses and count owned by [`Life`], without hardcoding numbers here.
+fn recovery_pauses() -> Vec<Duration> {
+    let mut life = Life::default();
+    let mut now_ns = 0u64;
+    let mut generation = 1u64;
+    let first = EngineGeneration::new(generation);
+    life.take(LifeFact::Starts(first), MonotonicInstant::from_nanos(now_ns));
+    life.take(LifeFact::Started(first), MonotonicInstant::from_nanos(now_ns));
+    life.take(LifeFact::Ended(first), MonotonicInstant::from_nanos(now_ns));
+    let mut pauses = Vec::new();
+    while let LifeNext::BringBack(pause) = life.next(LifeNeed::Nobody, MonotonicInstant::from_nanos(now_ns)) {
+        pauses.push(pause);
+        now_ns += u64::try_from(pause.as_nanos()).unwrap();
+        generation += 1;
+        let next = EngineGeneration::new(generation);
+        life.take(LifeFact::BringingBack, MonotonicInstant::from_nanos(now_ns));
+        life.take(LifeFact::Starts(next), MonotonicInstant::from_nanos(now_ns));
+        life.take(LifeFact::NotStarted(next), MonotonicInstant::from_nanos(now_ns));
+        life.take(LifeFact::NotBroughtBack, MonotonicInstant::from_nanos(now_ns));
+    }
+    pauses
+}
+
+/// Every user message id in `history` whose text contains `needle`.
+fn user_message_ids(history: &HistorySnapshot, needle: &str) -> Vec<MessageId> {
+    history
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == MessageRole::User
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(&part.payload, PartPayload::Text(text) if text.text.contains(needle)))
+        })
+        .map(|message| message.id.clone())
+        .collect()
+}
 
 /// Has the model run `calls`, waits until `began` says that they are under way, and ends the engine.
 fn cut_off(run: &mut Run, calls: &[(&str, Value)], waits: Option<&str>, began: &Path) -> u32 {
@@ -99,21 +142,41 @@ fn a_turn_that_is_cut_off_says_so_and_what_waits_goes_out_once() {
 #[test]
 #[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
 fn an_engine_that_does_not_come_back_is_brought_back_by_hand() {
+    let pauses = recovery_pauses();
+    let limit = pauses.len();
+    assert!(limit > 0, "life.rs must allow at least one automatic recovery");
     let bench = Bench::new("gives-up");
     let mut run = Run::start(&bench);
     run.greets();
     let mut ended = 0;
     while node(&run.rt, OUT_OF_REACH).is_none() {
-        assert!(ended < 10, "it starts engines without an end");
+        assert!(ended <= limit, "it started more than {limit} automatic recoveries after the first loss");
+        let killed_at = bench.machine.world.clock.monotonic();
         let gone = run.chat.kills();
         ended += 1;
         let chat = Rc::clone(&run.chat);
         run.wait("the next engine, or that there is none", |rt| {
             bench.time_passes();
-            (chat.pid().is_some_and(|pid| pid != gone) && node(rt, "conversation/syncing").is_none())
-                || node(rt, OUT_OF_REACH).is_some()
+            chat.pid().is_some_and(|pid| pid != gone) || node(rt, OUT_OF_REACH).is_some()
         });
+        if node(&run.rt, OUT_OF_REACH).is_none() {
+            let pause = pauses[ended - 1];
+            let elapsed = Duration::from_nanos(bench.machine.world.clock.monotonic().saturating_elapsed_since(killed_at));
+            assert!(
+                elapsed >= pause,
+                "recovery #{ended} arrived after {elapsed:?}, before life.rs pause {pause:?}"
+            );
+        }
     }
+    assert_eq!(ended, limit + 1, "expected 1 initial loss + {limit} automatic recoveries from life.rs before giving up");
+    // After giving up, advancing past the longest pause must not start another engine automatically.
+    let longest = pauses.last().copied().unwrap_or_default();
+    bench.machine.world.clock.advance_millis(u32::try_from(longest.as_millis()).unwrap() + 1_000);
+    for _ in 0..5 {
+        refresh(&mut run.rt);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(node(&run.rt, OUT_OF_REACH).is_some() && run.chat.pid().is_none(), "it restarted after giving up");
     press(&mut run.rt, READ_AGAIN);
     run.is_back(0);
     run.wait("the chat", |rt| node(rt, OUT_OF_REACH).is_none());
@@ -166,6 +229,20 @@ fn one_notice_tells_of_a_turn_that_is_cut_off_without_a_window() {
     let [notice] = notices.as_slice() else { panic!("{notices:?}") };
     assert!(matches!(&notice.target, NotificationTarget::Chat { session: of, .. } if *of == session), "{notice:?}");
     clicks.on(&notice.target);
+    // Open a headless window on another surface so consuming the queued notice click must navigate back to `session`.
+    let mut reopened = opened(chat.host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+    assert!(
+        comes(&mut reopened, ENGINE_PATIENCE, |rt| {
+            bench.time_passes();
+            host_of(rt).shows(id_of(rt), Surface::Conversation)
+                && host_of(rt).chat(id_of(rt)).and_then(|c| c.session) == Some(session.clone())
+                && node(rt, CUT_OFF).is_some()
+        }),
+        "clicking the cut-off notice did not reopen chat {session}; surface={:?}, chat={:?}",
+        chat.host.window(id_of(&reopened)).map(|w| w.surface),
+        chat.host.chat(id_of(&reopened)),
+    );
+    drop(reopened);
     let report = chat.host.shutdown(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
 }
@@ -304,7 +381,36 @@ fn a_tier_that_was_only_picked_is_not_that_of_what_waited() {
         json!({ "projectWritten": true, "projectCards": 0, "outsideWritten": false, "outsideCards": 1 }),
         "without a sandbox was picked and never sent"
     );
-    assert_eq!((bench.told(&waited), bench.told("sleep 45"), lines_of(&ended)), (1, 1, 0));
+    let session = run.chat.session().unwrap();
+    // Refusing `&waited` stops that turn; `"go on"` was admitted once and waits in the queue until sent.
+    run.wait("go on waiting in the queue after refusal", |rt| waiting(rt) == ["go on"]);
+    let before_send = run.chat.engine().fetch_history_snapshot(&session).unwrap();
+    let [queued_go_on] = before_send.inbox.as_slice() else {
+        panic!("expected \"go on\" admitted once in engine inbox after refusal, got {:?}", before_send.inbox);
+    };
+    assert_eq!(queued_go_on.text, "go on");
+    let queued_go_on_id = queued_go_on.id.clone();
+
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut run.rt, &menu);
+    press(&mut run.rt, &menu_item_key(&menu, 0));
+    let chat = Rc::clone(&run.chat);
+    run.wait("go on to be answered", |rt| bench.told("go on") == 1 && chat.is_idle() && waiting(rt).is_empty());
+    let history = run.chat.engine().fetch_history_snapshot(&session).unwrap();
+    assert!(history.inbox.is_empty(), "engine inbox is not empty: {:?}", history.inbox);
+    assert!(waiting(&run.rt).is_empty(), "ui queue is not empty: {:?}", waiting(&run.rt));
+    let snapshot = run.chat.host.session_snapshot();
+    assert!(snapshot.outgoing.is_empty(), "outgoing queue is not empty: {:?}", snapshot.outgoing);
+    let waited_ids = user_message_ids(&history, &waited);
+    let go_on_ids = user_message_ids(&history, "go on");
+    assert_eq!(waited_ids.len(), 1, "waited message must be admitted once: {waited_ids:?}");
+    assert_eq!(go_on_ids.len(), 1, "\"go on\" must be admitted once: {go_on_ids:?}");
+    assert_eq!(go_on_ids[0].as_str(), queued_go_on_id.as_str(), "\"go on\" must keep its admitted message id");
+    assert_ne!(waited_ids[0], go_on_ids[0], "queued and new messages must keep distinct ids");
+    let timeline = snapshot.timeline(&session).expect("timeline for session");
+    assert!(timeline.message(&waited_ids[0]).is_some(), "timeline missing waited id {:?}", waited_ids[0]);
+    assert!(timeline.message(&go_on_ids[0]).is_some(), "timeline missing go-on id {:?}", go_on_ids[0]);
+    assert_eq!((bench.told(&waited), bench.told("go on"), bench.told("sleep 45"), lines_of(&ended)), (1, 1, 1, 0));
     run.quits();
 }
 
@@ -322,7 +428,7 @@ fn what_waits_keeps_its_tier_when_the_chat_is_made_shorter_after_a_crash() {
     run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some() && chat.is_idle());
     let (began, ended, waits) = (bench.project().join("began"), bench.project().join("ended"), run.pair());
     let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &ended);
-    let told = tools_of(&[&waits.calls("shell")]);
+    let told = tools_of(&[&waits.appends()]);
     let gone = cut_off(&mut run, &[long], Some(&told), &began);
     run.is_back(gone);
     run.wait("that it says so", |rt| node(rt, CUT_OFF).is_some() && node(rt, STOP).is_none());
@@ -331,9 +437,23 @@ fn what_waits_keeps_its_tier_when_the_chat_is_made_shorter_after_a_crash() {
     press(&mut run.rt, CONTEXT_BUTTON);
     press(&mut run.rt, COMPACT);
     let chat = Rc::clone(&run.chat);
-    run.wait("what waited", |_| waits.0.iter().all(|file| file.exists()) && chat.is_idle());
-    assert!(waiting(&run.rt).is_empty());
-    assert_eq!(lines_of(&ended), 0);
+    run.wait("what waited", |rt| waits.0.iter().all(|file| file.exists()) && chat.is_idle() && waiting(rt).is_empty());
+    assert_eq!(
+        (lines_of(&waits.0[0]), lines_of(&waits.0[1]), lines_of(&ended)),
+        (1, 1, 0),
+        "each queued append must execute exactly once"
+    );
+    let session = run.chat.session().unwrap();
+    let history = run.chat.engine().fetch_history_snapshot(&session).unwrap();
+    assert!(history.inbox.is_empty(), "engine inbox is not empty: {:?}", history.inbox);
+    assert!(waiting(&run.rt).is_empty(), "ui queue is not empty: {:?}", waiting(&run.rt));
+    let snapshot = run.chat.host.session_snapshot();
+    assert!(snapshot.outgoing.is_empty(), "outgoing queue is not empty: {:?}", snapshot.outgoing);
+    let waited_ids = user_message_ids(&history, &told);
+    assert_eq!(waited_ids.len(), 1, "queued message must be admitted once by id: {waited_ids:?}");
+    let timeline = snapshot.timeline(&session).expect("timeline for session");
+    assert!(timeline.message(&waited_ids[0]).is_some(), "timeline missing waited id {:?}", waited_ids[0]);
+    assert_eq!((bench.told(&told), bench.told("sleep 45")), (1, 1));
     run.quits();
 }
 

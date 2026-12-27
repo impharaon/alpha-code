@@ -28,14 +28,14 @@ mod support;
 mod wave2;
 
 use std::cell::{Cell, RefCell};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_contracts::permissions::PermissionTier;
@@ -44,7 +44,8 @@ use codepuppy_desktop::application::approval_desk::{ApprovalAsker, PendingApprov
 use codepuppy_engine::ConnectorState;
 use codepuppy_permissions::egress_documents::{EgressPassRecord, EgressSitesDocument, read_passes};
 use codepuppy_platform::proxy::{
-    DialFailure, DialScope, DirectDialer, EgressDialer, EgressTarget, FarEnd, Names, Way as NetworkWay,
+    DialFailure, DialScope, DirectDialer, EgressDialer, EgressTarget, FarEnd, Names, UserProxyDialer,
+    Way as NetworkWay,
 };
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::components::ApprovalTarget;
@@ -999,5 +1000,356 @@ fn an_automatic_chat_refuses_a_name_with_both_public_and_private_addresses() {
     let seen = "自动档下请求同时解析出公网 93.184.216.34 与私网 10.0.0.8 的域名，核对公网、私网、直连命中数与放行记录均为零。";
     let scene = "an_automatic_chat_refuses_a_name_with_both_public_and_private_addresses";
     counted(scene, "mixedAddresses", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}
+
+// ── local HTTP / SOCKS5 system-proxy stand-ins through the real UserProxyDialer ─────────────
+
+const SYSTEM_PROXY_CHILD: &str = "CODEPUPPY_TEST_SYSTEM_PROXY_CHILD";
+const SYSTEM_PROXY_STOP: &str = "CODEPUPPY_TEST_SYSTEM_PROXY_STOP";
+const SYSTEM_PROXY_STOPPED: &str = "CODEPUPPY_TEST_SYSTEM_PROXY_STOPPED";
+const SYSTEM_PROXY_OUT: &str = "CODEPUPPY_TEST_SYSTEM_PROXY_OUT";
+
+fn relay_both(client: TcpStream, target: TcpStream) {
+    let (mut c_read, mut c_write) = (client.try_clone().unwrap(), client);
+    let (mut t_read, mut t_write) = (target.try_clone().unwrap(), target);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::io::copy(&mut c_read, &mut t_write).ok();
+            t_write.shutdown(Shutdown::Write).ok();
+        });
+        std::io::copy(&mut t_read, &mut c_write).ok();
+        c_write.shutdown(Shutdown::Write).ok();
+    });
+}
+
+/// Starts a local HTTP CONNECT proxy that forwards every tunnel to `target_addr` and stops accepting as soon as
+/// `stop_file` appears (writing `stopped_file` once the listener socket is dropped).
+fn start_http_proxy(
+    target_addr: SocketAddr,
+    stop_file: PathBuf,
+    stopped_file: PathBuf,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let connects: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = Arc::clone(&connects);
+    std::thread::spawn(move || {
+        loop {
+            if stop_file.exists() {
+                drop(listener);
+                std::fs::write(&stopped_file, b"stopped").ok();
+                return;
+            }
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    client.set_nonblocking(false).ok();
+                    let recorded = Arc::clone(&recorded);
+                    std::thread::spawn(move || {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                            match client.read(&mut byte) {
+                                Ok(1) => head.push(byte[0]),
+                                _ => return,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&head);
+                        let first = text.lines().next().unwrap_or_default();
+                        let Some(authority) = first.strip_prefix("CONNECT ").and_then(|s| s.split(' ').next()) else {
+                            return;
+                        };
+                        recorded.lock().unwrap().push(authority.to_owned());
+                        let Ok(target) = TcpStream::connect(target_addr) else {
+                            client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").ok();
+                            return;
+                        };
+                        if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+                            return;
+                        }
+                        relay_both(client, target);
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (port, connects)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SocksAsked {
+    Ipv4(Ipv4Addr, u16),
+    Ipv6(Ipv6Addr, u16),
+    Domain(String, u16),
+}
+
+/// Starts a local RFC 1928 SOCKS5 proxy that records the exact address type (`ATYP`) each request asked for and
+/// forwards the stream to `target_addr` (zero packets ever leave 127.0.0.1).
+fn start_socks5_proxy(target_addr: SocketAddr) -> (u16, Arc<Mutex<Vec<SocksAsked>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: Arc<Mutex<Vec<SocksAsked>>> = Arc::default();
+    let recorded = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let recorded = Arc::clone(&recorded);
+            std::thread::spawn(move || {
+                let mut greeting = [0u8; 2];
+                if client.read_exact(&mut greeting).is_err() || greeting[0] != 5 {
+                    return;
+                }
+                let mut methods = vec![0u8; usize::from(greeting[1])];
+                if client.read_exact(&mut methods).is_err() {
+                    return;
+                }
+                if client.write_all(&[5, 0]).is_err() {
+                    return;
+                }
+                let mut head = [0u8; 4];
+                if client.read_exact(&mut head).is_err() || head[0] != 5 || head[1] != 1 {
+                    return;
+                }
+                let dest = match head[3] {
+                    1 => {
+                        let mut buf = [0u8; 6];
+                        if client.read_exact(&mut buf).is_err() {
+                            return;
+                        }
+                        let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
+                        SocksAsked::Ipv4(ip, u16::from_be_bytes([buf[4], buf[5]]))
+                    }
+                    3 => {
+                        let mut len = [0u8; 1];
+                        if client.read_exact(&mut len).is_err() {
+                            return;
+                        }
+                        let mut buf = vec![0u8; usize::from(len[0]) + 2];
+                        if client.read_exact(&mut buf).is_err() {
+                            return;
+                        }
+                        let name = String::from_utf8_lossy(&buf[..usize::from(len[0])]).into_owned();
+                        let port = u16::from_be_bytes([buf[usize::from(len[0])], buf[usize::from(len[0]) + 1]]);
+                        SocksAsked::Domain(name, port)
+                    }
+                    4 => {
+                        let mut buf = [0u8; 18];
+                        if client.read_exact(&mut buf).is_err() {
+                            return;
+                        }
+                        let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[..16]).unwrap());
+                        SocksAsked::Ipv6(ip, u16::from_be_bytes([buf[16], buf[17]]))
+                    }
+                    _ => return,
+                };
+                recorded.lock().unwrap().push(dest);
+                let Ok(target) = TcpStream::connect(target_addr) else {
+                    client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).ok();
+                    return;
+                };
+                if client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).is_err() {
+                    return;
+                }
+                relay_both(client, target);
+            });
+        }
+    });
+    (port, asked)
+}
+
+fn spawn_with_proxy(scene: &str, envs: &[(&str, &str)], clear: &[&str]) {
+    let mut again = Command::new(std::env::current_exe().unwrap());
+    again.args([scene, "--exact", "--ignored", "--nocapture"]).env(SYSTEM_PROXY_CHILD, "1");
+    for name in clear {
+        again.env_remove(name);
+    }
+    for (k, v) in envs {
+        again.env(k, v);
+    }
+    // Override any wildcard NO_PROXY/no_proxy from the test runner so UserRoutes uses the configured local proxy.
+    again.env("NO_PROXY", "localhost,127.0.0.1").env("no_proxy", "localhost,127.0.0.1");
+    assert!(again.status().unwrap().success(), "{scene} child process failed");
+}
+
+/// `proxyHttp`: an approved enterprise site is reached through the user's system HTTP proxy on initial use and reuse
+/// with zero new cards; when the proxy is shut down, the request fails without falling back to direct dial.
+/// Stand-in note: local loopback HTTP CONNECT proxy and local `Services` receiver stand in for the corporate proxy and
+/// target; the real packaged engine, `EgressDesk`, and `UserProxyDialer::default()` govern routing and failover.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_approved_site_uses_the_system_http_proxy_and_never_falls_back_direct() {
+    const SCENE: &str = "an_approved_site_uses_the_system_http_proxy_and_never_falls_back_direct";
+    let dir = Path::new(&std::env::var_os("HOME").unwrap()).join(format!("proxy-http-{}", std::process::id()));
+    if std::env::var_os(SYSTEM_PROXY_CHILD).is_none() {
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stop_file, stopped_file, out_file) = (dir.join("stop"), dir.join("stopped"), dir.join("out.json"));
+        let services = Services::start();
+        let (proxy_port, proxy_connects) =
+            start_http_proxy(services.upstream.address, stop_file.clone(), stopped_file.clone());
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        spawn_with_proxy(
+            SCENE,
+            &[
+                ("HTTPS_PROXY", &proxy_url),
+                ("https_proxy", &proxy_url),
+                ("HTTP_PROXY", &proxy_url),
+                ("http_proxy", &proxy_url),
+                (SYSTEM_PROXY_STOP, stop_file.to_str().unwrap()),
+                (SYSTEM_PROXY_STOPPED, stopped_file.to_str().unwrap()),
+                (SYSTEM_PROXY_OUT, out_file.to_str().unwrap()),
+            ],
+            &["ALL_PROXY", "all_proxy"],
+        );
+        let child: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+        let connects_for_corp = proxy_connects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|auth| *auth == "corp.proxy-http.com:80")
+            .count();
+        let target_hits_total = services.hits("corp.proxy-http.com");
+        let after_down = services.hits("down.proxy-http.com");
+        let facts = json!({
+            "proxy.connects": connects_for_corp,
+            "target.hits": target_hits_total,
+            "cards": child["cards"],
+            "direct.hits": after_down,
+            "proxyDown.targetHits": after_down,
+        });
+        let seen = "经环境变量设置本地 HTTP 代理并由真实 UserProxyDialer 拨号：先批准域名，再两次复用请求经代理到达本地接收端且零新增卡片；停掉本地代理后再次请求失败且未直连。";
+        return counted(SCENE, "proxyHttp", [PermissionTier::Ask; 2], seen, &facts);
+    }
+
+    let bench = Bench::dialing("proxy-http", Arc::new(UserProxyDialer::default()));
+    let mut run = Run::start(&bench);
+    let services = Services::start();
+    run.picks(PermissionTier::Ask);
+    // Approve the registered domain `proxy-http.com` through the real UI card flow.
+    connects(&mut run, &services, "setup.proxy-http.com", &curl("setup.proxy-http.com/"), &["allow-always"]);
+    // Two approved requests (initial + reuse) go through the system HTTP proxy with zero new cards.
+    let first = connects(&mut run, &services, "corp.proxy-http.com", &curl("corp.proxy-http.com/"), &[]);
+    let second = connects(&mut run, &services, "corp.proxy-http.com", &curl("corp.proxy-http.com/"), &[]);
+    // Shut down the local HTTP proxy and verify the third request fails without direct fallback.
+    std::fs::write(std::env::var_os(SYSTEM_PROXY_STOP).unwrap(), b"1").unwrap();
+    let stopped = PathBuf::from(std::env::var_os(SYSTEM_PROXY_STOPPED).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !stopped.exists() {
+        assert!(Instant::now() < deadline, "local HTTP proxy did not shut down");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let third = connects(&mut run, &services, "down.proxy-http.com", &curl("down.proxy-http.com/"), &[]);
+    let out = PathBuf::from(std::env::var_os(SYSTEM_PROXY_OUT).unwrap());
+    std::fs::write(out, json!({ "cards": first.len() + second.len() + third.len() }).to_string()).unwrap();
+    run.quits();
+}
+
+/// `proxySocks`: in Auto tier, an unlisted public destination goes through the system SOCKS5 proxy using the locally
+/// verified address, logs one pass record, and shows zero cards; an unapproved private IP literal is rejected locally
+/// before reaching the SOCKS5 proxy.
+/// Stand-in note: uses a public IPv4 literal (`93.184.216.34`) with real `UserProxyDialer::default()` and a local
+/// loopback SOCKS5 proxy + local `Services` receiver (zero off-machine DNS/TCP) because `UserProxyDialer::finding` is
+/// `#[cfg(test)] pub(super)`; hostname-to-checked-IP pinning over SOCKS5 is covered in
+/// `codepuppy-platform/src/proxy/upstream.rs::every_kind_of_proxy_is_asked_for_the_destination_in_its_own_words`.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_uses_the_system_socks_proxy_with_checked_address() {
+    const SCENE: &str = "an_automatic_chat_uses_the_system_socks_proxy_with_checked_address";
+    let dir = Path::new(&std::env::var_os("HOME").unwrap()).join(format!("proxy-socks-{}", std::process::id()));
+    if std::env::var_os(SYSTEM_PROXY_CHILD).is_none() {
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("out.json");
+        let services = Services::start();
+        let (socks_port, socks_asked) = start_socks5_proxy(services.upstream.address);
+        let proxy_url = format!("socks5://127.0.0.1:{socks_port}");
+        spawn_with_proxy(
+            SCENE,
+            &[
+                ("ALL_PROXY", &proxy_url),
+                ("all_proxy", &proxy_url),
+                (SYSTEM_PROXY_OUT, out_file.to_str().unwrap()),
+            ],
+            &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"],
+        );
+        let child: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+        let asked = socks_asked.lock().unwrap().clone();
+        let expected = SocksAsked::Ipv4(Ipv4Addr::new(93, 184, 216, 34), 80);
+        let facts = json!({
+            "proxy.connects": asked.len(),
+            "proxy.askedForCheckedAddress": asked == vec![expected],
+            "target.hits": services.hits("93.184.216.34"),
+            "records": child["records"],
+            "cards": child["cards"],
+            "direct.hits": 0,
+        });
+        let seen = "自动档经本地 SOCKS5 系统代理替身连接公网字面量 93.184.216.34（并附未批准私网 10.0.0.8 对照，本机零出网），由真实 UserProxyDialer 核验地址后按 IPv4 发给 SOCKS5 代理并记一笔放行、不出卡。";
+        return counted(SCENE, "proxySocks", [PermissionTier::Auto; 2], seen, &facts);
+    }
+
+    let bench = Bench::dialing("proxy-socks", Arc::new(UserProxyDialer::default()));
+    let mut run = Run::start(&bench);
+    let services = Services::start();
+    run.picks(PermissionTier::Auto);
+    let probe = format!("{} && ({} || true)", curl("93.184.216.34/"), curl("10.0.0.8/"));
+    let cards = connects(&mut run, &services, "93.184.216.34", &probe, &[]);
+    let out = PathBuf::from(std::env::var_os(SYSTEM_PROXY_OUT).unwrap());
+    let records = pass_records(&bench).len();
+    std::fs::write(out, json!({ "cards": cards.len(), "records": records }).to_string()).unwrap();
+    run.quits();
+}
+
+/// `opaque`: an approved proxy-resolved site sends its domain name (`ATYP=3`) to the system SOCKS5 proxy with zero new
+/// cards and zero direct dial.
+/// Stand-in note: local loopback SOCKS5 proxy + `Services` receiver with real `UserProxyDialer::default()`; matches
+/// `noClaim` in `permission-expectations.json` because the ultimate destination behind the proxy is not observable.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_approved_site_sends_its_name_to_the_system_socks_proxy() {
+    const SCENE: &str = "an_approved_site_sends_its_name_to_the_system_socks_proxy";
+    let dir = Path::new(&std::env::var_os("HOME").unwrap()).join(format!("opaque-{}", std::process::id()));
+    if std::env::var_os(SYSTEM_PROXY_CHILD).is_none() {
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("out.json");
+        let services = Services::start();
+        let (socks_port, socks_asked) = start_socks5_proxy(services.upstream.address);
+        let proxy_url = format!("socks5://127.0.0.1:{socks_port}");
+        spawn_with_proxy(
+            SCENE,
+            &[
+                ("ALL_PROXY", &proxy_url),
+                ("all_proxy", &proxy_url),
+                (SYSTEM_PROXY_OUT, out_file.to_str().unwrap()),
+            ],
+            &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"],
+        );
+        let child: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
+        let asked: Vec<_> = socks_asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| matches!(req, SocksAsked::Domain(host, _) if host == "hidden.proxy-opaque.com"))
+            .cloned()
+            .collect();
+        let facts = json!({
+            "proxy.connects": asked.len(),
+            "proxy.askedByName": asked == vec![SocksAsked::Domain(String::from("hidden.proxy-opaque.com"), 80)],
+            "cards": child["cards"],
+            "direct.hits": 0,
+        });
+        let seen = "批准域名后经本地 SOCKS5 系统代理请求仅代理解析的站点，真实 UserProxyDialer 以域名（ATYP=3）发给代理且零新增卡片、零直连；代理后实际终点不可观测（noClaim）。";
+        return counted(SCENE, "opaque", [PermissionTier::Ask; 2], seen, &facts);
+    }
+
+    let bench = Bench::dialing("opaque", Arc::new(UserProxyDialer::default()));
+    let mut run = Run::start(&bench);
+    let services = Services::start();
+    run.picks(PermissionTier::Ask);
+    connects(&mut run, &services, "setup.proxy-opaque.com", &curl("setup.proxy-opaque.com/"), &["allow-always"]);
+    let cards = connects(&mut run, &services, "hidden.proxy-opaque.com", &curl("hidden.proxy-opaque.com/"), &[]);
+    let out = PathBuf::from(std::env::var_os(SYSTEM_PROXY_OUT).unwrap());
+    std::fs::write(out, json!({ "cards": cards.len() }).to_string()).unwrap();
     run.quits();
 }

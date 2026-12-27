@@ -1915,6 +1915,8 @@ impl SessionService {
     fn supersede_latest(&mut self, key: &DraftKey, message_id: &MessageId) {
         if let Some(previous) = self.snapshot.latest.insert(key.clone(), message_id.clone())
             && &previous != message_id
+            // Beside the composer it is the message it was.
+            && !self.snapshot.is_in_a_draft(&previous)
             && matches!(
                 self.snapshot.submissions.get(&previous).map(|record| &record.state),
                 Some(SubmissionState::Rejected { .. })

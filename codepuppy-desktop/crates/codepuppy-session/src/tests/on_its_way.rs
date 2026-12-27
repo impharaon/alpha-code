@@ -1082,7 +1082,7 @@ fn a_changed_message_asks_for_the_one_it_was_made_of() {
 fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
     let chat = key(1, Some("ses_1"));
     let mut seen = Vec::new();
-    for is_beside in [true, false] {
+    for (is_beside, is_next_sent) in [(true, false), (true, true), (false, false)] {
         for is_next_run in [false, true] {
             let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
             sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
@@ -1096,6 +1096,12 @@ fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
             }
             let refused = PromptReceipt::from(definite(DefiniteSendError::SelectionFailed));
             sessions.settle_prompt_submission(&submission.message_id, refused).unwrap();
+            if is_next_sent {
+                let next = press(&mut sessions, &chat, &ids);
+                let id = next.submission().message_id.clone();
+                sessions.begin_prompt_submission(next);
+                sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+            }
             if is_next_run {
                 sessions.keep_drafts();
                 let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
@@ -1103,15 +1109,18 @@ fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
                 sessions.apply(Command::UnsentRead { texts }).unwrap();
                 sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
             }
-            if is_beside {
-                let item = sessions.snapshot().waiting_in(&chat).remove(0);
-                sessions.lift(&chat, &item, None).unwrap();
+            // With nothing written there it is in the composer once the chat is shown again.
+            if let Some(item) = sessions.snapshot().waiting_in(&chat).first() {
+                sessions.lift(&chat, item, None).unwrap();
             }
             let again = press(&mut sessions, &chat, &ids);
             let is_it = again.submission().message_id == submission.message_id;
-            seen.push((is_beside, is_next_run, is_it, again.is_unclear, again.submission().parts == submission.parts));
+            let is_whole = again.submission().parts == submission.parts;
+            seen.push((is_beside, is_next_sent, is_next_run, is_it, again.is_unclear, is_whole));
         }
     }
-    let ways = [(true, false), (true, true), (false, false), (false, true)];
-    assert_eq!(seen, ways.map(|(is_beside, is_next_run)| (is_beside, is_next_run, true, false, true)));
+    let same = seen
+        .iter()
+        .map(|&(is_beside, is_next_sent, is_next_run, ..)| (is_beside, is_next_sent, is_next_run, true, false, true));
+    assert_eq!(seen, same.collect::<Vec<_>>());
 }

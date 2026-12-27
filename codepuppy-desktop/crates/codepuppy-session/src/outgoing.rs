@@ -467,6 +467,19 @@ impl OutgoingRecord {
         self.retry_at_ms.is_some()
     }
 
+    /// Whether no engine can be told to have it: it is being taken back or asked for, or its engine is one of `lost`.
+    /// What is being handed over ends with its own answer, and what is in the draft is the user's.
+    pub(crate) fn is_looked_for(&self, lost: &BTreeSet<EngineGeneration>) -> bool {
+        match self.place {
+            OutgoingPlace::Here { .. } | OutgoingPlace::Unknown { .. } => false,
+            OutgoingPlace::Leaving { .. } => true,
+            OutgoingPlace::Going { .. } => !matches!(self.active_step, Some(ActiveStep::Send { .. })),
+            OutgoingPlace::There { engine } => {
+                self.from_restart || matches!(self.active_step, Some(ActiveStep::Ask { .. })) || lost.contains(&engine)
+            }
+        }
+    }
+
     pub const fn is_model_decided(&self) -> bool {
         self.model_decided
     }

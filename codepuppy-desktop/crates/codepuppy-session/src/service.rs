@@ -536,19 +536,12 @@ impl SessionService {
                 self.snapshot.moving.clear();
                 let ids: Vec<MessageId> = self.snapshot.outgoing.keys().cloned().collect();
                 for id in ids {
-                    let action =
-                        self.snapshot.outgoing.get(&id).map(|rec| (rec.place, rec.key.clone(), rec.is_in_draft()));
-                    match action {
-                        Some((OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. }, key, in_draft)) => {
-                            if !in_draft {
-                                self.returned_queued.push(key);
-                            }
-                            self.finish_outgoing_return_to_draft(&id);
-                        }
-                        Some((OutgoingPlace::There { .. }, _, _)) => {
-                            self.snapshot.outgoing.remove(&id);
-                        }
-                        Some((OutgoingPlace::Going { .. } | OutgoingPlace::Unknown { .. }, _, _)) | None => {}
+                    let Some(rec) = self.snapshot.outgoing.get(&id) else { continue };
+                    if rec.is_looked_for(&self.lost_engines) || rec.place.is_here() {
+                        self.returned_queued.push(rec.key.clone());
+                        self.finish_outgoing_return_to_draft(&id);
+                    } else if matches!(rec.place, OutgoingPlace::There { .. }) {
+                        self.snapshot.outgoing.remove(&id);
                     }
                 }
                 self.snapshot.retiring_fences.clear();

@@ -444,23 +444,21 @@ impl HostCore {
         lost: StepOutcome,
         work: impl FnOnce() -> StepOutcome + Send + 'static,
     ) {
+        // The step ends in any case. What is heard once another account is there says nothing of its messages.
+        let unheard = lost.clone();
         let job = Job::on(lane, move || -> Settle<ConversationScope> {
             let out = work();
             Box::new(move |own, st, ef| {
-                if st.is_current() {
-                    own.session.settle_step_outcome(out, now_ms);
-                    ef.look_again(ConversationEffect::PumpOutgoing);
-                }
+                own.session.settle_step_outcome(if st.is_current() { out } else { unheard }, now_ms);
+                ef.look_again(ConversationEffect::PumpOutgoing);
                 None
             })
         })
         .within(&[Scope::Account])
         .lost_untold()
-        .if_lost(move |own, st, ef| {
-            if st.is_current() {
-                own.session.settle_step_outcome(lost, now_ms);
-                ef.look_again(ConversationEffect::PumpOutgoing);
-            }
+        .if_lost(move |own, _, ef| {
+            own.session.settle_step_outcome(lost, now_ms);
+            ef.look_again(ConversationEffect::PumpOutgoing);
         });
         if self.submit(job).is_err() {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);

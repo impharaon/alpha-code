@@ -33,7 +33,7 @@ use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfi
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
-use codepuppy_session::{AttachmentRef, LastModel};
+use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome};
 use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{Message, Node};
 use feature_conversation::{FeatureAction as ConversationAction, HELD, STOP};
@@ -474,6 +474,38 @@ fn a_message_goes_out_only_once_it_is_on_the_disk_and_holds_no_engine_until_then
     run.has_sent(&outside, &["once it is written"]);
     let went_to = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
     assert_eq!(went_to, outside.engine.starts.lock().unwrap().last().unwrap().generation);
+    run.ends();
+}
+
+/// The application ended while the message was handed over, so the next run asks for it. Somebody else signs in before
+/// the answer: what is heard then says nothing any more, and the message is there to be sent again.
+#[test]
+fn a_message_that_is_looked_for_as_the_account_changes_is_in_its_draft_again() {
+    let root = TempRoot::new("send-asked-other", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let kept = root.compose().unsent_texts.path().to_path_buf();
+    let gate = outside.engine.prompts.hold();
+    let run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    press_send(&run.host, run.window, "what became of it");
+    poll_until(&run.host, "that it is handed over", |_| gate.entered() == 1);
+    let as_it_ended = std::fs::read(&kept).unwrap();
+    gate.open();
+    run.ends();
+    std::fs::write(&kept, as_it_ended).unwrap();
+
+    outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent; 8]);
+    let gate = outside.engine.prompts.hold_probes();
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    poll_until(&run.host, "that it is asked for", |_| gate.entered() > 0);
+    sign_in(&run.host, &outside, run.window, "user-other");
+    gate.open();
+    run.host.flush_background();
+    // It was to begin a chat.
+    run.host.open_chat_session(run.window, None).unwrap();
+    assert_eq!((run.draft().as_str(), run.shows(HELD)), ("what became of it", false));
+    assert_eq!(run.host.session_snapshot().outgoing.len(), 0, "nothing is on its way for ever");
     run.ends();
 }
 

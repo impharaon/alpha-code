@@ -738,6 +738,10 @@ impl EngineHold {
         Self { engine, held: Some(held) }
     }
 
+    pub fn generation(&self) -> Option<EngineGeneration> {
+        self.held.as_ref().map(|held| held.ports().generation)
+    }
+
     /// Sends `submission` once. See [`LazyEngine::send`].
     pub fn send(mut self, submission: &PromptSubmissionSnapshot, earlier: Option<&SentCommand>) -> PromptReceipt {
         // The hold is full until it is sent on or dropped.

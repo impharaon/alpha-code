@@ -433,6 +433,45 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
     run.ends();
 }
 
+/// What could not be written down is not sent: the application may end with it on its way, and nobody would know of
+/// it then. It waits where the user sees it, however often that is tried, and keeps no engine from making room for the
+/// next one. Once it is written down it goes out, once.
+#[test]
+fn a_message_goes_out_only_once_it_is_on_the_disk_and_holds_no_engine_until_then() {
+    let root = TempRoot::new("send-unwritten", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let kept = root.compose().unsent_texts.path().to_path_buf();
+    let starts = outside.engine.hold_starts();
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    // Something else stands where the texts are kept.
+    std::fs::remove_file(&kept).ok();
+    std::fs::create_dir_all(kept.join("in the way")).unwrap();
+    press_send(&run.host, run.window, "once it is written");
+    starts.open();
+    let passes = || {
+        run.host.flush_background();
+        outside.clock.advance_millis(31_000);
+        run.host.poll_background();
+    };
+    (0..4).for_each(|_| passes());
+    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true), "it is written nowhere");
+
+    let before = outside.engine.start_count();
+    outside.engine.take_folder_back();
+    (0..4).for_each(|_| passes());
+    assert_eq!(outside.engine.start_count(), before + 1, "the engine made room for the next one meanwhile");
+    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true));
+
+    std::fs::remove_dir_all(&kept).unwrap();
+    outside.clock.advance_millis(31_000);
+    run.has_sent(&outside, &["once it is written"]);
+    let went_to = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
+    assert_eq!(went_to, outside.engine.starts.lock().unwrap().last().unwrap().generation);
+    run.ends();
+}
+
 /// Why a message did not go out is said in the chat it is of, wherever the window is by then.
 #[test]
 fn a_message_that_cannot_go_out_is_told_of_in_its_own_chat_only() {

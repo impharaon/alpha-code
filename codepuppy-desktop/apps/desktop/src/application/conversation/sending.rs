@@ -14,7 +14,7 @@ use codepuppy_session::outgoing::{
     submission_words,
 };
 use codepuppy_session::{
-    EnginePresence, HeldBack, LiveEngine, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, SentCommand, StartedChat,
+    EnginePresence, LiveEngine, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, SentCommand, StartedChat,
     SubmissionRecord, plan_outgoing_steps,
 };
 
@@ -31,14 +31,12 @@ pub(super) struct HostSend {
     epoch: AccountEpoch,
     asked: ChatChoice,
     starting: Option<StartingEngine>,
-    held: Option<(EngineGeneration, EngineHold)>,
     is_answered: bool,
-    save_rx: Option<Receiver<bool>>,
 }
 
 impl HostSend {
     const fn new(epoch: AccountEpoch, asked: ChatChoice) -> Self {
-        Self { epoch, asked, starting: None, held: None, is_answered: false, save_rx: None }
+        Self { epoch, asked, starting: None, is_answered: false }
     }
 
     pub(super) const fn waits_for_engine(&self) -> bool {
@@ -47,14 +45,14 @@ impl HostSend {
 }
 
 #[derive(Clone, Copy)]
-struct SendCtx(Option<WindowId>, Option<EngineGeneration>, u64);
+struct SendCtx(Option<WindowId>, Option<EngineGeneration>);
 
 type SendCall = Box<dyn FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt + Send>;
 
 impl Own<'_, ConversationScope> {
     fn prompt_ended(&mut self, ctx: SendCtx, id: &MessageId, r: PromptReceipt, st: Standing, ef: &mut Effects) {
-        let SendCtx(win, eng, now_ms) = ctx;
-        let out = self.session.end_outgoing_send(id, eng, r, st.is_current(), now_ms);
+        let SendCtx(win, eng) = ctx;
+        let out = self.session.end_outgoing_send(id, eng, r, st.is_current());
         out.call_stopped.into_iter().for_each(|s| ef.raise(EngineEffect::CallStopped(s)));
         out.read_again.into_iter().for_each(|s| ef.raise(EngineEffect::ReadAgain(s)));
         if let Some(k) = out.command_unread {
@@ -353,42 +351,23 @@ impl HostCore {
         }
     }
 
-    fn adopt_held_engine(
-        &mut self,
-        id: &MessageId,
-        lazy: Arc<LazyEngine>,
-        held: HeldEngine,
-        check_fence: bool,
-    ) -> bool {
-        let g = held.ports().generation;
-        if check_fence && lazy.keeps_out_of_the_fence_of(g) {
-            lazy.give_back(held);
-            return false;
-        }
-        let hold = EngineHold::new(lazy, held);
-        let keep = self.conversation.snapshot().outgoing.get(id).is_some_and(|r| r.place.is_here());
-        if let (true, Some(hs)) = (keep, self.conversation.host_sends.get_mut(id)) {
-            hs.held = Some((g, hold));
-        } else {
-            drop(hold);
+    /// The engine `id` asked for runs, and is let go of again: a message holds one only as it is handed over, or what
+    /// keeps it here would keep the engine from making room for the next one. Returns whether that engine may have it.
+    fn engine_runs_for(&mut self, id: &MessageId, lazy: &LazyEngine, held: HeldEngine) -> bool {
+        let may_have_it = !lazy.keeps_out_of_the_fence_of(held.ports().generation);
+        lazy.give_back(held);
+        if let Some(hs) = self.conversation.host_sends.get_mut(id) {
+            (hs.starting, hs.is_answered) = (None, true);
         }
         self.take_over_engine();
-        true
+        may_have_it
     }
 
-    fn settle_engine_poll(&mut self, id: &MessageId, poll: EnginePoll, lazy: &Arc<LazyEngine>) -> bool {
+    fn settle_engine_poll(&mut self, id: &MessageId, poll: EnginePoll, lazy: &LazyEngine) {
         match poll {
-            EnginePoll::Starting => false,
-            EnginePoll::Ready(held) => {
-                if let Some(hs) = self.conversation.host_sends.get_mut(id) {
-                    (hs.starting, hs.is_answered) = (None, true);
-                }
-                self.adopt_held_engine(id, Arc::clone(lazy), held, true)
-            }
-            EnginePoll::Failed(err) => {
-                self.fail_waiting_here(&err);
-                false
-            }
+            EnginePoll::Starting => {}
+            EnginePoll::Ready(held) => _ = self.engine_runs_for(id, lazy, held),
+            EnginePoll::Failed(err) => self.fail_waiting_here(&err),
         }
     }
 
@@ -495,21 +474,18 @@ impl HostCore {
             }
             OutgoingStep::PrepareEngine { id } => self.prepare_outgoing_engine(id),
             OutgoingStep::Save { id, for_engine } => {
-                let Ok((rx, _)) = self.commit_unsent_on_host(Some((id.clone(), *for_engine, now_ms))) else {
-                    self.conversation.session.outgoing_step_not_begun(id, now_ms);
-                    return false;
+                let is_there = match self.commit_unsent_on_host(Some((id.clone(), *for_engine, now_ms))) {
+                    // The disk has it as it is. Else the write says itself how it ended.
+                    Ok((write, _)) => write.is_none(),
+                    Err(()) => {
+                        self.conversation.session.outgoing_step_not_begun(id, now_ms);
+                        false
+                    }
                 };
-                let advance = rx.is_none() || (for_engine.is_some() && self.conversation.host_sends.contains_key(id));
-                if let (Some(rx), Some(_), Some(hs)) = (rx, *for_engine, self.conversation.host_sends.get_mut(id)) {
-                    hs.save_rx = Some(rx);
-                }
-                advance.then(|| self.conversation.session.settle_outgoing_save(id, *for_engine, true, now_ms));
-                advance
+                is_there.then(|| self.conversation.session.settle_outgoing_save(id, *for_engine, true, now_ms));
+                is_there
             }
-            OutgoingStep::Send { id, engine } => {
-                self.execute_outgoing_send(id, *engine, now_ms);
-                false
-            }
+            OutgoingStep::Send { id, engine } => self.execute_outgoing_send(id, *engine, now_ms),
             OutgoingStep::Withdraw { id, engine, session, item } => {
                 let (g, ctl) = (*engine, EngineControl::CancelQueued { session: session.clone(), item: item.clone() });
                 let Some(l) = self.server.engine().cloned() else {
@@ -598,66 +574,47 @@ impl HostCore {
         let d = EngineDemand::user(CONVERSATION_SEND);
         let demand = if rec.is_model_decided() { d } else { EngineDemand { subject: d.subject, ..DISCOVERY } };
         let Some((lazy, held)) = self.request_engine_for(id, &rec, demand) else { return false };
-        if !self.adopt_held_engine(id, lazy, held, rec.is_model_decided()) {
-            return false;
-        }
-        if let Some(hs) = self.conversation.host_sends.get_mut(id) {
-            hs.is_answered = true;
-        }
-        !rec.is_model_decided() && self.verify_outgoing_model(id, &rec, true).is_some() || rec.is_model_decided()
+        let may_have_it = self.engine_runs_for(id, &lazy, held);
+        if rec.is_model_decided() { may_have_it } else { self.verify_outgoing_model(id, &rec, true).is_some() }
     }
 
-    fn execute_outgoing_send(&mut self, id: &MessageId, target_gen: EngineGeneration, now_ms: u64) {
-        let Some(mut rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return };
+    /// Hands `id` over to the engine of `target_gen`, which it holds from here on. Returns whether its next step is
+    /// another one by now.
+    fn execute_outgoing_send(&mut self, id: &MessageId, target_gen: EngineGeneration, now_ms: u64) -> bool {
+        let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
         self.conversation.ensure_host_send(id, &rec, self.account.epoch());
-        let saved_rx = self.conversation.host_sends.get_mut(id).and_then(|hs| hs.save_rx.take());
         let asked_in = self.windows.contains_key(&rec.key.window).then_some(rec.key.window);
         let call: SendCall = if let Some(lazy) = self.server.engine().cloned() {
-            let kept = self
-                .conversation
-                .host_sends
-                .get_mut(id)
-                .and_then(|hs| hs.held.take())
-                .filter(|(g, _)| *g == target_gen && !lazy.keeps_out_of_the_fence_of(target_gen))
-                .map(|(_, h)| h);
-            let hold = if let Some(h) = kept {
-                h
-            } else {
-                let Some((lazy, held)) = self.request_engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND))
-                else {
-                    return;
-                };
-                if held.ports().generation != target_gen || lazy.keeps_out_of_the_fence_of(target_gen) {
-                    lazy.give_back(held);
-                    self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
-                    return;
-                }
-                EngineHold::new(lazy, held)
+            let Some((_, held)) = self.request_engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND)) else {
+                return false;
             };
-            self.take_over_engine();
-            if self.verify_outgoing_model(id, &rec, true).is_none() {
-                return;
+            let hold = EngineHold::new(Arc::clone(&lazy), held);
+            if hold.generation() != Some(target_gen) || lazy.keeps_out_of_the_fence_of(target_gen) {
+                self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
+                return false;
             }
-            let Some(updated) = self.conversation.snapshot().outgoing.get(id).cloned() else { return };
-            rec = updated;
+            self.take_over_engine();
+            match self.verify_outgoing_model(id, &rec, true) {
+                None => return false,
+                // It goes out as another one than the disk has.
+                Some(true) => return true,
+                Some(false) => {}
+            }
             Box::new(move |sub, earlier| hold.send(sub, earlier))
         } else {
             let Some(prompts) = self.server.prompts().cloned() else {
                 self.come_back_outgoing(id, Some(SendNotice::EngineOffline));
-                return;
+                return false;
             };
             Box::new(move |sub, earlier| codepuppy_session::send_prepared(prompts.as_ref(), sub, earlier))
         };
         self.conversation.session.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: target_gen });
         let Ok((lane, turn)) = self.way_out(&rec.submission) else {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);
-            return;
+            return false;
         };
         let (sent, prompts, check) = (rec.to_prepared(), self.server.prompts().cloned(), self.file_check());
-        let job = send_job(lane, SendCtx(asked_in, Some(target_gen), now_ms), id.clone(), move || {
-            if saved_rx.is_some_and(|rx| !rx.recv().unwrap_or(false)) {
-                return PromptReceipt::held_back(HeldBack::DiskWriteFailed);
-            }
+        let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
             match (check.holds_back(sent.submission()), &prompts) {
                 (Some(why), _) => PromptReceipt::held_back(why),
@@ -667,11 +624,12 @@ impl HostCore {
         });
         let Ok(_) = self.submit(job) else {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);
-            return;
+            return false;
         };
         self.kernel.redraw();
         self.drain_checkpoint_notices();
         self.note_send(id);
+        false
     }
 
     pub(in crate::application) fn finish_waiting_sends(&mut self) -> bool {
@@ -732,7 +690,7 @@ impl HostCore {
             let message = sent.submission().message_id.clone();
             own.session.begin_prompt_submission(sent);
             let receipt = PromptReceipt::from(codepuppy_contracts::session::PromptAdmission::Admitted);
-            own.prompt_ended(SendCtx(Some(window), None, 0), &message, receipt, Standing::Current, effects);
+            own.prompt_ended(SendCtx(Some(window), None), &message, receipt, Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));
     }

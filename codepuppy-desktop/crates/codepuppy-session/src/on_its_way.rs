@@ -17,7 +17,7 @@ use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptS
 
 use crate::comments::{Claim, ReviewComment, is_comments};
 use crate::composer::{SentCommand, mention_parts};
-use crate::outgoing::{OutgoingPlace, OutgoingRecord};
+use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 use crate::{
     Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
@@ -328,8 +328,12 @@ impl SessionService {
     /// until the engine has it with the message.
     pub(crate) fn leaves(&mut self, prepared: &PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, comments, .. } = prepared;
-        let prior_engine = self.snapshot.outgoing.get(&submission.message_id).and_then(|prev| prev.place.engine());
+        let previous = self.snapshot.outgoing.get(&submission.message_id);
+        let prior_engine = previous.and_then(|previous| previous.place.engine());
+        // A write that is on its way ends for the message all the same, but it does not have what goes out now.
+        let is_written = previous.is_some_and(|previous| matches!(previous.active_step, Some(ActiveStep::Save { .. })));
         let mut record = OutgoingRecord::from_prepared(prepared);
+        record.active_step = is_written.then_some(ActiveStep::Save { for_engine: None });
         if let Some(old) = prior_engine {
             record.place = OutgoingPlace::Here { prior_engine: Some(old) };
             record.is_unclear = true;

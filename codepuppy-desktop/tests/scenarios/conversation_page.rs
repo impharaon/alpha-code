@@ -1763,7 +1763,8 @@ fn a_message_sent_while_running_does_not_flash_in_the_conversation() {
         vec![(String::from("wait in line"), Some(waits_words.clone()), false)],
         "pressed follow-up must stand in the queue as Waiting to be sent"
     );
-    gate.wait_entered(1);
+    // It is written down first, and the host hears from the disk that it is.
+    until(&mut rt, "that it is in flight", |_| gate.entered() == 1);
     rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rows(&rt), ["first"], "in-flight follow-up must not flash in the conversation timeline");

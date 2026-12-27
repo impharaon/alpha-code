@@ -417,6 +417,12 @@ impl OutgoingRecord {
         }
     }
 
+    /// The disk does not have this record as it is, so it leaves for no engine.
+    const fn is_not_saved(&mut self) {
+        self.saved_for = None;
+        self.disk_dirty = true;
+    }
+
     pub(crate) fn note_failure(&mut self, now_ms: u64) {
         self.active_step = None;
         self.failures = self.failures.saturating_add(1);
@@ -844,6 +850,8 @@ impl SessionService {
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     let was_here = rec.persisted_place().is_here();
                     rec.active_step = Some(ActiveStep::Save { for_engine: *for_engine });
+                    // Written is the record as it is now. What changes from here on is not.
+                    rec.disk_dirty = false;
                     if was_here && !rec.persisted_place().is_here() && !rec.is_in_draft() {
                         strip_rec = Some(rec.clone());
                     }
@@ -939,12 +947,16 @@ impl SessionService {
             if let Some(engine) = send_engine {
                 rec.place = OutgoingPlace::Here { prior_engine: rec.is_unclear.then_some(engine) };
             }
+            if matches!(rec.active_step, Some(ActiveStep::Save { .. })) {
+                rec.is_not_saved();
+            }
             rec.note_queue_refused(now_ms);
         }
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// Settles a `Save` step (`saved == true` when `UnsentTextsFileStore::commit` succeeded).
+    /// The write a `Save` step for `for_engine` waited for ended: `saved` is what the disk said. Only that lets the
+    /// message leave for that engine, and only as it was written: one that changed since is written once more.
     pub fn settle_outgoing_save(
         &mut self,
         id: &MessageId,
@@ -953,19 +965,19 @@ impl SessionService {
         now_ms: u64,
     ) {
         let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
-        if matches!(rec.active_step, Some(ActiveStep::Save { .. })) {
-            rec.active_step = None;
-        }
-        if saved {
-            if let Some(eng) = for_engine {
-                rec.saved_for = Some(eng);
-            }
-            rec.disk_dirty = false;
+        let Some(ActiveStep::Save { for_engine: asked }) = rec.active_step else { return };
+        rec.active_step = None;
+        if asked != for_engine {
+            // A write from before the message was sent once more.
+            rec.is_not_saved();
+        } else if saved {
+            rec.saved_for = for_engine.filter(|_| !rec.disk_dirty);
             rec.clear_backoff();
         } else {
-            rec.disk_dirty = true;
+            rec.is_not_saved();
             rec.note_failure(now_ms);
         }
+        self.snapshot.sync_outgoing_to_unsent();
     }
 
     /// Settles a `Withdraw` (`CancelQueued`) step on `engine`. Always transitions to `Ask` so the read-only
@@ -1002,9 +1014,10 @@ impl SessionService {
         now_ms: u64,
     ) {
         let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
-        if matches!(rec.active_step, Some(ActiveStep::Ask { engine: e }) if e == engine) {
-            rec.active_step = None;
+        if rec.active_step != Some(ActiveStep::Ask { engine }) {
+            return;
         }
+        rec.active_step = None;
         match outcome {
             QueuedProbe::StillUnknown => {
                 rec.note_failure(now_ms);
@@ -1509,14 +1522,9 @@ impl SessionService {
         sent_engine: Option<EngineGeneration>,
         receipt: PromptReceipt,
         is_current: bool,
-        now_ms: u64,
     ) -> EndedOutgoingSend {
         if !self.outgoing_awaits_send_from(id, sent_engine) {
             return EndedOutgoingSend::default();
-        }
-        if matches!(receipt.held_back, Some(HeldBack::DiskWriteFailed)) {
-            self.outgoing_step_not_begun(id, now_ms);
-            return EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };
         }
         let sub_rec = self.snapshot.submissions.get(id);
         let sent_in = sub_rec.map(|r| r.key.clone());
@@ -1531,7 +1539,6 @@ impl SessionService {
                 match why {
                     HeldBack::CommandUnread => out.command_unread = Some(key),
                     HeldBack::File(f) => out.refused_file = Some((key, f)),
-                    HeldBack::DiskWriteFailed => {}
                 }
             }
             return out;

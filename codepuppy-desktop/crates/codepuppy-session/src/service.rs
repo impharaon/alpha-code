@@ -131,8 +131,6 @@ pub enum HeldBack {
     /// The engine did not say whether it calls something, or what its chat has.
     CommandUnread,
     File(RefusedFile),
-    /// Disk commit failed before leaving for the engine; retry after backoff (Rule 1 & 3).
-    DiskWriteFailed,
 }
 
 /// A file a message names or carries that does not go along.

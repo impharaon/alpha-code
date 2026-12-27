@@ -58,7 +58,7 @@ pub use files::{
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
-    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
+    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, typed_directory, wsl_unc_path,
 };
 pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
 pub use links::{LinkTarget, link_target};

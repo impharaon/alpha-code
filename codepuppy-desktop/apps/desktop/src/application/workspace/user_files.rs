@@ -184,7 +184,7 @@ impl HostCore {
         let hand = move || -> Settle<WorkspaceScope> {
             // The page says what is wrong with a file that is not there; whether another program may have it
             // is asked where it is handed over, and editor choice follows the real resolved target name.
-            let done = real_file(&disk, &file).and_then(|real| {
+            let done = disk.real(&file).map_err(|error| DomainError::File(error).into()).and_then(|real| {
                 let to = match to {
                     HandOn::Open { editor: Some(editor) } => {
                         let target_name = real.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
@@ -258,14 +258,14 @@ impl HostCore {
         let (file, disk) = (self.file_in(window, path)?, self.workspace.disk.clone());
         let is_typed = self.workspace.service.with_work(window, |work| work.is_changed(&file));
         let look = move || -> Settle<WorkspaceScope> {
-            let found = if is_typed { Ok(()) } else { real_file(&disk, &file).map(drop) };
+            let found = if is_typed { Ok(()) } else { disk.real(&file).map(drop) };
             Box::new(move |_, _, effects| match found {
                 Ok(()) => {
                     let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();
                     effects.raise(HostEffect::AskSystem { window, ask: SystemAsk::SaveCopy { file, name } });
                     None
                 }
-                Err(error) => Some(error),
+                Err(error) => Some(DomainError::File(error).into()),
             })
         };
         Ok(self.submit(Job::on(LaneName::Folder, look).asked_in(window))?)
@@ -361,15 +361,6 @@ fn real_place(path: &Path) -> Option<CanonicalDirectory> {
     let real = |path: &Path| directory_identity(path).ok().map(|real| real.canonical);
     let real = real(path).or_else(|| Some(real(path.parent()?)?.join(path.file_name()?)))?;
     CanonicalDirectory::new(real.to_str()?).ok()
-}
-
-/// The real path of `file`, which another program is to get. Something else in its place is as good as gone.
-fn real_file(disk: &FolderDisk, file: &DraftKey) -> Result<PathBuf, HostError> {
-    use codepuppy_workspace::FileFailure;
-    disk.files.real(&file.directory, &file.path).map_err(|failure| {
-        let failure = if failure == FileFailure::NotAFile { FileFailure::Missing } else { failure };
-        DomainError::File(failure.into()).into()
-    })
 }
 
 impl DesktopHost {

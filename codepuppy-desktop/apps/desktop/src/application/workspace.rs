@@ -21,7 +21,7 @@ use codepuppy_platform::{
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FileDraft, FileError, FileSave, FolderChange, FolderDisk,
-    FolderNews, IdentityError, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork, ways_to,
+    FolderNews, IdentityError, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork, typed_directory, ways_to,
 };
 use feature_workspace::{
     ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
@@ -768,7 +768,7 @@ impl HostCore {
         by_user: bool,
     ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
         let make = self.workspace.folders.maker(directory.as_str());
-        let attached = make().and_then(|()| attach_window(&self.workspace.service, directory, window));
+        let attached = make().and_then(|()| attach_window(&self.workspace.service, directory.as_str(), window));
         let attached = opened(attached, by_user.then_some(&self.workspace.projects));
         self.workspace.sync_roots();
         if let Ok((_, folder)) = &attached {
@@ -869,7 +869,7 @@ impl HostCore {
         let find = move || -> Settle<WorkspaceScope> {
             let last = store.read().ok().and_then(|document| document.state().last_active_workspace);
             let attach = |folder: CanonicalDirectory| {
-                let attached = |window| Some((window, attach_window(&service, &folder, window).ok()?));
+                let attached = |window| Some((window, attach_window(&service, folder.as_str(), window).ok()?));
                 windows.into_iter().filter_map(attached).collect()
             };
             // One that is gone or cannot be read now stays stored: it may be there the next time.
@@ -933,7 +933,7 @@ impl HostCore {
             let service = Arc::clone(&self.workspace.service);
             let make = self.workspace.folders.maker(directory.as_str());
             let lookup = move || -> Settle<WorkspaceScope> {
-                let found = make().and_then(|()| attach_window(&service, &directory, window));
+                let found = make().and_then(|()| attach_window(&service, directory.as_str(), window));
                 let found = opened(found, projects.as_ref());
                 Box::new(move |_, _, effects| {
                     effects.look_again(WorkspaceEffect::FolderFound { window, found });
@@ -1492,11 +1492,13 @@ impl HostCore {
         self.look_for_directory(window, path, elsewhere.then_some(Surface::Conversation))
     }
 
-    fn look_for_directory(&mut self, window: WindowId, path: String, then: Option<Surface>) -> Result<(), HostError> {
+    fn look_for_directory(&mut self, window: WindowId, typed: String, then: Option<Surface>) -> Result<(), HostError> {
         let (service, projects) = (Arc::clone(&self.workspace.service), self.workspace.projects.clone());
+        let home = codepuppy_platform::user_home().ok();
+        let path = typed_directory(&typed, home.as_deref()).map_err(DomainError::Identity)?;
         let make = self.workspace.folders.maker(&path);
         let lookup = move || -> Settle<WorkspaceScope> {
-            let found = make().and_then(|()| attach_typed(&service, &path, window));
+            let found = make().and_then(|()| attach_window(&service, &path, window));
             let found = opened(found, Some(&projects));
             Box::new(move |_, _, effects| {
                 effects.look_again(WorkspaceEffect::DirectoryFound { window, found, then });
@@ -1999,37 +2001,8 @@ fn terminal_not_started(folder: &Path, error: PtyError) -> DomainError {
 
 /// Attaches `window` to the workspace of `directory` on the managed server. The folder is looked up
 /// on the calling thread.
-fn attach_window(
-    service: &DesktopWorkspaces,
-    directory: &CanonicalDirectory,
-    window: WindowId,
-) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
-    attach_path(service, directory.as_str().to_owned(), window)
-}
-
-/// [`attach_window`] for a path as the user typed it, `~` for their home folder included.
-fn attach_typed(
-    service: &DesktopWorkspaces,
-    typed: &str,
-    window: WindowId,
-) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
-    let below_home = typed.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
-    let home = below_home.and_then(|rest| {
-        let home = codepuppy_platform::user_home().ok()?;
-        Some(home.join(rest.trim_start_matches(['/', '\\'])).to_string_lossy().into_owned())
-    });
-    let path = home.unwrap_or_else(|| typed.to_owned());
-    if !Path::new(&path).is_absolute() {
-        return Err(DomainError::Identity(IdentityError::Unresolvable(StorageFailure::NotAFile)).into());
-    }
-    attach_path(service, path, window)
-}
-
-fn attach_path(
-    service: &DesktopWorkspaces,
-    directory: String,
-    window: WindowId,
-) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
+fn attach_window(service: &DesktopWorkspaces, directory: &str, window: WindowId) -> FolderFound {
+    let directory = directory.to_owned();
     let command = WorkspaceCommand::Attach { owner: ServerOwner::Managed, endpoint: None, directory, window };
     let attached = service.handle(command)?.attached.ok_or(HostError::NoWorkspace)?;
     Ok((attached.workspace, attached.directory))

@@ -564,6 +564,14 @@ impl FolderDisk {
         FileDraft::open_with_identity(bytes, identity).ok_or(FileError::NoText)
     }
 
+    /// The real path of `file`, which another program is to get. Something else in its place is as good as gone.
+    pub fn real(&self, file: &DraftKey) -> Result<PathBuf, FileError> {
+        self.files.real(&file.directory, &file.path).map_err(|failure| match failure {
+            FileFailure::NotAFile => FileError::Gone,
+            other => other.into(),
+        })
+    }
+
     /// Writes `save` as one step while its file still holds what the user last saw: what somebody else
     /// wrote since is never lost. One that was sent before is only looked up.
     pub fn save(&self, save: &FileSave, closes: Closes<'_>) -> SaveOutcome {
@@ -734,6 +742,8 @@ mod tests {
         recovered: Mutex<usize>,
         /// What another program writes right after the next commit.
         written_after: Mutex<Option<&'static [u8]>>,
+        /// Why there is no real path of a file.
+        unreal: Mutex<Option<FileFailure>>,
     }
 
     /// The stamp of a file that holds `bytes`.
@@ -776,7 +786,7 @@ mod tests {
         }
 
         fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
-            Ok(Path::new(root.as_str()).join(path))
+            self.unreal.lock().unwrap().map_or_else(|| Ok(Path::new(root.as_str()).join(path)), Err)
         }
 
         fn read(&self, _: &CanonicalDirectory, _: &str) -> Result<Vec<u8>, FileFailure> {
@@ -872,6 +882,22 @@ mod tests {
         second.ask_more(src(), &shares(&[&first, &second]), TREE_ROWS);
         assert_eq!(shares(&[&first, &second]), second);
         assert_eq!((second.folders[&src()], second.rows), (3 * FOLDER_ENTRIES, 2 * TREE_ROWS));
+    }
+
+    #[test]
+    fn another_program_gets_a_file_and_nothing_else_in_its_place() {
+        let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
+        let fake = FakeDisk::with_file(b"one\n", 10);
+        let disk = FolderDisk { files: fake.clone(), store: fake.clone(), git: Arc::new(NoGit) };
+        assert_eq!(disk.real(&key), Ok(PathBuf::from("/repo/a.txt")));
+        for (failure, said) in [
+            (FileFailure::NotAFile, FileError::Gone),
+            (FileFailure::Missing, FileError::Gone),
+            (FileFailure::Outside, FileError::NotInFolder),
+        ] {
+            *fake.unreal.lock().unwrap() = Some(failure);
+            assert_eq!(disk.real(&key), Err(said), "{failure}");
+        }
     }
 
     #[test]

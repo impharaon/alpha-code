@@ -101,9 +101,7 @@ use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
-use codepuppy_extensions::recovery::{
-    StoredQuarantine, effective_quarantine, plan_startup_recovery, settle_left_over_attempts,
-};
+use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
 pub use codepuppy_extensions::secrets::PackageCredential;
 use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
@@ -127,10 +125,9 @@ use codepuppy_preview::PreviewReadError;
 pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
     CommittedLedgerRead, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord, HostCodeAttemptRecord,
-    HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerConsents, LedgerMarks,
-    LedgerPackage, LedgerScope, LedgerStoreError, Materialization, PackageCommitError, PackageConfig, PackageInstall,
-    PackageKey, PackageTree, PackagesLedgerStore, ProjectTrustRecord, PublishError, RecoveredLedger, SecretOpenPlan,
-    TrustDecision, content_of, write_tree,
+    HostCodePhase, LedgerComponentKind, LedgerConsents, LedgerMarks, LedgerPackage, LedgerScope, LedgerStoreError,
+    Materialization, PackageCommitError, PackageConfig, PackageInstall, PackageKey, PackageTree, PackagesLedgerStore,
+    ProjectTrustRecord, PublishError, RecoveredLedger, SecretOpenPlan, TrustDecision, content_of, write_tree,
 };
 use codepuppy_storage::{
     EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding, PackagesDb,
@@ -1158,9 +1155,6 @@ pub struct ExtensionsHost {
     /// Whether the engines that run work by the user's own configuration, which they load with the packages.
     configuration: ConfigurationUse,
     supervisor: HostCodeSupervisor,
-    /// Quarantines the supervisor tripped that the ledger has not recorded yet; retried before the
-    /// next change so a crashing package never stays live in the snapshot by accident.
-    unsaved: Vec<HostCodeQuarantine>,
     /// The latest time this host was told, for changes asked for without one.
     last_seen: UtcTimestamp,
     /// What the engines that run have read of the packages.
@@ -1446,7 +1440,6 @@ impl ExtensionsHost {
             roots,
             configuration: ConfigurationUse::default(),
             supervisor,
-            unsaved: Vec::new(),
             looks: 0,
             last_seen: now,
             loads: Loads::default(),
@@ -1836,25 +1829,8 @@ impl ExtensionsHost {
             }
         };
         self.committed = committed;
-        let stored_quarantines = quarantined
-            .into_iter()
-            .map(|q| StoredQuarantine {
-                package: q.package,
-                reason: plugin_code::supervisor_reason(q.reason),
-                tripped_at: q.tripped_at,
-                crash_count: q.crash_count,
-            })
-            .collect();
-        let begun = left_attempts
-            .iter()
-            .map(|load| BeginAttempt {
-                attempt_id: load.attempt.clone(),
-                package: load.package.clone(),
-                generation: load.generation,
-                started_at: load.started_at,
-            })
-            .collect();
-        let disposition = plan_startup_recovery(startup, stored_quarantines, begun);
+        let begun = left_attempts.iter().map(HostCodeAttemptRecord::begun).collect();
+        let disposition = plan_startup_recovery(startup, quarantined, begun);
         if disposition.publish_snapshot {
             if let Some(plan) = self.plan_secret_opens() {
                 self.apply_secret_opens(plan.run());
@@ -1867,7 +1843,7 @@ impl ExtensionsHost {
         if !disposition.tell_left_under_way.is_empty() {
             let events = settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
             self.attempts.extend(left_attempts.into_iter().map(|load| (load.attempt.clone(), load)));
-            self.record(&events, now, None);
+            self.record(&events, now);
         }
     }
 
@@ -2012,7 +1988,7 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         self.observe(at);
         let mut record = admit(install).map_err(CustomizationError::Refused)?;
-        self.save_quarantines(at).ok();
+        self.save_quarantines(at);
         let key = PackageKey { id: record.package_id.clone(), scope: record.scope.install_scope() };
         if let Some(previous) = self.committed.packages.iter().find(|row| row.key == key) {
             // An update keeps the components the user switched; host code follows its consent.
@@ -2062,7 +2038,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at).ok();
+        self.save_quarantines(at);
         let mut rows = self.committed.packages.iter();
         if enabled && rows.any(|row| row.key == *key && self.awaits_code_consent(row)) {
             return Err(CustomizationError::CodeNotAllowed);
@@ -2081,7 +2057,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at).ok();
+        self.save_quarantines(at);
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
@@ -2119,7 +2095,7 @@ impl ExtensionsHost {
     /// behind the user's back.
     pub fn uninstall(&mut self, key: &PackageKey, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at).ok();
+        self.save_quarantines(at);
         self.db(at)?.uninstall_package_tx(key, at)?;
         // Of what they agreed to before, nothing may bring it back.
         self.removals.record_removal(key.clone());

@@ -14,6 +14,7 @@ pub use codepuppy_extensions::admission::LedgerEntryKind as LedgerComponentKind;
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 pub use codepuppy_extensions::key::PackageKey;
+use codepuppy_extensions::supervisor::{BeginAttempt, TripReason};
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -288,6 +289,18 @@ pub struct HostCodeAttemptRecord {
     pub phase: HostCodePhase,
 }
 
+impl HostCodeAttemptRecord {
+    /// What the supervisor is told of it.
+    pub fn begun(&self) -> BeginAttempt {
+        BeginAttempt {
+            attempt_id: self.attempt.clone(),
+            package: self.package.clone(),
+            generation: self.generation,
+            started_at: self.started_at,
+        }
+    }
+}
+
 /// The signed catalog target a `channel:*` document points at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelTarget {
@@ -316,60 +329,28 @@ pub enum ChannelUpdate {
     Unchanged,
 }
 
-/// `components.trip_reason`: why a package's host code was quarantined (the schema's closed set).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HostCodeTripReason {
-    LoadFailed,
-    EngineExit,
-    StartupStall,
-    HeartbeatLost,
-    IncompleteStart,
-    ReservedId,
-}
-
-impl HostCodeTripReason {
-    pub const ALL: [HostCodeTripReason; 6] = [
-        Self::LoadFailed,
-        Self::EngineExit,
-        Self::StartupStall,
-        Self::HeartbeatLost,
-        Self::IncompleteStart,
-        Self::ReservedId,
-    ];
-
-    pub(super) const fn column(self) -> &'static str {
-        match self {
-            Self::LoadFailed => "load-failed",
-            Self::EngineExit => "engine-exit",
-            Self::StartupStall => "startup-stall",
-            Self::HeartbeatLost => "heartbeat-lost",
-            Self::IncompleteStart => "incomplete-start",
-            Self::ReservedId => "reserved-id",
+/// `components.trip_reason` (the schema's closed set). In which way the engine went is not kept.
+pub(super) const fn trip_column(reason: TripReason) -> &'static str {
+    match reason {
+        TripReason::ImportCrash => "load-failed",
+        TripReason::ReservedId => "reserved-id",
+        TripReason::HandshakeTimeout => "startup-stall",
+        TripReason::HeartbeatStall => "heartbeat-lost",
+        TripReason::IncompleteStart => "incomplete-start",
+        TripReason::UncaughtException | TripReason::SidecarUnexpectedExit | TripReason::RepeatedCrashThreshold => {
+            "engine-exit"
         }
     }
-
-    pub(super) fn from_column(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|reason| reason.column() == text)
-    }
 }
 
-/// Quarantines the host code of one installed package: its host plugin components are tripped and
-/// disabled, and the named attempts that were still live are marked failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostCodeQuarantine {
-    pub package: PackageKey,
-    pub reason: HostCodeTripReason,
-    /// Attempts of this package the failure ends; other packages' attempts are never touched.
-    pub attempts: Vec<HostCodeAttemptId>,
-    pub at: UtcTimestamp,
-}
-
-/// A package whose host code is quarantined, as read back after a restart.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuarantinedPackage {
-    pub package: PackageKey,
-    pub reason: HostCodeTripReason,
-    pub tripped_at: UtcTimestamp,
-    /// Crashes counted on its host plugin components so far.
-    pub crash_count: u32,
+pub(super) fn trip_from_column(text: &str) -> Option<TripReason> {
+    let kept = [
+        TripReason::ImportCrash,
+        TripReason::ReservedId,
+        TripReason::HandshakeTimeout,
+        TripReason::HeartbeatStall,
+        TripReason::IncompleteStart,
+        TripReason::SidecarUnexpectedExit,
+    ];
+    kept.into_iter().find(|reason| trip_column(*reason) == text)
 }

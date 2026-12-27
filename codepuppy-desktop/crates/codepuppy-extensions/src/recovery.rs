@@ -38,12 +38,13 @@ pub const fn decide_left_over_tx(state: IncompleteTxState) -> LeftOverAction {
     }
 }
 
-/// One persisted quarantine row found on startup, independent of storage record types.
+/// A package the ledger holds back, as it is read back after a restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredQuarantine {
     pub package: PackageKey,
     pub reason: TripReason,
     pub tripped_at: UtcTimestamp,
+    /// Crashes counted on its host plugin components so far.
     pub crash_count: u32,
 }
 

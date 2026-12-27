@@ -36,8 +36,9 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
-use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, decide_left_over_tx};
+use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, StoredQuarantine, decide_left_over_tx};
 use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
+use codepuppy_extensions::supervisor::Trip;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -54,15 +55,15 @@ pub use ledger::{
 pub use ports::{LedgerConsents, LedgerMarks};
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
-    GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
-    LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey,
-    ProjectTrustRecord, QuarantinedPackage, SkillConsentKey, TrustDecision, content_of,
+    GrantRecord, HostCodeAttemptRecord, HostCodePhase, LedgerComponent, LedgerComponentKind, LedgerPackage,
+    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SkillConsentKey,
+    TrustDecision, content_of,
 };
 pub use schema::PACKAGES_TABLES;
 pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
 
 use crate::io::{WriteHardening, classify, write_durable};
-use records::scope_columns;
+use records::{scope_columns, trip_column, trip_from_column};
 use schema::{PACKAGES_DB_VERSION, PACKAGES_SCHEMA};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -1458,7 +1459,7 @@ impl PackagesDb {
         })
     }
 
-    /// Records one host-code attempt or its next phase.
+    /// Records that a host-code attempt began.
     pub fn record_host_code_attempt_tx(&self, attempt: &HostCodeAttemptRecord) -> Result<(), PackagesDbError> {
         require_text(&attempt.entry_id)?;
         let generation = to_i64(attempt.generation.get())?;
@@ -1467,8 +1468,7 @@ impl PackagesDb {
             transaction.execute(
                 "INSERT INTO host_code_attempts
                    (attempt_id, pkg, entry_id, directory, engine_generation, runtime_digest, started_at, phase)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT (attempt_id) DO UPDATE SET phase = excluded.phase",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     attempt.attempt.as_str(),
                     pkg,
@@ -1481,6 +1481,25 @@ impl PackagesDb {
                 ],
             )?;
             Ok(())
+        })
+    }
+
+    /// Records the next phase of an attempt that began. One that has ended stays so, and one whose package was removed
+    /// is of nothing that is installed, not even where the package is there again.
+    pub fn record_host_code_phase_tx(
+        &self,
+        attempt: &HostCodeAttemptId,
+        phase: HostCodePhase,
+        at: UtcTimestamp,
+    ) -> Result<(), PackagesDbError> {
+        self.commit_done(TxOp::HostCodeAttempt, at, |transaction| {
+            let known = transaction.execute(
+                "UPDATE host_code_attempts
+                 SET phase = CASE WHEN phase IN ('importing','active','healthy') THEN ?2 ELSE phase END
+                 WHERE attempt_id = ?1",
+                params![attempt.as_str(), phase.column()],
+            )?;
+            if known == 0 { Err(PackagesDbError::NotInstalled) } else { Ok(()) }
         })
     }
 
@@ -1528,41 +1547,39 @@ impl PackagesDb {
     /// components are tripped (reason, time, one more counted crash) and disabled, and the named attempts
     /// still live are marked `failed`. A component already tripped keeps its first trip. The runtime
     /// snapshot must then be republished, so the engine stops loading it; after a restart
-    /// [`load_quarantined_packages`](Self::load_quarantined_packages) reads the same set back.
-    pub fn record_host_code_quarantine_tx(
-        &self,
-        quarantine: &HostCodeQuarantine,
-    ) -> Result<CommittedTx, PackagesDbError> {
+    /// [`load_quarantined_packages`](Self::load_quarantined_packages) reads the same set back. `None` when
+    /// there is nothing to hold back: the package is gone, or what is installed by now runs no code.
+    pub fn record_host_code_quarantine_tx(&self, trip: &Trip) -> Result<Option<CommittedTx>, PackagesDbError> {
         let host_plugin = LedgerComponentKind::HostPlugin.word();
-        self.commit_with_projection(
-            TxOp::HostCodeQuarantine,
-            AfterCommit::SNAPSHOT_ONLY,
-            quarantine.at,
-            |transaction| {
-                let pkg = require_package(transaction, &quarantine.package)?;
-                let has_host_code: bool = transaction.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM components WHERE pkg = ?1 AND kind = ?2)",
-                    params![pkg, host_plugin],
-                    |row| row.get(0),
-                )?;
-                if !has_host_code {
-                    return Err(PackagesDbError::InvalidInput);
-                }
-                transaction.execute(
+        let (op, after) = (TxOp::HostCodeQuarantine, AfterCommit::SNAPSHOT_ONLY);
+        let held = self.commit_with_projection(op, after, trip.at, |transaction| {
+            let pkg = require_package(transaction, &trip.package)?;
+            let has_host_code: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM components WHERE pkg = ?1 AND kind = ?2)",
+                params![pkg, host_plugin],
+                |row| row.get(0),
+            )?;
+            if !has_host_code {
+                return Err(PackagesDbError::NotInstalled);
+            }
+            transaction.execute(
                 "UPDATE components SET enabled = 0, tripped_at = ?3, trip_reason = ?4, crash_count = crash_count + 1
                  WHERE pkg = ?1 AND kind = ?2 AND tripped_at IS NULL",
-                params![pkg, host_plugin, iso_utc(quarantine.at), quarantine.reason.column()],
+                params![pkg, host_plugin, iso_utc(trip.at), trip_column(trip.reason)],
             )?;
-                for attempt in &quarantine.attempts {
-                    transaction.execute(
-                        "UPDATE host_code_attempts SET phase = 'failed'
+            for attempt in &trip.attempts {
+                transaction.execute(
+                    "UPDATE host_code_attempts SET phase = 'failed'
                      WHERE attempt_id = ?1 AND pkg = ?2 AND phase IN ('importing','active','healthy')",
-                        params![attempt.as_str(), pkg],
-                    )?;
-                }
-                Ok(())
-            },
-        )
+                    params![attempt.as_str(), pkg],
+                )?;
+            }
+            Ok(())
+        });
+        match held {
+            Err(PackagesDbError::NotInstalled) => Ok(None),
+            held => held.map(Some),
+        }
     }
 
     /// Lets a quarantined package's host code load again (the published retry): its host plugin
@@ -1590,7 +1607,7 @@ impl PackagesDb {
     /// Every package whose host code is quarantined, in install order: the set a restarted supervisor
     /// starts from. A package is quarantined while any of its host plugin components is tripped; its
     /// earliest trip is reported.
-    pub fn load_quarantined_packages(&self) -> Result<Vec<QuarantinedPackage>, PackagesDbError> {
+    pub fn load_quarantined_packages(&self) -> Result<Vec<StoredQuarantine>, PackagesDbError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT p.package_id, p.scope, p.scope_key, c.trip_reason, c.tripped_at, c.crash_count
@@ -1604,7 +1621,7 @@ impl PackagesDb {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
             })?
             .collect::<Result<_, _>>()?;
-        let mut quarantined: Vec<QuarantinedPackage> = Vec::new();
+        let mut quarantined: Vec<StoredQuarantine> = Vec::new();
         for (id, scope, scope_key, reason, tripped_at, crash_count) in rows {
             let package = PackageKey {
                 id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
@@ -1613,9 +1630,9 @@ impl PackagesDb {
             if quarantined.iter().any(|known| known.package == package) {
                 continue;
             }
-            quarantined.push(QuarantinedPackage {
+            quarantined.push(StoredQuarantine {
                 package,
-                reason: HostCodeTripReason::from_column(&reason).ok_or(PackagesDbError::Integrity)?,
+                reason: trip_from_column(&reason).ok_or(PackagesDbError::Integrity)?,
                 tripped_at: parse_iso_utc(&tripped_at).ok_or(PackagesDbError::Integrity)?,
                 crash_count: u32::try_from(crash_count).map_err(|_| PackagesDbError::Integrity)?,
             });
@@ -2016,6 +2033,12 @@ fn write_package(transaction: &Transaction<'_>, install: &PackageInstall, now: &
             )?;
             transaction.execute("DELETE FROM components WHERE pkg = ?1", params![pkg])?;
             transaction.execute("DELETE FROM grants WHERE pkg = ?1", params![pkg])?;
+            // Whatever the code of the version before still does in an engine is not told of this one.
+            transaction.execute(
+                "UPDATE host_code_attempts SET phase = 'planned-stop'
+                 WHERE pkg = ?1 AND phase IN ('importing','active','healthy')",
+                params![pkg],
+            )?;
             Ok(pkg)
         }
         None => {

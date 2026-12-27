@@ -739,7 +739,7 @@ fn trust_consents_connections_and_attempts_round_trip() {
     let ProjectScope { project, path } = project_scope();
     let trust = ProjectTrustRecord {
         project: project.clone(),
-        path: path.clone(),
+        path,
         decision: TrustDecision::Trusted,
         prompt_version: 2,
         decided_at: AT,
@@ -786,33 +786,7 @@ fn trust_consents_connections_and_attempts_round_trip() {
     assert_eq!(db.connections().unwrap(), vec![docker, unbound]);
 
     installed(&db, "pkg.host", &LedgerScope::Global);
-    let mut attempt = HostCodeAttemptRecord {
-        attempt: HostCodeAttemptId::new("attempt-1").unwrap(),
-        package: key("pkg.host", &LedgerScope::Global),
-        entry_id: String::from("plugin-entry"),
-        directory: path,
-        generation: EngineGeneration::new(4),
-        runtime: ContentDigest::new(digest(5)),
-        started_at: AT,
-        phase: HostCodePhase::Importing,
-    };
-    // Only what is still importing or not healthy yet is under way.
-    for (phase, is_under_way) in [
-        (HostCodePhase::Importing, true),
-        (HostCodePhase::Active, true),
-        (HostCodePhase::Healthy, false),
-        (HostCodePhase::PlannedStop, false),
-        (HostCodePhase::Failed, false),
-    ] {
-        attempt.phase = phase;
-        db.record_host_code_attempt_tx(&attempt).unwrap();
-        let under_way = if is_under_way { vec![attempt.clone()] } else { Vec::new() };
-        assert_eq!(db.host_code_attempts_under_way(), Ok(under_way));
-    }
-    let phase: String = db.with_connection(|connection| {
-        connection.query_row("SELECT phase FROM host_code_attempts", [], |row| row.get(0)).unwrap()
-    });
-    assert_eq!(phase, "failed");
+    db.record_host_code_attempt_tx(&load_of("pkg.host", "attempt-1", HostCodePhase::Importing)).unwrap();
     let row_only: i64 = db.with_connection(|connection| {
         connection
             .query_row(
@@ -823,6 +797,75 @@ fn trust_consents_connections_and_attempts_round_trip() {
             .unwrap()
     });
     assert_eq!(row_only, 0, "row-only changes owe no projection and are journaled done");
+}
+
+#[test]
+fn every_reason_the_schema_knows_is_read_back_as_it_was_kept() {
+    let reasons = PUBLISHED_SCHEMA.lines().find(|line| line.contains("trip_reason IN")).unwrap();
+    let reasons: Vec<&str> = reasons.split('\'').skip(1).step_by(2).collect();
+    assert_eq!(reasons.len(), 6);
+    for reason in reasons {
+        assert_eq!(trip_from_column(reason).map(trip_column), Some(reason));
+    }
+}
+
+fn load_of(package: &str, id: &str, phase: HostCodePhase) -> HostCodeAttemptRecord {
+    HostCodeAttemptRecord {
+        attempt: HostCodeAttemptId::new(id).unwrap(),
+        package: key(package, &LedgerScope::Global),
+        entry_id: String::from("plugin-entry"),
+        directory: project_scope().path,
+        generation: EngineGeneration::new(4),
+        runtime: ContentDigest::new(digest(5)),
+        started_at: AT,
+        phase,
+    }
+}
+
+/// How the code of a package goes in an engine is told of the version that engine loaded.
+#[test]
+fn a_load_ends_once_and_at_the_latest_with_the_version_it_is_of() {
+    let (_root, _layout, _hardening, db) = open("db-loads");
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    let begins = |id: &str| {
+        db.record_host_code_attempt_tx(&load_of("pkg.host", id, HostCodePhase::Importing)).unwrap();
+        HostCodeAttemptId::new(id).unwrap()
+    };
+    let goes_on = |load: &HostCodeAttemptId, phase| db.record_host_code_phase_tx(load, phase, AT);
+    let on_disk = |load: &HostCodeAttemptId| -> String {
+        let of_it = "SELECT phase FROM host_code_attempts WHERE attempt_id = ?1";
+        db.with_connection(|connection| connection.query_row(of_it, params![load.as_str()], |row| row.get(0)).unwrap())
+    };
+    for (id, end, ended) in
+        [("one", HostCodePhase::Failed, "failed"), ("two", HostCodePhase::PlannedStop, "planned-stop")]
+    {
+        // Only what is still importing or not healthy yet is under way.
+        let load = begins(id);
+        for (phase, under_way) in [
+            (HostCodePhase::Active, vec![load_of("pkg.host", id, HostCodePhase::Active)]),
+            (HostCodePhase::Healthy, Vec::new()),
+            (end, Vec::new()),
+            (HostCodePhase::Active, Vec::new()),
+        ] {
+            goes_on(&load, phase).unwrap();
+            assert_eq!(db.host_code_attempts_under_way(), Ok(under_way));
+        }
+        assert_eq!(on_disk(&load), ended);
+    }
+
+    // Another version is there while an engine still loads this one, which it goes on with.
+    let load = begins("three");
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    assert_eq!(db.host_code_attempts_under_way(), Ok(Vec::new()));
+    goes_on(&load, HostCodePhase::Active).unwrap();
+    assert_eq!((on_disk(&load).as_str(), db.host_code_attempts_under_way()), ("planned-stop", Ok(Vec::new())));
+
+    // The user removes the package and installs it again. The load was one of what is gone.
+    let load = begins("four");
+    db.uninstall_package_tx(&key("pkg.host", &LedgerScope::Global), AT).unwrap();
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    assert_eq!(goes_on(&load, HostCodePhase::Active), Err(PackagesDbError::NotInstalled));
+    assert_eq!(db.host_code_attempts_under_way(), Ok(Vec::new()));
 }
 
 struct ProjectScope {

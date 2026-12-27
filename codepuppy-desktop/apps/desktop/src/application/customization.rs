@@ -1542,7 +1542,7 @@ impl HostCore {
             return;
         }
         let record = move || -> Settle<ExtensionsScope> {
-            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc(), None));
+            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc()));
             // Only now: the next engine finds held back what is not to be loaded any more.
             for event in found {
                 if let SupervisorEvent::GenerationFailed { generation, .. } = event {
@@ -4462,6 +4462,74 @@ mod tests {
         settle(&mut rt);
         assert_eq!((state(&rt, &key), generation(&desk, &key)), (Some(PackageRuntimeState::Active), Some(2)));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
+    }
+
+    /// Nor is it after a start that finds the old version still under way: the application ended before its engine did.
+    /// It is all the same whether the new one took its place or came after the user had removed the old one, which the
+    /// engine then hears.
+    #[test]
+    fn a_new_version_is_not_held_back_for_what_the_old_one_had_under_way_when_the_app_ended() {
+        for (is_removed, installed) in [(false, 2), (true, 1)] {
+            let desk = Desk::new(&format!("replaced-and-ended-{is_removed}"));
+            let rt = desk.start();
+            install_for(&rt, LedgerScope::Global, superpowers());
+            let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+            let key = PackageKey { id, scope: InstallScope::Global };
+            let load = load_request(&desk, &key);
+            let answers = host(&rt).sidecar_answers();
+            let admitted = answers.answer(&engine(), &SidecarInbound::HostCodeBegin(load.clone()));
+            let Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(attempt_id))) = admitted else {
+                panic!("{admitted:?}")
+            };
+            if is_removed {
+                let remove = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.uninstall(&key, clock.now_utc());
+                host(&rt).core.borrow_mut().extensions_inline(remove).unwrap();
+            }
+            let mut next = superpowers();
+            next.definition["version"] = json!("99.0.0");
+            install_for(&rt, LedgerScope::Global, next);
+            let (request_id, outcome) = (load.request_id, HostCodeOutcome::SetupComplete);
+            let settled = SidecarInbound::HostCodeSettle(HostCodeSettleRequest { request_id, attempt_id, outcome });
+            let ok = !is_removed;
+            assert_eq!(
+                answers.answer(&engine(), &settled),
+                Some(HostReply::HostCodeSettle(HostCodeSettleReply { ok }))
+            );
+            drop(rt);
+            let rt = desk.start();
+            let stands = (state(&rt, &key), generation(&desk, &key));
+            assert_eq!(stands, (Some(PackageRuntimeState::Active), Some(installed)), "{is_removed}");
+        }
+    }
+
+    /// A package may be gone by the time the ledger is told what its code did. That is nobody's then, and what another
+    /// did in the same engine is kept all the same.
+    #[test]
+    fn what_a_package_did_that_is_gone_keeps_nothing_of_the_others_from_the_ledger() {
+        for gone in [0, 1] {
+            let desk = Desk::new(&format!("gone-and-broken-{gone}"));
+            let rt = desk.start();
+            let mut other = superpowers();
+            other.definition["id"] = json!("claude-code:other");
+            let keys = [superpowers(), other].map(|plugin| {
+                let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+                install_for(&rt, LedgerScope::Global, plugin);
+                PackageKey { id, scope: InstallScope::Global }
+            });
+            let answers = host(&rt).sidecar_answers();
+            for key in &keys {
+                let load = SidecarInbound::HostCodeBegin(load_request(&desk, key));
+                let admitted = answers.answer(&engine(), &load);
+                assert!(matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))));
+            }
+            let (ledger, at) = (desk.ledger(), desk.clock.now_utc());
+            ledger.recover_incomplete_transactions(at).unwrap();
+            ledger.uninstall_package_tx(&keys[gone], at).unwrap();
+            answers.engine_broke(GENERATION, TripReason::SidecarUnexpectedExit);
+            let held = desk.ledger().load_quarantined_packages().unwrap();
+            let held: Vec<_> = held.into_iter().map(|row| row.package).collect();
+            assert_eq!(held, [keys[1 - gone].clone()], "{gone} is gone");
+        }
     }
 
     /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button

@@ -217,6 +217,41 @@ fn an_upgrade_clears_the_old_versions_quarantine() {
     rig.begin("a2", "fixed", next).unwrap();
 }
 
+/// The ledger may be busy when a package breaks its engine. What it does not take then it is told again, unless the
+/// package is held back no more.
+#[test]
+fn a_trip_waits_for_the_ledger_until_it_is_recorded_or_counts_no_more() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    for (id, pkg) in [("a1", "one"), ("a2", "one"), ("b1", "two"), ("c1", "three"), ("d1", "four")] {
+        rig.begin(id, pkg, generation).unwrap();
+    }
+    rig.crash(generation, None, TripReason::SidecarUnexpectedExit);
+    let (reason, at) = (TripReason::SidecarUnexpectedExit, rig.now());
+    let trip = |pkg: &str, ids: &[&str]| Trip {
+        package: package(pkg),
+        reason,
+        at,
+        attempts: ids.iter().copied().map(attempt).collect(),
+    };
+    let supervisor = &mut rig.supervisor;
+    let told = |supervisor: &mut HostCodeSupervisor, refused: &str| {
+        let mut told = Vec::new();
+        let has_taken = supervisor.record_trips(|trip| {
+            told.push(trip.clone());
+            trip.package != package(refused)
+        });
+        (told, has_taken, supervisor.is_recorded())
+    };
+    assert_eq!(told(supervisor, "two"), (vec![trip("one", &["a1", "a2"]), trip("two", &["b1"])], true, false));
+    // Another version of the one is there by now, and the user lets the next one back in.
+    supervisor.package_upgraded(&package("two"));
+    supervisor.reenable(&package("three")).unwrap();
+    assert_eq!(told(supervisor, "four"), (vec![trip("four", &["d1"])], false, false));
+    assert_eq!(told(supervisor, "nobody"), (vec![trip("four", &["d1"])], true, true));
+    assert_eq!(told(supervisor, "nobody"), (Vec::new(), false, true));
+}
+
 #[test]
 fn a_stalled_import_trips_and_stops_its_generation_without_blaming_bystanders() {
     let mut rig = Rig::new();

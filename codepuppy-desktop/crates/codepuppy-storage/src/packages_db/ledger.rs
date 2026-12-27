@@ -11,12 +11,14 @@ use std::path::PathBuf;
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_extensions::recovery::{SkillPublishDecision, UnreadableSkill, decide_skill_publication};
+use codepuppy_extensions::recovery::{
+    SkillPublishDecision, StoredQuarantine, UnreadableSkill, decide_skill_publication,
+};
 
 use super::files::exclude_unreadable_skills;
 use super::{
     ConnectionRecord, HostCodeAttemptRecord, LedgerPackage, MissingSkill, PackagesDb, PackagesDbError,
-    QuarantinedPackage, RuntimeSnapshotInputs, TrustDecision, TxId,
+    RuntimeSnapshotInputs, TrustDecision, TxId,
 };
 use crate::domain_stores::ExtensionRuntimeSnapshotStore;
 use crate::runtime_snapshot::{ExtensionRuntimeSnapshotV1, RuntimePackage};
@@ -45,7 +47,7 @@ pub struct CommittedLedgerRead {
 #[derive(Debug)]
 pub struct RecoveredLedger {
     pub read: CommittedLedgerRead,
-    pub quarantined: Vec<QuarantinedPackage>,
+    pub quarantined: Vec<StoredQuarantine>,
     pub left_attempts: Vec<HostCodeAttemptRecord>,
 }
 

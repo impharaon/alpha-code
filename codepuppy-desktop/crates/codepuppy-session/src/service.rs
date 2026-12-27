@@ -1229,8 +1229,6 @@ impl SessionService {
             self.snapshot.picked_models.entry(to.clone()).or_insert(pick);
         }
         if self.snapshot.drafts.get(to).is_none_or(Draft::is_blank) {
-            // The files of a message that was sent from there go along as well.
-            self.snapshot.media.rebind(from, to);
             self.typed.moved(from, to, &mut self.snapshot.unsent);
             if let Some(back) = self.back.remove(from) {
                 self.back.insert(to.clone(), back);
@@ -1250,6 +1248,7 @@ impl SessionService {
         }
         self.keep_draft(from);
         self.keep_draft(to);
+        self.files_go_along(from, to);
     }
 
     /// Builds the `Compact` control for the chat of `key` in `directory` using the tier currently shown to
@@ -1737,12 +1736,12 @@ impl SessionService {
         self.content_known(&key, &url, content);
     }
 
-    /// The file `url` a draft waits for was read. The draft may have moved from the new-chat slot
-    /// `asked` to the session that slot became.
+    /// The file `url` was read for the composer `asked`: whoever has it from there is told.
     fn attachment_read(&mut self, asked: &DraftKey, url: &str, content: Option<Sha256Digest>) {
-        let Some(key) = self.snapshot.media.reading_draft(asked, url) else { return };
-        self.snapshot.media.set_reading(&key, url, false);
-        self.content_known(&key, url, content);
+        for key in self.snapshot.media.reading_drafts(asked, url) {
+            self.snapshot.media.set_reading(&key, url, false);
+            self.content_known(&key, url, content);
+        }
     }
 
     /// Records the content digest of an attached file, and starts or joins the transcript of an audio or video file.
@@ -1762,26 +1761,30 @@ impl SessionService {
         }
     }
 
-    /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in one put aside, nor in a
-    /// message that did not arrive yet.
+    /// What was said in `from` and is said in `to` now has its files there, with what is known of them and paid for.
+    /// Whatever else is said in `from` keeps its own.
+    pub(crate) fn files_go_along(&mut self, from: &DraftKey, to: &DraftKey) {
+        let said = self.files_said_in(to);
+        self.snapshot.media.share(from, to, &said);
+        self.release_attachments(from);
+    }
+
+    /// Lets go of the prefetches of attachments nothing says any more in `key`.
     pub(crate) fn release_attachments(&mut self, key: &DraftKey) {
+        let cancelled = self.snapshot.media.release(key, &self.files_said_in(key));
+        self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch));
+    }
+
+    /// The files of `key`: those of its draft, of one put aside there, of the messages that wait beside it, and of those
+    /// that did not arrive yet.
+    fn files_said_in(&self, key: &DraftKey) -> BTreeSet<String> {
         let lifted = self.lifted.as_ref().filter(|lifted| lifted.key == *key).map(Lifted::holds);
         let (held, held_edit) = lifted.unwrap_or_default();
         let edits = self.snapshot.aside.get(key).into_iter().chain(held_edit);
         let before = edits.filter_map(|aside| self.snapshot.unsent.before(aside)).map(|before| &before.draft);
-        let kept: BTreeSet<String> = self
-            .snapshot
-            .drafts
-            .get(key)
-            .into_iter()
-            .chain(held)
-            .chain(before)
-            .chain(self.snapshot.sent_from(key))
-            .chain(self.snapshot.unsent.waiting_for(key))
-            .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
-            .collect();
-        let cancelled = self.snapshot.media.release(key, &kept);
-        self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch));
+        let composer = self.snapshot.drafts.get(key).into_iter().chain(held).chain(before);
+        let said = composer.chain(self.snapshot.sent_from(key)).chain(self.snapshot.unsent.waiting_for(key));
+        said.flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone())).collect()
     }
 
     /// The agent the next prompt of `key` names: that of its tier, else the one the user picked. The engine

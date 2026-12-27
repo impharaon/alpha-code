@@ -1150,6 +1150,7 @@ impl SessionService {
         let composer = Composer { id: Some(id), revision, typed, was: written };
         self.typed.becomes(to, composer, &mut self.snapshot.unsent);
         self.keep_draft(to);
+        self.files_go_along(&from, to);
     }
 
     /// What is in the composer of `key` makes room there for a message that is edited: it is a draft all the same.
@@ -1187,7 +1188,6 @@ impl SessionService {
 
     /// The messages `of` names that were sent from the composer of `from` are of that of `to` now.
     fn is_sent_from(&mut self, from: &DraftKey, to: &DraftKey, of: impl Fn(&MessageId) -> bool) {
-        self.snapshot.media.rebind(from, to);
         let sent = self.snapshot.submissions.iter_mut().map(|(id, sent)| (id, &mut sent.key));
         let keys = sent.chain(self.snapshot.outgoing.iter_mut().map(|(id, rec)| (id, &mut rec.key)));
         keys.filter(|(id, key)| *key == from && of(id)).for_each(|(_, key)| key.clone_from(to));

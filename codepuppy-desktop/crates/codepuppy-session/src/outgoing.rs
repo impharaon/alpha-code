@@ -1550,9 +1550,6 @@ impl SessionService {
             if !rec.is_in_draft() && !is_said_again {
                 rec.key = self.put_back(rec.to_prepared());
             }
-            if let Some(sent) = self.snapshot.submissions.get_mut(id) {
-                sent.key = rec.key.clone();
-            }
             if !is_said_again {
                 self.snapshot.latest.insert(rec.key.clone(), id.clone());
             }

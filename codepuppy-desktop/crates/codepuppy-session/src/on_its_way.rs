@@ -472,13 +472,7 @@ impl SessionService {
     /// The submission `message` did not arrive, as far as anybody knows.
     pub(crate) fn comes_back(&mut self, message: &MessageId) {
         let Some(sent) = self.snapshot.submissions.get(message) else { return };
-        let key = self.put_back(PreparedPrompt::again(sent));
-        if let Some(sent) = self.snapshot.submissions.get_mut(message) {
-            sent.key = key.clone();
-        }
-        if let Some(rec) = self.snapshot.outgoing.get_mut(message) {
-            rec.key = key;
-        }
+        self.put_back(PreparedPrompt::again(sent));
     }
 
     /// `prepared` was not sent, as far as anybody knows: it is a draft again, whole, but for what the engine said
@@ -496,11 +490,8 @@ impl SessionService {
         }
         let is_wanted = |rec: &OutgoingRecord| rec.wish != OutgoingWish::Drop;
         let left = left.filter(|_| self.snapshot.outgoing.get(&prepared.submission.message_id).is_none_or(is_wanted));
-        let key = &prepared.key;
+        let (key, message) = (&prepared.key, &prepared.submission.message_id);
         let to = self.open_draft(key).or_else(|| self.free_composer(key)).unwrap_or_else(|| key.clone());
-        if &to != key {
-            self.snapshot.media.rebind(key, &to);
-        }
         if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {
             let sent = (&prepared.submission, prepared.pressed, key);
             let draft = self.is_a_draft_again(sent, (confirmed, comments, repeats), &to);
@@ -510,6 +501,10 @@ impl SessionService {
                 self.take(draft, &to);
             }
         }
+        let Snapshot { submissions, outgoing, .. } = &mut self.snapshot;
+        let of = submissions.get_mut(message).map(|sent| &mut sent.key);
+        of.into_iter().chain(outgoing.get_mut(message).map(|rec| &mut rec.key)).for_each(|key| key.clone_from(&to));
+        self.files_go_along(key, &to);
         self.let_go(key);
         to
     }

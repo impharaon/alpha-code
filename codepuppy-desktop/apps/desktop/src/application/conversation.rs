@@ -512,15 +512,16 @@ impl Own<'_, ConversationScope> {
     /// is left to take back once the draft was sent or the file removed.
     fn attachment_refused(&mut self, file: &ReadingFile, effects: &mut Effects) -> bool {
         use codepuppy_session::Command as SessionCommand;
-        let Some(key) = self.session.snapshot().media.reading_draft(&file.key, &file.url) else { return false };
-        let url = file.url.clone();
-        let undone = if file.added {
-            SessionCommand::RemoveDraftAttachment { key, url }
-        } else {
-            SessionCommand::AttachmentRead { key, url, content: None }
-        };
-        // Neither can fail.
-        self.session.apply(undone).ok();
+        let with_it = self.session.snapshot().media.reading_drafts(&file.key, &file.url);
+        if with_it.is_empty() {
+            return false;
+        }
+        let (asked, url) = (file.key.clone(), &file.url);
+        let read = SessionCommand::AttachmentRead { key: asked, url: url.clone(), content: None };
+        let taken_off = with_it.into_iter().filter(|_| file.added);
+        let taken_off = taken_off.map(|key| SessionCommand::RemoveDraftAttachment { key, url: url.clone() });
+        // None of them can fail.
+        std::iter::once(read).chain(taken_off).for_each(|undone| drop(self.session.apply(undone)));
         effects.look_again(ConversationEffect::Drain);
         if let Some(part) = self.window(file.window)
             && part.attachment_input.is_empty()

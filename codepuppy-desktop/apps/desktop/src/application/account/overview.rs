@@ -287,7 +287,7 @@ impl HostCore {
 
     /// Somebody looks at the account: what it has is asked for, and what it may use with that.
     pub(in crate::application) fn look_at_account(&mut self) {
-        if self.require_sign_in().is_ok() {
+        if self.account.is_signed_in() {
             // The page says itself what it could not get.
             self.ask_account_status().ok();
             self.read_account(AccountRead::Overview);

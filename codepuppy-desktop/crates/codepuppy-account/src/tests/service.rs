@@ -17,8 +17,9 @@ use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySou
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
-    ModelAccess, PkceCallback, PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement,
-    RenewalTicketId, RestoredAccount, SignInGrant, SignInLeft, StoredAuth,
+    AccountOrigin, ModelAccess, PkceCallback, PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome,
+    RenewalSettlement, RenewalTicketId, RestoredAccount, SignInChange, SignInGrant, SignInLeft, SignInOutcome,
+    StoredAuth,
 };
 use crate::{AuthState, Command, CredentialSlot, CredentialTable, CredentialWriter, DomainError};
 
@@ -1179,4 +1180,208 @@ fn a_noted_sign_in_is_not_taken_up_again_and_every_later_one_is() {
         assert_eq!((restored.auth_state, restored.epoch), (AuthState::SignedIn, stored), "{over:?}");
         assert_eq!(h.service.sign_in_left(), None);
     }
+}
+
+#[test]
+fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_tracks_origin() {
+    let pre_read = || {
+        let table = CredentialTable::from_issued(issued("a", at(900_000), true), at(0)).unwrap();
+        let auth =
+            StoredAuth { epoch: AccountEpoch::new(4), identity: identity("a"), edition: Some(Edition::Intl), table };
+        let pending = crate::PkceChallengeState::new(String::from("nonce-old"), secret(VERIFIER), at(0), None).unwrap();
+        let mut byok = ByokKeyTable::default();
+        byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-old")).unwrap();
+        let mut env_secrets = AllowedEnvSecrets::default();
+        env_secrets.set(EnvSecretName::parse("EXA_API_KEY").unwrap(), secret("exa-old"));
+        RestoredAccount {
+            auth: Some(auth),
+            over_before: None,
+            pending_sign_in: Some(pending),
+            byok,
+            env_secrets,
+            discovery: Some(found("https://cleared-discovery.test")),
+        }
+    };
+
+    // 1. Data clear before late disk read arrives: nothing (auth, pkce, keys, env, discovery) may come back.
+    let cleared = harness();
+    cleared.service.forget_all_credentials();
+    cleared.service.forget_discovery();
+    let after_clear = cleared.service.restore_signed_in(pre_read());
+    let late_pending =
+        crate::PkceChallengeState::new(String::from("nonce-late"), secret(VERIFIER), at(0), None).unwrap();
+    let after_pending = cleared.service.restore_pending_sign_in(late_pending);
+    assert_eq!((after_clear.auth_state, after_clear.account), (AuthState::SignedOut, None));
+    assert!(!after_pending.sign_in_pending && cleared.service.pending_state_nonce().is_none());
+    assert!(after_clear.byok_providers.is_empty() && after_clear.env_variable_names.is_empty());
+    assert_eq!(cleared.service.restored_epoch(), None);
+    let route = cleared
+        .service
+        .resolve_endpoints(&ProcessEndpointOverrides::default(), &EndpointOverridesV1::default())
+        .unwrap();
+    assert_ne!(route.preferred.platform.as_str(), "https://cleared-discovery.test");
+
+    // 2. Staged start empty restore decides nothing, then actual restore records Restored origin & continues startup epoch.
+    let h = harness();
+    let initial = h.service.restore_signed_in(RestoredAccount::default());
+    assert_eq!((h.service.restored_epoch(), h.service.account_origin(&initial)), (None, AccountOrigin::Nobody));
+    let restored = h.service.restore_signed_in(pre_read());
+    assert_eq!(restored.epoch, AccountEpoch::new(4));
+    assert_eq!(h.service.restored_epoch(), Some(AccountEpoch::new(4)));
+    assert_eq!(h.service.account_origin(&restored), AccountOrigin::Restored(identity("a").account_id));
+    assert!(h.service.continues_epoch(AccountEpoch::new(0), restored.epoch));
+    assert_eq!(h.service.chosen_edition(), Edition::Intl);
+
+    // 3. Explicit sign-out and PKCE cancel before late disk read: signed-out auth & cancelled PKCE stay gone.
+    let signed_out = harness();
+    let first = signed_out.sign_in("b", Some(Edition::Intl));
+    assert_eq!(
+        signed_out.service.account_origin(&signed_out.service.snapshot()),
+        AccountOrigin::SignedIn(identity("b").account_id)
+    );
+    assert!(!signed_out.service.continues_epoch(AccountEpoch::new(0), first));
+    signed_out.service.sign_out();
+    signed_out.service.cancel_pkce_sign_in();
+    let after_sign_out = signed_out.service.restore_signed_in(pre_read());
+    assert_eq!((after_sign_out.auth_state, after_sign_out.account), (AuthState::SignedOut, None));
+    assert!(!after_sign_out.sign_in_pending);
+    assert_eq!(signed_out.service.chosen_edition(), Edition::Intl, "last chosen region stays for next sign-in");
+}
+
+#[test]
+fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange() {
+    struct RacingGateway<F: Fn(&str, &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> + Send + Sync> {
+        open_fails_for: Option<Edition>,
+        on_exchange: F,
+    }
+    impl<F: Fn(&str, &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> + Send + Sync>
+        crate::AccountGateway for RacingGateway<F>
+    {
+        fn open_authorize(&self, edition: Edition, _nonce: &str, _challenge: &str) -> Result<(), crate::GatewayError> {
+            if self.open_fails_for == Some(edition) {
+                return Err(crate::GatewayError::BrowserFailed);
+            }
+            Ok(())
+        }
+        fn exchange(&self, exchange: &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> {
+            (self.on_exchange)(exchange.code.expose_secret(), exchange)
+        }
+    }
+
+    // 1. Window 1 starts sign-in, its browser open fails AFTER Window 2 already started sign-in #2: Window 2's pending nonce survives.
+    let h = harness();
+    struct InterleavedOpen<'a>(&'a crate::AccountService);
+    impl crate::AccountGateway for InterleavedOpen<'_> {
+        fn open_authorize(&self, edition: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+            if edition == Edition::Cn {
+                // Window 2 starts Intl sign-in before Window 1's failed browser launch returns.
+                let ok_gateway =
+                    RacingGateway { open_fails_for: None, on_exchange: |_, _| Err(crate::GatewayError::Refused) };
+                self.0
+                    .change_sign_in(
+                        &ok_gateway,
+                        SignInChange::Start {
+                            edition: Edition::Intl,
+                            verifier_bytes: [2u8; crate::VERIFIER_BYTES],
+                            nonce_bytes: [2u8; crate::NONCE_BYTES],
+                            lifetime_ms: None,
+                        },
+                    )
+                    .unwrap();
+                return Err(crate::GatewayError::BrowserFailed);
+            }
+            Ok(())
+        }
+        fn exchange(&self, _: &crate::PkceExchange) -> Result<SignInGrant, crate::GatewayError> {
+            Ok(grant("win2", None))
+        }
+    }
+    let res = h.service.change_sign_in(
+        &InterleavedOpen(&h.service),
+        SignInChange::Start {
+            edition: Edition::Cn,
+            verifier_bytes: [1u8; crate::VERIFIER_BYTES],
+            nonce_bytes: [1u8; crate::NONCE_BYTES],
+            lifetime_ms: None,
+        },
+    );
+    assert_eq!(res, Err(DomainError::Gateway(crate::GatewayError::BrowserFailed)));
+    let expected_nonce_2 = crate::base64url(&[2u8; crate::NONCE_BYTES]);
+    assert_eq!(h.service.pending_state_nonce().as_deref(), Some(expected_nonce_2.as_str()));
+    assert_eq!(h.service.chosen_edition(), Edition::Intl);
+
+    // 2. Callback #1 is exchanging at the token endpoint while Window 2 starts a new sign-in: callback #1 must NOT commit!
+    let h2 = harness();
+    let ok_open = RacingGateway { open_fails_for: None, on_exchange: |_, _| Ok(grant("unused", None)) };
+    let SignInOutcome::Started { nonce: nonce_1 } = h2
+        .service
+        .change_sign_in(
+            &ok_open,
+            SignInChange::Start {
+                edition: Edition::Cn,
+                verifier_bytes: [3u8; crate::VERIFIER_BYTES],
+                nonce_bytes: [3u8; crate::NONCE_BYTES],
+                lifetime_ms: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let superseded = RacingGateway {
+        open_fails_for: None,
+        on_exchange: |_, _| {
+            // While exchange #1 is in flight, Window 2 presses Sign In.
+            h2.service
+                .change_sign_in(
+                    &ok_open,
+                    SignInChange::Start {
+                        edition: Edition::Intl,
+                        verifier_bytes: [4u8; crate::VERIFIER_BYTES],
+                        nonce_bytes: [4u8; crate::NONCE_BYTES],
+                        lifetime_ms: None,
+                    },
+                )
+                .unwrap();
+            Ok(grant("win1", None))
+        },
+    };
+    let out = h2.service.change_sign_in(&superseded, SignInChange::Callback(callback(&nonce_1)));
+    assert_eq!(out, Err(DomainError::PkceMissing), "superseded callback exchange must not sign in win1");
+    assert_eq!(h2.service.snapshot().account, None);
+    let nonce_2 = h2.service.pending_state_nonce().unwrap();
+    let win2_ok = RacingGateway { open_fails_for: None, on_exchange: |_, _| Ok(grant("win2", None)) };
+    let committed = h2.service.change_sign_in(&win2_ok, SignInChange::Callback(callback(&nonce_2))).unwrap();
+    assert!(matches!(committed, SignInOutcome::SignedIn { .. }));
+    assert_eq!(h2.service.snapshot().account, Some(identity("win2").account_id));
+
+    // 3. User cancels sign-in while callback token exchange is in flight: cancelled exchange must NOT commit!
+    let h3 = harness();
+    let SignInOutcome::Started { nonce: nonce_3 } = h3
+        .service
+        .change_sign_in(
+            &ok_open,
+            SignInChange::Start {
+                edition: Edition::Cn,
+                verifier_bytes: [5u8; crate::VERIFIER_BYTES],
+                nonce_bytes: [5u8; crate::NONCE_BYTES],
+                lifetime_ms: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let cancelled_mid_flight = RacingGateway {
+        open_fails_for: None,
+        on_exchange: |_, _| {
+            h3.service.change_sign_in(&ok_open, SignInChange::Cancel).unwrap();
+            Ok(grant("ghost", None))
+        },
+    };
+    assert_eq!(
+        h3.service.change_sign_in(&cancelled_mid_flight, SignInChange::Callback(callback(&nonce_3))),
+        Err(DomainError::PkceMissing)
+    );
+    assert_eq!(h3.service.snapshot().account, None);
 }

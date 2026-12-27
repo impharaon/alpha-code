@@ -79,7 +79,7 @@ impl HostCore {
     }
 
     fn open_page(&mut self, page: WebPage, locale: Locale) -> Result<(), HostError> {
-        let AccountSeams { service, gateway, .. } = self.account_seams()?;
+        let (service, gateway) = self.account.connection().ok_or(HostError::AccountUnavailable)?;
         let snapshot = service.snapshot();
         let account = snapshot.account.ok_or(HostError::Account(AccountError::NotSignedIn))?;
         let cannot = || HostError::OperationRefused(Message::AccountWalletUnavailable);

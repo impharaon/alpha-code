@@ -1432,16 +1432,13 @@ impl HostCore {
             return;
         }
         let host = Arc::clone(&self.extensions.host);
-        // A busy ledger or a full lane is asked again with the next turn.
-        let Ok(held) = host.try_lock() else { return };
-        let tell = held.opened_in(self.server.folders_opened().iter().cloned().collect());
-        drop(held);
-        let tell = Job::on(LaneName::Engine, move || {
-            let left = tell(&host);
-            host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
+        let folders: Vec<_> = self.server.folders_opened().iter().cloned().collect();
+        let run = Job::on(LaneName::Engine, move || {
+            ExtensionsHost::run_in(&host, &folders);
             nothing::<ExtensionsScope>()
         });
-        if self.submit(tell).is_ok() {
+        // A full lane is asked again with the next turn.
+        if self.submit(run).is_ok() {
             self.connectors_changed();
             self.server.connectors_follow();
         }
@@ -1479,17 +1476,17 @@ impl HostCore {
             }
         }
         let Ok(mut held) = host.try_lock() else { return true };
-        let told = held.turned().is_none_or(|(turned, tell)| {
-            let host = Arc::clone(&self.extensions.host);
+        let turned = held.turned().to_vec();
+        let is_told = turned.is_empty() || {
+            let (host, told) = (Arc::clone(&self.extensions.host), turned.clone());
             let tell = Job::on(LaneName::Engine, move || {
-                let left = tell(&host);
-                host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
+                ExtensionsHost::tell_turned(&host, &told);
                 nothing::<ExtensionsScope>()
             });
             self.submit(tell.if_lost(move |_, _, effects| effects.look_again(ExtensionsEffect::TellAgain(turned))))
                 .is_ok()
-        });
-        if told {
+        };
+        if is_told {
             held.told_turned();
             self.extensions.view.turned.clear();
             drop(held);

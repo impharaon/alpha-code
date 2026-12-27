@@ -1704,29 +1704,31 @@ impl ExtensionsHost {
         self.end_what_is_out_of_use();
     }
 
-    /// The connectors that turned, if any did, and what tells the engine of them. They are on their way once
-    /// [`Self::told_turned`] says so; what comes back of them, or never went, is for [`Self::tell_again`].
-    pub fn turned(&self) -> Option<(Vec<ConnectorTurn>, impl FnOnce(&Mutex<Self>) -> Vec<ConnectorTurn> + use<>)> {
-        let (launcher, turned) = (self.services.launcher.clone(), self.turns.turned().to_vec());
-        let told = turned.clone();
-        let tell = move |host: &Mutex<Self>| {
-            let on = lock(host).launches();
-            launcher.map_or_else(Vec::new, |launcher| launcher.follow(&told, &on))
-        };
-        (!turned.is_empty()).then_some((turned, tell))
+    /// The connectors that turned. They are on their way once [`Self::told_turned`] says so; those that never went are
+    /// for [`Self::tell_again`].
+    pub fn turned(&self) -> &[ConnectorTurn] {
+        self.turns.turned()
     }
 
-    /// What has the connectors that are on then run in the `folders` the engine has just opened. What comes back of
-    /// them is for [`Self::tell_again`].
-    pub fn opened_in(
-        &self,
-        folders: Vec<CanonicalDirectory>,
-    ) -> impl FnOnce(&Mutex<Self>) -> Vec<ConnectorTurn> + use<> {
-        let launcher = self.services.launcher.clone();
-        move |host| {
-            let on = lock(host).launches();
-            launcher.map_or_else(Vec::new, |launcher| launcher.opened(&folders, &on))
-        }
+    /// Has the engine told of the connectors that `turned`. Not from a frame.
+    pub fn tell_turned(host: &Mutex<Self>, turned: &[ConnectorTurn]) {
+        Self::tell(host, |launcher, on| launcher.follow(turned, on));
+    }
+
+    /// Has the connectors run in the `folders` the engine has just opened. Not from a frame.
+    pub fn run_in(host: &Mutex<Self>, folders: &[CanonicalDirectory]) {
+        Self::tell(host, |launcher, on| launcher.opened(folders, on));
+    }
+
+    /// Tells whoever runs the connectors, with those that are on by now, and keeps what comes back to be told again.
+    /// Nobody waits for `host` meanwhile.
+    fn tell(host: &Mutex<Self>, tell: impl FnOnce(&dyn ConnectorLauncher, &[ConnectorLaunch]) -> Vec<ConnectorTurn>) {
+        let (launcher, on) = {
+            let host = lock(host);
+            (host.services.launcher.clone(), host.launches())
+        };
+        let left = launcher.map_or_else(Vec::new, |launcher| tell(launcher.as_ref(), &on));
+        lock(host).tell_again(left);
     }
 
     /// The connectors that are on, with what each is started from.

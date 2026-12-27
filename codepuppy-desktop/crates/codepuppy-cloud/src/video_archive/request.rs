@@ -302,6 +302,12 @@ impl CloudJobService {
             Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
                 return Err(DomainError::Refused(failure));
             }
+            Ok(VideoAnswer::Open(DispatchOutcome::NotReceived { request_id })) => {
+                if let Some(joined) = self.join(&question, Some(caller), ctx)? {
+                    return self.video_standing(caller, &joined, ctx);
+                }
+                return Ok(VideoStanding { request_id, state: VideoState::NotReceived });
+            }
             Ok(VideoAnswer::Open(DispatchOutcome::DiscardedStaleEpoch { .. })) => return Err(DomainError::StaleEpoch),
             Ok(VideoAnswer::Open(DispatchOutcome::CancelledBeforeSend)) => {
                 return Ok(VideoStanding { request_id: ctx.ids.mint_request_id()?, state: VideoState::Cancelled });

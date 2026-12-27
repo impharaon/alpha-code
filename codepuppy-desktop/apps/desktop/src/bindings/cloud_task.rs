@@ -83,6 +83,7 @@ pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, catalog: &I18nC
         Ok(DispatchOutcome::NotReceived { .. }) => trouble(Message::CloudTaskUnreachable, None),
         Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Sent::Left,
         Ok(_) => unknown_send(),
+        Err(CloudError::Refused(failure)) => refused(&failure),
         Err(CloudError::Envelope(EnvelopeRefusal::TooLarge { .. }) | CloudError::Payload(_)) => {
             trouble(Message::CloudTaskTooLarge, None)
         }

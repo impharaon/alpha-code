@@ -932,3 +932,259 @@ fn i46_image_delivery_claim_blocks_due_and_hurry_and_releases_on_panic() {
     assert_eq!(service.due_images(&account(1), h.clock.monotonic()).len(), 1, "panic must release busy claim");
     assert!(service.hurry_request(&request_id), "hurry_request works again once busy claim unwound");
 }
+
+#[test]
+fn i46_calls_that_never_leave_keep_their_reason_and_leave_no_ledger_row() {
+    use crate::outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
+    use crate::video_archive::{SourceRange, VideoFailure, VideoState};
+    use crate::{AdmissionSaid, CloudTransportPort, EnvelopeRefusal, SendObservation, TaskAdmission};
+    use codepuppy_contracts::primitives::Sha256Digest;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Reason {
+        SignedOut,
+        RenewalRefused,
+        NoNetwork,
+        OverALimit,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Told {
+        Refused { failure: CloudFailure, prior_unconfirmed: bool },
+        NotReceived,
+        TooLarge,
+    }
+
+    fn summarize(outcome: &Result<DispatchOutcome, DomainError>) -> Told {
+        match outcome {
+            Ok(DispatchOutcome::Refused { failure, prior_unconfirmed, .. }) => {
+                Told::Refused { failure: failure.clone(), prior_unconfirmed: *prior_unconfirmed }
+            }
+            Ok(DispatchOutcome::NotReceived { .. }) => Told::NotReceived,
+            Err(DomainError::Envelope(EnvelopeRefusal::TooLarge { .. })) => Told::TooLarge,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    fn classify(tool: FirstPartyCloudTool, outcome: &Result<DispatchOutcome, DomainError>) -> CloudCallFailure {
+        match outcome {
+            Ok(o) => CloudCallFailure::from_dispatch(tool, o, false).unwrap(),
+            Err(e) => CloudCallFailure::from_domain_error(e),
+        }
+    }
+
+    let table: &[(Reason, Told, &str, bool, CloudCallNext)] = &[
+        (
+            Reason::SignedOut,
+            Told::Refused { failure: CloudFailure::Unauthorized, prior_unconfirmed: false },
+            "not-authenticated",
+            false,
+            CloudCallNext::CodepuppyAccess,
+        ),
+        (
+            Reason::RenewalRefused,
+            Told::Refused { failure: CloudFailure::Unauthorized, prior_unconfirmed: false },
+            "not-authenticated",
+            false,
+            CloudCallNext::CodepuppyAccess,
+        ),
+        (Reason::NoNetwork, Told::NotReceived, "not-received", true, CloudCallNext::None),
+        (Reason::OverALimit, Told::TooLarge, "envelope-too-large", false, CloudCallNext::None),
+    ];
+
+    struct NoLookup<'a>(&'a crate::tests::ScriptedTransport);
+    impl CloudTransportPort for NoLookup<'_> {
+        fn send(&self, req: &crate::DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.0.send(req)
+        }
+        fn send_observed(&self, req: &crate::DirectCloudHttpRequest) -> SendObservation {
+            self.0.send_observed(req)
+        }
+        fn looks_up_requests(&self) -> bool {
+            false
+        }
+        fn reconcile_by_request_id(
+            &self,
+            _: codepuppy_contracts::entities::AccountEpoch,
+            _: &codepuppy_contracts::entities::RequestId,
+        ) -> ReconcileFinding {
+            ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport }
+        }
+    }
+
+    for (reason, expected_told, expected_code, expected_retryable, expected_next) in table {
+        let h = Harness::new(1);
+        let mut fixture = Fixture::new();
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+
+        let call = match reason {
+            Reason::SignedOut => {
+                h.account.becomes(1, None);
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                CloudToolCall::new(FirstPartyCloudTool::WebSearch, br#"{"query":"q"}"#.to_vec())
+            }
+            Reason::RenewalRefused => {
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                CloudToolCall::new(FirstPartyCloudTool::WebSearch, br#"{"query":"q"}"#.to_vec())
+            }
+            Reason::NoNetwork => {
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("req"),
+                        cause: AmbiguousCause::Transport,
+                    }),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                CloudToolCall::new(FirstPartyCloudTool::WebSearch, br#"{"query":"q"}"#.to_vec())
+            }
+            Reason::OverALimit => {
+                let huge = format!(r#"{{"kind":"research","input":{{"question":"{}"}}}}"#, "x".repeat(1_100_000));
+                CloudToolCall::new(FirstPartyCloudTool::Dispatch, huge.into_bytes())
+            }
+        };
+
+        let outcome = service.dispatch(&call, &fixture.planner(), &h.ctx());
+        let classified = classify(call.tool, &outcome);
+        assert_eq!(
+            (
+                summarize(&outcome),
+                classified.certainty,
+                classified.code.as_str(),
+                classified.retryable,
+                classified.next,
+                service.runs().len(),
+                CloudJobService::load(h.storage.as_ref()).unwrap().runs().len(),
+            ),
+            (expected_told.clone(), CallCertainty::NotRun, *expected_code, *expected_retryable, *expected_next, 0, 0,),
+            "{reason:?}"
+        );
+
+        // Also check `JobDispatch` without lookup, free preflight (`AccountStatus`), and `start_video`:
+        let no_lookup = NoLookup(&h.transport);
+        let nl_ctx = crate::CloudContext { transport: &no_lookup, ..h.ctx() };
+        let dcall = match reason {
+            Reason::SignedOut | Reason::RenewalRefused => {
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                dispatch_call()
+            }
+            Reason::NoNetwork => {
+                for _ in 0..crate::DISPATCH_MAX_ATTEMPTS {
+                    h.transport.answer_observed(SendObservation {
+                        answer: Err(MutationFailure::Ambiguous {
+                            correlation_id: String::from("req"),
+                            cause: AmbiguousCause::Transport,
+                        }),
+                        retry_after_s: None,
+                        never_sent: true,
+                    });
+                }
+                dispatch_call()
+            }
+            Reason::OverALimit => call.clone(),
+        };
+        let d_out = service.dispatch(&dcall, &fixture.planner(), &nl_ctx);
+        assert_eq!((summarize(&d_out), service.runs().len()), (expected_told.clone(), 0), "{reason:?} JobDispatch");
+
+        match reason {
+            Reason::SignedOut | Reason::RenewalRefused => {
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                let status_call = CloudToolCall::new(FirstPartyCloudTool::AccountStatus, Vec::new());
+                let status_out = service.dispatch(&status_call, &fixture.planner(), &h.ctx());
+                assert_eq!(
+                    (summarize(&status_out), TaskAdmission::from_outcome(status_out.as_ref()), service.runs().len()),
+                    (
+                        Told::Refused { failure: CloudFailure::Unauthorized, prior_unconfirmed: false },
+                        AdmissionSaid::SignedOut,
+                        0,
+                    ),
+                    "{reason:?} AccountStatus"
+                );
+
+                let clip = b"clip-bytes";
+                fixture.consents.grant(epoch(1), Sha256Digest::hash_bytes(clip));
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                let vcall = CloudToolCall::cut_video_question("what?", None, clip, SourceRange::new(0, 1_000).unwrap())
+                    .unwrap();
+                let video_out =
+                    service.start_video(Sha256Digest::hash_bytes(b"v1"), &vcall, clip, &fixture.planner(), &h.ctx());
+                assert_eq!(
+                    (video_out, service.runs().len()),
+                    (Err(DomainError::Refused(CloudFailure::Unauthorized)), 0),
+                    "{reason:?} start_video"
+                );
+            }
+            Reason::NoNetwork => {
+                let clip = b"clip-bytes";
+                fixture.consents.grant(epoch(1), Sha256Digest::hash_bytes(clip));
+                h.transport.answer_observed(SendObservation {
+                    answer: Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("req"),
+                        cause: AmbiguousCause::Transport,
+                    }),
+                    retry_after_s: None,
+                    never_sent: true,
+                });
+                let vcall = CloudToolCall::cut_video_question("what?", None, clip, SourceRange::new(0, 1_000).unwrap())
+                    .unwrap();
+                let standing = service
+                    .start_video(Sha256Digest::hash_bytes(b"v2"), &vcall, clip, &fixture.planner(), &h.ctx())
+                    .unwrap();
+                assert_eq!(standing.state, VideoState::NotReceived);
+                assert_eq!(standing.into_tool_result(false, false), Err(VideoFailure::Unavailable));
+                assert_eq!(service.runs().len(), 0);
+            }
+            Reason::OverALimit => {}
+        }
+    }
+
+    // `resend_persisted` on an unconfirmed task when renewal is refused keeps the unconfirmed row
+    // in the ledger while telling `Refused { failure: Unauthorized, prior_unconfirmed: true }`.
+
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let no_lookup = NoLookup(&h.transport);
+    let ctx = || crate::CloudContext { transport: &no_lookup, ..h.ctx() };
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    for _ in 0..crate::DISPATCH_MAX_ATTEMPTS {
+        h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    }
+    let first = service.dispatch(&dispatch_call(), &fixture.planner(), &ctx()).unwrap();
+    let DispatchOutcome::Unconfirmed { request_id, .. } = first else { panic!("expected Unconfirmed: {first:?}") };
+    let reloaded = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer_observed(SendObservation {
+        answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+        retry_after_s: None,
+        never_sent: true,
+    });
+    let resent = reloaded.resend_persisted(&request_id, &fixture.planner(), &ctx());
+    assert_eq!(
+        (summarize(&resent), reloaded.runs().len(), reloaded.runs()[0].attempts),
+        (
+            Told::Refused { failure: CloudFailure::Unauthorized, prior_unconfirmed: true },
+            1,
+            crate::DISPATCH_MAX_ATTEMPTS,
+        ),
+        "resend_persisted with refused renewal"
+    );
+}

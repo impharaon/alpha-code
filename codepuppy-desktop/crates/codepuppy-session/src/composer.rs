@@ -543,6 +543,11 @@ impl SentCommand {
         (&self.name, &self.messages, &self.helpers) == (&now.name, &now.messages, &now.helpers)
     }
 
+    /// The same command, with nothing its chat had before it: all that comes can be of it.
+    pub(crate) fn as_named(&self) -> Self {
+        Self { name: self.name.clone(), ..Self::default() }
+    }
+
     /// `other` goes to its chat as `message`.
     pub(crate) fn is_followed_by(&mut self, message: &MessageId, other: &Self) {
         let since = |had: &BTreeSet<String>, before: &BTreeSet<String>| had.difference(before).cloned().collect();

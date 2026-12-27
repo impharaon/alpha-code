@@ -533,6 +533,9 @@ fn what_another_command_makes_is_no_sign_of_one_that_never_went_out() {
         }
         if is_of_before {
             sessions = next_run(&sessions);
+            // No engine is asked for one it never got.
+            let is_here = sessions.snapshot().outgoing[&first].place.is_here();
+            assert_eq!(is_here, !(went_out || is_seen_to), "{what}");
         }
         let asked = |sessions: &mut SessionService, found: QueuedProbe| {
             let ask = OutgoingStep::Ask { id: first.clone(), engine: on, session: session("ses_1") };
@@ -562,12 +565,16 @@ fn what_another_command_makes_is_no_sign_of_one_that_never_went_out() {
         }
 
         // Nobody asks once more what became of one that did nothing: sent again it looks at its chat, and goes.
-        (1..=3).for_each(|_| asked(&mut sessions, QueuedProbe::StillUnknown));
+        if is_seen_to {
+            (1..=3).for_each(|_| asked(&mut sessions, QueuedProbe::StillUnknown));
+        } else {
+            sessions.finish_outgoing_return_to_draft(&first);
+        }
         sessions.apply(Command::ChatShown { key: chat(3) }).unwrap();
         assert_eq!(sessions.snapshot().drafts[&chat(3)].text, "/init");
-        sessions.prepare_prompt_submission(&chat(3), dir(), PromptOrigin::Composer, &ids).unwrap();
-        let again = sessions.snapshot().prepared(&first).unwrap();
-        assert_eq!(again.looked(), Some(Looked::Kept(&known(&sessions, &first))));
+        let again = sessions.prepare_prompt_submission(&chat(3), dir(), PromptOrigin::Composer, &ids).unwrap();
+        let before = is_seen_to.then(|| known(&sessions, &first));
+        assert_eq!(again.looked(), before.as_ref().map(Looked::Kept), "{what}");
     }
 }
 

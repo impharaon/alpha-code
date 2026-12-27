@@ -871,6 +871,7 @@ impl SessionService {
                 failures: 0,
                 retry_at_ms: None,
                 has_begun: false,
+                beside: BTreeSet::new(),
             };
             rec.clear_backoff();
             self.snapshot.outgoing.insert(message_id.clone(), rec);

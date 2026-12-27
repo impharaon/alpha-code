@@ -5,7 +5,10 @@
 //! step and its answer, what an engine reports, the disk and the queue that are back. What goes wrong or is changed
 //! costs one of [`TROUBLES`]: an answer that is lost, a write that fails, an engine that ends, a folder that is taken
 //! back, a window that is closed, another account, the end of the application, a wish. A second walk has two messages
-//! of one chat. Neither stops before it saw every state there is, and it fails where it would have to.
+//! of one chat and a third one two [`commands`]. None stops before it saw every state there is, and it fails where it
+//! would have to.
+
+mod commands;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
@@ -843,7 +846,7 @@ impl World {
 /// Something that is walked over.
 trait Walked: Clone + Send + Sync {
     type Event: Copy + Debug + Send;
-    type Key: Clone + Debug + Eq + Hash + Send;
+    type Key: Clone + Debug + Eq + Hash + Send + Sync;
 
     fn key(&self, fx: &Fixture) -> Self::Key;
 
@@ -952,6 +955,29 @@ impl Walked for World {
         let is_intact = self.drafts.open_intact || self.drafts.parked_intact;
         self.queue == 0 && if self.drop_wished { !is_in_a_draft } else { is_intact }
     }
+}
+
+/// The next steps of `sessions` while `engine` runs. What is sent behind a command waits for it, as the application has
+/// it (`record_has_to_follow`).
+fn planned(sessions: &SessionService, now_ms: u64, engine: Option<EngineGeneration>) -> Vec<OutgoingStep> {
+    let snapshot = sessions.snapshot();
+    let world = OutgoingWorld {
+        now_ms,
+        current_engine: engine.map(|generation| LiveEngine { generation, fence_taken_back: false }),
+        retiring_fences: &snapshot.retiring_fences,
+        engine_of: &|generation| match engine == Some(generation) {
+            true => EnginePresence::Running { fence_taken_back: false },
+            false => EnginePresence::Gone,
+        },
+        blocked_by_call: &|_, rec| {
+            rec.submission.session_id.as_ref().is_some_and(|chat| snapshot.call_in(chat).is_some())
+        },
+    };
+    let mut steps = plan_outgoing_steps(&snapshot.outgoing, &world);
+    // An engine comes by itself here: that step only says which model it is.
+    let is_decided = |id: &MessageId| snapshot.outgoing.get(id).is_some_and(OutgoingRecord::is_model_decided);
+    steps.retain(|step| !matches!(step, OutgoingStep::PrepareEngine { id } if is_decided(id)));
+    steps
 }
 
 /// What becomes of two messages of one chat, the second pressed whenever the user likes.
@@ -1077,24 +1103,7 @@ impl Pair {
     }
 
     fn plan(&self) -> Vec<OutgoingStep> {
-        let snapshot = self.sessions.snapshot();
-        let world = OutgoingWorld {
-            now_ms: self.now_ms,
-            current_engine: self
-                .engine_runs
-                .then(|| LiveEngine { generation: self.generation(), fence_taken_back: false }),
-            retiring_fences: &snapshot.retiring_fences,
-            engine_of: &|generation| match self.runs(generation) {
-                true => EnginePresence::Running { fence_taken_back: false },
-                false => EnginePresence::Gone,
-            },
-            blocked_by_call: &|_, _| false,
-        };
-        let mut steps = plan_outgoing_steps(&snapshot.outgoing, &world);
-        // An engine comes by itself here: that step only says which model it is.
-        let is_decided = |id: &MessageId| snapshot.outgoing.get(id).is_some_and(OutgoingRecord::is_model_decided);
-        steps.retain(|step| !matches!(step, OutgoingStep::PrepareEngine { id } if is_decided(id)));
-        steps
+        planned(&self.sessions, self.now_ms, self.engine_runs.then(|| self.generation()))
     }
 
     /// All of `steps` in their order, as the application begins them.
@@ -1369,14 +1378,21 @@ struct Found<W: Walked> {
     is_recovery: bool,
     is_ended: bool,
     key: W::Key,
-    world: W,
+    /// Unless that state was seen before.
+    world: Option<W>,
     violation: Option<String>,
 }
 
-fn look_around<W: Walked>(world: &W, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<Found<W>>, String> {
+fn look_around<W: Walked>(
+    world: &W,
+    known: &HashMap<W::Key, usize>,
+    fx: &Fixture,
+    cache: &mut DiskCache,
+) -> Result<Vec<Found<W>>, String> {
     let found = |(event, is_recovery, world): (W::Event, bool, W)| {
-        let (key, violation) = (world.key(fx), world.check(fx).err());
-        Found { event, is_recovery, is_ended: world.is_ended(fx), key, violation, world }
+        let (key, violation, is_ended) = (world.key(fx), world.check(fx).err(), world.is_ended(fx));
+        let world = (!known.contains_key(&key)).then_some(world);
+        Found { event, is_recovery, is_ended, key, violation, world }
     };
     Ok(world.follows(fx, cache)?.into_iter().map(found).collect())
 }
@@ -1384,6 +1400,7 @@ fn look_around<W: Walked>(world: &W, fx: &Fixture, cache: &mut DiskCache) -> Res
 /// [`look_around`] from each of `batch`, in its order.
 fn look_around_each<W: Walked>(
     batch: &[(usize, usize, W)],
+    known: &HashMap<W::Key, usize>,
     fx: &Fixture,
     caches: &mut [DiskCache],
 ) -> Vec<Result<Vec<Found<W>>, String>> {
@@ -1393,7 +1410,9 @@ fn look_around_each<W: Walked>(
             .chunks(share)
             .zip(caches)
             .map(|(part, cache)| {
-                scope.spawn(move || part.iter().map(|(.., world)| look_around(world, fx, cache)).collect::<Vec<_>>())
+                scope.spawn(move || {
+                    part.iter().map(|(.., world)| look_around(world, known, fx, cache)).collect::<Vec<_>>()
+                })
             })
             .collect();
         walkers.into_iter().flat_map(|walker| walker.join().unwrap()).collect()
@@ -1422,7 +1441,7 @@ fn walk<W: Walked>(fx: &Fixture, root: impl FnOnce(&mut DiskCache) -> W) -> Resu
     let (mut depth, mut open) = (0, vec![(0, 0, root)]);
     while !open.is_empty() {
         let batch: Vec<_> = open.drain(..open.len().min(SHARE)).collect();
-        for ((from, far, _), found) in batch.iter().zip(look_around_each(&batch, fx, &mut caches)) {
+        for ((from, far, _), found) in batch.iter().zip(look_around_each(&batch, &known, fx, &mut caches)) {
             let found = found.map_err(|wrong| format!("[{}] {wrong}", way(&parents, *from)))?;
             for Found { event, is_recovery, is_ended, key, world, violation } in found {
                 if let Some(wrong) = violation {
@@ -1430,7 +1449,9 @@ fn walk<W: Walked>(fx: &Fixture, root: impl FnOnce(&mut DiskCache) -> W) -> Resu
                 }
                 let next = can_end.len();
                 let to = *known.entry(key).or_insert(next);
-                if to == next {
+                if to == next
+                    && let Some(world) = world
+                {
                     can_end.push(is_ended);
                     led_here_by.push(Vec::new());
                     parents.push(Some((*from, event)));

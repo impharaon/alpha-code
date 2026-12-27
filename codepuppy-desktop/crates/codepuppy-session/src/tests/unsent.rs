@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{EngineGeneration, MessageId, WorkspaceId};
 use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
+use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission};
 use serde_json::{Value, json};
@@ -561,11 +561,13 @@ enum Act {
     Open(u64),
     /// The next run goes on with what this one kept.
     Restart,
+    /// So it does, and the clock was turned back meanwhile: what is sent from then on has a lower id.
+    RestartEarlier,
 }
 
 const FULL: PermissionTier = PermissionTier::FullUnsandboxed;
 const READ: PermissionTier = PermissionTier::ReadOnly;
-const ACTS: [Act; 34] = [
+const ACTS: [Act; 35] = [
     Act::SendAside(1),
     Act::TakeAway(1),
     Act::Write(1),
@@ -600,6 +602,7 @@ const ACTS: [Act; 34] = [
     Act::Open(1),
     Act::Open(2),
     Act::Restart,
+    Act::RestartEarlier,
 ];
 
 /// One draft or message, part by part.
@@ -653,8 +656,9 @@ impl There {
 #[derive(Clone, Debug)]
 struct Desk {
     sessions: SessionService,
-    /// How often send was pressed: every message has an id of its own.
-    presses: usize,
+    /// The messages in the order send was pressed.
+    pressed: Vec<MessageId>,
+    is_turned_back: bool,
     chat: Option<&'static str>,
     /// The windows that are open, by what they are called here. One that is opened again is another one.
     open: BTreeMap<u64, u64>,
@@ -666,7 +670,8 @@ struct Desk {
 impl Desk {
     fn new(chat: Option<&'static str>) -> Self {
         let sessions = run_with(UnsentTexts::default());
-        let mut desk = Self { sessions, presses: 0, chat, open: BTreeMap::new(), windows: 0, is_shared: false };
+        let (pressed, open) = (Vec::new(), BTreeMap::new());
+        let mut desk = Self { sessions, pressed, is_turned_back: false, chat, open, windows: 0, is_shared: false };
         [1, 2].into_iter().for_each(|window| desk.opens(window));
         desk
     }
@@ -725,8 +730,11 @@ impl Desk {
         let left = drafts.filter(is_left).map(|draft| {
             let back = list(&draft["back"], "message");
             // What came back was sent with its tier. What is chosen for a message after it counts instead.
-            let is_last =
-                |id: &String| self.sessions.snapshot().outgoing.keys().all(|sent| sent.as_str() <= id.as_str());
+            let is_last = |id: &String| {
+                let since = self.pressed.iter().skip_while(|sent| sent.as_str() != id).skip(1);
+                let snapshot = self.sessions.snapshot();
+                since.into_iter().all(|sent| !snapshot.outgoing.contains_key(sent) && !snapshot.is_admitted(sent))
+            };
             let is_chosen = draft["waits"].is_null() || back.last().is_none_or(is_last);
             Said {
                 text: said(&draft["text"]),
@@ -785,7 +793,7 @@ impl Desk {
         let changed: Vec<u64> = before.iter().filter(is_changed).map(|(window, _)| *window).collect();
         let is_heard =
             matches!(act, Act::HandOver | Act::Admit | Act::Refuse | Act::NobodyKnows | Act::TakeBack | Act::Ask(_));
-        if is_heard || matches!(act, Act::Restart | Act::Open(_)) {
+        if is_heard || matches!(act, Act::Restart | Act::RestartEarlier | Act::Open(_)) {
             // Nobody went on with anything.
         } else if changed.len() == 1 {
             // The other one goes on showing what it did, which is a draft of its own from then on.
@@ -817,6 +825,11 @@ impl Desk {
             Act::Open(_) => false,
             Act::Restart => {
                 *self = self.restarted();
+                true
+            }
+            Act::RestartEarlier if self.is_turned_back => false,
+            Act::RestartEarlier => {
+                *self = Self { is_turned_back: true, ..self.restarted() };
                 true
             }
             _ => self.becomes_of_it(act),
@@ -864,25 +877,19 @@ impl Desk {
                 Command::PickModel { key, pick: ModelPick { model, variant } }
             }
             Act::WorkAs(_) if now.agent.is_none() => Command::SetDraftAgent { key, agent: Some("reviewer".into()) },
-            Act::Send(_) if now.has_content() && self.presses < 2 => {
+            Act::Send(_) if now.has_content() && self.pressed.len() < 2 => {
                 let pick = sessions.snapshot().picked_models.get(&key).cloned();
                 let (model, variant) =
                     (pick.as_ref().map(|pick| pick.model.engine_ref()), pick.and_then(|pick| pick.variant));
                 sessions.apply(Command::SetDraftModel { key: key.clone(), model, variant }).unwrap();
-                let ids = SequentialIdMint::default();
-                (0..self.presses * 4).for_each(|_| drop(ids.mint_message_id()));
-                self.presses += 1;
-                sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
+                self.presses_send(&key);
                 return true;
             }
-            Act::SendAside(_) if self.presses < 2 => {
+            Act::SendAside(_) if self.pressed.len() < 2 => {
                 let Some(item) = sessions.snapshot().waiting_in(&key).first().cloned() else { return false };
-                let ids = SequentialIdMint::default();
-                (0..self.presses * 4).for_each(|_| drop(ids.mint_message_id()));
-                self.presses += 1;
                 let lifted = sessions.lift(&key, &item, None).unwrap();
-                sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
-                sessions.lower(lifted);
+                self.presses_send(&key);
+                self.sessions.lower(lifted);
                 return true;
             }
             Act::TakeAway(_) => {
@@ -900,11 +907,30 @@ impl Desk {
         true
     }
 
+    fn presses_send(&mut self, key: &DraftKey) {
+        let ids = TimestampedIdMint::new(if self.is_turned_back { 1 } else { 2 }, 1);
+        // One takes no more than this: its own, that of its chat and those of what it says.
+        (0..self.pressed.len() * 4).for_each(|_| drop(ids.mint_message_id()));
+        let sent = self.sessions.prepare_prompt_submission(key, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let id = sent.submission().message_id.clone();
+        self.pressed.retain(|sent| *sent != id);
+        self.pressed.push(id);
+    }
+
+    /// The tier a window that is opened now on the chat goes on in.
+    fn tier_elsewhere(&self) -> Option<PermissionTier> {
+        let mut next = self.clone();
+        next.opens(9);
+        next.sessions.snapshot().tier(&next.key(9))
+    }
+
     /// What becomes of a message.
     fn becomes_of_it(&mut self, act: Act) -> bool {
         let is_going = |sent: &OutgoingRecord| matches!(sent.place, OutgoingPlace::Going { .. }) && !sent.from_restart;
         let id = match act {
             Act::HandOver | Act::TakeBack => self.message(|sent| sent.place.is_here()),
+            // The chat is new for as long as no engine said that it has it, and none can be asked for it.
+            Act::Ask(_) | Act::Admit if self.chat.is_none() => None,
             Act::Ask(_) => self.message(|sent| sent.from_restart && !sent.place.is_here()),
             _ => self.message(is_going),
         };
@@ -945,7 +971,8 @@ impl Desk {
         let sent: Vec<_> = snapshot.outgoing.iter().map(|(id, sent)| (id, sent.place, sent.from_restart)).collect();
         let known: Vec<_> = snapshot.submissions.iter().map(|(id, sent)| (id, sent.state)).collect();
         let (left, admitted) = (self.left(), &snapshot.admitted);
-        format!("{drafts:?}{left:?}{sent:?}{known:?}{admitted:?}{}{}", self.is_shared, self.presses)
+        let own = (self.is_shared, self.is_turned_back, &self.pressed);
+        format!("{drafts:?}{left:?}{sent:?}{known:?}{admitted:?}{own:?}{:?}", self.chat)
     }
 }
 
@@ -962,14 +989,35 @@ fn without<T: PartialEq + Clone>(all: &[T], of: &[T]) -> Vec<T> {
     left
 }
 
-/// The rule of all of this: what a restart gives back is what was there. And what comes back or goes out is there
-/// afterwards as it was.
-fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
-    let (was, is) = (after.there(), after.restarted().there());
-    if !was.is_kept_in(&is) {
+/// What `of` says of each of `all`, in their order.
+fn of_each<'a, T: Sync, R: Send>(all: &'a [T], of: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let parts = all.chunks(all.len().div_ceil(4).max(1));
+        let parts: Vec<_> = parts.map(|part| scope.spawn(|| part.iter().map(&of).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap()).collect()
+    })
+}
+
+/// The rule of all of this: what a restart gives back is what was there, and so does the next one.
+fn check_restart(after: &Desk) -> Result<(), String> {
+    let next = after.restarted();
+    let (was, is) = (after.there(), next.there());
+    // No page shows a new chat before an engine says that it has it: its message is a draft in the next run.
+    if !(was.is_kept_in(&is) || after.chat.is_none() && was.contents() == is.contents()) {
         return Err(format!("a restart after it\n  was {was:?}\n  is  {is:?}"));
     }
-    let (had, has) = (before.there().contents(), was.contents());
+    let once_more = next.restarted();
+    let there = |desk: &Desk, there: &There| (there.contents(), there.messages.clone(), desk.tier_elsewhere());
+    let (is, once_more) = (there(&next, &is), there(&once_more, &once_more.there()));
+    if is != once_more {
+        return Err(format!("a second restart after it\n  was {is:?}\n  is  {once_more:?}"));
+    }
+    Ok(())
+}
+
+/// And what comes back or goes out is there afterwards as it was.
+fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
+    let (had, has) = (before.there().contents(), after.there().contents());
     let (gone, new) = (without(&had, &has), without(&has, &had));
     let snapshot = before.sessions.snapshot();
     let asked = before.message(|sent| sent.from_restart && !sent.place.is_here());
@@ -1063,7 +1111,8 @@ fn a_restart_gives_back_what_was_there() {
         let mut desk = Desk::new(Some("ses_1"));
         for act in acts {
             let next = desk.after(act).unwrap_or_else(|| panic!("{name}: {act:?}"));
-            wrong.extend(check(&desk, act, &next).err().map(|why| format!("{name}: {act:?}: {why}")));
+            let checked = check_restart(&next).and_then(|()| check(&desk, act, &next));
+            wrong.extend(checked.err().map(|why| format!("{name}: {act:?}: {why}")));
             desk = next;
         }
     }
@@ -1073,7 +1122,7 @@ fn a_restart_gives_back_what_was_there() {
 /// The same after every act of every order of acts, from nothing and from where most is under way.
 #[test]
 fn a_restart_gives_back_what_was_there_whatever_was_done() {
-    // With 4 it is 5 173 states and 73 004 acts, in 38 seconds.
+    // With 4 it takes far longer than ten seconds.
     const DEPTH: usize = 3;
     let (go_on, more, send) = (Act::Write(1), Act::WriteMore(1), Act::Send(1));
     let begins = [
@@ -1088,29 +1137,50 @@ fn a_restart_gives_back_what_was_there_whatever_was_done() {
         // An earlier run handed one over, and the other window has a draft.
         vec![go_on, send, Act::HandOver, Act::Attach(2), Act::Restart],
     ];
+    // What was sent last, with the lower id, counts.
+    let last = [Act::HandOver, Act::Admit, Act::RestartEarlier, Act::Choose(1, READ), go_on, send, Act::HandOver];
+    let last = [Act::Choose(1, FULL), go_on, send].into_iter().chain(last).chain([Act::NobodyKnows]);
+    let in_a_chat = begins.into_iter().chain([last.collect()]).map(|acts| (Some("ses_1"), acts));
+    // The first message of a new chat is under way, or nobody knows of it.
+    let new = [vec![go_on, send, Act::HandOver], vec![go_on, send, Act::HandOver, Act::NobodyKnows]];
+    let begins: Vec<_> = in_a_chat.chain(new.map(|acts| (None, acts))).collect();
     let (mut seen, mut steps, mut asides, mut wrong) = (BTreeSet::new(), 0, 0, BTreeMap::new());
+    let mut restarted = BTreeSet::new();
     let mut now: Vec<(Vec<Act>, Desk)> = Vec::new();
-    for acts in begins {
-        let begin = Desk::new(Some("ses_1"));
+    let mut later = Vec::new();
+    for (chat, acts) in begins {
+        let begin = Desk::new(chat);
         let desk = acts.iter().fold(begin, |desk, act| desk.after(*act).unwrap_or_else(|| panic!("{acts:?}: {act:?}")));
         seen.insert(desk.state());
-        now.push((acts, desk));
+        // Where another run or a new chat is part of it already, two more acts are enough.
+        let is_far = chat.is_none() || desk.is_turned_back;
+        (if is_far { &mut later } else { &mut now }).push((acts, desk));
     }
     for depth in 1..=DEPTH {
-        let mut next = Vec::new();
-        for (acts, desk) in &now {
-            for act in ACTS {
-                let Some(after) = desk.after(act) else { continue };
-                steps += 1;
-                if let Err(why) = check(desk, act, &after) {
-                    wrong.entry(format!("{act:?}")).or_insert(format!("after {acts:?} and {act:?}: {why}"));
-                    continue;
-                }
-                if depth < DEPTH && seen.insert(after.state()) {
-                    let snapshot = after.sessions.snapshot();
-                    asides += usize::from(snapshot.submissions.keys().any(|message| snapshot.is_aside(message)));
-                    next.push((acts.iter().copied().chain([act]).collect(), after));
-                }
+        let mut next = if depth == 1 { std::mem::take(&mut later) } else { Vec::new() };
+        let done = of_each(&now, |(acts, desk)| {
+            let all = ACTS.into_iter().filter_map(|act| Some((act, desk.after(act)?)));
+            all.map(|(act, after)| (acts, act, check(desk, act, &after), after.state(), after)).collect::<Vec<_>>()
+        });
+        let done: Vec<_> = done.into_iter().flatten().collect();
+        steps += done.len();
+        // Whichever way led there, a restart is the same.
+        let is_new = |(.., state, after): &&(_, _, _, String, Desk)| {
+            restarted.insert((state.clone(), after.sessions.snapshot().unsent.encode()))
+        };
+        let new: Vec<_> = done.iter().filter(is_new).collect();
+        for ((acts, act, ..), kept) in new.iter().zip(of_each(&new, |(.., after)| check_restart(after))) {
+            if let Err(why) = kept {
+                wrong.entry(format!("{act:?}")).or_insert(format!("after {acts:?} and {act:?}: {why}"));
+            }
+        }
+        for (acts, act, checked, state, after) in done {
+            if let Err(why) = checked {
+                wrong.entry(format!("{act:?}")).or_insert(format!("after {acts:?} and {act:?}: {why}"));
+            } else if depth < DEPTH && seen.insert(state) {
+                let snapshot = after.sessions.snapshot();
+                asides += usize::from(snapshot.submissions.keys().any(|message| snapshot.is_aside(message)));
+                next.push((acts.iter().copied().chain([act]).collect(), after));
             }
         }
         now = next;

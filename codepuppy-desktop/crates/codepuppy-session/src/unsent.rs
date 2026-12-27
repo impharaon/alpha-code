@@ -303,6 +303,7 @@ impl PersistedOutgoing {
             failures: 0,
             retry_at_ms: None,
             has_begun: false,
+            beside: BTreeSet::new(),
         }
     }
 }
@@ -797,9 +798,9 @@ impl Snapshot {
         if was.has_content() && !now.has_content() && !is_over {
             // It was sent, with all that was chosen in it, from every window that had it.
             let same = typed.shown_too(key, &self.unsent);
-            typed.keep(key, now, after.clone(), &mut self.unsent);
+            typed.keep(key, now, after, &mut self.unsent);
             for of in &same {
-                typed.keep(of, Written::default(), after.clone(), &mut self.unsent);
+                typed.keep(of, Written::default(), after, &mut self.unsent);
                 self.shows(of, Written::default());
             }
             return same;
@@ -1133,6 +1134,11 @@ impl SessionService {
             }
             let mut rec = persisted.into_record();
             closed(&mut rec.key);
+            if !self.snapshot.may_have_gone(&id) && matches!(rec.place, OutgoingPlace::Going { .. }) {
+                // Its chat was looked at and it never went out, so no engine is asked for it: what another command left
+                // there would pass for its own.
+                rec.place = OutgoingPlace::Here { prior_engine: None };
+            }
             if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop && !rec.is_in_draft() {
                 // No engine said that it has this chat, so no page shows it: until one says what became of the message
                 // it is a draft for the next new chat, and the user can send it. One that is there already gave its

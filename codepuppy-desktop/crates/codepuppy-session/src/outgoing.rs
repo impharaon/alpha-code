@@ -344,6 +344,9 @@ pub struct OutgoingRecord {
     pub(crate) retry_at_ms: Option<RetryWait>,
     /// The engine began what it calls ([`SessionService::call_begins`]).
     pub(crate) has_begun: bool,
+    /// The commands an engine may have been at since this send began: what comes into the chat from then on can be
+    /// theirs.
+    pub(crate) beside: BTreeSet<MessageId>,
 }
 
 impl OutgoingRecord {
@@ -370,6 +373,7 @@ impl OutgoingRecord {
             failures: 0,
             retry_at_ms: None,
             has_begun: false,
+            beside: BTreeSet::new(),
         }
     }
 
@@ -833,6 +837,14 @@ impl Snapshot {
         let messages = rec.unclear.iter().map(|sent| &sent.submission.message_id).chain([id]);
         Some(PreparedPrompt { commands: self.commands_of(messages), ..rec.to_prepared() })
     }
+
+    /// The commands an engine may be at in the chat of the message `id`: of whichever run, unless it never went out or
+    /// what became of it is known.
+    fn commands_at_work_beside(&self, id: &MessageId) -> BTreeSet<MessageId> {
+        let chat = self.outgoing.get(id).and_then(|rec| rec.submission.session_id.as_ref());
+        let of_chat = self.commands.iter().filter(|(_, of)| of.may_run && Some(&of.chat) == chat);
+        of_chat.map(|(other, _)| other).filter(|other| *other != id && !self.is_admitted(other)).cloned().collect()
+    }
 }
 
 impl SessionService {
@@ -962,7 +974,9 @@ impl SessionService {
             }
             OutgoingStep::Send { id, engine } => {
                 let prepared = self.snapshot.outgoing.get(id).map(OutgoingRecord::to_prepared);
+                let beside = self.snapshot.commands_at_work_beside(id);
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    rec.beside = beside;
                     rec.place = OutgoingPlace::Going { engine: *engine };
                     (rec.active_step, rec.has_begun) = (Some(ActiveStep::Send { engine: *engine }), false);
                 }
@@ -1035,20 +1049,23 @@ impl SessionService {
         with_the_engine.for_each(|(_, rec)| rec.has_begun = true);
     }
 
-    /// The command `id` goes to its chat once that is written down. The engine does not say which command a message is
-    /// of, so what comes there from now on proves nothing of a command before it whose outcome nobody knows, and
-    /// nothing of this one while an engine may still be at that: of whichever run it is, unless it never went out.
+    /// The message `id` is written down to go out. If it is a command, whatever comes after what its chat had says
+    /// nothing any more of those that may have gone there before, nor of one that is looking at the chat, and nothing of
+    /// this one while an engine may still be at one of those it was looked at beside.
     fn another_command_goes(&mut self, id: &MessageId) {
-        let Snapshot { commands, admitted, .. } = &mut self.snapshot;
+        let Snapshot { commands, admitted, outgoing, .. } = &mut self.snapshot;
         let Some(mut goes) = commands.remove(id) else { return };
         goes.may_run = true;
         let is_known = |id: &MessageId| admitted.values().any(|messages| messages.contains(id));
-        for (before, of) in commands.iter_mut().filter(|(before, of)| of.chat == goes.chat && !is_known(before)) {
-            if of.may_run {
-                let as_named = SentCommand { name: of.sent.name.clone(), ..SentCommand::default() };
-                goes.sent.others.insert(before.clone(), as_named);
-            }
+        for (_, of) in commands.iter_mut().filter(|(before, of)| of.chat == goes.chat && !is_known(before)) {
             of.sent.is_followed_by(id, &goes.sent);
+        }
+        let looks = |rec: &&mut OutgoingRecord| {
+            rec.submission.session_id.as_ref() == Some(&goes.chat)
+                && matches!(rec.active_step, Some(ActiveStep::Send { .. }))
+        };
+        for rec in outgoing.values_mut().filter(looks) {
+            rec.beside.insert(id.clone());
         }
         commands.insert(id.clone(), goes);
     }
@@ -1619,9 +1636,14 @@ impl SessionService {
             if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                 (rec.active_step, rec.has_begun) = (None, false);
                 rec.is_not_saved();
-                let of = rec.submission.session_id.clone().map(|chat| (chat, rec.pressed));
-                let of = of.map(|(chat, pressed)| CommandSent { chat, pressed, sent: command, may_run: false });
-                self.snapshot.commands.extend(of.map(|of| (id.clone(), of)));
+                let (beside, of) = (std::mem::take(&mut rec.beside), (rec.submission.session_id.clone(), rec.pressed));
+                let others = self.snapshot.commands_of(&beside).into_iter();
+                let others = others.map(|(id, other)| (id, other.as_named())).collect();
+                if let (Some(chat), pressed) = of {
+                    let sent = SentCommand { others, ..command };
+                    let of = CommandSent { chat, pressed, sent, may_run: false };
+                    self.snapshot.commands.insert(id.clone(), of);
+                }
             }
             self.snapshot.sync_outgoing_to_unsent();
             return EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };

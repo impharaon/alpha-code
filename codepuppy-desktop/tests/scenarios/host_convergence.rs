@@ -1069,9 +1069,20 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", Vec::new()));
     let settled = host.session_snapshot();
     assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);
-    assert!(settled.submissions.is_empty() && settled.latest.is_empty());
+    // What is left is the refused one, which the composer has as it was sent.
+    let left: Vec<_> = settled.submissions.keys().collect();
+    assert_eq!((left, settled.latest.len()), (vec![&sent[0].message_id], 0));
     gate.open();
     host.flush_background();
     assert_eq!(host.session_snapshot(), settled, "its own answer changes nothing more");
     assert_eq!(transport.submitted().len(), 3);
+
+    // Sent once more it is that message still, and nothing is left then.
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    host.flush_background();
+    let again = transport.submitted().split_off(3);
+    let ids: Vec<_> = again.iter().map(|sent| (&sent.message_id, sent.text.as_str())).collect();
+    assert_eq!(ids, [(&sent[0].message_id, "one")]);
+    let settled = host.session_snapshot();
+    assert!(settled.submissions.is_empty() && settled.latest.is_empty());
 }

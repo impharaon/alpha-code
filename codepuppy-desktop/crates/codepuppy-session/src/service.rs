@@ -57,9 +57,22 @@ use crate::{
 /// Result of one submission attempt as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitOutcome {
-    Admitted { session_id: Option<SessionId>, message_id: MessageId },
-    Rejected { message_id: MessageId, error: DefiniteSendError, recovery: PromptRecoveryAction },
-    Unconfirmed { message_id: MessageId, cause: AmbiguousSendCause, recovery: PromptRecoveryAction },
+    Admitted {
+        session_id: Option<SessionId>,
+        message_id: MessageId,
+    },
+    /// `is_shown`: the composer it is in again is about it and says so. Any other is told where the user is.
+    Rejected {
+        message_id: MessageId,
+        error: DefiniteSendError,
+        recovery: PromptRecoveryAction,
+        is_shown: bool,
+    },
+    Unconfirmed {
+        message_id: MessageId,
+        cause: AmbiguousSendCause,
+        recovery: PromptRecoveryAction,
+    },
 }
 
 /// A submission ready to go out: its content and ids, and the draft it was made from.
@@ -1077,7 +1090,7 @@ impl SessionService {
         // That attempt alone is over.
         self.snapshot.submissions.get_mut(&message_id).map(SubmissionRecord::forget_last_attempt);
         // One that was not the last (or whose window already closed) has nothing left to reconcile on a page and is
-        // dropped; the caller still learns of the refusal and parks it for the chat.
+        // dropped; the caller learns of the refusal and tells it, whether it is dropped or not.
         let landed_key = self.snapshot.submissions.get(&message_id).map(|record| record.key.clone()).unwrap_or(key);
         let pressed = self.snapshot.press_of(&message_id);
         let mut later = self.snapshot.outgoing.values().filter(|rec| rec.pressed > pressed);
@@ -1085,15 +1098,16 @@ impl SessionService {
             && !self.snapshot.is_aside(&message_id)
             && !later.any(|rec| rec.key == landed_key && !rec.is_in_draft());
         let is_closed = self.closed.contains(&landed_key.window);
+        let is_shown = is_last && !is_closed;
         if is_closed {
             self.snapshot.latest.retain(|key, latest| *key != landed_key || *latest != message_id);
         }
         // One before it that nobody heard of can arrive still, and a draft that is this message goes out as it.
-        if (is_closed || !is_last) && !is_unknown && !self.snapshot.is_in_a_draft(&message_id) {
+        if !is_shown && !is_unknown && !self.snapshot.is_in_a_draft(&message_id) {
             self.snapshot.submissions.remove(&message_id);
             self.release_unused_latest(&message_id);
         }
-        Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
+        Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error), is_shown })
     }
 
     /// Read-only check of a kept submission by its message id. Never resends.

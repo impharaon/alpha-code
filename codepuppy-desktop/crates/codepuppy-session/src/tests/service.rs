@@ -1,6 +1,6 @@
 //! Drafts per window, single send, read-only reconciliation (AC-08, AC-19, G3).
 
-use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -10,7 +10,7 @@ use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::recovery::PromptRecoveryAction;
 use crate::service::{SessionService, SubmitOutcome};
-use crate::{AttachmentRef, Command, DomainError, Draft, DraftKey, ReconcileOutcome, SubmissionState};
+use crate::{AttachmentRef, Command, DomainError, Draft, DraftKey, OutgoingStep, ReconcileOutcome, SubmissionState};
 
 const TEXT: &str = "请把附件里的表格整理成周报 📊";
 
@@ -126,6 +126,39 @@ fn dock_insert_is_sent_as_steer() {
     assert_eq!(engine.sent.lock().unwrap()[0].delivery, PromptDelivery::Steer);
 }
 
+/// A refusal is said once: by the composer that is about the message, else where the user is. A later message on its way
+/// changes nothing of that, though the refused one is what the composer goes out as again.
+#[test]
+fn a_refusal_is_told_also_when_a_later_message_was_sent() {
+    let (a, on) = (key(1, Some("ses_1")), EngineGeneration::new(1));
+    for (is_followed, is_closed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let goes = |sessions: &mut SessionService, text: &str| {
+            write_draft(sessions, &a, text);
+            let sent = sessions.prepare_prompt_submission(&a, dir(), PromptOrigin::Composer, &ids).unwrap();
+            let id = sent.submission().message_id.clone();
+            sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+            sessions.begin_prompt_submission(sent);
+            id
+        };
+        let first = goes(&mut sessions, "one");
+        if is_followed {
+            goes(&mut sessions, "two");
+        }
+        if is_closed {
+            sessions.apply(Command::WindowClosed { window: a.window }).unwrap();
+        }
+        let refused = definite(DefiniteSendError::InvalidRequest).into();
+        let told = sessions.end_outgoing_send(&first, Some(on), refused, true).refused_prompt;
+        let is_told = is_followed || is_closed;
+        let expected = is_told.then(|| (a.clone(), DefiniteSendError::InvalidRequest));
+        assert_eq!(told, expected, "followed: {is_followed}, closed: {is_closed}");
+        if !is_closed {
+            assert_eq!(sessions.snapshot().drafts[&a].text, "one");
+        }
+    }
+}
+
 #[test]
 fn definite_refusals_keep_the_draft_and_map_to_the_table() {
     let cases = [
@@ -142,7 +175,7 @@ fn definite_refusals_keep_the_draft_and_map_to_the_table() {
         let engine = ScriptedEngine::new([definite(error)], ReconcileOutcome::Accepted);
         let outcome = submit(&mut sessions, &a, &engine, &ids);
         let message = message_of(&outcome);
-        assert_eq!(outcome, SubmitOutcome::Rejected { message_id: message.clone(), error, recovery });
+        assert_eq!(outcome, SubmitOutcome::Rejected { message_id: message.clone(), error, recovery, is_shown: true });
         let snapshot = sessions.snapshot();
         assert_eq!(snapshot.drafts[&a].text, TEXT, "{error:?}");
         assert_eq!(snapshot.submissions[&message].state, SubmissionState::Rejected { error });

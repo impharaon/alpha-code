@@ -1964,10 +1964,8 @@ impl SessionService {
         }
         match outcome {
             SubmitOutcome::Admitted { .. } => out.admitted = true,
-            SubmitOutcome::Rejected { error, .. } => {
-                if let Some(key) = sent_in.filter(|_| !self.snapshot.submissions.contains_key(id)) {
-                    out.refused_prompt = Some((key, error));
-                }
+            SubmitOutcome::Rejected { error, is_shown, .. } => {
+                out.refused_prompt = sent_in.filter(|_| !is_shown).map(|key| (key, error));
             }
             SubmitOutcome::Unconfirmed { .. } => out.unconfirmed = true,
         }

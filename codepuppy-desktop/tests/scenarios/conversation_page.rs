@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
@@ -845,12 +846,16 @@ fn a_message_behind_a_command_goes_out_after_it() {
     follow(&mut rt, "per_stopped");
     press(&mut rt, STOP);
     until(&mut rt, "the end of the command", |rt| node(rt, STOP).is_none());
-    // Neither of the two went out: one is in the composer, and once that is empty the other one.
+    // Neither of the two went out: one is in the composer, the other one is seen over it until it is taken away.
     assert_eq!((node(&rt, HELD).is_none(), value(&rt, COMPOSER).as_str()), (true, "and tell me"));
     press(&mut rt, COMPOSER);
     "and tell me".chars().for_each(|_| key(&mut rt, Key::Backspace, Mods::NONE));
-    until(&mut rt, "the command in the composer", |rt| value(rt, COMPOSER) == "/deploy to staging");
-    empty(&mut rt, COMPOSER);
+    refresh(&mut rt);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["/deploy to staging".to_owned()], ""));
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut rt, &menu);
+    press(&mut rt, &menu_item_key(&menu, 2));
+    until(&mut rt, "that it is gone", |rt| waiting(rt).is_empty());
     until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
 
     follow(&mut rt, "per_allowed");
@@ -1028,6 +1033,297 @@ fn a_waiting_message_can_be_sent_at_once_again_after_a_press_that_failed() {
     until(&mut rt, "the message", |rt| waiting(rt).is_empty() && node(rt, STOP).is_some());
     assert_eq!(turns("interrupted"), 2, "the one that was stopped is not stopped again");
     quit(host, vec![rt]);
+}
+
+/// A message that came back while the next one is written is seen: it has a row of its own over the composer, which
+/// says that it was not sent. From there it goes out as it was sent the first time, or away. The composer is the
+/// user's meanwhile: nothing of it goes, and nothing comes into it, also not when it is emptied key by key.
+#[test]
+fn what_comes_back_while_the_next_message_is_written_waits_in_a_row_until_it_is_sent_or_taken_away() {
+    let world = World::new("chat-beside");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let is_refused = |rt: &mut Runtime<WindowShell>, text: &str, next: &str| {
+        world.engine.state().refuses_next_message = true;
+        fill(rt, COMPOSER, text);
+        // The next one is written before the host hears anything of this one.
+        for pressed in [Key::Enter, Key::Text(next.to_owned())] {
+            rt.key(KeyEvent { key: pressed, mods: Mods::NONE });
+            rt.frame(0.0);
+        }
+        assert_eq!(value(rt, COMPOSER), next);
+        until(rt, "that it is refused", |_| !world.engine.state().refuses_next_message);
+        until(rt, "the end of it", |rt| host_of(rt).pending_background_jobs() == 0);
+    };
+    let does = |rt: &mut Runtime<WindowShell>, item: usize| {
+        let menu = queued_menu_key(QUEUE, 0);
+        press(rt, &menu);
+        press(rt, &menu_item_key(&menu, item));
+    };
+
+    choose_tier(&mut rt, PermissionTier::FullUnsandboxed);
+    is_refused(&mut rt, "tidy up", "what now");
+    choose_tier(&mut rt, PermissionTier::ReadOnly);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["tidy up".to_owned()], "what now"));
+    let says = reads(&rt, QUEUE).unwrap_or_default();
+    assert!(says.contains("Not sent") && says.contains("Runs in"), "{says}");
+    assert!(node(&rt, "conversation/reconciling").is_none(), "nothing is said of what is in the composer");
+
+    // The text of the composer goes key by key, and stays gone.
+    empty(&mut rt, COMPOSER);
+    for _ in 0..3 {
+        refresh(&mut rt);
+        assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["tidy up".to_owned()], ""));
+    }
+    fill(&mut rt, COMPOSER, "what now");
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["tidy up".to_owned()], "what now"));
+    assert_eq!(tier(&rt), Some(PermissionTier::ReadOnly));
+
+    // At once, as it was pressed: in the tier of then. The next one keeps its own.
+    does(&mut rt, 0);
+    until(&mut rt, "the message", |rt| world.engine.prompts_of("tidy up") == 1 && node(rt, STOP).is_some());
+    let went = world.engine.state().chats[&session].agent.as_str().map(str::to_owned);
+    assert_eq!(went.as_deref(), PermissionTier::FullUnsandboxed.agent_name());
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), "what now"));
+    assert_eq!(tier(&rt), Some(PermissionTier::ReadOnly));
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    // Taken away it is nowhere.
+    empty(&mut rt, COMPOSER);
+    is_refused(&mut rt, "never mind", "what now");
+    assert_eq!(waiting(&rt), ["never mind"]);
+    does(&mut rt, 2);
+    until(&mut rt, "that it is gone", |rt| waiting(rt).is_empty());
+    assert_eq!((node(&rt, QUEUE).is_none(), value(&rt, COMPOSER).as_str()), (true, "what now"));
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the next message", |_| world.engine.prompts_of("what now") == 1);
+    assert_eq!((world.engine.prompts_of("never mind"), world.engine.prompts_of("tidy up")), (0, 1));
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    // So are all of them at once.
+    is_refused(&mut rt, "not this", "nor that");
+    is_refused(&mut rt, "", "but this");
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["not this".into(), "nor that".into()], "but this"));
+    press(&mut rt, &format!("{QUEUE}:clear"));
+    until(&mut rt, "that they are gone", |rt| waiting(rt).is_empty());
+    assert_eq!(value(&rt, COMPOSER), "but this");
+
+    // A new chat begins with it, and what was written since is the next message there.
+    press(&mut rt, NEW_CHAT_KEY);
+    is_refused(&mut rt, "a new one", "and then");
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["a new one".to_owned()], "and then"));
+    does(&mut rt, 0);
+    until(&mut rt, "the message", |rt| world.engine.prompts_of("a new one") == 1 && node(rt, STOP).is_some());
+    let begun = host.chat(id_of(&rt)).unwrap().session;
+    assert!(begun.is_some_and(|begun| begun.as_str() != session));
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), "and then"));
+    assert_eq!((world.engine.prompts_of("not this"), world.engine.prompts_of("nor that")), (0, 0));
+    quit(host, vec![rt]);
+}
+
+/// Two windows on one chat, from the first word to the last receipt: each writes the same words, a file goes along with
+/// the one. It is pressed while the disk takes nothing, and a narrower tier is chosen after the press. One goes out, two
+/// wait behind it. The engine ends before anybody hears that it has the last of them, no other one comes, and the
+/// application starts again. The receipt comes after the user wrote on and pressed. At every moment every message and
+/// every draft is there once, in both windows alike, and no engine ever gets one twice, or in another tier or on another
+/// model than it was pressed with.
+#[test]
+fn every_message_and_every_draft_is_there_once_from_the_first_word_to_the_last_receipt() {
+    const OWN: &str = "deepseek-byok";
+    const PRO: &str = "deepseek-v4-pro";
+    const FULL: PermissionTier = PermissionTier::FullUnsandboxed;
+    const READ: PermissionTier = PermissionTier::ReadOnly;
+    const AUTO: PermissionTier = PermissionTier::Auto;
+    const ASK: PermissionTier = PermissionTier::Ask;
+    // Everything the engine is ever to get, in the order of the presses: the words, the files, the tier and who pays.
+    let presses: [(&str, usize, PermissionTier, &str); 6] = [
+        ("hello", 0, AUTO, PLATFORM),
+        ("go on", 1, FULL, OWN),
+        ("go on", 0, AUTO, PLATFORM),
+        ("then this", 0, READ, OWN),
+        ("and at last, tell me", 0, ASK, OWN),
+        ("after all of this", 0, ASK, OWN),
+    ];
+    type Windows<'a> = [&'a mut Runtime<WindowShell>; 2];
+    let world = World::new("chat-joint");
+    world.engine.state().platform.push((OWN.to_owned(), PRO.to_owned()));
+    let kept = kept_texts(&world);
+    let notes = world.folder.path.join("notes.txt");
+    std::fs::write(&notes, "the notes").unwrap();
+    let settle = |windows: &mut Windows<'_>| {
+        for rt in windows.iter_mut() {
+            refresh(rt);
+        }
+    };
+    // `drafts` says what is in the composer of each of the two and the tier it shows, `over` what waits above them, `chat`
+    // what the chat says, and `came` how many of the presses the engine has.
+    let is_there = |step: &str,
+                    [a, b]: Windows<'_>,
+                    drafts: [(&str, usize, PermissionTier); 2],
+                    over: &[&str],
+                    chat: &[&str],
+                    came: usize| {
+        (0..3).for_each(|_| settle(&mut [&mut *a, &mut *b]));
+        for (rt, (text, files, in_tier)) in [a, b].into_iter().zip(drafts) {
+            let waits = match node(rt, QUEUE) {
+                Some(Node::Component(Component::QueuedInputsBar(queue))) => queue.rows,
+                _ => Vec::new(),
+            };
+            let waits: Vec<String> = waits.into_iter().map(|row| row.text).collect();
+            let composer = (value(rt, COMPOSER), attached(rt).len(), tier(rt));
+            assert_eq!(composer, (text.to_owned(), files, Some(in_tier)), "{step}");
+            assert_eq!(
+                (waits, rows(rt)),
+                (over.iter().map(|of| (*of).to_owned()).collect(), chat.iter().map(|of| (*of).to_owned()).collect()),
+                "{step}"
+            );
+        }
+        let state = world.engine.state();
+        let of = |(sent, [agent, model]): (&Value, &[Value; 2])| {
+            let in_tier = PermissionTier::ALL.into_iter().find(|tier| tier.agent_name() == agent.as_str());
+            let files = sent["files"].as_array().map_or(0, Vec::len);
+            let pays = model["providerID"].as_str().unwrap().to_owned();
+            (sent["text"].as_str().unwrap().to_owned(), files, in_tier.unwrap_or(AUTO), pays)
+        };
+        let got: Vec<_> = state.posted.iter().zip(&state.ran_on).map(of).collect();
+        let is_to_get = presses[..came]
+            .iter()
+            .map(|(text, files, tier, pays)| ((*text).to_owned(), *files, *tier, (*pays).to_owned()));
+        assert_eq!(got, is_to_get.collect::<Vec<_>>(), "{step}");
+    };
+    let on = |source, provider: &str, model: &str| {
+        let (provider_id, model_id) = (ProviderId::new(provider).unwrap(), ModelId::new(model).unwrap());
+        feature_models::FeatureAction::Select(ModelKey { source, provider_id, model_id })
+    };
+    let own = || on(ModelSource::Byok, OWN, PRO);
+
+    let host = world.start();
+    let (mut a, mut b) = (window(&host), window(&host));
+    ready_to_chat(&world, &mut a, "acct_a");
+    go(&mut a, Surface::Models);
+    press(&mut a, "models/picker");
+    press(&mut a, "models/byok-missing#0:edit");
+    fill(&mut a, "models/custom-key", "sk-own-0001");
+    press(&mut a, "models/byok-save");
+    let keys = world.root.compose().layout.path(LayoutKey::ByokKeys).to_path_buf();
+    until(&mut a, "the saved key", |_| keys.exists());
+    press(&mut a, "models/picker");
+    go(&mut a, Surface::Conversation);
+    let session = sent(&world, &mut a, "hello");
+    go_back_to(&host, &mut b, &session);
+
+    fill(&mut a, COMPOSER, "go on");
+    attach(&mut a, &notes);
+    fill(&mut b, COMPOSER, "go on");
+    let step = "the same words are two drafts";
+    is_there(step, [&mut a, &mut b], [("go on", 1, AUTO), ("go on", 0, AUTO)], &[], &["hello"], 1);
+
+    choose_tier(&mut a, FULL);
+    host.models_action(id_of(&a), own()).unwrap();
+    // A folder in its place takes no file.
+    std::fs::remove_file(&kept).ok();
+    std::fs::create_dir_all(kept.join("in the way")).unwrap();
+    press(&mut a, "conversation/send");
+    choose_tier(&mut a, READ);
+    fill(&mut a, COMPOSER, "then this");
+    for _ in 0..3 {
+        settle(&mut [&mut a, &mut b]);
+        world.clock.advance_millis(31_000);
+    }
+    let step = "what is not written down stays here";
+    is_there(step, [&mut a, &mut b], [("then this", 0, READ), ("go on", 0, FULL)], &[], &["hello", "go on"], 1);
+
+    std::fs::remove_dir_all(&kept).unwrap();
+    world.clock.advance_millis(31_000);
+    until(&mut a, "the message", |_| world.engine.prompts_of("go on") == 1);
+    let step = "it goes out as it was pressed";
+    is_there(step, [&mut a, &mut b], [("then this", 0, READ), ("go on", 0, FULL)], &[], &["hello", "go on"], 2);
+
+    choose_tier(&mut b, AUTO);
+    host.models_action(id_of(&b), on(ModelSource::Platform, PLATFORM, "deepseek-v4-flash")).unwrap();
+    press(&mut b, COMPOSER);
+    hit(&mut b, Key::Enter);
+    fill(&mut b, COMPOSER, "after all of this");
+    until(&mut b, "the message", |_| world.engine.prompts_of("go on") == 2);
+    let step = "the same words are another message";
+    let drafts = [("then this", 0, READ), ("after all of this", 0, AUTO)];
+    is_there(step, [&mut a, &mut b], drafts, &["go on"], &["hello", "go on"], 3);
+
+    // The engine takes the next one and ends before anybody hears of that. No other one comes up.
+    host.models_action(id_of(&a), own()).unwrap();
+    {
+        let mut state = world.engine.state();
+        (state.lose_next_answer, state.tells_nothing) = (true, true);
+    }
+    press(&mut a, COMPOSER);
+    for pressed in [Key::Enter, Key::Text(String::from("and at last"))] {
+        a.key(KeyEvent { key: pressed, mods: Mods::NONE });
+        a.frame(0.0);
+    }
+    until(&mut a, "that the engine has it", |_| world.engine.prompts_of("then this") == 1);
+    world.engine.state().broken = true;
+    world.engine.crash();
+    until(&mut a, "that nobody knows of it", |rt| {
+        world.clock.advance_millis(100);
+        reads(rt, QUEUE).is_some_and(|says| says.contains("Not sent"))
+    });
+    let over = ["go on", "then this"];
+    let drafts = [("and at last", 0, READ), ("after all of this", 0, READ)];
+    is_there("the engine is lost", [&mut a, &mut b], drafts, &over, &["hello", "go on"], 4);
+    quit(host, vec![a, b]);
+
+    // What the chat said before, only an engine knows. What waits there is all that is left of it until then.
+    let host = world.start();
+    let (mut a, mut b) = (window(&host), window(&host));
+    go_back_to(&host, &mut a, &session);
+    go_back_to(&host, &mut b, &session);
+    is_there("the next run", [&mut a, &mut b], drafts, &["then this"], &["go on"], 4);
+    choose_tier(&mut a, ASK);
+    fill(&mut a, COMPOSER, ", tell me");
+    let drafts = [("and at last, tell me", 0, ASK), ("after all of this", 0, READ)];
+    is_there("the user writes on", [&mut a, &mut b], drafts, &["then this"], &["go on"], 4);
+
+    // The press brings an engine, and that one says what the last one had.
+    {
+        let mut state = world.engine.state();
+        (state.broken, state.tells_nothing) = (false, false);
+    }
+    press(&mut a, "conversation/send");
+    until(&mut a, "the message", |_| world.engine.prompts_of("and at last, tell me") == 1);
+    until(&mut a, "what became of the others", |rt| {
+        world.clock.advance_millis(100);
+        !reads(rt, QUEUE).is_none_or(|says| says.contains("Not sent"))
+    });
+    let drafts = [("", 0, ASK), ("after all of this", 0, ASK)];
+    let chat = ["hello", "go on", "and at last, tell me"];
+    is_there("the late receipt", [&mut a, &mut b], drafts, &over, &chat, 5);
+
+    // The user has those that wait go on, and sends what is left.
+    for left in [&["then this"][..], &[]] {
+        world.engine.end_turn(&session);
+        until(&mut a, "the end of the turn", |rt| node(rt, STOP).is_none());
+        let menu = queued_menu_key(QUEUE, 0);
+        press(&mut a, &menu);
+        press(&mut a, &menu_item_key(&menu, 0));
+        until(&mut a, "the message", |rt| waiting(rt) == left && node(rt, STOP).is_some());
+    }
+    world.engine.end_turn(&session);
+    until(&mut b, "the end of the turn", |rt| node(rt, STOP).is_none());
+    press(&mut b, "conversation/send");
+    until(&mut b, "the message", |_| world.engine.prompts_of("after all of this") == 1);
+    let chat = ["hello", "go on", "and at last, tell me", "go on", "then this", "after all of this"];
+    is_there("the end", [&mut a, &mut b], [("", 0, ASK), ("", 0, ASK)], &[], &chat, 6);
+    assert_eq!(host.session_snapshot().unsettled().count(), 0);
+    quit(host, vec![a, b]);
 }
 
 /// A turn that is stopped while it waits for the user asks nothing any more, which the engine does not say.

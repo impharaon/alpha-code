@@ -290,9 +290,11 @@ fn a_message_that_comes_back_leaves_what_was_written_since_alone() {
             (draft.text.clone(), draft.attachments.clone())
         };
         assert_eq!(there(&sessions), (since.to_owned(), vec![file("b")]));
-        // There is room for it now.
+        // There is room for it once the chat is shown again.
         put(&mut sessions, "", Vec::new());
         sessions.keep_drafts();
+        assert_eq!(sessions.snapshot().set_aside(&new)[0].said.text, "as pressed", "and it is seen until then");
+        sessions.apply(Command::ChatShown { key: new.clone() }).unwrap();
         assert_eq!(there(&sessions), (String::from("as pressed"), vec![file("a")]));
     }
 }

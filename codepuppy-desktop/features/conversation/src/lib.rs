@@ -417,6 +417,8 @@ pub struct QueuedPromptView {
     pub tier: Option<PermissionTier>,
     /// Still on its way to the engine (not yet taken into the engine's inbox).
     pub is_on_its_way: bool,
+    /// It came back while something newer was written, and goes nowhere until the user says so.
+    pub is_unsent: bool,
     /// Queued via another path (no kept submission) and remains in a retiring engine fence.
     pub stays_in_old_engine: bool,
 }

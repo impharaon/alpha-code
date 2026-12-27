@@ -1623,7 +1623,7 @@ impl DesktopHost {
             ModelsAction::Send => followup(&settings),
             ModelsAction::SendWith(delivery) => delivery,
         };
-        core.submit_prompt(window, key, directory, delivery, &settings)
+        core.submit_prompt(None, key, directory, delivery)
     }
 
     pub fn custom_list(&self) -> CustomListState {

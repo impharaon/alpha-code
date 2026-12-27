@@ -447,9 +447,9 @@ impl SessionService {
 
     /// `prepared` was not sent, as far as anybody knows: it is a draft again, whole, but for what the engine said
     /// meanwhile that it has. That is in the composer it came from when nothing is written there or, when that
-    /// window is closed, in one where its chat is open. What was written since stays as it is; the message waits
-    /// beside it until that composer is empty. One the user does not want any more is nowhere. Returns the composer it
-    /// is in or waits for.
+    /// window is closed, in one where its chat is open. What was written since stays as it is; the message is
+    /// [set aside](crate::unsent::beside) then. One the user does not want any more is nowhere. Returns the composer it
+    /// is in or beside.
     pub(crate) fn put_back(&mut self, prepared: PreparedPrompt) -> DraftKey {
         let is_admitted = |earlier: &&Unclear| self.snapshot.is_admitted(&earlier.submission.message_id);
         let admitted: Vec<_> = prepared.unclear.iter().filter(is_admitted).collect();
@@ -524,6 +524,7 @@ impl SessionService {
     pub(crate) fn window_closed(&mut self, window: WindowId) {
         self.closed.insert(window);
         self.composing.retain(|key| key.window != window);
+        self.snapshot.unsent.leaves_beside(window);
         self.composers(|key| key.window == window).iter().for_each(|key| self.let_go(key));
     }
 

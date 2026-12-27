@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -21,7 +22,8 @@ use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome};
 use crate::timeline::{MessageRole, TimelineEvent};
 use crate::{
-    AttachmentRef, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, UnsentTexts,
+    AttachmentRef, Command, Draft, DraftKey, ModelPick, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+    UnsentTexts,
 };
 
 /// The user types `text` behind what the composer of `key` shows.
@@ -84,8 +86,8 @@ fn what_is_typed_after_the_press_is_the_next_message() {
     }
 }
 
-/// A message that comes back into a new chat whose window is closed is in the next new chat, and in none that another
-/// window has already: that one does not begin with it, and nobody looks for it there.
+/// A message that comes back into a new chat whose window is closed is in the next new chat. One that another window
+/// has already does not begin with it, but shows it until then.
 #[test]
 fn what_comes_back_into_a_closed_new_chat_is_in_the_next_one() {
     let ids = SequentialIdMint::default();
@@ -101,6 +103,7 @@ fn what_comes_back_into_a_closed_new_chat_is_in_the_next_one() {
     sessions.settle_prompt_submission(&message, unknown).unwrap();
     sessions.keep_drafts();
     assert_eq!(shown(&sessions, &other), "");
+    assert_eq!(beside(&sessions, &other), [("said".to_owned(), Vec::new())]);
     assert_eq!(sessions.snapshot().submissions[&message].key, chat, "it is given up with its window");
     let next = key(3, None);
     sessions.apply(Command::ChatShown { key: next.clone() }).unwrap();
@@ -115,7 +118,23 @@ fn empties(sessions: &mut SessionService, key: &DraftKey) {
     sessions.keep_drafts();
 }
 
-/// What was typed since stays as it is. The message is beside it, whole, and in the composer once that is empty.
+/// What the messages say that are set aside in the chat of `key`, and what is attached to them.
+fn beside(sessions: &SessionService, key: &DraftKey) -> Vec<(String, Vec<String>)> {
+    let aside = sessions.snapshot().set_aside(key).into_iter();
+    let files = |said: &Draft| said.attachments.iter().map(|file| file.url.clone()).collect();
+    aside.map(|aside| (aside.said.text.clone(), files(aside.said))).collect()
+}
+
+/// The user empties the composer of `key`, which stays empty, and goes to that chat once more.
+fn empties_and_comes_back(sessions: &mut SessionService, key: &DraftKey) {
+    let before = beside(sessions, key);
+    empties(sessions, key);
+    assert_eq!((shown(sessions, key).as_str(), beside(sessions, key)), ("", before), "it is what the user removed");
+    sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
+}
+
+/// What was typed since stays as it is. The message is beside it, whole, and in the composer once the chat is shown
+/// with nothing there.
 #[test]
 fn what_does_not_arrive_waits_beside_what_was_typed_since() {
     let ids = SequentialIdMint::default();
@@ -139,8 +158,10 @@ fn what_does_not_arrive_waits_beside_what_was_typed_since() {
         }
         sessions.keep_drafts();
         assert_eq!((shown(&sessions, &chat).as_str(), files(&sessions, &chat)), ("next", vec!["file:///b".into()]));
-        empties(&mut sessions, &chat);
+        assert_eq!(beside(&sessions, &chat), [("said".to_owned(), vec!["file:///a".to_owned()])]);
+        empties_and_comes_back(&mut sessions, &chat);
         assert_eq!((shown(&sessions, &chat).as_str(), files(&sessions, &chat)), ("said", vec!["file:///a".into()]));
+        assert_eq!(beside(&sessions, &chat), []);
     }
     let (mut sessions, chat) = (SessionService::new(), key(1, None));
     types(&mut sessions, &chat, "said");
@@ -148,7 +169,7 @@ fn what_does_not_arrive_waits_beside_what_was_typed_since() {
     types(&mut sessions, &chat, "next");
     sessions.give_back(sent);
     assert_eq!(shown(&sessions, &chat), "next", "no engine came up for it");
-    empties(&mut sessions, &chat);
+    empties_and_comes_back(&mut sessions, &chat);
     assert_eq!(shown(&sessions, &chat), "said");
 }
 
@@ -397,7 +418,7 @@ fn what_comes_back_is_in_the_order_it_was_said() {
         }
         for left in ["three", "one", "two", ""] {
             assert_eq!((shown(&sessions, &chat).as_str(), on_its_way(&sessions).len()), (left, 0));
-            empties(&mut sessions, &chat);
+            empties_and_comes_back(&mut sessions, &chat);
         }
     }
 }
@@ -604,7 +625,8 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
         sessions.give_back(sent);
         let here = if is_closed { "" } else { "said" };
         assert_eq!((shown(&sessions, &chat).as_str(), shown(&sessions, &other).as_str()), (here, "mine"));
-        empties(&mut sessions, &other);
+        assert_eq!(beside(&sessions, &other).len(), usize::from(is_closed), "a chat shows what is set aside in it");
+        empties_and_comes_back(&mut sessions, &other);
         assert_eq!(shown(&sessions, &other), if is_closed { "said" } else { "" });
     }
     // Nowhere else is it open: it is the unsent text of its chat.
@@ -656,7 +678,9 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
             let begun = snapshot.is_admitted(&id).then_some(&begun);
             let seen = windows.iter().chain(begun).flat_map(|key| {
                 let on_its_way = snapshot.on_its_way(key).into_iter().map(|sent| sent.said.text.clone());
-                let beside = snapshot.unsent.waiting_for(key).map(|said| said.text.clone());
+                // Every new chat shows those that nobody has.
+                let beside = snapshot.set_aside(key).into_iter().filter(|_| *key == windows[0]);
+                let beside = beside.map(|aside| aside.said.text.clone());
                 [shown(sessions, key)].into_iter().chain(beside).chain(on_its_way).collect::<Vec<_>>()
             });
             seen.filter(|text| !text.is_empty()).collect::<Vec<String>>()
@@ -691,4 +715,130 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
         let left: Vec<_> = both.into_iter().filter(|text| !is_there || *text == behind).collect();
         assert_eq!(seen(&next), left);
     }
+}
+
+/// A message is set aside while the next one is written. It goes out from there as it was sent the first time, or away,
+/// and stays when it cannot go out. Whatever the user has in the composer, and has chosen there, is as it was.
+#[test]
+fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alone() {
+    let model = |name: &str| ModelKey {
+        source: ModelSource::Platform,
+        provider_id: ProviderId::new("codepuppy").unwrap(),
+        model_id: ModelId::new(name).unwrap(),
+    };
+    let on = |name: &str| ModelPick { model: model(name), variant: None };
+    let nobody_knows = PromptReceipt::from(ambiguous(AmbiguousCause::Transport));
+    let nobody_knows = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..nobody_knows };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    let all = [None, Some("ses_1")].into_iter().flat_map(|chat| [true, false].map(|chosen| (chat, chosen)));
+    for ((chat, is_chosen), receipt) in all.flat_map(|all| [(all, refused.clone()), (all, nobody_knows.clone())]) {
+        let (mut sessions, ids, key) = (SessionService::new(), SequentialIdMint::default(), key(1, chat));
+        sessions.apply(Command::SelectTier { key: key.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+        sessions.apply(Command::PickModel { key: key.clone(), pick: on("large") }).unwrap();
+        let sends = |sessions: &mut SessionService, model: &str| {
+            let (engine, file) = (Some(on(model).model.engine_ref()), PromptDelivery::Queue);
+            sessions.prepare_outgoing_submission(&key, (engine, None, true), dir(), file, &ids, &[]).unwrap()
+        };
+        types(&mut sessions, &key, "said");
+        attach(&mut sessions, &key, "a");
+        let first = sends(&mut sessions, "large");
+        let engine = EngineGeneration::new(1);
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine });
+        types(&mut sessions, &key, "next");
+        attach(&mut sessions, &key, "b");
+        sessions.settle_prompt_submission(&first, receipt.clone()).unwrap();
+        if is_chosen {
+            sessions.apply(Command::SelectTier { key: key.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+            sessions.apply(Command::PickModel { key: key.clone(), pick: on("small") }).unwrap();
+        } else {
+            sessions.snapshot.picked_models.remove(&key);
+        }
+        sessions.keep_drafts();
+        let composer = |sessions: &SessionService| {
+            let snapshot = sessions.snapshot();
+            (snapshot.drafts.get(&key).cloned(), snapshot.tier(&key), snapshot.picked_models.get(&key).cloned())
+        };
+        let had = composer(&sessions);
+        let is_as_it_was = [("said".to_owned(), vec!["file:///a".to_owned()])];
+        assert_eq!(beside(&sessions, &key), is_as_it_was);
+        let item = InboxItemId::new(sessions.snapshot().set_aside(&key)[0].message.as_str()).unwrap();
+        assert_eq!(sessions.snapshot().waiting_in(&key), std::slice::from_ref(&item));
+
+        // It cannot go out.
+        let lifted = sessions.lift(&key, &item, None).unwrap();
+        assert_eq!((shown(&sessions, &key).as_str(), files(&sessions, &key)), ("said", vec!["file:///a".into()]));
+        sessions.lower(lifted);
+        assert_eq!((composer(&sessions), beside(&sessions, &key).as_slice()), (had.clone(), &is_as_it_was[..]));
+
+        let mut taken_away = sessions.clone();
+        assert!(taken_away.withdraw_aside(&key, &item));
+        assert_eq!((composer(&taken_away), beside(&taken_away, &key)), (had.clone(), Vec::new()));
+        assert!(taken_away.snapshot().outgoing.values().all(|sent| sent.wish == crate::OutgoingWish::Drop));
+        assert!(!taken_away.withdraw_aside(&key, &item), "it is gone");
+
+        let runs_on = on(if is_chosen { "small" } else { "the default" });
+        let lifted = sessions.lift(&key, &item, Some(runs_on.clone())).unwrap();
+        let again = sends(&mut sessions, "large");
+        sessions.lower(lifted);
+        let (draft, tier, pick) = composer(&sessions);
+        assert_eq!((draft, tier, pick), (had.0, had.1, Some(runs_on)), "what comes next goes on as the page showed");
+        assert_eq!(beside(&sessions, &key), []);
+        let sent = &sessions.snapshot().outgoing[&again];
+        assert_eq!((sent.submission.text.as_str(), sent.submission.parts.len()), ("said", 1));
+        assert_eq!(sent.submission.tier, Some(PermissionTier::FullUnsandboxed));
+        assert_eq!(sent.submission.model, Some(on("large").model.engine_ref()));
+        assert_eq!(sessions.snapshot().on_its_way(&key).len(), 1);
+        // With the id it may be known by, or as a message nobody has.
+        assert_eq!(again == first, receipt == nobody_knows);
+    }
+}
+
+/// A message is set aside that was sent in the widest tier, and the next one went out in a narrower one. The first goes
+/// out in its own, and what is written after the two stays in the one the composer showed.
+#[test]
+fn a_message_from_beside_the_composer_widens_nothing_that_comes_after_it() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let chooses = |sessions: &mut SessionService, tier| {
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+    };
+    let sends = |sessions: &mut SessionService, receipt: PromptReceipt| {
+        let sent = press(sessions, &chat, &ids);
+        let (message, tier) = (sent.submission().message_id.clone(), sent.submission().tier);
+        sessions.begin_prompt_submission(sent);
+        types(sessions, &chat, "next");
+        sessions.settle_prompt_submission(&message, receipt).unwrap();
+        tier
+    };
+    let went = || PromptReceipt::from(PromptAdmission::Admitted);
+    chooses(&mut sessions, PermissionTier::FullUnsandboxed);
+    types(&mut sessions, &chat, "said");
+    sends(&mut sessions, definite(DefiniteSendError::Conflict).into());
+    chooses(&mut sessions, PermissionTier::ReadOnly);
+    assert_eq!(sends(&mut sessions, went()), Some(PermissionTier::ReadOnly));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+
+    let item = sessions.snapshot().waiting_in(&chat)[0].clone();
+    let lifted = sessions.lift(&chat, &item, None).unwrap();
+    let sent = press(&mut sessions, &chat, &ids);
+    sessions.lower(lifted);
+    assert_eq!(sent.submission().tier, Some(PermissionTier::FullUnsandboxed));
+    sessions.begin_prompt_submission(sent);
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+    assert_eq!(sends(&mut sessions, went()), Some(PermissionTier::ReadOnly));
+}
+
+/// What was set aside in a new chat is seen in every other one once the window it was written in is closed.
+#[test]
+fn what_is_set_aside_in_a_new_chat_outlives_its_window() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let (chat, other) = (key(1, None), key(2, None));
+    sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+    types(&mut sessions, &chat, "said");
+    let sent = press(&mut sessions, &chat, &ids);
+    types(&mut sessions, &chat, "next");
+    sessions.give_back(sent);
+    let said = [(String::from("said"), Vec::new())];
+    assert_eq!((beside(&sessions, &chat).as_slice(), beside(&sessions, &other).as_slice()), (&said[..], &[][..]));
+    sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
+    assert_eq!((shown(&sessions, &other).as_str(), beside(&sessions, &other)), ("", said.to_vec()));
 }

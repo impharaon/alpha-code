@@ -15,8 +15,8 @@ use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{
-    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, QueuedProbe,
-    ReconcileOutcome, UnsentTexts,
+    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish,
+    QueuedProbe, ReconcileOutcome, UnsentTexts,
 };
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -539,6 +539,9 @@ enum Act {
     Pick(u64, &'static str),
     WorkAs(u64),
     Send(u64),
+    /// The first message that is set aside goes out as it was sent, or away.
+    SendAside(u64),
+    TakeAway(u64),
     /// The message that waits is handed to an engine.
     HandOver,
     Admit,
@@ -556,7 +559,9 @@ enum Act {
 
 const FULL: PermissionTier = PermissionTier::FullUnsandboxed;
 const READ: PermissionTier = PermissionTier::ReadOnly;
-const ACTS: [Act; 32] = [
+const ACTS: [Act; 34] = [
+    Act::SendAside(1),
+    Act::TakeAway(1),
     Act::Write(1),
     Act::Write(2),
     Act::WriteMore(1),
@@ -741,6 +746,8 @@ impl Desk {
         // The same is chosen in both for whatever is written next, and nothing is: that is no more than once.
         drafts.dedup_by(|one, other| one == other && !one.has_content());
         let sent = self.sessions.snapshot().outgoing.iter().filter(|(_, sent)| !sent.is_in_draft());
+        // One that was taken away is nowhere for the user, though the engine may still have to be asked for it.
+        let sent = sent.filter(|(_, sent)| sent.wish != OutgoingWish::Drop);
         let messages = sent.map(|(id, sent)| {
             let said = Said {
                 text: sent.confirmed.text.clone(),
@@ -795,6 +802,8 @@ impl Desk {
             | Act::Pick(window, _)
             | Act::WorkAs(window)
             | Act::Send(window)
+            | Act::SendAside(window)
+            | Act::TakeAway(window)
             | Act::Close(window) => self.open.contains_key(&window) && self.does_in(window, act),
             Act::Open(window) if !self.open.contains_key(&window) => {
                 self.opens(window);
@@ -860,6 +869,20 @@ impl Desk {
                 self.presses += 1;
                 sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
                 return true;
+            }
+            Act::SendAside(_) if self.presses < 2 => {
+                let Some(item) = sessions.snapshot().waiting_in(&key).first().cloned() else { return false };
+                let ids = SequentialIdMint::default();
+                (0..self.presses * 4).for_each(|_| drop(ids.mint_message_id()));
+                self.presses += 1;
+                let lifted = sessions.lift(&key, &item, None).unwrap();
+                sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
+                sessions.lower(lifted);
+                return true;
+            }
+            Act::TakeAway(_) => {
+                let Some(item) = sessions.snapshot().waiting_in(&key).first().cloned() else { return false };
+                return sessions.withdraw_aside(&key, &item);
             }
             Act::Close(_) => {
                 self.open.remove(&window);
@@ -953,13 +976,15 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
         let of = |back: &String| back == asked.as_str();
         let is_in_a_draft = after.open.keys().map(|window| after.draft(*window)).chain(after.left());
         let is_in_a_draft = is_in_a_draft.into_iter().any(|said| said.back.iter().any(of));
-        let snapshot = after.sessions.snapshot();
+        let (sent, snapshot) = (&snapshot.outgoing[asked], after.sessions.snapshot());
         let (has_it, goes_on) =
             (snapshot.is_admitted(asked), snapshot.outgoing.get(asked).is_some_and(|sent| !sent.place.is_here()));
         let is_as_said = match found {
             QueuedProbe::Delivered => has_it && !is_in_a_draft,
+            // One that was taken away is in none.
+            _ if sent.wish == OutgoingWish::Drop => !has_it && !goes_on && !is_in_a_draft,
             // One that had come back already may have been made another text since.
-            _ => !has_it && !goes_on && (is_in_a_draft || before.sessions.snapshot().outgoing[asked].is_in_draft()),
+            _ => !has_it && !goes_on && (is_in_a_draft || sent.is_in_draft()),
         };
         if !is_as_said {
             return Err(format!("{asked} is {found:?}: engine {has_it}, goes on {goes_on}, draft {is_in_a_draft}"));
@@ -973,7 +998,23 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
     // What is chosen in one of the windows that show a draft is chosen there: the other one has it as it was.
     let is_one = before.is_shared && before.draft(1) == before.draft(2) && !after.is_shared;
     let shared: Vec<_> = is_one.then(|| before.draft(1).content()).into_iter().collect();
+    // What the user removed or sent leaves the composer empty, and what is set aside goes past it.
+    let is_untouched = match act {
+        Act::Clear(window) => after.draft(window).text.is_empty(),
+        Act::Send(window) => !after.draft(window).has_content(),
+        Act::SendAside(_) | Act::TakeAway(_) => {
+            let tier = |desk: &Desk| desk.sessions.snapshot().tier(&desk.key(1)).unwrap_or_default();
+            let mut windows = before.open.keys();
+            windows.all(|window| before.draft(*window).content() == after.draft(*window).content())
+                && tier(before) == tier(after)
+        }
+        _ => true,
+    };
+    if !is_untouched {
+        return Err(format!("the composer\n  was {:?}\n  is  {:?}", before.there(), after.there()));
+    }
     let is_kept = match act {
+        Act::TakeAway(_) => gone.len() == 1 && new.is_empty(),
         // It is there: its words go, wherever nobody changed them. What was attached or noted behind them stays.
         Act::Ask(QueuedProbe::Delivered) => {
             let is_rest = |new: &(String, Vec<String>, Vec<String>)| {

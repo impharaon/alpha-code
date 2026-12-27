@@ -12,7 +12,7 @@ use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, PromptDelivery,
 };
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
@@ -32,7 +32,7 @@ use codepuppy_session::tool_display::{
 };
 use codepuppy_session::{
     AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, OnItsWay, OnItsWayPlace, ScrollAnchor,
-    Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
@@ -767,6 +767,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                         comments: comments.len().max(item.comments),
                         tier: item.tier.or(runs_in).filter(|runs| Some(*runs) != props.tier),
                         is_on_its_way: true,
+                        is_unsent: false,
                         stays_in_old_engine: false,
                     });
                 }
@@ -800,6 +801,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                     comments: comments.len(),
                     tier: queued_tier,
                     is_on_its_way: false,
+                    is_unsent: false,
                     stays_in_old_engine: session.stays_in_old_fence(timeline.session_id(), &queued.id),
                 }
             })
@@ -816,6 +818,8 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
         }
     }
     props.queued.extend(on_its_way_queued);
+    let aside = key.map(|key| session.set_aside(key)).unwrap_or_default();
+    props.queued.extend(aside.into_iter().filter_map(|aside| set_aside(aside, props.tier)));
     // What a message calls is at work before the engine says anything of a turn. What was written since goes out
     // after it.
     if let Some(key) = key
@@ -872,6 +876,23 @@ fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<Attachmen
         status: status(&file.url),
     };
     draft.attachments.iter().map(file).collect()
+}
+
+/// The row of a message that was not sent, which says what it takes along when it says nothing else.
+fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<QueuedPromptView> {
+    let (text, _) = codepuppy_session::said(&aside.said.text);
+    let names = || files_of(aside.said, |_| ChipStatus::Plain).into_iter().map(|file| file.name).collect::<Vec<_>>();
+    let says_nothing = text.trim().is_empty() && aside.comments == 0;
+    Some(QueuedPromptView {
+        id: InboxItemId::new(aside.message.as_str()).ok()?,
+        text: if says_nothing { names().join(", ") } else { text.to_owned() },
+        delivery: PromptDelivery::Queue,
+        comments: aside.comments,
+        tier: aside.tier.filter(|tier| Some(*tier) != chosen),
+        is_on_its_way: false,
+        is_unsent: true,
+        stays_in_old_engine: false,
+    })
 }
 
 fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {

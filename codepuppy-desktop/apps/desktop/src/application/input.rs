@@ -668,7 +668,10 @@ pub(super) mod tests {
 
     /// A host over a data root that these tests never write.
     fn host(name: &str) -> DesktopHost {
-        host_at(std::env::temp_dir().join(format!("cp-input-{name}")))
+        let root = std::env::temp_dir().join(format!("cp-input-{name}"));
+        // What the last run of the case wrote and attached there would be back.
+        std::fs::remove_dir_all(&root).ok();
+        host_at(root)
     }
 
     fn host_at(root: PathBuf) -> DesktopHost {

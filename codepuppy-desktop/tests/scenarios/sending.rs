@@ -138,6 +138,12 @@ impl Run {
         self.host.draft(self.window)
     }
 
+    /// The messages that are set aside in the chat of the window.
+    fn beside(&self) -> Vec<String> {
+        let key = self.host.draft_key(self.window).unwrap();
+        self.host.session_snapshot().set_aside(&key).iter().map(|aside| aside.said.text.clone()).collect()
+    }
+
     /// Whether the window says `message` beside its page.
     fn tells(&self, message: Message) -> bool {
         let told = self.host.place(self.window, Place::Notices);
@@ -644,8 +650,8 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
 }
 
 /// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
-/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is in
-/// the window it was sent from, once what was typed there since is gone.
+/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is seen
+/// beside what was typed since, and in the composer when the chat is shown again with nothing there.
 #[test]
 fn what_is_composed_as_send_is_pressed_is_the_next_message() {
     let root = TempRoot::new("send-composed", BuildChannel::Dev);
@@ -686,7 +692,12 @@ fn what_is_composed_as_send_is_pressed_is_the_next_message() {
             run.stops_waiting();
             assert_eq!(run.draft(), "你好", "what was typed since is as it was");
             run.converse(ConversationAction::EditDraft(String::new()));
-            poll_until(&run.host, "the message in the composer", |_| run.draft() == sent);
+            run.host.poll_background();
+            assert_eq!((run.draft().as_str(), run.beside()), ("", vec![sent.to_owned()]), "it is seen beside it");
+            // It is in the composer when the chat is shown again with nothing there.
+            run.host.open_chat_session(run.window, None).unwrap();
+            run.host.open_chat_session(run.window, Some(chat.clone())).unwrap();
+            assert_eq!((run.draft().as_str(), run.beside()), (sent, Vec::new()));
         } else {
             starts.open();
             poll_until(&run.host, "the message", |_| outside.engine.prompts.submitted().len() == 2);

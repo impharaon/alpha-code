@@ -6,6 +6,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use codepuppy_contracts::entities::InboxItemId;
 use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use codepuppy_models::{ChatChoice, MessageModel, SessionBinding};
@@ -14,7 +15,7 @@ use codepuppy_session::outgoing::{
     submission_words,
 };
 use codepuppy_session::{
-    EnginePresence, Looked, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
+    EnginePresence, Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
     plan_outgoing_steps, probe_outgoing,
 };
 
@@ -171,17 +172,29 @@ impl HostCore {
         }
     }
 
+    /// Sends what is in the composer of `key`, or the message `aside` that is set aside there as it was sent.
     pub(in crate::application) fn submit_prompt(
         &mut self,
-        _window: WindowId,
+        aside: Option<&InboxItemId>,
         key: DraftKey,
         dir: CanonicalDirectory,
-        delivery: PromptDelivery,
-        settings: &SettingsSnapshot,
+        how: PromptDelivery,
     ) -> Result<(), HostError> {
-        self.draft_passes(&key)?;
         self.follow_waiting_sends();
-        let (words, asked) = (self.draft_words(&key), self.chat_choice(&key, settings));
+        let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
+        let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
+        let lifted =
+            aside.map(|item| self.conversation.session.lift(&key, item, shown).ok_or(HostError::NoChatSession));
+        let lifted = lifted.transpose()?;
+        let sent = self.send_composed(key, dir, how);
+        lifted.into_iter().for_each(|lifted| self.conversation.session.lower(lifted));
+        self.follow_waiting_sends();
+        sent
+    }
+
+    fn send_composed(&mut self, key: DraftKey, dir: CanonicalDirectory, how: PromptDelivery) -> Result<(), HostError> {
+        self.draft_passes(&key)?;
+        let (words, asked) = (self.draft_words(&key), self.chat_choice(&key, &self.settings.shared_snapshot()));
         if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
             return Ok(());
         }
@@ -207,12 +220,11 @@ impl HostCore {
             &key,
             choice,
             dir,
-            delivery,
+            how,
             &*self.kernel.ids,
             &outdated,
         )?;
         self.conversation.host_sends.insert(id, HostSend::new(self.account.epoch(), asked));
-        self.follow_waiting_sends();
         Ok(())
     }
 

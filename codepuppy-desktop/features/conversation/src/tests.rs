@@ -152,6 +152,7 @@ fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
         comments: 0,
         tier: None,
         is_on_its_way: false,
+        is_unsent: false,
         stays_in_old_engine: false,
     }
 }

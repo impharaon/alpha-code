@@ -146,8 +146,8 @@ impl ScheduleCadence {
         Some(match decision {
             ScheduleDecision::Zone => SchedulePollStep::ReadZone,
             ScheduleDecision::AwaitAccount { for_start } => {
-                let (_, is_long) = self.advance_wait(now);
-                SchedulePollStep::AwaitAccount { record_not_started: for_start && is_long }
+                let record_not_started = for_start && self.advance_wait(now).1;
+                SchedulePollStep::AwaitAccount { record_not_started }
             }
             ScheduleDecision::AwaitBalance => {
                 let (is_first, is_long) = self.advance_wait(now);
@@ -157,12 +157,15 @@ impl ScheduleCadence {
                 let (_, is_long) = self.advance_wait(now);
                 SchedulePollStep::AwaitModels { record_not_started: is_long }
             }
-            ScheduleDecision::Start => {
+            ScheduleDecision::Start | ScheduleDecision::Ledger | ScheduleDecision::LookUp => {
                 self.waits_since = None;
-                SchedulePollStep::StartDueRuns
+                match decision {
+                    ScheduleDecision::Start => SchedulePollStep::StartDueRuns,
+                    ScheduleDecision::Ledger => SchedulePollStep::RunLedger,
+                    ScheduleDecision::LookUp => SchedulePollStep::LookUpRuns,
+                    _ => unreachable!(),
+                }
             }
-            ScheduleDecision::Ledger => SchedulePollStep::RunLedger,
-            ScheduleDecision::LookUp => SchedulePollStep::LookUpRuns,
         })
     }
 

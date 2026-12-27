@@ -2124,3 +2124,60 @@ fn domain_cadence_engine_release_and_cloud_job_partition_follow_exact_rules() {
     let (abandoned_a, follow_a) = service.partition_awaited_cloud_jobs(Some(&tracked), Some(&acct_a));
     assert_eq!((abandoned_a, follow_a), (BTreeSet::from([job_gone]), vec![job_a]));
 }
+
+#[test]
+fn c_1_recovering_unfinished_run_without_account_consumes_zero_start_wait_budget() {
+    use crate::{ScheduleCadence, SchedulePollStep, StartFacts};
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut blocker = hourly("auto_running", CatchUpPolicy::SkipMissed);
+    blocker.enabled = false;
+    let mut service = service_with(&harness, blocker);
+    service.upsert_task(hourly("auto_due_later", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+    // An older run is already running at T=0 while no task is due yet (next due is T + 1h).
+    let old_id = started(&service.run_now(&automation("auto_running"), &harness.ctx()).unwrap()).0.clone();
+    let old_staged = service.run(&old_id).unwrap().staged.clone();
+    let zone = crate::LocalZone::default();
+    let mut cadence = ScheduleCadence::default();
+
+    // After FOLLOW_EVERY (5s), follow-up wants to look up the running run, while account is not restored yet (`for_start: false`).
+    harness.clock.advance_millis(5_000);
+    let unknown_account = StartFacts { account_known: false, ..StartFacts::default() };
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &unknown_account),
+        Some(SchedulePollStep::AwaitAccount { record_not_started: false })
+    );
+    cadence.end_turn();
+
+    // Account becomes known, old run finishes and is settled.
+    harness.engine.finish(&old_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    let known_with_balance = StartFacts {
+        account_known: true,
+        account: Some(acct_a.clone()),
+        balance_known: true,
+        models_known: true,
+        ..StartFacts::default()
+    };
+    let _ = cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &known_with_balance);
+    cadence.end_turn();
+
+    // Later (at T = 1h, > 30s after the `for_start: false` lookup), `auto_due_later` becomes due for the FIRST time
+    // while balance is temporarily unknown: it must refresh balance WITHOUT recording NotStarted on its first wait!
+    harness.clock.advance_millis(HOUR - 5_000);
+    let due_needs_balance = StartFacts {
+        account_known: true,
+        account: Some(acct_a),
+        balance_known: false,
+        models_known: true,
+        ..StartFacts::default()
+    };
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &due_needs_balance),
+        Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: true })
+    );
+}

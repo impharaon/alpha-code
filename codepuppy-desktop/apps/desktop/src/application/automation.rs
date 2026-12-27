@@ -6397,4 +6397,148 @@ mod tests {
         );
         host.shutdown(PATIENCE);
     }
+
+    #[test]
+    fn p1_1_run_now_starts_while_move_to_cloud_is_open_and_scheduled_slot_still_holds() {
+        let world = World::new("p1-1-move-open-run-now");
+        let daily_id = AutomationId::new("auto_daily").unwrap();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        host.upsert_automation(AutomationTask {
+            id: daily_id.clone(),
+            name: String::from("晨报"),
+            prompt: String::from("汇总"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::RunOnceOnWake,
+            anchor,
+            next_due: None,
+        })
+        .unwrap();
+
+        // Advance to 08:59:50 (10s before the 09:00:00 scheduled slot) and start MoveToCloud with unknown answer.
+        world.clock.advance_millis(69_190_000);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(daily_id.clone()), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+        assert!(
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().is_moving_to_cloud(&daily_id),
+            "move wish must stay open while cloud answer is unknown"
+        );
+
+        // User presses "Run now" while MoveToCloud is open: it starts as its own operation (not queued behind nothing).
+        host.automation_action(window, AutomationAction::RunNow(daily_id)).unwrap();
+        rest(&host);
+        let started_before_nine = world.inbox().counts().0;
+        let run_result_before = drawn(&mut rt, "automation/run-0-result");
+        if runs_now(&host) {
+            let active = only_run(&host);
+            world.inbox().finish(&active, completed());
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+        }
+
+        // Clock crosses 09:00:00 while MoveToCloud is still open: the 09:00 scheduled slot still does NOT start.
+        world.clock.advance_millis(20_000);
+        rest(&host);
+        assert_eq!(
+            (started_before_nine, world.inbox().counts().0, runs(&host).len()),
+            (1, 1, 1),
+            "run_result_before={run_result_before:?}"
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn p1_2_run_now_after_open_pause_all_starts_and_survives_confirmation_while_older_waiting_cancels() {
+        let world = World::new("p1-2-pause-open-run-now").with_hourly();
+        let old_id = AutomationId::new("auto_old").unwrap();
+        let new_id = AutomationId::new("auto_new").unwrap();
+        let after_queued_id = AutomationId::new("auto_after_queued").unwrap();
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        for (id, name) in [(&old_id, "暂停前排队"), (&new_id, "暂停后即跑"), (&after_queued_id, "暂停后排队")]
+        {
+            host.upsert_automation(AutomationTask { id: id.clone(), name: String::from(name), ..world.hourly() })
+                .unwrap();
+        }
+        seed_cloud_task(&host, &cloud_id, "sch_1", "acct_a", true);
+
+        // Start X (`hourly`) and queue `old_id` BEFORE pressing "Pause all".
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "X running", runs_now);
+        let x_run = only_run(&host);
+        host.automation_action(window, AutomationAction::RunNow(old_id.clone())).unwrap();
+        drive(&host, "old_id queued", |host| runs(host).len() == 2);
+
+        // Press "Pause all" with unknown cloud answer -> `pause_wish: Some(true)` stays open on disk.
+        world.cloud.schedule_change_ambiguous.store(true, Ordering::SeqCst);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        rest(&host);
+
+        // X finishes: `old_id` (from before the pause press) stays held.
+        world.inbox().finish(&x_run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert_eq!(world.inbox().counts().0, 1);
+
+        // User presses "Run now" on `new_id` (and `after_queued_id`) AFTER "Pause all": `new_id` starts immediately!
+        host.automation_action(window, AutomationAction::RunNow(new_id.clone())).unwrap();
+        rest(&host);
+        let started_while_pause_open = world.inbox().counts().0;
+        host.automation_action(window, AutomationAction::RunNow(after_queued_id.clone())).unwrap();
+        rest(&host);
+
+        // Cloud now confirms the pause: `old_id` is cancelled, while `new_id` and `after_queued_id` go on!
+        world.cloud.schedule_change_ambiguous.store(false, Ordering::SeqCst);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(vec![serde_json::json!({
+            "id": "sch_1", "name": "云端项", "cron": "0 9 * * *", "tz": "UTC+08:00",
+            "envelope": { "schema_version": 1, "idempotency_key": "cp-cloud", "autonomy": "pipeline",
+                          "kind": "research", "input": { "question": "检查" } },
+            "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+            "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+        })]));
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+
+        for _ in 0..2 {
+            if let Some(active) = runs(&host).into_iter().find(|r| r.phase.is_sent()) {
+                world.inbox().finish(&active, completed());
+                world.pass(FOLLOW_EVERY);
+                rest(&host);
+            }
+        }
+
+        let phase_of =
+            |target: &AutomationId| runs(&host).into_iter().find(|r| &r.automation == target).map(|r| r.phase);
+        assert_eq!(
+            (
+                started_while_pause_open,
+                world.inbox().counts().0,
+                phase_of(&old_id),
+                phase_of(&new_id),
+                phase_of(&after_queued_id),
+            ),
+            (
+                2,
+                3,
+                Some(RunPhase::Cancelled),
+                Some(RunPhase::Succeeded { report: report() }),
+                Some(RunPhase::Succeeded { report: report() }),
+            )
+        );
+        host.shutdown(PATIENCE);
+    }
 }

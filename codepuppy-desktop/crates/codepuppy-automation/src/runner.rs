@@ -645,6 +645,9 @@ pub struct AutomationsDocument {
     /// Cloud schedule creations started by this machine whose outcome or orphan teardown is not yet settled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_cloud_schedules: Vec<PendingCloudSchedule>,
+    /// Manual `run_now` runs started after an open `pause_wish(true)` was recorded: neither held by it nor cancelled when confirmed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub runs_after_pause_wish: BTreeSet<AutomationRunId>,
 }
 
 impl Default for AutomationsDocument {
@@ -657,6 +660,7 @@ impl Default for AutomationsDocument {
             runs: Vec::new(),
             cloud_runs: Vec::new(),
             pending_cloud_schedules: Vec::new(),
+            runs_after_pause_wish: BTreeSet::new(),
         }
     }
 }
@@ -705,6 +709,13 @@ pub struct EndedRun {
     pub name: String,
     /// Whether the user wants to hear of it.
     pub notify: bool,
+}
+
+/// Next runnable candidate considered by [`AutomationService::decide_schedule`].
+struct StartCandidate<'a> {
+    automation: &'a AutomationId,
+    claimant: Option<(&'a Option<AccountId>, Option<&'a AutomationRunId>)>,
+    by_hand: bool,
 }
 
 /// Owns the automation state for one application instance.
@@ -884,6 +895,17 @@ impl AutomationService {
         tracked.is_none_or(|known| known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in))
     }
 
+    /// Whether a waiting run is held by an open wish (`pause_wish(true)` from before the run was requested,
+    /// or `is_moving_to_cloud` on a scheduled run). Manual `run_now` runs requested after the wish are never held.
+    fn is_held_by_open_wish(&self, run: &RunRecord) -> bool {
+        self.is_held_by_pause_wish(Some(&run.run_id), run.by_hand)
+            || (!run.by_hand && self.is_moving_to_cloud(&run.automation))
+    }
+
+    fn is_held_by_pause_wish(&self, run_id: Option<&AutomationRunId>, by_hand: bool) -> bool {
+        self.has_pause_wish() && (!by_hand || run_id.is_none_or(|id| !self.document.runs_after_pause_wish.contains(id)))
+    }
+
     /// Single domain rule deciding whether a run of `automation` (claimed by `claimant` if already on record,
     /// or to be claimed by `facts.account` if `None`) may be handed over right now.
     pub fn may_start(
@@ -895,13 +917,27 @@ impl AutomationService {
         monotonic: MonotonicInstant,
         facts: &StartFacts,
     ) -> StartVerdict {
+        self.may_start_run(automation, claimant.map(|account| (account, None)), by_hand, now, monotonic, facts)
+    }
+
+    fn may_start_run(
+        &self,
+        automation: &AutomationId,
+        claimant: Option<(&Option<AccountId>, Option<&AutomationRunId>)>,
+        by_hand: bool,
+        now: UtcTimestamp,
+        monotonic: MonotonicInstant,
+        facts: &StartFacts,
+    ) -> StartVerdict {
         let Some(entry) = self.entry(automation) else {
             return StartVerdict::Refused;
         };
-        if entry.asks_for_no_sandbox() || self.is_moving_to_cloud(automation) {
+        if entry.asks_for_no_sandbox() || (!by_hand && self.is_moving_to_cloud(automation)) {
             return StartVerdict::Refused;
         }
-        if claimant.is_some() && self.has_pause_wish() {
+        if let Some((_, run_id)) = claimant
+            && self.is_held_by_pause_wish(run_id, by_hand)
+        {
             return StartVerdict::Wait(RunWaitReason::BehindAnotherRun);
         }
         if !by_hand && (self.is_effectively_paused() || !entry.task.enabled) {
@@ -910,7 +946,7 @@ impl AutomationService {
         if !by_hand && !facts.account_known {
             return StartVerdict::AwaitAccount;
         }
-        if let Some(claimed_by) = claimant
+        if let Some((claimed_by, _)) = claimant
             && claimed_by.as_ref() != facts.account.as_ref()
         {
             return StartVerdict::Wait(RunWaitReason::ForAccount(claimed_by.clone()));
@@ -959,19 +995,32 @@ impl AutomationService {
             .document
             .runs
             .iter()
-            .find(|other| other.phase.is_waiting() && other.is_of_account(facts.account.as_ref()))
+            .find(|other| {
+                other.phase.is_waiting()
+                    && !self.is_held_by_open_wish(other)
+                    && other.is_of_account(facts.account.as_ref())
+            })
             .is_some_and(|first| first.run_id != run.run_id);
         if ahead_in_queue {
             return Some(RunWaitReason::BehindAnotherRun);
         }
-        Some(match self.may_start(&run.automation, Some(&run.account), run.by_hand, now, monotonic, facts) {
-            StartVerdict::Wait(reason) => reason,
-            StartVerdict::AwaitAccount | StartVerdict::AwaitBalance => RunWaitReason::ForBalance,
-            StartVerdict::Proceed { .. } | StartVerdict::AwaitModels | StartVerdict::Refused => match run.phase {
-                RunPhase::WaitsForEngine => RunWaitReason::ForEngine,
-                _ => RunWaitReason::BehindAnotherRun,
+        Some(
+            match self.may_start_run(
+                &run.automation,
+                Some((&run.account, Some(&run.run_id))),
+                run.by_hand,
+                now,
+                monotonic,
+                facts,
+            ) {
+                StartVerdict::Wait(reason) => reason,
+                StartVerdict::AwaitAccount | StartVerdict::AwaitBalance => RunWaitReason::ForBalance,
+                StartVerdict::Proceed { .. } | StartVerdict::AwaitModels | StartVerdict::Refused => match run.phase {
+                    RunPhase::WaitsForEngine => RunWaitReason::ForEngine,
+                    _ => RunWaitReason::BehindAnotherRun,
+                },
             },
-        })
+        )
     }
 
     /// Decides what the next schedule poll must do from `facts`, unifying prerequisite and due checks.
@@ -1003,8 +1052,8 @@ impl AutomationService {
             return Some(ScheduleDecision::AwaitAccount { for_start: true });
         }
         let (now, monotonic) = (clock.now_utc(), clock.monotonic());
-        if let Some((automation, claimant, by_hand)) = self.next_candidate_to_start(now, zone, facts.account.as_ref()) {
-            match self.may_start(&automation, claimant.as_ref(), by_hand, now, monotonic, facts) {
+        if let Some(cand) = self.next_candidate_to_start(now, zone, facts.account.as_ref()) {
+            match self.may_start_run(cand.automation, cand.claimant, cand.by_hand, now, monotonic, facts) {
                 StartVerdict::AwaitAccount => return Some(ScheduleDecision::AwaitAccount { for_start: true }),
                 StartVerdict::AwaitBalance => return Some(ScheduleDecision::AwaitBalance),
                 StartVerdict::AwaitModels => return Some(ScheduleDecision::AwaitModels),
@@ -1030,16 +1079,12 @@ impl AutomationService {
     }
 
     /// The oldest waiting run belonging to `account` that may still start: a scheduled waiting run
-    /// requires automations not paused and its task still enabled; a manual `run_now` run starts even
-    /// when requested while paused/disabled (a subsequent pause/disable cancels it via [`Self::cancel_waiting`]),
-    /// while an in-flight `pause_wish` holds all waiting runs until the cloud answers.
+    /// requires automations not paused, not moving to the cloud, and its task still enabled; a manual
+    /// `run_now` run starts unless it was already waiting before an open `pause_wish(true)` was pressed.
     fn next_waiting_to_start(&self, account: Option<&AccountId>) -> Option<&RunRecord> {
-        if self.has_pause_wish() {
-            return None;
-        }
         self.document.runs.iter().find(|run| {
             run.phase.is_waiting()
-                && !self.is_moving_to_cloud(&run.automation)
+                && !self.is_held_by_open_wish(run)
                 && run.is_of_account(account)
                 && (run.by_hand
                     || (!self.is_effectively_paused() && self.task(&run.automation).is_some_and(|task| task.enabled)))
@@ -1051,9 +1096,13 @@ impl AutomationService {
         now: UtcTimestamp,
         zone: &LocalZone,
         account: Option<&AccountId>,
-    ) -> Option<(AutomationId, Option<Option<AccountId>>, bool)> {
+    ) -> Option<StartCandidate<'_>> {
         if let Some(run) = self.next_waiting_to_start(account) {
-            return Some((run.automation.clone(), Some(run.account.clone()), run.by_hand));
+            return Some(StartCandidate {
+                automation: &run.automation,
+                claimant: Some((&run.account, Some(&run.run_id))),
+                by_hand: run.by_hand,
+            });
         }
         if self.is_effectively_paused() {
             return None;
@@ -1072,7 +1121,7 @@ impl AutomationService {
                 && self.blocking_run_for_slot(&task.id, slot.slot, now).is_none()
                 && self.in_line(&task.id, account).is_none()
             {
-                return Some((task.id.clone(), None, false));
+                return Some(StartCandidate { automation: &task.id, claimant: None, by_hand: false });
             }
         }
         None
@@ -1373,36 +1422,42 @@ impl AutomationService {
     /// on, one that waits for its turn does not begin, and the user can still start one. What passed meanwhile is
     /// not made up for. When it cannot be stored, everything stays as it was.
     pub fn set_paused(&mut self, paused: bool, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        if self.document.paused == paused && self.document.pause_wish.is_none() {
+        if self.document.paused == paused
+            && self.document.pause_wish.is_none()
+            && self.document.runs_after_pause_wish.is_empty()
+        {
             return Ok(());
         }
+        let from_pause_wish = self.document.pause_wish == Some(true);
         let before = self.document.clone();
         let now = ctx.clock.now_utc();
+        let after_wish = std::mem::take(&mut self.document.runs_after_pause_wish);
         self.document.paused = paused;
         self.document.pause_wish = None;
         for entry in &mut self.document.tasks {
             entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         }
         if paused {
-            self.cancel_waiting(now, |_| true);
+            for run in &mut self.document.runs {
+                if run.phase.is_waiting() && (!from_pause_wish || !run.by_hand || !after_wish.contains(&run.run_id)) {
+                    (run.phase, run.updated_at) = (RunPhase::Cancelled, now);
+                }
+            }
         }
         self.persist_or_restore(before, ctx)
     }
 
-    /// Records the user's pause-all wish on disk before telling the cloud, stopping any waiting or due
-    /// run from starting while the cloud request is in flight.
+    /// Records the user's pause-all wish on disk before telling the cloud, holding runs that were
+    /// already waiting before the press without holding manual runs started afterwards.
     pub fn begin_pause_wish(&mut self, paused: bool, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
         let wish = (self.document.paused != paused).then_some(paused);
         if self.document.pause_wish == wish {
             return Ok(());
         }
-        let before = self.document.pause_wish;
+        let before = self.document.clone();
         self.document.pause_wish = wish;
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document.pause_wish = before;
-        }
-        written
+        self.document.runs_after_pause_wish.clear();
+        self.persist_or_restore(before, ctx)
     }
 
     /// Commits or rolls back a persisted `pause_wish` once the cloud answers.
@@ -1415,16 +1470,13 @@ impl AutomationService {
         if succeeded {
             return self.set_paused(paused, ctx);
         }
-        if self.document.pause_wish.is_none() {
+        if self.document.pause_wish.is_none() && self.document.runs_after_pause_wish.is_empty() {
             return Ok(());
         }
-        let before = self.document.pause_wish;
+        let before = self.document.clone();
         self.document.pause_wish = None;
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document.pause_wish = before;
-        }
-        written
+        self.document.runs_after_pause_wish.clear();
+        self.persist_or_restore(before, ctx)
     }
 
     /// The clock on the wall is in another time zone now: what still has to come at a time of the day comes
@@ -1595,8 +1647,13 @@ impl AutomationService {
         self.release_other_clock_runs(now);
         let facts = ctx.unattended.start_facts();
         let current = facts.account.clone();
-        let known = self.blocking_run_for_slot(&slot.automation, slot.slot, now);
-        if let Some(existing) = known.or_else(|| self.in_line(&slot.automation, current.as_ref())) {
+        let existing = if by_hand {
+            self.in_line(&slot.automation, current.as_ref()).filter(|run| !self.is_held_by_open_wish(run))
+        } else {
+            self.blocking_run_for_slot(&slot.automation, slot.slot, now)
+                .or_else(|| self.in_line(&slot.automation, current.as_ref()))
+        };
+        if let Some(existing) = existing {
             return Ok(BeginOutcome::Duplicate { run_id: existing.run_id.clone(), phase: existing.phase.clone() });
         }
         let run_id = self.next_run_id_for_slot(&slot.automation, slot.slot, now)?;
@@ -1611,7 +1668,7 @@ impl AutomationService {
         let verdict = self.may_start(&slot.automation, None, by_hand, now, monotonic, &facts);
         let phase = if refused {
             RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused }
-        } else if has_waiting || self.has_pause_wish() {
+        } else if has_waiting {
             RunPhase::Queued
         } else {
             match verdict {
@@ -1624,6 +1681,10 @@ impl AutomationService {
                 | StartVerdict::Refused => RunPhase::Queued,
             }
         };
+        let marked_after_pause = by_hand && !refused && self.has_pause_wish();
+        if marked_after_pause {
+            self.document.runs_after_pause_wish.insert(run_id.clone());
+        }
         let run = RunRecord {
             run_id: run_id.clone(),
             automation: slot.automation.clone(),
@@ -1644,17 +1705,26 @@ impl AutomationService {
             from_other_clock: false,
             by_hand,
         };
-        let phase = if run.phase == RunPhase::PendingStage {
-            self.start(run, ctx)?
+        let phase = match if run.phase == RunPhase::PendingStage {
+            self.start(run, ctx)
         } else {
             let phase = run.phase.clone();
-            self.record(run, ctx)?;
-            if refused {
-                self.has_ended(&run_id);
-                // The next change writes the shorter history.
-                self.prune_history(&slot.automation);
+            self.record(run, ctx).map(|()| {
+                if refused {
+                    self.has_ended(&run_id);
+                    // The next change writes the shorter history.
+                    self.prune_history(&slot.automation);
+                }
+                phase
+            })
+        } {
+            Ok(phase) => phase,
+            Err(err) => {
+                if marked_after_pause {
+                    self.document.runs_after_pause_wish.remove(&run_id);
+                }
+                return Err(err);
             }
-            phase
         };
         Ok(BeginOutcome::Started { run_id, phase })
     }
@@ -1668,9 +1738,9 @@ impl AutomationService {
                 break;
             };
             let run_id = candidate.run_id.clone();
-            match self.may_start(
+            match self.may_start_run(
                 &candidate.automation,
-                Some(&candidate.account),
+                Some((&candidate.account, Some(&run_id))),
                 candidate.by_hand,
                 ctx.clock.now_utc(),
                 ctx.clock.monotonic(),
@@ -1706,7 +1776,14 @@ impl AutomationService {
     fn start(&mut self, mut run: RunRecord, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
         let facts = ctx.unattended.start_facts();
         let (now, monotonic) = (ctx.clock.now_utc(), ctx.clock.monotonic());
-        let model = match self.may_start(&run.automation, Some(&run.account), run.by_hand, now, monotonic, &facts) {
+        let model = match self.may_start_run(
+            &run.automation,
+            Some((&run.account, Some(&run.run_id))),
+            run.by_hand,
+            now,
+            monotonic,
+            &facts,
+        ) {
             StartVerdict::Proceed { model, .. } => model,
             StartVerdict::Wait(RunWaitReason::ForAccount(_)) => return Err(DomainError::InvalidState),
             StartVerdict::Wait(RunWaitReason::ForEngine) => {

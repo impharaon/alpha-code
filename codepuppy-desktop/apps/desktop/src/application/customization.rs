@@ -1224,7 +1224,10 @@ impl HostCore {
         let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
         let generation = self.server.generation();
         let open = Job::on(LaneName::Host, move || {
-            put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            // One that was read by then stays open: what it has under way goes on.
+            if host.lock().unwrap_or_else(PoisonError::into_inner).is_unreadable() {
+                put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            }
             let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
                 own.is_read = true;
@@ -5796,6 +5799,60 @@ mod tests {
         assert_ne!(kept(), DAMAGED);
     }
 
+    /// An engine that began while nobody could read what is installed has nothing of it. What can be read again comes to
+    /// it like any other change: it loads the packages, another takes its place for their code, and it is told of the
+    /// connectors. A start is no change: no engine is there before it has read the ledger.
+    #[test]
+    fn an_engine_hears_of_what_can_be_read_again_as_of_an_install() {
+        let desk = Desk::new("read-again");
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        // How often it was asked to load the packages, and for other code of one; the connectors it was told of; and
+        // how the page has the package.
+        let told = |rt: &mut Runtime<WindowShell>| {
+            settle(rt);
+            let asked = std::mem::take(&mut *desk.launcher.loads.lock().unwrap()).len();
+            let turned = std::mem::take(&mut *desk.launcher.turned.lock().unwrap());
+            (asked, desk.launcher.code_changes.swap(0, Ordering::SeqCst), turned, state(rt, &key))
+        };
+        let as_installed = || (1, 1, vec![("docs".to_owned(), true)], Some(PackageRuntimeState::PendingReload));
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        install_for(&rt, LedgerScope::Global, superpowers());
+        install_for(&rt, LedgerScope::Global, docs_plugin());
+        assert_eq!(told(&mut rt), as_installed());
+        drop(rt);
+        let mut rt = desk.start_staged();
+        let started = told(&mut rt);
+        assert_eq!((started.0, started.1, started.2), (0, 0, vec![]), "a start tells nobody");
+        drop(rt);
+
+        for way in ["once", "twice", "unwritten"] {
+            let put_back = without_the_ledger(&desk);
+            let mut rt = desk.start_staged();
+            desk.runs_engine(&rt);
+            assert_eq!(told(&mut rt), (0, 0, vec![], None));
+            put_back();
+            let list = (way == "unwritten").then(|| hold_the_list(&desk));
+            press_only(&mut rt, "customization/unread:retry");
+            if way == "twice" {
+                // The list beside the page has a button for it as well.
+                host(&rt).core.borrow_mut().retry_extensions().unwrap();
+            }
+            let read = told(&mut rt);
+            let Some(list) = list else {
+                assert_eq!(read, as_installed(), "{way}");
+                continue;
+            };
+            // The engine would load what was there before, and is asked once the list is written.
+            assert_eq!((read.0, read.1, read.2), (0, 0, vec![("docs".to_owned(), true)]));
+            codepuppy_platform::own_files::remove_folder(&list).unwrap();
+            install_for(&rt, LedgerScope::Global, notes_plugin());
+            let written = told(&mut rt);
+            assert_eq!((written.0, written.1, written.3), (1, 1, Some(PackageRuntimeState::PendingReload)));
+        }
+    }
+
     /// Before anything is kept there is no ledger, and the user decided nothing yet. One that cannot be read does not say
     /// so: they may have answered.
     #[test]
@@ -6079,17 +6136,22 @@ mod tests {
         settle(&mut rt);
         let asked = ["写作 · Docs · 怎样写"];
         assert_eq!(prompt(&rt), asked);
-        // For a while nobody can read what they decided: it is not let through, and they are asked still.
+        // For a while nobody can read what they decided, as a clear closes the ledger: it is not let through, and they
+        // are asked still.
         install_for(&rt, LedgerScope::Global, superpowers());
-        let put_back = without_the_ledger(&desk);
-        host(&rt).core.borrow_mut().retry_extensions().unwrap();
+        {
+            let host = host(&rt);
+            let own = &mut host.core.borrow_mut().extensions;
+            let (closed, list) = (own.source.closed(), own.runtime_snapshot.clone());
+            let look = put_ledger(&own.host, closed, list, GENERATION, desk.clock.as_ref());
+            own.show(look);
+        }
         settle(&mut rt);
         let HostReply::SkillConsent(told) = ask(&rt, read()) else { panic!("another answer") };
         assert_eq!(
             (serde_json::to_value(told).unwrap()["reply"]["ok"].take(), prompt(&rt)),
             (json!(false), asked.map(String::from).to_vec())
         );
-        put_back();
         host(&rt).core.borrow_mut().retry_extensions().unwrap();
         settle(&mut rt);
         assert_eq!(prompt(&rt), asked);

@@ -1532,14 +1532,19 @@ impl ExtensionsHost {
         let Some(read) = self.store.read_committed(TRUST_PROMPT_VERSION)? else { return Ok(()) };
         let committed = self.project_committed(read)?;
         let before = std::mem::replace(&mut self.committed, committed);
+        self.note_change(&before);
+        self.note_turned();
+        Ok(())
+    }
+
+    /// Notes what the engines that run have to load, which have what was there `before`.
+    fn note_change(&mut self, before: &Committed) {
         let is_decided = before.trusted_projects() != self.committed.trusted_projects();
         let list = self.committed.snapshot.as_ref().map_or(0, |list| list.revision);
         self.loads.changed(&before.rows(), &self.committed.rows(), is_decided, list);
         if before.builtin.get() != self.committed.builtin.get() {
             self.loads.note();
         }
-        self.note_turned();
-        Ok(())
     }
 
     /// Has the engines that run load what is noted, now that it is published.
@@ -2202,16 +2207,19 @@ impl ExtensionsHost {
         self.install_account = std::mem::take(&mut previous.install_account);
         self.sign_ins = std::mem::take(&mut previous.sign_ins);
         self.runtime = previous.runtime.take();
-        if let Some(runtime) = &self.runtime {
-            runtime.retire(|_| true);
-        }
+        self.runtime.iter().for_each(|runtime| runtime.retire(|_| true));
         // Whoever was told of a skill counts on what changes about it after that.
         self.skills = std::mem::take(&mut previous.skills);
         self.credentials = Arc::clone(&previous.credentials);
+        // An engine that began while nothing could be read has nothing of what can be read now, and hears of it as of
+        // any change. A start is none: no engine is there before it has read the ledger.
+        if previous.is_unreadable() {
+            self.turns = std::mem::take(&mut previous.turns);
+            self.note_change(&previous.committed);
+        }
         self.note_turned();
-        // An engine that started meanwhile goes by what held while it could not be read.
-        if previous.committed.builtin.is_unread() && self.builtin() != previous.builtin() {
-            self.loads.note();
+        // What could not be published yet is loaded once it is.
+        if self.store.owes() == Ok(false) {
             self.load_noted();
         }
     }

@@ -12,6 +12,7 @@ mod limits;
 mod schedules;
 mod tasks;
 mod tools;
+mod transcripts;
 mod video_archive;
 mod video_request;
 

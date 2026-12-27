@@ -13,7 +13,7 @@ use crate::tools::CloudRequestPlanner;
 use crate::{AccountNow, DomainError};
 
 /// How often the cloud is asked about one task: at first, and once the youngest of them is this old.
-const LOOK_SOON: u64 = 3_000_000_000;
+pub(crate) const LOOK_SOON: u64 = 3_000_000_000;
 const LOOK_LATER: u64 = 10_000_000_000;
 const YOUNG_MILLIS: i64 = 60_000;
 

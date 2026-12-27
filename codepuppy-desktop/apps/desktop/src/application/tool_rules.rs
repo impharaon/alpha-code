@@ -7,7 +7,7 @@
 
 use codepuppy_engine::{EngineConnectionHandle, ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::tool_inventory::{ToolInventory, ToolRuleDecision};
-use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
+use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::I18nCatalog;
 use feature_settings::tool_rules::{ToolChoice, ToolList, ToolsAction, ToolsView};
@@ -367,26 +367,29 @@ impl HostCore {
     }
 
     /// Has the damaged document of the rules `window` shows put aside, and with it what the user allowed for
-    /// good in the same place: nothing is let through any more that was not asked about since.
+    /// good in the same place: nothing is let through any more that was not asked about since. The document goes
+    /// last: as long as it is there the page says so, and the next press does what this one could not.
     fn reset_tool_rules(&mut self, window: WindowId) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let directory = state.chat.as_ref().map(|chat| chat.directory.clone());
-        let is_everywhere = self.tool_rules_wanted(state).is_everywhere;
+        let whose = rules_of(self.tool_rules_wanted(state).is_everywhere);
         let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy().clone());
         let engine = self.server.engine().cloned();
         let work = move || -> Settle<ToolRulesScope> {
-            let whose = rules_of(is_everywhere);
-            let put_aside = ask(engine.as_ref(), |engine| engine.reset_tool_rules(directory.as_ref(), whose));
-            let done = put_aside.and_then(|of| {
-                let cleared = policy.clear_rules(partitions().of(of == EVERYWHERE));
-                if let Some(engine) = engine {
+            let directory = directory.as_ref();
+            let rules = ask(engine.as_ref(), |engine| engine.tool_inventory(directory, whose));
+            let done = rules.and_then(|rules| {
+                let cleared = policy.clear_rules(partitions().of(!rules.is_of_a_project()));
+                let done = cleared
+                    .map_err(|_| ToolRulesError::NotWritten)
+                    .and_then(|_| ask(engine.as_ref(), |engine| engine.reset_tool_rules(directory, whose)));
+                if let Some(engine) = &engine {
                     engine.folder_taken_back();
                 }
-                cleared.map_err(|_| ToolRulesError::NotWritten)
+                done
             });
             Box::new(move |own, _, effects| {
                 own.reset_ended(window, done.is_ok());
-                effects.look_again(ToolRulesEffect::Changed);
                 effects.look_again(ApprovalsEffect::RulesChanged);
                 None
             })
@@ -394,7 +397,7 @@ impl HostCore {
         let work = Job::on(LaneName::Engine, work).asked_in(window).within(RULES).lost_untold();
         self.submit(work.if_lost(move |own, _, effects| {
             own.reset_ended(window, false);
-            effects.look_again(ToolRulesEffect::Changed);
+            effects.look_again(ApprovalsEffect::RulesChanged);
         }))?;
         if let Some(part) = self.own::<ToolRulesScope>().window(window) {
             part.reset = Reset::Running;

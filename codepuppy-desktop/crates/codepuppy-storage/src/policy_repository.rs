@@ -117,17 +117,21 @@ impl PolicyJsonStores {
     }
 
     /// [`Self::take_back_rule`] for every rule of `partitions` at once, also removing their allowed installs
-    /// first so a failed install removal is reported and repeatable.
+    /// first so a failed install removal is reported and repeatable. A document this build cannot read allows
+    /// nothing there as it is.
     pub fn clear_rules(
         &self,
         partitions: &[PolicyPartition],
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut document = self.rules().map_err(MutationFailure::definite)?;
+        let (mut document, is_read) = match self.rules() {
+            Err(StorageFailure::Unreadable) => (CapabilityRulesDocument::default(), false),
+            rules => (rules.map_err(MutationFailure::definite)?, true),
+        };
         let aliases = document.sharing_a_name(partitions);
         self.write_locations().update(|known| known.clear_installs(&aliases))?;
         let changed = document.clear(partitions);
-        self.commit_taken_back(&document, changed)
+        if is_read { self.commit_taken_back(&document, changed) } else { Ok(document) }
     }
 
     fn commit_taken_back(
@@ -311,6 +315,7 @@ mod tests {
         assert!(policy.rules().is_err() && policy.folders_of(&AccountPartition::Anonymous).is_empty());
         assert!(policy.save_rules(&user, &[rule("ls")]).is_err());
         assert!(policy.take_back_rule(&user, "shell", "ls").is_err());
+        assert_eq!(policy.clear_rules(&user), Ok(CapabilityRulesDocument::default()), "nothing is allowed there");
         assert_eq!(policy.read(PolicyDocument::CapabilityRules), Ok(RawReadOutcome::Bytes(newer.to_vec())));
     }
 

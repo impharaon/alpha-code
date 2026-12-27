@@ -265,7 +265,10 @@ impl EgressState {
             .collect()
     }
 
-    fn leave(&mut self, request: &ApprovalRequestId, open_fences: &[EgressProxyIdentity]) {
+    /// A connection of `request` waits no longer. A card that was shown stays when the last one ran out or gave up
+    /// unanswered: the answer counts for the next try. One whose last connection `is_through` without an answer asks
+    /// about nothing any more, and a refusal would refuse nothing.
+    fn leave(&mut self, request: &ApprovalRequestId, is_through: bool, open_fences: &[EgressProxyIdentity]) {
         for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
             question.waiting = question.waiting.saturating_sub(1);
         }
@@ -273,6 +276,7 @@ impl EgressState {
             question.waiting > 0
                 || (question.seen
                     && question.allowed.is_none()
+                    && !(is_through && &question.held.request == request)
                     && open_fences.get(question.proxy).copied() == Some(question.fence))
         });
     }
@@ -613,7 +617,8 @@ impl EgressState {
                 self.say(request, EgressWord::Allowed)
             }
         };
-        self.leave(request, open_fences);
+        let is_through = matches!(verdict, HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic);
+        self.leave(request, is_through, open_fences);
         Some((verdict, notices))
     }
 
@@ -700,6 +705,13 @@ mod tests {
         let directory = CanonicalDirectory::new("/work").unwrap();
         let session = EgressSessionRef { generation: 1, session: SessionId::new("ses_a").unwrap(), directory };
         RunningWork::new(WorkKind::Shell(shell.to_owned()), session)
+    }
+
+    /// All that runs works under a tier that lets public addresses pass.
+    fn vouched() -> Option<EgressPassBasis> {
+        let directory = CanonicalDirectory::new("/work").unwrap();
+        let session = EgressSessionRef { generation: 1, session: SessionId::new("ses_1").unwrap(), directory };
+        EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 1)
     }
 
     #[test]
@@ -840,13 +852,7 @@ mod tests {
         let clock = clock();
         let mut state = EgressState::default();
         state.register_proxy(F1).unwrap();
-        let session = EgressSessionRef {
-            generation: 1,
-            session: SessionId::new("ses_1").unwrap(),
-            directory: CanonicalDirectory::new("/work").unwrap(),
-        };
-        let basis = EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 1);
-        assert!(state.set_pass_basis(F1.engine_generation, basis, &clock));
+        assert!(state.set_pass_basis(F1.engine_generation, vouched(), &clock));
         assert!(!state.set_pass_basis(EngineGeneration::new(0), None, &clock), "stale engine ignored");
 
         let pub_dest = dest("cdn.test", 443);
@@ -864,6 +870,30 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert_eq!((summary[0].host.as_str(), summary[0].port, summary[0].count), ("cdn.test", 443, 2));
         assert!(summary[0].first < summary[0].last);
+    }
+
+    /// A card asks about the connection that waits. Once the tier let it through (BR-05), a refusal would refuse nothing.
+    #[test]
+    fn a_card_goes_with_the_last_connection_that_a_tier_lets_through_unanswered() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        state.register_proxy(F1).unwrap();
+        let (open, api) = ([F1], dest("api.example.com", 443));
+        let (card, first, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+        let (_, second, _) = state.begin_hold(0, F1, &api, &clock, &open, || None).unwrap();
+        assert_eq!(state.held_for(true, &open).len(), 1);
+
+        let through = Some((HeldGateVerdict::AllowPublic, Vec::new()));
+        state.set_pass_basis(F1.engine_generation, vouched(), &clock);
+        assert_eq!(state.poll_hold(&card, 0, F1, &api, first, &clock, true, &open), through);
+        // The tier is lowered before the other one looks: the user is still asked about that.
+        state.set_pass_basis(F1.engine_generation, None, &clock);
+        assert_eq!(state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open), None);
+        assert_eq!(state.held(&open).len(), 1);
+
+        state.set_pass_basis(F1.engine_generation, vouched(), &clock);
+        assert_eq!(state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open), through);
+        assert_eq!(state.held(&open), [], "nothing waits, and nothing was left unanswered");
     }
 
     #[test]

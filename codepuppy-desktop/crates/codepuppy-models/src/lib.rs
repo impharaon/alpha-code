@@ -46,7 +46,8 @@ pub use payer::{Payer, suggestion_counts};
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
 pub use refresh::{
     CustomListState, CustomSaveOutcome, EndpointsReadTicket, Event, FetchFailure, ListFailure, ListRefresh, Outcome,
-    PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, StoredCatalogTicket,
+    PendingServiceSave, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, ServiceKeySettlement,
+    StoredCatalogTicket,
 };
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,

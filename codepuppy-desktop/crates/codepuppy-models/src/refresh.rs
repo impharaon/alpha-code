@@ -89,6 +89,28 @@ pub struct FetchFailure {
     pub is_passing: bool,
 }
 
+/// One pending own-service change (`(address, key, models)`) owned by [`crate::ModelsService`].
+/// Invisible to snapshots, probes and other windows until both stores commit it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingServiceSave {
+    pub op: u64,
+    pub provider_id: ProviderId,
+    pub address: String,
+    pub replaced_address: Option<String>,
+    pub staged_key: bool,
+    pub changed_key: bool,
+}
+
+/// What becomes of a staged service key when its own-service operation settles.
+/// Decided solely by this operation and its outcome, never by scanning another pending list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceKeySettlement {
+    None,
+    Commit { op: u64, replaced_address: Option<String>, saved: CustomProvidersV1, changed_key: bool },
+    Abort { op: u64 },
+    Reconcile,
+}
+
 /// How a custom endpoint document write ended on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CustomSaveOutcome {
@@ -160,13 +182,11 @@ pub enum Event {
         ticket: EndpointsReadTicket,
         document: Result<Option<CustomProvidersV1>, CustomListState>,
     },
-    CustomSaveQueued {
-        seq: u64,
-        next: CustomProvidersV1,
-    },
     CustomSaveSettled {
-        seq: u64,
         outcome: CustomSaveOutcome,
+    },
+    ServicePairCommitted {
+        saved: CustomProvidersV1,
     },
     SwitchStored(Option<BTreeSet<ProviderId>>),
 }

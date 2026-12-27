@@ -10,7 +10,7 @@
 //! [`CustomProvidersV1::apply`] and refused until the stored list has been read, so an edit can
 //! never overwrite endpoints it did not see.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::AccountEpoch;
@@ -19,7 +19,7 @@ use codepuppy_contracts::models::{
     SelectedInvalidReason, SendBlockReason,
 };
 use codepuppy_contracts::ports::MonotonicInstant;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
 use crate::catalog_wire::{
     ByokCatalogV2, ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, decode_byok_catalog_v2,
@@ -28,7 +28,8 @@ use crate::catalog_wire::{
 use crate::custom_providers::{CustomProviderEdit, CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::refresh::{
     CustomListState, CustomSaveOutcome, EndpointsReadTicket, Event, ListFailure, ListRefresh, Outcome,
-    PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, StoredCatalogTicket,
+    PendingServiceSave, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, ServiceKeySettlement,
+    StoredCatalogTicket,
 };
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
@@ -171,11 +172,12 @@ pub struct ModelsService {
     is_registration_read: bool,
     registration_of: Option<AccountEpoch>,
     custom_list: CustomListState,
-    pending_custom: Option<CustomProvidersV1>,
+    pending_saves: BTreeMap<u64, PendingServiceSave>,
+    pending_edits: usize,
+    next_save_op: u64,
     switched_off: BTreeSet<ProviderId>,
     confirmed_switched_off: BTreeSet<ProviderId>,
     switching: usize,
-    custom_seq: u64,
     custom_rev: u64,
     snapshot: Snapshot,
 }
@@ -204,11 +206,12 @@ impl ModelsService {
             is_registration_read: false,
             registration_of: None,
             custom_list: CustomListState::NotRead,
-            pending_custom: None,
+            pending_saves: BTreeMap::new(),
+            pending_edits: 0,
+            next_save_op: 0,
             switched_off: BTreeSet::new(),
             confirmed_switched_off: BTreeSet::new(),
             switching: 0,
-            custom_seq: 0,
             custom_rev: 0,
             snapshot: Snapshot::initial(account_epoch),
         }
@@ -280,11 +283,8 @@ impl ModelsService {
         self.platform_refresh.trouble().filter(|_| self.catalog.platform_list.is_none()).map(|(why, _)| why)
     }
 
-    /// The endpoint list the next change starts from: the one queued for saving, else the domain's list.
+    /// The committed custom endpoint list currently in force across both stores.
     pub fn latest_custom_list(&self) -> Result<CustomProvidersV1, CustomProviderError> {
-        if let Some(pending) = &self.pending_custom {
-            return Ok(pending.clone());
-        }
         match self.custom_list {
             CustomListState::Loaded => Ok(self.custom.clone().unwrap_or_default()),
             CustomListState::NotStored => Ok(CustomProvidersV1::default()),
@@ -297,9 +297,99 @@ impl ModelsService {
         (self.custom_list, self.latest_custom_list().ok())
     }
 
-    /// Sequence number for the next queued custom endpoint save.
-    pub const fn next_custom_seq(&self) -> u64 {
-        self.custom_seq + 1
+    /// Provider ids reserved by in-flight own-service saves so concurrent adds pick distinct ids.
+    pub fn taken_provider_ids(&self) -> BTreeSet<ProviderId> {
+        self.pending_saves.values().map(|save| save.provider_id.clone()).collect()
+    }
+
+    /// Begins one own-service `(address, key, models)` save operation owned by `codepuppy-models`.
+    /// Nothing in `self.custom` or `Snapshot` changes until both stores commit.
+    pub fn begin_service_save(
+        &mut self,
+        provider_id: ProviderId,
+        address: String,
+        staged_key: bool,
+        changed_key: bool,
+    ) -> PendingServiceSave {
+        self.next_save_op += 1;
+        self.custom_rev += 1;
+        let replaced_address = self.custom.as_ref().and_then(|list| list.get(&provider_id)).map(|e| e.base_url.clone());
+        let save = PendingServiceSave {
+            op: self.next_save_op,
+            provider_id,
+            address,
+            replaced_address,
+            staged_key,
+            changed_key,
+        };
+        self.pending_saves.insert(save.op, save.clone());
+        save
+    }
+
+    /// Marks the start of a direct list edit (add/replace/remove) while its document write is in flight.
+    pub const fn begin_list_edit(&mut self) {
+        self.pending_edits += 1;
+        self.custom_rev += 1;
+    }
+
+    /// Aborts a pending own-service save that failed before reaching the endpoint document store.
+    pub fn abort_unwritten_service_save(&mut self, op: u64) -> ServiceKeySettlement {
+        self.custom_rev += 1;
+        match self.pending_saves.remove(&op) {
+            Some(save) if save.staged_key => ServiceKeySettlement::Abort { op },
+            _ => ServiceKeySettlement::None,
+        }
+    }
+
+    /// Settles operation `op` from its endpoint-document write `outcome`, deciding commit vs abort
+    /// solely from this operation and what became of it.
+    pub fn settle_service_save(&mut self, op: u64, outcome: CustomSaveOutcome) -> (Outcome, ServiceKeySettlement) {
+        let mut out = Outcome::default();
+        let before_trouble = self.without_catalog();
+        let was_known = self.is_known();
+        self.custom_rev += 1;
+        let save = self.pending_saves.remove(&op);
+        let abort = |save: Option<PendingServiceSave>| match save {
+            Some(s) if s.staged_key => ServiceKeySettlement::Abort { op },
+            _ => ServiceKeySettlement::None,
+        };
+        let settlement = match (save, outcome) {
+            (Some(save), CustomSaveOutcome::Saved(saved)) if save.staged_key => ServiceKeySettlement::Commit {
+                op,
+                replaced_address: save.replaced_address,
+                saved,
+                changed_key: save.changed_key,
+            },
+            (_, CustomSaveOutcome::Saved(saved)) => {
+                self.accept_custom_list(saved, &mut out);
+                out.changed = true;
+                ServiceKeySettlement::None
+            }
+            (save, CustomSaveOutcome::Refused(refusal, stored)) => {
+                self.accept_stored_custom_list(stored, &mut out);
+                out.custom_error = Some(refusal);
+                out.changed = true;
+                abort(save)
+            }
+            (save, CustomSaveOutcome::Unread(state)) => {
+                self.custom_list = state;
+                out.custom_error = Some(state.unread_error());
+                out.changed = true;
+                abort(save)
+            }
+            (save, CustomSaveOutcome::DefiniteFailure) => {
+                out.changed = true;
+                abort(save)
+            }
+            (_, CustomSaveOutcome::AmbiguousFailure) => {
+                out.reread_custom = true;
+                out.changed = true;
+                ServiceKeySettlement::Reconcile
+            }
+        };
+        out.catalog_trouble_changed = self.without_catalog() != before_trouble;
+        out.became_known = !was_known && self.is_known();
+        (out, settlement)
     }
 
     /// Ticket capturing the current epoch and platform catalog revision before a disk restore.
@@ -317,8 +407,11 @@ impl ModelsService {
     }
 
     /// Ticket for a background re-read of the custom endpoints file when no save is in flight.
-    pub const fn begin_endpoints_read(&self) -> Option<EndpointsReadTicket> {
-        if matches!(self.custom_list, CustomListState::NotRead) || self.pending_custom.is_some() {
+    pub fn begin_endpoints_read(&self) -> Option<EndpointsReadTicket> {
+        if matches!(self.custom_list, CustomListState::NotRead)
+            || !self.pending_saves.is_empty()
+            || self.pending_edits > 0
+        {
             None
         } else {
             Some(EndpointsReadTicket { revision: self.custom_rev })
@@ -342,31 +435,21 @@ impl ModelsService {
         Some(RegistrationTicket { epoch, seen })
     }
 
-    /// `(provider_id, base_url)` pairs referenced by the committed or pending custom endpoint lists,
-    /// once the stored endpoint state is known.
-    pub fn kept_services(&self) -> Option<BTreeSet<(ProviderId, String)>> {
-        if !matches!(self.custom_list, CustomListState::Loaded | CustomListState::NotStored) {
+    /// Committed `(provider_id, base_url) -> pair_digest` map when endpoint state is known and no save is in flight.
+    pub fn active_service_digests(&self) -> Option<BTreeMap<(ProviderId, String), Sha256Digest>> {
+        if !matches!(self.custom_list, CustomListState::Loaded | CustomListState::NotStored)
+            || !self.pending_saves.is_empty()
+            || self.pending_edits > 0
+        {
             return None;
         }
-        let entries = self.custom.iter().chain(&self.pending_custom).flat_map(CustomProvidersV1::entries);
-        Some(entries.map(|entry| (entry.provider_id.clone(), entry.base_url.clone())).collect())
+        let entries = self.custom.iter().flat_map(CustomProvidersV1::entries);
+        Some(entries.map(|entry| ((entry.provider_id.clone(), entry.base_url.clone()), entry.pair_digest())).collect())
     }
 
-    /// Synchronizes `has_credential` across committed and pending custom endpoints from `keyed` `(provider, address)` pairs.
+    /// Synchronizes `has_credential` across committed custom endpoints from `keyed` `(provider, address)` pairs.
     pub fn sync_custom_credentials(&mut self, keyed: &BTreeSet<(ProviderId, String)>) -> bool {
         let mut changed = false;
-        if let Some(mut pending) = self.pending_custom.clone() {
-            for entry in pending.entries().to_vec() {
-                let has_credential = keyed.contains(&(entry.provider_id.clone(), entry.base_url.clone()));
-                if entry.has_credential != has_credential
-                    && let Ok(next) = pending
-                        .apply(CustomProviderEdit::SetCredential { provider_id: entry.provider_id, has_credential })
-                {
-                    pending = next;
-                }
-            }
-            self.pending_custom = Some(pending);
-        }
         if let Some(list) = self.custom.clone() {
             let mut next_list = list;
             for entry in next_list.entries().to_vec() {
@@ -393,25 +476,17 @@ impl ModelsService {
         self.switched_off = off;
     }
 
-    /// Toggles `provider_id` on or off across pending and committed custom endpoints.
+    /// Toggles `provider_id` on or off across committed custom endpoints.
     /// Returns `Ok(Some(previous_switched_off))` when the persisted switch set changed and needs writing.
     pub fn toggle_custom(
         &mut self,
         provider_id: ProviderId,
         enabled: bool,
     ) -> Result<Option<BTreeSet<ProviderId>>, DomainError> {
-        let in_models = self.custom.as_ref().is_some_and(|list| list.contains(&provider_id));
-        let pending = self.pending_custom.as_ref().filter(|pending| pending.contains(&provider_id)).cloned();
-        let edit = CustomProviderEdit::SetEnabled { provider_id: provider_id.clone(), enabled };
-        let is_pending = pending.is_some();
-        if let Some(pending) = pending {
-            self.pending_custom = Some(pending.apply(edit.clone())?);
-        }
-        if in_models || !is_pending {
-            let current = self.custom.as_ref().ok_or(CustomProviderError::NotLoaded)?;
-            self.custom = Some(current.apply(edit)?);
-            self.recompute();
-        }
+        let current = self.custom.as_ref().ok_or(CustomProviderError::NotLoaded)?;
+        self.custom =
+            Some(current.apply(CustomProviderEdit::SetEnabled { provider_id: provider_id.clone(), enabled })?);
+        self.recompute();
         let before = self.switched_off.clone();
         let is_changed =
             if enabled { self.switched_off.remove(&provider_id) } else { self.switched_off.insert(provider_id) };
@@ -420,19 +495,6 @@ impl ModelsService {
         }
         self.switching += 1;
         Ok(Some(before))
-    }
-
-    /// The endpoint list currently queued for saving, if any.
-    pub const fn pending_custom(&self) -> Option<&CustomProvidersV1> {
-        self.pending_custom.as_ref()
-    }
-
-    /// Whether a queued custom save targets `(provider_id, address)`.
-    pub fn is_service_queued(&self, provider_id: &ProviderId, address: &str) -> bool {
-        self.pending_custom
-            .as_ref()
-            .and_then(|list| list.get(provider_id))
-            .is_some_and(|entry| entry.base_url == address)
     }
 
     /// The active committed `(base_url, has_credential)` of custom endpoint `provider_id`.
@@ -622,23 +684,16 @@ impl ModelsService {
                 out.changed = true;
             }
             Event::CustomEndpointsRead { ticket, document } => {
-                if ticket.revision != self.custom_rev || self.pending_custom.is_some() {
+                if ticket.revision != self.custom_rev || !self.pending_saves.is_empty() || self.pending_edits > 0 {
                     return Ok(out);
                 }
                 let before = self.known_endpoints();
                 self.apply_custom_document(document, &mut out);
                 out.changed = self.known_endpoints() != before;
             }
-            Event::CustomSaveQueued { seq, next } => {
-                self.pending_custom = Some(next);
-                self.custom_seq = seq;
+            Event::CustomSaveSettled { outcome } => {
+                self.pending_edits = self.pending_edits.saturating_sub(1);
                 self.custom_rev += 1;
-            }
-            Event::CustomSaveSettled { seq, outcome } => {
-                self.custom_rev += 1;
-                if seq == self.custom_seq {
-                    self.pending_custom = None;
-                }
                 match outcome {
                     CustomSaveOutcome::Saved(saved) => {
                         self.accept_custom_list(saved, &mut out);
@@ -656,6 +711,10 @@ impl ModelsService {
                         out.reread_custom = true;
                     }
                 }
+                out.changed = true;
+            }
+            Event::ServicePairCommitted { saved } => {
+                self.accept_custom_list(saved, &mut out);
                 out.changed = true;
             }
             Event::SwitchStored(off) => {
@@ -871,7 +930,6 @@ impl ModelsService {
 
     fn show_switches(&mut self, off: BTreeSet<ProviderId>) -> bool {
         let mut changed = false;
-        self.pending_custom = self.pending_custom.take().map(|list| list.switched(&off));
         if let Some(list) = self.custom.clone() {
             let shown = list.clone().switched(&off);
             if shown != list {

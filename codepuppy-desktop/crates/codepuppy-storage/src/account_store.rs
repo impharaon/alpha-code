@@ -28,7 +28,7 @@ use codepuppy_account::{
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, UtcTimestamp};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use serde_json::{Map, Value, json};
 
@@ -345,7 +345,23 @@ fn encode_byok(keys: &ByokKeyTable) -> Value {
     let services = keys.services().map(|(service, key)| {
         json!({ "id": service.provider.as_str(), "address": service.address, "key": key.expose_secret() })
     });
-    json!({ "keys": Value::Object(map), "services": services.collect::<Vec<_>>() })
+    if !keys.has_staged() {
+        return json!({ "keys": Value::Object(map), "services": services.collect::<Vec<_>>() });
+    }
+    let staged = keys.staged_services().map(|(op, entry)| {
+        json!({
+            "op": op,
+            "id": entry.service.provider.as_str(),
+            "address": entry.service.address,
+            "fingerprint": entry.fingerprint.to_hex(),
+            "key": entry.api_key.expose_secret(),
+        })
+    });
+    json!({
+        "keys": Value::Object(map),
+        "services": services.collect::<Vec<_>>(),
+        "staged": staged.collect::<Vec<_>>(),
+    })
 }
 
 fn decode_byok(value: &Value) -> Option<ByokKeyTable> {
@@ -357,6 +373,15 @@ fn decode_byok(value: &Value) -> Option<ByokKeyTable> {
         let text = |name: &str| Some(service.get(name)?.as_str()?.to_owned());
         let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
         keys.set_service(at, Redacted::new(text("key")?)).ok()?;
+    }
+    if let Some(staged) = value.get("staged") {
+        for entry in staged.as_array()? {
+            let text = |name: &str| Some(entry.get(name)?.as_str()?.to_owned());
+            let op = entry.get("op")?.as_u64()?;
+            let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
+            let fingerprint = Sha256Digest::parse_hex(&text("fingerprint")?).ok()?;
+            keys.stage_service(op, at, fingerprint, Redacted::new(text("key")?)).ok()?;
+        }
     }
     Some(keys)
 }

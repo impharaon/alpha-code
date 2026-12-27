@@ -91,6 +91,26 @@ impl CustomProviderEntryV1 {
             .iter()
             .map(|model| EngineModelRef { provider_id: self.provider_id.clone(), model_id: model.id.clone() })
     }
+
+    /// Canonical digest of this endpoint's connection and model contract (`id`, `protocol`, `base_url`, `models`),
+    /// binding a staged service credential to the exact persisted endpoint configuration.
+    pub fn pair_digest(&self) -> Sha256Digest {
+        let mut hasher = Sha256Hasher::new();
+        let mut field = |bytes: &[u8]| {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        field(DIGEST_DOMAIN);
+        field(self.provider_id.as_str().as_bytes());
+        field(self.protocol.as_str().as_bytes());
+        field(self.base_url.as_bytes());
+        field(&(self.models.len() as u64).to_le_bytes());
+        for model in &self.models {
+            field(model.id.as_str().as_bytes());
+            field(&[u8::from(model.image_input)]);
+        }
+        hasher.finalize()
+    }
 }
 
 /// Why a base URL is not admitted.

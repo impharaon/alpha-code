@@ -217,10 +217,14 @@ impl HostCore {
         let account = self.account.service();
         let asked = match &form.built_in {
             Some(provider) => self.models.service_of(account, provider),
-            None => Some((
-                providers_binding::typed_service(&form),
-                self.models.stored_key(account, window, &form).and_then(|(_, key)| key),
-            )),
+            None => {
+                let stored = self
+                    .windows
+                    .get(&window)
+                    .and_then(|s| self.models.stored_key(account, s.parts.models(), &form))
+                    .and_then(|(_, key)| key);
+                Some((providers_binding::typed_service(&form), stored))
+            }
         };
         let Some((target, stored)) = asked else { return Ok(()) };
         self.ask_service(window, Asked::Typed, target, models_binding::typed_key(&form).or(stored))

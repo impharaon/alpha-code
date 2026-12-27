@@ -8,14 +8,14 @@ use std::time::Duration;
 use codepuppy_account::{ByokKeyStatus, PlatformPurposeScope, ServiceAt, TokenPurpose};
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_models::custom_providers::{CustomProviderEntryV1, CustomProviderError};
 use codepuppy_models::{
     ChatChoice, CustomSaveOutcome, EndpointField, EndpointPart, EndpointRevisions, EndpointsReadTicket,
     Event as ModelsEvent, Outcome as ModelsOutcome, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket,
-    SavedDefault, SessionBinding, StoredCatalogTicket,
+    SavedDefault, ServiceKeySettlement, SessionBinding, StoredCatalogTicket,
 };
 use codepuppy_platform::CatalogFetchError;
 use codepuppy_session::ModelPick;
@@ -67,7 +67,6 @@ pub(super) struct ModelsScope {
     endpoint_store: codepuppy_storage::CustomProvidersFileStore,
     app_state: AppStateFileStore,
     keys: ByokKeyStatus,
-    keyed_saves: BTreeMap<u64, (WindowId, ServiceAt)>,
     registers: Option<WindowId>,
     custom_error: Option<HostError>,
     is_asked: bool,
@@ -107,6 +106,7 @@ pub(crate) struct ModelsWindow {
     form: Option<CustomProviderForm>,
     read: ReadEndpoint,
     revisions: EndpointRevisions,
+    key_changed_at: Option<u64>,
     providers: ProvidersWindow,
 }
 
@@ -118,7 +118,8 @@ impl WindowPart for ModelsWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         self.early_pick = self.early_pick.take().or(left.early_pick);
         if self.form.is_none() {
-            (self.form, self.read, self.revisions) = (left.form, left.read, left.revisions);
+            (self.form, self.read, self.revisions, self.key_changed_at) =
+                (left.form, left.read, left.revisions, left.key_changed_at);
         }
         put_back(&mut self.picker_query, left.picker_query);
     }
@@ -138,8 +139,17 @@ impl ModelsWindow {
     }
 
     fn open_form_over(&mut self, read: Option<CustomProviderEntryV1>, form: Option<CustomProviderForm>) {
-        (self.form, self.read, self.revisions) = (form, ReadEndpoint::of(read), EndpointRevisions::default());
+        (self.form, self.read, self.revisions, self.key_changed_at) =
+            (form, ReadEndpoint::of(read), EndpointRevisions::default(), None);
         self.providers.dialog_changed();
+    }
+
+    fn typed_address_before_key_change(&self, stored_address: &str, typed_address: &str) -> bool {
+        stored_address != typed_address
+            && self.key_changed_at.is_some_and(|at| {
+                let rev = self.revisions.revision(EndpointField::Part(EndpointPart::BaseUrl));
+                rev > 0 && rev <= at
+            })
     }
 
     fn type_text(&mut self, field: CustomProviderField, text: String) {
@@ -181,7 +191,7 @@ impl ModelsWindow {
     pub(super) fn choose_provider(&mut self, provider: Option<ProviderId>) {
         if let Some(form) = self.form.as_mut() {
             form.choose(provider);
-            self.revisions = EndpointRevisions::default();
+            (self.revisions, self.key_changed_at) = (EndpointRevisions::default(), None);
             self.providers.dialog_changed();
         }
     }
@@ -231,9 +241,10 @@ pub(super) enum ModelsEffect {
     WantProviders,
     ProvidersFetched(ProviderFetchTicket, Result<Vec<u8>, CatalogFetchError>),
     Unreached,
-    ListSaved { seq: u64, removed: Option<ProviderId>, written: WrittenCustomList },
+    ListSaved { removed: Option<ProviderId>, written: WrittenCustomList },
     FormKeyed { save: Box<FormSave>, stored: Result<(), HostError> },
-    FormWritten { save: Box<FormSave>, seq: u64, written: WrittenCustomList },
+    FormWritten { save: Box<FormSave>, written: WrittenCustomList },
+    FormCommitted { save: Box<FormSave>, saved: CustomProvidersV1 },
     LooseKeys,
     KeysChanged { changed: bool, register: bool },
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
@@ -252,10 +263,12 @@ type WrittenCustomList = (CustomSaveOutcome, Result<(), HostError>);
 pub(super) struct FormSave {
     window: WindowId,
     seq: u64,
+    op: u64,
     typed: CustomProviderEntryV1,
     read: ReadEndpoint,
     service: ServiceAt,
-    key: Option<(Redacted<String>, Option<Redacted<String>>)>,
+    staged_key: bool,
+    changed_key: bool,
 }
 
 #[derive(Clone)]
@@ -353,7 +366,6 @@ impl ModelsScope {
             endpoint_store: endpoints,
             app_state,
             keys: ByokKeyStatus::default(),
-            keyed_saves: BTreeMap::new(),
             registers: None,
             custom_error: None,
             is_asked: false,
@@ -391,25 +403,24 @@ impl ModelsScope {
         if is_account_known { models_binding::byok_rows(&self.local_keyed_byok_providers()) } else { Vec::new() }
     }
 
-    fn kept_service_keys(&self) -> Option<BTreeSet<ServiceAt>> {
-        let kept = self.kept_services()?;
-        let staged = self.keyed_saves.values().map(|(_, service)| service.clone());
-        Some(kept.into_iter().map(|(provider, address)| ServiceAt { provider, address }).chain(staged).collect())
+    fn active_service_keys(&self) -> Option<BTreeMap<ServiceAt, Sha256Digest>> {
+        let active = self.active_service_digests()?;
+        Some(
+            active.into_iter().map(|((provider, address), digest)| (ServiceAt { provider, address }, digest)).collect(),
+        )
     }
 
     pub(super) fn stored_key(
         &self,
         account: Option<&Arc<codepuppy_account::AccountService>>,
-        window: WindowId,
+        part: &ModelsWindow,
         form: &CustomProviderForm,
     ) -> Option<(ServiceAt, Option<Redacted<String>>)> {
         let provider = form.editing.as_ref()?;
         let (address, _) = self.custom_service_state(provider)?;
         let service = ServiceAt { provider: provider.clone(), address: address.to_owned() };
-        let is_behind =
-            form.is_behind || self.keyed_saves.values().any(|(of, s)| *of != window && s.provider == *provider);
-        let goes_there = !is_behind || service.address == form.base_url.trim();
-        Some((service.clone(), account.and_then(|a| a.service_key(&service)).filter(|_| goes_there)))
+        let unseen = part.typed_address_before_key_change(&service.address, form.base_url.trim());
+        Some((service.clone(), account.and_then(|a| a.service_key(&service)).filter(|_| !unseen)))
     }
 
     fn custom_write<C>(&self, change: C) -> impl FnOnce() -> WrittenCustomList + Send + use<C>
@@ -441,37 +452,31 @@ impl ModelsScope {
         }
     }
 
-    fn form_write(&self, save: FormSave) -> (u64, CustomProvidersV1, Job<ModelsScope>) {
-        let FormSave { window, typed, read, key, .. } = save.clone();
-        let (known, is_keyed) = (self.latest_custom_list().unwrap_or_default(), key.is_some());
-        let next = known.with(known.get(&typed.provider_id), typed.clone()).unwrap_or_else(|_| known.clone());
+    fn form_write(&self, save: FormSave) -> Job<ModelsScope> {
+        let FormSave { window, typed, read, changed_key, .. } = save.clone();
         let write = self.custom_write({
             let (read, typed) = (read.clone(), typed.clone());
             move |stored| match read.get() {
-                read if is_keyed => stored.with_its_key(read.as_ref(), typed),
+                read if changed_key => stored.with_its_key(read.as_ref(), typed),
                 read => stored.with(read.as_ref(), typed),
             }
         });
-        let seq = self.next_custom_seq();
         let (save, lost) = (Box::new(save.clone()), Box::new(save));
-        let store = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
+        models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let written = write();
             if written.1.is_ok() {
                 read.put(Some(&typed));
             }
             Box::new(move |_, _, effects| {
-                effects.settle(ModelsEffect::FormWritten { save, seq, written });
-                effects.look_again(ModelsEffect::LooseKeys);
+                effects.settle(ModelsEffect::FormWritten { save, written });
                 None
             })
         })
         .asked_in(window)
         .within(&[Scope::Account])
         .if_lost(move |_, _, effects| {
-            effects.settle(ModelsEffect::FormWritten { save: lost, seq, written: unheard() });
-            effects.look_again(ModelsEffect::LooseKeys);
-        });
-        (seq, next, store)
+            effects.settle(ModelsEffect::FormWritten { save: lost, written: unheard() });
+        })
     }
 
     pub(super) fn stored_catalog_job(&self, root: &Path) -> Job<ModelsScope> {
@@ -521,9 +526,12 @@ impl Own<'_, ModelsScope> {
             if window != except
                 && let Some(part) = self.window(window)
                 && let Some(form) = part.form.as_mut().filter(|form| form.editing.as_ref() == Some(provider))
-                && !form.is_behind
             {
-                form.is_behind = true;
+                let rev = part.revisions.current();
+                part.key_changed_at = Some(rev);
+                if !form.is_behind {
+                    form.is_behind = true;
+                }
                 part.providers.dialog_changed();
                 self.redraw(window);
             }
@@ -634,8 +642,8 @@ impl HostCore {
                     result: found.map_err(fetch_failure),
                 });
             }
-            ModelsEffect::ListSaved { seq, removed, written } => {
-                let saved = self.settle_custom_save(seq, written);
+            ModelsEffect::ListSaved { removed, written } => {
+                let saved = self.settle_custom_save(written);
                 if let Some(p) =
                     removed.filter(|p| self.models.snapshot().custom_providers.as_ref().is_none_or(|l| !l.contains(p)))
                 {
@@ -649,9 +657,12 @@ impl HostCore {
                 return saved;
             }
             ModelsEffect::FormKeyed { save, stored } => return self.custom_form_keyed(*save, stored),
-            ModelsEffect::FormWritten { save, seq, written } => {
-                let stored = self.settle_custom_save(seq, written);
-                return self.custom_form_ended(&save, stored);
+            ModelsEffect::FormWritten { save, written } => return self.custom_form_written(*save, written),
+            ModelsEffect::FormCommitted { save, saved } => {
+                self.apply_models_event(ModelsEvent::ServicePairCommitted { saved });
+                let ended = self.custom_form_ended(&save, Ok(()));
+                self.forget_loose_keys();
+                return ended;
             }
             ModelsEffect::LooseKeys => self.forget_loose_keys(),
             ModelsEffect::KeysChanged { changed, register } => {
@@ -700,7 +711,6 @@ impl HostCore {
             false,
         );
         (self.models.custom_error, self.models.registers) = (None, None);
-        self.models.keyed_saves.clear();
         self.models.keys = ByokKeyStatus::default();
         let document = list_in(&custom, &self.keyed_services());
         self.apply_models_event(ModelsEvent::CustomEndpointsRestored { switches_off: Some(BTreeSet::new()), document });
@@ -995,18 +1005,18 @@ impl HostCore {
         edit: CustomProviderEdit,
     ) -> Result<(), HostError> {
         let known = self.models.latest_custom_list().map_err(custom_refused)?;
-        let next = known.apply(edit.clone()).map_err(custom_refused)?;
+        let _ = known.apply(edit.clone()).map_err(custom_refused)?;
         let removed = if let CustomProviderEdit::Remove(p) = &edit { Some(p.clone()) } else { None };
         let write = self.models.custom_write(move |stored| match edit {
             CustomProviderEdit::Remove(p) if !stored.contains(&p) => Ok(stored.clone()),
             CustomProviderEdit::Replace(typed) => stored.with(known.get(&typed.provider_id), typed),
             edit => stored.apply(edit),
         });
-        let (seq, unheard_of) = (self.models.next_custom_seq(), removed.clone());
+        let unheard_of = removed.clone();
         let save = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let written = write();
             Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::ListSaved { seq, removed, written });
+                effects.look_again(ModelsEffect::ListSaved { removed, written });
                 effects.look_again(ModelsEffect::LooseKeys);
                 None
             })
@@ -1014,12 +1024,12 @@ impl HostCore {
         .asked_in(window)
         .lost_untold()
         .if_lost(move |_, _, effects| {
-            effects.look_again(ModelsEffect::ListSaved { seq, removed: unheard_of, written: unheard() });
+            effects.look_again(ModelsEffect::ListSaved { removed: unheard_of, written: unheard() });
             effects.look_again(ModelsEffect::LooseKeys);
         });
         self.submit(save)?;
         self.models.custom_error = None;
-        self.apply_models_event(ModelsEvent::CustomSaveQueued { seq, next });
+        self.models.begin_list_edit();
         Ok(())
     }
 
@@ -1039,7 +1049,7 @@ impl HostCore {
 
     pub(super) fn save_custom_form(&mut self, window: WindowId) -> Result<(), HostError> {
         let known = self.models.latest_custom_list().unwrap_or_default();
-        let taken = self.models.keyed_saves.values().map(|(_, s)| s.provider.clone()).collect();
+        let taken = self.models.taken_provider_ids();
         let mut own = self.own::<ModelsScope>();
         let Some(part) = own.window(window) else { return Ok(()) };
         let Some(mut form) = part.form.clone().filter(|form| form.saving.is_none()) else { return Ok(()) };
@@ -1050,60 +1060,55 @@ impl HostCore {
         };
         let service = models_binding::place_of(&typed);
         let typed_key = models_binding::typed_key(&form);
-        let move_from = form
-            .editing
-            .as_ref()
-            .and_then(|id| {
-                self.models
-                    .custom_service_state(id)
-                    .map(|(a, _)| ServiceAt { provider: id.clone(), address: a.to_owned() })
+        let unseen_move = |old_addr: &str| {
+            self.windows
+                .get(&window)
+                .is_some_and(|s| s.parts.models().typed_address_before_key_change(old_addr, &service.address))
+        };
+        let move_from = form.editing.as_ref().filter(|_| typed_key.is_none()).and_then(|id| {
+            self.models.custom_service_state(id).and_then(|(old_addr, _)| {
+                (old_addr != service.address && !unseen_move(old_addr))
+                    .then(|| ServiceAt { provider: id.clone(), address: old_addr.to_owned() })
             })
-            .filter(|old| *old != service);
+        });
+        let (staged_key, changed_key) = (typed_key.is_some() || move_from.is_some(), typed_key.is_some());
+        let pending =
+            self.models.begin_service_save(service.provider.clone(), service.address.clone(), staged_key, changed_key);
         let seq = self.kernel.submitted;
         form.editing = Some(service.provider.clone());
         if let Some(open) = self.own::<ModelsScope>().form_mut(window) {
             open.editing.clone_from(&form.editing);
             (open.saving, open.problem) = (Some(seq), None);
         }
-        let save = FormSave { window, seq, typed, read, service, key: None };
-        let begun = if typed_key.is_some() || move_from.is_some() {
+        let save = FormSave { window, seq, op: pending.op, typed, read, service, staged_key, changed_key };
+        let begun = if staged_key {
             self.store_form_key(save.clone(), typed_key, move_from)
         } else {
-            let (cseq, next, write) = self.models.form_write(save.clone());
-            self.submit(write)
-                .map(|_| {
-                    self.models.custom_error = None;
-                    self.apply_models_event(ModelsEvent::CustomSaveQueued { seq: cseq, next });
-                })
+            self.submit(self.models.form_write(save.clone()))
+                .inspect(|_| self.models.custom_error = None)
                 .map_err(HostError::from)
         };
-        begun.or_else(|error| self.custom_form_ended(&save, Err(error)))
+        begun.or_else(|error| {
+            let aborted = self.models.abort_unwritten_service_save(save.op);
+            self.abort_staged_op(aborted);
+            self.custom_form_ended(&save, Err(error))
+        })
     }
 
     fn store_form_key(
         &mut self,
-        mut save: FormSave,
-        typed_key: Option<Redacted<String>>,
+        save: FormSave,
+        api_key: Option<Redacted<String>>,
         move_from: Option<ServiceAt>,
     ) -> Result<(), HostError> {
         let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
-        let (window, seq, service, lost) = (save.window, save.seq, save.service.clone(), Box::new(save.clone()));
+        let (window, op, service, fingerprint) = (save.window, save.op, save.service.clone(), save.typed.pair_digest());
+        let (boxed, lost) = (Box::new(save.clone()), Box::new(save));
         let store = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
-            let stored = account.ensure_keys_known().and_then(|()| {
-                let Some(api_key) = typed_key.or_else(|| move_from.as_ref().and_then(|old| account.service_key(old)))
-                else {
-                    return Ok(());
-                };
-                let (service, before) = (save.service.clone(), account.service_key(&save.service));
-                let res =
-                    account.apply(codepuppy_account::Command::SetServiceKey { service, api_key: api_key.clone() });
-                save.key = res.is_ok().then_some((api_key, before));
-                res.map(|_| ())
-            });
-            let stored = stored.map_err(HostError::Account);
+            let cmd = codepuppy_account::Command::StageServiceKey { op, service, fingerprint, api_key, move_from };
+            let stored = account.apply(cmd).map(|_| ()).map_err(HostError::Account);
             Box::new(move |_, _, effects| {
-                effects.settle(ModelsEffect::FormKeyed { save: Box::new(save), stored });
-                effects.look_again(ModelsEffect::LooseKeys);
+                effects.settle(ModelsEffect::FormKeyed { save: boxed, stored });
                 None
             })
         })
@@ -1112,27 +1117,79 @@ impl HostCore {
         .for_its_account()
         .if_lost(move |_, _, effects| {
             effects.settle(ModelsEffect::FormKeyed { save: lost, stored: Err(HostError::Interrupted) });
-            effects.look_again(ModelsEffect::LooseKeys);
         });
         self.submit(store)?;
-        self.models.keyed_saves.insert(seq, (window, service));
         Ok(())
     }
 
     fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
-        let () = stored.or_else(|error| self.custom_form_ended(&save, Err(error)))?;
-        let (seq, next, write) = self.models.form_write(save);
+        if let Err(error) = stored {
+            let aborted = self.models.abort_unwritten_service_save(save.op);
+            self.abort_staged_op(aborted);
+            return self.custom_form_ended(&save, Err(error));
+        }
+        let write = self.models.form_write(save);
         self.models.custom_error = None;
-        self.apply_models_event(ModelsEvent::CustomSaveQueued { seq, next });
         self.go_on(write)
     }
 
-    fn custom_form_ended(&mut self, save: &FormSave, ended: Result<(), HostError>) -> Result<(), HostError> {
-        self.models.keyed_saves.remove(&save.seq);
-        if let Err(error) = &ended {
-            self.undo_form_key(save, error);
+    fn custom_form_written(&mut self, save: FormSave, (outcome, result): WrittenCustomList) -> Result<(), HostError> {
+        let (models_out, settlement) = self.models.settle_service_save(save.op, outcome);
+        self.carry_models_outcome(models_out).ok();
+        if let Err(failure) = &result {
+            self.models.custom_error = Some(failure.clone());
         }
-        self.sync_keys_to_models(ended.is_ok() && save.key.is_some());
+        match settlement {
+            ServiceKeySettlement::Commit { op, replaced_address, saved, .. } => {
+                let replaced =
+                    replaced_address.map(|address| ServiceAt { provider: save.service.provider.clone(), address });
+                if let Some(account) = self.account.service().cloned() {
+                    let (boxed, lost_save) = (Box::new(save.clone()), Box::new(save.clone()));
+                    let (committed_saved, lost_saved) = (saved.clone(), saved.clone());
+                    let commit = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
+                        account.apply(codepuppy_account::Command::CommitStagedServiceKey { op, replaced }).ok();
+                        Box::new(move |_, _, effects| {
+                            effects.settle(ModelsEffect::FormCommitted { save: boxed, saved: committed_saved });
+                            None
+                        })
+                    })
+                    .within(&[Scope::Root])
+                    .if_lost(move |_, _, effects| {
+                        effects.settle(ModelsEffect::FormCommitted { save: lost_save, saved: lost_saved });
+                    });
+                    if self.go_on(commit).is_ok() {
+                        return Ok(());
+                    }
+                }
+                self.apply_models_event(ModelsEvent::ServicePairCommitted { saved });
+                let ended = self.custom_form_ended(&save, Ok(()));
+                self.forget_loose_keys();
+                ended
+            }
+            ServiceKeySettlement::Abort { op } => {
+                self.abort_staged_op(ServiceKeySettlement::Abort { op });
+                self.custom_form_ended(&save, result)
+            }
+            ServiceKeySettlement::Reconcile | ServiceKeySettlement::None => {
+                let ended = self.custom_form_ended(&save, result);
+                self.forget_loose_keys();
+                ended
+            }
+        }
+    }
+
+    fn abort_staged_op(&mut self, settlement: ServiceKeySettlement) {
+        let ServiceKeySettlement::Abort { op } = settlement else { return };
+        let Some(account) = self.account.service().cloned() else { return };
+        self.submit(models_job(LaneName::Account, move || -> Settle<ModelsScope> {
+            account.apply(codepuppy_account::Command::AbortStagedServiceKey { op }).ok();
+            nothing()
+        }))
+        .ok();
+    }
+
+    fn custom_form_ended(&mut self, save: &FormSave, ended: Result<(), HostError>) -> Result<(), HostError> {
+        self.sync_keys_to_models(ended.is_ok() && save.staged_key);
         let provider = &save.service.provider;
         let known = self.models.latest_custom_list().unwrap_or_default();
         let mut is_id_taken = false;
@@ -1166,7 +1223,7 @@ impl HostCore {
             return self.save_custom_form(save.window);
         }
         if ended.is_ok() {
-            if save.key.is_some() {
+            if save.changed_key {
                 self.own::<ModelsScope>().mark_forms_behind(provider, save.window);
             }
             self.own::<ModelsScope>().forget_tests(provider);
@@ -1175,40 +1232,17 @@ impl HostCore {
         ended
     }
 
-    fn undo_form_key(&mut self, save: &FormSave, error: &HostError) {
-        let is_open = matches!(error, HostError::Interrupted | HostError::CustomProvidersNotSaved(None));
-        let is_taken = self.models.is_service_queued(&save.service.provider, &save.service.address);
-        let (Some((stored, before)), Some(account)) = (save.key.clone(), self.account.service().cloned()) else {
-            return;
-        };
-        if is_open || is_taken {
-            return;
-        }
-        let undo = codepuppy_account::Command::UndoServiceKey { service: save.service.clone(), stored, before };
-        self.submit(models_job(LaneName::Account, move || -> Settle<ModelsScope> {
-            let before_rev = account.byok_status().revision;
-            account.apply(undo).ok();
-            let changed = account.byok_status().revision != before_rev;
-            Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::KeysChanged { changed, register: false });
-                None
-            })
-        }))
-        .ok();
-    }
-
     fn forget_loose_keys(&mut self) {
-        let Some(kept) = self.models.kept_service_keys() else {
+        let Some(active) = self.models.active_service_keys() else {
             return self.register_when_due();
         };
-        let loose = !self.keyed_services().is_subset(&kept);
-        let Some(service) = self.account.service().cloned().filter(|s| s.are_keys_known() && loose) else {
+        let Some(service) = self.account.service().cloned().filter(|s| s.needs_service_reconcile(&active)) else {
             return self.register_when_due();
         };
         let window = self.models.registers.or_else(|| self.windows.newest());
         let forget = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
             let before_rev = service.byok_status().revision;
-            let gone = service.apply(codepuppy_account::Command::KeepServiceKeys(kept));
+            let gone = service.apply(codepuppy_account::Command::ReconcileServiceKeys(active));
             let changed = service.byok_status().revision != before_rev;
             Box::new(move |_, _, effects| {
                 effects.look_again(ModelsEffect::KeysChanged { changed, register: true });
@@ -1290,8 +1324,8 @@ impl HostCore {
         self.submit(keep).map_err(HostError::from)
     }
 
-    fn settle_custom_save(&mut self, seq: u64, (outcome, result): WrittenCustomList) -> Result<(), HostError> {
-        self.apply_models_event(ModelsEvent::CustomSaveSettled { seq, outcome });
+    fn settle_custom_save(&mut self, (outcome, result): WrittenCustomList) -> Result<(), HostError> {
+        self.apply_models_event(ModelsEvent::CustomSaveSettled { outcome });
         if let Err(failure) = &result {
             self.models.custom_error = Some(failure.clone());
         }
@@ -3161,12 +3195,14 @@ mod tests {
         let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
         host.providers_action(p1.window, ProvidersAction::Save).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while host.account_service().unwrap().byok_status().services.len() < 2 && std::time::Instant::now() < deadline {
+        while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(host.account_service().unwrap().byok_status().services.len(), 2);
-        // Simulate abrupt crash before custom_providers.json write executes: drop without settling Host lane.
-        drop((p1, hold_host, host));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(host.account_service().unwrap().byok_status().services.len(), 1);
+        // Simulate abrupt crash before custom_providers.json write executes: drop host before releasing hold_host.
+        drop((p1, host));
+        drop(hold_host);
 
         // Restart on the same data root: state BEFORE must be intact AND no orphan key left that nobody uses.
         let restarted = start(&root, &engine, account(false, false, true), StartOrder::BeforeFirstFrame);
@@ -3552,13 +3588,15 @@ mod tests {
                                 let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
                                 host.providers_action(p1.window, ProvidersAction::Save).unwrap();
                                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                                while host.account_service().unwrap().byok_status().services.len() < 2
+                                while host.core.borrow().kernel.lanes.account.pending() > 0
                                     && std::time::Instant::now() < deadline
                                 {
                                     std::thread::sleep(Duration::from_millis(5));
                                 }
-                                assert_eq!(host.account_service().unwrap().byok_status().services.len(), 2);
-                                drop((p1, rt2, rt3, hold_host, host));
+                                std::thread::sleep(Duration::from_millis(20));
+                                assert_eq!(host.account_service().unwrap().byok_status().services.len(), 1);
+                                drop((p1, rt2, rt3, host));
+                                drop(hold_host);
 
                                 let restarted = start_with_sealer(
                                     &root,
@@ -3646,26 +3684,28 @@ mod tests {
                                     ("我的实验室二号", NEW_URL, "lab-large, lab-small", Checked::On, true),
                                     "form1 {order:?}"
                                 );
-                                // Moving to a third address without confirming the unseen key must refuse ApiKey instead of stripping NEW_KEY.
+                                // Blank key after seeing NEW_URL keeps NEW_KEY and moves it to a third address.
                                 host.core.borrow_mut().type_in_form(
                                     p1.window,
                                     CustomProviderField::BaseUrl,
                                     String::from("https://third.example.com/v1"),
                                 );
-                                assert!(host.providers_action(p1.window, ProvidersAction::Save).is_err());
-                                assert_eq!(
-                                    window_form(&host, p1.window).unwrap().problem,
-                                    Some(FormProblem::Refused(CustomProviderField::ApiKey))
-                                );
+                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                host.flush_background();
+                                host.poll_background();
                                 assert_eq!(
                                     engine_keys(&host),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned(), NEW_KEY.to_owned())],
-                                    "key preserved {order:?}"
+                                    vec![(
+                                        String::from("my-lab"),
+                                        String::from("https://third.example.com/v1"),
+                                        NEW_KEY.to_owned()
+                                    )],
+                                    "key moved along {order:?}"
                                 );
                                 drop((p1, rt2, rt3, host));
                                 assert_eq!(
                                     disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned())]
+                                    vec![(String::from("my-lab"), String::from("https://third.example.com/v1"))]
                                 );
                             }
                             Scenario::ServiceDeletedMeanwhile => {
@@ -3932,6 +3972,256 @@ mod tests {
                 Some(NEW_URL),
                 Some(FormProblem::NotSaved(codepuppy_ui::Message::AppKeychainUnavailable)),
                 vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+            )
+        );
+    }
+
+    struct ProbeRecorder {
+        asked: Mutex<Vec<(String, String, String)>>,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl ProbeRecorder {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { asked: Mutex::default(), gate: Mutex::default() })
+        }
+
+        fn take_asked(&self) -> Vec<(String, String, String)> {
+            std::mem::take(&mut *self.asked.lock().unwrap())
+        }
+    }
+
+    impl CatalogFeedPort for ProbeRecorder {
+        fn fetch(&self, _: AccountEpoch) -> Result<Vec<u8>, CatalogFetchError> {
+            Err(CatalogFetchError::Unavailable)
+        }
+        fn fetch_providers(&self) -> Result<Vec<u8>, CatalogFetchError> {
+            Err(CatalogFetchError::Unavailable)
+        }
+        fn ask_service(
+            &self,
+            target: codepuppy_platform::ProbeTarget,
+        ) -> Result<Duration, codepuppy_platform::ProbeFailure> {
+            self.asked.lock().unwrap().push((target.base_url, target.model, target.key.expose_secret().clone()));
+            let wait = self.gate.lock().unwrap().take();
+            if let Some(rx) = wait {
+                rx.recv_timeout(Duration::from_secs(5)).ok();
+            }
+            Ok(Duration::from_millis(12))
+        }
+    }
+
+    fn start_probe_host(
+        root: &Root,
+        engine: &Arc<Engine>,
+        sealer: Arc<TestLockableSealer>,
+        probe: Option<Arc<ProbeRecorder>>,
+        facts: AccountFacts,
+        order: StartOrder,
+    ) -> DesktopHost {
+        let sealed: Arc<dyn codepuppy_storage::CredentialSealer> = sealer;
+        let composition =
+            compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealed.clone())
+                .unwrap()
+                .with_package_sealer(sealed);
+        let mut env = environment(root, engine, order);
+        if let Some(feed) = probe {
+            env.catalog_feed = Some(feed);
+        }
+        composition.desktop_host(config(root, facts, CatalogFacts::default()), env)
+    }
+
+    #[test]
+    fn a6_repair_b_pending_pair_atomic_unseen_operation_undo_and_blank_key_after_seen_move() {
+        use feature_models::providers::ProvidersAction;
+
+        const OLD_URL: &str = "https://lab.example.com/v1";
+        const NEW_URL: &str = "https://moved.example.com/v1";
+        const THIRD_URL: &str = "https://third.example.com/v1";
+        const NEW_KEY: &str = "sk-moved-9999";
+
+        // 1. Finding 3: same-address A/M1/K1 -> A/M2/K2 stays unseen before both stores finish and across crash.
+        let root1 = Root::new();
+        let sealer1 = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        let probe1 = ProbeRecorder::new();
+        let engine1 = Engine::over(&root1, &[]);
+        let host1 = start_probe_host(
+            &root1,
+            &engine1,
+            Arc::clone(&sealer1),
+            Some(Arc::clone(&probe1)),
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let lab = ProviderId::new("my-lab").unwrap();
+        let mut p1 = Page::open(&host1);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+
+        let mut p2 = Page::open(&host1);
+        host1.core.borrow_mut().show_providers(p1.window);
+        host1.core.borrow_mut().show_providers(p2.window);
+        p1.settle();
+        p2.settle();
+
+        host1.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        p1.draw();
+        host1.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Model, String::from("lab-v2"));
+        host1.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        p1.draw();
+
+        let hold_host = host1.core.borrow_mut().hold_lane(LaneName::Host);
+        p1.click("models/provider-save");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host1.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        host1.poll_background();
+
+        // Another window probing the stored service before Host writes must see (lab-large, API_KEY), never mixed (lab-large, NEW_KEY).
+        host1.providers_action(p2.window, ProvidersAction::Test(lab.clone())).unwrap();
+        while host1.core.borrow().kernel.lanes.models.pending() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        host1.poll_background();
+        let in_flight_probed = probe1.take_asked();
+        let in_flight_pair = in_flight_probed.first().map(|(_, m, k)| (m.clone(), k.clone())).unwrap_or_default();
+
+        // Crash before Host writes custom-providers.json; restart must yield M1/K1, never mixed M1/K2.
+        drop((p1, p2, host1));
+        drop(hold_host);
+        let engine1b = Engine::over(&root1, &[]);
+        let restarted = start_probe_host(
+            &root1,
+            &engine1b,
+            Arc::clone(&sealer1),
+            None,
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let mut pr = Page::open(&restarted);
+        pr.settle();
+        let crashed_model = root1.stored()[0]["models"][0].as_str().unwrap().to_owned();
+        let crashed_key = raw_disk_service_keys(&root1, &sealer1)[0].2.clone();
+        drop((pr, restarted));
+
+        // 2. Finding 4: removing another service Q while P's key save fails on Host must still roll P back to API_KEY.
+        let root2 = Root::new();
+        let sealer2 = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        let engine2 = Engine::over(&root2, &[]);
+        let host2 = start_probe_host(
+            &root2,
+            &engine2,
+            Arc::clone(&sealer2),
+            None,
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let mut q1 = Page::open(&host2);
+        q1.press("models/picker");
+        q1.press("models/custom-add");
+        q1.fill_in();
+        q1.press("models/custom-save");
+        let second = ProviderId::new("second-lab").unwrap();
+        host2
+            .edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+                provider_id: second.clone(),
+                display_name: String::from("第二服务"),
+                protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+                base_url: String::from("https://second.example.com/v1"),
+                models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+                    id: ModelId::new("sec-1").unwrap(),
+                    image_input: false,
+                }],
+                enabled: true,
+                has_credential: false,
+            }))
+            .unwrap();
+        let mut q2 = Page::open(&host2);
+        host2.core.borrow_mut().show_providers(q1.window);
+        host2.core.borrow_mut().show_providers(q2.window);
+        q1.settle();
+        q2.settle();
+
+        host2.providers_action(q1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        q1.draw();
+        host2.core.borrow_mut().type_in_form(q1.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        q1.draw();
+        host2.core.borrow().models.endpoint_store().set_aside().unwrap();
+        write(&root2.document_path().join("in-the-way"), b"");
+        let hold_host2 = host2.core.borrow_mut().hold_lane(LaneName::Host);
+        q1.click("models/provider-save");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host2.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        host2.poll_background();
+        host2.providers_action(q2.window, ProvidersAction::Remove(second)).unwrap();
+        drop(hold_host2);
+        host2.flush_background();
+        host2.poll_background();
+        let concurrent_fail_key = host2
+            .account_service()
+            .unwrap()
+            .service_key(&ServiceAt { provider: lab.clone(), address: OLD_URL.to_owned() })
+            .map(|k| k.expose_secret().clone())
+            .unwrap_or_default();
+        drop((q1, q2, host2));
+
+        // 3. OBS models.rs:1063: blank key keeps the key after an address move the user has seen.
+        let root3 = Root::new();
+        let sealer3 = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        let engine3 = Engine::over(&root3, &[]);
+        let host3 = start_probe_host(
+            &root3,
+            &engine3,
+            Arc::clone(&sealer3),
+            None,
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let mut r1 = Page::open(&host3);
+        r1.press("models/picker");
+        r1.press("models/custom-add");
+        r1.fill_in();
+        r1.press("models/custom-save");
+        let mut r2 = Page::open(&host3);
+        host3.core.borrow_mut().show_providers(r1.window);
+        host3.core.borrow_mut().show_providers(r2.window);
+        r1.settle();
+        r2.settle();
+        host3.providers_action(r1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        host3.providers_action(r2.window, ProvidersAction::Edit(lab)).unwrap();
+        r1.draw();
+        r2.draw();
+        host3.core.borrow_mut().type_in_form(r2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        r2.draw();
+        r2.press("models/provider-save");
+        r1.settle();
+        host3.core.borrow_mut().type_in_form(r1.window, CustomProviderField::BaseUrl, THIRD_URL.to_owned());
+        r1.draw();
+        r1.press("models/provider-save");
+        let third_url = root3.stored()[0]["baseURL"].as_str().unwrap().to_owned();
+        let third_keys = raw_disk_service_keys(&root3, &sealer3);
+        drop((r1, r2, host3));
+
+        assert_eq!(
+            (
+                (in_flight_pair.0.as_str(), in_flight_pair.1.as_str()),
+                (crashed_model.as_str(), crashed_key.as_str()),
+                concurrent_fail_key.as_str(),
+                (third_url.as_str(), third_keys),
+            ),
+            (
+                ("lab-large", API_KEY),
+                ("lab-large", API_KEY),
+                API_KEY,
+                (THIRD_URL, vec![(String::from("my-lab"), THIRD_URL.to_owned(), API_KEY.to_owned())]),
             )
         );
     }

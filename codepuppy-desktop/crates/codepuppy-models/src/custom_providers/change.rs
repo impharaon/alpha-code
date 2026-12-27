@@ -64,6 +64,11 @@ impl EndpointRevisions {
         self.record(field, true)
     }
 
+    /// Monotonic counter of the latest touch in this form (`0` while untouched).
+    pub const fn current(&self) -> u64 {
+        self.next
+    }
+
     /// Revision of `field` (`0` while nobody touched it).
     pub const fn revision(&self, field: EndpointField) -> u64 {
         match field {

@@ -9,7 +9,7 @@ use std::fmt;
 
 use codepuppy_contracts::entities::CloudAuthMode;
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
 /// Platform access purposes (`TokenClaimsV1.purpose` for `token_use: platform_access`).
@@ -334,14 +334,24 @@ pub struct ServiceAt {
     pub address: String,
 }
 
+/// A service key staged before its endpoint entry is written to the custom-providers document.
+/// Invisible to active credential queries until committed by its operation or reconciled on restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedServiceKey {
+    pub service: ServiceAt,
+    pub fingerprint: Sha256Digest,
+    pub api_key: Redacted<String>,
+}
+
 /// Bring-your-own keys. Only whom they are for leaves this table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ByokKeyTable {
     /// Of the providers the application knows, with their addresses.
     providers: BTreeMap<ProviderId, Redacted<String>>,
-    /// Of the services the user added. One that moves has a key at both addresses until it has moved: which of
-    /// them counts says the address it is stored with.
+    /// Of the services the user added and committed across both stores.
     services: BTreeMap<ServiceAt, Redacted<String>>,
+    /// Staged service keys awaiting endpoint-document commit, keyed by operation id.
+    staged: BTreeMap<u64, StagedServiceKey>,
 }
 
 /// The trimmed key; an empty one is refused.
@@ -398,6 +408,67 @@ impl ByokKeyTable {
                 None => drop(self.services.remove(&service)),
             }
         }
+    }
+
+    /// Whether the active (committed) provider and service credentials equal `other`'s.
+    pub fn active_eq(&self, other: &Self) -> bool {
+        self.providers == other.providers && self.services == other.services
+    }
+
+    pub fn has_staged(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    pub fn staged_services(&self) -> impl Iterator<Item = (u64, &StagedServiceKey)> {
+        self.staged.iter().map(|(op, entry)| (*op, entry))
+    }
+
+    /// Stages `api_key` for `(service, fingerprint)` under operation `op` without publishing it to active `services`.
+    pub fn stage_service(
+        &mut self,
+        op: u64,
+        service: ServiceAt,
+        fingerprint: Sha256Digest,
+        api_key: Redacted<String>,
+    ) -> Result<(), CredentialError> {
+        let api_key = provider_key(&api_key)?;
+        self.staged.insert(op, StagedServiceKey { service, fingerprint, api_key });
+        Ok(())
+    }
+
+    /// Stages the existing committed key of `from` under `(to, fingerprint)` for operation `op` when `from != &to`.
+    pub fn stage_moved_service(&mut self, op: u64, from: &ServiceAt, to: ServiceAt, fingerprint: Sha256Digest) -> bool {
+        if from == &to {
+            return false;
+        }
+        let Some(api_key) = self.services.get(from).cloned() else { return false };
+        self.staged.insert(op, StagedServiceKey { service: to, fingerprint, api_key });
+        true
+    }
+
+    /// Promotes operation `op`'s staged key into active `services` and removes any superseded `replaced` address.
+    pub fn commit_staged_service(&mut self, op: u64, replaced: Option<&ServiceAt>) -> bool {
+        let Some(staged) = self.staged.remove(&op) else { return false };
+        if let Some(old) = replaced.filter(|old| *old != &staged.service) {
+            self.services.remove(old);
+        }
+        self.services.insert(staged.service, staged.api_key);
+        true
+    }
+
+    /// Discards operation `op`'s staged key without touching active `services`.
+    pub fn abort_staged_service(&mut self, op: u64) -> bool {
+        self.staged.remove(&op).is_some()
+    }
+
+    /// Reconciles staged and active service keys against the committed `(ServiceAt -> fingerprint)` map on disk.
+    pub fn reconcile_services(&mut self, active: &BTreeMap<ServiceAt, Sha256Digest>) {
+        for (_, staged) in std::mem::take(&mut self.staged) {
+            if active.get(&staged.service) == Some(&staged.fingerprint) {
+                self.services.insert(staged.service, staged.api_key);
+            }
+        }
+        self.services.retain(|service, _| active.contains_key(service));
     }
 }
 

@@ -129,7 +129,7 @@ pub enum SignInOutcome {
     Started { nonce: String },
     Cancelled,
     SignedOut { left: Option<SignInLeft> },
-    SignedIn { snapshot: Snapshot, persisted: Persisted },
+    SignedIn { epoch: AccountEpoch, persisted: Persisted },
 }
 
 /// A committed change and the outcome of its durable write. The in-memory state is committed
@@ -540,7 +540,7 @@ impl AccountService {
                 let exchange = self.accept_pkce_callback(callback)?;
                 let grant = gateway.exchange(&exchange)?;
                 let applied = self.complete_pkce_exchange(&exchange, grant)?;
-                Ok(SignInOutcome::SignedIn { snapshot: applied.snapshot, persisted: applied.persisted })
+                Ok(SignInOutcome::SignedIn { epoch: applied.snapshot.epoch, persisted: applied.persisted })
             }
         }
     }

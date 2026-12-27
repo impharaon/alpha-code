@@ -223,10 +223,12 @@ impl HostCore {
     /// Somebody looks at the account: what it has is asked for, and what it may use with that.
     pub(in crate::application) fn look_at_account(&mut self) {
         if self.account.is_signed_in() {
-            self.account.reads.note_looked();
             // The page says itself what it could not get.
-            self.ask_account_status().ok();
+            let status_asked = self.ask_account_status().is_ok();
             self.read_account(AccountRead::Overview);
+            if !status_asked {
+                self.account.reads.note_status_unasked();
+            }
         }
     }
 

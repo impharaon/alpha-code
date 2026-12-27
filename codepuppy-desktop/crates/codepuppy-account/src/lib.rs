@@ -20,6 +20,7 @@ pub mod reads;
 mod renewal;
 pub mod sealing;
 pub mod service;
+pub mod wallet_flow;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};

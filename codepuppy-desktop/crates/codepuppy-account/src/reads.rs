@@ -96,10 +96,8 @@ pub struct AccountReads<L, C> {
     pub ledger: Reading<L, C>,
     /// When the overview was asked for that is there.
     asked_at: Option<MonotonicInstant>,
-    /// A page where one pays was opened since the last settled post-close look.
+    /// A wallet page was opened, loaded or closed since the last dispatched look.
     may_have_paid: bool,
-    /// Whether the wallet window is currently open.
-    wallet_open: bool,
     /// Number of credit-status reads currently in flight for this epoch.
     status_in_flight: usize,
 }
@@ -111,40 +109,31 @@ impl<L, C> Default for AccountReads<L, C> {
             ledger: Reading::default(),
             asked_at: None,
             may_have_paid: false,
-            wallet_open: false,
             status_in_flight: 0,
         }
     }
 }
 
 impl<L, C> AccountReads<L, C> {
-    pub fn wallet_opened(&mut self) {
-        self.wallet_open = true;
+    /// Notes that a payment surface opened, navigated, or closed: the next look must re-read.
+    pub fn note_wallet_activity(&mut self) {
         self.may_have_paid = true;
-    }
-
-    pub fn wallet_closed(&mut self) {
-        self.wallet_open = false;
-        self.may_have_paid = true;
-    }
-
-    pub fn note_looked(&mut self) {
-        if !self.wallet_open {
-            self.may_have_paid = false;
-        }
     }
 
     /// Whether focusing an application window at `now` should refresh status and overview.
     pub fn take_focus_refresh(&mut self, now: MonotonicInstant) -> bool {
         let is_fresh = |asked: MonotonicInstant| now.saturating_elapsed_since(asked) <= FRESH_FOR_NS;
-        if self.wallet_open {
-            return true;
-        }
         std::mem::take(&mut self.may_have_paid) || !self.asked_at.is_some_and(is_fresh)
     }
 
     pub fn begin_status(&mut self) {
+        self.may_have_paid = false;
         self.status_in_flight = self.status_in_flight.saturating_add(1);
+    }
+
+    /// Status could not be dispatched (e.g. cloud lane busy/offline): invalidate freshness so focus retries.
+    pub fn note_status_unasked(&mut self) {
+        self.asked_at = None;
     }
 
     pub fn end_status(&mut self, succeeded: bool) {
@@ -214,51 +203,53 @@ mod tests {
     }
 
     #[test]
-    fn an_open_wallet_or_failed_status_reasks_balance_within_the_freshness_window() {
+    fn a_top_up_whose_end_failed_or_could_not_be_asked_retries_within_the_freshness_window() {
         let mut reads = AccountReads::<Vec<u8>, ()>::default();
 
         // Initial look at t = 1s succeeds.
-        reads.note_looked();
         reads.begin_status();
         assert!(reads.begin_overview(ns(1)));
         reads.end_status(true);
         assert_eq!(reads.settle_overview(Ok(overview_said(100)), false), OverviewFollowUp::None);
         assert!(!reads.take_focus_refresh(ns(5)), "fresh within 30s without wallet activity");
 
-        // User opens Top-Up wallet window at t = 6s, focuses main window at t = 7s while QR is shown,
-        // then completes QR payment inside the still-open wallet without closing/navigating, and focuses main window at t = 12s (< 30s).
-        reads.wallet_opened();
+        // Opening Top-Up arms one immediate focus refresh; once it succeeds without further wallet activity,
+        // a second focus within 30s stays quiet.
+        reads.note_wallet_activity();
         assert!(reads.take_focus_refresh(ns(7)));
-        reads.note_looked();
         reads.begin_status();
         assert!(reads.begin_overview(ns(7)));
         reads.end_status(true);
         assert_eq!(reads.settle_overview(Ok(overview_said(100)), false), OverviewFollowUp::None);
+        assert!(!reads.take_focus_refresh(ns(8)), "quiet after the post-open look settled");
 
+        // Wallet closes after payment at t = 10s, but status dispatch is rejected (cloud lane busy/offline):
+        // next focus within 30s must retry instead of trusting asked_at from overview alone.
+        reads.note_wallet_activity();
+        assert!(reads.begin_overview(ns(10)));
+        reads.note_status_unasked();
+        assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
         assert!(
             reads.take_focus_refresh(ns(12)),
-            "while the wallet window remains open, focusing the app again within 30s must re-read balance & status"
+            "unasked status at wallet end must force a retry on next window focus within 30s"
         );
-        reads.note_looked();
+        reads.begin_status();
         assert!(reads.begin_overview(ns(12)));
+        reads.end_status(true);
         assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-
-        // Wallet closes at t = 15s and post-close look runs: subsequent focus within 30s does not re-ask.
-        reads.wallet_closed();
-        reads.note_looked();
-        assert!(reads.begin_overview(ns(15)));
-        assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-        assert!(!reads.take_focus_refresh(ns(25)), "quiet once wallet closed and post-close look succeeded");
-        assert!(reads.take_focus_refresh(ns(46)), "stale after 30s");
+        assert!(!reads.take_focus_refresh(ns(25)));
+        assert!(reads.take_focus_refresh(ns(43)), "stale after 30s");
 
         // Overlapping status reads stay in-flight until the last one settles, and a failed status invalidates freshness.
         reads.begin_status();
         reads.begin_status();
+        assert!(reads.begin_overview(ns(44)));
+        assert_eq!(reads.settle_overview(Ok(overview_said(5_100)), false), OverviewFollowUp::None);
         reads.end_status(true);
         assert!(reads.is_reading_status(), "second status read is still in flight");
         reads.end_status(false);
         assert!(!reads.is_reading_status());
-        assert!(reads.take_focus_refresh(ns(20)), "failed status read must retry on next window focus");
+        assert!(reads.take_focus_refresh(ns(45)), "failed status read must retry on next window focus");
     }
 
     #[test]

@@ -18,6 +18,7 @@
 
 use std::time::Instant;
 
+use codepuppy_account::wallet_flow::EpochWipePlan;
 use codepuppy_account::{
     AccountOrigin, AccountStatusV1, AuthState, CredentialGeneration, Edition, ServiceAt, SignInChange, SignInLeft,
     SignInOutcome,
@@ -56,14 +57,12 @@ pub(super) struct AccountScope {
     published_epoch: AccountEpoch,
     published_account: Option<AccountId>,
     epoch_log: Vec<EpochPropagation>,
-    /// The credentials are being renewed ahead of their end.
-    is_renewing: bool,
+    /// Epoch whose credentials are currently being renewed ahead of their end.
+    renewing_epoch: Option<AccountEpoch>,
     /// What the account service said to the account of `published_epoch`.
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    wipe: EpochWipe,
-    /// How many times in a row something could not be removed since the account changed last.
-    refused_wipes: usize,
+    wipe: EpochWipePlan,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     /// The window of the website's pages about the account, while it is open.
     wallet: Option<wallet::WalletWindow>,
@@ -102,22 +101,6 @@ pub(super) enum AccountEffect {
     Lost,
 }
 
-/// How far the wipe of what ended account epochs left on the disk is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EpochWipe {
-    /// Everything known of is wiped, or the account lane has it.
-    Settled,
-    /// The account lane is still to be asked.
-    Due,
-    /// Something could not be removed then. It is tried again after each pause of [`WIPE_AGAIN_AFTER`], at the
-    /// next account change, at the end of the host and by the next start.
-    Failed(MonotonicInstant),
-}
-
-/// How many seconds pass before what could not be removed is tried again: whatever holds it has ended soon, or
-/// not for a long while.
-const WIPE_AGAIN_AFTER: [u64; 6] = [10, 30, 120, 600, 3_600, 3_600];
-
 impl AccountScope {
     /// The persisted identity is restored first: every other domain starts at the account epoch it settles
     /// on, so nothing is built for an account that is already gone.
@@ -143,11 +126,10 @@ impl AccountScope {
             published_epoch,
             published_account,
             epoch_log: Vec::new(),
-            is_renewing: false,
+            renewing_epoch: None,
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
-            wipe: EpochWipe::Settled,
-            refused_wipes: 0,
+            wipe: EpochWipePlan::default(),
             wallet_page: parts.wallet_page,
             wallet: None,
             egress: parts.egress,
@@ -282,30 +264,11 @@ impl AccountScope {
     /// Notes with the change to `epoch` what the wipe that followed it removed.
     fn epochs_wiped(&mut self, epoch: AccountEpoch, (report, left): (EpochWipeReport, bool), now: MonotonicInstant) {
         if left || !report.failures.is_empty() {
-            self.wipe_failed(now);
+            self.wipe.note_failed(now);
         }
         if let Some(change) = self.epoch_log.iter_mut().rfind(|change| change.epoch == epoch) {
             change.wiped.wiped.extend(report.wiped);
             change.wiped.failures.extend(report.failures);
-        }
-    }
-
-    /// Something of an ended epoch may still be there. One that is due again since is not put off.
-    fn wipe_failed(&mut self, now: MonotonicInstant) {
-        if self.wipe == EpochWipe::Settled {
-            self.wipe = EpochWipe::Failed(now);
-            self.refused_wipes += 1;
-        }
-    }
-
-    /// Whether the account lane is to be asked for the wipe now.
-    fn wipes_now(&self, now: impl FnOnce() -> MonotonicInstant) -> bool {
-        match self.wipe {
-            EpochWipe::Settled => false,
-            EpochWipe::Due => true,
-            EpochWipe::Failed(at) => WIPE_AGAIN_AFTER
-                .get(self.refused_wipes.saturating_sub(1))
-                .is_some_and(|pause| now().saturating_elapsed_since(at) >= pause * 1_000_000_000),
         }
     }
 }
@@ -351,7 +314,7 @@ impl HostCore {
             AccountEffect::Ended { window, ended } => {
                 self.start.account_restored();
                 if let Err(error) = self.account_ended(ended) {
-                    self.tell_asker(window, error);
+                    self.account.tell_asker(&mut self.windows, window, error);
                 }
                 self.restore_cloud();
                 self.look_up_registration();
@@ -424,7 +387,7 @@ impl HostCore {
             Ok(AccountDone::Restored { unreadable }) => {
                 account.unreadable = unreadable;
                 // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
-                self.account.wipe = EpochWipe::Due;
+                self.account.wipe.mark_due();
                 None
             }
             Ok(AccountDone::SignedIn { not_kept: failure }) => {
@@ -505,7 +468,7 @@ impl HostCore {
                 .as_ref()
                 .map(|sink| sink.account_epoch_changed(snapshot.epoch, owner))
                 .unwrap_or_default();
-            self.account.wipe = EpochWipe::Due;
+            self.account.wipe.mark_due();
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
@@ -548,7 +511,7 @@ impl HostCore {
                 waiting_cloud_runs: self.cloud_waiting(),
                 preview_effects,
             });
-            self.wallet_follows(snapshot.epoch, snapshot.auth_state);
+            self.wallet_follows(snapshot.epoch, snapshot.account.as_ref(), snapshot.auth_state);
         }
         self.wipe_ended_epochs();
         self.sync_provider_keys();
@@ -568,13 +531,9 @@ impl HostCore {
     /// refuses it is asked again by the next poll and at the end of the host, and so is a disk, after a while.
     pub(super) fn wipe_ended_epochs(&mut self) {
         let clock = Arc::clone(&self.kernel.clock);
-        if !self.account.wipes_now(|| clock.monotonic()) {
+        if !self.account.wipe.take_if_due(|| clock.monotonic()) {
             return;
         }
-        if self.account.wipe == EpochWipe::Due {
-            self.account.refused_wipes = 0;
-        }
-        self.account.wipe = EpochWipe::Settled;
         let left = self.account.service().filter(|service| service.sign_in_left().is_some()).cloned();
         let sink = self.account.web_surfaces.clone();
         if left.is_none() && sink.is_none() {
@@ -597,22 +556,20 @@ impl HostCore {
                 None
             })
         };
-        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe_failed(begun));
+        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe.note_failed(begun));
         if self.submit(wipe).is_err() {
-            self.account.wipe = EpochWipe::Due;
+            self.account.wipe.requeue();
         }
     }
 
     /// Tries what is still to be wiped once more and waits for it until `deadline`: no session of an
     /// ended epoch outlives the host. Returns whether something is left on the disk.
     pub(super) fn finish_epoch_wipe(&mut self, deadline: Instant) -> bool {
-        if matches!(self.account.wipe, EpochWipe::Failed(_)) {
-            self.account.wipe = EpochWipe::Due;
-        }
+        self.account.wipe.promote_failed_for_shutdown();
         self.wipe_ended_epochs();
         let ended = self.kernel.lanes.account.finish_until(deadline);
         self.absorb_jobs(ended);
-        self.account.wipe != EpochWipe::Settled
+        !self.account.wipe.is_settled()
     }
 
     /// The services the user added that have a key, each at the address it is for.

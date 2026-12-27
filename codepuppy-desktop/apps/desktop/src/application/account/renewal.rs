@@ -5,9 +5,9 @@
 use super::*;
 
 impl HostCore {
-    /// Renews the credentials if that is due, one renewal at a time.
+    /// Renews the credentials if that is due, one renewal per account epoch at a time.
     pub(in crate::application) fn follow_renewal(&mut self) {
-        if self.account.is_renewing || !self.start.account_known() {
+        if self.account.renewing_epoch == Some(self.account.published_epoch) || !self.start.account_known() {
             return;
         }
         let Some((service, gateway)) = self.account.connection() else { return };
@@ -16,12 +16,17 @@ impl HostCore {
             // What came of it is in the account domain, and so is when to try again.
             service.renew(gateway.as_ref(), epoch, held).ok();
             Box::new(move |own, _, effects| {
-                own.is_renewing = false;
+                own.renewing_epoch.take_if(|active| *active == epoch);
                 effects.look_again(AccountEffect::CredentialsUsed(Some(held)));
                 None
             })
         };
+        let lost = move |own: &mut Own<'_, AccountScope>, _: Standing, _: &mut Effects| {
+            own.renewing_epoch.take_if(|active| *active == epoch);
+        };
         let renewal = Job::on(LaneName::Renewal, renew).within(&[]).lost_untold().by_itself();
-        self.account.is_renewing = self.submit(renewal.if_lost(|own, _, _| own.is_renewing = false)).is_ok();
+        if self.submit(renewal.if_lost(lost)).is_ok() {
+            self.account.renewing_epoch = Some(epoch);
+        }
     }
 }

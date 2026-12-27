@@ -892,7 +892,8 @@ mod tests {
         let words = |notices: &[EgressNotice]| notices.iter().map(|notice| notice.word).collect::<Vec<_>>();
         let (open, api) = ([F1], dest("api.example.com", 443));
         for (is_allowed, word) in [(true, EgressWord::Allowed), (false, EgressWord::UserDenied)] {
-            for waits in [true, false] {
+            // One waits and gets its answer, one gives up as the answer comes, and nothing waits any more.
+            for (waits, stays) in [(true, true), (true, false), (false, false)] {
                 let mut state = EgressState::default();
                 state.register_proxy(F1).unwrap();
                 state.hear_on(0, F1.engine_generation);
@@ -916,8 +917,8 @@ mod tests {
                 let is_news = waits || is_allowed;
                 assert_eq!(words(&said), if is_news { vec![word] } else { Vec::new() }, "waits: {waits}");
                 if waits {
-                    let (_, said) = state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open).unwrap();
-                    assert_eq!(said, [], "it is no news as the connection ends");
+                    let (_, said) = state.poll_hold(&card, 0, F1, &api, second, &clock, stays, &open).unwrap();
+                    assert_eq!(said, [], "it is no news as the connection ends, and nothing is taken back");
                 }
                 assert_eq!(state.held(&open), []);
             }

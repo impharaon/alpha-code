@@ -77,8 +77,8 @@ export function createRunning(report: (op: "enter" | "leave", command: RunningCo
           if (!session || command.owner !== "unknown") continue
           const own = command.locations.find((location) => isSame(location, session.location))
           if (own) Object.assign(command, { locations: [own], owner: "known" })
-          // That Location closed since.
-          else over(command.shellID)
+          // Its Location closed since, or the session moved to one opened later before `session.moved` was heard.
+          else command.owner = "lost"
         }
     },
     /** Hears what happens for the Location of `context` until it is stopped. */

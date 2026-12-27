@@ -26,9 +26,6 @@ pub use pass::{ClearPass, PassEnd, PassFact, PassStep};
 pub const CLEAR_WITHIN: Duration = Duration::from_secs(20);
 /// Pause between two checks while draining host work.
 pub const CLEAR_RECHECK: Duration = Duration::from_millis(20);
-/// Grace period for terminals once a data clear closed them.
-pub const TERMINALS_WITHIN: Duration = Duration::from_secs(3);
-
 /// Shared authorization slot between the background wipe job and the host's receipt handler.
 pub type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
 
@@ -253,7 +250,7 @@ impl ClearLeftBehind {
 
 /// Abort reason for [`DataClearCoordinator`]: `WakesLeft` holds only when data, credentials,
 /// connectors and wallets all went.
-pub const fn clear_abort_reason(left: ClearLeftBehind) -> Result<(), ClearAbortReason> {
+const fn clear_abort_reason(left: ClearLeftBehind) -> Result<(), ClearAbortReason> {
     if left.is_empty() {
         Ok(())
     } else if !left.data && !left.credentials && !left.connectors && !left.wallet && left.wakes {
@@ -263,13 +260,8 @@ pub const fn clear_abort_reason(left: ClearLeftBehind) -> Result<(), ClearAbortR
     }
 }
 
-/// Converts a boolean removal flag to a [`ClearAbortReason`] result.
-pub const fn went(is_gone: bool) -> Result<(), ClearAbortReason> {
-    if is_gone { Ok(()) } else { Err(ClearAbortReason::WipeFailed) }
-}
-
 /// Takes the held [`WipeAuthorization`] out of `held` once.
-pub fn take_held(held: &HeldWipe) -> Option<WipeAuthorization> {
+fn take_held(held: &HeldWipe) -> Option<WipeAuthorization> {
     held.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
@@ -288,18 +280,14 @@ pub enum ClearFailure<Err> {
     Other(Err),
 }
 
-/// Ticket identifying one pressed clear attempt.
+/// Ticket identifying one clear attempt; no window pressed for one that was begun directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClearTicket {
-    pub window: WindowId,
+    pub window: Option<WindowId>,
     pub generation: ClearGeneration,
 }
 
 impl ClearTicket {
-    pub const fn window(self) -> WindowId {
-        self.window
-    }
-
     pub const fn lost<D, Err>(self, err: Option<Err>) -> ClearReceipt<D, Err> {
         ClearReceipt { ticket: self, ended: StepEnded::Lost(err) }
     }
@@ -317,6 +305,8 @@ pub struct QuiesceStep<R> {
 /// Background wipe step requested by [`DataClearState`].
 pub struct WipeStep<R> {
     pub ticket: ClearTicket,
+    /// Whether an engine is started to sign the connectors out.
+    pub signs_out: bool,
     pub level: ClearLevel,
     pub again: bool,
     pub until: Instant,
@@ -384,34 +374,69 @@ pub struct Around {
 /// Command emitted by [`DataClearState`] for the host to carry out.
 pub enum ClearEffect<R, D> {
     Quiesce(QuiesceStep<R>),
-    Leave { again: bool },
+    Leave {
+        again: bool,
+    },
     Return,
+    /// Off the frame.
     Wipe(WipeStep<R>),
-    WipeHere { leave: WipeAuthorization, running: Arc<R> },
-    Show { shown: Option<D>, running: Arc<R> },
-    DeliverOutcome { asked_window: WindowId },
+    /// Right now, before anything else happens; its receipt is settled like that of any other.
+    WipeHere(WipeStep<R>),
+    Show {
+        shown: Option<D>,
+        running: Arc<R>,
+    },
+    DeliverOutcome {
+        asked_window: Option<WindowId>,
+    },
 }
 
-struct ActiveClear<R> {
+struct ActiveClear<R, Err> {
     ticket: ClearTicket,
     level: ClearLevel,
     until: Instant,
     running: Arc<R>,
     held: HeldWipe,
+    /// A pass removed something already, or may have.
     is_emptied: bool,
+    /// Nothing else happens while a pass runs: it is done on the thread that draws.
+    is_here: bool,
     wiped_at: Option<u64>,
     stayed: ClearLeftBehind,
+    /// What is told in any case, because a step was lost.
+    lost: Option<ClearFailure<Err>>,
 }
 
-impl<R> ActiveClear<R> {
+impl<R, Err> ActiveClear<R, Err> {
+    fn begin(ticket: ClearTicket, level: ClearLevel, until: Instant, running: Arc<R>) -> Self {
+        Self {
+            ticket,
+            level,
+            until,
+            running,
+            held: HeldWipe::default(),
+            is_emptied: false,
+            is_here: false,
+            wiped_at: None,
+            stayed: ClearLeftBehind::default(),
+            lost: None,
+        }
+    }
+
     fn quiesce(&self, pause: Duration) -> QuiesceStep<R> {
-        let (running, until) = (Arc::clone(&self.running), self.until);
-        QuiesceStep { ticket: self.ticket, level: self.level, running, until, pause }
+        QuiesceStep {
+            ticket: self.ticket,
+            level: self.level,
+            running: Arc::clone(&self.running),
+            until: self.until,
+            pause,
+        }
     }
 
     fn wipe(&self, pause: Duration) -> WipeStep<R> {
         WipeStep {
             ticket: self.ticket,
+            signs_out: self.lost.is_none(),
             level: self.level,
             again: self.is_emptied,
             until: self.until,
@@ -420,6 +445,13 @@ impl<R> ActiveClear<R> {
             held: Arc::clone(&self.held),
         }
     }
+
+    /// The first pass, and what the windows do before it.
+    fn first_wipe<D>(&mut self, leave: WipeAuthorization) -> (Option<ClearEffect<R, D>>, WipeStep<R>) {
+        self.held = Arc::new(Mutex::new(Some(leave)));
+        let leaves = (self.level == ClearLevel::Data).then_some(ClearEffect::Leave { again: false });
+        (leaves, self.wipe(Duration::ZERO))
+    }
 }
 
 /// Single owner of a clear's lifecycle, scoped writer gate, deadline, stayed parts, and unshown
@@ -427,7 +459,7 @@ impl<R> ActiveClear<R> {
 pub struct DataClearState<R, D, Err> {
     coordinator: DataClearCoordinator,
     gate: Arc<ClearGate>,
-    active: Option<ActiveClear<R>>,
+    active: Option<ActiveClear<R, Err>>,
     direct_until: Option<Instant>,
     unshown: Option<ClearFailure<Err>>,
     _phantom: std::marker::PhantomData<D>,
@@ -476,10 +508,6 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         self.running_level().is_some()
     }
 
-    pub const fn direct_deadline(&self) -> Option<Instant> {
-        self.direct_until
-    }
-
     fn sync_gate_end(&mut self) {
         if !self.is_running() {
             self.direct_until = None;
@@ -518,38 +546,37 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         reported
     }
 
-    pub fn authorize_direct(
+    /// Goes on with the clear [`Self::begin_direct`] began, once every subsystem has reported: its one pass is
+    /// carried out where this is called and settled like that of a pressed clear.
+    pub fn wipe_direct(
         &mut self,
         generation: ClearGeneration,
-        now: MonotonicInstant,
-    ) -> Result<WipeAuthorization, ClearError> {
+        running: Arc<R>,
+        (now, at): (MonotonicInstant, Instant),
+        effects: &mut Vec<ClearEffect<R, D>>,
+    ) -> Result<(), ClearError> {
         self.coordinator.check_deadline(now);
         let authorized = self.coordinator.authorize_wipe(generation);
+        let until = self.direct_until.unwrap_or(at);
         self.sync_gate_end();
-        authorized
+        let leave = authorized?;
+        let ticket = ClearTicket { window: None, generation };
+        let mut active = ActiveClear::begin(ticket, leave.level(), until, running);
+        active.is_here = true;
+        let (leaves, step) = active.first_wipe(leave);
+        effects.extend(leaves);
+        effects.push(ClearEffect::WipeHere(step));
+        self.active = Some(active);
+        Ok(())
     }
 
-    pub fn stopped_direct(
-        &mut self,
-        leave: WipeAuthorization,
-        subsystem: ClearSubsystem,
-    ) -> Result<ClearPhase, ClearError> {
-        let phase = self.coordinator.stopped(leave, subsystem).cloned();
+    fn finish(&mut self, held: &HeldWipe, done: Result<(), ClearAbortReason>) -> bool {
+        let is_finished = take_held(held).is_some_and(|leave| self.coordinator.finish(leave, done).is_ok());
         self.sync_gate_end();
-        phase
+        is_finished
     }
 
-    pub fn finish(
-        &mut self,
-        leave: WipeAuthorization,
-        done: Result<(), ClearAbortReason>,
-    ) -> Result<ClearPhase, ClearError> {
-        let phase = self.coordinator.finish(leave, done).cloned();
-        self.sync_gate_end();
-        phase
-    }
-
-    pub fn phase_failure(&self) -> ClearFailure<Err> {
+    fn phase_failure(&self) -> ClearFailure<Err> {
         let reason = match self.phase() {
             ClearPhase::Aborted { reason, .. } => reason.clone(),
             _ => ClearAbortReason::Cancelled,
@@ -557,16 +584,13 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         ClearFailure::StoppedAt(reason)
     }
 
-    pub const fn has_unshown(&self) -> bool {
-        self.unshown.is_some()
-    }
-
     pub fn take_unshown(&mut self) -> Option<ClearFailure<Err>> {
         self.unshown.take()
     }
 
-    pub fn record_unshown(&mut self, failure: ClearFailure<Err>) {
+    fn tell(&mut self, ticket: ClearTicket, failure: ClearFailure<Err>, effects: &mut Vec<ClearEffect<R, D>>) {
         self.unshown = Some(failure);
+        effects.push(ClearEffect::DeliverOutcome { asked_window: ticket.window });
     }
 
     /// Starts the clear of `level` pressed in `window`. Closes scoped admission immediately.
@@ -581,16 +605,8 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         let generation = self.coordinator.begin(level, now, within)?;
         self.gate.begin_scope(level);
         self.unshown = None;
-        let active = self.active.insert(ActiveClear {
-            ticket: ClearTicket { window, generation },
-            level,
-            until: at + CLEAR_WITHIN,
-            running: Arc::new(running),
-            held: HeldWipe::default(),
-            is_emptied: false,
-            wiped_at: None,
-            stayed: ClearLeftBehind::default(),
-        });
+        let ticket = ClearTicket { window: Some(window), generation };
+        let active = self.active.insert(ActiveClear::begin(ticket, level, at + CLEAR_WITHIN, Arc::new(running)));
         Ok(ClearEffect::Quiesce(active.quiesce(Duration::ZERO)))
     }
 
@@ -607,44 +623,30 @@ impl<R, D, Err> DataClearState<R, D, Err> {
             StepEnded::Quiesced { unstopped } => self.quiesced(active, unstopped, around, effects),
             StepEnded::Kept { domains, .. } if active.is_emptied => {
                 active.stayed.data = true;
-                let left = active.stayed;
-                self.end(active, Err(ClearAbortReason::WipeFailed), Some(ClearFailure::Stayed(left)), domains, effects);
+                self.end(active, domains, effects);
             }
             StepEnded::Kept { subsystem, unstopped, .. } => {
                 if let Some(leave) = take_held(&active.held) {
                     self.coordinator.stopped(leave, subsystem).ok();
                 }
                 self.sync_gate_end();
-                let failure =
-                    if unstopped.is_empty() { self.phase_failure() } else { ClearFailure::NotStopped(unstopped) };
-                self.unshown = Some(failure);
-                effects.extend([ClearEffect::Return, ClearEffect::DeliverOutcome { asked_window: ticket.window }]);
+                effects.push(ClearEffect::Return);
+                self.tell(ticket, self.not_stopped(unstopped), effects);
             }
             StepEnded::Forgotten(forgotten) => {
-                let stays = forgotten.stays();
-                let failure = stays.map(ClearFailure::Stayed);
-                self.end(active, went(stays.is_none()), failure, Some(forgotten.shown), effects);
+                active.stayed = forgotten.stays().unwrap_or_default();
+                self.end(active, Some(forgotten.shown), effects);
             }
             StepEnded::Wiped { credentials_gone, emptied } => {
                 self.emptied(active, credentials_gone, emptied, around, effects);
             }
-            StepEnded::Lost(error) => {
-                match take_held(&active.held) {
-                    Some(leave) => effects.push(ClearEffect::WipeHere { leave, running: active.running }),
-                    None => {
-                        self.coordinator.report_failed(ticket.generation, ClearSubsystem::EngineSidecars).ok();
-                    }
-                }
-                self.sync_gate_end();
-                self.unshown = Some(error.map_or_else(|| self.phase_failure(), ClearFailure::Other));
-                effects.push(ClearEffect::DeliverOutcome { asked_window: ticket.window });
-            }
+            StepEnded::Lost(error) => self.lost(active, error, around.at, effects),
         }
     }
 
     fn quiesced(
         &mut self,
-        mut active: ActiveClear<R>,
+        mut active: ActiveClear<R, Err>,
         step_unstopped: BTreeSet<ClearWriterKind>,
         around: &Around,
         effects: &mut Vec<ClearEffect<R, D>>,
@@ -672,36 +674,55 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         }
         let Ok(leave) = self.coordinator.authorize_wipe(generation) else {
             self.sync_gate_end();
-            self.unshown =
-                Some(if unstopped.is_empty() { self.phase_failure() } else { ClearFailure::NotStopped(unstopped) });
-            effects.push(ClearEffect::DeliverOutcome { asked_window: active.ticket.window });
+            self.tell(active.ticket, self.not_stopped(unstopped), effects);
             return;
         };
         active.until = around.at + CLEAR_WITHIN;
+        let (leaves, step) = active.first_wipe(leave);
+        effects.extend(leaves);
+        effects.push(ClearEffect::Wipe(step));
+        self.active = Some(active);
+    }
+
+    fn not_stopped(&self, writers: BTreeSet<ClearWriterKind>) -> ClearFailure<Err> {
+        if writers.is_empty() { self.phase_failure() } else { ClearFailure::NotStopped(writers) }
+    }
+
+    /// Part of it may be gone when a pass was lost, so what is left goes at once; the loss is told in any case.
+    fn lost(
+        &mut self,
+        mut active: ActiveClear<R, Err>,
+        error: Option<Err>,
+        at: Instant,
+        effects: &mut Vec<ClearEffect<R, D>>,
+    ) {
+        let Some(leave) = take_held(&active.held) else {
+            self.coordinator.report_failed(active.ticket.generation, ClearSubsystem::EngineSidecars).ok();
+            self.sync_gate_end();
+            let failure = error.map_or_else(|| self.phase_failure(), ClearFailure::Other);
+            self.tell(active.ticket, failure, effects);
+            return;
+        };
+        active.lost = Some(error.map_or_else(|| self.phase_failure(), ClearFailure::Other));
         active.held = Arc::new(Mutex::new(Some(leave)));
-        if active.level == ClearLevel::Data {
-            effects.push(ClearEffect::Leave { again: false });
-        }
-        effects.push(ClearEffect::Wipe(active.wipe(Duration::ZERO)));
+        (active.is_emptied, active.is_here) = (true, true);
+        active.until = at;
+        effects.push(ClearEffect::WipeHere(active.wipe(Duration::ZERO)));
         self.active = Some(active);
     }
 
     fn emptied(
         &mut self,
-        mut active: ActiveClear<R>,
+        mut active: ActiveClear<R, Err>,
         credentials_gone: bool,
         emptied: EmptiedOutcome<D>,
         around: &Around,
         effects: &mut Vec<ClearEffect<R, D>>,
     ) {
         if emptied.foreign_root {
-            if let Some(leave) = take_held(&active.held) {
-                let _ = self.finish(leave, Err(ClearAbortReason::WipeFailed));
-            } else {
-                self.sync_gate_end();
-            }
-            self.unshown = Some(ClearFailure::ForeignRoot);
-            effects.extend([ClearEffect::Return, ClearEffect::DeliverOutcome { asked_window: active.ticket.window }]);
+            self.finish(&active.held, Err(ClearAbortReason::WipeFailed));
+            effects.push(ClearEffect::Return);
+            self.tell(active.ticket, ClearFailure::ForeignRoot, effects);
             return;
         }
         active.stayed = ClearLeftBehind {
@@ -712,34 +733,31 @@ impl<R, D, Err> DataClearState<R, D, Err> {
             wakes: !emptied.wakes_gone,
         };
 
-        let alone = around.host_unstopped.is_empty() && !around.terminals && active.wiped_at == Some(around.submitted);
+        let is_alone = active.is_here
+            || (around.host_unstopped.is_empty() && !around.terminals && active.wiped_at == Some(around.submitted));
         active.is_emptied = true;
-        if !alone && around.at < active.until {
+        if !is_alone && around.at < active.until {
             effects.push(ClearEffect::Leave { again: true });
             effects.push(ClearEffect::Wipe(active.wipe(CLEAR_RECHECK)));
             self.active = Some(active);
             return;
         }
-        active.stayed.data |= !alone;
-        let left = active.stayed;
-        let failure = (!left.is_empty()).then_some(ClearFailure::Stayed(left));
-        self.end(active, clear_abort_reason(left), failure, emptied.domains, effects);
+        active.stayed.data |= !is_alone;
+        // Between the lost pass and this one the windows went on.
+        effects.extend(active.lost.is_some().then_some(ClearEffect::Leave { again: true }));
+        self.end(active, emptied.domains, effects);
     }
 
-    fn end(
-        &mut self,
-        active: ActiveClear<R>,
-        done: Result<(), ClearAbortReason>,
-        failure: Option<ClearFailure<Err>>,
-        shown: Option<D>,
-        effects: &mut Vec<ClearEffect<R, D>>,
-    ) {
-        let finished_ok = done.is_ok() & take_held(&active.held).is_some_and(|leave| self.finish(leave, done).is_ok());
-        self.sync_gate_end();
-        effects.push(ClearEffect::Show { shown, running: active.running });
-        if !finished_ok {
-            self.unshown = Some(failure.unwrap_or_else(|| self.phase_failure()));
-            effects.push(ClearEffect::DeliverOutcome { asked_window: active.ticket.window });
+    fn end(&mut self, active: ActiveClear<R, Err>, shown: Option<D>, effects: &mut Vec<ClearEffect<R, D>>) {
+        let ActiveClear { ticket, running, held, stayed, lost, .. } = active;
+        let done = if lost.is_some() { Err(ClearAbortReason::WipeFailed) } else { clear_abort_reason(stayed) };
+        let is_done = done.is_ok();
+        let is_finished = self.finish(&held, done) && is_done;
+        effects.push(ClearEffect::Show { shown, running });
+        if !is_finished {
+            let stays = (!stayed.is_empty()).then_some(ClearFailure::Stayed(stayed));
+            let failure = lost.or(stays).unwrap_or_else(|| self.phase_failure());
+            self.tell(ticket, failure, effects);
         }
     }
 }

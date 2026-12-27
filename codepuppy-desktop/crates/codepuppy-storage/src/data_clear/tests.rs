@@ -74,7 +74,7 @@ impl Clearing {
     }
 
     fn take_told(&mut self, effects: &[Effect]) -> Option<Failure> {
-        assert!(matches!(effects.last(), Some(ClearEffect::DeliverOutcome { asked_window: PRESSED_IN })));
+        assert!(matches!(effects.last(), Some(ClearEffect::DeliverOutcome { asked_window: Some(PRESSED_IN) })));
         self.clear.take_unshown()
     }
 }
@@ -96,6 +96,19 @@ fn wiped(left: ClearLeftBehind) -> Ended {
             domains: Some(READ),
         },
     }
+}
+
+/// A pass that found another directory at the path of the data root.
+fn another_root() -> Ended {
+    let none = EmptiedOutcome {
+        foreign_root: true,
+        data_gone: false,
+        connectors_gone: false,
+        wallets_gone: false,
+        wakes_gone: false,
+        domains: None,
+    };
+    StepEnded::Wiped { credentials_gone: false, emptied: none }
 }
 
 fn wiped_all() -> Ended {
@@ -188,12 +201,23 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
 
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(LOST)));
-    assert_eq!(effects.len(), 2);
+    let effects = clearing.settle(ticket, StepEnded::Lost(Some(LOST)));
+    let [ClearEffect::WipeHere(step)] = &effects[..] else { panic!("part of it may be gone already") };
+    assert!(step.held.lock().unwrap().is_some(), "the leave is handed on");
+    clearing.around.submitted += 1;
+    let effects = clearing.settle(ticket, wiped_all());
+    let [ClearEffect::Leave { again: true }, ClearEffect::Show { shown: Some(_), .. }, _] = &effects[..] else {
+        panic!("there is no other pass")
+    };
     assert_eq!(clearing.take_told(&effects), Some(ClearFailure::Other(LOST)));
-    let ClearEffect::WipeHere { leave, .. } = effects.remove(0) else { panic!("part of it may be gone already") };
-    clearing.clear.finish(leave, Err(ClearAbortReason::WipeFailed)).unwrap();
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
+
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    clearing.settle(ticket, StepEnded::Lost(None));
+    let effects = clearing.settle(ticket, another_root());
+    assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::DeliverOutcome { .. }]));
+    assert_eq!(clearing.take_told(&effects), Some(ClearFailure::ForeignRoot));
     clearing.press();
 }
 
@@ -312,6 +336,36 @@ fn a_retry_wipe_that_cannot_begin_keeps_earlier_stayed_parts() {
     let effects = clearing.settle(ticket, kept(ClearWriterKind::Storage));
     let expected = ClearFailure::Stayed(ClearLeftBehind { data: true, ..wakes });
     assert_eq!(clearing.take_told(&effects), Some(expected), "earlier stayed wakes must not be lost");
+}
+
+/// A clear that is begun without a press ends like a pressed one: one pass, and what stays is named.
+#[test]
+fn a_clear_begun_directly_is_wiped_where_it_is_asked_for() {
+    let mut clearing = Clearing::new();
+    let (now, at) = (clearing.around.now, clearing.around.at);
+    let until = at + Duration::from_millis(150);
+    let generation = clearing.clear.begin_direct(ClearLevel::Data, now, 150, until).unwrap();
+    let mut effects = Vec::new();
+    let too_early = clearing.clear.wipe_direct(generation, Arc::default(), (now, at), &mut effects);
+    assert_eq!((too_early, effects.len()), (Err(ClearError::WrongPhase), 0));
+    for subsystem in ClearSubsystem::ALL {
+        clearing.clear.report_direct(generation, subsystem, true, now).unwrap();
+    }
+    clearing.clear.wipe_direct(generation, Arc::default(), (now, at), &mut effects).unwrap();
+    let [ClearEffect::Leave { again: false }, ClearEffect::WipeHere(step)] = &effects[..] else {
+        panic!("the windows leave first")
+    };
+    assert_eq!((step.until, step.level), (until, ClearLevel::Data));
+    let ticket = step.ticket;
+    clearing.around.host_unstopped.insert(ClearWriterKind::Storage);
+    let wallet = ClearLeftBehind { wallet: true, ..ClearLeftBehind::default() };
+    let effects = clearing.settle(ticket, wiped(wallet));
+    assert!(matches!(
+        &effects[..],
+        [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { asked_window: None }]
+    ));
+    assert_eq!(clearing.clear.take_unshown(), Some(ClearFailure::Stayed(wallet)));
+    assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
 #[test]

@@ -123,7 +123,7 @@ pub(super) fn run_quiesce(step: QuiesceStep<Running>) -> DesktopClearReceipt {
 }
 
 /// Forgets the credentials of `account`, and for a data clear also what its sign-in announced.
-pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> bool {
+fn forget_account(account: &AccountService, level: ClearLevel) -> bool {
     let is_gone = account.forget_all_credentials().persisted.is_ok();
     if level == ClearLevel::Data {
         account.forget_discovery();
@@ -134,7 +134,10 @@ pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> boo
 pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &WriteGate) -> DesktopClearReceipt {
     std::thread::sleep(step.pause);
     let is_data = step.level == ClearLevel::Data;
-    let (signed_out, until, alone, mut unstopped) = if is_data {
+    root.diagnostics.frame().note_blocking();
+    let (signed_out, until, alone, mut unstopped) = if !step.signs_out && !is_data {
+        (Some(false), step.until, writes.shut(step.until), BTreeSet::new())
+    } else if is_data {
         (None, step.until, writes.shut(step.until), BTreeSet::new())
     } else {
         sign_out_connectors(&step, root, writes)

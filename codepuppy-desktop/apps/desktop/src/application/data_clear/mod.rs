@@ -15,11 +15,9 @@ use std::path::PathBuf;
 
 use codepuppy_storage::data_clear::{
     Around, CLEAR_RECHECK, CLEAR_WITHIN, ClearEffect, ClearFailure, ClearReceipt, ClearTicket, ClearWriterKind,
-    DataClearState, EmptiedOutcome, ForgottenOutcome, QuiesceStep, StepEnded, TERMINALS_WITHIN, WipeStep,
-    clear_abort_reason, went,
+    DataClearState, EmptiedOutcome, ForgottenOutcome, QuiesceStep, StepEnded, WipeStep,
 };
 
-use super::sidecar_answers::ShutAnswers;
 use super::use_cases::WindowPart;
 use super::*;
 use crate::bindings::dialog::ClearQuestion;
@@ -38,7 +36,8 @@ pub(super) struct ClearScope {
     /// Not there as long as no engine ran on the data root: then there is no sign-in either.
     engine_database: PathBuf,
     clear: DesktopClearState,
-    answers_shut: Option<ShutAnswers>,
+    /// What a clear that was begun without a press ends once it is completed.
+    direct: Option<Arc<Running>>,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
     /// Keeps this host's [`codepuppy_storage::ClearGate`] bound to its data root for background writers.
@@ -83,7 +82,7 @@ impl ClearScope {
     pub(super) fn start(wiper: DataRootWiper, engine_database: PathBuf) -> Self {
         let clear = DesktopClearState::new();
         let gate_reg = crate::composition::local::register_clear_gate(wiper.root(), Arc::clone(clear.gate()));
-        Self { wiper, engine_database, clear, answers_shut: None, left: None, _gate_reg: gate_reg }
+        Self { wiper, engine_database, clear, direct: None, left: None, _gate_reg: gate_reg }
     }
 
     /// The folder a clear empties.
@@ -113,7 +112,7 @@ impl ClearScope {
 
     fn answer_again(&mut self) {
         if !self.clear.is_running() {
-            self.answers_shut = None;
+            self.direct = None;
         }
     }
 }

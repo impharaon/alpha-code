@@ -5,13 +5,10 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use codepuppy_storage::data_clear::ClearFailure;
-use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
-
-use super::steps::{ClearedDomains, ClearedRoot, Running, Shown, forget_account, run_quiesce, run_wipe};
+use super::steps::{ClearedDomains, ClearedRoot, Running, Shown, run_quiesce, run_wipe};
 use super::{
-    Around, CLEAR_WITHIN, ClearDone, ClearEffect, ClearScope, ClearTicket, ClearWriterKind, DesktopClearEffect,
-    DesktopClearReceipt, Left, TERMINALS_WITHIN, clear_abort_reason, went,
+    Around, ClearDone, ClearEffect, ClearScope, ClearTicket, ClearWriterKind, DesktopClearEffect, DesktopClearReceipt,
+    Left,
 };
 use crate::application::*;
 use crate::bindings::dialog::ClearQuestion;
@@ -76,9 +73,8 @@ impl HostCore {
         if ClearWriterKind::Download.applies_to(level) {
             self.runtimes.stop();
         }
-        let running = self.running(level);
-        let step =
-            self.data_clear.clear.press(window, level, running, (self.kernel.clock.monotonic(), Instant::now()))?;
+        let (running, now) = (self.running(level), (self.kernel.clock.monotonic(), Instant::now()));
+        let step = self.data_clear.clear.press(window, level, running, now)?;
         self.take_back_sends(|_| true);
         self.kernel.redraw();
         self.do_for_clear(vec![step]);
@@ -100,21 +96,26 @@ impl HostCore {
     }
 
     fn clear_step_ended(&mut self, receipt: DesktopClearReceipt) {
-        let around = Around {
-            host_unstopped: self.host_unstopped_writers(),
-            terminals: self.workspace.has_running_terminals(),
-            submitted: self.kernel.submitted,
-            now: self.kernel.clock.monotonic(),
-            at: Instant::now(),
-        };
-        let mut effects = Vec::new();
-        self.data_clear.clear.settle(receipt, &around, &mut effects);
-        self.kernel.redraw();
-        self.do_for_clear(effects);
+        self.settle_clear(receipt);
+        self.clear_may_be_over();
+    }
+
+    fn clear_may_be_over(&mut self) {
         if !self.data_clear.is_running() {
+            self.data_clear.direct = None;
             self.models_known();
             self.register_when_due();
         }
+    }
+
+    fn settle_clear(&mut self, receipt: DesktopClearReceipt) {
+        let host_unstopped = self.host_unstopped_writers();
+        let (now, at) = (self.kernel.clock.monotonic(), Instant::now());
+        let (terminals, submitted) = (self.workspace.has_running_terminals(), self.kernel.submitted);
+        let mut effects = Vec::new();
+        self.data_clear.clear.settle(receipt, &Around { host_unstopped, terminals, submitted, now, at }, &mut effects);
+        self.kernel.redraw();
+        self.do_for_clear(effects);
     }
 
     fn do_for_clear(&mut self, effects: Vec<DesktopClearEffect>) {
@@ -124,37 +125,22 @@ impl HostCore {
                 ClearEffect::Leave { again } => self.leave_data_root(again),
                 ClearEffect::Return => self.return_to_data_root(),
                 ClearEffect::Wipe(step) => {
-                    let mut alone = true;
-                    if step.level == ClearLevel::Data {
-                        self.release_terminals();
-                        alone = self.host_unstopped_writers().is_empty();
-                    }
+                    let is_alone = self.host_unstopped_writers().is_empty();
                     let (ticket, root, writes) = (step.ticket, self.cleared_root(), Arc::clone(&self.kernel.writes));
                     self.queue_clear(ticket, move || run_wipe(step, &root, &writes));
-                    self.data_clear.clear.wipe_queued(ticket, alone.then_some(self.kernel.submitted));
+                    self.data_clear.clear.wipe_queued(ticket, is_alone.then_some(self.kernel.submitted));
                 }
-                ClearEffect::WipeHere { leave, running } => {
-                    if running.end(leave.level(), Instant::now()).is_empty() {
-                        if let Some(account) = self.account.service() {
-                            forget_account(account, leave.level());
-                        }
-                        self.clear_here(leave, Err(ClearAbortReason::WipeFailed), &running.log_held).ok();
-                    } else {
-                        self.data_clear.clear.finish(leave, Err(ClearAbortReason::WipeFailed)).ok();
-                        let left = self.cleared_root().read();
-                        self.show_what_is_left(Some(left));
-                    }
-                    drop(running);
+                ClearEffect::WipeHere(step) => {
+                    let (root, writes) = (self.cleared_root(), Arc::clone(&self.kernel.writes));
+                    self.settle_clear(run_wipe(step, &root, &writes));
                 }
                 ClearEffect::Show { shown, running } => {
                     self.show_what_is_left(shown);
                     drop(running);
                 }
                 ClearEffect::DeliverOutcome { asked_window } => {
-                    let target = self
-                        .windows
-                        .contains_key(&asked_window)
-                        .then_some(asked_window)
+                    let target = asked_window
+                        .filter(|window| self.windows.contains_key(window))
                         .or_else(|| self.windows.on_page(Surface::Settings).into_iter().next());
                     if let Some(window) = target
                         && let Some(error) = self.data_clear.take_unshown_error()
@@ -174,7 +160,7 @@ impl HostCore {
                 None
             })
         };
-        let step = Job::on(LaneName::Engine, step).asked_in(ticket.window()).within(&[]).lost_untold();
+        let step = Job::on(LaneName::Engine, step).asked_in(ticket.window).within(&[]).lost_untold();
         let queued =
             self.submit(step.if_lost(move |_, _, effects| {
                 effects.settle(ClearDone::Step(ticket.lost(Some(HostError::Interrupted))))
@@ -198,44 +184,6 @@ impl HostCore {
         unstopped
     }
 
-    fn clear_here(
-        &mut self,
-        leave: WipeAuthorization,
-        is_done: Result<(), ClearAbortReason>,
-        log_held: &AtomicBool,
-    ) -> Result<ClearPhase, HostError> {
-        let writes = Arc::clone(&self.kernel.writes);
-        let (done, domains) = if leave.level() == ClearLevel::Credentials {
-            let root = self.cleared_root();
-            let forgotten = [root.forget_keys(&leave), root.forget_wallets()] == [true, true];
-            (is_done.and(went(forgotten)), Some(root.look()))
-        } else if let Some(_alone) = writes.shut(Instant::now()) {
-            self.leave_data_root(true);
-            self.reopen_extensions(self.extensions.source().unopened());
-            let emptied = self.cleared_root().empty(&leave, log_held);
-            if emptied.foreign_root {
-                self.return_to_data_root();
-                self.data_clear.clear.record_unshown(ClearFailure::ForeignRoot);
-                let phase = self.data_clear.clear.finish(leave, Err(ClearAbortReason::WipeFailed))?;
-                self.data_clear.answer_again();
-                return Ok(phase);
-            }
-            let left = ClearLeftBehind {
-                data: !emptied.data_gone,
-                credentials: is_done.is_err(),
-                connectors: !emptied.connectors_gone,
-                wallet: !emptied.wallets_gone,
-                wakes: !emptied.wakes_gone,
-            };
-            (clear_abort_reason(left), emptied.domains)
-        } else {
-            (Err(ClearAbortReason::WipeFailed), Some(self.cleared_root().read()))
-        };
-        let phase = self.data_clear.clear.finish(leave, done)?;
-        self.show_what_is_left(domains);
-        Ok(phase)
-    }
-
     fn show_what_is_left(&mut self, shown: Option<Shown>) {
         self.data_clear.left = None;
         self.workspace.unsaved_is_uncertain();
@@ -247,7 +195,6 @@ impl HostCore {
         }
         self.kernel.redraw();
         self.publish_account();
-        self.data_clear.answer_again();
     }
 
     fn leave_data_root(&mut self, again: bool) {
@@ -264,6 +211,7 @@ impl HostCore {
             let windows = self.windows.values_mut().map(WindowState::reset_for_data_clear);
             Some(Left { chats, windows: ids.into_iter().zip(windows).collect() })
         };
+        self.release_terminals();
         self.kernel.redraw();
     }
 
@@ -349,38 +297,31 @@ impl DesktopHost {
         let core = &mut *guard;
         let now = core.kernel.clock.monotonic();
         let generation = core.data_clear.clear.begin_direct(level, now, deadline_ms, until)?;
-        let shut = (level == ClearLevel::Data).then(|| core.cloud.answering().shut());
-        if level == ClearLevel::Data {
-            core.runtimes.stop();
-            let mut unstopped = BTreeSet::new();
-            if let Some(runtimes) = core.runtimes.handle()
-                && !runtimes.stop_and_wait(until.saturating_duration_since(Instant::now()))
-            {
-                unstopped.insert(ClearWriterKind::Download);
-            }
-            unstopped.extend(core.data_clear.clear.gate().wait_for_scope(ClearLevel::Data, until));
-            if !unstopped.is_empty() {
-                let now = core.kernel.clock.monotonic();
-                core.data_clear.clear.report_direct(generation, ClearSubsystem::BackgroundWriters, false, now)?;
-                core.kernel.redraw();
-                return Err(HostError::ClearNotStopped(unstopped));
-            }
+        let running = core.running(level);
+        // Whoever began it reports the engine.
+        let beside = ClearWriterKind::ended_by(level)
+            .filter(|kind| matches!(kind, ClearWriterKind::Download | ClearWriterKind::Shell));
+        let writing: BTreeSet<_> = beside.filter(|kind| !running.ends(*kind, until)).collect();
+        let held_up = if !writing.is_empty() {
+            Some((ClearSubsystem::BackgroundWriters, writing))
+        } else if !running.has_answered(until) {
+            Some((ClearSubsystem::EngineSidecars, BTreeSet::from([ClearWriterKind::Engine])))
+        } else {
+            None
+        };
+        let now = core.kernel.clock.monotonic();
+        core.kernel.redraw();
+        if let Some((subsystem, writing)) = held_up {
+            core.data_clear.clear.report_direct(generation, subsystem, false, now)?;
+            return Err(HostError::ClearNotStopped(writing));
         }
-        if !shut.as_ref().is_none_or(|shut| shut.drained(until)) {
-            let now = core.kernel.clock.monotonic();
-            core.data_clear.clear.report_direct(generation, ClearSubsystem::EngineSidecars, false, now)?;
-            core.kernel.redraw();
-            return Err(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Engine])));
-        }
-        core.data_clear.answers_shut = shut;
+        core.data_clear.direct = Some(Arc::new(running));
         core.finish_settings();
         core.stop_calls();
         core.finish_all();
         let now = core.kernel.clock.monotonic();
-        let reported =
-            core.data_clear.clear.report_direct(generation, ClearSubsystem::BackgroundWriters, true, now).map(|_| ());
+        let reported = core.data_clear.clear.report_direct(generation, ClearSubsystem::BackgroundWriters, true, now);
         core.data_clear.answer_again();
-        core.kernel.redraw();
         reported?;
         Ok(generation)
     }
@@ -403,48 +344,18 @@ impl DesktopHost {
     pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let direct_until = core.data_clear.clear.direct_deadline();
-        let now = core.kernel.clock.monotonic();
-        let authorized = core.data_clear.clear.authorize_direct(generation, now);
+        let running = core.data_clear.direct.clone().ok_or(ClearError::WrongPhase)?;
+        let (now, mut effects) = ((core.kernel.clock.monotonic(), Instant::now()), Vec::new());
+        let begun = core.data_clear.clear.wipe_direct(generation, running, now, &mut effects);
         core.data_clear.answer_again();
-        let authorization = authorized?;
-        if authorization.level() == ClearLevel::Data {
+        begun?;
+        if core.data_clear.running_level() == Some(ClearLevel::Data) {
             core.finish_settings();
             core.stop_calls();
             core.finish_all();
         }
-        let level = authorization.level();
-        let signed_out = match level {
-            ClearLevel::Credentials => {
-                core.cleared_root().sign_out_of_connectors(core.server.engine().map(AsRef::as_ref))
-            }
-            ClearLevel::Data => None,
-        };
-        let until = if signed_out.is_some() {
-            Instant::now() + CLEAR_WITHIN
-        } else if let Some(until) = direct_until {
-            until
-        } else {
-            Instant::now() + TERMINALS_WITHIN
-        };
-        let running = core.running(level);
-        if !running.end(level, until).is_empty() {
-            let phase = if signed_out.is_some() {
-                core.data_clear.clear.finish(authorization, Err(ClearAbortReason::WipeFailed))
-            } else {
-                core.data_clear.clear.stopped_direct(authorization, ClearSubsystem::EngineSidecars)
-            };
-            core.data_clear.answer_again();
-            core.kernel.redraw();
-            return Ok(phase?);
-        }
-        let credentials_gone = core.account.service().is_some_and(|account| forget_account(account, level));
-        if authorization.level() == ClearLevel::Data {
-            if let Some(shut) = &core.data_clear.answers_shut {
-                shut.data_root_emptied();
-            }
-            core.leave_data_root(false);
-        }
-        core.clear_here(authorization, went(credentials_gone && signed_out.unwrap_or(true)), &running.log_held)
+        core.do_for_clear(effects);
+        core.clear_may_be_over();
+        Ok(core.data_clear.clear.phase().clone())
     }
 }

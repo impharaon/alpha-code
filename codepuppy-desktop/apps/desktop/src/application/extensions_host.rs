@@ -1636,15 +1636,19 @@ impl ExtensionsHost {
         }
     }
 
-    /// Decides anew which packages may run, and hands out their credentials. Returns the connectors that are on.
-    fn decide_usable(&mut self) -> Vec<ConnectorTurn> {
+    /// Decides anew which packages may run, and hands that to everybody who goes by it: their credentials, the
+    /// services that are reached without a question, and the connectors that are on now and were not before, or the
+    /// other way round.
+    fn note_turned(&mut self) {
         let may_run = self.committed.packages.iter().filter(|package| self.standing(package).may_run());
         self.usable = may_run.map(|package| package.key.clone()).collect();
         self.keep_credentials();
         if let Some(launcher) = &self.services.launcher {
             launcher.serve(self.services_on());
         }
-        self.connectors_on().filter_map(|(package, connector)| turned_on(package, &connector)).collect()
+        let on = self.connectors_on().filter_map(|(package, connector)| turned_on(package, &connector)).collect();
+        self.turns.now_on(on);
+        self.end_what_is_out_of_use();
     }
 
     /// The packages that may run, as the engine sees them.
@@ -1710,13 +1714,6 @@ impl ExtensionsHost {
     pub(super) fn end_unreached(&self) -> impl FnOnce() + Send + use<> {
         let launcher = self.services.launcher.clone();
         move || launcher.iter().for_each(|launcher| launcher.end_unreached())
-    }
-
-    /// Notes which connectors are on now that were not before, and the other way round.
-    fn note_turned(&mut self) {
-        let on = self.decide_usable();
-        self.turns.now_on(on);
-        self.end_what_is_out_of_use();
     }
 
     /// The connectors that turned. They are on their way once [`Self::told_turned`] says so; those that never went are
@@ -1857,8 +1854,9 @@ impl ExtensionsHost {
             self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(disposition.restore_quarantines);
             self.publish(now).ok();
         }
-        let on = self.decide_usable();
-        self.turns.starts_with(on);
+        self.note_turned();
+        // What is on from the start is no change.
+        self.turns.told();
         if !disposition.tell_left_under_way.is_empty() {
             settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
             self.record(now);
@@ -2177,6 +2175,7 @@ impl ExtensionsHost {
         self.shelf = shelf.unwrap_or_default();
         self.services = services;
         self.runtime = runtime;
+        self.note_turned();
     }
 
     /// Offers what was published before, until a refresh has what is published now: what the app came with, and
@@ -2209,7 +2208,7 @@ impl ExtensionsHost {
         // Whoever was told of a skill counts on what changes about it after that.
         self.skills = std::mem::take(&mut previous.skills);
         self.credentials = Arc::clone(&previous.credentials);
-        self.keep_credentials();
+        self.note_turned();
         // An engine that started meanwhile goes by what held while it could not be read.
         if previous.committed.builtin.is_unread() && self.builtin() != previous.builtin() {
             self.loads.note();

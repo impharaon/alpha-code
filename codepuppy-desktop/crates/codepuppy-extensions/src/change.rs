@@ -218,11 +218,6 @@ pub struct Turns {
 }
 
 impl Turns {
-    /// `on` are the connectors that are on when nobody has to hear of it.
-    pub fn starts_with(&mut self, on: Vec<ConnectorTurn>) {
-        self.on = on;
-    }
-
     /// `on` are those that are on now. Of one that turned more than once only the last counts.
     pub fn now_on(&mut self, on: Vec<ConnectorTurn>) {
         let before = std::mem::replace(&mut self.on, on);
@@ -960,7 +955,8 @@ mod tests {
             is_on,
         };
         let mut turns = Turns::default();
-        turns.starts_with(vec![turn("notes", "1", true)]);
+        turns.now_on(vec![turn("notes", "1", true)]);
+        turns.told();
         assert!(turns.turned().is_empty() && !turns.again());
         turns.now_on(vec![turn("notes", "2", true), turn("docs", "1", true)]);
         assert_eq!(turns.turned(), [turn("notes", "2", true), turn("docs", "1", true)]);
@@ -987,7 +983,7 @@ mod tests {
             (vec![], vec![turn("1", false)]),
         ] {
             let mut turns = Turns::default();
-            turns.starts_with(vec![turn("1", true)]);
+            turns.now_on(vec![turn("1", true)]);
             turns.now_on(now);
             turns.told();
             turns.came_late(turn("1", true));

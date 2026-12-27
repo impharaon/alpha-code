@@ -2115,6 +2115,7 @@ mod tests {
     use codepuppy_extensions::key::counts_in;
     use codepuppy_extensions::project_extensions::{self, ProjectExtensions};
     use codepuppy_extensions::project_plugin::ProjectPlugin;
+    use codepuppy_extensions::reach::ConnectorService;
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -2524,6 +2525,8 @@ mod tests {
         turned: Mutex<Vec<(String, bool)>>,
         /// The connectors that were on when it was told last, each with the credentials it is given.
         on: Mutex<Vec<(String, Vec<String>)>>,
+        /// The services that are reached without a question, as it was told last.
+        serves: Mutex<Vec<String>>,
         /// What the engine that runs lists of a connector, by its name.
         lists: Mutex<BTreeMap<&'static str, Works>>,
         /// Those it is told to end go on running.
@@ -2641,6 +2644,10 @@ mod tests {
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
             counts_in(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
+        }
+
+        fn serve(&self, on: Vec<ConnectorService>) {
+            *self.serves.lock().unwrap() = on.into_iter().map(|service| service.url).collect();
         }
 
         fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
@@ -2862,17 +2869,37 @@ mod tests {
             activator: Option<Arc<dyn crate::composition::engine::EngineActivatorPort>>,
         ) -> Runtime<WindowShell> {
             let mut rt = self.start_alone_with_engine(project, foreign_env, activator);
+            rt.state.host().connect_customization(self.services()).unwrap();
+            settle(&mut rt);
+            rt
+        }
+
+        fn services(&self) -> CustomizationServices {
             let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Signatures)));
-            let services = CustomizationServices {
+            CustomizationServices {
                 http: Arc::<Web>::clone(&self.web),
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
                 preinstalled: None,
-            };
-            rt.state.host().connect_customization(services).unwrap();
-            settle(&mut rt);
-            rt
+            }
+        }
+
+        /// A start that opens its ledger only after the first frame, before anything of that.
+        fn staged(&self) -> DesktopHost {
+            let mut environment = HostEnvironment::system(|_| None);
+            environment.clock = Arc::<ManualClock>::clone(&self.clock);
+            environment.engine_generation = GENERATION;
+            environment.start = StartOrder::AfterFirstFrame;
+            let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
+            self.compose().desktop_host(config, environment)
+        }
+
+        /// A start as the application makes it: it is connected before it draws, and opens its ledger after that.
+        fn start_staged(&self) -> Runtime<WindowShell> {
+            let host = self.staged();
+            host.connect_customization(self.services()).unwrap();
+            goes_on(&host)
         }
 
         /// An engine runs from now on that has loaded what `rt` has installed.
@@ -2949,6 +2976,15 @@ mod tests {
             let content = PackageDefinition::read(definition).unwrap().content;
             self.compose().layout.path(LayoutKey::Packages).join(content.digest().to_hex())
         }
+    }
+
+    /// The first frame of a [staged start](Desk::staged), and all that comes after it.
+    fn goes_on(host: &DesktopHost) -> Runtime<WindowShell> {
+        let mut rt = host.open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        host.schedule_l2_restore();
+        settle(&mut rt);
+        rt
     }
 
     fn settle(rt: &mut Runtime<WindowShell>) {
@@ -4722,12 +4758,7 @@ mod tests {
         assert!(shown.is_some());
         drop(rt);
 
-        let mut environment = HostEnvironment::system(|_| None);
-        environment.clock = Arc::<ManualClock>::clone(&desk.clock);
-        environment.engine_generation = GENERATION;
-        environment.start = StartOrder::AfterFirstFrame;
-        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
-        let host = desk.compose().desktop_host(config, environment);
+        let host = desk.staged();
         let known = || host.package_state(&offer.key().id, &offer.key().scope);
         assert_eq!(known(), None, "the ledger is still closed");
 
@@ -4737,11 +4768,40 @@ mod tests {
         assert_eq!(items.len(), 1);
 
         // The start itself goes on as if nobody had asked.
-        let mut rt = host.open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
-        rt.frame(0.0);
-        host.schedule_l2_restore();
-        settle(&mut rt);
+        let _rt = goes_on(&host);
         assert_eq!(known(), shown);
+    }
+
+    /// The connector `docs` of a file of another tool: a service that waits for no sign-in.
+    fn docs_plugin() -> ConvertedPlugin {
+        let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example/mcp" } } });
+        convert("/home/me/docs.json", LocalFile::Servers(servers)).unwrap()
+    }
+
+    /// `SPEC-tool-network-egress` AC-02: which services are reached without a question follows what is on, whoever
+    /// changed that. A clear of all data leaves none, and a start has those the ledger says, whether it opens that
+    /// before or after it is connected.
+    #[test]
+    fn what_is_reached_without_a_question_is_what_is_on_after_a_clear_and_after_a_start() {
+        let desk = Desk::new("reached");
+        let serves = || desk.launcher.serves.lock().unwrap().clone();
+        let rt = desk.start();
+        install_for(&rt, LedgerScope::Global, docs_plugin());
+        let docs = vec![String::from("https://docs.example/mcp")];
+        assert_eq!(serves(), docs);
+        drop(rt);
+        let started = [Desk::start, Desk::start_staged].map(|start| {
+            desk.launcher.serves.lock().unwrap().clear();
+            drop(start(&desk));
+            serves()
+        });
+
+        let mut rt = desk.start();
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        assert_eq!(serves(), docs);
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
+        until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
+        assert_eq!((started, serves()), ([docs.clone(), docs], Vec::new()));
     }
 
     // ── what engines ask the user for ───────────────────────────────────────────────────────────

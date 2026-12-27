@@ -413,7 +413,7 @@ fn what_waits_keeps_its_tier_when_the_chat_is_made_shorter_after_a_crash() {
     run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some() && chat.is_idle());
     let (began, ended, waits) = (bench.project().join("began"), bench.project().join("ended"), run.pair());
     let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &ended);
-    let told = tools_of(&[&waits.calls("shell")]);
+    let told = tools_of(&[&waits.appends()]);
     let gone = cut_off(&mut run, &[long], Some(&told), &began);
     run.is_back(gone);
     run.wait("that it says so", |rt| node(rt, CUT_OFF).is_some() && node(rt, STOP).is_none());
@@ -422,9 +422,23 @@ fn what_waits_keeps_its_tier_when_the_chat_is_made_shorter_after_a_crash() {
     press(&mut run.rt, CONTEXT_BUTTON);
     press(&mut run.rt, COMPACT);
     let chat = Rc::clone(&run.chat);
-    run.wait("what waited", |_| waits.0.iter().all(|file| file.exists()) && chat.is_idle());
-    assert!(waiting(&run.rt).is_empty());
-    assert_eq!(lines_of(&ended), 0);
+    run.wait("what waited", |rt| waits.0.iter().all(|file| file.exists()) && chat.is_idle() && waiting(rt).is_empty());
+    assert_eq!(
+        (lines_of(&waits.0[0]), lines_of(&waits.0[1]), lines_of(&ended)),
+        (1, 1, 0),
+        "each queued append must execute exactly once"
+    );
+    let session = run.chat.session().unwrap();
+    let history = run.chat.engine().fetch_history_snapshot(&session).unwrap();
+    assert!(history.inbox.is_empty(), "engine inbox is not empty: {:?}", history.inbox);
+    assert!(waiting(&run.rt).is_empty(), "ui queue is not empty: {:?}", waiting(&run.rt));
+    let snapshot = run.chat.host.session_snapshot();
+    assert!(snapshot.outgoing.is_empty(), "outgoing queue is not empty: {:?}", snapshot.outgoing);
+    let waited_ids = user_message_ids(&history, &told);
+    assert_eq!(waited_ids.len(), 1, "queued message must be admitted once by id: {waited_ids:?}");
+    let timeline = snapshot.timeline(&session).expect("timeline for session");
+    assert!(timeline.message(&waited_ids[0]).is_some(), "timeline missing waited id {:?}", waited_ids[0]);
+    assert_eq!((bench.told(&told), bench.told("sleep 45")), (1, 1));
     run.quits();
 }
 

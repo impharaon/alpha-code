@@ -1274,7 +1274,10 @@ impl LazyEngine {
     /// took back.
     pub(crate) fn keeps_out_of_the_fence_of(&self, generation: EngineGeneration) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
-        engine.is_some_and(|engine| self.follows_for(generation, engine, Need::InTheFence) != Some(Next::Keep))
+        engine.is_some_and(|engine| {
+            let _ = self.follows_for(generation, engine, Need::InTheFence);
+            self.activator.is_behind(engine, Aspect::Folders)
+        })
     }
 
     /// The variable `name` as the engine of `generation` has it.

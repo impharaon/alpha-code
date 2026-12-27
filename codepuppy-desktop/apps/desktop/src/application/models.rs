@@ -1756,8 +1756,11 @@ mod tests {
     }
 
     struct StartRead {
+        account_epoch: AccountEpoch,
         document: Option<Vec<u8>>,
         keys: ByokKeyStatus,
+        service_keys: Vec<(ServiceAt, String)>,
+        stopped: bool,
     }
 
     impl Engine {
@@ -1784,6 +1787,28 @@ mod tests {
         fn starts(&self) -> usize {
             self.starts.load(Ordering::SeqCst)
         }
+
+        /// Own services `(id, base_url, models, api_key)` actually registered and keyed on the currently active engine.
+        fn registered_keyed_services(&self) -> Vec<(String, String, Vec<String>, String)> {
+            let reads = self.read.lock().unwrap();
+            let Some(last) = reads.last().filter(|r| !r.stopped) else { return Vec::new() };
+            let Some(bytes) = last.document.as_deref() else { return Vec::new() };
+            providers(bytes)
+                .into_iter()
+                .filter_map(|entry| {
+                    let id = entry["id"].as_str()?.to_owned();
+                    let url = entry["baseURL"].as_str()?.to_owned();
+                    let models: Vec<String> =
+                        entry["models"].as_array()?.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                    let key = last
+                        .service_keys
+                        .iter()
+                        .find(|(at, _)| at.provider.as_str() == id && at.address == url)
+                        .map(|(_, k)| k.clone())?;
+                    Some((id, url, models, key))
+                })
+                .collect()
+        }
     }
 
     impl EngineActivatorPort for Handle {
@@ -1796,10 +1821,22 @@ mod tests {
                 return Err(StartFailure::clean("engine-exited"));
             }
             let instance = EngineInstanceId(self.0.starts.fetch_add(1, Ordering::SeqCst) as u64 + 1);
-            let keys = self.0.account.lock().unwrap().byok_status();
-            self.0.read.lock().unwrap().push(StartRead { document: read(&self.0.document), keys });
+            let link = Arc::clone(&self.0.account.lock().unwrap());
+            let keys = link.byok_status();
+            let service_keys = link
+                .model_access(start.account_epoch)
+                .map(|a| a.service_keys.into_iter().map(|(at, k)| (at, k.expose_secret().clone())).collect())
+                .unwrap_or_default();
+            let doc = read(&self.0.document);
+            self.0.read.lock().unwrap().push(StartRead {
+                account_epoch: start.account_epoch,
+                document: doc.clone(),
+                keys,
+                service_keys,
+                stopped: false,
+            });
             let mut models = self.0.platform.clone();
-            for entry in read(&self.0.document).map_or_else(Vec::new, |bytes| providers(&bytes)) {
+            for entry in doc.map_or_else(Vec::new, |bytes| providers(&bytes)) {
                 let provider = entry["id"].as_str().unwrap();
                 let ids = entry["models"].as_array().unwrap().iter().map(|model| model.as_str().unwrap());
                 models.extend(ids.map(|model| reference(provider, model)));
@@ -1820,7 +1857,12 @@ mod tests {
             })
         }
 
-        fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+        fn deactivate_engine(&self, instance: EngineInstanceId, _: u32) -> StopReport {
+            let mut reads = self.0.read.lock().unwrap();
+            if let Some(read) = instance.0.checked_sub(1).and_then(|at| reads.get_mut(at as usize)) {
+                read.stopped = true;
+            }
+            drop(reads);
             self.0.stops.fetch_add(1, Ordering::SeqCst);
             StopReport::Released
         }
@@ -1829,7 +1871,8 @@ mod tests {
 
         fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
             let started = self.0.read.lock().unwrap();
-            let Some(StartRead { document, keys }) = instance.0.checked_sub(1).and_then(|at| started.get(at as usize))
+            let Some(StartRead { document, keys, .. }) =
+                instance.0.checked_sub(1).and_then(|at| started.get(at as usize))
             else {
                 return false;
             };
@@ -1838,7 +1881,13 @@ mod tests {
                     let now = self.0.account.lock().unwrap().byok_status();
                     (&keys.marks, &keys.services) != (&now.marks, &now.services)
                 }
-                Aspect::Files => *document != read(&self.0.document),
+                Aspect::Files => {
+                    let on_disk = match codepuppy_storage::read_raw(&self.0.document) {
+                        Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
+                        _ => None,
+                    };
+                    *document != on_disk
+                }
                 Aspect::Folders | Aspect::Packages | Aspect::Projects => false,
             }
         }
@@ -1934,7 +1983,14 @@ mod tests {
         }
 
         fn push_credentials(&self, _: std::time::Duration) -> codepuppy_engine::managed::RevisionDelivery {
+            let link = Arc::clone(&self.0.account.lock().unwrap());
             self.0.handed.lock().unwrap().push(self.0.keyed());
+            if let Some(last) = self.0.read.lock().unwrap().last_mut()
+                && let Some(access) = link.model_access(last.account_epoch)
+            {
+                last.service_keys =
+                    access.service_keys.into_iter().map(|(at, k)| (at, k.expose_secret().clone())).collect();
+            }
             codepuppy_engine::managed::RevisionDelivery::Applied
         }
     }
@@ -2990,7 +3046,7 @@ mod tests {
         {
             let mut core = host.core.borrow_mut();
             let cat = core.models.stored_catalog_ticket();
-                                    let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
+            let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
             core.queue(job).unwrap();
         }
         host.apply_platform_catalog_bytes(&catalog_bytes(&["qwen4-max"])).unwrap();
@@ -3201,7 +3257,7 @@ mod tests {
         {
             let mut core = host.core.borrow_mut();
             let cat = core.models.stored_catalog_ticket();
-                                    let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
+            let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
             core.queue(job).unwrap();
         }
         host.core.borrow_mut().account.set_epoch(epoch2);
@@ -3275,21 +3331,50 @@ mod tests {
             composition.desktop_host(config(root, facts, CatalogFacts::default()), environment(root, engine, order))
         }
 
-        fn engine_keys(host: &DesktopHost) -> Vec<(String, String, String)> {
-            let service = host.account_service().unwrap();
-            let epoch = service.snapshot().epoch;
-            let access = service.model_access(epoch, &Default::default(), &Default::default()).unwrap();
-            access
-                .service_keys
+        fn settle_all(host: &DesktopHost) {
+            for _ in 0..4 {
+                host.flush_background();
+                host.poll_background();
+            }
+        }
+
+        /// Reads raw endpoint & credential files directly off disk BEFORE any host restart or cleanup runs.
+        fn raw_disk_state(
+            root: &Root,
+            sealer: &Arc<LockableSealer>,
+        ) -> (Vec<(String, String, Vec<String>)>, Vec<(String, String, String)>, bool) {
+            let raw_entries = match codepuppy_storage::read_raw(&root.document_path()) {
+                Ok(RawReadOutcome::Bytes(bytes)) => providers(&bytes),
+                _ => Vec::new(),
+            };
+            let endpoints = raw_entries
                 .into_iter()
-                .map(|(at, key)| (at.provider.as_str().to_owned(), at.address, key.expose_secret().clone()))
-                .collect()
+                .map(|entry| {
+                    let id = entry["id"].as_str().unwrap().to_owned();
+                    let url = entry["baseURL"].as_str().unwrap().to_owned();
+                    let models =
+                        entry["models"].as_array().unwrap().iter().map(|m| m.as_str().unwrap().to_owned()).collect();
+                    (id, url, models)
+                })
+                .collect();
+            let layout = codepuppy_storage::resolve_data_layout(&root.layout()).unwrap();
+            let store = codepuppy_storage::CredentialFileStore::new(
+                &layout,
+                Arc::new(PlatformWriteHardening),
+                Arc::clone(sealer) as Arc<dyn codepuppy_storage::CredentialSealer>,
+            );
+            let table = store.read_keys().unwrap();
+            let has_staged = table.has_staged();
+            let active_keys = table
+                .services()
+                .map(|(at, k)| (at.provider.as_str().to_owned(), at.address.clone(), k.expose_secret().clone()))
+                .collect();
+            (endpoints, active_keys, has_staged)
         }
 
         #[inline(never)]
-        fn disk_keys(root: &Root, sealer: &Arc<LockableSealer>) -> Vec<(String, String)> {
+        fn disk_keys_after_restart(root: &Root, sealer: &Arc<LockableSealer>) -> Vec<(String, String, String)> {
             let engine = Engine::over(root, &[]);
-            engine.is_away.store(true, Ordering::SeqCst);
             let probe = start_with_sealer(
                 root,
                 &engine,
@@ -3297,17 +3382,11 @@ mod tests {
                 account(false, false, true),
                 StartOrder::BeforeFirstFrame,
             );
-            probe.flush_background();
-            let out = probe
-                .account_service()
-                .unwrap()
-                .byok_status()
-                .services
-                .keys()
-                .map(|at| (at.provider.as_str().to_owned(), at.address.clone()))
-                .collect();
+            settle_all(&probe);
             drop(probe);
-            out
+            let (_, active_keys, has_staged) = raw_disk_state(root, sealer);
+            assert!(!has_staged, "restart must leave no staged credential residue");
+            active_keys
         }
 
         fn window_form(host: &DesktopHost, window: WindowId) -> Option<CustomProviderForm> {
@@ -3317,12 +3396,47 @@ mod tests {
         fn hold_quiet(host: &DesktopHost, lane: LaneName) -> std::sync::mpsc::Sender<()> {
             let (release, held) = std::sync::mpsc::channel();
             let job = models_job(lane, move || {
-                held.recv().ok();
+                held.recv_timeout(Duration::from_secs(10)).ok();
                 nothing::<ModelsScope>()
             })
             .within(&[]);
             host.core.borrow_mut().queue(job).unwrap();
             release
+        }
+
+        /// Interleaves background answers by holding `Account` or `Host` while concurrent reads/refreshes are queued.
+        fn hold_interleaved_answers(
+            host: &DesktopHost,
+            order: AnswerOrder,
+        ) -> Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)> {
+            match order {
+                AnswerOrder::Direct => None,
+                AnswerOrder::Interleaved => {
+                    host.core.borrow_mut().look_at_endpoints();
+                    host.core.borrow_mut().ask_for_lists();
+                    let hold_account = hold_quiet(host, LaneName::Account);
+                    let hold_host = hold_quiet(host, LaneName::Host);
+                    Some((hold_account, hold_host))
+                }
+            }
+        }
+
+        fn release_interleaved_answers(
+            host: &DesktopHost,
+            held: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)>,
+        ) {
+            if let Some((hold_account, hold_host)) = held {
+                // Release Account first while Host stays held, polling intermediate receipts before releasing Host.
+                drop(hold_account);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                host.poll_background();
+                drop(hold_host);
+            }
+            settle_all(host);
         }
 
         const OLD_URL: &str = "https://lab.example.com/v1";
@@ -3344,23 +3458,16 @@ mod tests {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 for order in [AnswerOrder::Direct, AnswerOrder::Interleaved] {
-                    let start_order = match order {
-                        AnswerOrder::Direct => StartOrder::BeforeFirstFrame,
-                        AnswerOrder::Interleaved => StartOrder::AfterFirstFrame,
-                    };
                     for scenario in scenarios {
                         let root = Root::new();
                         let engine = Engine::over(&root, &["glm-5.3", "qwen4-max"]);
-                        if matches!(scenario, Scenario::SecondWindowEditsSameService) {
-                            engine.is_away.store(true, Ordering::SeqCst);
-                        }
                         let sealer = Arc::new(LockableSealer { locked: AtomicBool::new(false) });
                         let host = start_with_sealer(
                             &root,
                             &engine,
                             Arc::clone(&sealer),
                             account(true, true, true),
-                            start_order,
+                            StartOrder::BeforeFirstFrame,
                         );
                         let lab = ProviderId::new("my-lab").unwrap();
 
@@ -3370,6 +3477,7 @@ mod tests {
                         p1.press("models/custom-add");
                         p1.fill_in();
                         p1.press("models/custom-save");
+                        settle_all(&host);
 
                         let w2_shell = host.open_window(Surface::Models);
                         let w2 = w2_shell.window();
@@ -3381,6 +3489,7 @@ mod tests {
                         let w3 = w3_shell.window();
                         let mut rt3 = w3_shell.headless((960.0, 4000.0), Env::new(false, 2.0));
 
+                        settle_all(&host);
                         p1.settle();
                         rt2.invalidate();
                         rt2.frame(0.0);
@@ -3407,15 +3516,10 @@ mod tests {
                                     CustomProviderField::ApiKey,
                                     NEW_KEY.to_owned(),
                                 );
-                                let held = matches!(order, AnswerOrder::Interleaved).then(|| {
-                                    host.core.borrow_mut().look_at_endpoints();
-                                    host.core.borrow_mut().hold_lane(LaneName::Host)
-                                });
+                                let held = hold_interleaved_answers(&host, order);
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
-                                drop(held);
-                                host.flush_background();
-                                host.poll_background();
+                                release_interleaved_answers(&host, held);
 
                                 assert!(host.is_stale(w2), "{order:?} {scenario:?}");
                                 rt2.invalidate();
@@ -3427,18 +3531,31 @@ mod tests {
                                     ProvidersAction::Switch { id: lab.clone(), is_on: false },
                                 )
                                 .unwrap();
-                                host.flush_background();
-                                host.poll_background();
+                                settle_all(&host);
                                 assert!(host.is_stale(w2) && !host.is_stale(w3), "{order:?} {scenario:?}");
                                 assert_eq!(
-                                    engine_keys(&host),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned(), NEW_KEY.to_owned())],
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        NEW_URL.to_owned(),
+                                        vec![String::from("lab-large")],
+                                        NEW_KEY.to_owned(),
+                                    )],
                                     "engine {order:?} {scenario:?}"
                                 );
+                                let (raw_eps, raw_keys, has_staged) = raw_disk_state(&root, &sealer);
                                 assert_eq!(
-                                    root.stored()[0]["baseURL"],
-                                    serde_json::json!(NEW_URL),
-                                    "disk {order:?} {scenario:?}"
+                                    (raw_eps, raw_keys.clone(), has_staged),
+                                    (
+                                        vec![(
+                                            String::from("my-lab"),
+                                            NEW_URL.to_owned(),
+                                            vec![String::from("lab-large")],
+                                        )],
+                                        vec![(String::from("my-lab"), NEW_URL.to_owned(), NEW_KEY.to_owned())],
+                                        false,
+                                    ),
+                                    "raw disk before restart {order:?} {scenario:?}"
                                 );
                                 assert_eq!(window_form(&host, p1.window), None, "form1 {order:?} {scenario:?}");
                                 let f2 = window_form(&host, w2).unwrap();
@@ -3449,9 +3566,9 @@ mod tests {
                                 );
                                 drop((p1, rt2, rt3, host));
                                 assert_eq!(
-                                    disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned())],
-                                    "cold disk keys {order:?} {scenario:?}"
+                                    disk_keys_after_restart(&root, &sealer),
+                                    raw_keys,
+                                    "disk after restart {order:?} {scenario:?}"
                                 );
                             }
                             Scenario::StoreFailed => {
@@ -3469,17 +3586,19 @@ mod tests {
                                 );
                                 host.core.borrow().models.endpoint_store().set_aside().unwrap();
                                 write(&root.document_path().join("in-the-way"), b"");
-                                let held = matches!(order, AnswerOrder::Interleaved)
-                                    .then(|| hold_quiet(&host, LaneName::Host));
+                                let held = hold_interleaved_answers(&host, order);
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
-                                drop(held);
-                                host.flush_background();
-                                host.poll_background();
+                                release_interleaved_answers(&host, held);
 
                                 assert_eq!(
-                                    engine_keys(&host),
-                                    vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        OLD_URL.to_owned(),
+                                        vec![String::from("lab-large")],
+                                        API_KEY.to_owned(),
+                                    )],
                                     "engine rolled back {order:?} {scenario:?}"
                                 );
                                 assert_eq!(
@@ -3493,11 +3612,14 @@ mod tests {
                                     "form1 {order:?} {scenario:?}"
                                 );
                                 assert_eq!(window_form(&host, w2).unwrap().base_url, OLD_URL);
-                                drop((p1, rt2, rt3, host));
+                                let (_, raw_keys, has_staged) = raw_disk_state(&root, &sealer);
                                 assert_eq!(
-                                    disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), OLD_URL.to_owned())]
+                                    (raw_keys.clone(), has_staged),
+                                    (vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())], false),
+                                    "raw disk before restart {order:?} {scenario:?}"
                                 );
+                                drop((p1, rt2, rt3, host));
+                                assert_eq!(disk_keys_after_restart(&root, &sealer), raw_keys);
                             }
                             Scenario::KeyStoreLocked => {
                                 host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();
@@ -3507,52 +3629,81 @@ mod tests {
                                     CustomProviderField::BaseUrl,
                                     NEW_URL.to_owned(),
                                 );
-                                if matches!(order, AnswerOrder::Direct) {
+                                // First attempt with blank key (moving existing key), second with typed NEW_KEY — both while locked.
+                                for typed_key in ["", NEW_KEY] {
                                     host.core.borrow_mut().type_in_form(
                                         p1.window,
                                         CustomProviderField::ApiKey,
-                                        NEW_KEY.to_owned(),
+                                        typed_key.to_owned(),
+                                    );
+                                    sealer.locked.store(true, Ordering::SeqCst);
+                                    let held = hold_interleaved_answers(&host, order);
+                                    let seen = p1.form().unwrap().seen;
+                                    host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
+                                    release_interleaved_answers(&host, held);
+                                    sealer.locked.store(false, Ordering::SeqCst);
+
+                                    let f1 = window_form(&host, p1.window).unwrap();
+                                    assert_eq!(
+                                        (f1.base_url.as_str(), f1.problem),
+                                        (NEW_URL, Some(FormProblem::NotSaved(Message::AppKeychainUnavailable))),
+                                        "form1 {order:?} {scenario:?} key={typed_key}"
                                     );
                                 }
-                                // Note: in Interleaved, blank ApiKey moves the existing stored key and must ALSO fail atomically when locked!
-                                sealer.locked.store(true, Ordering::SeqCst);
-                                let seen = p1.form().unwrap().seen;
-                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
-                                host.flush_background();
-                                host.poll_background();
-                                sealer.locked.store(false, Ordering::SeqCst);
 
                                 assert_eq!(
-                                    engine_keys(&host),
-                                    vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        OLD_URL.to_owned(),
+                                        vec![String::from("lab-large")],
+                                        API_KEY.to_owned(),
+                                    )],
                                     "engine {order:?} {scenario:?}"
                                 );
-                                assert_eq!(root.stored()[0]["baseURL"], serde_json::json!(OLD_URL));
-                                let f1 = window_form(&host, p1.window).unwrap();
+                                let (raw_eps, raw_keys, has_staged) = raw_disk_state(&root, &sealer);
                                 assert_eq!(
-                                    (f1.base_url.as_str(), f1.problem),
-                                    (NEW_URL, Some(FormProblem::NotSaved(Message::AppKeychainUnavailable))),
-                                    "form1 {order:?} {scenario:?}"
+                                    (raw_eps, raw_keys.clone(), has_staged),
+                                    (
+                                        vec![(
+                                            String::from("my-lab"),
+                                            OLD_URL.to_owned(),
+                                            vec![String::from("lab-large")],
+                                        )],
+                                        vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                        false,
+                                    ),
+                                    "raw disk before restart {order:?} {scenario:?}"
                                 );
                                 assert_eq!(window_form(&host, w2).unwrap().base_url, OLD_URL);
                                 drop((p1, rt2, rt3, host));
-                                assert_eq!(
-                                    disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), OLD_URL.to_owned())]
-                                );
+                                assert_eq!(disk_keys_after_restart(&root, &sealer), raw_keys);
                             }
                             Scenario::CrashBetween => {
                                 host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+                                // Test both URL+key move and same-URL models+key rotation crashing mid-flight.
+                                let target_url = match order {
+                                    AnswerOrder::Direct => NEW_URL,
+                                    AnswerOrder::Interleaved => OLD_URL,
+                                };
                                 host.core.borrow_mut().type_in_form(
                                     p1.window,
                                     CustomProviderField::BaseUrl,
-                                    NEW_URL.to_owned(),
+                                    target_url.to_owned(),
+                                );
+                                host.core.borrow_mut().type_in_form(
+                                    p1.window,
+                                    CustomProviderField::Model,
+                                    String::from("lab-v2"),
                                 );
                                 host.core.borrow_mut().type_in_form(
                                     p1.window,
                                     CustomProviderField::ApiKey,
                                     NEW_KEY.to_owned(),
                                 );
+                                if matches!(order, AnswerOrder::Interleaved) {
+                                    host.core.borrow_mut().look_at_endpoints();
+                                }
                                 let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
@@ -3563,34 +3714,78 @@ mod tests {
                                     std::thread::sleep(Duration::from_millis(5));
                                 }
                                 std::thread::sleep(Duration::from_millis(20));
-                                assert_eq!(host.account_service().unwrap().byok_status().services.len(), 1);
+
+                                // Inspect engine AND raw disk BEFORE restart cleans up!
+                                assert_eq!(
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        OLD_URL.to_owned(),
+                                        vec![String::from("lab-large")],
+                                        API_KEY.to_owned(),
+                                    )],
+                                    "engine before crash {order:?}"
+                                );
+                                let (pre_eps, pre_keys, pre_staged) = raw_disk_state(&root, &sealer);
+                                assert_eq!(
+                                    (pre_eps, pre_keys, pre_staged),
+                                    (
+                                        vec![(
+                                            String::from("my-lab"),
+                                            OLD_URL.to_owned(),
+                                            vec![String::from("lab-large")],
+                                        )],
+                                        vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                        true,
+                                    ),
+                                    "raw disk BEFORE restart {order:?}"
+                                );
+
                                 drop((p1, rt2, rt3, host));
                                 drop(hold_host);
 
+                                let engine2 = Engine::over(&root, &["glm-5.3", "qwen4-max"]);
                                 let restarted = start_with_sealer(
                                     &root,
-                                    &engine,
+                                    &engine2,
                                     Arc::clone(&sealer),
                                     account(true, true, true),
-                                    start_order,
+                                    StartOrder::BeforeFirstFrame,
                                 );
                                 let mut pr = Page::open(&restarted);
+                                pr.press("models/picker");
+                                settle_all(&restarted);
                                 restarted.core.borrow_mut().show_providers(pr.window);
                                 pr.settle();
                                 restarted.providers_action(pr.window, ProvidersAction::Edit(lab)).unwrap();
 
                                 assert_eq!(
-                                    engine_keys(&restarted),
-                                    vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                    engine2.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        OLD_URL.to_owned(),
+                                        vec![String::from("lab-large")],
+                                        API_KEY.to_owned(),
+                                    )],
                                     "engine after crash {order:?}"
                                 );
-                                assert_eq!(root.stored()[0]["baseURL"], serde_json::json!(OLD_URL));
                                 assert_eq!(window_form(&restarted, pr.window).unwrap().base_url, OLD_URL);
-                                drop((pr, restarted));
+                                let (post_eps, post_keys, post_staged) = raw_disk_state(&root, &sealer);
                                 assert_eq!(
-                                    disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), OLD_URL.to_owned())]
+                                    (post_eps, post_keys.clone(), post_staged),
+                                    (
+                                        vec![(
+                                            String::from("my-lab"),
+                                            OLD_URL.to_owned(),
+                                            vec![String::from("lab-large")],
+                                        )],
+                                        vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                        false,
+                                    ),
+                                    "raw disk AFTER restart {order:?}"
                                 );
+                                drop((pr, restarted));
+                                assert_eq!(disk_keys_after_restart(&root, &sealer), post_keys);
                             }
                             Scenario::SecondWindowEditsSameService => {
                                 host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
@@ -3624,18 +3819,46 @@ mod tests {
                                     CustomProviderField::ApiKey,
                                     NEW_KEY.to_owned(),
                                 );
-                                let held = matches!(order, AnswerOrder::Interleaved)
-                                    .then(|| hold_quiet(&host, LaneName::Host));
-                                host.providers_action(w2, ProvidersAction::Save(FormSeen::default())).unwrap();
-                                drop(held);
-                                host.flush_background();
+                                let hold_engine = hold_quiet(&host, LaneName::Engine);
+                                let held = hold_interleaved_answers(&host, order);
+                                let seen2 = window_form(&host, w2).unwrap().seen;
+                                host.providers_action(w2, ProvidersAction::Save(seen2)).unwrap();
+                                if let Some((hold_account, hold_host)) = held {
+                                    drop(hold_account);
+                                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                    while host.core.borrow().kernel.lanes.account.pending() > 0
+                                        && std::time::Instant::now() < deadline
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                    host.poll_background();
+                                    drop(hold_host);
+                                }
+                                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                while {
+                                    let core = host.core.borrow();
+                                    core.kernel.lanes.account.pending() > 0 || core.kernel.lanes.host.pending() > 0
+                                } && std::time::Instant::now() < deadline
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                    host.poll_background();
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
                                 host.poll_background();
 
                                 assert!(host.is_stale(p1.window), "viewer p1 must redraw {order:?}");
                                 assert!(!host.is_stale(w3), "Settings window must not redraw {order:?}");
+                                drop(hold_engine);
+                                settle_all(&host);
                                 assert_eq!(
-                                    engine_keys(&host),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned(), NEW_KEY.to_owned())],
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        NEW_URL.to_owned(),
+                                        vec![String::from("lab-large"), String::from("lab-small")],
+                                        NEW_KEY.to_owned(),
+                                    )],
                                     "engine {order:?}"
                                 );
                                 assert_eq!(root.stored()[0]["name"], serde_json::json!("二窗实验室"));
@@ -3653,7 +3876,8 @@ mod tests {
                                     ("我的实验室二号", NEW_URL, "lab-large, lab-small", Checked::On, true),
                                     "form1 {order:?}"
                                 );
-                                // Blank key after seeing NEW_URL keeps NEW_KEY and moves it to a third address.
+                                // Blank key after seeing NEW_URL: first press surfaces the 3-way Name clash and rolls back staged key,
+                                // second press confirms the clash and atomically moves NEW_KEY to a third address.
                                 host.core.borrow_mut().type_in_form(
                                     p1.window,
                                     CustomProviderField::BaseUrl,
@@ -3661,22 +3885,53 @@ mod tests {
                                 );
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
-                                host.flush_background();
-                                host.poll_background();
+                                settle_all(&host);
                                 assert_eq!(
-                                    engine_keys(&host),
+                                    window_form(&host, p1.window).and_then(|f| f.problem),
+                                    Some(FormProblem::Changed(vec![feature_models::StoredPart::Name(String::from(
+                                        "二窗实验室"
+                                    ))])),
+                                    "clash surfaced {order:?}"
+                                );
+                                assert_eq!(
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        NEW_URL.to_owned(),
+                                        vec![String::from("lab-large"), String::from("lab-small")],
+                                        NEW_KEY.to_owned()
+                                    )],
+                                    "clash rolled back staged key {order:?}"
+                                );
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
+                                settle_all(&host);
+                                assert_eq!(
+                                    engine.registered_keyed_services(),
                                     vec![(
                                         String::from("my-lab"),
                                         String::from("https://third.example.com/v1"),
+                                        vec![String::from("lab-large"), String::from("lab-small")],
                                         NEW_KEY.to_owned()
                                     )],
                                     "key moved along {order:?}"
                                 );
-                                drop((p1, rt2, rt3, host));
+                                let (raw_eps, raw_keys, has_staged) = raw_disk_state(&root, &sealer);
                                 assert_eq!(
-                                    disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), String::from("https://third.example.com/v1"))]
+                                    (raw_eps.len(), raw_keys.clone(), has_staged),
+                                    (
+                                        1,
+                                        vec![(
+                                            String::from("my-lab"),
+                                            String::from("https://third.example.com/v1"),
+                                            NEW_KEY.to_owned(),
+                                        )],
+                                        false,
+                                    ),
+                                    "raw disk before restart {order:?}"
                                 );
+                                drop((p1, rt2, rt3, host));
+                                assert_eq!(disk_keys_after_restart(&root, &sealer), raw_keys);
                             }
                             Scenario::ServiceDeletedMeanwhile => {
                                 host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
@@ -3692,19 +3947,20 @@ mod tests {
                                 );
 
                                 host.providers_action(w2, ProvidersAction::Remove(lab)).unwrap();
-                                host.flush_background();
-                                host.poll_background();
+                                settle_all(&host);
 
-                                let held = matches!(order, AnswerOrder::Interleaved)
-                                    .then(|| host.core.borrow_mut().hold_lane(LaneName::Host));
+                                let held = hold_interleaved_answers(&host, order);
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
-                                drop(held);
-                                host.flush_background();
-                                host.poll_background();
+                                release_interleaved_answers(&host, held);
 
-                                assert!(engine_keys(&host).is_empty(), "engine has no key {order:?}");
-                                assert!(root.stored().is_empty(), "disk has no endpoint {order:?}");
+                                assert!(engine.registered_keyed_services().is_empty(), "engine has no key {order:?}");
+                                let (raw_eps, raw_keys, has_staged) = raw_disk_state(&root, &sealer);
+                                assert_eq!(
+                                    (raw_eps, raw_keys, has_staged),
+                                    (Vec::new(), Vec::new(), false),
+                                    "raw disk before restart {order:?}"
+                                );
                                 let f1 = window_form(&host, p1.window).unwrap();
                                 assert_eq!(
                                     (f1.editing, f1.id.as_str(), f1.model.as_str(), f1.problem),
@@ -3713,7 +3969,10 @@ mod tests {
                                 );
                                 assert_eq!(window_form(&host, w2), None);
                                 drop((p1, rt2, rt3, host));
-                                assert!(disk_keys(&root, &sealer).is_empty(), "cold disk has no key {order:?}");
+                                assert!(
+                                    disk_keys_after_restart(&root, &sealer).is_empty(),
+                                    "cold disk has no key {order:?}"
+                                );
                             }
                             Scenario::RefreshLate => {
                                 write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
@@ -3729,8 +3988,7 @@ mod tests {
                                 let old_doc = host.core.borrow().models.endpoint_store.read_document();
 
                                 // Queue a disk catalog read before moving to epoch 2 + applying newer catalog + saving endpoint move.
-                                let hold = matches!(order, AnswerOrder::Interleaved)
-                                    .then(|| host.core.borrow_mut().hold_lane(LaneName::Host));
+                                let held = hold_interleaved_answers(&host, order);
                                 {
                                     let mut core = host.core.borrow_mut();
                                     let cat = core.models.stored_catalog_ticket();
@@ -3762,9 +4020,7 @@ mod tests {
                                 );
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
-                                drop(hold);
-                                host.flush_background();
-                                host.poll_background();
+                                release_interleaved_answers(&host, held);
 
                                 // Re-open form on NEW_URL and deliver every late refresh/read from before.
                                 host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
@@ -3791,8 +4047,7 @@ mod tests {
                                     })
                                     .unwrap();
                                 }
-                                host.flush_background();
-                                host.poll_background();
+                                settle_all(&host);
 
                                 let ids: Vec<String> = host
                                     .core
@@ -3809,18 +4064,33 @@ mod tests {
                                     .collect();
                                 assert_eq!(ids, ["qwen4-max"], "catalog {order:?}");
                                 assert_eq!(
-                                    engine_keys(&host),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned(), NEW_KEY.to_owned())],
+                                    engine.registered_keyed_services(),
+                                    vec![(
+                                        String::from("my-lab"),
+                                        NEW_URL.to_owned(),
+                                        vec![String::from("lab-large")],
+                                        NEW_KEY.to_owned(),
+                                    )],
                                     "engine {order:?}"
                                 );
-                                assert_eq!(root.stored()[0]["baseURL"], serde_json::json!(NEW_URL));
+                                let (raw_eps, raw_keys, has_staged) = raw_disk_state(&root, &sealer);
+                                assert_eq!(
+                                    (raw_eps, raw_keys.clone(), has_staged),
+                                    (
+                                        vec![(
+                                            String::from("my-lab"),
+                                            NEW_URL.to_owned(),
+                                            vec![String::from("lab-large")],
+                                        )],
+                                        vec![(String::from("my-lab"), NEW_URL.to_owned(), NEW_KEY.to_owned())],
+                                        false,
+                                    ),
+                                    "raw disk before restart {order:?}"
+                                );
                                 assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&["qwen4-max"]));
                                 assert_eq!(window_form(&host, p1.window).unwrap().base_url, NEW_URL, "form1 {order:?}");
                                 drop((p1, rt2, rt3, host));
-                                assert_eq!(
-                                    disk_keys(&root, &sealer),
-                                    vec![(String::from("my-lab"), NEW_URL.to_owned())]
-                                );
+                                assert_eq!(disk_keys_after_restart(&root, &sealer), raw_keys);
                             }
                         }
                     }
@@ -4445,4 +4715,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a6_repair_g_proof_observes_registered_engine_and_raw_disk_before_restart() {
+        use feature_models::providers::ProvidersAction;
+
+        const OLD_URL: &str = "https://lab.example.com/v1";
+        const NEW_URL: &str = "https://moved.example.com/v1";
+        const NEW_KEY: &str = "sk-moved-9999";
+
+        let root = Root::new();
+        let sealer = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        let engine = Engine::over(&root, &[]);
+        let host = start_sealer_host(
+            &root,
+            &engine,
+            Arc::clone(&sealer),
+            account(true, true, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let lab = ProviderId::new("my-lab").unwrap();
+
+        let mut p1 = Page::open(&host);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+        assert_eq!(
+            engine.registered_keyed_services(),
+            vec![(String::from("my-lab"), OLD_URL.to_owned(), vec![String::from("lab-large")], API_KEY.to_owned())]
+        );
+
+        // 1. If the engine is unavailable during a save, registered_keyed_services does NOT falsely report NEW_URL.
+        engine.is_away.store(true, Ordering::SeqCst);
+        host.core.borrow_mut().show_providers(p1.window);
+        p1.settle();
+        host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        p1.draw();
+        host.core.borrow_mut().type_in_form(
+            p1.window,
+            CustomProviderField::BaseUrl,
+            String::from("https://mid.example.com/v1"),
+        );
+        p1.draw();
+        p1.press("models/provider-save");
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+        assert_eq!(engine.registered_keyed_services(), Vec::new(), "unregistered save must not pass engine check");
+        engine.is_away.store(false, Ordering::SeqCst);
+
+        // Restore (OLD_URL, API_KEY) with active engine, then verify raw disk BEFORE restart during an interrupted save.
+        host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        p1.draw();
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::BaseUrl, OLD_URL.to_owned());
+        p1.draw();
+        p1.press("models/provider-save");
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+
+        host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
+        p1.draw();
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        p1.draw();
+
+        let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
+        p1.click("models/provider-save");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        let layout = codepuppy_storage::resolve_data_layout(&root.layout()).unwrap();
+        let raw_store = codepuppy_storage::CredentialFileStore::new(
+            &layout,
+            Arc::new(PlatformWriteHardening),
+            Arc::clone(&sealer) as Arc<dyn codepuppy_storage::CredentialSealer>,
+        );
+        let raw_active_before_restart: Vec<(String, String, String)> = raw_store
+            .read_keys()
+            .unwrap()
+            .services()
+            .map(|(at, k)| (at.provider.as_str().to_owned(), at.address.clone(), k.expose_secret().clone()))
+            .collect();
+
+        drop((p1, host));
+        drop(hold_host);
+
+        assert_eq!(raw_active_before_restart, vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())]);
+    }
 }

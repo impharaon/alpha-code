@@ -62,6 +62,8 @@ pub struct SendNow {
     pub tier: Option<PermissionTier>,
     /// Nothing was sent in that tier since it was chosen: the press submits it.
     pub is_chosen: bool,
+    /// It is a message of this application, which goes out on the next engine by itself when this one takes nothing new.
+    pub is_kept: bool,
 }
 
 /// The request to withdraw a queued follow-up before the engine delivers it.

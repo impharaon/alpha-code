@@ -49,7 +49,7 @@ use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
     DraftKey, HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort,
-    QueuedProbe, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
+    QueuedProbe, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, TierAsked,
     tier_of_submission, wider_tier,
 };
 
@@ -145,6 +145,8 @@ pub enum HeldBack {
     /// takes no id for a command, so nothing else would tell later whether it ran.
     Command(SentCommand),
     File(RefusedFile),
+    /// The engine still has a folder that was taken back by now.
+    OldFence,
 }
 
 /// A file a message names or carries that does not go along.
@@ -323,7 +325,7 @@ pub fn probe_outgoing(ports: &dyn PromptReconcilePort, prepared: &PreparedPrompt
 pub struct SessionService {
     pub(crate) snapshot: Snapshot,
     trusted: TrustedBindingSet,
-    effects: Vec<SessionEffect>,
+    pub(crate) effects: Vec<SessionEffect>,
     started: Vec<StartedChat>,
     /// The commands nobody knows the outcome of whose chat has something new.
     lost: BTreeSet<MessageId>,
@@ -477,33 +479,22 @@ impl SessionService {
             Command::SetScrollAnchor { viewport, anchor } => {
                 self.snapshot.viewports.insert(viewport, anchor);
             }
-            Command::SendNow { key, directory, item } => {
-                let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
-                let tier = self.snapshot.tier(&key);
-                let is_chosen = tier.is_some_and(|want| self.snapshot.needs_tier_switch(&key, want));
-                let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                let request = SendNow { key, session: session.clone(), directory, item: item.clone(), tier, is_chosen };
-                if let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? {
-                    let seq = self.next_tier_seq();
-                    self.snapshot.pending_send_now_seq.insert((session, item), seq);
-                    self.effects.push(SessionEffect::Dock(effect));
-                }
-            }
+            Command::SendNow { key, directory, item } => self.send_now(key, directory, item)?,
             Command::SendNowAnswered { request: SendNow { key, session, item, tier, is_chosen, .. }, result } => {
                 if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
                     timeline.dock_mut().send_now_answered(&item);
                 }
-                let seq = self.snapshot.pending_send_now_seq.remove(&(session.clone(), item.clone()));
+                let asked = self.tier_answered(&session, Some(&item), result);
                 if let (Some(tier), Ok(())) = (tier.filter(|_| is_chosen), result) {
-                    let seq = seq.unwrap_or_else(|| self.next_tier_seq());
+                    let seq = asked.map_or_else(|| self.next_tier_seq(), |asked| asked.seq);
                     self.confirm_tier(Some(&key), &session, Some(&item), tier, seq);
                 }
             }
             Command::CompactAnswered { session, tier, result } => {
-                let pending = self.snapshot.pending_compact_tier.remove(&session);
+                let asked = self.tier_answered(&session, None, result);
                 if let (Some(tier), Ok(())) = (tier, result) {
-                    let (key, seq) = match pending {
-                        Some((key, seq)) => (Some(key), seq),
+                    let (key, seq) = match asked {
+                        Some(asked) => (Some(asked.key), asked.seq),
                         None => (None, self.next_tier_seq()),
                     };
                     self.confirm_tier(key.as_ref(), &session, None, tier, seq);
@@ -552,8 +543,7 @@ impl SessionService {
                 self.nothing_goes_on_by_itself();
                 self.snapshot.retiring_fences.clear();
                 self.snapshot.timelines.clear();
-                self.snapshot.pending_send_now_seq.clear();
-                self.snapshot.pending_compact_tier.clear();
+                self.snapshot.tiers_asked.clear();
                 self.snapshot.sync_outgoing_to_unsent();
             }
             Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
@@ -637,7 +627,7 @@ impl SessionService {
                     self.settle_outgoing_delivered(&message_id);
                 } else {
                     let externally_cancelled = self.snapshot.outgoing.get(&message_id).is_some_and(|rec| {
-                        rec.wish == OutgoingWish::None
+                        matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
                             && matches!(rec.active_step, None | Some(ActiveStep::Save { .. }))
                             && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.retiring_fences.contains(&engine))
                     });
@@ -1267,8 +1257,9 @@ impl SessionService {
     pub fn compact_chat(&mut self, key: &DraftKey, directory: CanonicalDirectory) -> Option<EngineControl> {
         let session = key.session.clone()?;
         let tier = self.snapshot.tier(key);
-        let seq = self.next_tier_seq();
-        self.snapshot.pending_compact_tier.insert(session.clone(), (key.clone(), seq));
+        if let Some(tier) = tier {
+            self.asks_for_tier(key.clone(), session.clone(), None, tier);
+        }
         Some(EngineControl::Compact { session, directory, tier })
     }
 
@@ -1893,6 +1884,49 @@ impl SessionService {
     pub(crate) fn next_tier_seq(&mut self) -> HandOver {
         self.snapshot.tier_seq = self.snapshot.tier_seq.saturating_add(1);
         HandOver { count: self.snapshot.tier_seq, earlier: None }
+    }
+
+    /// Asks the engine to send the message `item` now that waits in its queue, or has it go to the next engine first.
+    fn send_now(&mut self, key: DraftKey, directory: CanonicalDirectory, item: InboxItemId) -> Result<(), DomainError> {
+        let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
+        let tier = self.snapshot.tier(&key);
+        let is_chosen = tier.is_some_and(|want| self.snapshot.needs_tier_switch(&key, want));
+        let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
+        let is_kept = MessageId::new(item.as_str()).is_ok_and(|id| self.snapshot.outgoing.contains_key(&id));
+        let (asked_in, of, chosen) = (key.clone(), session.clone(), tier.filter(|_| is_chosen));
+        let request = SendNow { key, session: of, directory, item: item.clone(), tier, is_chosen, is_kept };
+        let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? else {
+            return Ok(());
+        };
+        self.wants_now(&item, chosen);
+        if let Some(tier) = chosen {
+            self.asks_for_tier(asked_in, session, Some(item), tier);
+        }
+        self.effects.push(SessionEffect::Dock(effect));
+        Ok(())
+    }
+
+    fn asks_for_tier(&mut self, key: DraftKey, session: SessionId, item: Option<InboxItemId>, tier: PermissionTier) {
+        let seq = self.next_tier_seq();
+        self.snapshot.tiers_asked.push(TierAsked { key, session, item, tier, seq, is_lost: false });
+    }
+
+    /// The first request for a tier in `session` that waits for its answer has `result`. Returns it unless nobody knows
+    /// what became of it: then it goes on counting.
+    fn tier_answered(
+        &mut self,
+        session: &SessionId,
+        item: Option<&InboxItemId>,
+        result: Result<(), ControlFailure>,
+    ) -> Option<TierAsked> {
+        let asked = &mut self.snapshot.tiers_asked;
+        let is_it = |asked: &TierAsked| !asked.is_lost && asked.session == *session && asked.item.as_ref() == item;
+        let at = asked.iter().position(is_it)?;
+        if result == Err(ControlFailure::Unconfirmed) {
+            asked[at].is_lost = true;
+            return None;
+        }
+        Some(asked.remove(at))
     }
 
     /// When `message` went to an engine last, which in an earlier run was with the press `pressed`. Whatever is heard

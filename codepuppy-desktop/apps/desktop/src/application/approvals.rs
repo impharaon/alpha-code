@@ -831,7 +831,10 @@ impl HostCore {
             return Err(ApprovalError::Unknown.into());
         };
         // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
-        if !target.fence.admits(&self.fence()) {
+        let is_void = |target: &PresentedApproval| {
+            target.asker == ApprovalAsker::Engine && !self.server.runs(target.fence.engine_generation)
+        };
+        if !target.fence.admits(&self.fence()) || is_void(&target) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
         Ok(target)
@@ -1004,10 +1007,10 @@ impl HostCore {
     }
 
     /// Whether a request with `facts` from the engine of `source` can be decided here: that engine is
-    /// the current one and the workspace the request names is open.
+    /// the one that runs and the workspace the request names is open.
     pub(super) fn admit_request(&self, source: EngineGeneration, facts: &ApprovalFacts) -> Result<(), HostError> {
         let elsewhere = |directory| !self.workspace.is_root_open(directory);
-        if source != self.server.generation() || facts.workspace_directory.as_ref().is_some_and(elsewhere) {
+        if !self.server.runs(source) || facts.workspace_directory.as_ref().is_some_and(elsewhere) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
         Ok(())

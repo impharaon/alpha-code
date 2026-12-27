@@ -292,6 +292,20 @@ impl HandOver {
     }
 }
 
+/// A tier an engine was asked to put a chat in as it sent a waiting message now or summed up. It may have done so until
+/// it says otherwise or a later tier is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TierAsked {
+    pub(crate) key: DraftKey,
+    pub(crate) session: SessionId,
+    /// The message that was to be sent now, if it was that.
+    pub(crate) item: Option<InboxItemId>,
+    pub(crate) tier: PermissionTier,
+    pub(crate) seq: HandOver,
+    /// Its answer was lost.
+    pub(crate) is_lost: bool,
+}
+
 /// A message that is a command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -406,10 +420,8 @@ pub struct Snapshot {
     /// When the latest confirmed tier of each session went there (admitted tier-naming prompt, confirmed `SendNow`, or
     /// confirmed `Compact`). Unanswered sends at or before that are superseded.
     confirmed_tier_seq: BTreeMap<SessionId, HandOver>,
-    /// Pending `SendNow` tier switches, keyed by `(session, item)`, with when they were asked for.
-    pending_send_now_seq: BTreeMap<(SessionId, InboxItemId), HandOver>,
-    /// Pending `Compact` tier switches, keyed by `session`, with when they were asked for.
-    pending_compact_tier: BTreeMap<SessionId, (DraftKey, HandOver)>,
+    /// The tiers engines were asked for otherwise than with a message, in the order of that.
+    tiers_asked: Vec<TierAsked>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
@@ -624,8 +636,8 @@ impl Snapshot {
 
     /// The narrowest and widest permission tiers the engine may currently be in for the chat of `key`.
     /// Every unanswered (sending or unconfirmed) submission after the last confirmed tier counts as possibly
-    /// taken by the engine: the wider tier is assumed for what may run, and any turn start switches the engine
-    /// whenever this range is not guaranteed to be exactly the user's choice.
+    /// taken by the engine, and so does every other request for a tier: the wider tier is assumed for what may run, and
+    /// any turn start switches the engine whenever this range is not guaranteed to be exactly the user's choice.
     pub(crate) fn engine_tier_bounds(&self, key: &DraftKey) -> Option<(PermissionTier, PermissionTier)> {
         let session = key.session.as_ref();
         let confirmed_seq =
@@ -643,6 +655,8 @@ impl Snapshot {
         if let Some((_, last)) = session.and_then(|session| self.last_agents.get(session)) {
             include(PermissionTier::from_agent_name(last.agent.as_deref()));
         }
+        let asked = self.tiers_asked.iter().filter(|asked| Some(&asked.session) == session);
+        asked.filter(|asked| asked.seq > confirmed_seq).for_each(|asked| include(asked.tier));
         for record in self.submissions.values().filter(|record| self.may_be_taken(record, key)) {
             if record.seq > confirmed_seq
                 && let Some(tier) = tier_of_submission(&record.submission)

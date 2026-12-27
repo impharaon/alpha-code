@@ -2,14 +2,16 @@
 
 use codepuppy_contracts::entities::{InboxItemId, TurnId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 
 use super::timeline::live;
-use super::{dir, key, session};
+use super::{ScriptedEngine, dir, key, session};
 use crate::dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow};
+use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{ExecutionStatus, LiveOutcome, TimelineEvent};
-use crate::{Command, ControlFailure, DomainError, SessionEffect};
+use crate::{Command, ControlFailure, DomainError, ReconcileOutcome, SessionEffect};
 
 fn item(id: &str) -> InboxItemId {
     InboxItemId::new(id).unwrap()
@@ -67,7 +69,8 @@ fn a_waiting_message_can_be_sent_at_once_whatever_the_chat_does() {
         sessions.apply_live_event(session("ses_1"), live(1, seq as u64 + 2, event));
         let request = asked(&mut sessions).unwrap();
         let (key, session) = (key(1, Some("ses_1")), session("ses_1"));
-        let expected = SendNow { key, session, directory: dir(), item: item("in_1"), tier: None, is_chosen: false };
+        let (directory, item) = (dir(), item("in_1"));
+        let expected = SendNow { key, session, directory, item, tier: None, is_chosen: false, is_kept: false };
         assert_eq!(request, expected);
         answer(&mut sessions, request, Ok(()));
     }
@@ -85,6 +88,29 @@ fn a_message_is_asked_for_once_until_the_engine_has_answered() {
     assert_eq!(asked(&mut sessions), None, "the first press is on its way");
     answer(&mut sessions, request, Err(ControlFailure::Unconfirmed));
     assert!(asked(&mut sessions).is_some(), "it failed, and the message still waits");
+}
+
+/// A message of this application that was sent now can still be taken from the queue by somebody else: then it is nowhere.
+#[test]
+fn a_message_sent_at_once_and_deleted_elsewhere_is_gone() {
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    sessions.apply_live_event(session("ses_1"), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: Some(turn()) }));
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("waits") }).unwrap();
+    let (engine, ids) =
+        (ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Accepted), SequentialIdMint::default());
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let id = item(sessions.snapshot().outgoing.keys().next().unwrap().as_str());
+    let waits = QueuedPrompt { id: id.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+    sessions.apply_live_event(session("ses_1"), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: waits })));
+    sessions.apply(asks(id.as_str())).unwrap();
+    let effects = sessions.take_effects();
+    let [SessionEffect::Dock(DockEffect::SendNow(request))] = effects.as_slice() else { panic!("{effects:?}") };
+    assert!(request.is_kept);
+    answer(&mut sessions, request.clone(), Ok(()));
+    sessions.apply_live_event(session("ses_1"), live(1, 3, TimelineEvent::Inbox(InboxEvent::Cancelled { id })));
+    let snapshot = sessions.snapshot();
+    assert_eq!((snapshot.outgoing.len(), snapshot.on_its_way(&chat).len()), (0, 0));
 }
 
 /// The press submits what the window shows, like that of the send button. Until the engine has taken it the tier

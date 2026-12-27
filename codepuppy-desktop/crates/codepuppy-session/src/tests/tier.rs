@@ -5,7 +5,7 @@ use codepuppy_contracts::entities::{EngineGeneration, MessageId};
 use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
 use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::AmbiguousCause;
-use codepuppy_contracts::session::PromptAdmission;
+use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 
 use super::timeline::message;
 use super::{ScriptedEngine, ambiguous, dir, key, session};
@@ -554,4 +554,63 @@ fn what_is_sent_before_the_document_is_read_was_pressed_after_all_of_it() {
     sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
     sessions.apply(Command::UnsentRead { texts: kept }).unwrap();
     assert_eq!(sessions.snapshot().tier(&key(2, Some("ses_1"))), Some(read));
+}
+
+/// The chat is in `Ask`. A switch to another tier, by sending a waiting message now or by summing up, was asked for and
+/// nobody knows whether the engine did it: until something confirms a tier it may be in either, so the next press names
+/// its own.
+#[test]
+fn a_switch_nobody_confirmed_counts_until_a_tier_is_confirmed() {
+    use codepuppy_contracts::entities::InboxItemId;
+
+    use super::timeline::live;
+    use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
+    use crate::timeline::TimelineEvent;
+    use crate::{ControlFailure, EngineControl, SessionEffect};
+
+    let ways = [("sent now", false), ("summed up", true)];
+    let mut seen = Vec::new();
+    for (way, sums_up) in ways {
+        let mut sessions = SessionService::new();
+        let (chat, ses) = (key(1, Some("ses_1")), session("ses_1"));
+        let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::StillUnknown);
+        let ids = SequentialIdMint::default();
+        sessions.apply_live_event(ses.clone(), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("waits") }).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        let item = InboxItemId::new("msg_elsewhere").unwrap();
+        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        sessions.apply_live_event(ses.clone(), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
+        sessions.take_effects();
+
+        let choose = |sessions: &mut SessionService, tier| {
+            sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+        };
+        let now = |sessions: &mut SessionService| {
+            sessions.apply(Command::SendNow { key: chat.clone(), directory: dir(), item: item.clone() }).unwrap();
+            let effects = sessions.take_effects();
+            let [SessionEffect::Dock(DockEffect::SendNow(request))] = effects.as_slice() else { panic!("{effects:?}") };
+            request.clone()
+        };
+        let may_be_in = |sessions: &SessionService| sessions.snapshot().submitted_tier(&chat);
+        choose(&mut sessions, PermissionTier::FullUnsandboxed);
+        let lost = Err(ControlFailure::Unconfirmed);
+        let answered = if sums_up {
+            let asked = sessions.compact_chat(&chat, dir());
+            let Some(EngineControl::Compact { session, tier, .. }) = asked else { panic!("{asked:?}") };
+            Command::CompactAnswered { session, tier, result: lost }
+        } else {
+            Command::SendNowAnswered { request: now(&mut sessions), result: lost }
+        };
+        sessions.apply(answered).unwrap();
+        choose(&mut sessions, PermissionTier::Ask);
+        let widest = may_be_in(&sessions);
+        let request = now(&mut sessions);
+        let named = (request.tier, request.is_chosen);
+        sessions.apply(Command::SendNowAnswered { request, result: Ok(()) }).unwrap();
+        seen.push((way, widest, named, may_be_in(&sessions)));
+    }
+    let (ask, open) = (Some(PermissionTier::Ask), Some(PermissionTier::FullUnsandboxed));
+    assert_eq!(seen, ways.map(|(way, _)| (way, open, (ask, true), ask)));
 }

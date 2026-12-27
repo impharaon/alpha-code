@@ -27,16 +27,17 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery};
 
 use super::{ambiguous, definite, dir};
-use crate::dock::{InboxEvent, QueuedPrompt};
+use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
 use crate::outgoing::{
     ActiveStep, EnginePresence, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
     QueuedProbe, plan_outgoing_steps,
 };
 use crate::prompt::PromptOrigin;
-use crate::service::{PromptReceipt, SessionService};
+use crate::service::{HeldBack, PromptReceipt, SessionService};
 use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
 use crate::{
-    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SubmissionRecord, SubmissionState, UnsentTexts,
+    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SessionEffect, SubmissionRecord,
+    SubmissionState, UnsentTexts,
 };
 
 /// How much can go wrong or be changed on one way.
@@ -263,7 +264,7 @@ impl SentDigest {
 /// Whatever the next events depend on. An id is told apart only from that the message has now.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StateKey {
-    facts: [bool; 13],
+    facts: [bool; 14],
     troubles: u8,
     engine: u8,
     queue: u8,
@@ -287,6 +288,8 @@ struct World {
     message: u8,
     minted: u8,
     drop_wished: bool,
+    /// It was stopped, and the user did not go on with it since.
+    is_stopped: bool,
     queue_full: bool,
     disk_full: bool,
     /// The engine had it as another account came: it is the engine's.
@@ -322,6 +325,7 @@ enum Event {
     SendAdmitted,
     SendLost,
     SendRefused,
+    TurnedBack,
     Withdrawn { worked: bool, ok: bool },
     Asked { known: bool },
     LookedUp,
@@ -389,6 +393,7 @@ impl World {
             message: 0,
             minted: 0,
             drop_wished: false,
+            is_stopped: false,
             queue_full: false,
             disk_full: false,
             given_over: false,
@@ -490,6 +495,9 @@ impl World {
 
     /// The engine takes `message` in. The same id twice is one message.
     fn takes(&mut self, message: u8) -> Result<(), String> {
+        if self.fence_taken_back {
+            return Err(String::from("I4: an engine with a folder that was taken back gets it"));
+        }
         if !self.has(message) {
             if self.queue > 0 || self.delivered > 0 {
                 return Err(format!("I1: it is carried out twice: queue={} delivered={}", self.queue, self.delivered));
@@ -507,6 +515,7 @@ impl World {
                 matches!(self.disk_digest.outgoing, Some((place, _, true)) if place.engine() == Some(*engine));
             for (is_wrong, what) in [
                 (self.drop_wished, "I3: it goes out though it was taken away"),
+                (self.is_stopped, "I3: it goes out though it was stopped"),
                 (is_revoked, "I4: it goes to an engine that still has a folder that was taken back"),
                 (self.rests, "K: it goes out by itself in another run, for another account or after a loss"),
                 (!is_written, "A: it goes out and the disk does not say so"),
@@ -571,7 +580,7 @@ impl World {
                 next.sessions.prepare_prompt_submission(&key, fx.directory.clone(), PromptOrigin::Composer, &ids);
             next.message = fx.number(sent.unwrap().submission().message_id.as_str());
             next.minted = next.minted.max(next.message);
-            next.rests = false;
+            (next.rests, next.is_stopped) = (false, false);
             next.flush(fx, cache);
             out.push((Event::Press, true, next));
         }
@@ -581,17 +590,19 @@ impl World {
             next.rests = false;
             out.push((Event::GoesOn, true, next));
         }
-        let Some(rec) = rec.filter(|rec| self.window_open && rec.wish == OutgoingWish::None) else { return };
+        let Some(rec) = rec.filter(|_| self.window_open) else { return };
         for wish in [OutgoingWish::Drop, OutgoingWish::BackToDraft, OutgoingWish::Now] {
-            if wish == OutgoingWish::Now && rec.is_in_draft() {
+            let is_past = rec.wish == wish || (rec.wish, wish) == (OutgoingWish::Drop, OutgoingWish::BackToDraft);
+            if is_past || wish == OutgoingWish::Now && rec.is_in_draft() {
                 continue;
             }
-            let Some(mut next) = self.troubled() else { return };
-            next.sessions.set_outgoing_wish(fx.id(self.message), wish);
-            next.drop_wished = wish == OutgoingWish::Drop;
-            next.rests &= wish != OutgoingWish::Now;
+            let Some(mut next) = self.troubled() else { break };
+            next.wants(wish, fx);
             next.flush(fx, cache);
             out.push((Event::Wish(wish), false, next));
+        }
+        if rec.wish != OutgoingWish::None {
+            return;
         }
         if let OutgoingPlace::Unknown { engine, .. } = rec.place
             && rec.active_step.is_none()
@@ -605,6 +616,31 @@ impl World {
             next.flush(fx, cache);
             out.push((Event::LookedUp, true, next));
         }
+    }
+
+    /// The user deletes it, stops what waits in its chat, or wants it sent now, in the window that is open. A command is
+    /// stopped wherever it is, and one that goes out now may not be in the queue the page shows.
+    fn wants(&mut self, wish: OutgoingWish, fx: &Fixture) {
+        let (key, id) = (fx.key_for(self.open_window), fx.id(self.message));
+        let item = fx.messages[usize::from(self.message) - 1].1.id.clone();
+        match wish {
+            OutgoingWish::Drop => assert_eq!(self.sessions.delete_waiting(&key, &item), Ok(None)),
+            OutgoingWish::Now if self.queued(fx) == self.message => {
+                let directory = fx.directory.clone();
+                self.sessions.apply(Command::SendNow { key, directory, item }).unwrap();
+                for effect in self.sessions.take_effects() {
+                    if let SessionEffect::Dock(DockEffect::SendNow(request)) = effect {
+                        self.sessions.apply(Command::SendNowAnswered { request, result: Ok(()) }).unwrap();
+                    }
+                }
+            }
+            OutgoingWish::BackToDraft if self.record().is_some_and(OutgoingRecord::waits_to_go_out) => {
+                assert_eq!(self.sessions.stop_waiting_in(&key).len(), 1, "it is not known to be of the chat");
+            }
+            _ => assert!(self.sessions.set_outgoing_wish(id, wish)),
+        }
+        (self.drop_wished, self.is_stopped) = (wish == OutgoingWish::Drop, wish == OutgoingWish::BackToDraft);
+        self.rests &= wish != OutgoingWish::Now;
     }
 
     fn the_step(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) -> Result<(), String> {
@@ -670,6 +706,12 @@ impl World {
                 };
                 ends(Event::SendLost, !runs(engine), &mut |next| sent(next, unknown()));
                 if !runs(engine) {
+                    return Ok(());
+                }
+                if self.fence_taken_back && !job.arrived {
+                    // It is looked at right before the message leaves.
+                    let turned_back = PromptReceipt::held_back(HeldBack::OldFence);
+                    ends(Event::TurnedBack, true, &mut |next| sent(next, turned_back.clone()));
                     return Ok(());
                 }
                 let is_found = job.is_unclear && self.has(job.message) && !job.arrived;
@@ -835,6 +877,7 @@ impl World {
         // What was wished as the application ended was not written yet: the message is as it was.
         let is_as_it_was = self.disk_digest.outgoing.is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
         next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
+        next.is_stopped = false;
         next.jobs.clear();
         next.engine_ends();
         next.engine = 0;
@@ -880,6 +923,7 @@ impl Walked for World {
                 self.message > 0,
                 self.window_open,
                 self.drop_wished,
+                self.is_stopped,
                 self.queue_full,
                 self.disk_full,
                 self.engine_runs,
@@ -1009,6 +1053,7 @@ enum PairEvent {
     PressAgain,
     GoesOn,
     Wish(u8, OutgoingWish),
+    Stop,
     Pump,
     BackoffOver,
     LookedUp(u8),
@@ -1256,6 +1301,11 @@ impl Walked for Pair {
             let mut next = self.clone();
             next.sessions.goes_on(&self.key);
             out.push((PairEvent::GoesOn, true, next));
+        }
+        if let Some(mut next) = self.troubled()
+            && !next.sessions.stop_waiting_in(&self.key).is_empty()
+        {
+            out.push((PairEvent::Stop, false, next));
         }
         for number in 1..=self.pressed {
             let Some(rec) = self.record(fx, number) else { continue };

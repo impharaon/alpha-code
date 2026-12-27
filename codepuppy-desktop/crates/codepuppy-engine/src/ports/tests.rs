@@ -664,7 +664,7 @@ fn send_now(tier: Option<PermissionTier>, is_chosen: bool) -> EngineControl {
         session: Some(session.clone()),
     };
     let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new("msg_1").unwrap());
-    EngineControl::SendNow(SendNow { key, session, directory, item, tier, is_chosen })
+    EngineControl::SendNow(SendNow { key, session, directory, item, tier, is_chosen, is_kept: false })
 }
 
 /// The tier the user sees is in force before the message goes out. When it does not go out the chat keeps the one

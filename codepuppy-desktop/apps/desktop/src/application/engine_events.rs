@@ -221,6 +221,12 @@ impl ServerScope {
         Some(LiveEngine { generation, fence_taken_back: engine.keeps_out_of_the_fence_of(generation) })
     }
 
+    /// Whether the engine of `generation` runs and everything is asked under it: only then is what it asks for a request.
+    pub(super) fn runs(&self, generation: EngineGeneration) -> bool {
+        let is_up = |engine: &Arc<LazyEngine>| engine.running_generation() == Some(generation);
+        generation == self.generation && self.engine.as_ref().is_none_or(is_up)
+    }
+
     /// The engine that ended by itself, once. What else follows from that is [due](HostCore::follow_loss).
     pub(super) fn take_loss(&mut self) -> Option<EngineGeneration> {
         let lost = self.engine.as_ref()?.take_loss()?;
@@ -1356,6 +1362,7 @@ mod tests {
         ComposerPanel, SendState, StepsNow, Text, TierLook, TurnStep, TurnStepState, TurnSteps,
     };
     use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
+    use feature_conversation::ApprovalAnswer;
 
     use super::*;
     use crate::application::approvals::tests::SlowRepository;
@@ -3620,6 +3627,34 @@ mod tests {
         let target = serde_json::json!({ "absolute": format!("{folder}/notes.md"), "directory": folder });
         let metadata = serde_json::json!({ "directoryAccess": { "access": "write", "targets": [target] } });
         ask_from(host, engine, from, request, ("external_directory", &[&format!("{folder}/*")], metadata), None);
+    }
+
+    /// What an engine asked is over with it. The folder of a request can say what it is only once that engine is gone, and
+    /// a card can be pressed before the loss is heard of: neither is a request any more.
+    #[test]
+    fn a_request_of_an_engine_that_does_not_run_is_void() {
+        let (host, engine, window) = chat("request-outlived");
+        let here = host.chat(window).unwrap().directory;
+        let gone = CanonicalDirectory::new(folder_beside(&host, "slow")).unwrap();
+        let ends = || host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
+        let answers = silence(&host, &[&gone]);
+        ask_to_write_from(&host, &engine, ("ses_1", &here), "per_late", &gone);
+        until(&host, "nobody looks", || looks(&host) == 1);
+        ends();
+        host.poll_background();
+        drop(answers);
+        settle(&host);
+        assert_eq!((waits(&host), answered(&engine)), (Vec::new(), Vec::new()), "the late card");
+
+        host.core.borrow().server.engine().unwrap().prewarm(EngineDemand::user("test")).unwrap();
+        until(&host, "the next engine", || host.core.borrow().server.live().is_some());
+        settle(&host);
+        ask_for(&host, &engine, "per_pressed", ("shell", &["ls"]), None);
+        assert_eq!(waits(&host), ["per_pressed"]);
+        ends();
+        let pressed = host.submit_approval(window, ApprovalAnswer::AllowOnce);
+        settle(&host);
+        assert_eq!((pressed.is_err(), answered(&engine)), (true, Vec::new()), "the pressed card");
     }
 
     /// The drive of a folder may be gone for good. Whoever asks from there waits, in the order they came, and

@@ -51,9 +51,9 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
-    Looked, PreparedPrompt, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
-    SentCommand, SlashCall, probe_outgoing, send_prepared,
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
+    Helper, Looked, PreparedPrompt, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe,
+    ReconcileOutcome, SentCommand, SlashCall, probe_outgoing, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
@@ -1648,7 +1648,8 @@ impl LazyEngine {
     /// Sends `submission` once on the engine `held` holds, by what is known of the command it goes out as
     /// ([`send_prepared`]). The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
-    /// the current one, and the receipt then says that no answer came.
+    /// the current one, and the receipt then says that no answer came; nor to one with a folder that was taken back
+    /// until now, and then it says that.
     pub fn send(
         &self,
         held: HeldEngine,
@@ -1660,6 +1661,9 @@ impl LazyEngine {
             // Held before the prompt is sent: an engine may report the end of a short turn before it
             // answers the prompt that started it.
             let message = &submission.message_id;
+            if self.keeps_out_of_the_fence_of(engine.generation) {
+                return PromptReceipt::held_back(HeldBack::OldFence);
+            }
             if let Some(session) = &submission.session_id {
                 self.hold_turn(session, engine.generation, Some(message));
             }
@@ -2277,6 +2281,13 @@ impl EngineControlPort for LazyEngine {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
+            // One that is kept here moves to the next engine by itself and waits for nothing.
+            EngineControl::SendNow(now)
+                if now.is_kept
+                    && self.running_generation().is_some_and(|runs| self.keeps_out_of_the_fence_of(runs)) =>
+            {
+                None
+            }
             // Goes to the running engine when it still takes work, or waits for its replacement when it does not.
             EngineControl::SendNow(_) => self.with_up_to_date_engine(EngineDemand::user(CONVERSATION_SEND), ask).ok(),
             EngineControl::Interrupt { .. }

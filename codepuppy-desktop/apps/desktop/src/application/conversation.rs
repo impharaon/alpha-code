@@ -161,8 +161,8 @@ impl ConversationWindow {
 pub(super) enum ConversationEffect {
     /// The engine admitted a prompt.
     Admitted,
-    /// `window` closed with a prompt nobody will look for any more.
-    GiveUp(WindowId),
+    /// Nobody will look for this prompt any more: its window is closed.
+    GiveUp(MessageId),
     /// The session domain has work for the engine that no press waits for.
     Drain,
     /// A message of the chat `key` was refused, and its draft holds another one by now.
@@ -335,15 +335,19 @@ impl ConversationScope {
         result: Result<(), ControlFailure>,
         effects: &mut Effects,
     ) -> Option<HostError> {
-        if let (
-            Err(_),
-            EngineControl::Interrupt { session, .. }
-            | EngineControl::StopCommand { session, .. }
-            | EngineControl::SendNow(SendNow { session, .. })
-            | EngineControl::CancelQueued { session, .. }
-            | EngineControl::Revert { session, .. }
-            | EngineControl::Unrevert { session },
-        ) = (result, &control)
+        // A message that goes to the next engine by itself is asked for there.
+        let moves = |now: &SendNow| result.is_err() && self.session.snapshot().is_moving(&now.item);
+        let moves = matches!(&control, EngineControl::SendNow(now) if moves(now));
+        if !moves
+            && let (
+                Err(_),
+                EngineControl::Interrupt { session, .. }
+                | EngineControl::StopCommand { session, .. }
+                | EngineControl::SendNow(SendNow { session, .. })
+                | EngineControl::CancelQueued { session, .. }
+                | EngineControl::Revert { session, .. }
+                | EngineControl::Unrevert { session },
+            ) = (result, &control)
         {
             let helpers = self.session.snapshot().helpers_at_work(session).map(|helper| &helper.session);
             for session in helpers.chain([session]) {
@@ -357,6 +361,7 @@ impl ConversationScope {
             // Revert failures and waiting drops are reported from `take_checkpoint_notices` below.
             (EngineControl::Revert { .. }, _) => None,
             (EngineControl::Compact { .. }, Err(_)) => Some(HostError::OperationRefused(Message::ContextCompactFailed)),
+            _ if moves => None,
             _ => result.err().map(HostError::from),
         };
         if let (EngineControl::Revert { session, .. }, Ok(())) = (&control, result) {
@@ -530,7 +535,7 @@ impl HostCore {
     pub(super) fn conversation_effect(&mut self, effect: ConversationEffect) -> Result<(), HostError> {
         match effect {
             ConversationEffect::Admitted => self.prompt_admitted(),
-            ConversationEffect::GiveUp(window) => self.give_up_unconfirmed(window),
+            ConversationEffect::GiveUp(message) => self.give_up(&message),
             ConversationEffect::Drain => drop(self.drain_session_effects(None)),
             ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
             ConversationEffect::UnsentRead(texts) => self.unsent_texts_read(texts),
@@ -540,7 +545,10 @@ impl HostCore {
             }
             ConversationEffect::AttachedAgain(session) => self.read_clips_again(&session),
             ConversationEffect::UsageDue(session) => self.usage_due(&session),
-            ConversationEffect::PumpOutgoing => self.follow_waiting_sends(),
+            ConversationEffect::PumpOutgoing => {
+                self.follow_waiting_sends();
+                self.drain_session_effects(None).ok();
+            }
         }
         Ok(())
     }
@@ -1449,7 +1457,7 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window);
-                let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
+                let is_taken_back = key.is_some_and(|key| core.stop_sends_in(&key));
                 let running = |session: &SessionId| core.conversation.snapshot().can_be_stopped(session);
                 let session = core.chat_session(window);
                 let is_running = session.as_ref().is_some_and(running);
@@ -1481,7 +1489,9 @@ impl DesktopHost {
                 if core.conversation.snapshot().is_set_aside(&key, &item) {
                     return core.submit_prompt(Some(&item), key, directory, PromptDelivery::Steer);
                 }
+                core.follow_waiting_sends();
                 core.conversation.session.apply(codepuppy_session::Command::SendNow { key, directory, item })?;
+                core.follow_waiting_sends();
                 return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
@@ -1489,12 +1499,9 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 core.kernel.redraw();
                 let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
-                if core.conversation.session.withdraw_aside(&key, &item) {
-                    core.follow_waiting_sends();
-                    return Ok(());
-                }
-                let session = key.session.ok_or(HostError::NoChatSession)?;
-                return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
+                let asked = core.conversation.session.delete_waiting(&key, &item)?;
+                core.follow_waiting_sends();
+                return asked.map_or(Ok(()), |asked| core.send_control(Some(window), asked));
             }
             ConversationAction::Page(action) => return self.chat_page_action(window, action),
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),

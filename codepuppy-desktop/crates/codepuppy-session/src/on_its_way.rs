@@ -203,9 +203,6 @@ impl Snapshot {
     /// reported shows, in the order they were sent. Each carries where it stands ([`OnItsWayPlace`]): in the queue while
     /// a turn or command runs in the chat, else in the chat.
     pub fn on_its_way(&self, key: &DraftKey) -> Vec<OnItsWay<'_>> {
-        let is_here = |of: &DraftKey, session: Option<&SessionId>| {
-            of == key || key.session.as_ref().is_some_and(|chat| session == Some(chat))
-        };
         let session = self.session_of(key);
         let chat = session.as_ref().and_then(|session| self.timeline(session));
         let at_work = chat.is_some_and(SessionTimeline::is_at_work);
@@ -236,10 +233,7 @@ impl Snapshot {
             .outgoing
             .iter()
             .filter(|(id, rec)| {
-                !rec.is_in_draft()
-                    && is_here(&rec.key, rec.submission.session_id.as_ref())
-                    && !is_reported(id)
-                    && !has_begun(id, rec)
+                !rec.is_in_draft() && rec.belongs_to_chat(key) && !is_reported(id) && !has_begun(id, rec)
             })
             .collect();
         sent.sort_by_key(|(_, rec)| rec.pressed);
@@ -252,8 +246,6 @@ impl Snapshot {
                     .and_then(SubmissionRecord::went_out_in)
                     .or_else(|| tier_of_submission(&rec.submission));
                 // What an earlier run left is asked for first.
-                let waits =
-                    rec.from_restart || rec.place.is_here() || matches!(rec.place, OutgoingPlace::Leaving { .. });
                 OnItsWay {
                     message,
                     said: &rec.confirmed,
@@ -261,7 +253,7 @@ impl Snapshot {
                     tier,
                     comments: rec.comments.len(),
                     place: OnItsWayPlace::InChat,
-                    waits,
+                    waits: rec.waits_to_go_out(),
                 }
             })
             .collect();

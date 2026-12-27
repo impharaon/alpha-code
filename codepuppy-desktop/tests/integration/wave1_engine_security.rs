@@ -3070,7 +3070,15 @@ mod launch_inputs {
             let workspace = WorkspaceId::new("ws_1").unwrap();
             let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
             let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new(item).unwrap());
-            EngineControl::SendNow(SendNow { key, session, directory, item, tier: Some(tier), is_chosen })
+            EngineControl::SendNow(SendNow {
+                key,
+                session,
+                directory,
+                item,
+                tier: Some(tier),
+                is_chosen,
+                is_kept: false,
+            })
         }
 
         /// The same for a message that waited and is sent at once, in the tier the chat shows by then.

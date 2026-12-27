@@ -66,10 +66,8 @@ impl Own<'_, ConversationScope> {
             ef.raise(ConversationEffect::Refused { key, error: HostError::PromptRefused(e) });
         }
         out.admitted.then(|| ef.look_again(ConversationEffect::Admitted));
-        if out.unconfirmed
-            && let Some(w) = win.filter(|w| !self.is_open(*w))
-        {
-            ef.look_again(ConversationEffect::GiveUp(w));
+        if out.unconfirmed && win.is_none_or(|w| !self.is_open(w)) {
+            ef.look_again(ConversationEffect::GiveUp(id.clone()));
         }
         out.pump.then(|| ef.look_again(ConversationEffect::PumpOutgoing));
     }
@@ -295,8 +293,13 @@ impl HostCore {
     }
 
     pub(in crate::application) fn give_up_unconfirmed(&self, window: WindowId) {
-        if let Some(e) = self.server.engine() {
-            self.conversation.snapshot().unconfirmed_in_window(window).for_each(|(s, id)| e.prompt_given_up(s, id));
+        self.conversation.snapshot().unconfirmed_in_window(window).for_each(|id| self.give_up(id));
+    }
+
+    pub(super) fn give_up(&self, id: &MessageId) {
+        let sent = self.conversation.snapshot().submissions.get(id);
+        if let Some((engine, chat)) = self.server.engine().zip(sent.and_then(|r| r.submission.session_id.as_ref())) {
+            engine.prompt_given_up(chat, id);
         }
     }
 
@@ -342,8 +345,18 @@ impl HostCore {
 
     pub(in crate::application) fn take_back_sends(&mut self, of: impl Fn(&DraftKey) -> bool) -> bool {
         let taken = self.conversation.session.take_back_here_matching(of);
+        self.were_taken_back(&taken)
+    }
+
+    /// The user stops what goes on in the chat of `key`. Whether that took back a message that waited.
+    pub(super) fn stop_sends_in(&mut self, key: &DraftKey) -> bool {
+        let taken = self.conversation.session.stop_waiting_in(key);
+        self.were_taken_back(&taken)
+    }
+
+    fn were_taken_back(&mut self, taken: &[(MessageId, WindowId)]) -> bool {
         let mut released = Vec::new();
-        for (id, window) in &taken {
+        for (id, window) in taken {
             released.extend(self.conversation.host_sends.remove(id).and_then(|hs| hs.starting));
             self.windows.redraw(*window);
         }
@@ -597,7 +610,7 @@ impl HostCore {
             return false;
         }
         let probing_gone_there = matches!(rec.place, OutgoingPlace::There { engine } if self.server.generation() > engine || self.server.engine().is_some_and(|e| e.stays_down()))
-            && rec.wish == OutgoingWish::None;
+            && matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
         if probing_gone_there {
             return false;
         }
@@ -633,7 +646,7 @@ impl HostCore {
                 return false;
             };
             let hold = EngineHold::new(Arc::clone(&lazy), held);
-            if hold.generation() != Some(target_gen) || lazy.keeps_out_of_the_fence_of(target_gen) {
+            if hold.generation() != Some(target_gen) {
                 drop(hold);
                 self.take_over_engine();
                 self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });

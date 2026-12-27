@@ -1709,6 +1709,7 @@ fn a_send_now_while_an_engine_is_being_replaced_goes_to_the_next_one_once() {
             item: InboxItemId::new(item).unwrap(),
             tier: None,
             is_chosen: false,
+            is_kept: false,
         })
     };
 

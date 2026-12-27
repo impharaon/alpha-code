@@ -110,6 +110,32 @@ impl HostCore {
         }
         changed
     }
+    /// Reads the menu props of `window` and `(shown, current)` epochs from one atomic reading.
+    fn pressed_account_menu(&self, window: WindowId) -> Result<(MenuProps, AccountEpoch, AccountEpoch), HostError> {
+        let settings = self.settings.shared_snapshot();
+        let frame = self.account_frame();
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let shown = state.pressed(|drawn| Some(&drawn.account_epoch)).copied().unwrap_or(frame.epoch);
+        let props = MenuProps { epoch: shown, ..self.account_menu_from(&frame, state, &settings) };
+        Ok((props, shown, frame.epoch))
+    }
+
+    fn finish_menu_press(
+        &mut self,
+        window: WindowId,
+        action: &MenuAction,
+        shown: AccountEpoch,
+        current: AccountEpoch,
+    ) -> bool {
+        if *action != MenuAction::Toggle && !action.stays_open() {
+            self.show_account_menu(window, false);
+        }
+        if matches!(action, MenuAction::Account(_)) && shown != current {
+            self.windows.redraw(window);
+            return false;
+        }
+        true
+    }
 }
 
 impl DesktopHost {
@@ -119,25 +145,12 @@ impl DesktopHost {
         window: WindowId,
         intent: UiIntent,
     ) -> Result<(), HostError> {
-        let (action, is_open) = {
-            let mut core = self.core.borrow_mut();
-            let settings = core.settings.shared_snapshot();
-            let frame = core.account_frame();
-            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let shown = state.pressed(|drawn| Some(&drawn.account_epoch)).copied().unwrap_or(frame.epoch);
-            let props = MenuProps { epoch: shown, ..core.account_menu_from(&frame, state, &settings) };
-            let is_open = props.is_open;
-            let current = frame.epoch;
-            let Some(action) = feature_account::menu::intent_action(&props, intent) else { return Ok(()) };
-            if action != MenuAction::Toggle && !action.stays_open() {
-                core.show_account_menu(window, false);
-            }
-            if matches!(action, MenuAction::Account(_)) && shown != current {
-                core.windows.redraw(window);
-                return Ok(());
-            }
-            (action, is_open)
-        };
+        let (props, shown, current) = self.core.borrow().pressed_account_menu(window)?;
+        let is_open = props.is_open;
+        let Some(action) = feature_account::menu::intent_action(&props, intent) else { return Ok(()) };
+        if !self.core.borrow_mut().finish_menu_press(window, &action, shown, current) {
+            return Ok(());
+        }
         let ask = |ask| {
             self.core.borrow_mut().windows.ask_system(window, ask);
             Ok(())

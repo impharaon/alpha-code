@@ -116,11 +116,22 @@ impl CredentialFileStore {
     }
 
     fn sealed(&self, plaintext: &Value) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
+        self.sealed_with(None, plaintext)
+    }
+
+    fn sealed_with(
+        &self,
+        epoch: Option<AccountEpoch>,
+        plaintext: &Value,
+    ) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
         let bytes = serde_json::to_vec(plaintext).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         // No key store: refuse rather than write a login credential in plaintext.
         let sealed =
             self.sealer.seal(&bytes).map_err(|_| MutationFailure::definite(StorageFailure::KeyStoreUnavailable))?;
-        let envelope = json!({ "v": ENVELOPE_VERSION, "enc": encode_base64(&sealed) });
+        let envelope = match epoch {
+            Some(epoch) => json!({ "v": ENVELOPE_VERSION, "epoch": epoch.get(), "enc": encode_base64(&sealed) }),
+            None => json!({ "v": ENVELOPE_VERSION, "enc": encode_base64(&sealed) }),
+        };
         serde_json::to_vec(&envelope).map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }
 
@@ -130,6 +141,15 @@ impl CredentialFileStore {
         let sealed = envelope.get("enc").filter(|_| is_ours).and_then(Value::as_str).and_then(decode_base64);
         let plaintext = self.sealer.open(&sealed.ok_or(SealError::Unreadable)?)?;
         serde_json::from_slice(&plaintext).map_err(|_| SealError::Unreadable)
+    }
+
+    fn opened_auth(&self, bytes: &[u8]) -> Option<StoredAuth> {
+        let outer = envelope_epoch(bytes);
+        let stored = decode_auth(&self.opened(bytes).ok()?)?;
+        if outer.is_some_and(|epoch| epoch != stored.epoch) {
+            return None;
+        }
+        Some(stored)
     }
 
     /// The stored provider keys, for a change that writes all of them. A file nobody can open holds none, as when a start
@@ -153,26 +173,51 @@ impl CredentialFileStore {
                 None
             }
         };
-        let auth = read(LayoutKey::Auth, &self.auth);
+        let auth_raw = read_raw(&self.auth);
         let pkce = read(LayoutKey::Pkce, &self.pkce);
         let byok = read(LayoutKey::ByokKeys, &self.byok);
         let env = read(LayoutKey::EnvFile, &self.env);
         let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
-        let auth_read_failed = auth.is_none() && report.unreadable.contains(&LayoutKey::Auth);
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
         let over = self.read_over();
-        let mut restored = RestoredAccount {
-            over_before: over.as_ref().map(|note| note.epoch),
-            auth_is_over: auth_read_failed && over.as_ref().is_some_and(|note| note.auth_unreadable),
-            ..RestoredAccount::default()
-        };
-        if let Some(bytes) = auth {
-            let digest = Sha256Digest::hash_bytes(&bytes);
-            restored.auth_is_over =
-                over.as_ref().is_some_and(|note| note.auth_unreadable || note.auth_sha256 == Some(digest));
-            match self.opened(&bytes).ok().as_ref().and_then(decode_auth) {
-                Some(stored) => restored.auth = Some(stored),
-                None => unreadable(LayoutKey::Auth),
+        let mut restored =
+            RestoredAccount { over_before: over.as_ref().map(|note| note.epoch), ..RestoredAccount::default() };
+        match auth_raw {
+            Ok(RawReadOutcome::Missing) => {}
+            Err(_) => {
+                let stamp = file_stamp(&self.auth);
+                let covered = over.as_ref().is_some_and(|note| match note.unreadable {
+                    UnreadableCover::File(a, b) => stamp == Some((a, b)),
+                    UnreadableCover::DirBlocked => true,
+                    UnreadableCover::None => false,
+                });
+                restored.auth_is_over = covered;
+                if !covered {
+                    unreadable(LayoutKey::Auth);
+                }
+            }
+            Ok(RawReadOutcome::Bytes(bytes)) => {
+                let digest = Sha256Digest::hash_bytes(&bytes);
+                let stamp = file_stamp(&self.auth);
+                let decoded = self.opened_auth(&bytes);
+                let known_epoch = decoded.as_ref().map(|s| s.epoch).or_else(|| envelope_epoch(&bytes));
+                let covered = over.as_ref().is_some_and(|note| {
+                    known_epoch.is_some_and(|e| e < note.epoch)
+                        || note.auth_sha256 == Some(digest)
+                        || match note.unreadable {
+                            UnreadableCover::File(a, b) => {
+                                stamp == Some((a, b)) && known_epoch.is_none_or(|e| e <= note.epoch)
+                            }
+                            UnreadableCover::DirBlocked => known_epoch.is_none_or(|e| e <= note.epoch),
+                            UnreadableCover::None => false,
+                        }
+                });
+                restored.auth_is_over = covered;
+                match decoded {
+                    Some(stored) => restored.auth = Some(stored),
+                    None if !covered => unreadable(LayoutKey::Auth),
+                    None => {}
+                }
             }
         }
         if let Some(bytes) = pkce {
@@ -212,8 +257,8 @@ impl CredentialFileStore {
 
     /// The sign-in the note was about is not there any more. A note that stays is about no later one.
     fn forget_note(&self, slot: CredentialSlot) {
-        if slot == CredentialSlot::Auth {
-            self.remove(&self.over).ok();
+        if slot == CredentialSlot::Auth && self.remove(&self.over).is_err() {
+            let _ = fs::write(&self.over, b"");
         }
     }
 
@@ -236,7 +281,7 @@ impl Ports for CredentialFileStore {
         let slot = record.slot();
         let bytes = match record {
             CredentialRecord::Auth { epoch, identity, edition, table } => {
-                self.sealed(&encode_auth(epoch, identity, edition, table))?
+                self.sealed_with(Some(epoch), &encode_auth(epoch, identity, edition, table))?
             }
             CredentialRecord::ByokKeys(keys) => self.sealed(&encode_byok(keys))?,
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
@@ -259,14 +304,17 @@ impl Ports for CredentialFileStore {
         match read_raw(&self.auth) {
             Ok(RawReadOutcome::Missing) => {}
             Ok(RawReadOutcome::Bytes(bytes)) => {
-                let already_covered =
-                    self.opened(&bytes).ok().as_ref().and_then(decode_auth).is_some_and(|stored| stored.epoch < epoch);
+                let already_covered = envelope_epoch(&bytes).is_some_and(|stored_epoch| stored_epoch < epoch);
                 if !already_covered {
                     fields.insert(String::from("auth"), json!(Sha256Digest::hash_bytes(&bytes).to_hex()));
                 }
             }
             Err(_) => {
-                fields.insert(String::from("unreadable"), json!(true));
+                let marker = match file_stamp(&self.auth) {
+                    Some((a, b)) => json!([a, b]),
+                    None => json!(true),
+                };
+                fields.insert(String::from("unreadable"), marker);
             }
         }
         let note = Value::Object(fields).to_string();
@@ -370,10 +418,30 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
 }
 
+fn envelope_epoch(bytes: &[u8]) -> Option<AccountEpoch> {
+    let envelope: Value = serde_json::from_slice(bytes).ok()?;
+    if envelope.get("v")?.as_u64()? != ENVELOPE_VERSION || envelope.get("enc").and_then(Value::as_str).is_none() {
+        return None;
+    }
+    envelope.get("epoch").and_then(Value::as_u64).map(AccountEpoch::new)
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), u64::try_from(modified).unwrap_or(u64::MAX)))
+}
+
+enum UnreadableCover {
+    None,
+    File(u64, u64),
+    DirBlocked,
+}
+
 struct OverNote {
     epoch: AccountEpoch,
     auth_sha256: Option<Sha256Digest>,
-    auth_unreadable: bool,
+    unreadable: UnreadableCover,
 }
 
 fn decode_over(bytes: &[u8]) -> Option<OverNote> {
@@ -386,8 +454,12 @@ fn decode_over(bytes: &[u8]) -> Option<OverNote> {
         None | Some(Value::Null) => None,
         Some(hex) => Some(Sha256Digest::parse_hex(hex.as_str()?).ok()?),
     };
-    let auth_unreadable = value.get("unreadable").and_then(Value::as_bool).unwrap_or(false);
-    Some(OverNote { epoch, auth_sha256, auth_unreadable })
+    let unreadable = match value.get("unreadable") {
+        Some(Value::Bool(true)) => UnreadableCover::DirBlocked,
+        Some(Value::Array(pair)) if pair.len() == 2 => UnreadableCover::File(pair[0].as_u64()?, pair[1].as_u64()?),
+        _ => UnreadableCover::None,
+    };
+    Some(OverNote { epoch, auth_sha256, unreadable })
 }
 
 fn encode_byok(keys: &ByokKeyTable) -> Value {

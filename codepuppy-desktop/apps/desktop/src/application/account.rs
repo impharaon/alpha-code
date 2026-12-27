@@ -457,6 +457,31 @@ impl HostCore {
         account_binding::page_props(frame.reading.as_ref(), self.start.account_known(), &self.account.reads, locale)
     }
 
+    fn pressed_account_page(
+        &mut self,
+        window: WindowId,
+    ) -> Result<Option<(feature_account::ViewProps, AccountEpoch)>, HostError> {
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let locale = state.summary.locale;
+        let current = self.account.live_epoch();
+        let drawn = state
+            .pressed(|d| Some(d))
+            .map(|d| (d.page.as_ref().and_then(PresentedPage::account).cloned(), d.account_epoch));
+        let (props, shown) = match drawn {
+            Some((Some(props), shown)) => (props, shown),
+            Some((None, shown)) => (self.account_props_from(&self.account_frame(), locale), shown),
+            None => {
+                let frame = self.account_frame();
+                (self.account_props_from(&frame, locale), frame.epoch)
+            }
+        };
+        if shown != current {
+            self.windows.redraw(window);
+            return Ok(None);
+        }
+        Ok(Some((props, shown)))
+    }
+
     /// Tells every subscriber about the account domain's current state: the models domain its
     /// facts and, when the epoch advanced, the web surfaces and the egress fence.
     pub(super) fn publish_account(&mut self) {
@@ -634,29 +659,9 @@ impl DesktopHost {
     /// A press on the account page. The page and its epoch come from one reading; a press on a
     /// page of an earlier account does nothing and marks the window to be drawn anew.
     pub fn account_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = {
-            let mut guard = self.core.borrow_mut();
-            let core = &mut *guard;
-            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let locale = state.summary.locale;
-            let current = core.account.live_epoch();
-            let drawn = state
-                .pressed(|d| Some(d))
-                .map(|d| (d.page.as_ref().and_then(PresentedPage::account).cloned(), d.account_epoch));
-            let (props, shown) = match drawn {
-                Some((Some(props), shown)) => (props, shown),
-                Some((None, shown)) => (core.account_props_from(&core.account_frame(), locale), shown),
-                None => {
-                    let frame = core.account_frame();
-                    (core.account_props_from(&frame, locale), frame.epoch)
-                }
-            };
-            if shown != current {
-                core.windows.redraw(window);
-                return Ok(());
-            }
+        let action = self.core.borrow_mut().pressed_account_page(window)?.and_then(|(props, shown)| {
             feature_account::intent_action(&props, intent).map(|a| account_binding::stamp_epoch(a, shown))
-        };
+        });
         action.map_or(Ok(()), |action| self.account_action(window, action))
     }
 
@@ -1912,5 +1917,101 @@ mod tests {
         // A fresh sign-in started after the cancel still succeeds normally.
         desktop.sign_in("c");
         assert_eq!(desktop.host.account_snapshot().unwrap().account.unwrap().as_str(), "acct_c");
+    }
+
+    #[test]
+    fn restarting_with_locked_key_store_after_blocked_sign_out_reports_signed_out_and_cleans_up_auth_file() {
+        use codepuppy_account::{CredentialSealer, Ports, SealError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LockableSealer(Arc<AtomicBool>);
+        impl CredentialSealer for LockableSealer {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+                if !self.0.load(Ordering::SeqCst) {
+                    return Err(SealError::Unavailable);
+                }
+                Ok(plaintext.iter().map(|b| !b).collect())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+                if !self.0.load(Ordering::SeqCst) {
+                    return Err(SealError::Unavailable);
+                }
+                Ok(sealed.iter().map(|b| !b).collect())
+            }
+        }
+
+        let boot = |root: &Root, unlocked: &Arc<AtomicBool>| -> (Desktop, crate::Composition) {
+            let (browser, website) = (Arc::new(Browser::default()), Arc::new(Website::default()));
+            let system = HostEnvironment::system(|_| None);
+            let seams = HostSeams {
+                clock: system.clock,
+                ids: system.ids,
+                secrets: system.secrets,
+                key_store: Arc::new(OsMasterKeyStore::for_host(None, None)),
+                http: Arc::new(SystemHttpClient::default()),
+                browser: browser.clone(),
+                engine: None,
+                egress_listener: None,
+                process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
+                user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
+            };
+            let sealer: Arc<dyn CredentialSealer> = Arc::new(LockableSealer(Arc::clone(unlocked)));
+            let composition = crate::compose_with_sealer(
+                &root.layout(),
+                &EngineStorageRoots::IsolatedUnderDataRoot,
+                Arc::clone(&sealer),
+            )
+            .unwrap()
+            .with_package_sealer(sealer);
+            let diagnostics = Arc::new(RuntimeDiagnostics::default());
+            let ports = production_ports(&composition, BuildChannel::Dev, None, seams, diagnostics);
+            let carrier = Arc::clone(&ports.web_surfaces);
+            let mut environment = HostEnvironment::connected(ports).unwrap();
+            environment.gateway = website.clone();
+            environment.catalog_feed = None;
+            environment.cloud_transport = None;
+            let account =
+                AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+            let config =
+                HostConfig { workspace: None, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn };
+            let host = composition.desktop_host(config, environment);
+            let window = host.open_window(Surface::Account).window();
+            let _ = host.present(window, codepuppy_ui::host::Env::new(false, 1.0), 1280.0);
+            let desktop = Desktop { host, window, browser, website, carrier };
+            desktop.settle();
+            (desktop, composition)
+        };
+
+        let root = Root::new();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let creds_dir = root.0.join("credentials");
+        let has_auth_file = || {
+            codepuppy_platform::filesystem::read_folder(&creds_dir, 8, 64 * 1024)
+                .map(|f| f.files.contains_key("auth.json"))
+                .unwrap_or(false)
+        };
+        {
+            let (run1, composition) = boot(&root, &unlocked);
+            run1.sign_in("a");
+            assert!(has_auth_file());
+            let next = run1.epoch().next();
+            composition.credentials.note_sign_in_over(next).unwrap();
+            assert!(has_auth_file(), "blocked unlink left auth.json on disk");
+        }
+
+        // Run 2 restarts with key store LOCKED and disk writable: must report signed out (not unreadable) and delete `auth.json`.
+        unlocked.store(false, Ordering::SeqCst);
+        let (run2, _) = boot(&root, &unlocked);
+        assert_eq!(
+            (
+                run2.host.account_snapshot().unwrap().auth_state,
+                run2.host.unreadable_credentials(),
+                run2.host.core.borrow().account.is_sign_in_unreadable(),
+                has_auth_file(),
+            ),
+            (AuthState::SignedOut, Vec::<LayoutKey>::new(), false, false),
+        );
     }
 }

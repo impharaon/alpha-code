@@ -2684,9 +2684,9 @@ impl ExtensionsHost {
         Ok(true)
     }
 
-    /// Current removal-generation snapshot shared with foreign-import scans under one lock.
-    pub(super) fn removals(&self) -> RemovalTracker {
-        self.removals.clone()
+    /// Committed foreign entries and removal generations snapshotted under one host lock for a scan.
+    pub(super) fn foreign_scan_state(&self, open_project: Option<&ProjectId>) -> (Vec<ExistingEntry>, RemovalTracker) {
+        (self.existing_foreign_entries(open_project), self.removals.clone())
     }
 
     /// Committed entries active in the global scope and `open_project`, projected by

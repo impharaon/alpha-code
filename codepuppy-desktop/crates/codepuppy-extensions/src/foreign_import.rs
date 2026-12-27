@@ -824,17 +824,15 @@ impl ForeignImportSession {
         true
     }
 
-    /// Applies a fresh [`ScannedPlaces`] for `project` ONLY when `token` matches the active scan,
-    /// settles install names, agent references and fingerprints against `existing`, reconciles
-    /// selection (preserving choices on rescan and re-selecting failed entries that are still
-    /// importable so the user's next press retries only what failed), and moves to
-    /// [`ForeignImportPhase::Ready`].
+    /// Applies an already-settled [`ScannedPlaces`] (settled once inside [`crate::foreign::scan`])
+    /// for `project` ONLY when `token` matches the active scan, reconciles selection (preserving
+    /// choices on rescan and re-selecting failed entries that are still importable so the user's
+    /// next press retries only what failed), and moves to [`ForeignImportPhase::Ready`].
     pub fn apply_scan(
         &mut self,
         token: ForeignScanToken,
         project: Option<(ProjectId, CanonicalDirectory)>,
         scanned: ScannedPlaces,
-        existing: &[ExistingEntry],
         removals: RemovalTracker,
         preserve_selection: bool,
     ) -> bool {
@@ -842,8 +840,7 @@ impl ForeignImportSession {
             return false;
         }
         self.active_scan = None;
-        let ScannedPlaces { mut report, missing_env } = scanned;
-        settle_batch(&mut report.entries, existing);
+        let ScannedPlaces { report, missing_env } = scanned;
         let install_names: BTreeMap<ForeignIdentity, String> = report
             .entries
             .iter()
@@ -1382,7 +1379,6 @@ mod tests {
             scan_1,
             Some(proj.clone()),
             ScannedPlaces { report: report_1.clone(), missing_env: BTreeMap::new() },
-            &[],
             RemovalTracker::default(),
             false,
         ));
@@ -1440,7 +1436,6 @@ mod tests {
             rescan,
             Some(proj),
             ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
-            &existing_after,
             RemovalTracker::default(),
             true,
         ));
@@ -1507,7 +1502,6 @@ mod tests {
             closed_scan,
             None,
             ScannedPlaces { report: report.clone(), missing_env: BTreeMap::new() },
-            &[],
             RemovalTracker::default(),
             false,
         ));
@@ -1520,7 +1514,6 @@ mod tests {
             scan,
             Some(proj.clone()),
             ScannedPlaces { report, missing_env: BTreeMap::new() },
-            &[],
             RemovalTracker::default(),
             false,
         ));
@@ -1551,8 +1544,6 @@ mod tests {
             "/proj/.mcp.json",
             r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","@a/docs"]}}}"#,
         );
-        let report =
-            scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
         let existing = vec![ExistingEntry {
             kind: ForeignKind::McpServer,
             name: String::from("docs"),
@@ -1560,13 +1551,13 @@ mod tests {
             package_id: Some(PackageId::new("acme:docs").unwrap()),
             fingerprint: None,
         }];
+        let report = scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing });
         let mut session = ForeignImportSession::default();
         let scan = session.begin_scan().unwrap();
         assert!(session.apply_scan(
             scan,
             None,
             ScannedPlaces { report, missing_env: BTreeMap::new() },
-            &existing,
             RemovalTracker::default(),
             false,
         ));
@@ -1684,7 +1675,6 @@ mod tests {
                 report,
                 missing_env: BTreeMap::from([(proj_entry_id.clone(), vec![String::from("API_KEY")])]),
             },
-            &existing,
             RemovalTracker::default(),
             false,
         ));
@@ -1842,7 +1832,6 @@ mod tests {
             scan_1,
             None,
             ScannedPlaces { report: report_1, missing_env: BTreeMap::new() },
-            &[],
             tracker.clone(),
             false,
         ));
@@ -1879,7 +1868,6 @@ mod tests {
             rescan,
             None,
             ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
-            &[],
             tracker,
             true,
         ));
@@ -1903,7 +1891,6 @@ mod tests {
             initial,
             None,
             ScannedPlaces { report: report_initial, missing_env: BTreeMap::new() },
-            &[],
             RemovalTracker::default(),
             false,
         ));
@@ -1923,7 +1910,6 @@ mod tests {
             scan_1,
             None,
             ScannedPlaces { report: report_stale, missing_env: BTreeMap::new() },
-            &[],
             RemovalTracker::default(),
             false,
         ));
@@ -1935,7 +1921,6 @@ mod tests {
             scan_2,
             None,
             ScannedPlaces { report: report_current, missing_env: BTreeMap::new() },
-            &[],
             RemovalTracker::default(),
             false,
         ));

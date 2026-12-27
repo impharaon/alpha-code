@@ -839,15 +839,15 @@ impl ExtensionsScope {
     ) -> Job<Self> {
         let (host, env) = (Arc::clone(&self.host), self.foreign_env.clone());
         let work = move || {
-            let (existing, removals) = {
-                let held = host.lock().unwrap_or_else(PoisonError::into_inner);
-                (held.existing_foreign_entries(project.as_ref().map(|(id, _)| id)), held.removals())
-            };
-            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing.clone());
+            let (existing, removals) = host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .foreign_scan_state(project.as_ref().map(|(id, _)| id));
+            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing);
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
                 if let Some(page) = own.window(window) {
                     if standing.is_current() {
-                        page.foreign.apply_scan(scan, project, scanned, &existing, removals, preserve_selection);
+                        page.foreign.apply_scan(scan, project, scanned, removals, preserve_selection);
                     } else {
                         page.foreign.cancel_scan(scan);
                     }

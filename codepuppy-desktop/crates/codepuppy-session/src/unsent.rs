@@ -1133,9 +1133,10 @@ impl SessionService {
             }
             let mut rec = persisted.into_record();
             closed(&mut rec.key);
-            if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop {
+            if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop && !rec.is_in_draft() {
                 // No engine said that it has this chat, so no page shows it: until one says what became of the message
-                // it is a draft for the next new chat, and the user can send it.
+                // it is a draft for the next new chat, and the user can send it. One that is there already gave its
+                // draft back, which this document has, unless the user took it away since.
                 if let OutgoingPlace::Going { engine } | OutgoingPlace::Leaving { engine, .. } = rec.place {
                     (rec.place, rec.wish) =
                         (OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched }, OutgoingWish::None);

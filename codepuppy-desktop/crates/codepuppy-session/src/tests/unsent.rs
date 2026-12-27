@@ -1119,3 +1119,44 @@ fn a_restart_gives_back_what_was_there_whatever_was_done() {
     println!("{} states, {asides} of them with a message aside, and {steps} acts", seen.len());
     assert!(seen.len() > 500 && asides > 20, "it went through too little");
 }
+
+/// Nobody knows what became of the first message of a new chat. It is a draft again once, in the run that finds that out:
+/// no later start brings it a second time, and none brings back what the user took away.
+#[test]
+fn the_first_message_of_a_chat_comes_back_once_however_often_the_application_starts() {
+    let on = EngineGeneration::new(1);
+    let drafts = |sessions: &SessionService| {
+        let document: Value = serde_json::from_slice(&sessions.snapshot().unsent.encode()).unwrap();
+        let drafts = document.get("drafts").and_then(Value::as_object).into_iter().flat_map(|all| all.values());
+        drafts.map(|draft| draft["text"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+    };
+    for (is_known_before, is_taken_away) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("it timed out before: {is_known_before}, taken away: {is_taken_away}");
+        let mut sessions = run_with(UnsentTexts::default());
+        let new = key(1, None);
+        write(&mut sessions, &new, "begin");
+        let ids = SequentialIdMint::default();
+        let sent = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let id = sent.submission().message_id.clone();
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        if is_known_before {
+            let unknown = PromptReceipt::from(ambiguous(AmbiguousCause::Timeout));
+            let unknown = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..unknown };
+            sessions.end_outgoing_send(&id, Some(on), unknown, true);
+        }
+        let mut sessions = run_with(kept(&sessions));
+        assert_eq!(drafts(&sessions), ["begin"], "{what}: the next start");
+        assert_eq!(shown(&mut sessions, &key(2, None)), "begin", "{what}");
+        if is_taken_away {
+            write(&mut sessions, &key(2, None), "");
+            sessions.keep_drafts();
+        }
+        let left: &[&str] = if is_taken_away { &[] } else { &["begin"] };
+        for start in 2..=3 {
+            sessions = run_with(kept(&sessions));
+            assert_eq!(drafts(&sessions), left, "{what}: start {start}");
+        }
+    }
+}

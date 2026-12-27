@@ -82,6 +82,187 @@ pub enum MemoryScope {
     Project(ProjectId),
 }
 
+/// What a caller asks to do with one memory scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemoryRequest {
+    /// Read the scope as stored now. Never writes.
+    Read,
+    /// Apply edited text against the revision read by the caller.
+    Edit { expected: RevisionToken, text: String },
+    /// Confirm one candidate against the revision shown to the caller.
+    Confirm { expected: RevisionToken, id: MemoryEntryId },
+    /// Dismiss one candidate, deleting it, against the revision shown to the caller.
+    Dismiss { expected: RevisionToken, id: MemoryEntryId },
+}
+
+impl MemoryRequest {
+    /// Text written by an edit, preserved across interruption or refusal so the caller can compare drafts.
+    pub fn saved_text(&self) -> Option<String> {
+        match self {
+            Self::Edit { text, .. } => Some(text.clone()),
+            Self::Read | Self::Confirm { .. } | Self::Dismiss { .. } => None,
+        }
+    }
+}
+
+/// One queued memory operation tagged with caller `purpose`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryJobRecord<P> {
+    pub purpose: P,
+    pub scope: MemoryScope,
+    pub request: MemoryRequest,
+}
+
+/// Outcome of one queued memory operation at submission sequence `seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryDoneRecord<P, E> {
+    pub purpose: P,
+    pub seq: u64,
+    pub scope: MemoryScope,
+    pub saved_text: Option<String>,
+    pub result: Result<MemoryProjection, E>,
+}
+
+impl<P, E> MemoryDoneRecord<P, E> {
+    pub fn failed(seq: u64, job: MemoryJobRecord<P>, err: E) -> Self {
+        let saved_text = job.request.saved_text();
+        Self { purpose: job.purpose, seq, scope: job.scope, saved_text, result: Err(err) }
+    }
+
+    pub fn with_error(self, err: E) -> Self {
+        Self { result: Err(err), ..self }
+    }
+}
+
+/// Numbered `memory-context/` refresh result so older unread completions never overwrite newer refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySyncRecord<E> {
+    pub seq: u64,
+    pub result: Result<(), E>,
+}
+
+/// Drained memory operation results in submission order together with the newest context-sync outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryBatchRecord<P, E> {
+    pub jobs: Vec<MemoryDoneRecord<P, E>>,
+    pub context_sync: Option<MemorySyncRecord<E>>,
+}
+
+impl<P, E> Default for MemoryBatchRecord<P, E> {
+    fn default() -> Self {
+        Self { jobs: Vec::new(), context_sync: None }
+    }
+}
+
+/// Whether a background `memory-context/` refresh rewrites unconditionally or only on external file edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryRefreshKind {
+    Due,
+    IfEdited,
+}
+
+/// One worker outcome ready to be merged into [`MemoryWorkerState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettledMemoryItem<P, E> {
+    Job { done: MemoryDoneRecord<P, E>, sync: Option<MemorySyncRecord<E>> },
+    Refresh(Option<MemorySyncRecord<E>>),
+    RefreshFailed(MemorySyncRecord<E>),
+}
+
+/// Sequencing, retry-backoff, and monotonic sync-merging state of a background memory queue.
+#[derive(Debug)]
+pub struct MemoryWorkerState<P, E> {
+    refresh_in_flight: bool,
+    refresh_failed: bool,
+    local_jobs: Vec<MemoryDoneRecord<P, E>>,
+    local_sync: Option<MemorySyncRecord<E>>,
+    seq: u64,
+}
+
+impl<P, E> Default for MemoryWorkerState<P, E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P, E> MemoryWorkerState<P, E> {
+    pub const fn new() -> Self {
+        Self { refresh_in_flight: false, refresh_failed: false, local_jobs: Vec::new(), local_sync: None, seq: 0 }
+    }
+
+    pub const fn next_job_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// Decides whether a background context refresh should be queued now: an in-flight refresh prevents overlap,
+    /// and a failed refresh waits until `lane_idle_and_rested` before retrying so it never spins.
+    pub const fn decide_refresh(&self, is_due: bool, lane_idle_and_rested: bool) -> Option<MemoryRefreshKind> {
+        if self.refresh_in_flight {
+            return None;
+        }
+        let retry_due = is_due && !self.refresh_failed;
+        if !retry_due && !lane_idle_and_rested {
+            return None;
+        }
+        Some(if is_due { MemoryRefreshKind::Due } else { MemoryRefreshKind::IfEdited })
+    }
+
+    pub const fn note_refresh_queued(&mut self) {
+        self.refresh_in_flight = true;
+    }
+
+    pub fn note_refresh_refused(&mut self, seq: u64, err: E) {
+        self.refresh_failed = true;
+        self.local_sync = Some(MemorySyncRecord { seq, result: Err(err) });
+    }
+
+    pub fn note_job_refused(&mut self, done: MemoryDoneRecord<P, E>) {
+        self.local_jobs.push(done);
+    }
+
+    pub const fn local_pending(&self) -> usize {
+        self.local_jobs.len() + self.local_sync.is_some() as usize
+    }
+
+    /// Merges newly drained worker outcomes with locally recorded refusals, keeping jobs in submission `seq` order
+    /// and retaining only the highest-numbered `MemorySyncRecord` (`candidate.seq >= existing.seq`).
+    pub fn settle(&mut self, ended: impl IntoIterator<Item = SettledMemoryItem<P, E>>) -> MemoryBatchRecord<P, E> {
+        let mut jobs = std::mem::take(&mut self.local_jobs);
+        let mut context_sync = self.local_sync.take();
+        let mut keep_newest = |candidate: MemorySyncRecord<E>| {
+            if context_sync.as_ref().is_none_or(|existing| candidate.seq >= existing.seq) {
+                context_sync = Some(candidate);
+            }
+        };
+        for item in ended {
+            match item {
+                SettledMemoryItem::Job { done, sync } => {
+                    jobs.push(done);
+                    if let Some(sync) = sync {
+                        keep_newest(sync);
+                    }
+                }
+                SettledMemoryItem::Refresh(sync) => {
+                    self.refresh_in_flight = false;
+                    if let Some(sync) = sync {
+                        keep_newest(sync);
+                    }
+                }
+                SettledMemoryItem::RefreshFailed(sync) => {
+                    self.refresh_in_flight = false;
+                    keep_newest(sync);
+                }
+            }
+        }
+        if let Some(newest) = &context_sync {
+            self.refresh_failed = newest.result.is_err();
+        }
+        jobs.sort_by_key(|done| done.seq);
+        MemoryBatchRecord { jobs, context_sync }
+    }
+}
+
 /// The entries of one scope, in stored order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryDocument {
@@ -705,6 +886,27 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
             build_injection(project_document.as_ref().map(|(id, document)| (*id, document)), &private, settings);
         injection.unavailable = unavailable;
         injection
+    }
+
+    /// Applies `request` to `scope`, returning `(saved_text, projection)`.
+    pub fn apply(
+        &self,
+        scope: &MemoryScope,
+        request: MemoryRequest,
+    ) -> (Option<String>, Result<MemoryProjection, MemoryError>) {
+        match request {
+            MemoryRequest::Read => (None, self.read(scope)),
+            MemoryRequest::Edit { expected, text } => {
+                let result = self.edit(scope, &expected, &text).map(|outcome| outcome.projection);
+                (Some(text), result)
+            }
+            MemoryRequest::Confirm { expected, id } => {
+                (None, self.confirm(scope, &expected, &id).map(|outcome| outcome.projection))
+            }
+            MemoryRequest::Dismiss { expected, id } => {
+                (None, self.delete(scope, &expected, &[id]).map(|outcome| outcome.projection))
+            }
+        }
     }
 }
 

@@ -13,9 +13,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use codepuppy_contracts::entities::WindowId;
-use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_settings::DomainError as SettingsError;
-use codepuppy_workspace::{MemoryEntryId, MemoryProjection, MemoryScope};
+pub use codepuppy_workspace::MemoryRequest;
+use codepuppy_workspace::{
+    MemoryBatchRecord, MemoryDoneRecord, MemoryJobRecord, MemoryRefreshKind, MemorySyncRecord, MemoryWorkerState,
+    SettledMemoryItem,
+};
 
 use super::HostError;
 use super::background::TICK_EVERY;
@@ -24,19 +27,6 @@ use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitErr
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
-
-/// What the worker is asked to do with one scope.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MemoryRequest {
-    /// Read the scope as stored now. Never writes.
-    Read,
-    /// Apply a window's edited text against the revision it read.
-    Edit { expected: RevisionToken, text: String },
-    /// Confirm one candidate against the revision the window showed.
-    Confirm { expected: RevisionToken, id: MemoryEntryId },
-    /// Dismiss one candidate, deleting it, against the revision the window showed.
-    Dismiss { expected: RevisionToken, id: MemoryEntryId },
-}
 
 /// Who asked, and what the result is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,74 +39,18 @@ pub enum MemoryPurpose {
     Write(WindowId),
 }
 
-/// One queued memory job.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemoryJob {
-    pub purpose: MemoryPurpose,
-    pub scope: MemoryScope,
-    pub request: MemoryRequest,
-}
+pub type MemoryJob = MemoryJobRecord<MemoryPurpose>;
+pub type MemoryDone = MemoryDoneRecord<MemoryPurpose, HostError>;
+pub type MemorySyncOutcome = MemorySyncRecord<HostError>;
+pub type MemoryBatch = MemoryBatchRecord<MemoryPurpose, HostError>;
 
-/// What a queued job did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemoryDone {
-    pub purpose: MemoryPurpose,
-    /// The job's place among every job handed to the worker, refused ones included.
-    pub seq: u64,
-    pub scope: MemoryScope,
-    /// The text an edit wrote, so the window can tell whether it typed more meanwhile.
-    pub saved_text: Option<String>,
-    /// The projection after the job, at the revision it names.
-    pub result: Result<MemoryProjection, HostError>,
-}
-
-impl MemoryDone {
-    /// A job the worker ended on: nobody can say what became of it. A write is guarded by the revision it
-    /// named, so making it again never overwrites one that did land.
-    fn interrupted(seq: u64, job: MemoryJob) -> MemoryDone {
-        let saved_text = match job.request {
-            MemoryRequest::Edit { text, .. } => Some(text),
-            MemoryRequest::Read | MemoryRequest::Confirm { .. } | MemoryRequest::Dismiss { .. } => None,
-        };
-        MemoryDone { purpose: job.purpose, seq, scope: job.scope, saved_text, result: Err(HostError::Interrupted) }
-    }
-
-    /// The same job, which never began.
-    fn not_begun(self, reason: TaskSubmitError) -> MemoryDone {
-        MemoryDone { result: Err(reason.into()), ..self }
-    }
-}
-
-fn run(memory: &DesktopMemory, seq: u64, job: MemoryJob) -> MemoryDone {
-    let MemoryJob { purpose, scope, request } = job;
-    let (saved_text, result) = match request {
-        MemoryRequest::Read => (None, memory.read(&scope)),
-        MemoryRequest::Edit { expected, text } => {
-            let result = memory.edit(&scope, &expected, &text).map(|outcome| outcome.projection);
-            (Some(text), result)
-        }
-        MemoryRequest::Confirm { expected, id } => {
-            (None, memory.confirm(&scope, &expected, &id).map(|outcome| outcome.projection))
-        }
-        MemoryRequest::Dismiss { expected, id } => {
-            (None, memory.delete(&scope, &expected, &[id]).map(|outcome| outcome.projection))
-        }
-    };
-    MemoryDone { purpose, seq, scope, saved_text, result: result.map_err(HostError::Memory) }
-}
-
-/// Numbered `memory-context/` refresh result so older unread results never overwrite newer ones.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemorySyncOutcome {
-    pub seq: u64,
-    pub result: Result<(), HostError>,
-}
-
-/// Finished memory jobs together with the latest outcome of refreshing what running engines read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MemoryBatch {
-    pub jobs: Vec<MemoryDone>,
-    pub context_sync: Option<MemorySyncOutcome>,
+fn sync_outcome(
+    (seq, res): (
+        u64,
+        Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_contracts::storage::StorageFailure>>,
+    ),
+) -> MemorySyncOutcome {
+    MemorySyncOutcome { seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
 }
 
 enum LaneMeta {
@@ -129,60 +63,36 @@ enum LaneResult {
     ContextRefresh(Option<MemorySyncOutcome>),
 }
 
-/// [`run`], and what engines read of the memory follows it. Saved memory text and the refreshed
-/// engine copy (`memory-context/`) are reported separately so a saved edit is shown as saved while
-/// any `memory-context/` sync failure is surfaced on the memory injection rows.
+/// Executes `job` on `memory` and refreshes what engines read (`memory-context/`), reporting saved
+/// memory text and engine-copy sync separately.
 fn run_and_carry(
     memory: &DesktopMemory,
     context: Option<&MemoryContext>,
     seq: u64,
     job: MemoryJob,
 ) -> (MemoryDone, Option<MemorySyncOutcome>) {
-    let done = run(memory, seq, job);
-    let sync = context.map(|context| {
-        let (sync_seq, res) = context.refresh_numbered();
-        MemorySyncOutcome { seq: sync_seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
-    });
-    (done, sync)
+    let MemoryJob { purpose, scope, request } = job;
+    let (saved_text, result) = memory.apply(&scope, request);
+    let done = MemoryDone { purpose, seq, scope, saved_text, result: result.map_err(HostError::Memory) };
+    (done, context.map(|ctx| sync_outcome(ctx.refresh_numbered())))
 }
 
 /// The host's handle on the background memory worker.
 pub struct MemoryWorker {
-    /// Each accepted job is kept as what it becomes if the worker ends before it; background context
-    /// refreshes report their outcome back so stale sync errors clear once their cause is gone.
     lane: SerialLane<LaneResult, LaneMeta>,
     memory: Arc<DesktopMemory>,
     /// What engines read; `None` until the composition connects the data root's.
     context: Option<Arc<MemoryContext>>,
     /// When the worker was last asked to look for memory files other programs changed.
     looked: Option<Instant>,
-    /// Whether a background `follow()` refresh is already queued or running on the lane.
-    refresh_in_flight: bool,
-    /// Whether the most recent context refresh failed (retries wait `TICK_EVERY` instead of spinning).
-    refresh_failed: bool,
-    /// Refusals of jobs the lane did not accept.
-    local: Vec<MemoryDone>,
-    /// Refusal of a background context refresh the lane did not accept (e.g. `QueueFull`).
-    local_sync: Option<MemorySyncOutcome>,
-    /// The number of the last job handed over.
-    seq: u64,
+    state: MemoryWorkerState<MemoryPurpose, HostError>,
 }
 
 impl MemoryWorker {
     /// Starts the worker on the memory that lies behind `writes`.
     pub fn start(memory: Arc<DesktopMemory>, writes: Arc<WriteGate>) -> MemoryWorker {
         let lane = SerialLane::start_behind("codepuppy-memory-worker", QUEUE_CAPACITY, Some(writes));
-        MemoryWorker {
-            lane,
-            memory,
-            context: None,
-            looked: None,
-            refresh_in_flight: false,
-            refresh_failed: false,
-            local: Vec::new(),
-            local_sync: None,
-            seq: 0,
-        }
+        MemoryWorker { lane, memory, context: None, looked: None, state: MemoryWorkerState::new() }
     }
 
     pub fn service(&self) -> Arc<DesktopMemory> {
@@ -195,46 +105,33 @@ impl MemoryWorker {
     }
 
     /// Queues a refresh of what engines read when the settings or the open projects changed, and a look
-    /// at the memory files themselves every [`TICK_EVERY`]. Nothing is read or written here. The outcome
-    /// comes back via [`MemoryBatch::context_sync`], including when the lane is full.
+    /// at the memory files themselves every [`TICK_EVERY`]. Nothing is read or written here.
     pub fn follow(&mut self) {
         let Some(context) = self.context.clone() else { return };
-        if self.refresh_in_flight {
-            return;
-        }
-        let due = context.is_due();
         let rested = self.lane.pending() == 0 && self.looked.is_none_or(|looked| looked.elapsed() >= TICK_EVERY);
-        let retry_due = due && !self.refresh_failed;
-        if !retry_due && !rested {
-            return;
-        }
+        let Some(kind) = self.state.decide_refresh(context.is_due(), rested) else { return };
         let sync_context = Arc::clone(&context);
         let refresh = move || {
-            let outcome =
-                if due { Some(sync_context.refresh_numbered()) } else { sync_context.refresh_if_edited_numbered() };
-            LaneResult::ContextRefresh(outcome.map(|(seq, res)| MemorySyncOutcome {
-                seq,
-                result: res.map_err(|failure| SettingsError::Unwritten(failure).into()),
-            }))
+            let outcome = match kind {
+                MemoryRefreshKind::Due => Some(sync_context.refresh_numbered()),
+                MemoryRefreshKind::IfEdited => sync_context.refresh_if_edited_numbered(),
+            };
+            LaneResult::ContextRefresh(outcome.map(sync_outcome))
         };
         match self.lane.submit(LaneMeta::ContextRefresh, refresh) {
             Ok(()) => {
                 self.looked = Some(Instant::now());
-                self.refresh_in_flight = true;
+                self.state.note_refresh_queued();
             }
-            Err(refused) => {
-                self.refresh_failed = true;
-                self.local_sync =
-                    Some(MemorySyncOutcome { seq: context.next_sync_seq(), result: Err(refused.reason.into()) });
-            }
+            Err(refused) => self.state.note_refresh_refused(context.next_sync_seq(), refused.reason.into()),
         }
     }
 
     /// Queues `job`. Never reads or writes the file itself; a full or stopped worker refuses.
     pub fn submit(&mut self, job: MemoryJob) {
-        self.seq += 1;
-        let (memory, context, seq) = (Arc::clone(&self.memory), self.context.clone(), self.seq);
-        let interrupted = MemoryDone::interrupted(seq, job.clone());
+        let seq = self.state.next_job_seq();
+        let (memory, context) = (Arc::clone(&self.memory), self.context.clone());
+        let interrupted = MemoryDone::failed(seq, job.clone(), HostError::Interrupted);
         let run = move || {
             let (done, context_sync) = run_and_carry(&memory, context.as_deref(), seq, job);
             LaneResult::Job { done, context_sync }
@@ -242,53 +139,37 @@ impl MemoryWorker {
         if let Err(refused) = self.lane.submit(LaneMeta::Job(interrupted), run)
             && let LaneMeta::Job(done) = refused.meta
         {
-            self.local.push(done.not_begun(refused.reason));
+            self.state.note_job_refused(done.with_error(refused.reason.into()));
         }
     }
 
     fn settled(&mut self, ended: Vec<LaneOutcome<LaneResult, LaneMeta>>) -> MemoryBatch {
-        let mut jobs = std::mem::take(&mut self.local);
-        let mut context_sync = self.local_sync.take();
-        let mut keep_newest = |candidate: MemorySyncOutcome| {
-            if context_sync.as_ref().is_none_or(|existing| candidate.seq >= existing.seq) {
-                context_sync = Some(candidate);
+        let next_seq = || self.context.as_ref().map_or(u64::MAX, |ctx| ctx.next_sync_seq());
+        let items = ended.into_iter().map(|outcome| match outcome {
+            LaneOutcome::Completed { result: LaneResult::Job { done, context_sync }, .. } => {
+                SettledMemoryItem::Job { done, sync: context_sync }
             }
-        };
-        for outcome in ended {
-            match outcome {
-                LaneOutcome::Completed { result: LaneResult::Job { done, context_sync: sync }, .. } => {
-                    jobs.push(done);
-                    if let Some(sync) = sync {
-                        keep_newest(sync);
-                    }
-                }
-                LaneOutcome::Completed { result: LaneResult::ContextRefresh(sync), .. } => {
-                    self.refresh_in_flight = false;
-                    if let Some(sync) = sync {
-                        keep_newest(sync);
-                    }
-                }
-                LaneOutcome::Aborted { meta: LaneMeta::Job(interrupted) } => jobs.push(interrupted),
-                LaneOutcome::Aborted { meta: LaneMeta::ContextRefresh } => {
-                    self.refresh_in_flight = false;
-                    let seq = self.context.as_ref().map_or(u64::MAX, |ctx| ctx.next_sync_seq());
-                    keep_newest(MemorySyncOutcome { seq, result: Err(HostError::Interrupted) });
-                }
-                LaneOutcome::NotBegun { meta: LaneMeta::Job(done) } => {
-                    jobs.push(done.not_begun(TaskSubmitError::WorkerStopped));
-                }
-                LaneOutcome::NotBegun { meta: LaneMeta::ContextRefresh } => {
-                    self.refresh_in_flight = false;
-                    let seq = self.context.as_ref().map_or(u64::MAX, |ctx| ctx.next_sync_seq());
-                    keep_newest(MemorySyncOutcome { seq, result: Err(TaskSubmitError::WorkerStopped.into()) });
-                }
+            LaneOutcome::Completed { result: LaneResult::ContextRefresh(sync), .. } => SettledMemoryItem::Refresh(sync),
+            LaneOutcome::Aborted { meta: LaneMeta::Job(interrupted) } => {
+                SettledMemoryItem::Job { done: interrupted, sync: None }
             }
-        }
-        if let Some(newest) = &context_sync {
-            self.refresh_failed = newest.result.is_err();
-        }
-        jobs.sort_by_key(|done| done.seq);
-        MemoryBatch { jobs, context_sync }
+            LaneOutcome::Aborted { meta: LaneMeta::ContextRefresh } => {
+                SettledMemoryItem::RefreshFailed(MemorySyncOutcome {
+                    seq: next_seq(),
+                    result: Err(HostError::Interrupted),
+                })
+            }
+            LaneOutcome::NotBegun { meta: LaneMeta::Job(done) } => {
+                SettledMemoryItem::Job { done: done.with_error(TaskSubmitError::WorkerStopped.into()), sync: None }
+            }
+            LaneOutcome::NotBegun { meta: LaneMeta::ContextRefresh } => {
+                SettledMemoryItem::RefreshFailed(MemorySyncOutcome {
+                    seq: next_seq(),
+                    result: Err(TaskSubmitError::WorkerStopped.into()),
+                })
+            }
+        });
+        self.state.settle(items)
     }
 
     /// Results that are ready now, in submission order. Never waits.
@@ -334,7 +215,7 @@ impl MemoryWorker {
 
     /// Jobs queued and not yet drained.
     pub fn pending(&self) -> usize {
-        self.lane.pending() + self.local.len() + usize::from(self.local_sync.is_some())
+        self.lane.pending() + self.state.local_pending()
     }
 }
 
@@ -345,10 +226,10 @@ mod tests {
     use std::sync::Mutex;
 
     use codepuppy_contracts::entities::ProjectId;
-    use codepuppy_contracts::primitives::MutationFailure;
+    use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
     use codepuppy_platform::SystemClock;
-    use codepuppy_workspace::{MemoryCommitError, MemoryPorts};
+    use codepuppy_workspace::{MemoryCommitError, MemoryPorts, MemoryScope};
 
     use super::*;
     use crate::composition::local::{MemoryPortsBox, SharedClock};

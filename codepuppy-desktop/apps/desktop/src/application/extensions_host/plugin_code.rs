@@ -7,9 +7,9 @@ impl ExtensionsHost {
     /// Records the quarantines the ledger does not hold yet, republishing after each.
     pub(super) fn save_quarantines(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
         while let Some(quarantine) = self.unsaved.first().cloned() {
-            let committed = self.db(at)?.record_host_code_quarantine_tx(&quarantine)?;
+            self.db(at)?.record_host_code_quarantine_tx(&quarantine)?;
             self.unsaved.remove(0);
-            self.settle(committed, at)?;
+            self.settle(at)?;
         }
         Ok(())
     }
@@ -158,17 +158,14 @@ impl ExtensionsHost {
         if is_supervisor_tripped {
             self.unsaved.retain(|quarantine| &quarantine.package.id != id);
             for key in self.host_code_keys(id) {
-                let committed = self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
-                self.settle(committed, at)?;
+                self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
+                self.settle(at)?;
             }
             self.supervisor.reenable(id)?;
         } else {
             self.reload()?;
-            if let Some(snapshot) = self.committed.snapshot.clone() {
-                let outcome = self.store.republish(&snapshot)?;
-                self.committed.snapshot = Some(outcome.snapshot);
-                self.load_noted();
-            }
+            self.publish(at)?;
+            self.load_noted();
         }
         self.note_turned();
         Ok(())

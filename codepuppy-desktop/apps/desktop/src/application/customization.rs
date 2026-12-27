@@ -5085,6 +5085,84 @@ mod tests {
         );
     }
 
+    /// While the list the engines read cannot be written, as on a full disk, a change is in the ledger alone.
+    fn hold_the_list(desk: &Desk) -> PathBuf {
+        let list = desk.compose().runtime_snapshot.path().to_path_buf();
+        std::fs::remove_file(&list).ok();
+        write_durable(&list.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        list
+    }
+
+    #[test]
+    fn nobody_is_told_that_a_package_is_there_which_no_engine_knows_of() {
+        let desk = Desk::new("list-unwritten");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        for by_chat in [false, true] {
+            let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+            let list = hold_the_list(&desk);
+            install_first(&mut rt);
+            assert_eq!(error(&rt), Some(CustomizationError::SnapshotUnpublished.into()));
+            assert_eq!(generation(&desk, &key), Some(1), "its rows are there");
+
+            // Asked for again while that is so, it is not there either.
+            let ask = |rt: &Runtime<WindowShell>| {
+                let asked = host(rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT);
+                asked.map(|asked| asked.wait(Duration::ZERO, || true))
+            };
+            assert_eq!(ask(&rt), Err(HubInstallRefusal::Unavailable));
+
+            codepuppy_platform::own_files::remove_folder(&list).unwrap();
+            if by_chat {
+                assert_eq!(ask(&rt), Ok(Some(true)));
+            } else {
+                host(&rt).customization_action(rt.state.window(), CustomizationAction::Install(item.clone())).unwrap();
+                settle(&mut rt);
+            }
+            assert!(desk.published_package(&key).is_some(), "by chat: {by_chat}");
+            drop(rt);
+            // Nothing is left for the next start to make up for.
+            let mut rt = desk.start();
+            assert_eq!(host(&rt).ledger_recovery(), LedgerRecovery::default());
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item.clone())).unwrap();
+            settle(&mut rt);
+        }
+    }
+
+    #[test]
+    fn what_a_later_change_published_already_fails_no_import_after_it() {
+        let fx = ForeignFixture::new("owed-and-made-up-for");
+        let desk = Desk::new("foreign-owed-and-made-up-for");
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelp cleanly.\n");
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        let list = hold_the_list(&desk);
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, Some(PageDialog::Import), "its list could not be written");
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+
+        // The user switches it off meanwhile, which publishes both.
+        let key = desk.ledger().installed_packages().unwrap()[0].key.clone();
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host(&rt).customization_action(rt.state.window(), off).unwrap();
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Disabled)));
+
+        fx.put(&fx.home.join(".claude/agents/later.md"), b"---\nname: later\n---\nHelp later.\n");
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshForeign).unwrap();
+        settle(&mut rt);
+        let at = props_of(&rt).foreign.rows.iter().position(|row| row.name == "later").unwrap();
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ToggleForeign(at)).unwrap();
+        settle(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None, "{:?}", props_of(&rt).foreign.rows);
+        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 2);
+    }
+
     /// The engine gives up on an answer long before a user has to have decided.
     #[test]
     fn an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone() {
@@ -7481,7 +7559,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
             .unwrap()
             .iter()
             .find(|p| p["entries"][0]["hostName"] == "scoped_a")
-            .expect("flush_unpublished must publish scoped_a");
+            .expect("what comes next must publish scoped_a");
         assert_eq!(
             pkg_a["options"][FOREIGN_TOOL_FILTER_OPTION],
             json!("{\"disabled_tools\":[\"delete\"]}"),

@@ -132,9 +132,9 @@ use codepuppy_storage::packages_db::{
     TrustDecision, content_of, write_tree,
 };
 use codepuppy_storage::{
-    CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
-    LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, read_raw, relative_path,
-    resolve_data_layout, resolve_engine_storage_paths, write_durable,
+    EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding, PackagesDb,
+    PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, read_raw, relative_path, resolve_data_layout,
+    resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
 use serde_json::{Map, Value, json};
@@ -264,6 +264,7 @@ impl From<PublishError> for CustomizationError {
         match error {
             PublishError::FilesUnwritten(failure) => Self::FilesUnwritten(failure),
             PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
+            PublishError::Ledger(error) => Self::Ledger(error),
         }
     }
 }
@@ -1146,8 +1147,6 @@ pub struct ExtensionsHost {
     store: PackagesLedgerStore,
     /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
     roots: Option<PackageRoots>,
-    /// Committed transactions whose runtime snapshot publication or finish failed; retried before the next change.
-    unpublished: Vec<(Option<PackageKey>, CommittedTx)>,
     /// Whether the engines that run work by the user's own configuration, which they load with the packages.
     configuration: ConfigurationUse,
     supervisor: HostCodeSupervisor,
@@ -1437,7 +1436,6 @@ impl ExtensionsHost {
         let mut host = Self {
             store,
             roots,
-            unpublished: Vec::new(),
             configuration: ConfigurationUse::default(),
             supervisor,
             unsaved: Vec::new(),
@@ -1787,7 +1785,7 @@ impl ExtensionsHost {
 
     /// Applies what storage recovered according to the extensions domain's recovery rules.
     fn apply_recovered(&mut self, recovered: RecoveredLedger, now: UtcTimestamp, startup: bool) {
-        let RecoveredLedger { read, proof, pending, quarantined, left_attempts } = recovered;
+        let RecoveredLedger { read, quarantined, left_attempts } = recovered;
         let committed = match self.project_committed(read) {
             Ok(committed) => committed,
             Err(error) => {
@@ -1815,18 +1813,12 @@ impl ExtensionsHost {
             })
             .collect();
         let disposition = plan_startup_recovery(startup, stored_quarantines, begun);
-        let raw_snapshot = self.committed.snapshot.clone();
         if disposition.publish_snapshot {
             if let Some(plan) = self.plan_secret_opens() {
                 self.apply_secret_opens(plan.run());
             }
             self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(disposition.restore_quarantines);
-            self.publish(&proof).ok();
-        }
-        if let Some(snapshot) = &raw_snapshot
-            && let Some(outcome) = self.store.finish_pending(pending, snapshot, now)
-        {
-            self.committed.snapshot = Some(outcome.snapshot);
+            self.publish(now).ok();
         }
         let on = self.decide_usable();
         self.turns.starts_with(on);
@@ -1933,11 +1925,10 @@ impl ExtensionsHost {
         }
     }
 
-    /// Writes the runtime snapshot the ledger derived from the rows last read, which `proof` shows
-    /// are committed.
-    fn publish(&mut self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
+    /// Writes the runtime snapshot the ledger derived from the rows last read, with whatever is owed.
+    fn publish(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
         let snapshot = self.committed.snapshot.clone().ok_or(CustomizationError::SnapshotUnpublished)?;
-        let outcome = self.store.publish(proof, &snapshot)?;
+        let outcome = self.store.publish(&snapshot, at)?;
         self.committed.snapshot = Some(outcome.snapshot);
         Ok(())
     }
@@ -1948,49 +1939,17 @@ impl ExtensionsHost {
         self.store.tell_nothing_installed();
     }
 
-    /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
-    /// transaction committed and remembered in `self.unpublished` so the next press or startup's
-    /// recovery republishes it without duplicating the commit.
-    fn settle(&mut self, committed: CommittedTx, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        self.settle_for(None, committed, at)
-    }
-
-    fn settle_for(
-        &mut self,
-        key: Option<PackageKey>,
-        committed: CommittedTx,
-        at: UtcTimestamp,
-    ) -> Result<(), CustomizationError> {
-        let outcome = self.reload().and_then(|()| self.publish(committed.proof())).map(|()| {
-            self.note_turned();
-            self.load_noted();
-        });
-        if let Err(error) = outcome {
-            self.unpublished.push((key, committed));
-            return Err(error);
+    /// Has the engines go by what is committed, where they do not yet: after a change, and before anybody is told that
+    /// something is there which an earlier one could not publish.
+    fn settle(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        if !self.store.owes()? {
+            return Ok(());
         }
-        self.db(at)?.finish(committed, at)?;
+        self.reload()?;
+        self.publish(at)?;
+        self.note_turned();
+        self.load_noted();
         Ok(())
-    }
-
-    fn has_unpublished(&self, key: &PackageKey) -> bool {
-        self.unpublished.iter().any(|(pending, _)| pending.as_ref() == Some(key))
-    }
-
-    fn flush_unpublished(&mut self, at: UtcTimestamp) -> Result<HashSet<PackageKey>, CustomizationError> {
-        let mut published = HashSet::new();
-        let pending = std::mem::take(&mut self.unpublished);
-        let mut iter = pending.into_iter();
-        while let Some((key, tx)) = iter.next() {
-            if let Err(error) = self.settle_for(key.clone(), tx, at) {
-                self.unpublished.extend(iter);
-                return Err(error);
-            }
-            if let Some(key) = key {
-                published.insert(key);
-            }
-        }
-        Ok(published)
     }
 
     /// Installs (or updates) one package in a single transaction. The package is admitted first:
@@ -2022,7 +1981,7 @@ impl ExtensionsHost {
                 }
             }
         }
-        let committed = self.db(at)?.commit_package_files(&record, trees, config, make_executable, at).map_err(
+        self.db(at)?.commit_package_files(&record, trees, config, make_executable, at).map_err(
             |error| match error {
                 PackageCommitError::FilesUnwritten(failure) => CustomizationError::FilesUnwritten(failure),
                 PackageCommitError::SkillsUnreadable(_) => CustomizationError::SnapshotUnpublished,
@@ -2032,12 +1991,11 @@ impl ExtensionsHost {
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&record.package_id);
         self.forget_connectors(|key, _| key.id == record.package_id);
-        self.settle_for(Some(key), committed, at)
+        self.settle(at)
     }
 
     /// Switches a package on or off. The extensions domain decides the command against the
-    /// ledger's own rows and commits it through the ledger; what that commit still owes the engine
-    /// is handed out by the ledger's recovery and published here at once.
+    /// ledger's own rows and commits it through the ledger.
     pub fn set_enabled(&mut self, key: &PackageKey, enabled: bool, at: UtcTimestamp) -> Result<(), CustomizationError> {
         let command = ExtensionsCommand::SetEnabled { id: key.id.clone(), scope: key.scope.clone(), enabled };
         self.switch(key, None, command, enabled, at)
@@ -2072,9 +2030,7 @@ impl ExtensionsHost {
         }
         let db = self.db(at)?;
         apply_command(&mut db.extension_snapshot()?, command, db)?;
-        for owed in db.recover_incomplete_transactions(at)?.pending {
-            self.settle(owed, at)?;
-        }
+        self.settle(at)?;
         if !enabled {
             self.end_connectors(|own, entry| own == key && part.is_none_or(|part| part == entry));
         }
@@ -2096,9 +2052,9 @@ impl ExtensionsHost {
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
         let options = entered.options.into_iter().map(|(option, value)| (option, value.to_string())).collect();
         let config = PackageConfig { options, secrets: entered.secrets };
-        let committed = self.db(at)?.save_package_config(key, &config, at)?;
+        self.db(at)?.save_package_config(key, &config, at)?;
         self.forget_connectors(|own, _| own == key);
-        self.settle(committed, at)
+        self.settle(at)
     }
 
     /// Ends the sign-in that waits for the user as cancelled. Returns the number of this turn, each one more than the
@@ -2119,8 +2075,8 @@ impl ExtensionsHost {
         // Whatever was observed of a connector was observed with them.
         self.forget_connectors(|_, _| true);
         let Some(db) = self.existing()? else { return Ok(()) };
-        let committed = db.forget_credentials_tx(at)?;
-        self.settle(committed, at)
+        db.forget_credentials_tx(at)?;
+        self.settle(at)
     }
 
     /// Uninstalls a package; a preinstalled one leaves a tombstone so it is never reinstalled
@@ -2128,11 +2084,11 @@ impl ExtensionsHost {
     pub fn uninstall(&mut self, key: &PackageKey, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
         self.save_quarantines(at).ok();
-        let committed = self.db(at)?.uninstall_package_tx(key, at)?;
+        self.db(at)?.uninstall_package_tx(key, at)?;
         // Of what they agreed to before, nothing may bring it back.
         self.removals.record_removal(key.clone());
         self.end_connectors(|own, _| own == key);
-        self.settle(committed, at)
+        self.settle(at)
     }
 
     /// Every engine that runs works by the packages as they were with `change`. Returns whether one waited for
@@ -2488,6 +2444,10 @@ impl ExtensionsHost {
             InstallDecision::Withdrawn => return Err(CustomizationError::Withdrawn),
             InstallDecision::AsksUser => return Err(CustomizationError::ConsentChanged),
             InstallDecision::IsThere => {
+                if let Err(error) = self.settle(self.last_seen) {
+                    answer.failed(&error);
+                    return Err(error);
+                }
                 answer.installed();
                 return Ok(InstallStep::IsThere);
             }
@@ -2543,6 +2503,7 @@ impl ExtensionsHost {
             }
         };
         if self.decide(definition, directory.as_ref(), InstallConsent::None, false) == InstallDecision::IsThere {
+            self.settle(self.last_seen).map_err(|_| HubInstallRefusal::Unavailable)?;
             return Ok(AwaitedInstall::is_there());
         }
         let subject = subject_of(definition, directory.as_ref());
@@ -2653,7 +2614,7 @@ impl ExtensionsHost {
             InstallDecision::Withdrawn => return Err(CustomizationError::Withdrawn),
             InstallDecision::AsksUser => return Err(CustomizationError::ConsentChanged),
             InstallDecision::Removed => return Ok(false),
-            InstallDecision::IsThere => return Ok(true),
+            InstallDecision::IsThere => return self.settle(at).map(|()| true),
             InstallDecision::Goes => {}
         }
         let previous = self.committed.packages.iter().find(|row| row.key == key);
@@ -2727,7 +2688,7 @@ impl ExtensionsHost {
                         .and_then(Value::as_str),
                     stored_tool_filter: runtime
                         .map_or(StoredToolFilter::Absent, |rt| inspect_stored_tool_filter(&rt.options)),
-                    is_published: !self.has_unpublished(&row.key),
+                    is_published: runtime.is_some_and(|package| self.store.has_published(package)),
                 }
             })
             .collect();
@@ -2746,11 +2707,12 @@ impl ExtensionsHost {
         let target = item.target_scope.as_ref().map_err(|failure| *failure)?;
         let plugin = item.plugin.as_ref().map_err(|failure| *failure)?.clone();
         self.observe(at);
-        let published = self.flush_unpublished(at).map_err(foreign_failure_of)?;
         let accepted = plugin.accept().map_err(|_| ForeignFailure::InvalidDefinition)?;
         accepted.definition.check_names().map_err(|_| ForeignFailure::InvalidDefinition)?;
         let definition = &accepted.definition;
         let key = PackageKey { id: definition.id.clone(), scope: target.install_scope() };
+        let was_published = self.runtime_package(&key).is_some_and(|package| self.store.has_published(package));
+        self.settle(at).map_err(foreign_failure_of)?;
         let existing = self.existing_foreign_entries(target.project_id());
         let removed_since = self.removals.removed_since(&key, item.removal_stamp);
         match decide_foreign_install(
@@ -2760,7 +2722,7 @@ impl ExtensionsHost {
             item.content_fingerprint,
             removed_since,
         ) {
-            ForeignInstallDecision::AlreadyCommitted => return Ok(published.contains(&key)),
+            ForeignInstallDecision::AlreadyCommitted => return Ok(!was_published),
             ForeignInstallDecision::RemovedSinceAsked => return Err(ForeignFailure::Removed),
             ForeignInstallDecision::Commit => {}
         }

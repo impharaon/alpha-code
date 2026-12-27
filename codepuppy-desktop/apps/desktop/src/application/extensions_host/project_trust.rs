@@ -58,7 +58,7 @@ impl ExtensionsHost {
         self.save_quarantines(at).ok();
         let record =
             ProjectTrustRecord { project, path, decision, prompt_version: TRUST_PROMPT_VERSION, decided_at: at };
-        let committed = self.db(at)?.record_project_trust_tx(&record)?;
-        self.settle(committed, at)
+        self.db(at)?.record_project_trust_tx(&record)?;
+        self.settle(at)
     }
 }

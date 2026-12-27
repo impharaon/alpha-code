@@ -290,6 +290,12 @@ impl CommittedTx {
     }
 }
 
+/// A journal entry that is not done.
+enum LeftOverTx {
+    Prepared(PreparedTx),
+    Committed(CommittedTx),
+}
+
 /// Directories a cleanup removed, and those it could not remove now (left for the next recovery).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cleanup {
@@ -319,10 +325,6 @@ impl RecoveryReport {
     /// The ledger is fully recovered; the startup runtime snapshot may be published from it.
     pub const fn proof(&self) -> &LedgerCommit {
         &self.proof
-    }
-
-    pub(super) fn into_parts(self) -> (Vec<CommittedTx>, LedgerCommit) {
-        (self.pending, self.proof)
     }
 }
 
@@ -1166,6 +1168,38 @@ impl PackagesDb {
     /// content directories no live entry or committed row references are removed. Changes are refused
     /// until this has run.
     pub fn recover_incomplete_transactions(&self, at: UtcTimestamp) -> Result<RecoveryReport, PackagesDbError> {
+        let mut aborted = Vec::new();
+        let mut pending = Vec::new();
+        let mut cleanup = Cleanup::default();
+        for left in self.left_over()? {
+            match left {
+                LeftOverTx::Prepared(prepared) => {
+                    cleanup.absorb(self.abort(&prepared, at)?);
+                    aborted.push(prepared.tx_id);
+                }
+                LeftOverTx::Committed(committed) => pending.push(committed),
+            }
+        }
+        cleanup.absorb(self.collect_garbage()?);
+        self.secure_files()?;
+        self.recovered.store(true, Ordering::SeqCst);
+        Ok(RecoveryReport { aborted, pending, cleanup, proof: LedgerCommit(()) })
+    }
+
+    /// The changes that are committed while what they are published in is not: the journal is where that is kept, for
+    /// the next publication as for the next start.
+    pub(super) fn owed(&self) -> Result<Vec<CommittedTx>, PackagesDbError> {
+        let left = self.left_over()?.into_iter();
+        Ok(left
+            .filter_map(|left| match left {
+                LeftOverTx::Committed(committed) => Some(committed),
+                LeftOverTx::Prepared(_) => None,
+            })
+            .collect())
+    }
+
+    /// The journal entries that are not done, the oldest first.
+    fn left_over(&self) -> Result<Vec<LeftOverTx>, PackagesDbError> {
         let rows: Vec<(String, String, Option<String>, String)> = {
             let connection = self.lock();
             let mut statement = connection.prepare(
@@ -1176,12 +1210,13 @@ impl PackagesDb {
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect::<Result<_, _>>()?
         };
-        let mut aborted = Vec::new();
-        let mut pending = Vec::new();
-        let mut cleanup = Cleanup::default();
+        let mut found = Vec::new();
         for (id, state, staging_dir, after_json) in rows {
             let tx_id = TxId::parse(id)?;
             let expected = self.staging.join(tx_id.as_str());
+            if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
+                return Err(PackagesDbError::Integrity);
+            }
             let tx_state = if state == "prepared" {
                 IncompleteTxState::Prepared
             } else {
@@ -1191,28 +1226,17 @@ impl PackagesDb {
                     collect_garbage: after.collect_garbage,
                 }
             };
-            match decide_left_over_tx(tx_state) {
-                LeftOverAction::Undo => {
-                    if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
-                        return Err(PackagesDbError::Integrity);
-                    }
-                    cleanup.absorb(self.abort(&PreparedTx { tx_id: tx_id.clone(), staging: expected }, at)?);
-                    aborted.push(tx_id);
-                }
-                LeftOverAction::Finish { republish, sweep } => {
-                    let staging = staging_dir.map(PathBuf::from);
-                    if staging.as_ref().is_some_and(|dir| *dir != expected) {
-                        return Err(PackagesDbError::Integrity);
-                    }
-                    let after = AfterCommit { runtime_snapshot: republish, collect_garbage: sweep };
-                    pending.push(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) });
-                }
-            }
+            found.push(match decide_left_over_tx(tx_state) {
+                LeftOverAction::Undo => LeftOverTx::Prepared(PreparedTx { tx_id, staging: expected }),
+                LeftOverAction::Finish { republish, sweep } => LeftOverTx::Committed(CommittedTx {
+                    tx_id,
+                    staging: staging_dir.map(PathBuf::from),
+                    after: AfterCommit { runtime_snapshot: republish, collect_garbage: sweep },
+                    proof: LedgerCommit(()),
+                }),
+            });
         }
-        cleanup.absorb(self.collect_garbage()?);
-        self.secure_files()?;
-        self.recovered.store(true, Ordering::SeqCst);
-        Ok(RecoveryReport { aborted, pending, cleanup, proof: LedgerCommit(()) })
+        Ok(found)
     }
 
     /// Removes staging directories of no live transaction, and content trees and credentials no committed row

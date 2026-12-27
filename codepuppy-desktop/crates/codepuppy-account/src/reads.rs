@@ -297,20 +297,15 @@ mod tests {
         assert!(reads.begin_overview(e1, ns(2)));
         reads.end_status(e1, true);
         assert_eq!(reads.settle_overview(e1, Ok(overview_said(100)), false), OverviewFollowUp::None);
-        assert_eq!(
+        assert!(
             reads.take_focus_refresh(ns(7)),
-            true,
             "wallet initial-load read before returning to the main window must not consume the top-up mark"
         );
         reads.begin_status(e1);
         assert!(reads.begin_overview(e1, ns(7)));
         reads.end_status(e1, true);
         assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-        assert_eq!(
-            reads.take_focus_refresh(ns(8)),
-            false,
-            "quiet once balance was read after returning to main window"
-        );
+        assert!(!reads.take_focus_refresh(ns(8)), "quiet once balance was read after returning to main window");
 
         // Without any wallet activity (top-up mark clear), a stale refresh where overview succeeds but status
         // could not be dispatched must clear asked_at so the next focus retries status too.
@@ -318,9 +313,8 @@ mod tests {
         assert!(reads.begin_overview(e1, ns(40)));
         reads.note_status_unasked();
         assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-        assert_eq!(
+        assert!(
             reads.take_focus_refresh(ns(41)),
-            true,
             "unasked status without top-up mark must invalidate asked_at so next focus retries"
         );
         reads.begin_status(e1);

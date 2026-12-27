@@ -1352,11 +1352,7 @@ mod tests {
         release_w1.send(()).unwrap();
         desktop.settle();
         let w2_page = desktop.wallet_says().unwrap();
-        assert_eq!(
-            w2_page.contains("account.unreachable"),
-            false,
-            "W1's failure receipt must never pollute W2: {w2_page}"
-        );
+        assert!(!w2_page.contains("account.unreachable"), "W1's failure receipt must never pollute W2: {w2_page}");
     }
 
     #[test]
@@ -1419,7 +1415,7 @@ mod tests {
             assert_eq!(menu.summary, None, "B's menu must not show A's summary");
         }
         let wallet_node = format!("{:?}", desktop.host.wallet_page(wallet_win).unwrap());
-        assert_eq!(wallet_node.contains("account.unreachable"), false, "wallet must not show A's trouble under B");
+        assert!(!wallet_node.contains("account.unreachable"), "wallet must not show A's trouble under B");
     }
 
     #[test]

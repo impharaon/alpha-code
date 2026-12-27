@@ -1836,7 +1836,7 @@ fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays(
 
 /// Orders that only a walk with a fourth trouble comes upon, each followed through everything its events can lead to.
 /// The engine that lets go of the first message takes the later one in, which only the queue says in the next run: the
-/// first is none any more then.
+/// first is none any more then. And what was written for one engine is no answer to what is to be written for the next.
 #[test]
 fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     use Event::*;
@@ -1858,7 +1858,11 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         EngineStarts,
         Enqueued,
     ];
-    let ways = [(unheard, first_is_let_go.to_vec())];
+    let mut writes_late =
+        vec![Press, Pump, Saved(true), Pump, SendLost, PressChanged, Pump, Saved(true), Pump, SendLost];
+    writes_late.extend([LookedUp, Press, Pump, OtherAccount, Press, EngineStarts, Pump, Saved(true), Pump, Pump]);
+    writes_late.extend([Saved(true), Saved(true)]);
+    let ways = [(unheard, first_is_let_go.to_vec()), (World::initial(1, 3, &fx, &mut cache), writes_late)];
     let wrong = ways.map(|(world, way)| {
         let mut open = vec![(way.as_slice(), world)];
         while let Some((way, world)) = open.pop() {
@@ -1872,5 +1876,5 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         }
         Ok::<_, String>(())
     });
-    assert_eq!(wrong, [Ok(())]);
+    assert_eq!(wrong, [Ok(()), Ok(())]);
 }

@@ -1225,6 +1225,10 @@ impl SessionService {
     ) {
         let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
         let Some(ActiveStep::Save { for_engine: asked }) = rec.active_step else { return };
+        if asked.is_some() && asked != for_engine {
+            // An earlier write, with that of the message as it goes out now still under way behind it.
+            return;
+        }
         rec.active_step = None;
         if asked != for_engine {
             // A write from before the message was sent once more.

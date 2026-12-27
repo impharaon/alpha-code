@@ -52,9 +52,9 @@ pub use gateway::{
 pub use overview::{AccountOverview, ActivePlan, QuotaWindow};
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
-    AccountOrigin, AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels,
-    RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInChange,
-    SignInGrant, SignInLeft, SignInOutcome, StoredAuth, StoredKeysReader,
+    AccountOrigin, AccountReading, AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange,
+    PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
+    SignInChange, SignInGrant, SignInLeft, SignInOutcome, StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.

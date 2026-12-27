@@ -110,10 +110,19 @@ pub enum AccountOrigin {
     SignedIn(AccountId),
 }
 
+/// Atomic point-in-time reading of the account state needed to project a frame or judge a press.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountReading {
+    pub snapshot: Snapshot,
+    pub pending_nonce: Option<String>,
+    pub chosen_edition: Edition,
+}
+
 /// A browser sign-in or sign-out step run off the UI frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignInChange {
     Start {
+        attempt: u64,
         edition: Edition,
         verifier_bytes: [u8; VERIFIER_BYTES],
         nonce_bytes: [u8; NONCE_BYTES],
@@ -243,8 +252,12 @@ struct State {
     discovery_known: bool,
     pkce: Option<PkceChallengeState>,
     pkce_known: bool,
-    /// Monotonic identifier of the current sign-in attempt; incremented whenever an attempt starts, cancels or ends.
-    sign_in_attempt: u64,
+    /// Monotonic counter of sign-in attempts minted up to now.
+    next_sign_in_attempt: u64,
+    /// Highest sign-in attempt revoked by cancel or epoch end; any attempt `<=` this opens no browser and accepts nothing.
+    revoked_sign_in_up_to: u64,
+    /// Attempt identifier of the currently active `pkce` challenge or in-flight `accepted_exchange`.
+    active_sign_in_attempt: u64,
     /// `(attempt, verifier)` of the callback currently being exchanged, cleared if cancelled or superseded.
     accepted_exchange: Option<(u64, String)>,
     byok: ByokKeyTable,
@@ -267,16 +280,24 @@ struct State {
 }
 
 impl State {
+    fn revoke_attempts(&mut self) -> u64 {
+        self.next_sign_in_attempt = self.next_sign_in_attempt.saturating_add(1);
+        self.revoked_sign_in_up_to = self.next_sign_in_attempt;
+        self.active_sign_in_attempt = 0;
+        self.pkce = None;
+        self.pkce_known = true;
+        self.accepted_exchange = None;
+        self.revoked_sign_in_up_to
+    }
+
     /// Begins a new epoch: every token, status and open renewal of the previous identity is
     /// dropped in the same step. BYOK keys, environment secrets and the last login discovery are
     /// kept (the desktop baseline keeps discovery until a later token response replaces it).
     fn next_epoch(&mut self) -> bool {
-        let had_pkce = self.pkce.take().is_some();
-        self.pkce_known = true;
-        self.sign_in_attempt = self.sign_in_attempt.saturating_add(1);
+        let had_pkce = self.pkce.is_some();
+        self.revoke_attempts();
         self.epoch = self.epoch.next();
         self.restored_epoch = None;
-        self.accepted_exchange = None;
         self.revision = self.revision.next();
         self.credentials = CredentialTable::default();
         self.status = None;
@@ -439,7 +460,9 @@ impl AccountService {
                 discovery_known: false,
                 pkce: None,
                 pkce_known: false,
-                sign_in_attempt: 0,
+                next_sign_in_attempt: 0,
+                revoked_sign_in_up_to: 0,
+                active_sign_in_attempt: 0,
                 accepted_exchange: None,
                 byok: ByokKeyTable::default(),
                 byok_known: false,
@@ -486,6 +509,15 @@ impl AccountService {
         self.state().snapshot(self.registry.other_edition())
     }
 
+    pub fn reading(&self) -> AccountReading {
+        let state = self.state();
+        AccountReading {
+            snapshot: state.snapshot(self.registry.other_edition()),
+            pending_nonce: state.pkce.as_ref().map(|pending| pending.state_nonce.clone()),
+            chosen_edition: state.chosen_edition,
+        }
+    }
+
     pub fn is_signed_in(&self) -> bool {
         self.state().auth == AuthState::SignedIn
     }
@@ -529,17 +561,24 @@ impl AccountService {
         change: SignInChange,
     ) -> Result<SignInOutcome, DomainError> {
         match change {
-            SignInChange::Start { edition, verifier_bytes, nonce_bytes, lifetime_ms } => {
+            SignInChange::Start { attempt, edition, verifier_bytes, nonce_bytes, lifetime_ms } => {
                 let verifier = base64url(&verifier_bytes);
                 let nonce = base64url(&nonce_bytes);
                 let challenge = code_challenge(&verifier);
-                self.begin_pkce_sign_in(nonce.clone(), Redacted::new(verifier), lifetime_ms)?;
+                if self.begin_pkce_sign_in_for(attempt, nonce.clone(), Redacted::new(verifier), lifetime_ms)?.is_none()
+                {
+                    return Ok(SignInOutcome::Cancelled);
+                }
                 if let Err(error) = gateway.open_authorize(edition, &nonce, &challenge) {
                     // Roll back only this attempt's challenge so a concurrent window's newer sign-in stays intact.
                     self.cancel_pkce_if_nonce(&nonce);
                     return Err(DomainError::Gateway(error));
                 }
-                self.state().chosen_edition = edition;
+                let mut state = self.state();
+                if attempt <= state.revoked_sign_in_up_to {
+                    return Ok(SignInOutcome::Cancelled);
+                }
+                state.chosen_edition = edition;
                 Ok(SignInOutcome::Started { nonce })
             }
             SignInChange::Cancel => {
@@ -549,7 +588,7 @@ impl AccountService {
             SignInChange::ClearCancelled(revoked_attempt) => {
                 let should_clear = {
                     let state = self.state();
-                    state.sign_in_attempt <= revoked_attempt && state.pkce.is_none()
+                    state.active_sign_in_attempt <= revoked_attempt && state.pkce.is_none()
                 };
                 if should_clear {
                     let _ = self.ports.clear(CredentialSlot::Pkce);
@@ -571,7 +610,8 @@ impl AccountService {
     pub fn restore_pending_sign_in(&self, pending: PkceChallengeState) -> Snapshot {
         let mut state = self.state();
         if !state.pkce_known && state.pkce.is_none() {
-            state.sign_in_attempt = state.sign_in_attempt.saturating_add(1);
+            state.next_sign_in_attempt = state.next_sign_in_attempt.saturating_add(1);
+            state.active_sign_in_attempt = state.next_sign_in_attempt;
             state.pkce = Some(pending);
             state.pkce_known = true;
         }
@@ -637,7 +677,8 @@ impl AccountService {
             && state.pkce.is_none()
             && let Some(pending) = pending_sign_in
         {
-            state.sign_in_attempt = state.sign_in_attempt.saturating_add(1);
+            state.next_sign_in_attempt = state.next_sign_in_attempt.saturating_add(1);
+            state.active_sign_in_attempt = state.next_sign_in_attempt;
             state.pkce = Some(pending);
             state.pkce_known = true;
         }
@@ -666,6 +707,35 @@ impl AccountService {
         }
     }
 
+    /// Mints a monotonic sign-in attempt identifier at press time so any subsequent cancel
+    /// or epoch end revokes even a start that is still queued.
+    pub fn reserve_sign_in_attempt(&self) -> u64 {
+        let mut state = self.state();
+        state.next_sign_in_attempt = state.next_sign_in_attempt.saturating_add(1);
+        state.next_sign_in_attempt
+    }
+
+    fn begin_pkce_sign_in_for(
+        &self,
+        attempt: u64,
+        state_nonce: String,
+        code_verifier: Redacted<String>,
+        lifetime_ms: Option<u32>,
+    ) -> Result<Option<Applied>, DomainError> {
+        let pending = PkceChallengeState::new(state_nonce, code_verifier, self.clock.now_utc(), lifetime_ms)?;
+        let mut state = self.state();
+        if attempt == 0 || attempt <= state.revoked_sign_in_up_to {
+            return Ok(None);
+        }
+        state.next_sign_in_attempt = state.next_sign_in_attempt.max(attempt);
+        let persisted = self.ports.store(CredentialRecord::Pkce(&pending));
+        state.active_sign_in_attempt = attempt;
+        state.pkce = Some(pending);
+        state.pkce_known = true;
+        state.accepted_exchange = None;
+        Ok(Some(self.applied(&state, persisted)))
+    }
+
     /// Starts a browser sign-in. The nonce and verifier come from the adapter's random source;
     /// the challenge replaces any earlier one and is persisted so a cold-start callback finds it.
     pub fn begin_pkce_sign_in(
@@ -677,7 +747,8 @@ impl AccountService {
         let pending = PkceChallengeState::new(state_nonce, code_verifier, self.clock.now_utc(), lifetime_ms)?;
         let mut state = self.state();
         let persisted = self.ports.store(CredentialRecord::Pkce(&pending));
-        state.sign_in_attempt = state.sign_in_attempt.saturating_add(1);
+        state.next_sign_in_attempt = state.next_sign_in_attempt.saturating_add(1);
+        state.active_sign_in_attempt = state.next_sign_in_attempt;
         state.pkce = Some(pending);
         state.pkce_known = true;
         state.accepted_exchange = None;
@@ -687,10 +758,7 @@ impl AccountService {
     /// Abandons the pending browser sign-in: a callback that arrives later or is currently exchanging finds nothing to match.
     pub fn cancel_pkce_sign_in(&self) -> Applied {
         let mut state = self.state();
-        state.sign_in_attempt = state.sign_in_attempt.saturating_add(1);
-        state.pkce = None;
-        state.pkce_known = true;
-        state.accepted_exchange = None;
+        state.revoke_attempts();
         let persisted = self.ports.clear(CredentialSlot::Pkce);
         self.applied(&state, persisted)
     }
@@ -771,7 +839,7 @@ impl AccountService {
         if expired {
             return Err(DomainError::PkceExpired);
         }
-        state.accepted_exchange = Some((state.sign_in_attempt, consumed.code_verifier.expose_secret().clone()));
+        state.accepted_exchange = Some((state.active_sign_in_attempt, consumed.code_verifier.expose_secret().clone()));
         Ok(PkceExchange { expected_epoch: state.epoch, code: callback.code, code_verifier: consumed.code_verifier })
     }
 
@@ -796,11 +864,25 @@ impl AccountService {
             return Err(DomainError::StaleEpoch);
         }
         if state.accepted_exchange.as_ref().is_none_or(|(attempt, verifier)| {
-            *attempt != state.sign_in_attempt || verifier != exchange.code_verifier.expose_secret()
+            *attempt == 0
+                || *attempt <= state.revoked_sign_in_up_to
+                || *attempt != state.active_sign_in_attempt
+                || verifier != exchange.code_verifier.expose_secret()
         }) {
             return Err(DomainError::PkceMissing);
         }
         Ok(self.commit_sign_in(state, grant, table, received))
+    }
+
+    /// Unconditionally advances the epoch, drops all live credentials, renewals and pending challenges
+    /// in memory, wakes renewal waiters, and clears the persisted PKCE slot when a challenge was held or unread.
+    fn advance_epoch(&self, state: &mut State) {
+        let pkce_was_unknown = !state.pkce_known;
+        let had_pkce = state.next_epoch();
+        self.settled.notify_all();
+        if pkce_was_unknown || had_pkce {
+            let _ = self.ports.clear(CredentialSlot::Pkce);
+        }
     }
 
     fn commit_sign_in(
@@ -810,12 +892,8 @@ impl AccountService {
         table: CredentialTable,
         received: (UtcTimestamp, MonotonicInstant),
     ) -> Applied {
-        let clear_pkce = !state.pkce_known || state.next_epoch();
+        self.advance_epoch(&mut state);
         state.auth_known = true;
-        self.settled.notify_all();
-        if clear_pkce {
-            let _ = self.ports.clear(CredentialSlot::Pkce);
-        }
         // End any earlier stored identity on disk FIRST, regardless of whether the key store can seal the new one.
         let _ = self.end_stored(&mut state);
         state.identity = Some(grant.identity);
@@ -848,12 +926,8 @@ impl AccountService {
     }
 
     fn sign_out_locked(&self, state: &mut State) -> Persisted {
-        let clear_pkce = !state.pkce_known || state.next_epoch();
+        self.advance_epoch(state);
         state.auth_known = true;
-        self.settled.notify_all();
-        if clear_pkce {
-            let _ = self.ports.clear(CredentialSlot::Pkce);
-        }
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
@@ -899,9 +973,12 @@ impl AccountService {
         stored
     }
 
-    /// The credential for exactly `purpose`, refused when absent or expired.
+    /// The credential for exactly `purpose`, refused when absent, signed out or expired.
     pub fn credential_for(&self, purpose: TokenPurpose) -> Result<CredentialLease, DomainError> {
         let state = self.state();
+        if state.auth != AuthState::SignedIn {
+            return Err(DomainError::Credential(CredentialError::NotHeld(purpose)));
+        }
         let token = state.credentials.token_for(purpose, self.time_for(&state))?.clone();
         Ok(CredentialLease { epoch: state.epoch, generation: state.generation, purpose, token })
     }
@@ -964,9 +1041,7 @@ impl AccountService {
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
-                if state.next_epoch() {
-                    let _ = self.ports.clear(CredentialSlot::Pkce);
-                }
+                self.advance_epoch(&mut state);
                 state.auth = AuthState::ReauthRequired;
                 let persisted = self.end_stored(&mut state);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
@@ -1007,15 +1082,10 @@ impl AccountService {
         }
     }
 
-    /// Immediately revokes any pending or exchanging browser sign-in attempt in memory without I/O.
-    /// Returns the attempt counter so a deferred disk cleanup never removes a newer challenge.
+    /// Immediately revokes every sign-in attempt up to this press (queued, pending or exchanging) in memory
+    /// without I/O. Returns the revoked watermark so a deferred disk cleanup never removes a newer challenge.
     pub fn revoke_pending_sign_in(&self) -> u64 {
-        let mut state = self.state();
-        state.sign_in_attempt = state.sign_in_attempt.saturating_add(1);
-        state.pkce = None;
-        state.pkce_known = true;
-        state.accepted_exchange = None;
-        state.sign_in_attempt
+        self.state().revoke_attempts()
     }
 
     /// Atomically re-checks proactive renewal eligibility, generation and failure backoff at execution time
@@ -1111,6 +1181,9 @@ impl AccountService {
                 let state = self.state();
                 if state.epoch != epoch {
                     return Err(DomainError::StaleEpoch);
+                }
+                if state.auth != AuthState::SignedIn {
+                    return Err(DomainError::NotSignedIn);
                 }
                 (state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?, state.generation)
             };
@@ -1331,10 +1404,14 @@ impl AccountService {
         if state.epoch != epoch {
             return Err(DomainError::StaleEpoch);
         }
-        let credential = match state.credentials.token_for(purpose, self.time_for(&state)) {
-            Ok(token) => Some(Some(token.access_token.clone())),
-            Err(CredentialError::Expired(_)) => Some(None),
-            Err(_) => None,
+        let credential = if state.auth == AuthState::SignedIn {
+            match state.credentials.token_for(purpose, self.time_for(&state)) {
+                Ok(token) => Some(Some(token.access_token.clone())),
+                Err(CredentialError::Expired(_)) => Some(None),
+                Err(_) => None,
+            }
+        } else {
+            None
         };
         let route = self.route(&state, process, manual).ok().map(|route| route.model_route().base_url);
         let platform = credential.zip(route).map(|(credential, base_url)| PlatformModels { base_url, credential });

@@ -8,18 +8,21 @@ pub use codepuppy_account::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, base64url, code_challenge,
 };
 use codepuppy_account::{
-    AccountOverview, ActivePlan, AuthState, Edition, EndpointKey, EnvSecretName, EnvironmentKey, MembershipState,
-    ProcessEndpointOverrides, Snapshot as AccountSnapshot,
+    AccountOverview, AccountReading, ActivePlan, AuthState, Edition, EndpointKey, EnvSecretName, EnvironmentKey,
+    MembershipState, ProcessEndpointOverrides, Snapshot as AccountSnapshot,
 };
 use codepuppy_cloud::{LedgerAmount, LedgerKind, LedgerTransaction, SpendSource, daily_spend, spend_sources};
+use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
-use feature_account::menu::{MenuSummary, TrendView};
+use codepuppy_ui::{
+    ChoiceLabel, I18nCatalog, Locale, Message, ThemeChoice, format_change, format_money, grouped, yuan,
+};
+use feature_account::menu::{MenuAccount, MenuProps, MenuSummary, TrendView};
 use feature_account::{
-    AccountEditionChoice, AccountViewState, AmountView, BillView, Loaded, OverviewView, PlanView, QuotaView,
-    SignedInView, SpendView, WebPage,
+    AccountEditionChoice, AccountViewState, AmountView, BillView, FeatureAction as AccountAction, Loaded, OverviewView,
+    PlanView, QuotaView, SignedInView, SpendView, ViewProps, WebPage,
 };
 
 use super::wall_time::WallTime;
@@ -61,6 +64,68 @@ pub const fn web_path(page: WebPage) -> &'static str {
 pub fn account_name(snapshot: &AccountSnapshot) -> Option<String> {
     let contact = snapshot.summary.as_ref().map(|summary| summary.masked_phone_or_email.trim());
     contact.filter(|contact| !contact.is_empty()).map(str::to_owned)
+}
+
+/// Translates one atomic `reading` and `reads` into [`ViewProps`].
+pub(crate) fn page_props(
+    reading: Option<&AccountReading>,
+    known: bool,
+    reads: &AccountReads,
+    locale: Locale,
+) -> ViewProps {
+    let shown = reading.filter(|_| known);
+    let shown_reads = reads.shown(shown.map(|r| r.snapshot.epoch));
+    let state = if reading.is_some() && shown.is_none() {
+        AccountViewState::Reading
+    } else {
+        state(shown.map(|r| &r.snapshot), shown.and_then(|r| r.pending_nonce.as_deref()), shown_reads, locale)
+    };
+    let edition = reading.map(|r| choice_of(r.chosen_edition)).unwrap_or_default();
+    ViewProps { state, edition }
+}
+
+/// Translates one atomic `reading` and `reads` into [`MenuProps`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_props(
+    reading: Option<&AccountReading>,
+    known: bool,
+    epoch: AccountEpoch,
+    reads: &AccountReads,
+    locale: Locale,
+    scheme: ThemeChoice,
+    is_open: bool,
+    is_copied: bool,
+) -> MenuProps {
+    let shown = reading.filter(|_| known).map(|r| &r.snapshot);
+    let shown_reads = reads.shown(shown.map(|s| s.epoch));
+    let account = match shown {
+        None if reading.is_some() => MenuAccount::Reading,
+        Some(snapshot) if snapshot.summary.is_some() => MenuAccount::SignedIn,
+        _ => MenuAccount::SignedOut,
+    };
+    MenuProps {
+        is_open,
+        account,
+        epoch,
+        edition: reading.map(|r| choice_of(r.chosen_edition)).unwrap_or_default(),
+        name: shown.and_then(account_name),
+        summary: shown_reads.overview.said.as_ref().map(|said| menu_summary(said, locale)),
+        scheme,
+        version: version_label(locale),
+        is_copied,
+    }
+}
+
+/// Stamps `shown` onto an account action derived from a presented frame.
+pub(crate) fn stamp_epoch(action: AccountAction, shown: AccountEpoch) -> AccountAction {
+    match action {
+        AccountAction::SignOut { .. } => AccountAction::SignOut { epoch: shown },
+        AccountAction::Reauthenticate { .. } => AccountAction::Reauthenticate { epoch: shown },
+        AccountAction::Read { what, .. } => AccountAction::Read { what, epoch: shown },
+        AccountAction::ExportBills { .. } => AccountAction::ExportBills { epoch: shown },
+        AccountAction::OpenWeb { page, .. } => AccountAction::OpenWeb { page, epoch: shown },
+        other @ (AccountAction::SignIn(_) | AccountAction::CancelSignIn) => other,
+    }
 }
 
 /// What the account page shows of the published snapshot, the short code of a pending sign-in and what the

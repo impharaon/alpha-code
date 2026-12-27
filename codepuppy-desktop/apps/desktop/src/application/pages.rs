@@ -56,6 +56,7 @@ impl Place {
 pub(super) struct Drawing<'a> {
     pub(super) window: WindowId,
     pub(super) state: &'a WindowState,
+    pub(super) account: &'a account::AccountFrame,
     /// The models as this window resolves them ([`HostCore::window_models`]).
     pub(super) models: &'a ModelsSnapshot,
     /// What the rail is drawn from, while it is open.
@@ -75,7 +76,9 @@ impl HostCore {
             Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
             Place::Rail => self.draw_page(Surface::Workspace, drawing),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
-            Place::Account => Some(feature_account::menu::view(&self.account_menu(drawing.state, settings))),
+            Place::Account => {
+                Some(feature_account::menu::view(&self.account_menu_from(drawing.account, drawing.state, settings)))
+            }
             Place::Notices => {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
@@ -126,7 +129,7 @@ impl HostCore {
 
     /// The page `surface`.
     fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
-        let Drawing { window, state, page, .. } = *drawing;
+        let Drawing { state, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => feature_conversation::view(page?.conversation()?),
@@ -138,7 +141,7 @@ impl HostCore {
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),
             Surface::Settings => feature_settings::view(&page?.settings()?.props),
-            Surface::Account => feature_account::view(&self.account_page(window)),
+            Surface::Account => feature_account::view(page?.account()?),
         })
     }
 

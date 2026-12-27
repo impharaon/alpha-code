@@ -326,3 +326,132 @@ fn an_unreadable_credential_noted_over_at_lower_or_equal_epoch_stays_ended_after
     let later_read = store.read_restored().restored;
     assert_eq!((later_read.auth.map(|a| a.identity), later_read.auth_is_over), (Some(new_id), false));
 }
+
+#[test]
+fn an_unreadable_end_note_covers_only_what_lay_there_and_ended_sign_in_with_locked_keystore_is_signed_out() {
+    use std::sync::atomic::AtomicBool;
+
+    struct LockableSealer(AtomicBool);
+    impl CredentialSealer for LockableSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            FlipSealer.seal(plaintext)
+        }
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            FlipSealer.open(sealed)
+        }
+    }
+
+    // 1. Item 8: Run 1 signs in A (epoch 2), signs out (epoch 3) while `auth.json` unlink fails (`note_sign_in_over(3)` runs unlocked);
+    // Run 2 restarts with key store LOCKED -> `auth_is_over` is true and `unreadable` is empty ("signed out", not "unreadable").
+    let sealer = Arc::new(LockableSealer(AtomicBool::new(true)));
+    let (store_8, _, root_8) = store("locked-after-signout", sealer.clone());
+    let (tbl, old_id) = (table(), identity());
+    store_8
+        .store(CredentialRecord::Auth {
+            epoch: AccountEpoch::new(2),
+            identity: Some(&old_id),
+            edition: Some(Edition::Cn),
+            table: &tbl,
+        })
+        .unwrap();
+    store_8.note_sign_in_over(AccountEpoch::new(3)).unwrap();
+    sealer.0.store(false, Ordering::SeqCst);
+    let locked_report = store_8.read_restored();
+    assert_eq!(
+        (locked_report.restored.auth, locked_report.restored.auth_is_over, locked_report.unreadable),
+        (None, true, Vec::<LayoutKey>::new()),
+    );
+    let _ = root_8;
+}
+
+#[test]
+fn an_unreadable_end_note_covers_only_what_lay_there_and_never_a_sign_in_stored_after_it() {
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    fn chmod(mode: &str, path: &Path) {
+        assert!(Command::new("/bin/chmod").arg(mode).arg(path).status().unwrap().success());
+    }
+
+    struct LockableSealer(AtomicBool);
+    impl CredentialSealer for LockableSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            FlipSealer.seal(plaintext)
+        }
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            FlipSealer.open(sealed)
+        }
+    }
+
+    let (tbl, old_id) = (table(), identity());
+    // Item 6: `auth.json` is unreadable (0000) when `note_sign_in_over(2)` runs -> covers that exact file,
+    // and NEVER covers Account B stored afterwards (epoch 3) even when `signed-out.json` could not be removed.
+    let sealer_6 = Arc::new(LockableSealer(AtomicBool::new(true)));
+    let (store_6, _, root_6) = store("unreadable-note-scope", sealer_6.clone());
+    let auth_path = root_6.0.join("credentials").join("auth.json");
+    let state_dir = root_6.0.join("state");
+    let note_path = state_dir.join("signed-out.json");
+    store_6
+        .store(CredentialRecord::Auth {
+            epoch: AccountEpoch::new(1),
+            identity: Some(&old_id),
+            edition: Some(Edition::Cn),
+            table: &tbl,
+        })
+        .unwrap();
+    chmod("000", &auth_path);
+    store_6.note_sign_in_over(AccountEpoch::new(2)).unwrap();
+
+    // While the old unreadable file still lies there, it IS covered and not reported as unreadable.
+    let still_there = store_6.read_restored();
+    assert_eq!((still_there.restored.auth_is_over, still_there.unreadable), (true, Vec::<LayoutKey>::new()));
+
+    // Restore permissions on `credentials/`, freeze `state/signed-out.json` so `forget_note` cannot unlink or truncate it,
+    // and store Account B (epoch 3).
+    chmod("600", &auth_path);
+    chmod("400", &note_path);
+    chmod("500", &state_dir);
+
+    let new_id = AccountIdentity {
+        account_id: AccountId::new("acct-2").unwrap(),
+        display_name: String::from("Bob"),
+        masked_phone_or_email: String::from("b***@example.com"),
+    };
+    let store_res = store_6.store(CredentialRecord::Auth {
+        epoch: AccountEpoch::new(3),
+        identity: Some(&new_id),
+        edition: Some(Edition::Intl),
+        table: &tbl,
+    });
+    let after_b_unlocked = store_6.read_restored();
+    sealer_6.0.store(false, Ordering::SeqCst);
+    let after_b_locked = store_6.read_restored();
+
+    // Restore permissions before assertions so `Root::drop` cleans up even on failure.
+    chmod("700", &state_dir);
+    chmod("600", &note_path);
+
+    assert!(store_res.is_ok() && note_path.exists());
+    assert_eq!(
+        (
+            after_b_unlocked.restored.auth.map(|a| a.identity),
+            after_b_unlocked.restored.auth_is_over,
+            after_b_unlocked.unreadable,
+            after_b_locked.restored.auth_is_over,
+            after_b_locked.unreadable,
+        ),
+        (Some(new_id), false, Vec::<LayoutKey>::new(), false, vec![LayoutKey::Auth]),
+    );
+}

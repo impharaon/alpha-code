@@ -26,33 +26,17 @@ use crate::composition::engine::EngineDemand;
 use crate::composition::managed_engine::end_engines_left_behind;
 use crate::runtime::{ResourceKind, Shut};
 
-/// What still runs as a clear begins and could write to the data root.
+/// What runs as a clear begins and could write to the data root.
 pub(in crate::application) struct Running {
-    pub(super) level: ClearLevel,
     pub(super) engine: Option<Arc<LazyEngine>>,
     pub(super) ownership: Option<RootOwnership>,
     pub(super) pty: Option<Arc<dyn PtySupervisor>>,
+    /// Shut for as long as this lives, by a clear that empties the data root.
     pub(super) answers: Option<ShutAnswers>,
     pub(super) runtimes: Option<Arc<codepuppy_settings::runtimes::Runtimes>>,
-    pub(super) gate: Option<Arc<ClearGate>>,
+    pub(super) gate: Arc<ClearGate>,
     pub(super) log: Option<Arc<dyn LogPort>>,
     pub(super) log_held: AtomicBool,
-}
-
-impl Default for Running {
-    fn default() -> Self {
-        Self {
-            level: ClearLevel::Data,
-            engine: None,
-            ownership: None,
-            pty: None,
-            answers: None,
-            runtimes: None,
-            gate: None,
-            log: None,
-            log_held: AtomicBool::new(false),
-        }
-    }
 }
 
 impl Drop for Running {
@@ -62,7 +46,7 @@ impl Drop for Running {
 }
 
 impl Running {
-    pub(super) fn resume_log(&self) {
+    fn resume_log(&self) {
         if self.log_held.swap(false, Ordering::SeqCst)
             && let Some(log) = &self.log
         {
@@ -70,51 +54,46 @@ impl Running {
         }
     }
 
-    /// Stops every writer belonging to `self.level` within `until`, returning the set of writers
-    /// that did not finish in time. Off the frame only.
-    pub(super) fn end(&self, until: Instant) -> BTreeSet<ClearWriterKind> {
-        let mut unstopped = BTreeSet::new();
-        let engines = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, until));
-        let left_behind = self.ownership.as_ref().is_none_or(end_engines_left_behind);
-        let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(until));
-        if !(engines && left_behind && answers) {
-            unstopped.insert(ClearWriterKind::Engine);
-        }
-        if self.pty.as_ref().is_some_and(|pty| pty.shutdown(until) != 0) {
-            unstopped.insert(ClearWriterKind::Terminal);
-        }
-        if let Some(runtimes) = &self.runtimes
-            && !runtimes.stop_and_wait(until.saturating_duration_since(Instant::now()))
-        {
-            unstopped.insert(ClearWriterKind::Download);
-        }
-        if let Some(gate) = &self.gate {
-            gate.cancel_scope(self.level);
-            unstopped.extend(gate.wait_for_scope(self.level, until));
-        }
-        if let Some(log) = &self.log
-            && !self.log_held.load(Ordering::SeqCst)
-        {
-            if log.hold_within(until.saturating_duration_since(Instant::now())) {
-                self.log_held.store(true, Ordering::SeqCst);
-            } else {
-                unstopped.insert(ClearWriterKind::Log);
+    /// Ends every writer of a clear of `level`, waiting until `until`. Returns those that still write; with none
+    /// left, what the engine was at is settled. Off the frame only.
+    pub(super) fn end(&self, level: ClearLevel, until: Instant) -> BTreeSet<ClearWriterKind> {
+        let unstopped: BTreeSet<_> = ClearWriterKind::ended_by(level).filter(|kind| !self.ends(*kind, until)).collect();
+        if unstopped.is_empty() {
+            if let Some(engine) = &self.engine {
+                engine.running_turns().iter().for_each(|session| engine.work_settled(session));
             }
-        }
-        if !unstopped.is_empty() {
+            self.answers.iter().for_each(ShutAnswers::data_root_emptied);
+        } else {
             self.resume_log();
         }
         unstopped
     }
 
-    /// Marks active engine turns settled and closes pending sidecar answers once quiesced.
-    pub(super) fn ended(&self) {
-        if let Some(engine) = &self.engine {
-            engine.running_turns().iter().for_each(|session| engine.work_settled(session));
-        }
-        if let Some(answers) = &self.answers {
-            answers.data_root_emptied();
-        }
+    /// Ends `kind` and waits until `until`. Returns whether none of it writes any more.
+    pub(super) fn ends(&self, kind: ClearWriterKind, until: Instant) -> bool {
+        let left = || until.saturating_duration_since(Instant::now());
+        let has_ended = match kind {
+            ClearWriterKind::Engine => {
+                let engine = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, until));
+                let left_behind = self.ownership.as_ref().is_none_or(end_engines_left_behind);
+                self.has_answered(until) && engine && left_behind
+            }
+            ClearWriterKind::Terminal => self.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0),
+            ClearWriterKind::Download => self.runtimes.as_ref().is_none_or(|runtimes| runtimes.stop_and_wait(left())),
+            ClearWriterKind::Log => {
+                let is_held =
+                    self.log_held.load(Ordering::SeqCst) || self.log.as_ref().is_none_or(|log| log.hold_within(left()));
+                self.log_held.store(is_held, Ordering::SeqCst);
+                is_held
+            }
+            ClearWriterKind::Shell | ClearWriterKind::Storage => true,
+        };
+        self.gate.has_ended(kind, until) && has_ended
+    }
+
+    /// Whether every question an engine asked this application is answered by `until`.
+    pub(super) fn has_answered(&self, until: Instant) -> bool {
+        self.answers.as_ref().is_none_or(|answers| answers.drained(until))
     }
 }
 
@@ -139,10 +118,7 @@ fn engine_ended(engine: &LazyEngine, until: Instant) -> bool {
 
 pub(super) fn run_quiesce(step: QuiesceStep<Running>) -> DesktopClearReceipt {
     std::thread::sleep(step.pause);
-    let unstopped = step.running.end(step.until);
-    if unstopped.is_empty() {
-        step.running.ended();
-    }
+    let unstopped = step.running.end(step.level, step.until);
     DesktopClearReceipt { ticket: step.ticket, ended: StepEnded::Quiesced { unstopped } }
 }
 
@@ -166,7 +142,7 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
     if alone.is_none() {
         unstopped.insert(ClearWriterKind::Storage);
     } else if unstopped.is_empty() {
-        unstopped = step.running.end(until);
+        unstopped = step.running.end(step.level, until);
     }
     if !unstopped.is_empty() {
         let subsystem = if unstopped.contains(&ClearWriterKind::Storage) && unstopped.len() == 1 {
@@ -215,7 +191,7 @@ fn sign_out_connectors<'gate>(
         if is_gone.is_some() {
             until = Instant::now() + CLEAR_WITHIN;
         }
-        let unstopped = step.running.end(until);
+        let unstopped = step.running.end(step.level, until);
         if !unstopped.is_empty() {
             return (is_gone, until, None, unstopped);
         }
@@ -331,7 +307,6 @@ impl ClearedRoot {
                 domains: None,
             };
         }
-        crate::composition::local::clear_gate_for_root(self.wiper.root()).cancel_scope(ClearLevel::Data);
         if let Some(egress) = &self.egress {
             egress.reset();
         }

@@ -40,7 +40,13 @@ pub enum ClearWriterKind {
 }
 
 impl ClearWriterKind {
-    pub const ALL: [Self; 6] = [Self::Download, Self::Shell, Self::Engine, Self::Terminal, Self::Log, Self::Storage];
+    /// Every kind, in the order a clear ends them. The log is last: the others still write to it as they end.
+    const IN_ORDER: [Self; 6] = [Self::Engine, Self::Terminal, Self::Download, Self::Shell, Self::Storage, Self::Log];
+
+    /// The writers a clear of `level` ends, one after the other.
+    pub fn ended_by(level: ClearLevel) -> impl Iterator<Item = Self> {
+        Self::IN_ORDER.into_iter().filter(move |kind| kind.applies_to(level))
+    }
 
     /// Whether a clear of `level` requires this writer to stop and blocks new work of this kind.
     pub const fn applies_to(self, level: ClearLevel) -> bool {
@@ -71,12 +77,8 @@ impl GateInner {
         }
     }
 
-    fn running_for(&self, level: ClearLevel) -> BTreeSet<ClearWriterKind> {
-        self.counts
-            .iter()
-            .filter(|(kind, count)| **count > 0 && kind.applies_to(level))
-            .map(|(kind, _)| *kind)
-            .collect()
+    fn running_of(&self, is_waited_for: impl Fn(ClearWriterKind) -> bool) -> BTreeSet<ClearWriterKind> {
+        self.counts.iter().filter(|(kind, count)| **count > 0 && is_waited_for(**kind)).map(|(kind, _)| *kind).collect()
     }
 }
 
@@ -140,9 +142,18 @@ impl ClearGate {
     /// Waits until `until` for all active writers covered by `level` to drop, returning any kinds
     /// still running when the deadline expires.
     pub fn wait_for_scope(&self, level: ClearLevel, until: Instant) -> BTreeSet<ClearWriterKind> {
+        self.wait_for(|kind| kind.applies_to(level), until)
+    }
+
+    /// Waits until `until` for the active writers of `kind` to drop. Returns whether none is left.
+    pub fn has_ended(&self, kind: ClearWriterKind, until: Instant) -> bool {
+        self.wait_for(|running| running == kind, until).is_empty()
+    }
+
+    fn wait_for(&self, is_waited_for: impl Fn(ClearWriterKind) -> bool, until: Instant) -> BTreeSet<ClearWriterKind> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            let running = inner.running_for(level);
+            let running = inner.running_of(&is_waited_for);
             if running.is_empty() {
                 return running;
             }

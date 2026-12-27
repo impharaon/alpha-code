@@ -92,7 +92,8 @@ fn closing_the_asking_window_delivers_clear_outcome_to_the_next_settings_window(
     let ticket = {
         let mut core = host.core.borrow_mut();
         let now = (core.kernel.clock.monotonic(), Instant::now());
-        match core.data_clear.clear.press(w1, ClearLevel::Credentials, Running::default(), now).unwrap() {
+        let running = core.running(ClearLevel::Credentials);
+        match core.data_clear.clear.press(w1, ClearLevel::Credentials, running, now).unwrap() {
             ClearEffect::Quiesce(step) => step.ticket,
             _ => panic!("expected quiesce"),
         }

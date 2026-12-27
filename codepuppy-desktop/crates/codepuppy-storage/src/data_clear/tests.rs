@@ -313,3 +313,23 @@ fn a_retry_wipe_that_cannot_begin_keeps_earlier_stayed_parts() {
     let expected = ClearFailure::Stayed(ClearLeftBehind { data: true, ..wakes });
     assert_eq!(clearing.take_told(&effects), Some(expected), "earlier stayed wakes must not be lost");
 }
+
+#[test]
+fn a_clear_ends_the_writers_of_its_level_and_the_log_last() {
+    let of = |level| ClearWriterKind::ended_by(level).collect::<Vec<_>>();
+    assert_eq!(of(ClearLevel::Credentials), [ClearWriterKind::Engine, ClearWriterKind::Storage]);
+    assert_eq!((of(ClearLevel::Data).len(), of(ClearLevel::Data).last()), (6, Some(&ClearWriterKind::Log)));
+}
+
+#[test]
+fn a_clear_waits_at_the_gate_for_one_kind_of_writer_at_a_time() {
+    let gate = ClearGate::new();
+    let download = gate.enter(ClearWriterKind::Download).unwrap();
+    gate.begin_scope(ClearLevel::Data);
+    let now = Instant::now();
+    assert!(gate.has_ended(ClearWriterKind::Shell, now) && !gate.has_ended(ClearWriterKind::Download, now));
+    assert_eq!(gate.wait_for_scope(ClearLevel::Data, now), BTreeSet::from([ClearWriterKind::Download]));
+    assert!(!download.is_current(), "what it still has to write is not written any more");
+    drop(download);
+    assert!(gate.has_ended(ClearWriterKind::Download, now));
+}

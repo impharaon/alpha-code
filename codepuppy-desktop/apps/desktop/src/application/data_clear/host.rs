@@ -73,12 +73,10 @@ impl HostCore {
 
     fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
         self.kernel.lanes.engine.has_room()?;
-        if level == ClearLevel::Data {
+        if ClearWriterKind::Download.applies_to(level) {
             self.runtimes.stop();
         }
-        let answers = (level == ClearLevel::Data).then(|| self.cloud.answering().shut());
-        let mut running = self.running(level);
-        running.answers = answers;
+        let running = self.running(level);
         let step =
             self.data_clear.clear.press(window, level, running, (self.kernel.clock.monotonic(), Instant::now()))?;
         self.take_back_sends(|_| true);
@@ -87,17 +85,16 @@ impl HostCore {
         Ok(())
     }
 
-    fn running(&self, level: ClearLevel) -> Running {
-        let is_data = level == ClearLevel::Data;
+    /// Everything that runs now. Which of it a clear ends is said by its level.
+    pub(super) fn running(&self, level: ClearLevel) -> Running {
         Running {
-            level,
             engine: self.server.engine().cloned(),
             ownership: self.kernel.root_ownership(),
-            pty: self.workspace.terminals().cloned().filter(|_| is_data),
-            answers: None,
-            runtimes: is_data.then(|| self.runtimes.handle()).flatten(),
-            gate: Some(Arc::clone(self.data_clear.clear.gate())),
-            log: is_data.then(|| self.kernel.diagnostics.log().cloned()).flatten(),
+            pty: self.workspace.terminals().cloned(),
+            answers: (level == ClearLevel::Data).then(|| self.cloud.answering().shut()),
+            runtimes: self.runtimes.handle(),
+            gate: Arc::clone(self.data_clear.clear.gate()),
+            log: self.kernel.diagnostics.log().cloned(),
             log_held: AtomicBool::new(false),
         }
     }
@@ -137,7 +134,7 @@ impl HostCore {
                     self.data_clear.clear.wipe_queued(ticket, alone.then_some(self.kernel.submitted));
                 }
                 ClearEffect::WipeHere { leave, running } => {
-                    if running.end(Instant::now()).is_empty() {
+                    if running.end(leave.level(), Instant::now()).is_empty() {
                         if let Some(account) = self.account.service() {
                             forget_account(account, leave.level());
                         }
@@ -431,7 +428,7 @@ impl DesktopHost {
             Instant::now() + TERMINALS_WITHIN
         };
         let running = core.running(level);
-        if !running.end(until).is_empty() {
+        if !running.end(level, until).is_empty() {
             let phase = if signed_out.is_some() {
                 core.data_clear.clear.finish(authorization, Err(ClearAbortReason::WipeFailed))
             } else {

@@ -329,3 +329,46 @@ fn a_tier_overrides_the_agent_the_user_picked_until_the_chat_is_automatic_again(
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));
     assert_eq!(send(&mut sessions, &chat, "three", &engine, &ids).as_deref(), Some("reviewer"), "it stays");
 }
+
+/// An unconfirmed message read from the disk belongs to an earlier run (`handed_over_at`), so neither its presence nor
+/// finding it admitted later overrides a tier the user chose in this run.
+#[test]
+fn a_message_read_from_the_disk_does_not_override_a_tier_chosen_in_this_run() {
+    use crate::UnsentTexts;
+
+    let (mut earlier, ids) = (SessionService::new(), SequentialIdMint::default());
+    let unanswered = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let chat = key(1, Some("ses_1"));
+    choose(&mut earlier, &chat, PermissionTier::FullUnsandboxed);
+    send(&mut earlier, &chat, "from-before", &unanswered, &ids);
+    let old_id = unanswered.sent_ids()[0].clone();
+    earlier.keep_drafts();
+    let on_disk = earlier.snapshot().unsent.encode();
+
+    // 1. User already sent in ReadOnly during staged startup before UnsentRead arrives.
+    let (mut sessions, live) = (SessionService::new(), engine());
+    choose(&mut sessions, &chat, PermissionTier::ReadOnly);
+    send(&mut sessions, &chat, "chosen-now", &live, &ids);
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&on_disk) }).unwrap();
+    assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::ReadOnly));
+    sessions.settle_reconcile_probe(&old_id, ReconcileOutcome::Accepted).unwrap();
+    assert_eq!(
+        (sessions.snapshot().tier(&chat), sessions.snapshot().submitted_tier(&chat)),
+        (Some(PermissionTier::ReadOnly), Some(PermissionTier::ReadOnly)),
+    );
+
+    // 2. User pressed Compact in ReadOnly before UnsentRead; old message reconciles before CompactAnswered returns.
+    let mut sessions = SessionService::new();
+    choose(&mut sessions, &chat, PermissionTier::ReadOnly);
+    assert!(sessions.compact_chat(&chat, dir()).is_some());
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&on_disk) }).unwrap();
+    sessions.settle_reconcile_probe(&old_id, ReconcileOutcome::Accepted).unwrap();
+    sessions
+        .apply(Command::CompactAnswered {
+            session: session("ses_1"),
+            tier: Some(PermissionTier::ReadOnly),
+            result: Ok(()),
+        })
+        .unwrap();
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+}

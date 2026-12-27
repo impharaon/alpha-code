@@ -4,7 +4,7 @@
 //! 1. every draft by its [`DraftId`], with all there is of it as one value ([`Written`]); and
 //! 2. every message that left a composer by its `MessageId`, from the press until it has ended.
 //!
-//! It crosses in one step: [`SessionService::leaves`] makes a message of a draft, [`SessionService::put_back`] a
+//! It crosses in one step: [`SessionService::take_for_sending`] makes a message of a draft, [`SessionService::put_back`] a
 //! draft of a message. No draft has the words of a message on its way, and no words, chat or window ever say that
 //! two things are the same one.
 //!
@@ -1088,7 +1088,7 @@ impl SessionService {
             confirmed: sent.draft,
             state: SubmissionState::Unconfirmed { cause },
             unconfirmed: Some(cause),
-            seq: self.next_tier_seq(),
+            seq: self.handed_over_at(&id),
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,

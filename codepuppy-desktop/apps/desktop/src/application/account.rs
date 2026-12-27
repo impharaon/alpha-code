@@ -225,12 +225,12 @@ impl AccountScope {
             (Arc::clone(&account.service), Arc::clone(&account.gateway), Arc::clone(&account.secrets));
         Ok(move || {
             let step = match change {
-                AccountChange::Start(edition) => {
+                AccountChange::Start(edition, attempt) => {
                     let mut verifier_bytes = [0u8; VERIFIER_BYTES];
                     let mut nonce_bytes = [0u8; NONCE_BYTES];
                     secrets.fill(&mut verifier_bytes).map_err(|_| HostError::RandomSource)?;
                     secrets.fill(&mut nonce_bytes).map_err(|_| HostError::RandomSource)?;
-                    SignInChange::Start { edition, verifier_bytes, nonce_bytes, lifetime_ms: PKCE_LIFETIME_MS }
+                    SignInChange::Start { attempt, edition, verifier_bytes, nonce_bytes, lifetime_ms: PKCE_LIFETIME_MS }
                 }
                 AccountChange::Step(step) => step,
             };
@@ -290,7 +290,7 @@ pub(in crate::application) struct AccountFrame {
 }
 
 enum AccountChange {
-    Start(Edition),
+    Start(Edition, u64),
     Step(SignInChange),
 }
 
@@ -678,7 +678,10 @@ impl DesktopHost {
                     core.kernel.redraw();
                     AccountChange::Step(SignInChange::ClearCancelled(revoked))
                 }
-                AccountAction::SignIn(edition) => AccountChange::Start(account_binding::edition_of(edition)),
+                AccountAction::SignIn(edition) => AccountChange::Start(
+                    account_binding::edition_of(edition),
+                    account.service.reserve_sign_in_attempt(),
+                ),
                 // A press of a window drawn for an earlier account is dropped, and the window is drawn anew.
                 AccountAction::SignOut { epoch: shown }
                 | AccountAction::Reauthenticate { epoch: shown }
@@ -700,7 +703,9 @@ impl DesktopHost {
                 }
                 AccountAction::OpenWeb { page, .. } => return core.open_web(window, page),
                 AccountAction::SignOut { epoch: shown } => AccountChange::Step(SignInChange::SignOut(shown)),
-                AccountAction::Reauthenticate { .. } => AccountChange::Start(account.service.chosen_edition()),
+                AccountAction::Reauthenticate { .. } => {
+                    AccountChange::Start(account.service.chosen_edition(), account.service.reserve_sign_in_attempt())
+                }
             }
         };
         self.change_account(Some(window), change).map(|_| ())
@@ -848,6 +853,8 @@ mod tests {
     #[derive(Default)]
     struct Website {
         nonce: Mutex<String>,
+        authorizes: Mutex<usize>,
+        authorize_held: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         next: Mutex<String>,
         exchanges: Mutex<usize>,
         exchange_held: Mutex<Option<mpsc::Receiver<()>>>,
@@ -861,7 +868,12 @@ mod tests {
 
     impl AccountGateway for Website {
         fn open_authorize(&self, _: codepuppy_account::Edition, nonce: &str, _: &str) -> Result<(), GatewayError> {
+            *self.authorizes.lock().unwrap() += 1;
             nonce.clone_into(&mut self.nonce.lock().unwrap());
+            if let Some((started, held)) = self.authorize_held.lock().unwrap().take() {
+                let _ = started.send(());
+                let _ = held.recv();
+            }
             Ok(())
         }
 
@@ -1864,5 +1876,41 @@ mod tests {
             ),
             (1, epoch_a, epoch_a, true, 0, AuthState::SignedIn, Some(String::from("acct_b"))),
         );
+    }
+
+    #[test]
+    fn cancelling_ends_a_queued_sign_in_start_before_it_opens_any_browser_or_accepts_callback() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        "b".clone_into(&mut desktop.website.next.lock().unwrap());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *desktop.website.authorize_held.lock().unwrap() = Some((started_tx, release_rx));
+
+        // Sign-in #1 holds `LaneName::Account` inside `open_authorize`.
+        desktop.host.account_action(desktop.window, AccountAction::SignIn(AccountEditionChoice::Cn)).unwrap();
+        started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+
+        // Sign-in #2 is queued behind #1 on `LaneName::Account`, then user immediately presses `CancelSignIn`.
+        desktop.host.account_action(desktop.window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
+        desktop.host.account_action(desktop.window, AccountAction::CancelSignIn).unwrap();
+
+        drop(release_tx);
+        desktop.settle();
+
+        let authorizes = *desktop.website.authorizes.lock().unwrap();
+        let last_nonce = desktop.website.nonce.lock().unwrap().clone();
+        let _ = desktop.host.ingest_deep_link(&format!("codepuppy://auth/callback?state={last_nonce}&code=granted"));
+        desktop.settle();
+        let snap = desktop.host.account_snapshot().unwrap();
+        assert_eq!(
+            (authorizes, snap.sign_in_pending, snap.auth_state, snap.account),
+            (1, false, AuthState::SignedOut, None),
+        );
+
+        // A fresh sign-in started after the cancel still succeeds normally.
+        desktop.sign_in("c");
+        assert_eq!(desktop.host.account_snapshot().unwrap().account.unwrap().as_str(), "acct_c");
     }
 }

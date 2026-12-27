@@ -1310,10 +1310,12 @@ fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange(
                 // Window 2 starts Intl sign-in before Window 1's failed browser launch returns.
                 let ok_gateway =
                     RacingGateway { open_fails_for: None, on_exchange: |_, _| Err(crate::GatewayError::Refused) };
+                let attempt = self.0.reserve_sign_in_attempt();
                 self.0
                     .change_sign_in(
                         &ok_gateway,
                         SignInChange::Start {
+                            attempt,
                             edition: Edition::Intl,
                             verifier_bytes: [2u8; crate::VERIFIER_BYTES],
                             nonce_bytes: [2u8; crate::NONCE_BYTES],
@@ -1329,9 +1331,11 @@ fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange(
             Ok(grant("win2", None))
         }
     }
+    let attempt_1 = h.service.reserve_sign_in_attempt();
     let res = h.service.change_sign_in(
         &InterleavedOpen(&h.service),
         SignInChange::Start {
+            attempt: attempt_1,
             edition: Edition::Cn,
             verifier_bytes: [1u8; crate::VERIFIER_BYTES],
             nonce_bytes: [1u8; crate::NONCE_BYTES],
@@ -1346,11 +1350,13 @@ fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange(
     // 2. Callback #1 is exchanging at the token endpoint while Window 2 starts a new sign-in: callback #1 must NOT commit!
     let h2 = harness();
     let ok_open = RacingGateway { open_fails_for: None, on_exchange: |_, _| Ok(grant("unused", None)) };
+    let attempt_3 = h2.service.reserve_sign_in_attempt();
     let SignInOutcome::Started { nonce: nonce_1 } = h2
         .service
         .change_sign_in(
             &ok_open,
             SignInChange::Start {
+                attempt: attempt_3,
                 edition: Edition::Cn,
                 verifier_bytes: [3u8; crate::VERIFIER_BYTES],
                 nonce_bytes: [3u8; crate::NONCE_BYTES],
@@ -1365,10 +1371,12 @@ fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange(
         open_fails_for: None,
         on_exchange: |_, _| {
             // While exchange #1 is in flight, Window 2 presses Sign In.
+            let attempt_4 = h2.service.reserve_sign_in_attempt();
             h2.service
                 .change_sign_in(
                     &ok_open,
                     SignInChange::Start {
+                        attempt: attempt_4,
                         edition: Edition::Intl,
                         verifier_bytes: [4u8; crate::VERIFIER_BYTES],
                         nonce_bytes: [4u8; crate::NONCE_BYTES],
@@ -1391,11 +1399,13 @@ fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange(
     // 3. User cancels sign-in on another thread while callback token exchange is blocked in flight,
     // and deferred ClearCancelled(revoked) never deletes a newer challenge started after the cancel.
     let h3 = harness();
+    let attempt_5 = h3.service.reserve_sign_in_attempt();
     let SignInOutcome::Started { nonce: nonce_3 } = h3
         .service
         .change_sign_in(
             &ok_open,
             SignInChange::Start {
+                attempt: attempt_5,
                 edition: Edition::Cn,
                 verifier_bytes: [5u8; crate::VERIFIER_BYTES],
                 nonce_bytes: [5u8; crate::NONCE_BYTES],
@@ -1426,11 +1436,13 @@ fn two_windows_signing_in_at_once_or_cancelling_refuses_the_superseded_exchange(
         let revoked = h3.service.revoke_pending_sign_in();
         assert_eq!(h3.service.pending_state_nonce(), None);
         // A newer attempt starts before the deferred disk clear for `revoked` runs: its stored PKCE slot stays intact.
+        let attempt_6 = h3.service.reserve_sign_in_attempt();
         let SignInOutcome::Started { nonce: nonce_4 } = h3
             .service
             .change_sign_in(
                 &ok_open,
                 SignInChange::Start {
+                    attempt: attempt_6,
                     edition: Edition::Intl,
                     verifier_bytes: [6u8; crate::VERIFIER_BYTES],
                     nonce_bytes: [6u8; crate::NONCE_BYTES],
@@ -1611,10 +1623,12 @@ fn every_order_up_to_five_acts_never_revives_an_ended_identity_or_throws_away_a_
                     if let Some(prev) = active_pending.take() {
                         stale_callbacks.push(prev);
                     }
+                    let attempt = service.reserve_sign_in_attempt();
                     let out = service
                         .change_sign_in(
                             &TagGateway(who),
                             SignInChange::Start {
+                                attempt,
                                 edition: Edition::Cn,
                                 verifier_bytes: [seed; crate::VERIFIER_BYTES],
                                 nonce_bytes: [seed; crate::NONCE_BYTES],

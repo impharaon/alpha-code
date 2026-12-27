@@ -1475,7 +1475,7 @@ impl ExtensionsHost {
             host.apply_recovered(recovered, now, true);
         }
         if host.is_unreadable() {
-            host.committed.builtin.take(Err(Unread), BuiltinPolicy::strictest);
+            host.committed.builtin.take(Err(Unread), BuiltinPolicy::default);
         }
         host
     }
@@ -1501,7 +1501,7 @@ impl ExtensionsHost {
             .filter_map(|row| Some((row.package, ConnectionRecordV1::read(&row.record_json).ok()?)))
             .collect();
         let mut builtin = self.committed.builtin.clone();
-        builtin.take(BuiltinPolicy::read(builtin_json.as_deref()), BuiltinPolicy::strictest);
+        builtin.take(BuiltinPolicy::read(builtin_json.as_deref()), BuiltinPolicy::default);
         let enabled: HashSet<&PackageKey> =
             packages.iter().filter(|pkg| is_package_on(pkg)).map(|pkg| &pkg.key).collect();
         let mut secrets = self.committed.secrets.clone();

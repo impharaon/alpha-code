@@ -1,7 +1,8 @@
 //! A value that is read from somewhere, and what holds of it while it cannot be read. That is not that there is
-//! nothing: what the user ruled out would come back, and the next change would be written over what they had. What was
-//! read last holds on, or the strictest there is where nothing was read so far, and whoever goes by it says that it
-//! could not be read and reads it again at the next occasion.
+//! nothing: what the user changed would be undone, and the next change would be written over what they had. What was
+//! read last holds on. Where nothing was read so far it depends on what it is: nobody gave a permission then, and
+//! anything else is as the app comes. Whoever goes by it says that it could not be read and reads it again at the next
+//! occasion.
 
 /// It cannot be read now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -11,20 +12,21 @@ pub struct Unread;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Known<T> {
     holds: T,
-    /// It was read once, or has its strictest.
+    /// It was read once, or has what holds until it is.
     is_set: bool,
     is_unread: bool,
 }
 
 impl<T> Known<T> {
-    /// Takes in what a `read` gave. Returns whether it is news that it cannot be read, which the user is told once.
-    pub fn take<E>(&mut self, read: Result<T, E>, strictest: impl FnOnce() -> T) -> bool {
+    /// Takes in what a `read` gave, or what holds `until_read` where none gave anything so far. Returns whether it is
+    /// news that it cannot be read, which the user is told once.
+    pub fn take<E>(&mut self, read: Result<T, E>, until_read: impl FnOnce() -> T) -> bool {
         let was_unread = self.is_unread;
         match read {
             Ok(holds) => *self = Self::from(holds),
             Err(_) => {
                 if !std::mem::replace(&mut self.is_set, true) {
-                    self.holds = strictest();
+                    self.holds = until_read();
                 }
                 self.is_unread = true;
             }
@@ -56,12 +58,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_cannot_be_read_is_as_it_was_read_last_or_as_strict_as_can_be_and_is_told_once() {
+    fn what_cannot_be_read_is_as_it_was_read_last_or_what_holds_until_it_is_and_is_told_once() {
         let mut offered = Known::<Vec<&str>>::default();
         assert_eq!((offered.get().len(), offered.is_unread()), (0, false), "nobody read it yet");
-        let strictest = || vec!["nothing runs"];
+        let until_read = || vec!["nothing runs"];
         let mut take = |read: Result<_, Unread>| {
-            let is_news = offered.take(read, strictest);
+            let is_news = offered.take(read, until_read);
             (offered.get().join(" "), offered.is_unread(), is_news)
         };
         let is = |holds: &str, is_unread, is_news| (holds.to_owned(), is_unread, is_news);

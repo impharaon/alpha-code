@@ -77,13 +77,6 @@ impl BuiltinPolicy {
         document.map_or_else(|| Ok(Self::default()), serde_json::from_str)
     }
 
-    /// Where nobody can tell what the user hid: none of the agents they may have hidden is offered. The one of
-    /// every chat stays, and a hidden one still runs the chats that have it.
-    pub fn strictest() -> Self {
-        let may_be_hidden = AGENTS.into_iter().filter(|agent| *agent != DEFAULT_AGENT);
-        Self { hidden: may_be_hidden.map(str::to_owned).collect(), ..Self::default() }
-    }
-
     /// This with `edit`. One about anything but the abilities above changes nothing.
     #[must_use]
     pub fn with(&self, edit: &BuiltinEdit) -> BuiltinPolicy {
@@ -179,24 +172,26 @@ mod tests {
         assert!(BuiltinPolicy::default().engine_config().is_empty());
     }
 
-    /// That what they changed cannot be read is not that they changed nothing.
+    /// That what they changed cannot be read is not that they changed nothing. Until it was read once, everything is
+    /// there as the engine brings it: what they hid was no matter of permission.
     #[test]
     fn what_the_user_changed_is_not_written_over_while_it_cannot_be_read() {
         let hide = |name: &str| BuiltinEdit::Hide { agent: agent(name), is_hidden: true };
         let hidden = |policy: &BuiltinPolicy| Vec::from_iter(policy.hidden.clone()).join(" ");
         let read = |known: &mut Known<_>, document| {
-            known.take(BuiltinPolicy::read(document), BuiltinPolicy::strictest);
+            known.take(BuiltinPolicy::read(document), BuiltinPolicy::default);
         };
         let mut known = Known::default();
         read(&mut known, Some(r#"{"hidden":3}"#));
-        assert_eq!(hidden(known.get()), "explore general plan");
-        assert_eq!(known.after(&hide("plan")), Err(Unread));
+        assert_eq!((known.get(), known.after(&hide("plan"))), (&BuiltinPolicy::default(), Err(Unread)));
         assert_eq!(known.after(&BuiltinEdit::Reset), Ok(Some(BuiltinPolicy::default())), "they can begin anew");
 
         read(&mut known, Some(r#"{"hidden":["plan"]}"#));
         assert_eq!(known.after(&hide("plan")), Ok(None), "it is hidden");
         let both = known.after(&hide("explore")).unwrap().unwrap();
         assert_eq!(hidden(&both), "explore plan");
+        read(&mut known, Some("{"));
+        assert_eq!((hidden(known.get()).as_str(), known.after(&hide("explore"))), ("plan", Err(Unread)));
 
         read(&mut known, None);
         assert_eq!((known.get(), known.after(&BuiltinEdit::Reset)), (&BuiltinPolicy::default(), Ok(None)));

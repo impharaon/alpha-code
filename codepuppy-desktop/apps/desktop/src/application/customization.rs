@@ -2101,7 +2101,7 @@ mod tests {
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
-    use codepuppy_extensions::builtin::BuiltinEdit;
+    use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit};
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
@@ -5656,12 +5656,13 @@ mod tests {
         }
     }
 
-    /// That nobody can read what the user changed about the abilities of the engine is not that they changed nothing.
-    /// What they may have hidden is offered to nobody, the page says that it could not read it, and nothing is written
-    /// over it. Once it can be read it counts again, for an engine that runs as well, and a plugin that one is loading
-    /// is not taken for one that went down with the application.
+    /// That nobody can read what the user changed about the abilities of the engine is not that they changed nothing:
+    /// what was read last holds on, the page says that it could not be read, and nothing is written over it. Where it was
+    /// never read all of them are offered: to hide one is a convenience and no permission, and nobody loses one for that.
+    /// Once it can be read it counts again, for an engine that runs as well, and a plugin that one is loading is not
+    /// taken for one that went down with the application.
     #[test]
-    fn what_the_user_hid_stays_hidden_while_nobody_can_read_what_they_changed() {
+    fn nobody_loses_an_agent_or_what_they_changed_while_that_cannot_be_read() {
         const DAMAGED: &str = r#"{"hidden":3}"#;
         let desk = Desk::new("builtin-unread");
         let mut rt = desk.start();
@@ -5675,29 +5676,30 @@ mod tests {
             ledger.recover_incomplete_transactions(at).unwrap();
             ledger.save_builtin_policy_tx(document, at).unwrap();
         };
-        // The agents that are hidden, and whether the page says that it could not read something.
-        let hidden = |rt: &Runtime<WindowShell>| {
+        // The agents that are offered, and whether the page says that it could not read something.
+        let offered = |rt: &Runtime<WindowShell>| {
             let hidden = host(rt).core.borrow().extensions.view.builtin.hidden.clone();
-            (Vec::from_iter(hidden).join(" "), page(rt).find("customization/unread").is_some())
+            let offered = AGENTS.into_iter().filter(|agent| !hidden.contains(*agent));
+            (Vec::from_iter(offered).join(" "), page(rt).find("customization/unread").is_some())
         };
-        let known = (String::from("plan"), false);
+        let known = (String::from("build explore general"), false);
         edits(&rt, &hide("plan")).unwrap();
         let whole = kept();
         keep(DAMAGED);
         install_for(&rt, LedgerScope::Global, superpowers());
         settle(&mut rt);
-        assert_eq!(hidden(&rt), (known.0.clone(), true), "it was read before");
+        assert_eq!(offered(&rt), (known.0.clone(), true), "it was read before");
         // It is read again as they come back to the page.
         keep(&whole);
         host(&rt).customization_action(rt.state.window(), CustomizationAction::Show(Shown::List)).unwrap();
         settle(&mut rt);
-        assert_eq!(hidden(&rt), known);
+        assert_eq!(offered(&rt), known);
         keep(DAMAGED);
         drop(rt);
 
         let mut rt = desk.start();
-        let strictest = (String::from("explore general plan"), true);
-        assert_eq!(hidden(&rt), strictest);
+        let all = (String::from("build explore general plan"), true);
+        assert_eq!(offered(&rt), all, "it was never read");
         let unread = CustomizationError::Ledger(PackagesDbError::Integrity);
         assert_eq!((edits(&rt, &hide("explore")), kept().as_str()), (Err(unread), DAMAGED));
         desk.runs_engine(&rt);
@@ -5709,7 +5711,7 @@ mod tests {
         assert!(matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))), "{admitted:?}");
         keep(&whole);
         press(&mut rt, "customization/unread:retry");
-        assert_eq!((hidden(&rt), state(&rt, &key)), (known.clone(), Some(PackageRuntimeState::Active)));
+        assert_eq!((offered(&rt), state(&rt, &key)), (known.clone(), Some(PackageRuntimeState::Active)));
         let told = || std::mem::take(&mut *desk.launcher.loads.lock().unwrap()).pop();
         let hides_it = Some(json!({ "agents": { "plan": { "hidden": true } } }));
         assert_eq!(told(), hides_it);
@@ -5719,18 +5721,18 @@ mod tests {
         let put_back = without_the_ledger(&desk);
         let mut rt = desk.start();
         desk.runs_engine(&rt);
-        assert_eq!((hidden(&rt), told()), (strictest.clone(), None));
+        assert_eq!((offered(&rt), told()), (all.clone(), None));
         put_back();
         press(&mut rt, "customization/unread:retry");
-        assert_eq!((hidden(&rt), told()), (known, hides_it));
+        assert_eq!((offered(&rt), told()), (known, hides_it));
         drop(rt);
 
         // The user may begin anew without it.
         keep(DAMAGED);
         let mut rt = desk.start();
-        assert_eq!((hidden(&rt), edits(&rt, &BuiltinEdit::Reset)), (strictest, Ok(())));
+        assert_eq!((offered(&rt), edits(&rt, &BuiltinEdit::Reset)), (all.clone(), Ok(())));
         settle(&mut rt);
-        assert_eq!(hidden(&rt), (String::new(), false));
+        assert_eq!(offered(&rt), (all.0, false));
         assert_ne!(kept(), DAMAGED);
     }
 

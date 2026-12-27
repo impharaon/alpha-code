@@ -34,14 +34,16 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, EngineGeneration};
+use codepuppy_contracts::entities::{AutomationId, EngineGeneration, MessageId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_desktop::{NoticeClicks, Notices, Surface};
 use codepuppy_engine::life::{Fact as LifeFact, Life, Need as LifeNeed, Next as LifeNext};
 use codepuppy_platform::system::notifications::NotificationTarget;
+use codepuppy_session::timeline::{HistorySnapshot, MessageRole, PartPayload};
+use codepuppy_ui::components::{menu_item_key, queued_menu_key};
 use entrypoints::*;
-use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP};
+use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP};
 use packaged::*;
 use serde_json::{Value, json};
 use support::*;
@@ -68,6 +70,22 @@ fn recovery_pauses() -> Vec<Duration> {
         life.take(LifeFact::NotBroughtBack, MonotonicInstant::from_nanos(now_ns));
     }
     pauses
+}
+
+/// Every user message id in `history` whose text contains `needle`.
+fn user_message_ids(history: &HistorySnapshot, needle: &str) -> Vec<MessageId> {
+    history
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == MessageRole::User
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(&part.payload, PartPayload::Text(text) if text.text.contains(needle)))
+        })
+        .map(|message| message.id.clone())
+        .collect()
 }
 
 /// Has the model run `calls`, waits until `began` says that they are under way, and ends the engine.
@@ -348,7 +366,36 @@ fn a_tier_that_was_only_picked_is_not_that_of_what_waited() {
         json!({ "projectWritten": true, "projectCards": 0, "outsideWritten": false, "outsideCards": 1 }),
         "without a sandbox was picked and never sent"
     );
-    assert_eq!((bench.told(&waited), bench.told("sleep 45"), lines_of(&ended)), (1, 1, 0));
+    let session = run.chat.session().unwrap();
+    // Refusing `&waited` stops that turn; `"go on"` was admitted once and waits in the queue until sent.
+    run.wait("go on waiting in the queue after refusal", |rt| waiting(rt) == ["go on"]);
+    let before_send = run.chat.engine().fetch_history_snapshot(&session).unwrap();
+    let [queued_go_on] = before_send.inbox.as_slice() else {
+        panic!("expected \"go on\" admitted once in engine inbox after refusal, got {:?}", before_send.inbox);
+    };
+    assert_eq!(queued_go_on.text, "go on");
+    let queued_go_on_id = queued_go_on.id.clone();
+
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut run.rt, &menu);
+    press(&mut run.rt, &menu_item_key(&menu, 0));
+    let chat = Rc::clone(&run.chat);
+    run.wait("go on to be answered", |rt| bench.told("go on") == 1 && chat.is_idle() && waiting(rt).is_empty());
+    let history = run.chat.engine().fetch_history_snapshot(&session).unwrap();
+    assert!(history.inbox.is_empty(), "engine inbox is not empty: {:?}", history.inbox);
+    assert!(waiting(&run.rt).is_empty(), "ui queue is not empty: {:?}", waiting(&run.rt));
+    let snapshot = run.chat.host.session_snapshot();
+    assert!(snapshot.outgoing.is_empty(), "outgoing queue is not empty: {:?}", snapshot.outgoing);
+    let waited_ids = user_message_ids(&history, &waited);
+    let go_on_ids = user_message_ids(&history, "go on");
+    assert_eq!(waited_ids.len(), 1, "waited message must be admitted once: {waited_ids:?}");
+    assert_eq!(go_on_ids.len(), 1, "\"go on\" must be admitted once: {go_on_ids:?}");
+    assert_eq!(go_on_ids[0].as_str(), queued_go_on_id.as_str(), "\"go on\" must keep its admitted message id");
+    assert_ne!(waited_ids[0], go_on_ids[0], "queued and new messages must keep distinct ids");
+    let timeline = snapshot.timeline(&session).expect("timeline for session");
+    assert!(timeline.message(&waited_ids[0]).is_some(), "timeline missing waited id {:?}", waited_ids[0]);
+    assert!(timeline.message(&go_on_ids[0]).is_some(), "timeline missing go-on id {:?}", go_on_ids[0]);
+    assert_eq!((bench.told(&waited), bench.told("go on"), bench.told("sleep 45"), lines_of(&ended)), (1, 1, 1, 0));
     run.quits();
 }
 

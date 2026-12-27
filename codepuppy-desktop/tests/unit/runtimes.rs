@@ -561,3 +561,20 @@ fn a_slow_worker_finishing_after_clear_sign_out_and_restart_resurrects_nothing()
     assert_eq!(restarted.settings_snapshot().ui.unwrap().value.appearance.font_size, 14);
     assert!(bench.files().is_empty(), "nothing resurrected after restart: {:?}", bench.files());
 }
+
+/// The temporary folder of macOS is behind a link, so a data root there has two names once it is made. A download
+/// that entered another gate than the one a clear shuts would write into what was emptied.
+#[test]
+fn the_gate_of_a_data_root_is_the_same_before_and_after_its_folder_is_made() {
+    use codepuppy_storage::ClearGate;
+
+    use crate::composition::local::{clear_gate_for_root, register_clear_gate};
+
+    let bench = Bench::new("clear-gate", "darwin-arm64");
+    let (gate, root) = (ClearGate::new(), bench.folder.join("made-later/data"));
+    let kept = register_clear_gate(&root, Arc::clone(&gate));
+    fs::create_dir_all(&root).unwrap();
+    assert!(Arc::ptr_eq(&clear_gate_for_root(&root), &gate), "a writer would go past the clear");
+    drop(kept);
+    assert!(!Arc::ptr_eq(&clear_gate_for_root(&root), &gate));
+}

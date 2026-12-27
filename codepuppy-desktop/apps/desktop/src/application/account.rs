@@ -619,6 +619,9 @@ impl HostCore {
             engine.refresh_models();
         }
         self.look_up_registration();
+        if self.models.is_known() {
+            self.follow_waiting_sends();
+        }
         self.kernel.redraw();
     }
 
@@ -695,6 +698,9 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.kernel.redraw();
         core.take_account_facts(facts)?;
+        if core.models.is_known() {
+            core.follow_waiting_sends();
+        }
         Ok(core.models.snapshot().clone())
     }
 

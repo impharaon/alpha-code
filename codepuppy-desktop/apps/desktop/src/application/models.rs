@@ -553,6 +553,8 @@ impl HostCore {
         }
         if outcome.became_known {
             self.models_known();
+        } else if outcome.changed {
+            self.wake_waiting_sends(outcome.follow_custom.is_some());
         }
         if let Some(ticket) = outcome.fetch_platform {
             self.fetch_platform_catalog(ticket);
@@ -857,6 +859,15 @@ impl HostCore {
         }
     }
 
+    fn wake_waiting_sends(&mut self, reset_answered: bool) {
+        if reset_answered {
+            self.conversation.models_changed();
+        }
+        if self.models.is_known() {
+            self.follow_waiting_sends();
+        }
+    }
+
     fn sync_keys_to_models(&mut self, push_to_engine: bool) {
         self.sync_provider_keys();
         self.sync_custom_credentials_only();
@@ -867,6 +878,7 @@ impl HostCore {
             self.hand_over_keys();
         }
         self.own::<ModelsScope>().redraw_viewers();
+        self.wake_waiting_sends(true);
     }
 
     pub(super) fn save_provider_key(&mut self, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
@@ -1266,6 +1278,7 @@ impl HostCore {
             self.own::<ModelsScope>().redraw_viewers();
             return Err(error);
         }
+        self.wake_waiting_sends(true);
         Ok(())
     }
 
@@ -4816,5 +4829,128 @@ mod tests {
         drop(hold_host);
 
         assert_eq!(raw_active_before_restart, vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())]);
+    }
+
+    #[test]
+    fn waiting_message_after_key_change_neither_leaks_to_another_address_nor_hangs() {
+        use feature_models::providers::ProvidersAction;
+
+        const OLD_URL: &str = "https://lab.example.com/v1";
+        const NEW_URL: &str = "https://moved.example.com/v1";
+        const KEY_2: &str = "sk-rotated-2222";
+        const KEY_3: &str = "sk-moved-3333";
+
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, true), StartOrder::BeforeFirstFrame);
+        let lab = ProviderId::new("my-lab").unwrap();
+        let mut p1 = Page::open(&host);
+        let mut p2 = Page::open(&host);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+        assert_eq!(
+            engine.registered_keyed_services(),
+            vec![(String::from("my-lab"), OLD_URL.to_owned(), vec![String::from("lab-large")], API_KEY.to_owned())]
+        );
+
+        // Both windows open the edit dialog on OLD_URL. p1 types NEW_URL (blank key); p2 rotates the key to KEY_2.
+        host.core.borrow_mut().show_providers(p1.window);
+        host.core.borrow_mut().show_providers(p2.window);
+        p1.settle();
+        p2.settle();
+        host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        host.providers_action(p2.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        p1.draw();
+        p2.draw();
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        p1.draw();
+
+        // Hold Host lane so an outgoing message on `my-lab` waits in `Here` (before its pre-send disk save completes).
+        let chat_win = host.open_window(Surface::Conversation).window();
+        host.models_action(chat_win, ModelsAction::Select(model_key(ModelSource::Custom, "my-lab", "lab-large")))
+            .unwrap();
+        host.conversation_action(chat_win, ConversationAction::EditDraft(String::from("waiting while key moves")))
+            .unwrap();
+        let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.models_action(chat_win, ModelsAction::Send).unwrap();
+        assert_eq!(host.session_snapshot().outgoing.len(), 1);
+        assert!(engine.sent.lock().unwrap().is_empty());
+
+        // p2 saves KEY_2 for OLD_URL, then p1 saves NEW_URL (blank key) so KEY_2 must NOT migrate to NEW_URL.
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, KEY_2.to_owned());
+        host.providers_action(p2.window, ProvidersAction::Save(p2.form().unwrap().seen)).unwrap();
+        drop(hold_host);
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+
+        // First send succeeded on `(OLD_URL, KEY_2)` via a fresh engine (never sent to another address, never hung).
+        assert_eq!(engine.sent.lock().unwrap().as_slice(), ["my-lab"]);
+        assert_eq!(
+            engine.registered_keyed_services(),
+            vec![(String::from("my-lab"), OLD_URL.to_owned(), vec![String::from("lab-large")], KEY_2.to_owned())]
+        );
+
+        // p1 draws the key-behind notice from p2's save before pressing Save on NEW_URL (blank key):
+        // KEY_2 must NOT migrate to NEW_URL, and a waiting message must immediately return to draft without hanging!
+        p1.draw();
+        host.conversation_action(chat_win, ConversationAction::EditDraft(String::from("must not go to new url")))
+            .unwrap();
+        let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.providers_action(p1.window, ProvidersAction::Save(p1.form().unwrap().seen)).unwrap();
+        host.models_action(chat_win, ModelsAction::Send).unwrap();
+        let second_waiting = || {
+            host.session_snapshot().outgoing.values().filter(|r| r.submission.text == "must not go to new url").count()
+        };
+        assert_eq!(second_waiting(), 1);
+        drop(hold_host);
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+
+        assert_eq!(second_waiting(), 0, "waiting message must not hang");
+        assert_eq!(engine.sent.lock().unwrap().len(), 1, "nothing sent to NEW_URL with KEY_2");
+        let draft_key = host.core.borrow().draft_key(chat_win).unwrap();
+        assert_eq!(models_binding::draft_text(&host.session_snapshot(), &draft_key), "must not go to new url");
+        assert_eq!(
+            host.window_models(chat_win).send_block,
+            Some(codepuppy_contracts::models::SendBlockReason::Selected(
+                codepuppy_contracts::models::SelectedInvalidReason::ProviderGone,
+            ))
+        );
+
+        // Once the first turn ends, giving NEW_URL its own key KEY_3 and pressing Send runs on a fresh engine.
+        let sessions = host.core.borrow().server.engine().unwrap().running_turns();
+        let running = host.core.borrow().server.engine().unwrap().running_generation().unwrap();
+        for session in sessions {
+            host.core.borrow().server.engine().unwrap().turn_ended_in(&session, running);
+        }
+        host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
+        p1.draw();
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, KEY_3.to_owned());
+        p1.draw();
+        host.providers_action(p1.window, ProvidersAction::Save(p1.form().unwrap().seen)).unwrap();
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+        host.models_action(chat_win, ModelsAction::Send).unwrap();
+        for _ in 0..4 {
+            host.flush_background();
+            host.poll_background();
+        }
+        assert_eq!(engine.sent.lock().unwrap().as_slice(), ["my-lab", "my-lab"]);
+        assert_eq!(
+            engine.registered_keyed_services(),
+            vec![(String::from("my-lab"), NEW_URL.to_owned(), vec![String::from("lab-large")], KEY_3.to_owned())]
+        );
     }
 }

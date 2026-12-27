@@ -6,9 +6,9 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
+use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
-use codepuppy_models::{ChatChoice, SessionBinding};
+use codepuppy_models::{ChatChoice, MessageModel, SessionBinding};
 use codepuppy_session::outgoing::{
     OutgoingPlace, OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call,
     submission_words,
@@ -115,9 +115,13 @@ fn probe_job(p: Arc<dyn Ports>, r: &SubmissionRecord, w: Option<WindowId>, all: 
 
 impl ConversationScope {
     fn ensure_host_send(&mut self, id: &MessageId, rec: &OutgoingRecord, epoch: AccountEpoch) -> AccountEpoch {
-        let s = rec.submission.model.clone().map_or(SessionBinding::Unknown, SessionBinding::Model);
-        let asked = ChatChoice { session: Some(s), variant: rec.submission.variant.clone(), ..Default::default() };
+        let bound = rec.submission.model.as_ref().map(|m| (m, rec.submission.variant.as_ref()));
+        let asked = ChatChoice::for_chat(None, bound, rec.key.session.is_some(), None);
         self.host_sends.entry(id.clone()).or_insert_with(|| HostSend::new(epoch, asked)).epoch
+    }
+
+    pub(in crate::application) fn models_changed(&mut self) {
+        self.host_sends.values_mut().for_each(|hs| hs.is_answered = false);
     }
 }
 
@@ -178,22 +182,19 @@ impl HostCore {
         self.draft_passes(&key)?;
         self.follow_waiting_sends();
         let (words, asked) = (self.draft_words(&key), self.chat_choice(&key, settings));
-        let choice = match self.checked(&key, &asked, &words) {
-            Some(SendCheck::Nothing) => return Ok(()),
-            Some(SendCheck::Ready { model, variant }) => (model, variant, true),
-            Some(SendCheck::Blocked(r)) if !(an_engine_may_help(r) && self.server.engine().is_some()) => {
+        if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
+            return Ok(());
+        }
+        let ((model, variant), verdict) = self.message_model(&key, &asked, None);
+        let decided = match verdict {
+            Some(Ok(())) => true,
+            Some(Err(r)) if !(an_engine_may_help(r) && self.server.engine().is_some()) => {
                 self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::Blocked(r))));
                 return Ok(());
             }
-            None | Some(SendCheck::Blocked(_)) => {
-                let goes_on_with = || match &asked.session {
-                    Some(SessionBinding::Model(model)) => Some(model.clone()),
-                    _ => None,
-                };
-                let model = asked.explicit.as_ref().map(ModelKey::engine_ref).or_else(goes_on_with);
-                (model, asked.variant.clone(), false)
-            }
+            None | Some(Err(_)) => false,
         };
+        let choice = (model, variant, decided);
         if choice.2
             && self.server.live().is_some_and(|e| !e.fence_taken_back)
             && codepuppy_session::slash_call(&words).is_none()
@@ -215,46 +216,45 @@ impl HostCore {
         Ok(())
     }
 
-    fn checked(&self, key: &DraftKey, asked: &ChatChoice, text: &str) -> Option<SendCheck> {
-        let begins = self.may_begin();
-        if begins.is_err() || !self.models.is_known() {
-            return (begins == Err(NotNow::Ending) || text.trim().is_empty()).then_some(SendCheck::Nothing);
-        }
+    fn message_model(
+        &self,
+        key: &DraftKey,
+        asked: &ChatChoice,
+        decided: Option<(&EngineModelRef, Option<&ReasoningVariantId>)>,
+    ) -> (MessageModel, Option<Result<(), SendBlockReason>>) {
         let mut asked = asked.clone();
+        let mut history_due = false;
         if let (None, Some(SessionBinding::Unknown), Some(session)) = (&asked.explicit, &asked.session, &key.session) {
             if let Some((model, variant)) = self.conversation.snapshot().bound_model(key) {
                 (asked.session, asked.variant) = (Some(SessionBinding::Model(model.clone())), variant.cloned());
-            } else if self.server.is_history_due(session) {
-                return None;
+            } else {
+                history_due = self.server.is_history_due(session);
             }
         }
-        let checked = models_binding::check_send(&self.models.resolved_for(&asked), text);
-        let open = checked == SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady))
+        let (choice, verdict) = self.models.message_model(&asked, decided);
+        if self.may_begin().is_err() || history_due {
+            return (choice, None);
+        }
+        let awaits_account = verdict == Some(Err(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))
             && !self.models.is_unknown()
             && self.is_reading_account_status();
-        (!open).then_some(checked)
+        (choice, (!awaits_account).then_some(verdict).flatten())
     }
 
-    /// Whether `rec` can go out, and with what. Where nobody picked the model it was sent with and that one is gone,
-    /// it goes to what new chats run on by now, but only with the same one who pays.
-    fn checked_outgoing(&self, rec: &OutgoingRecord, asked: &ChatChoice) -> Option<SendCheck> {
-        let words = submission_words(&rec.submission);
-        if let Some(m) = rec.submission.model.clone().filter(|_| rec.is_model_decided()) {
-            let pays = m.provider_id.clone();
-            let c = ChatChoice {
-                session: Some(SessionBinding::Model(m)),
-                variant: rec.submission.variant.clone(),
-                ..Default::default()
-            };
-            let decided = self.checked(&rec.key, &c, words);
-            if !matches!(decided, Some(SendCheck::Blocked(_))) {
-                return decided;
-            }
-            let by_now = self.checked(&rec.key, asked, words);
-            let is_paid_alike = |check: &SendCheck| matches!(check, SendCheck::Ready { model: Some(model), .. } if model.provider_id == pays);
-            return by_now.filter(is_paid_alike).or(decided);
+    fn refuse_unsendable_here(&mut self, id: &MessageId, rec: &OutgoingRecord) -> bool {
+        if !rec.place.is_here() || rec.is_from_restart() || !matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
+        {
+            return false;
         }
-        self.checked(&rec.key, asked, words)
+        let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
+        let decided = rec
+            .submission
+            .model
+            .as_ref()
+            .filter(|_| rec.is_model_decided())
+            .map(|m| (m, rec.submission.variant.as_ref()));
+        let (_, Some(Err(r))) = self.message_model(&rec.key, &asked, decided) else { return false };
+        (!an_engine_may_help(r)).then(|| self.come_back_outgoing(id, Some(SendNotice::Blocked(r)))).is_some()
     }
 
     pub(in crate::application) fn submit_reconcile(&mut self, w: WindowId, key: DraftKey) -> Result<(), HostError> {
@@ -396,12 +396,19 @@ impl HostCore {
         for id in ids {
             if !self.conversation.snapshot().outgoing.contains_key(&id) {
                 self.cancel_starting(&id);
-            } else if let Some((l, poll)) = lazy
-                .as_ref()
-                .zip(self.conversation.host_sends.get(&id).and_then(|h| h.starting.as_ref()))
-                .map(|(l, s)| (l, l.poll(s)))
-            {
-                self.settle_engine_poll(&id, poll, l);
+            } else {
+                if let Some((l, poll)) = lazy
+                    .as_ref()
+                    .zip(self.conversation.host_sends.get(&id).and_then(|h| h.starting.as_ref()))
+                    .map(|(l, s)| (l, l.poll(s)))
+                {
+                    self.settle_engine_poll(&id, poll, l);
+                }
+                if self.conversation.host_sends.get(&id).is_some_and(HostSend::waits_for_engine)
+                    && let Some(rec) = self.conversation.snapshot().outgoing.get(&id).cloned()
+                {
+                    self.refuse_unsendable_here(&id, &rec);
+                }
             }
         }
         if self.conversation.snapshot().outgoing.is_empty() {
@@ -528,13 +535,20 @@ impl HostCore {
 
     fn verify_outgoing_model(&mut self, id: &MessageId, rec: &OutgoingRecord, ans: bool) -> Option<bool> {
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
-        let (r, b, n) = match self.checked_outgoing(rec, &asked) {
-            Some(SendCheck::Ready { model, variant }) => (Some((model, variant)), None, false),
-            Some(SendCheck::Blocked(r)) => (None, Some(r), false),
-            Some(SendCheck::Nothing) => (None, None, true),
-            None => (None, None, false),
+        let nothing = submission_words(&rec.submission).trim().is_empty() || self.may_begin() == Err(NotNow::Ending);
+        let decided = rec
+            .submission
+            .model
+            .as_ref()
+            .filter(|_| rec.is_model_decided())
+            .map(|m| (m, rec.submission.variant.as_ref()));
+        let ((model, variant), verdict) = self.message_model(&rec.key, &asked, decided);
+        let (r, b) = match verdict.filter(|_| !nothing) {
+            Some(Ok(())) => (Some((model, variant)), None),
+            Some(Err(r)) => (None, Some(r)),
+            None => (None, None),
         };
-        match rec.evaluate_send_check(r, b, n, ans, self.server.engine().is_some()) {
+        match rec.evaluate_send_check(r, b, nothing, ans, self.server.engine().is_some()) {
             PrepareDecision::DecideModel(m, v) => {
                 self.conversation.session.decide_outgoing_model(id, m, v);
                 Some(true)
@@ -592,14 +606,19 @@ impl HostCore {
         let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
         self.conversation.ensure_host_send(id, &rec, self.account.epoch());
         let asked_in = self.windows.contains_key(&rec.key.window).then_some(rec.key.window);
+        if self.refuse_unsendable_here(id, &rec) {
+            return false;
+        }
         let call: SendCall = if let Some(lazy) = self.server.engine().cloned() {
             let Some((_, held)) = self.request_engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND)) else {
                 return false;
             };
             let hold = EngineHold::new(Arc::clone(&lazy), held);
             if hold.generation() != Some(target_gen) || lazy.keeps_out_of_the_fence_of(target_gen) {
+                drop(hold);
+                self.take_over_engine();
                 self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
-                return false;
+                return true;
             }
             self.take_over_engine();
             match self.verify_outgoing_model(id, &rec, true) {

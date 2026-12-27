@@ -16,7 +16,7 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, PreflightBlockReason, ProviderId,
-    SelectedInvalidReason, SendBlockReason,
+    ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
@@ -37,8 +37,8 @@ use crate::resolve::{
 };
 use crate::variants::resolve_active_variant;
 use crate::{
-    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, RegistrationSource,
-    SavedDefault, SessionBinding, Snapshot,
+    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, MessageModel,
+    RegistrationSource, SavedDefault, SessionBinding, Snapshot,
 };
 
 /// Account facts of one epoch, as the account domain publishes them.
@@ -248,6 +248,52 @@ impl ModelsService {
     /// Alias for [`Self::snapshot_for`] used by host callers.
     pub fn resolved_for(&self, choice: &ChatChoice) -> Snapshot {
         self.snapshot_for(choice)
+    }
+
+    /// Which model (and reasoning variant) a message has and whether that model may be used now.
+    ///
+    /// `asked` is what the chat brought at the press; `decided` is the model fixed at or since the press,
+    /// if one was already decided. While the lists or registrations are still being read (`!self.is_known()`),
+    /// the message keeps what it had at the press and waits (`None`). Once known, a message keeps the model
+    /// chosen or bound at the press (and is held back with its own reason when that model is gone); an
+    /// automatic default fixed before the engine came up may follow what new chats run on now only on the
+    /// same provider, never moving to another payer.
+    pub fn message_model(
+        &self,
+        asked: &ChatChoice,
+        decided: Option<(&EngineModelRef, Option<&ReasoningVariantId>)>,
+    ) -> (MessageModel, Option<Result<(), SendBlockReason>>) {
+        let Some((model, variant)) = decided else {
+            let snap = self.snapshot_for(asked);
+            return match (self.is_known(), snap.send_target()) {
+                (false, _) => ((snap.selected.map(|k| k.engine_ref()), asked.variant.clone()), None),
+                (true, Ok(target)) => ((target.map(ModelKey::engine_ref), snap.variant), Some(Ok(()))),
+                (true, Err(reason)) => {
+                    ((snap.selected.map(|k| k.engine_ref()), asked.variant.clone()), Some(Err(reason)))
+                }
+            };
+        };
+        if !self.is_known() {
+            return ((Some(model.clone()), variant.cloned()), None);
+        }
+        let kept = self.snapshot_for(&ChatChoice::for_chat(None, Some((model, variant)), false, None));
+        match kept.send_target() {
+            Ok(target) => ((target.map(ModelKey::engine_ref), kept.variant), Some(Ok(()))),
+            Err(reason @ SendBlockReason::Preflight(PreflightBlockReason::NotReady)) => {
+                ((Some(model.clone()), variant.cloned()), Some(Err(reason)))
+            }
+            Err(reason) => {
+                let snap = self.snapshot_for(asked);
+                if snap.selected.is_none()
+                    && let Ok(Some(next)) = snap.send_target()
+                    && next.provider_id == model.provider_id
+                    && crate::Payer::of(&next.provider_id) == crate::Payer::of(&model.provider_id)
+                {
+                    return ((Some(next.engine_ref()), snap.variant), Some(Ok(())));
+                }
+                ((Some(model.clone()), variant.cloned()), Some(Err(reason)))
+            }
+        }
     }
 
     /// Whether the platform is paid for the answers of `model`.

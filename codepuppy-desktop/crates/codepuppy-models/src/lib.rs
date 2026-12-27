@@ -177,6 +177,9 @@ impl ChatChoice {
 /// The user's new-chat default model in one revision of the settings; `None` while none is set.
 pub type SavedDefault = Option<EngineModelRef>;
 
+/// The model and reasoning variant a message carries.
+pub type MessageModel = (Option<EngineModelRef>, Option<ReasoningVariantId>);
+
 /// Immutable view published to windows: the facts, resolved for one chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {

@@ -942,3 +942,61 @@ fn the_last_used_model_orders_the_list_and_decides_nothing() {
     assert_eq!(ids(after), ["claude-sonnet-5", "claude-fable-5", "deepseek-v4-flash"]);
     assert_eq!(Snapshot { choices: before.choices.clone(), ..after.clone() }, before);
 }
+
+#[test]
+fn message_model_keeps_what_the_press_had_and_never_changes_payer() {
+    let reasoner = mref("deepseek-byok", "deepseek-v4-pro");
+    let chat_byok = mref("deepseek-byok", "deepseek-chat");
+    let zhipu = mref("zhipuai-byok", "glm-4.5-air");
+    let picked = key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-pro");
+    let high = var("高");
+
+    // Before lists/registrations are read (`!is_known()`), the message keeps its pressed model & variant and waits.
+    let mut unread = crate::ModelsService::started(
+        Box::new(Asleep),
+        AccountEpoch::new(1),
+        &account(1, true, true, true),
+        &catalog_facts(&[], &[]),
+        false,
+        true,
+    );
+    assert!(!unread.is_known());
+    let asked_pick = ChatChoice::for_chat(Some((&picked, Some(&high))), None, false, None);
+    assert_eq!(unread.message_model(&asked_pick, None), ((Some(reasoner.clone()), Some(high.clone())), None));
+    let asked_own_default = ChatChoice::for_chat(None, None, false, Some(reasoner.clone()));
+    assert_eq!(unread.message_model(&asked_own_default, None), ((Some(reasoner.clone()), None), None));
+
+    // Once known, a chosen, bound or own-default message whose model is gone is held back with its reason.
+    let _ = unread.handle(crate::Event::CustomEndpointsRestored {
+        ticket: unread.endpoints_restore_ticket(),
+        switches_off: None,
+        document: Ok(None),
+    });
+    let reg_ticket = unread.begin_registration_lookup(AccountEpoch::new(1), true, true, 0).unwrap();
+    let _ = unread.handle(crate::Event::RegistrationRead {
+        ticket: reg_ticket,
+        current_seen: 0,
+        found: Ok(facts(1, [engine_with_proxy(), vec![chat_byok.clone(), zhipu.clone()]].concat())),
+    });
+    unread.apply(keys(&["deepseek", "zhipuai"])).unwrap();
+    assert!(unread.is_known());
+
+    let unregistered = Some(Err(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    for asked in
+        [asked_pick.clone(), ChatChoice::for_chat(None, Some((&reasoner, None)), false, None), asked_own_default]
+    {
+        let (_, verdict) = unread.message_model(&asked, Some((&reasoner, None)));
+        assert_eq!(verdict, unregistered, "{asked:?}");
+    }
+
+    // An unchosen automatic default follows today's default only on the same provider, never to another payer/provider.
+    let unchosen = ChatChoice::for_chat(None, None, false, None);
+    unread.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    assert_eq!(unread.message_model(&unchosen, Some((&reasoner, None))), ((Some(chat_byok), None), Some(Ok(()))));
+
+    // If `deepseek` loses its key while the platform or another BYOK provider could run, it holds back with ProviderGone.
+    unread.apply(keys(&["zhipuai"])).unwrap();
+    unread.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let gone = Some(Err(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+    assert_eq!(unread.message_model(&unchosen, Some((&reasoner, None))), ((Some(reasoner), None), gone));
+}

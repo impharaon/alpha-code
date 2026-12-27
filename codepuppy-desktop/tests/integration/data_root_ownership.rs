@@ -45,9 +45,9 @@ use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineStart};
 use codepuppy_desktop::composition::managed_engine::{ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::{
-    CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostSeams, LaunchMode, LaunchOptions, ScheduledWakes,
-    Surface, WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, production_host, run_at,
-    wake,
+    CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostError, HostSeams, LaunchMode, LaunchOptions,
+    ScheduledWakes, Surface, WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config,
+    production_host, run_at, wake,
 };
 use codepuppy_platform::crypto::sha256;
 use codepuppy_platform::system::scheduled_wake::{
@@ -58,7 +58,7 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
-use codepuppy_workspace::ClearLevel;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use feature_settings::SettingsSectionTab;
 use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
@@ -836,6 +836,34 @@ fn the_application_writes_in_the_data_root_it_claimed_wherever_the_path_leads_by
     let written = |root: &TempRoot| std::fs::read_dir(&root.path).unwrap().count();
     assert!(app.is_file(), "the write landed in the claimed data root");
     assert_eq!(written(&other), 0, "nothing was written where the symlink was moved");
+}
+
+/// What stands at the path of the data root by the time of a clear may be somebody else's, logins and all.
+#[test]
+fn a_clear_takes_no_login_of_another_directory_at_the_data_root() {
+    for level in [ClearLevel::Data, ClearLevel::Credentials] {
+        let root = TempRoot::new("ownership-cleared", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let host = outside.compose(&root, CompositionProfile::Production).unwrap().desktop_host(outside.config());
+        let (window, _drawn) = open_drawn(&host, Surface::Settings);
+        after_the_warm_up(&host, &outside);
+        let (aside, credentials) = (root.path.with_extension("aside"), root.path.join("credentials"));
+        std::fs::remove_dir_all(&aside).ok();
+        std::fs::rename(&root.path, &aside).unwrap();
+        std::fs::create_dir_all(&credentials).unwrap();
+        std::fs::write(credentials.join("auth.json"), b"of somebody else").unwrap();
+
+        host.clear_as_asked(window, level).unwrap();
+        poll_until(&host, "the clear", |host| {
+            matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+        std::fs::remove_dir_all(&aside).unwrap();
+        let there: Vec<_> = std::fs::read_dir(&credentials).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(there, ["auth.json"], "{level:?}");
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{level:?} {:?}", host.clear_phase());
+        let refused = HostError::OperationRefused(codepuppy_ui::Message::AppDataBlocked);
+        assert_eq!(host.job_error(window), Some(refused), "{level:?}");
+    }
 }
 
 /// A run without a window that writes or starts an engine does neither on the data root of another process,

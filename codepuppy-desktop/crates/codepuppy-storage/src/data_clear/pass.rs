@@ -56,16 +56,17 @@ use PassStep::{
     TakeLeave, WaitForWrites,
 };
 
-/// The document of the allowed destinations is written as they are forgotten, and the wallets are found by a list
+/// The root is looked at right before the first thing goes: the logins are files in it as well, so one that is
+/// another keeps those too. The document of the allowed destinations is written as they are forgotten, and the wallets are found by a list
 /// in the data root: both go before its files do.
 const DATA: &[PassStep] = &[
     ShutWrites,
     StopWriters,
     TakeLeave,
+    CheckRoot,
     ForgetAccount,
     ForgetDiscovery,
     CloseLedger,
-    CheckRoot,
     EndGrants,
     ClearWakes,
     ForgetWallets,
@@ -77,6 +78,7 @@ const DATA: &[PassStep] = &[
 /// Only the engine can sign the connectors out, so it runs once more while the others may write, and is ended
 /// after it.
 const CREDENTIALS: &[PassStep] = &[
+    CheckRoot,
     EndSignIns,
     WaitForWrites,
     SignOutOfConnectors,
@@ -86,6 +88,7 @@ const CREDENTIALS: &[PassStep] = &[
     LookForSignIns,
     StopWriters,
     TakeLeave,
+    CheckRoot,
     ForgetAccount,
     ForgetConnectorKeys,
     ForgetWallets,
@@ -156,9 +159,13 @@ impl ClearPass {
     /// connectors stay signed in.
     pub(super) fn after_a_lost_one(level: ClearLevel, now: Instant) -> Self {
         let mut pass = Self::new(level, true, now);
-        pass.at = pass.steps.iter().position(|step| *step == ShutWrites).unwrap_or_default();
+        pass.at = pass.place_of(ShutWrites);
         pass.is_signed_out = (level == ClearLevel::Credentials).then_some(false);
         pass
+    }
+
+    fn place_of(&self, step: PassStep) -> usize {
+        self.steps.iter().position(|planned| *planned == step).unwrap_or_default()
     }
 
     pub const fn level(&self) -> ClearLevel {
@@ -227,7 +234,8 @@ impl ClearPass {
         if self.gives_up.is_some_and(|gives_up| now >= gives_up) {
             self.is_signed_out = Some(false);
         } else {
-            (self.at, self.first_sign_in) = (0, None);
+            self.at = self.place_of(EndSignIns);
+            self.first_sign_in = None;
         }
     }
 
@@ -307,7 +315,7 @@ mod tests {
             let (done, end) = carry_out(pass(level, at), at, |_| None);
             assert_eq!(end, PassEnd::Removed(NOTHING));
             let first = done.iter().position(|step| REMOVES.contains(step)).unwrap_or_default();
-            assert!([StopWriters, TakeLeave].iter().eq(&done[first - 2..first]), "{level:?} {done:?}");
+            assert!([StopWriters, TakeLeave, CheckRoot].iter().eq(&done[first - 3..first]), "{level:?} {done:?}");
             assert_eq!(done.last(), Some(&ReadAgain));
 
             for (refused, fact, writers) in [
@@ -399,11 +407,22 @@ mod tests {
     }
 
     #[test]
-    fn another_directory_at_the_data_root_ends_the_pass() {
+    fn another_directory_at_the_data_root_ends_the_pass_with_nothing_removed() {
         let at = Instant::now();
-        let (done, end) =
-            carry_out(pass(ClearLevel::Data, at), at, |step| (step == CheckRoot).then_some(PassFact::Went(false)));
-        assert_eq!((done.last(), end), (Some(&CheckRoot), PassEnd::ForeignRoot));
+        for level in [ClearLevel::Data, ClearLevel::Credentials] {
+            let mut looks = 0;
+            let (done, end) = carry_out(pass(level, at), at, |step| {
+                looks += usize::from(step == CheckRoot);
+                // It is swapped as late as it can be seen.
+                let is_swapped = step == CheckRoot && (level == ClearLevel::Data || looks == 2);
+                is_swapped.then_some(PassFact::Went(false))
+            });
+            assert_eq!((done.last(), end), (Some(&CheckRoot), PassEnd::ForeignRoot), "{level:?}");
+            assert!(!done.iter().any(|step| REMOVES.contains(step)), "{level:?} {done:?}");
+        }
+        let refused = |step| (step == CheckRoot).then_some(PassFact::Went(false));
+        let (done, _) = carry_out(pass(ClearLevel::Credentials, at), at, refused);
+        assert_eq!(done, [CheckRoot], "no engine is started for the sign-ins of another root");
         let swapped = PassFact::Removed(Err(DataWipeError::ForeignRoot));
         let (done, end) =
             carry_out(pass(ClearLevel::Data, at), at, |step| (step == RemoveFiles).then(|| swapped.clone()));

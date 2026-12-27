@@ -440,30 +440,31 @@ impl CloudDesk {
     /// Sends `call`. What the cloud says about a job also updates the run it is about, and a job that is
     /// to be stopped is asked about where the cloud did not say what became of that.
     fn send(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
-        self.send_inner(call, false)
+        self.send_for(call, false, false).map(|(o, _)| o)
     }
 
-    /// [`Self::send`] for an engine pipe call: a paid synchronous answer stays in `PendingRuns`
-    /// until the host confirms the reply actually reached a live engine frame.
-    fn send_awaiting_handover(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
-        self.send_inner(call, true)
-    }
-
-    fn send_inner(&self, call: &CloudToolCall, await_handover: bool) -> Result<DispatchOutcome, CloudError> {
+    fn send_for(
+        &self,
+        call: &CloudToolCall,
+        await_handover: bool,
+        claim_delivery: bool,
+    ) -> Result<(DispatchOutcome, Option<codepuppy_cloud::DeliveryClaim>), CloudError> {
         self.run(|jobs, planner, ctx| {
             if let (FirstPartyCloudTool::Cancel, Some(job)) = (call.tool, &call.job) {
-                return jobs.stop(job, planner, ctx);
+                return jobs.stop(job, planner, ctx).map(|o| (o, None));
             }
-            let outcome = if await_handover && call.tool != FirstPartyCloudTool::Status {
-                jobs.dispatch_awaiting_handover(call, planner, ctx)?
+            let (outcome, claim) = if claim_delivery {
+                jobs.dispatch_awaiting_delivery(call, planner, ctx)?
+            } else if await_handover && call.tool != FirstPartyCloudTool::Status {
+                (jobs.dispatch_awaiting_handover(call, planner, ctx)?, None)
             } else {
-                jobs.dispatch(call, planner, ctx)?
+                (jobs.dispatch(call, planner, ctx)?, None)
             };
             if let (FirstPartyCloudTool::Status, DispatchOutcome::Answered { body, .. }) = (call.tool, &outcome) {
                 // The caller gets the answer as it is; a run it cannot update is left as it was.
                 jobs.record_status(body, ctx).ok();
             }
-            Ok(outcome)
+            Ok((outcome, claim))
         })
     }
 
@@ -580,36 +581,15 @@ impl CloudDesk {
     /// Asks the cloud about `jobs`, and returns what it said. One that fails does not keep the others
     /// from being asked; the first failure is reported.
     pub(super) fn follow_jobs(&self, jobs: &[CloudJobId]) -> (Result<(), CloudError>, Vec<JobStatus>) {
-        if !self.is_current() {
-            return (Err(CloudError::StaleEpoch), Vec::new());
-        }
-        let planner = CloudRequestPlanner::new(&self.limits, &self.consents);
-        let ctx = CloudContext {
-            transport: &self.line,
-            storage: self.storage.as_ref(),
-            ids: self.ids.as_ref(),
-            clock: self.clock.as_ref(),
-            account: &self.live,
-        };
-        self.jobs.query_many(jobs, &planner, &ctx)
+        self.run(|svc, planner, ctx| Ok(svc.query_many(jobs, planner, ctx))).unwrap_or_else(|e| (Err(e), Vec::new()))
     }
 
     /// Looks up every run whose outcome is unknown, as far as the cloud answers that, and asks about
     /// every job that may still run. No request is sent again.
     fn follow_runs(&self) -> (Result<(), CloudError>, Vec<JobStatus>) {
         let Some(account) = &self.account else { return (Ok(()), Vec::new()) };
-        if !self.is_current() {
-            return (Err(CloudError::StaleEpoch), Vec::new());
-        }
-        let planner = CloudRequestPlanner::new(&self.limits, &self.consents);
-        let ctx = CloudContext {
-            transport: &self.line,
-            storage: self.storage.as_ref(),
-            ids: self.ids.as_ref(),
-            clock: self.clock.as_ref(),
-            account: &self.live,
-        };
-        self.jobs.follow_account_runs(account, &planner, &ctx)
+        self.run(|svc, planner, ctx| Ok(svc.follow_account_runs(account, planner, ctx)))
+            .unwrap_or_else(|e| (Err(e), Vec::new()))
     }
 }
 
@@ -976,9 +956,9 @@ impl CloudHost {
             call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None });
         }
         let is_engine_frame = frame_id != 0;
-        let outcome =
-            if is_engine_frame || place.is_some() { desk.send_awaiting_handover(&call) } else { desk.send(&call) }
-                .map_err(HostError::Cloud);
+        let (outcome, delivery_claim) = desk
+            .send_for(&call, is_engine_frame || place.is_some(), place.is_some())
+            .map_or_else(|e| (Err(HostError::Cloud(e)), None), |(o, c)| (Ok(o), c));
         let answered_id = match &outcome {
             Ok(DispatchOutcome::Answered { request_id, .. } | DispatchOutcome::Accepted { request_id, .. })
                 if tool.is_billable() =>
@@ -990,7 +970,7 @@ impl CloudHost {
         let news = outcome.as_ref().ok().and_then(|outcome| JobNews::of(tool, outcome));
         let reply = match (place, outcome) {
             (Some(place), Ok(DispatchOutcome::Answered { request_id, body })) => {
-                image_reply(&desk, &place, &request_id, &body, false)
+                image_reply(&desk, &request_id, &body, false, delivery_claim, || Ok(place))
             }
             (_, outcome) => sidecar_reply(tool, outcome, desk.line.looks_up_requests()),
         };
@@ -1822,14 +1802,13 @@ fn signed_out() -> CloudCallReply {
 
 /// Why an image has no place to go. Nothing was asked for and nothing charged.
 fn no_place(refusal: OutputRefusal) -> CloudCallReply {
-    match refusal {
-        OutputRefusal::Outside => failed(
-            "output-path-outside-project",
-            "output_path must stay inside the session project",
-            CloudFailureNext::None,
-        ),
-        refusal => failed("output-path-unavailable", refusal.to_string(), CloudFailureNext::None),
-    }
+    let (code, why) = match refusal {
+        OutputRefusal::Outside => {
+            ("output-path-outside-project", String::from("output_path must stay inside the session project"))
+        }
+        other => ("output-path-unavailable", other.to_string()),
+    };
+    failed(code, why, CloudFailureNext::None)
 }
 
 /// The clip `path` of the project in `directory` and how long it lasts, or what the model is told in
@@ -1900,13 +1879,14 @@ fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
 }
 
 /// Reads the image the cloud generated and puts it where it belongs; `codepuppy-cloud` owns
-/// verification, epoch fencing and delivery retry accounting (I-46).
+/// verification, epoch fencing, `busy` exclusivity and delivery retry accounting (I-46).
 fn image_reply(
     desk: &CloudDesk,
-    place: &ImagePlace,
     id: &RequestId,
     body: &[u8],
-    retire_when_saved: bool,
+    retire: bool,
+    claim: Option<codepuppy_cloud::DeliveryClaim>,
+    open: impl FnOnce() -> Result<ImagePlace, OutputRefusal>,
 ) -> CloudCallReply {
     let ctx = CloudContext {
         transport: &desk.line,
@@ -1915,9 +1895,20 @@ fn image_reply(
         clock: desk.clock.as_ref(),
         account: &desk.live,
     };
-    let save =
-        |art: &ArtifactRef, b: &[u8]| place.write(&GeneratedImage::default_relative_path(art), b).map_err(save_failure);
-    match desk.jobs.deliver_generated_image(id, desk.line.epoch, body, retire_when_saved, &ctx, save) {
+    let save = |p: ImagePlace, art: &ArtifactRef, b: &[u8]| {
+        p.write(&GeneratedImage::default_relative_path(art), b).map_err(save_failure)
+    };
+    let res = desk.jobs.deliver_generated_image(
+        id,
+        desk.line.epoch,
+        body,
+        retire,
+        claim,
+        &ctx,
+        || open().map_err(save_failure),
+        save,
+    );
+    match res {
         Ok(saved) => JsonDocument::from_json_text(&saved).map_or_else(
             |_| cloud_failure_reply(CloudCallFailure::unusable_image_answer(id)),
             CloudCallReply::succeeded,
@@ -1927,9 +1918,10 @@ fn image_reply(
 }
 
 pub(super) fn fetch_due_image(desk: &CloudDesk, run: &codepuppy_cloud::PendingRun) {
-    let (codepuppy_cloud::PendingState::Answered { body }, Some(order)) = (&run.state, &run.order) else { return };
-    if let Ok(place) = ImagePlace::find(order.folder.as_str(), run.save_to.as_deref()) {
-        let _ = image_reply(desk, &place, &run.request_id, body, true);
+    if let (codepuppy_cloud::PendingState::Answered { body }, Some(order)) = (&run.state, &run.order) {
+        let _ = image_reply(desk, &run.request_id, body, true, None, || {
+            ImagePlace::find(order.folder.as_str(), run.save_to.as_deref())
+        });
     }
 }
 
@@ -5873,5 +5865,287 @@ pub(super) mod tests {
             .filter(|r| r.tool != FirstPartyCloudTool::Dispatch)
             .count();
         assert_eq!(remaining_sync, 0, "putting them aside removes the undelivered paid rows from the ledger");
+    }
+
+    fn settle_window_bounded(
+        rt: &mut codepuppy_ui::host::Runtime<crate::WindowShell>,
+        max_absorptions: usize,
+    ) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut absorptions = 0;
+        loop {
+            rt.invalidate();
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            if rt.state.host().run_due_work() {
+                absorptions += 1;
+                if absorptions >= max_absorptions {
+                    break;
+                }
+                continue;
+            }
+            if rt.state.host().pending_background_jobs() == 0 {
+                rt.invalidate();
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+                if !rt.state.host().run_due_work() && rt.state.host().pending_background_jobs() == 0 {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "bounded window settle timed out");
+            std::thread::yield_now();
+        }
+        absorptions
+    }
+
+    #[test]
+    fn i46_paid_image_missing_folder_pauses_on_tries_shows_reason_survives_restart_and_recovers() {
+        let can_download = Arc::new(AtomicBool::new(false));
+        let can_dl = Arc::clone(&can_download);
+        let paid_generations = Arc::new(AtomicUsize::new(0));
+        let paid_c = Arc::clone(&paid_generations);
+        let artifact_gets = Arc::new(AtomicUsize::new(0));
+        let gets_c = Arc::clone(&artifact_gets);
+        let cloud = Cloud::start_exchange(move |line| {
+            if line == GENERATE {
+                paid_c.fetch_add(1, Ordering::SeqCst);
+                return Ok((200, Vec::new(), generated(&png_digest())));
+            }
+            if line.starts_with("GET /v1/cloud/artifacts/") {
+                gets_c.fetch_add(1, Ordering::SeqCst);
+                if !can_dl.load(Ordering::SeqCst) {
+                    return Err(TransportFailure::Unreachable);
+                }
+                return Ok((200, Vec::new(), PNG.to_vec()));
+            }
+            Ok((404, Vec::new(), Vec::new()))
+        });
+        let store_dir = Folder::new("p0-folder-away-store");
+        let parent = Folder::new("p0-folder-away-parent");
+        let project = parent.0.join("proj");
+        let moved_away = parent.0.join("disconnected");
+        std::fs::create_dir_all(&project).unwrap();
+        let shared_clock = clock();
+
+        // 1. Paid image fails initial artifact download -> unsaved paid image recorded on disk.
+        let (ch1, ep1) = connected_store(&cloud, folder_store(&store_dir.0), Arc::clone(&shared_clock));
+        let (host1, _) = application("p0-folder-away-1", (ch1, ep1));
+        let req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_folder_away"),
+                agent: String::from("build"),
+                call_id: String::from("call_folder_away"),
+                message_id: String::from("msg_folder_away"),
+            },
+            tool: CloudCallTool::CloudImageGenerate,
+            input: JsonDocument::from_json_text(r#"{"prompt":"offline drive cat","output_path":"assets/cat.png"}"#)
+                .unwrap(),
+        };
+        let _ = host1.sidecar_answers().answer_request(
+            &super::super::sidecar_answers::AskingEngine { generation: GENERATION, account_epoch: ep1, fence: None },
+            801,
+            &codepuppy_engine::SidecarInbound::CloudCall(req),
+        );
+        assert_eq!((paid_generations.load(Ordering::SeqCst), host1.cloud_snapshot().unwrap().pending.len()), (1, 1));
+        drop(host1);
+
+        // 2. Move the destination project folder away while network is back; clock stands still!
+        std::fs::rename(&project, &moved_away).unwrap();
+        can_download.store(true, Ordering::SeqCst);
+        artifact_gets.store(0, Ordering::SeqCst);
+
+        let (ch2, ep2) = connected_store(&cloud, folder_store(&store_dir.0), Arc::clone(&shared_clock));
+        let (host2, _) = application("p0-folder-away-2", (ch2, ep2));
+        let mut rt2 = host2
+            .open_window(Surface::Customization)
+            .headless((1280.0, 2600.0), codepuppy_ui::host::Env::new(false, 2.0));
+        let absorptions = settle_window_bounded(&mut rt2, 12);
+        assert_eq!(
+            rt2.state.host().pending_background_jobs(),
+            0,
+            "missing folder must pause on Tries instead of looping endlessly (absorptions={absorptions})"
+        );
+        // With the clock standing still, another wake starts zero further attempts and zero cloud requests.
+        host2.on_system_wake();
+        assert_eq!(settle_window_bounded(&mut rt2, 12), 0, "with clock standing still, attempts must stay at one");
+        assert_eq!(
+            artifact_gets.load(Ordering::SeqCst),
+            0,
+            "nothing may be fetched from the cloud before the folder is there"
+        );
+        assert!(
+            window_has_text(&rt2, "磁盘没有读写成功，请重试"),
+            "page must name the local disk reason while folder is away"
+        );
+        assert!(window_has_key(&rt2, "cloud-task/0:failure-way"), "row must offer Retry");
+        assert!(window_has_key(&rt2, "cloud-task/dismiss#0"), "row must offer put-aside");
+        drop((rt2, host2));
+
+        // 3. Restart on the SAME folder while project folder is still away (clock advanced so Tries is not even needed to read persisted reason):
+        let (ch3, ep3) = connected_store(&cloud, folder_store(&store_dir.0), Arc::clone(&shared_clock));
+        let (host3, _) = application("p0-folder-away-3", (ch3, ep3));
+        let mut rt3 = host3
+            .open_window(Surface::Customization)
+            .headless((1280.0, 2600.0), codepuppy_ui::host::Env::new(false, 2.0));
+        let _ = settle_window_bounded(&mut rt3, 12);
+        assert_eq!(rt3.state.host().pending_background_jobs(), 0);
+        assert_eq!(artifact_gets.load(Ordering::SeqCst), 0);
+        assert!(window_has_text(&rt3, "磁盘没有读写成功，请重试"), "after restart, row must still show its reason");
+
+        // 4. Folder comes back and the clock goes on: saved by itself, no second charge, gone from the ledger!
+        std::fs::rename(&moved_away, &project).unwrap();
+        shared_clock.advance_millis(1_100);
+        host3.on_system_wake();
+        let _ = settle_window_bounded(&mut rt3, 12);
+        assert_eq!(read(&project.join("assets/cat.png")), PNG, "saved automatically once folder returns");
+        assert_eq!(paid_generations.load(Ordering::SeqCst), 1, "no second charge");
+        assert_eq!(artifact_gets.load(Ordering::SeqCst), 1, "fetched once after folder returned");
+        assert!(host3.cloud_snapshot().unwrap().pending.is_empty(), "gone from the ledger once saved");
+
+        // 5. Named path that now leaves the project: failed with its reason, zero cloud fetches, kept across restart, retry & put aside.
+        #[cfg(unix)]
+        {
+            can_download.store(false, Ordering::SeqCst);
+            let sym_store = Folder::new("p0-outside-store");
+            let sym_proj = Folder::new("p0-outside-proj");
+            let outside = Folder::new("p0-outside-target");
+            let sym_clock = clock();
+            let (chs1, eps1) = connected_store(&cloud, folder_store(&sym_store.0), Arc::clone(&sym_clock));
+            let (hs1, _) = application("p0-outside-1", (chs1, eps1));
+            let req_out = CloudCallRequest {
+                call: CloudCallContext {
+                    directory: sym_proj.0.to_str().unwrap().to_owned(),
+                    session_id: String::from("ses_outside"),
+                    agent: String::from("build"),
+                    call_id: String::from("call_outside"),
+                    message_id: String::from("msg_outside"),
+                },
+                tool: CloudCallTool::CloudImageGenerate,
+                input: JsonDocument::from_json_text(r#"{"prompt":"link cat","output_path":"assets/link.png"}"#)
+                    .unwrap(),
+            };
+            let _ = hs1.sidecar_answers().answer_request(
+                &super::super::sidecar_answers::AskingEngine {
+                    generation: GENERATION,
+                    account_epoch: eps1,
+                    fence: None,
+                },
+                802,
+                &codepuppy_engine::SidecarInbound::CloudCall(req_out),
+            );
+            drop(hs1);
+
+            std::os::unix::fs::symlink(&outside.0, sym_proj.0.join("assets")).unwrap();
+            can_download.store(true, Ordering::SeqCst);
+            artifact_gets.store(0, Ordering::SeqCst);
+
+            let (chs2, eps2) = connected_store(&cloud, folder_store(&sym_store.0), Arc::clone(&sym_clock));
+            let (hs2, _) = application("p0-outside-2", (chs2, eps2));
+            let mut rts2 = hs2
+                .open_window(Surface::Customization)
+                .headless((1280.0, 2600.0), codepuppy_ui::host::Env::new(false, 2.0));
+            let _ = settle_window_bounded(&mut rts2, 12);
+            assert_eq!(rts2.state.host().pending_background_jobs(), 0);
+            assert_eq!(artifact_gets.load(Ordering::SeqCst), 0, "outside path must fetch nothing from cloud");
+            assert!(window_has_text(&rts2, "结果未能保存到本机"), "failed with its reason");
+            assert!(window_has_key(&rts2, "cloud-task/0:failure-way") && window_has_key(&rts2, "cloud-task/dismiss#0"));
+            drop((rts2, hs2));
+
+            let (chs3, eps3) = connected_store(&cloud, folder_store(&sym_store.0), Arc::clone(&sym_clock));
+            let (hs3, _) = application("p0-outside-3", (chs3, eps3));
+            let mut rts3 = hs3
+                .open_window(Surface::Customization)
+                .headless((1280.0, 2600.0), codepuppy_ui::host::Env::new(false, 2.0));
+            let _ = settle_window_bounded(&mut rts3, 12);
+            assert!(window_has_text(&rts3, "结果未能保存到本机"), "kept across restart");
+            press_window(&mut rts3, "cloud-task/0:failure-way");
+            let _ = settle_window_bounded(&mut rts3, 12);
+            assert_eq!(artifact_gets.load(Ordering::SeqCst), 0, "retry while still outside fetches nothing");
+            press_window(&mut rts3, "cloud-task/dismiss#0");
+            assert!(hs3.cloud_snapshot().unwrap().pending.is_empty(), "put aside clears it");
+        }
+    }
+
+    #[test]
+    fn i46_background_tick_and_retry_button_during_engine_image_delivery_start_no_second_fetch() {
+        let dl_gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let dg = Arc::clone(&dl_gate);
+        let paid_generations = Arc::new(AtomicUsize::new(0));
+        let paid_c = Arc::clone(&paid_generations);
+        let artifact_gets = Arc::new(AtomicUsize::new(0));
+        let gets_c = Arc::clone(&artifact_gets);
+        let cloud = Cloud::start(move |line| {
+            if line == GENERATE {
+                paid_c.fetch_add(1, Ordering::SeqCst);
+                return (200, generated(&png_digest()));
+            }
+            if line.starts_with("GET /v1/cloud/artifacts/") {
+                let n = gets_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let (lock, cv) = &*dg;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    assert!(next.1, "engine artifact download gate timed out");
+                }
+                return (200, PNG.to_vec());
+            }
+            (404, Vec::new())
+        });
+        let store_dir = Folder::new("p0-one-delivery-store");
+        let project = Folder::new("p0-one-delivery-proj");
+        let (ch, ep) = connected_store(&cloud, folder_store(&store_dir.0), clock());
+        let (host, _) = application("p0-one-delivery-app", (ch, ep));
+        let answers = host.sidecar_answers();
+        let engine =
+            super::super::sidecar_answers::AskingEngine { generation: GENERATION, account_epoch: ep, fence: None };
+        let req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_one_delivery"),
+                agent: String::from("build"),
+                call_id: String::from("call_one_delivery"),
+                message_id: String::from("msg_one_delivery"),
+            },
+            tool: CloudCallTool::CloudImageGenerate,
+            input: JsonDocument::from_json_text(r#"{"prompt":"single delivery","output_path":"assets/once.png"}"#)
+                .unwrap(),
+        };
+        let (a_c, e_c) = (answers, engine);
+        let t_engine = std::thread::spawn(move || {
+            a_c.answer_request(&e_c, 811, &codepuppy_engine::SidecarInbound::CloudCall(req))
+        });
+        {
+            let (lock, cv) = &*dl_gate;
+            let st = lock.lock().unwrap();
+            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            assert!(st.0, "engine never entered artifact download");
+        }
+
+        // Engine's own delivery is mid-fetch (`Answered`, unsaved): trigger background ticks & Retry button!
+        let mut rt = open_customization_window(&host);
+        host.on_system_wake();
+        settle_customization_window(&mut rt);
+        assert!(window_has_key(&rt, "cloud-task/0:failure-way"), "Retry button is shown for unsaved image");
+        press_window(&mut rt, "cloud-task/0:failure-way");
+        let gets_during_engine_delivery = artifact_gets.load(Ordering::SeqCst);
+
+        // Release engine's delivery before asserting so `t_engine` always joins cleanly even when RED.
+        {
+            let (lock, cv) = &*dl_gate;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        let engine_reply = t_engine.join().unwrap();
+        assert!(matches!(engine_reply, Some(codepuppy_engine::HostReply::CloudCall(CloudCallReply::Succeeded { .. }))));
+        assert_eq!(
+            gets_during_engine_delivery, 1,
+            "background tick and Retry button during engine's own delivery must start NO second fetch"
+        );
+        assert_eq!(artifact_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(paid_generations.load(Ordering::SeqCst), 1);
+        assert_eq!(read(&project.0.join("assets/once.png")), PNG);
     }
 }

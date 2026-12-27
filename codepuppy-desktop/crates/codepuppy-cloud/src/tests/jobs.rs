@@ -3,6 +3,7 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
@@ -884,4 +885,50 @@ fn i46_cancelled_call_skips_reconcile_lookup_and_keeps_run_unconfirmed() {
     let rec = service.reconcile(&req_id, &ctx).unwrap();
     assert_eq!(rec, DispatchOutcome::Unconfirmed { request_id: req_id, cause: AmbiguousCause::Timeout });
     assert!(h.transport.lookups.lock().unwrap().is_empty());
+}
+
+#[test]
+fn i46_image_delivery_claim_blocks_due_and_hurry_and_releases_on_panic() {
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "width": 64,
+        "height": 64,
+        "artifacts": [{
+            "schemaVersion": 1,
+            "id": "art_panic_claim",
+            "size": 3,
+            "contentRef": { "kind": "http-stream", "url": "/v1/cloud/artifacts/art_panic_claim/content" }
+        }]
+    }))
+    .unwrap();
+    h.transport.answer(Ok(CloudAnswer::Body(body.clone())));
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, br#"{"prompt":"cat"}"#.to_vec());
+    call.order = Some(TaskOrder { kind: None, folder: CanonicalDirectory::new("/tmp").unwrap(), session: None });
+    let (outcome, claim) = service.dispatch_awaiting_delivery(&call, &fixture.planner(), &h.ctx()).unwrap();
+    let DispatchOutcome::Answered { request_id, .. } = outcome else { panic!("expected Answered") };
+    assert!(claim.is_some(), "dispatch_awaiting_delivery must hold busy claim seamlessly");
+    assert!(
+        service.due_images(&account(1), h.clock.monotonic()).is_empty(),
+        "busy image must not appear in due_images"
+    );
+    assert!(!service.hurry_request(&request_id), "hurry_request must refuse while delivery is busy");
+
+    // A panic inside deliver_generated_image unwinds and drops DeliveryClaim, releasing busy!
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = service.deliver_generated_image::<()>(
+            &request_id,
+            epoch(1),
+            &body,
+            false,
+            claim,
+            &h.ctx(),
+            || panic!("simulated panic in open_place"),
+            |(), _, _| unreachable!(),
+        );
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(service.due_images(&account(1), h.clock.monotonic()).len(), 1, "panic must release busy claim");
+    assert!(service.hurry_request(&request_id), "hurry_request works again once busy claim unwound");
 }

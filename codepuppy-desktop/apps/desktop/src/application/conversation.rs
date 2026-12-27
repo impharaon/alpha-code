@@ -1457,7 +1457,8 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window);
-                let is_taken_back = key.is_some_and(|key| core.stop_sends_in(&key));
+                let taken = key.map(|key| core.conversation.session.stop_waiting_in(&key)).unwrap_or_default();
+                let is_taken_back = core.were_taken_back(&taken);
                 let running = |session: &SessionId| core.conversation.snapshot().can_be_stopped(session);
                 let session = core.chat_session(window);
                 let is_running = session.as_ref().is_some_and(running);
@@ -1489,7 +1490,6 @@ impl DesktopHost {
                 if core.conversation.snapshot().is_set_aside(&key, &item) {
                     return core.submit_prompt(Some(&item), key, directory, PromptDelivery::Steer);
                 }
-                core.follow_waiting_sends();
                 core.conversation.session.apply(codepuppy_session::Command::SendNow { key, directory, item })?;
                 core.follow_waiting_sends();
                 return core.drain_session_effects(Some(window));

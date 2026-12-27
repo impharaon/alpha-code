@@ -526,6 +526,12 @@ impl OutgoingRecord {
         self.model_decided
     }
 
+    /// The model it goes out with, once that is decided.
+    pub fn decided_model(&self) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
+        let model = self.submission.model.as_ref().filter(|_| self.model_decided)?;
+        Some((model, self.submission.variant.as_ref()))
+    }
+
     pub const fn is_from_restart(&self) -> bool {
         self.from_restart
     }
@@ -745,13 +751,11 @@ fn plan_there(
                     }
                 }
                 OutgoingWish::None | OutgoingWish::Now => {
-                    if revoked || rec.submission.session_id.is_none() {
-                        Some(OutgoingStep::ResetToHere { id: id.clone() })
-                    } else if let (Some(ask_gen), Some(session)) = (next_gen, rec.submission.session_id.clone()) {
-                        Some(OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session })
-                    } else {
-                        Some(OutgoingStep::PrepareEngine { id: id.clone() })
-                    }
+                    let Some(session) = rec.submission.session_id.clone().filter(|_| !revoked) else {
+                        return Some(OutgoingStep::ResetToHere { id: id.clone() });
+                    };
+                    // No engine is started to ask for it: the next one that runs says it.
+                    next_gen.map(|engine| OutgoingStep::Ask { id: id.clone(), engine, session })
                 }
             }
         }

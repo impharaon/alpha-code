@@ -683,8 +683,7 @@ impl HostCore {
                 return;
             }
         }
-        let runs = engine.running_generation() == Some(generation);
-        if runs
+        if self.server.runs(generation)
             && !(self.submit_question_reads(engine)
                 && self.submit_session_lines(engine)
                 && self.submit_chat_list(engine))

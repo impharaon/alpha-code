@@ -831,10 +831,8 @@ impl HostCore {
             return Err(ApprovalError::Unknown.into());
         };
         // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
-        let is_void = |target: &PresentedApproval| {
-            target.asker == ApprovalAsker::Engine && !self.server.runs(target.fence.engine_generation)
-        };
-        if !target.fence.admits(&self.fence()) || is_void(&target) {
+        let is_over = target.asker == ApprovalAsker::Engine && !self.server.runs(target.fence.engine_generation);
+        if is_over || !target.fence.admits(&self.fence()) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
         Ok(target)

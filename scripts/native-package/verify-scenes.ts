@@ -7,10 +7,11 @@
 // has the real package managers of this computer, copied into a home of the run, install from a registry of the run (`real_installs.rs`).
 // Nothing of the user is touched, and no notice comes on the screen.
 //
-// The process exit code says only whether the diagnosis itself ran; whether the candidate is accepted stands in the written receipt alone.
+// The process exit code says only whether the diagnosis itself ran; a scene result makes no candidate acceptance claim.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import { checkSummary } from "./evidence/runner"
 import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import {
@@ -164,8 +165,8 @@ export function suiteStatus(
 }
 
 export function aggregateStatus(statuses: readonly SceneStatus[]): SceneStatus {
-  if (statuses.length === 0 || statuses.includes("invalid")) return "invalid"
   if (statuses.includes("failed")) return "failed"
+  if (statuses.length === 0 || statuses.includes("invalid")) return "invalid"
   if (statuses.every((s) => s === "passed")) return "passed"
   if (statuses.every((s) => s === "build-only")) return "build-only"
   if (statuses.some((s) => s === "passed" || s === "partial")) return "partial"
@@ -265,7 +266,7 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
     }))
     const summary = writeReceiptsAndSummary(evidence, runId, checkedAt, invalidReceipts)
     say("diagnosis completed (verifier exit code 0 means diagnosis ran, not candidate acceptance)")
-    say(`candidate acceptance (receipt only): ${summary.status} (not accepted) — ${join(evidence, runId, "summary.json")}`)
+    say(`scene diagnosis: ${summary.status} (candidate acceptance unverified) — ${join(evidence, runId, "summary.json")}`)
     return summary
   }
 
@@ -309,7 +310,11 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
         for (const test of plan.tests) {
           cases[`codepuppy-desktop/tests/scenarios/${plan.program}.rs::${test}`] = verdict(test, out)
         }
-        const status = suiteStatus(plan.tests.length, cases, exitCode, signal, suiteProblems)
+        let status = suiteStatus(plan.tests.length, cases, exitCode, signal, suiteProblems)
+        if (status === "passed" && !checkSummary(out, plan.tests.length, exitCode)) {
+          suiteProblems.push("missing or inconsistent test summary")
+          status = "invalid"
+        }
         suiteReceipts.push({
           schemaVersion: 2,
           runId,
@@ -337,7 +342,7 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
   if (!options.say) for (const receipt of suiteReceipts) console.table(receipt.cases)
   say("diagnosis completed (verifier exit code 0 means diagnosis ran, not candidate acceptance)")
   say(
-    `candidate acceptance (receipt only): ${summary.status} (${summary.status === "passed" ? "accepted" : "not accepted"}) — ${join(evidence, runId, "summary.json")}`,
+    `scene diagnosis: ${summary.status} (candidate acceptance unverified) — ${join(evidence, runId, "summary.json")}`,
   )
   return summary
 }
@@ -354,7 +359,7 @@ async function main() {
   if (!values.bundle || !values.evidence) {
     throw new Error("--bundle names the application to check, and --evidence the folder for what is found")
   }
-  if (values.only && !(values.only in PROGRAMS)) {
+  if (values.only && !Object.hasOwn(PROGRAMS, values.only)) {
     throw new Error(`--only is one of ${Object.keys(PROGRAMS).join(", ")}`)
   }
   const opened = openCandidate(values.bundle)

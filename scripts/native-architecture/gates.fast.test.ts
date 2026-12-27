@@ -36,6 +36,7 @@ import "../native-package/prove-candidates.cases"
 import "../native-package/verify-cases.cases"
 import "../native-package/services.cases"
 import "../native-package/permissions.cases"
+import "../native-package/verify-scenes.cases"
 import {
   analyzeModule,
   analyzePort,

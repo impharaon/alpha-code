@@ -104,7 +104,7 @@ test("an installs program that prints ok and ends with 101 records exitCode, sig
   expect(receipt.signal).toBeNull()
   expect(receipt.stderr).toContain("thread sample_install panicked after printing ok")
   expect(logs.some((line) => line.includes("diagnosis completed"))).toBe(true)
-  expect(logs.some((line) => line.includes("candidate acceptance (receipt only): failed"))).toBe(true)
+  expect(logs.some((line) => line.includes("scene diagnosis: failed"))).toBe(true)
 })
 
 test("two suites run one after the other keep both receipts unchanged and leave legacy receipts untouched", async () => {
@@ -162,4 +162,22 @@ test("two suites run one after the other keep both receipts unchanged and leave 
   const summary = JSON.parse(readFileSync(join(evidence, SUMMARY_FILE), "utf8"))
   const allReceipts = summary.runs.flatMap((run: { receipts: Array<{ receipt: string }> }) => run.receipts.map((r) => r.receipt))
   expect(allReceipts).toEqual([first.receipts[0]!.receipt, second.receipts[0]!.receipt])
+})
+
+test("one selected test can only prove its diagnosis and needs the real runner summary", async () => {
+  const dir = tempDir("selected-scene-")
+  const log: string[] = []
+  const run = (trailer: string) => diagnoseScenes({
+    evidence: join(dir,"evidence"), only:"installs", test:"selected",
+    testsOfProgram: () => ["selected","unselected"], watchSuite:false,
+    machine:{platform:"darwin"}, candidate:{channel:"dev"},
+    prepareApp: async () => ({ folder:dir, app:join(dir,"Fake.app"), cleanup:()=>{} }),
+    buildProgram: async () => writeProgram(dir,"run.sh", "echo 'test selected ... ok'\n" + trailer),
+    say: line => log.push(line)
+  })
+  const pass = await run("echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out'")
+  expect(pass.status).toBe("passed")
+  expect(log.join("\n")).not.toContain("(accepted)")
+  const bad = await run("")
+  expect(bad.status).not.toBe("passed")
 })

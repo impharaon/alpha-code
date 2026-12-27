@@ -222,7 +222,7 @@ impl HostCore {
     pub(super) fn system_effect(&mut self, effect: SystemEffect) -> Result<(), HostError> {
         match effect {
             SystemEffect::Quit => self.quit(),
-            SystemEffect::InstallNewest(window) => self.look_and_install(window),
+            SystemEffect::InstallNewest(window) => self.install_newest(window),
             SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
             SystemEffect::Done(window, what) => self.say_done(window, what),
             SystemEffect::BackedUp(copy) => self.chats_backed_up(&copy),

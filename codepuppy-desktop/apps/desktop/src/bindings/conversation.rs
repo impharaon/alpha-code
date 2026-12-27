@@ -17,7 +17,7 @@ use codepuppy_contracts::session::{
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
-use codepuppy_permissions::{can_remember_request, remembers_all_project_edits};
+use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
 use codepuppy_platform::package_managers::Work;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
@@ -677,6 +677,14 @@ pub fn approval_view(
             let is_new = to.work == Work::Installs;
             lines.push(catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs));
         }
+    }
+    if let Some(access) = asked.remember.as_ref().and_then(|basis| basis.access) {
+        // What is done in the folder, which is all that "always" is for.
+        let access = match access {
+            FolderAccess::Read => Message::ApprovalReadsFiles,
+            FolderAccess::Write => Message::ApprovalEditsFiles,
+        };
+        lines.push(catalog.text(access).to_owned());
     }
     match &asked.facts.action {
         ApprovalAction::ComputerUse { .. } => {

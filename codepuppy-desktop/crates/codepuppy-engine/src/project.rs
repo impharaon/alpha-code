@@ -59,34 +59,41 @@ fn opened_as(
 }
 
 /// The id an engine gives the project of `directory` as it opens it: the origin of its repository, the id
-/// the repository keeps, its first commit, or the folder itself outside a repository git can read. `ask` is
-/// how its version control is asked.
+/// the repository keeps, its first commit, or its folder, which is all that tells a new one from another. Outside
+/// a repository git can read, that is `directory` itself. `ask` is how its version control is asked.
 fn resolved(
     directory: &CanonicalDirectory,
     ask: impl Fn(VersionControl, &Path, &[&str]) -> Option<String>,
 ) -> Option<ProjectId> {
     let real = real_path(directory.as_str()).unwrap_or_else(|| directory.as_str().to_owned());
     let store = |folder: &Path| [".git", ".hg"].map(|name| folder.join(name)).into_iter().find(|store| store.exists());
-    let own = || sha1_hex(&format!("directory:{real}"));
+    let itself = |folder: &str| sha1_hex(&format!("directory:{folder}"));
     let first = |listed: String| listed.lines().map(str::trim).filter(|id| !id.is_empty()).min().map(str::to_owned);
     let id = match Path::new(&real).ancestors().find_map(store) {
-        None => own(),
+        None => itself(&real),
         Some(store) if store.ends_with(".hg") => {
             let folder = store.parent()?;
             let roots = || ask(VersionControl::Mercurial, folder, &["log", "-r", "roots(all())", "-T", "{node}\n"]);
-            kept_project(folder, ".hg").or_else(|| first(roots()?))?
+            kept_project(folder, ".hg").or_else(|| first(roots()?)).unwrap_or_else(|| itself(&folder.to_string_lossy()))
         }
         Some(store) => {
             let folder = store.parent()?;
             let git = |arguments: &[&str]| ask(VersionControl::Git, folder, arguments);
             match git(&["rev-parse", "--git-common-dir"]) {
-                None => own(),
+                None => itself(&real),
                 Some(common) => {
                     let origin = git(&["remote", "get-url", "origin"]).and_then(|url| remote_name(&url));
                     let origin = origin.map(|name| sha1_hex(&format!("git-remote:{name}")));
                     let kept = || kept_project(folder, common.trim());
                     let commits = || first(git(&["rev-list", "--max-parents=0", "HEAD"])?);
-                    origin.or_else(kept).or_else(commits)?
+                    // One that is linked to a repository is called by the folder of that.
+                    let main = || {
+                        git(&["rev-parse", "--git-dir"]).filter(|own| *own != common)?;
+                        let linked = git(&["worktree", "list", "--porcelain"])?;
+                        real_path(linked.lines().find_map(|line| line.strip_prefix("worktree "))?)
+                    };
+                    let folder = || itself(&main().unwrap_or_else(|| folder.to_string_lossy().into_owned()));
+                    origin.or_else(kept).or_else(commits).unwrap_or_else(folder)
                 }
             }
         }
@@ -242,9 +249,27 @@ mod tests {
             asked.into_inner().unwrap(),
             [(VersionControl::Mercurial, "log -r roots(all()) -T {node}\n".into())]
         );
-        assert_eq!(named(&mercurial, |_, _, _| None), None, "nothing tells it from another");
+        assert_eq!(named(&mercurial, |_, _, _| None), Some(mercurial.own()), "a new one has only its folder");
         fs::write(mercurial.0.join(".hg/opencode"), "kept\n").unwrap();
         assert_eq!(named(&mercurial, |_, _, _| None).as_deref(), Some("kept"));
+    }
+
+    /// Every `git init` without a commit and a remote, as the engine of 2.6.7 calls it.
+    #[test]
+    fn a_new_repository_is_named_by_its_folder_and_one_that_is_linked_to_it_too() {
+        let (new, linked) = (Folder::with("new", &[".git", "deep"]), Folder::with("linked", &[".git"]));
+        let main = new.0.display().to_string();
+        let git = |_: VersionControl, folder: &Path, arguments: &[&str]| match arguments {
+            ["rev-parse", "--git-dir"] if folder == linked.0 => Some(format!("{main}/.git/worktrees/linked\n")),
+            ["rev-parse", ..] => Some(format!("{main}/.git\n")),
+            ["worktree", ..] => Some(format!("worktree {main}\nbare\n\nworktree {}\n", linked.0.display())),
+            _ => None,
+        };
+        let inside = CanonicalDirectory::new(new.0.join("deep").to_str().unwrap()).unwrap();
+        let inside = resolved(&inside, git).map(|project| project.as_str().to_owned());
+        assert_eq!([named(&new, git), inside, named(&linked, git)], std::array::from_fn(|_| Some(new.own())));
+        let other = Folder::with("new-other", &[".git"]);
+        assert_eq!(named(&other, git), Some(other.own()), "and no other one is");
     }
 
     #[test]

@@ -291,10 +291,12 @@ pub enum EngineLiveNotification {
         session: SessionId,
     },
     ApprovalAsked(EngineApproval),
-    /// The request was answered, here or by another client.
+    /// The request was answered, here or by another client, or nobody did in time.
     ApprovalSettled {
         request: ApprovalRequestId,
         session: SessionId,
+        /// Whether the call goes on; `None` when the engine does not say so in a word this build knows.
+        is_allowed: Option<bool>,
     },
     ElicitationAsked(EngineElicitation),
     /// Nobody waits for the answer any more: it was given, here or by another client, or the question was

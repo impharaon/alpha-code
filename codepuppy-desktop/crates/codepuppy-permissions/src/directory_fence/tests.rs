@@ -365,7 +365,7 @@ fn a_directory_decision_ends_as_its_card_can_say() {
 
     let world = World::new(&shown_target());
     let mut service = asked(&shown, &world);
-    service.handle(Command::Withdrawn(request("per_1")), &world.engine, &clock()).unwrap();
+    service.withdraw(&request("per_1"), None);
     assert_eq!(Ended::of(&decide(&mut service, &world, &shown, &project(), "dec_1")), Ended::Expired);
     assert!(world.calls().is_empty(), "nothing is granted for a request nobody waits for");
 }
@@ -414,6 +414,54 @@ fn an_unconfirmed_reply_is_reconciled_by_replying_again_only() {
     world.engine.heal();
     decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
     assert_eq!(&world.calls()[5..], ["restat", "once", "settled"], "no second grant or folder rule");
+}
+
+/// The folder was opened before the engine was answered. Nobody waits for it, so it is closed again and nothing asks.
+#[test]
+fn a_folder_nobody_waits_for_any_more_is_closed_again_and_its_card_goes() {
+    let facts = write_facts(shown_target());
+    for scope in [ApprovalScope::Once, project()] {
+        let world = World::new(&shown_target());
+        let mut service = asked(&facts, &world);
+        *world.engine.fault.lock().unwrap() = Fault::NobodyWaits;
+        assert_eq!(
+            decide(&mut service, &world, &facts, &scope, "dec_1"),
+            Err(DomainError::UnknownRequest),
+            "{scope:?}"
+        );
+        assert_eq!(world.calls().last().map(String::as_str), Some("revoke"), "{scope:?}: {:?}", world.calls());
+        assert_eq!(service.snapshot(), &crate::Snapshot::default(), "{scope:?}");
+    }
+
+    // It could not be closed: the card stays, because a refusal still closes it. After that nothing is left to do.
+    let world = World::new(&shown_target());
+    let mut service = asked(&facts, &world);
+    *world.engine.fault.lock().unwrap() = Fault::NobodyWaits;
+    world.fail(DirFault::PersistAndRevoke);
+    let once = ApprovalScope::Once;
+    assert_eq!(decide(&mut service, &world, &facts, &once, "dec_1"), Err(DomainError::ReplyRefused));
+    assert!(service.snapshot().pending.contains_key(&request("per_1")));
+    world.fail(DirFault::None);
+    let refused = service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world);
+    assert_eq!(refused, Err(DomainError::UnknownRequest));
+    assert_eq!(service.snapshot(), &crate::Snapshot::default());
+
+    // The first reply was not confirmed, and nobody waits by the second. It may have arrived, and the call may as well
+    // have been cancelled: the folder stays on record until that is known, and is closed when the engine took no answer.
+    for was_taken in [true, false] {
+        let world = World::new(&shown_target());
+        let mut service = asked(&facts, &world);
+        *world.engine.fault.lock().unwrap() = Fault::ReplyAmbiguous;
+        assert_eq!(decide(&mut service, &world, &facts, &once, "dec_1"), Err(DomainError::ReplyUnconfirmed));
+        *world.engine.fault.lock().unwrap() = Fault::NobodyWaits;
+        assert_eq!(decide(&mut service, &world, &facts, &once, "dec_1"), Err(DomainError::UnknownRequest));
+        let closed = || world.calls().iter().filter(|call| *call == "revoke").count();
+        assert_eq!((closed(), service.is_in_doubt(&request("per_1"))), (0, true));
+        service.looked_up(&request("per_1"), was_taken);
+        service.settle_ended(&world.engine, &world);
+        assert_eq!(closed(), usize::from(!was_taken), "{:?}", world.calls());
+        assert_eq!(service.snapshot(), &crate::Snapshot::default());
+    }
 }
 
 #[test]
@@ -591,7 +639,7 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
     assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke"]);
-    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert!(service.snapshot().changes.contains_key(&request("per_1")));
     assert_eq!(
         service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
         Err(DomainError::FenceGrantUnconfirmed),
@@ -600,7 +648,7 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     world.fail(DirFault::None);
     service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
     assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
-    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert!(!service.snapshot().changes.contains_key(&request("per_1")));
 
     // 3) Save fails AND immediate revoke is Refused: folder stays tracked as open; first Deny while still Refused
     // fails with FenceGrantFailed without dismissing; second Deny once engine confirms close settles cleanly.
@@ -608,7 +656,7 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     world.fail(DirFault::PersistAndRefuseRevoke);
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
-    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert!(service.snapshot().changes.contains_key(&request("per_1")));
     assert_eq!(
         service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
         Err(DomainError::FenceGrantFailed),
@@ -617,7 +665,7 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     assert!(service.snapshot().pending.contains_key(&request("per_1")), "card stays open for retry");
     world.fail(DirFault::None);
     service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
-    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert!(!service.snapshot().changes.contains_key(&request("per_1")));
 }
 
 #[test]

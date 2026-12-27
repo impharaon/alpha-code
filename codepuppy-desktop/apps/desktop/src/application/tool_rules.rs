@@ -5,11 +5,9 @@
 //! that none of two windows is lost. Nothing is kept here but what a window read last: a choice stands on a row
 //! once it was saved and read back, and one that was not is said to be missing, over what still counts.
 
-use codepuppy_contracts::entities::ApprovalScope;
 use codepuppy_engine::{EngineConnectionHandle, ToolRulesError, ToolRulesOf};
-use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::tool_inventory::{ToolInventory, ToolRuleDecision};
-use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
+use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::I18nCatalog;
 use feature_settings::tool_rules::{ToolChoice, ToolList, ToolsAction, ToolsView};
@@ -18,7 +16,6 @@ use super::approvals::ApprovalsEffect;
 use super::*;
 use crate::bindings::tool_rules::{self as binding, Turned};
 use crate::composition::engine::EngineDemand;
-use crate::composition::local::EngineProjects;
 
 /// What the rules are for everybody.
 #[derive(Default)]
@@ -95,10 +92,6 @@ impl WindowPart for ToolRulesWindow {
 impl ToolRulesWindow {
     pub(crate) fn query(&self) -> &str {
         &self.query
-    }
-
-    pub(super) fn set_query(&mut self, query: String) {
-        self.query = query;
     }
 
     /// Whose rules it shows, or is reading.
@@ -338,13 +331,6 @@ impl HostCore {
         done
     }
 
-    /// `window` typed `query` into the search of the tools.
-    pub(super) fn type_tool_search(&mut self, window: WindowId, query: String) {
-        if let Some(part) = self.own::<ToolRulesScope>().window(window) {
-            part.set_query(query);
-        }
-    }
-
     /// Has `change` made for the rules `window` shows.
     fn change_tool_rule(&mut self, window: WindowId, change: RuleChange) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
@@ -381,35 +367,29 @@ impl HostCore {
     }
 
     /// Has the damaged document of the rules `window` shows put aside, and with it what the user allowed for
-    /// good in the same place: nothing is let through any more that was not asked about since.
+    /// good in the same place: nothing is let through any more that was not asked about since. The document goes
+    /// last: as long as it is there the page says so, and the next press does what this one could not.
     fn reset_tool_rules(&mut self, window: WindowId) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let directory = state.chat.as_ref().map(|chat| chat.directory.clone());
-        let is_everywhere = self.tool_rules_wanted(state).is_everywhere;
-        let (account, project) = (self.account.signed_in(), self.chat_project(window));
-        let (policy, engine) = (self.approvals.policy().clone(), self.server.engine().cloned());
-        let projects = EngineProjects::new(engine.clone());
+        let whose = rules_of(self.tool_rules_wanted(state).is_everywhere);
+        let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy().clone());
+        let engine = self.server.engine().cloned();
         let work = move || -> Settle<ToolRulesScope> {
-            let whose = rules_of(is_everywhere);
-            let put_aside = ask(engine.as_ref(), |engine| engine.reset_tool_rules(directory.as_ref(), whose));
-            let done = put_aside.and_then(|of| {
-                let user = || partition_of(&ApprovalScope::User, account.as_ref()).into_iter().collect();
-                let partitions = match project.filter(|_| of != EVERYWHERE) {
-                    Some((project_id, workspace, directory)) => {
-                        let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
-                        partitions_of(&scope, account.as_ref(), projects.name(&directory))
-                    }
-                    None => user(),
-                };
-                let cleared = policy.clear_rules(&partitions);
-                if let Some(engine) = engine {
+            let directory = directory.as_ref();
+            let rules = ask(engine.as_ref(), |engine| engine.tool_inventory(directory, whose));
+            let done = rules.and_then(|rules| {
+                let cleared = policy.clear_rules(partitions().of(!rules.is_of_a_project()));
+                let done = cleared
+                    .map_err(|_| ToolRulesError::NotWritten)
+                    .and_then(|_| ask(engine.as_ref(), |engine| engine.reset_tool_rules(directory, whose)));
+                if let Some(engine) = &engine {
                     engine.folder_taken_back();
                 }
-                cleared.map_err(|_| ToolRulesError::NotWritten)
+                done
             });
             Box::new(move |own, _, effects| {
                 own.reset_ended(window, done.is_ok());
-                effects.look_again(ToolRulesEffect::Changed);
                 effects.look_again(ApprovalsEffect::RulesChanged);
                 None
             })
@@ -417,7 +397,7 @@ impl HostCore {
         let work = Job::on(LaneName::Engine, work).asked_in(window).within(RULES).lost_untold();
         self.submit(work.if_lost(move |own, _, effects| {
             own.reset_ended(window, false);
-            effects.look_again(ToolRulesEffect::Changed);
+            effects.look_again(ApprovalsEffect::RulesChanged);
         }))?;
         if let Some(part) = self.own::<ToolRulesScope>().window(window) {
             part.reset = Reset::Running;
@@ -446,6 +426,13 @@ impl ToolRulesWindow {
 }
 
 impl Own<'_, ToolRulesScope> {
+    /// `window` typed `query` into the search of the tools.
+    pub(super) fn type_search(&mut self, window: WindowId, query: String) {
+        if let Some(part) = self.window(window) {
+            part.query = query;
+        }
+    }
+
     /// The change `change` of the rule `rule`, one of the rules `of`, ended as `done` says.
     fn change_ended(
         &mut self,

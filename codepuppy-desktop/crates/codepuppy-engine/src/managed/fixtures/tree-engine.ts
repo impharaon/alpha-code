@@ -1,12 +1,14 @@
 // The engine of this repository behind the desktop's bridge, for the live tests of the desktop. It
 // follows `packages/ext/host/main/sidecar.ts` step by step with that file's own modules, on Bun and
 // from source: the bootstrap gate, the credential table, the configuration built from the data root
-// and `@codepuppy/ext`, without which it does not report ready either. Left out is what needs built
+// and `@codepuppy/ext`, without which it does not report ready either. What its build has a request for
+// a folder outside of the project say is said here too: what it is for. Left out is what needs built
 // files or the desktop's own process: the fence, connector launchers, remote-skill consent and the
 // proxy environment.
 import * as fs from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { projectDirectoryAccessSource, sources } from "../../../../../../packages/ext/engine/file-access-transform"
 import { injectCodePuppyConfig } from "../../../../../../packages/ext/host/main/codepuppy-config-injection"
 import { withEngineAuthorization } from "../../../../../../packages/ext/host/main/engine-authorization"
 import { engineProjectTrust } from "../../../../../../packages/ext/host/main/engine-project-trust"
@@ -30,6 +32,18 @@ import {
   installCodePuppyInlineConfigSource,
   publishCodePuppyCredentials,
 } from "../../../../../../packages/util/src/codepuppy-credentials"
+
+// `packages/ext/scripts/build-engine.ts` does the same to these files. Without it nobody hears whether a tool reads
+// or writes there, and all of it passes for reading.
+Bun.plugin({
+  name: "directory-access",
+  setup(build) {
+    build.onLoad({ filter: new RegExp(`/packages/core/src/(?:${sources.join("|")})\\.ts$`) }, async ({ path }) => ({
+      contents: projectDirectoryAccessSource(await Bun.file(path).text(), path)!,
+      loader: "ts",
+    }))
+  },
+})
 
 const port = (process as any).parentPort
 const post = (message: unknown) => port.postMessage(message)
@@ -129,6 +143,8 @@ port.on("message", (event: { data: unknown }) => {
   const command = parsed.command
   if (command.type === "start") return void start(command)
   if (command.type === "stop") return void stop()
+  // It works under none, so another one is in force for it at once.
+  if (command.type === "fence-revision") return post({ type: "fence-revision-ack", revision: command.revision })
   if (command.type !== "credentials") return
   if ("revision" in command) publishAcknowledged(command, post)
   else if ("id" in command) credentials.receive(command)

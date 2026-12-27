@@ -674,6 +674,12 @@ pub enum EgressDecision {
 
 /// The egress policy owner (`codepuppy-permissions`). Called on the threads of the connections.
 pub trait EgressDecisionPort: Send + Sync {
+    /// The policy as one connection alone asks it, from its request to its end, where what it was told has to be kept
+    /// with it.
+    fn of_one(&self) -> Option<Arc<dyn EgressDecisionPort>> {
+        None
+    }
+
     /// Decides without waiting. Also asked again about a tunnel that is about to open or is open.
     fn decide(&self, context: &EgressRequestContext, target: &EgressTarget) -> EgressDecision;
 
@@ -1540,6 +1546,7 @@ impl Drop for LoopbackEgressServer {
 struct Connection {
     state: Arc<ServerState>,
     id: u64,
+    decisions: Arc<dyn EgressDecisionPort>,
 }
 
 impl Connection {
@@ -1607,7 +1614,8 @@ impl ServerState {
             open.sockets.insert(id, Vec::new());
             id
         };
-        let connection = Connection { state: Arc::clone(self), id };
+        let decisions = self.decisions.of_one().unwrap_or_else(|| Arc::clone(&self.decisions));
+        let connection = Connection { state: Arc::clone(self), id, decisions };
         if !connection.hold(&client) {
             return;
         }
@@ -1632,10 +1640,10 @@ impl ServerState {
         };
         let (raw_head, early) = received.split_at(head.head_length);
         let witness = self.proxy.witness_of(&head);
-        let mut verdict = self.proxy.authorize(&head, self.decisions.as_ref());
+        let mut verdict = self.proxy.authorize(&head, connection.decisions.as_ref());
         let mut let_through = EgressOutcome::NotAsked;
         if let GateVerdict::AwaitApproval { lease, .. } = verdict {
-            verdict = self.await_approval(client, lease, &head.target);
+            verdict = self.await_approval(connection, client, lease, &head.target);
             let_through = EgressOutcome::Granted;
         }
         if let Some(witness) = witness {
@@ -1659,12 +1667,19 @@ impl ServerState {
     }
 
     /// Holds the connection while the user decides about `target`.
-    fn await_approval(&self, client: &TcpStream, lease: LeaseId, target: &EgressTarget) -> GateVerdict {
+    fn await_approval(
+        &self,
+        connection: &Connection,
+        client: &TcpStream,
+        lease: LeaseId,
+        target: &EgressTarget,
+    ) -> GateVerdict {
         let Some(fence) = self.proxy.live_fence(lease) else {
             return GateVerdict::Refuse(GateRefusal::LeaseRevoked);
         };
         let waiting = || !self.open().stopping && self.proxy.live_fence(lease).is_some() && still_open(client);
-        let decision = self.decisions.await_decision(&EgressRequestContext { lease, fence }, target, &waiting);
+        let context = EgressRequestContext { lease, fence };
+        let decision = connection.decisions.await_decision(&context, target, &waiting);
         EgressProxyHost::decided(lease, target.clone(), decision)
     }
 
@@ -1680,12 +1695,12 @@ impl ServerState {
         let noted = Cell::new(None);
         let upstream = match scope {
             DialScope::PublicOnly => self.dialer.dial_unasked(target, self.limits.dial, &|end| {
-                noted.set(self.decisions.let_through(target, end));
+                noted.set(connection.decisions.let_through(target, end));
             }),
             _ => self.dialer.dial(target, scope, self.limits.dial),
         };
         if let Some(number) = noted.get() {
-            self.decisions.dialled(number, upstream.as_ref().map(drop).map_err(|failure| *failure));
+            connection.decisions.dialled(number, upstream.as_ref().map(drop).map_err(|failure| *failure));
         }
         let upstream = upstream.map_err(DialRefusal::Dial)?;
         upstream.set_nodelay(true).ok();
@@ -1715,14 +1730,14 @@ impl ServerState {
             Err(DialRefusal::Dial(failure)) => {
                 let is_astray = matches!(failure, DialFailure::NonPublic | DialFailure::ThisComputer);
                 if is_astray && scope != DialScope::OwnLoopback {
-                    self.decisions.leads_astray(&context, target, failure);
+                    connection.decisions.leads_astray(&context, target, failure);
                 }
                 return refuse_dial(client, &authority, failure, "");
             }
         };
         // What admitted the destination may have ended while it was dialled. The tunnel is registered,
         // so whatever ends after this check closes it.
-        if !still_admits(self.decisions.as_ref(), &context, target, scope) {
+        if !still_admits(connection.decisions.as_ref(), &context, target, scope) {
             return refuse(client, &authority, GateRefusal::LeaseRevoked);
         }
         if write_all(client, ESTABLISHED).is_ok() {
@@ -2236,7 +2251,7 @@ fn closing_head(head: &[u8]) -> Option<Vec<u8>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::io;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use super::*;
@@ -3010,6 +3025,80 @@ mod tests {
         answer.send(EgressDecision::Allow).unwrap();
         assert_eq!(read_exactly(&client, ESTABLISHED.len()), ESTABLISHED);
         assert_eq!(served.dialled().len(), 1);
+    }
+
+    /// Two connections are on their way at once. What the policy told the one is kept with that one.
+    #[test]
+    fn a_connection_asks_a_policy_of_its_own_from_its_request_to_its_end() {
+        type Said = mpsc::Sender<(usize, &'static str)>;
+        struct Each(AtomicUsize, Said);
+        struct One(usize, Said);
+
+        impl One {
+            fn says(&self, what: &'static str) {
+                self.1.send((self.0, what)).unwrap();
+            }
+        }
+
+        impl EgressDecisionPort for Each {
+            fn of_one(&self) -> Option<Arc<dyn EgressDecisionPort>> {
+                Some(Arc::new(One(self.0.fetch_add(1, Ordering::SeqCst), self.1.clone())))
+            }
+
+            fn decide(&self, _: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
+                panic!("{} is asked about without its connection", target.authority())
+            }
+        }
+
+        impl EgressDecisionPort for One {
+            fn decide(&self, _: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
+                self.says("decide");
+                if target.port == 443 {
+                    return EgressDecision::AllowPublic;
+                }
+                EgressDecision::NeedsApproval { host: target.authority(), port: target.port }
+            }
+
+            fn await_decision(
+                &self,
+                _: &EgressRequestContext,
+                _: &EgressTarget,
+                _: &dyn Fn() -> bool,
+            ) -> EgressDecision {
+                self.says("await");
+                EgressDecision::AllowPublic
+            }
+
+            fn let_through(&self, _: &EgressTarget, _: FarEnd) -> Option<u64> {
+                self.says("let through");
+                Some(1)
+            }
+
+            fn dialled(&self, _: u64, _: Result<(), DialFailure>) {
+                self.says("dialled");
+            }
+
+            fn leads_astray(&self, _: &EgressRequestContext, _: &EgressTarget, _: DialFailure) {
+                self.says("astray");
+            }
+        }
+
+        let (said, heard) = mpsc::channel();
+        let policy = Arc::new(Each(AtomicUsize::new(0), said));
+        let served = Served::with(policy, Some(DialFailure::NonPublic), EgressServerLimits::default());
+        for (number, (port, ought)) in [
+            (443, vec!["decide", "let through", "dialled", "astray"]),
+            (80, vec!["decide", "await", "let through", "dialled", "astray"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(read_to_end(&served.connect(&format!("example.com:{port}"))).starts_with("HTTP/1.1 403 "));
+            assert_eq!(
+                heard.try_iter().collect::<Vec<_>>(),
+                ought.into_iter().map(|what| (number, what)).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

@@ -1290,6 +1290,8 @@ mod approvals {
         assert_eq!(drawn(&rt).as_deref(), Some(SITE));
         press(&mut rt, &card("deny"));
         poll_until(&host, "the end of the card", |host| pending(host).is_empty());
+        // Whoever heard that nobody decided hears what was decided.
+        assert_eq!(said(), [word(EgressWord::UserDenied, SITE)]);
         let client = asked(&mut rt, LEADS_HERE);
         press(&mut rt, &card("allow-once"));
         assert!(refusal(client).starts_with("HTTP/1.1 403 "));
@@ -2618,14 +2620,19 @@ mod launch_inputs {
 
         let plain = folder("plain");
         let sha1 = "console.log(crypto.createHash('sha1').update(process.argv[1]).digest('hex'))";
-        let hashed = std::process::Command::new(on_path("node"))
-            .args(["-e", sha1, &format!("directory:{}", plain.as_str())])
-            .output()
-            .unwrap();
-        assert_eq!(named(&plain).as_deref(), Some(String::from_utf8(hashed.stdout).unwrap().trim()));
+        // `directoryID` of `packages/core/src/project.ts`.
+        let by_folder = |folder: &str| {
+            let hashed = std::process::Command::new(on_path("node"))
+                .args(["-e", sha1, &format!("directory:{folder}")])
+                .output()
+                .unwrap();
+            Some(String::from_utf8(hashed.stdout).unwrap().trim().to_owned())
+        };
+        assert_eq!(named(&plain), by_folder(plain.as_str()));
         let repository = folder("repository");
         git("repository", &["init", "--quiet"]);
-        assert_eq!(named(&repository), None, "nothing tells this repository from another");
+        let new = by_folder(root.join("repository").to_str().unwrap());
+        assert_eq!(named(&repository), new, "nothing but its folder tells a new one from another");
         git("repository", &["commit", "--quiet", "--allow-empty", "-m", "first"]);
         git("repository", &["commit", "--quiet", "--allow-empty", "-m", "second"]);
         let first = git("repository", &["rev-list", "--max-parents=0", "HEAD"]);

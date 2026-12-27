@@ -2,7 +2,7 @@
 //! offer. `codepuppy-engine` implements the port; the composition root injects it. A persistent
 //! decision is saved by this domain first, so the port only ever carries `once` or a rejection.
 
-use codepuppy_contracts::entities::ApprovalRequestId;
+use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, ProjectId};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
 
 use crate::DomainError;
@@ -16,9 +16,81 @@ use crate::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 
 /// The engine's approval replies. A persistent scope never reaches the engine as `always`.
 pub trait ApprovalReplyPort: Send + Sync {
+    /// Whether the engine that asked under `fence` is there to hear an answer. Once it is gone nobody waits for one, and
+    /// nothing may be written down for it.
+    fn is_there(&self, _fence: &EpochFence) -> bool {
+        true
+    }
     fn reply_once(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Result<(), MutationFailure<DomainError>>;
     fn reply_reject(&self, request: &ApprovalRequestId, fence: &EpochFence)
     -> Result<(), MutationFailure<DomainError>>;
+}
+
+/// How the user answered a card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    Once,
+    /// Remembered for the project the request came from.
+    Always {
+        project: ProjectId,
+        workspace_key: String,
+    },
+    /// Remembered for the user, in every project.
+    AlwaysEverywhere,
+    /// Computer use, until it is stopped or its hour is over. Kept in memory.
+    Session,
+    /// Not an answer of its own: the user allowed computer use for the session before. It holds only
+    /// while that does.
+    UnderSession,
+    /// Not an answer of its own either: the user allowed this very call for good before.
+    UnderRule,
+    Deny,
+}
+
+impl ApprovalChoice {
+    /// How far the answer reaches; `None` when it refuses. One given before lets this call through and adds nothing.
+    pub fn allows(&self) -> Option<ApprovalScope> {
+        Some(match self {
+            Self::Always { project, workspace_key } => {
+                ApprovalScope::Project { project_id: project.clone(), workspace_key: workspace_key.clone() }
+            }
+            Self::AlwaysEverywhere => ApprovalScope::User,
+            Self::Session => ApprovalScope::Session,
+            Self::Once | Self::UnderSession | Self::UnderRule => ApprovalScope::Once,
+            Self::Deny => return None,
+        })
+    }
+
+    /// "Always" for what `action` asks, where that belongs to no project; `None` where it is remembered for the one
+    /// it came from. The site of a held connection is allowed wherever the user works. The computer is never
+    /// anybody's for good.
+    pub const fn always_for(action: &ApprovalAction) -> Option<Self> {
+        match action {
+            ApprovalAction::NetworkTunnel { .. } => Some(Self::AlwaysEverywhere),
+            ApprovalAction::ComputerUse { .. } => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+/// What a tool is to do in a folder outside of the project. The engine says it of each tool, in one place
+/// (`packages/ext/engine/file-access-transform.ts`); the card names it, and "always" keeps that and no more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderAccess {
+    Read,
+    Write,
+}
+
+impl FolderAccess {
+    /// What the request for `action` states in its `metadata`; `None` where it is about no such folder or does not say.
+    pub fn stated(action: &str, metadata: &serde_json::Value) -> Option<Self> {
+        let access = metadata.get("directoryAccess").filter(|_| action == EXTERNAL_DIRECTORY_ACTION)?;
+        match access.get("access")?.as_str()? {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            _ => None,
+        }
+    }
 }
 
 /// The identity-axis policy facts carried on `metadata.policy` of a request (`PermissionDialog.tsx`).
@@ -44,9 +116,9 @@ pub struct RememberBasis {
     pub save: Vec<String>,
     /// Present for identity-axis requests (`metadata.policy` is an object).
     pub policy: Option<PolicyBasis>,
-    /// True when `metadata.directoryAccess.access == "write"`. A write request without verified
-    /// `target_identity` is never saved as a read grant or through `request.save`.
-    pub directory_write: bool,
+    /// What it is to do in the folder it asks for. A write request without verified `target_identity` is never
+    /// saved as a read grant or through `request.save`.
+    pub access: Option<FolderAccess>,
 }
 
 /// The one plan for what "always allow" saves for an approval card.
@@ -96,7 +168,7 @@ pub fn remember_plan(facts: &ApprovalFacts, basis: Option<&RememberBasis>, saved
             return persistable_rules_for_call(facts, saved_at).ok().map(RememberPlan::CapabilityRules);
         }
         if basis.action == EXTERNAL_DIRECTORY_ACTION {
-            if basis.directory_write || basis.save.is_empty() {
+            if basis.access == Some(FolderAccess::Write) || basis.save.is_empty() {
                 return None;
             }
             // Remember only the literal folder(s) the card itself names (`facts.normalized_resources`),
@@ -145,7 +217,7 @@ impl CapabilityRulesDocument {
             && let Some(basis) = basis.filter(|basis| basis.policy.is_none())
         {
             if basis.action == EXTERNAL_DIRECTORY_ACTION {
-                !basis.directory_write
+                basis.access != Some(FolderAccess::Write)
                     && (self.remembers_action_in(
                         partitions,
                         EXTERNAL_DIRECTORY_READ_ACTION,
@@ -182,6 +254,25 @@ mod tests {
     }
 
     #[test]
+    fn always_is_for_the_project_except_for_a_site_and_the_computer_and_an_answer_given_before_adds_nothing() {
+        let always = |action: ApprovalAction| ApprovalChoice::always_for(&action).and_then(|choice| choice.allows());
+        let destination = crate::egress_cua::EgressDestination::new("db.example.com", 5432).unwrap();
+        assert_eq!(always(ApprovalAction::NetworkTunnel { destination }), Some(ApprovalScope::User));
+        let computer = ApprovalAction::ComputerUse { class: ComputerUseClass::Act };
+        assert_eq!(always(computer), Some(ApprovalScope::Session));
+        for of_a_project in [ApprovalAction::Write, ApprovalAction::Shell { program: String::from("git") }] {
+            assert_eq!(always(of_a_project), None);
+        }
+        let project = ProjectId::new("prj_1").unwrap();
+        let in_project = ApprovalChoice::Always { project: project.clone(), workspace_key: String::from("ws") };
+        let scope = ApprovalScope::Project { project_id: project, workspace_key: String::from("ws") };
+        assert_eq!((in_project.allows(), ApprovalChoice::Deny.allows()), (Some(scope), None));
+        for this_call in [ApprovalChoice::Once, ApprovalChoice::UnderSession, ApprovalChoice::UnderRule] {
+            assert_eq!(this_call.allows(), Some(ApprovalScope::Once), "{this_call:?}");
+        }
+    }
+
+    #[test]
     fn only_an_exact_command_line_or_a_directory_write_can_be_remembered_without_request_basis() {
         let shell = facts(ApprovalAction::Shell { program: String::from("git status") }, &["git", "status"]);
         assert!(can_remember(&shell), "a shell command is saved as its exact command line");
@@ -209,7 +300,7 @@ mod tests {
                 binding_digest,
                 directory: Some(String::from("/work/repo")),
             }),
-            directory_write: false,
+            access: None,
         };
 
         // Identity-axis: local/remote MCP connector and cloud tool with policy + bindingDigest.
@@ -283,8 +374,7 @@ mod tests {
                 false,
             ),
         ] {
-            let basis =
-                RememberBasis { action: action.to_owned(), save: save.clone(), policy: None, directory_write: false };
+            let basis = RememberBasis { action: action.to_owned(), save: save.clone(), policy: None, access: None };
             let plan = remember_plan(&call_facts, Some(&basis), saved());
             let expected = vec![CapabilityRule::from(CapabilityGrant {
                 action: expected_action.to_owned(),
@@ -293,16 +383,15 @@ mod tests {
                 saved_at: saved(),
             })];
             assert_eq!(plan, Some(RememberPlan::CapabilityRules(expected)), "{action}");
-            let empty_save =
-                RememberBasis { action: action.to_owned(), save: Vec::new(), policy: None, directory_write: false };
+            let empty_save = RememberBasis { action: action.to_owned(), save: Vec::new(), policy: None, access: None };
             assert_eq!(remember_plan(&call_facts, Some(&empty_save), saved()), None, "{action} empty save");
         }
-        // An unverified directory write (`directory_write: true` without `target_identity`) must never save as read.
+        // A directory write without `target_identity` is unverified and must never save as read.
         let unverified_write = RememberBasis {
             action: String::from("external_directory"),
             save: vec![String::from("/outside/*")],
             policy: None,
-            directory_write: true,
+            access: Some(FolderAccess::Write),
         };
         assert_eq!(
             remember_plan(&facts(ApprovalAction::Tool, &["/outside/*"]), Some(&unverified_write), saved()),
@@ -313,13 +402,13 @@ mod tests {
         assert_eq!(
             remember_plan(
                 &shell,
-                Some(&RememberBasis { action: "shell".into(), save: vec![], policy: None, directory_write: false }),
+                Some(&RememberBasis { action: "shell".into(), save: vec![], policy: None, access: None }),
                 saved()
             ),
             None
         );
         let shell_with_save =
-            RememberBasis { action: "shell".into(), save: vec!["ls *".into()], policy: None, directory_write: false };
+            RememberBasis { action: "shell".into(), save: vec!["ls *".into()], policy: None, access: None };
         let Some(RememberPlan::CapabilityRules(rules)) = remember_plan(&shell, Some(&shell_with_save), saved()) else {
             panic!("shell with save is rememberable");
         };
@@ -327,6 +416,18 @@ mod tests {
         assert!(
             matches!(&rules[0].selector, PolicySelector::Capability(grant) if grant.exact && grant.resource == "ls")
         );
+    }
+
+    #[test]
+    fn what_is_to_be_done_in_a_folder_is_what_the_request_for_it_states() {
+        let states = |action: &str, access: &str| {
+            FolderAccess::stated(action, &serde_json::json!({ "directoryAccess": { "access": access, "targets": [] } }))
+        };
+        let folder = EXTERNAL_DIRECTORY_ACTION;
+        assert_eq!(states(folder, "read"), Some(FolderAccess::Read));
+        assert_eq!(states(folder, "write"), Some(FolderAccess::Write));
+        assert_eq!([states(folder, "later"), states("edit", "write")], [None; 2]);
+        assert_eq!(FolderAccess::stated(folder, &serde_json::Value::Null), None);
     }
 
     #[test]
@@ -343,7 +444,7 @@ mod tests {
             action: String::from("external_directory"),
             save: vec![String::from("/outside/*")],
             policy: None,
-            directory_write: false,
+            access: None,
         };
         let Some(RememberPlan::CapabilityRules(rules)) = remember_plan(&read_facts, Some(&basis), saved()) else {
             panic!("external read with save must be rememberable");

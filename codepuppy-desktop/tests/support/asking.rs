@@ -6,10 +6,12 @@ use std::path::Path;
 
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::components::ApprovalTarget;
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::components::{ApprovalTarget, Text};
+use codepuppy_ui::host::{Env, Runtime, WheelEvent};
+use codepuppy_ui::{ChoiceLabel, list_item_key};
 use feature_conversation::COMPOSER;
-use serde_json::json;
+use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
+use serde_json::{Value, json};
 
 use crate::candidate::{ENGINE_PATIENCE, Machine};
 use crate::entrypoints::*;
@@ -37,7 +39,13 @@ pub fn machine(name: &str) -> Machine {
 
 /// A window on the page of the tools, in the folder of the last chat, with every tool there.
 pub fn tools_of(host: &DesktopHost) -> Runtime<WindowShell> {
-    let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+    tools_in(host.open_window(Surface::Settings))
+}
+
+/// The same in the folder of `window`.
+pub fn tools_in(window: WindowShell) -> Runtime<WindowShell> {
+    let mut rt = opened(window.headless(VIEWPORT, Env::new(false, 2.0)));
+    go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-tools");
     until_within(&mut rt, ENGINE_PATIENCE, "the tools", |rt| {
         element(rt, "settings/tool-row:tool:builtin::shell").is_some()
@@ -51,18 +59,39 @@ pub fn asks_for(rt: &Runtime<WindowShell>) -> Option<String> {
     <&ApprovalTarget>::try_from(&target).ok()?.target.clone()
 }
 
+/// What the page lists as allowed in this project.
+pub fn allowed(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let rows = (0..).map_while(|at| page.component::<Text>(&list_item_key(ALLOWED_CONTENT, at)));
+    let words = |row: &Text| match &row.words {
+        ChoiceLabel::Text(words) => words.clone(),
+        ChoiceLabel::Message(words) => panic!("{words}"),
+    };
+    rows.map(words).collect()
+}
+
+/// A tool the model calls, and with what.
+pub type Call<'a> = (&'a str, Value);
+
+fn shell(command: &str) -> Call<'static> {
+    ("shell", json!({ "command": command, "description": "do it" }))
+}
+
+/// The user picks the model `name` of the platform.
+fn picks(chat: &mut Runtime<WindowShell>, name: &str) {
+    go(chat, Surface::Models);
+    press(chat, "models/picker");
+    until_within(chat, ENGINE_PATIENCE, "the models", |rt| offers(rt, "models/picker-option-platform", name).is_some());
+    choose(chat, "models/picker-option-platform", name);
+}
+
 /// The user of `account` signs in, picks a model and is in the chat of the project.
 fn enters(machine: &Machine, chat: &mut Runtime<WindowShell>, account: &str) {
     if account_of(host_of(chat)).as_deref() != Some(account) {
         go(chat, Surface::Account);
         sign_in(&machine.world, chat, "account/sign-in", account);
     }
-    go(chat, Surface::Models);
-    press(chat, "models/picker");
-    until_within(chat, ENGINE_PATIENCE, "the models", |rt| {
-        offers(rt, "models/picker-option-platform", MODEL).is_some()
-    });
-    choose(chat, "models/picker-option-platform", MODEL);
+    picks(chat, MODEL);
     go(chat, Surface::Workspace);
     // The next start opens it again by itself.
     if element(chat, "workspace/folder-input").is_some() {
@@ -92,11 +121,16 @@ impl<'a> Run<'a> {
         enters(self.machine, &mut self.chat, account);
     }
 
-    /// Has the model ask for `command` as the call `name`, and answer `reply` to what comes of it. Without one
+    /// The user goes on with the model `name`.
+    pub fn asks(&mut self, name: &str) {
+        picks(&mut self.chat, name);
+        go(&mut self.chat, Surface::Conversation);
+    }
+
+    /// Has the model ask for `call` as the call `name`, and answer `reply` to what comes of it. Without one
     /// nothing is to come of it.
-    fn sends(&mut self, name: &str, command: &str, reply: Option<&str>) {
-        let input = json!({ "command": command, "description": "do it" });
-        self.machine.gateway.calls_next(&format!("call_{name}"), "shell", &input);
+    fn sends(&mut self, name: &str, (tool, input): &Call<'_>, reply: Option<&str>) {
+        self.machine.gateway.calls_next(&format!("call_{name}"), tool, input);
         if let Some(reply) = reply {
             self.machine.gateway.says_next(reply);
         }
@@ -115,8 +149,13 @@ impl<'a> Run<'a> {
     /// Has the model run `command` as the call `name`. Every card that comes is answered with the next of
     /// `answers`. Returns what the cards asked for and what the model was told of the call.
     pub fn runs(&mut self, name: &str, command: &str, answers: &[&str]) -> (Vec<String>, String) {
+        self.uses(name, &shell(command), answers)
+    }
+
+    /// The same of `call`.
+    pub fn uses(&mut self, name: &str, call: &Call<'_>, answers: &[&str]) -> (Vec<String>, String) {
         let reply = format!("said after {name}");
-        self.sends(name, command, Some(&reply));
+        self.sends(name, call, Some(&reply));
         let is_over = |rt: &Runtime<WindowShell>| shows(rt, &reply) && Self::is_idle(rt);
         let mut asked: Vec<String> = Vec::new();
         loop {
@@ -127,18 +166,35 @@ impl<'a> Run<'a> {
             if is_over(&self.chat) {
                 return (asked, self.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap());
             }
-            let answer =
-                answers.get(asked.len()).unwrap_or_else(|| panic!("nobody expects {:?}", asks_for(&self.chat)));
-            asked.push(asks_for(&self.chat).unwrap());
+            let now = asks_for(&self.chat).unwrap_or_else(|| panic!("the card of {name} went without an answer"));
+            let answer = answers.get(asked.len()).unwrap_or_else(|| panic!("nobody expects {now:?} of {name}"));
+            asked.push(now);
             press(&mut self.chat, &card(answer));
         }
     }
 
     /// The same up to the first card, which waits. Returns what it asks for.
     pub fn is_asked(&mut self, name: &str, command: &str) -> String {
-        self.sends(name, command, None);
-        until_within(&mut self.chat, ENGINE_PATIENCE, "the card", |rt| asks_for(rt).is_some());
-        asks_for(&self.chat).unwrap()
+        self.is_asked_unless(name, &shell(command), || false).unwrap()
+    }
+
+    /// The same of `call`, or nothing where it `is_done` without a card, at the end of that turn.
+    pub fn is_asked_unless(&mut self, name: &str, call: &Call<'_>, is_done: impl Fn() -> bool) -> Option<String> {
+        self.sends(name, call, None);
+        until_within(&mut self.chat, ENGINE_PATIENCE, "the card", |rt| asks_for(rt).is_some() || is_done());
+        let asked = asks_for(&self.chat);
+        if asked.is_none() {
+            until_within(&mut self.chat, ENGINE_PATIENCE, "the end of the turn", Self::is_idle);
+        }
+        asked
+    }
+
+    /// The user allows the card of the call `name` that waits by the button `allow`, and the call is carried out.
+    pub fn allows(&mut self, name: &str, allow: &str) {
+        let reply = format!("said after {name}");
+        self.machine.gateway.says_next(&reply);
+        press(&mut self.chat, &card(allow));
+        until_within(&mut self.chat, ENGINE_PATIENCE, &reply, |rt| shows(rt, &reply) && Self::is_idle(rt));
     }
 
     /// The user refuses the card that waits, which ends the turn.
@@ -155,6 +211,17 @@ impl<'a> Run<'a> {
         let (asked, told) = self.runs(name, &command, answers);
         assert!(told.contains("proxy said "), "{told}");
         (asked, told.contains("proxy said 200"))
+    }
+
+    /// The user takes back what the page lists at `at`.
+    pub fn takes_back(&mut self, at: usize) {
+        // The table is wider than the page, by the long name of the folder.
+        let [x, y, width, height] = element(&self.tools, "settings/allowed:rows").unwrap().rect;
+        self.tools.wheel_event(WheelEvent::new(-2000.0, 0.0).at(x + width / 2.0, y + height / 2.0));
+        self.tools.frame(1.0 / 60.0);
+        self.tools.settle_all();
+        self.tools.frame(0.0);
+        press(&mut self.tools, &list_item_key(ALLOWED, at));
     }
 
     pub fn quits(self) {

@@ -795,9 +795,7 @@ fn folders_outside_the_project(run: &mut Run, shared: &Shared) {
     let asked = run.card();
     assert_eq!(asked.action, "external_directory");
     assert!(!notes.exists());
-    // Only an engine in a fence says that it would write in the whole folder, which can be allowed for good.
-    let part = if run.machine.source == "candidate" { "allow-always" } else { "allow-once" };
-    press(&mut run.rt, &card(part));
+    press(&mut run.rt, &card("allow-always"));
     run.answered("answer next door");
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "outside\n");
     run.follow("a folder outside the project", Some(&asked), "call_outside");

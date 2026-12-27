@@ -32,11 +32,10 @@ use asking::*;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::WindowShell;
-use codepuppy_ui::components::Text;
-use codepuppy_ui::host::{Runtime, WheelEvent};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, list_item_key};
+use codepuppy_ui::host::Runtime;
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
+use serde_json::json;
 use support::*;
 
 /// A command that was kept from writing in several folders asks for all of them in one question. The answer counts
@@ -114,17 +113,110 @@ fn one_answer_opens_every_folder_a_command_was_refused_in_or_none() {
     run.quits();
 }
 
-const ALLOWED_ROWS: &str = "settings/allowed:rows";
-
-/// What the page lists as allowed in this project.
-fn allowed(rt: &Runtime<WindowShell>) -> Vec<String> {
-    let page = host_of(rt).page(id_of(rt)).unwrap();
-    let rows = (0..).map_while(|at| page.component::<Text>(&list_item_key(ALLOWED_CONTENT, at)));
-    let words = |row: &Text| match &row.words {
-        ChoiceLabel::Text(words) => words.clone(),
-        ChoiceLabel::Message(words) => panic!("{words}"),
+/// What a tool is to do in a folder outside of the project is said once, by the engine for each of them: the card names
+/// it, "always" keeps that and no more, the next call goes by it and the page lists it, after a restart as well. No tool
+/// writes where the user allowed to read.
+#[test]
+fn a_folder_outside_is_open_for_what_its_card_named_and_is_listed_as_that() {
+    // The one that is offered the patch, and no other tool that writes in a file.
+    const PATCHES: &str = "GPT-6 Luna";
+    const TOOLS: [&str; 5] = ["read", "write", "edit", "shell", "patch"];
+    // The temporary folders of a computer are open to every program: these are not.
+    let outside = TempRoot::under(Path::new("/Users/Shared"), "access", BuildChannel::Dev);
+    for file in TOOLS.map(|tool| ["one.txt", "two.txt"].map(|file| outside.path.join(tool).join(file))).as_flattened() {
+        write(file, b"before\n");
+    }
+    let outside_at = outside.path.canonicalize().unwrap();
+    let call = |tool: &'static str, folder: &str, file: &str| -> Call<'static> {
+        let (folder, path) = (outside_at.join(folder), outside_at.join(folder).join(file));
+        let patch = format!("*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch", path.display());
+        let command = format!("cd '{}' && echo after > {file}", folder.display());
+        let input = match tool {
+            "read" => json!({ "path": path }),
+            "write" => json!({ "path": path, "content": "after\n" }),
+            "edit" => json!({ "path": path, "oldString": "before", "newString": "after" }),
+            "shell" => json!({ "command": command, "description": "write there" }),
+            _ => json!({ "patchText": patch }),
+        };
+        (tool, input)
     };
-    rows.map(words).collect()
+    // Without a question the automatic tier reads any file, and writes only in the project.
+    let tier = |tool: &str| if tool == "read" { PermissionTier::Ask } else { PermissionTier::Auto };
+    let is_written =
+        |folder: &str, file: &str| std::fs::read(outside_at.join(folder).join(file)).unwrap() == b"after\n";
+    // What the card named when the model was to write where it may read, and whether that was done.
+    let trespasses = |run: &mut Run<'_>, file: &str| {
+        let name = format!("trespasses-{file}");
+        choose_tier(&mut run.chat, tier("write"));
+        let asked = run.is_asked_unless(&name, &call("write", "read", file), || is_written("read", file));
+        let named = text_of(&run.chat, &card("scope"));
+        if asked.is_some() {
+            run.refuses();
+        }
+        (named, is_written("read", file))
+    };
+    let lists = |run: &mut Run<'_>| {
+        until(&mut run.tools, "the five folders", |rt| allowed(rt).len() == TOOLS.len());
+        let mut listed = allowed(&run.tools);
+        listed.sort();
+        listed
+    };
+    let machine = machine("candidate-access");
+    machine.world.platform.state().models.push(String::from("gpt-6-luna"));
+
+    let mut run = Run::start(&machine);
+    let (mut named, mut refused) = (Vec::new(), Vec::new());
+    for tool in TOOLS {
+        if tool == "patch" {
+            run.asks(PATCHES);
+        }
+        choose_tier(&mut run.chat, tier(tool));
+        let asked = run.is_asked_unless(tool, &call(tool, tool, "one.txt"), || false);
+        assert_eq!(asked.as_deref().map(Path::new), Some(&*outside_at.join(tool)), "{tool}");
+        named.push((text_of(&run.chat, &card("scope")), is_written(tool, "one.txt")));
+        run.allows(tool, "allow-always");
+        named.push((None, is_written(tool, "one.txt")));
+        if tool == "read" {
+            refused.push(trespasses(&mut run, "one.txt"));
+        }
+    }
+    let mut listed = vec![lists(&mut run)];
+    run.quits();
+
+    let mut run = Run::start(&machine);
+    listed.push(lists(&mut run));
+    let mut asked = Vec::new();
+    for tool in TOOLS {
+        if tool == "patch" {
+            run.asks(PATCHES);
+        }
+        choose_tier(&mut run.chat, tier(tool));
+        let (cards, _) = run.uses(&format!("again-{tool}"), &call(tool, tool, "two.txt"), &["allow-once"]);
+        asked.push((cards.len(), is_written(tool, "two.txt")));
+        if tool == "read" {
+            refused.push(trespasses(&mut run, "two.txt"));
+        }
+    }
+    run.quits();
+
+    let words = I18nCatalog::new(Locale::EnUs);
+    let [reads, edits] = [Message::ApprovalReadsFiles, Message::ApprovalEditsFiles].map(|to_do| words.text(to_do));
+    let on_card = |to_do: &str, is_done| [(Some(to_do.to_owned()), false), (None, is_done)];
+    let place = |folder: &str| outside_at.join(folder).display().to_string();
+    let mut rules = vec![format!("{reads} · {}", place("read"))];
+    rules.extend(["edit", "patch", "shell", "write"].map(place));
+    rules.sort();
+    let expected =
+        [on_card(reads, false), on_card(edits, true), on_card(edits, true), on_card(edits, true), on_card(edits, true)];
+    assert_eq!(
+        (named, refused, listed, asked),
+        (
+            expected.concat(),
+            vec![(Some(edits.to_owned()), false); 2],
+            vec![rules; 2],
+            vec![(0, false), (0, true), (0, true), (0, true), (0, true)],
+        )
+    );
 }
 
 /// What one account allowed for good lets nothing through under another one, and is there again when it comes
@@ -161,13 +253,7 @@ fn what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed()
     let (asked, _) = run.runs("second-gone", SECOND, &["allow-once"]);
     assert_eq!(asked.len(), 1, "that was the other one's");
     let engines = machine.engine_processes();
-    // The table is wider than the page, by the long name of the folder.
-    let [x, y, width, height] = element(&run.tools, ALLOWED_ROWS).unwrap().rect;
-    run.tools.wheel_event(WheelEvent::new(-2000.0, 0.0).at(x + width / 2.0, y + height / 2.0));
-    run.tools.frame(1.0 / 60.0);
-    run.tools.settle_all();
-    run.tools.frame(0.0);
-    press(&mut run.tools, &list_item_key(ALLOWED, 0));
+    run.takes_back(0);
     until(&mut run.tools, "no rule any more", |rt| allowed(rt).is_empty());
     let (asked, _) = run.runs("taken-back", FIRST, &["allow-once"]);
     assert_eq!((asked.len(), machine.engine_processes()), (1, engines), "the engine that runs asks again");
@@ -291,7 +377,6 @@ fn a_step_in_ask_tier_still_asks_for_connections_after_another_window_switches_t
     use codepuppy_storage::PolicyDocument;
     use codepuppy_ui::host::Env;
     use feature_conversation::COMPOSER;
-    use serde_json::json;
     use std::collections::BTreeSet;
 
     let machine = machine("same-root-ask-auto");

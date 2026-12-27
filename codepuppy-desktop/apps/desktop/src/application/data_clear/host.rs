@@ -286,7 +286,7 @@ impl HostCore {
         self.workspace.forget_last_folder();
         self.conversation.chats_erased();
         self.models_cleared(engine, custom);
-        self.approvals_cleared(approvals);
+        self.approvals.cleared(approvals);
         self.extensions_cleared(extensions);
         self.automations_cleared(automation);
         self.settings_cleared();

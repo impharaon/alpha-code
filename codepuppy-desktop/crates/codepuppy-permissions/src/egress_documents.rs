@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 
 use crate::egress_cua::{EgressDestination, EgressSiteRule, normalize_egress_host};
+use crate::press::Needed;
 use crate::public_suffix::registered_domain;
 use crate::rules::{RuleEffect, SavedAt};
 
@@ -155,21 +156,20 @@ impl EgressSitesDocument {
         self.sites.push(EgressGrantRecord { site, at });
     }
 
-    /// Remembers `site` without overwriting an already-remembered entry, returning the newly added
-    /// grant record (`None` when `site` was already allowed before this decision).
-    pub fn remember_added(&mut self, site: EgressSite, at: SavedAt) -> Option<EgressGrantRecord> {
-        if self.sites.iter().any(|record| record.site == site) {
-            return None;
+    /// Remembers `site` unless it is, and says which entry an answer that allows it needs.
+    pub fn remember_added(&mut self, site: EgressSite, at: SavedAt) -> Needed<EgressGrantRecord> {
+        if let Some(there) = self.sites.iter().find(|record| record.site == site) {
+            return Needed { found: vec![there.clone()], ..Needed::default() };
         }
         let added = EgressGrantRecord { site, at };
         self.sites.push(added.clone());
-        Some(added)
+        Needed { added: vec![added], ..Needed::default() }
     }
 
-    /// Rolls back `added` only when that exact record still stands in the document.
-    pub fn rollback_added(&mut self, added: &EgressGrantRecord) -> bool {
+    /// Takes back what of `added` still stands as it was added.
+    pub fn rollback_added(&mut self, added: &Needed<EgressGrantRecord>) -> bool {
         let before = self.sites.len();
-        self.sites.retain(|record| record != added);
+        self.sites.retain(|record| !added.added.contains(record));
         self.sites.len() < before
     }
 

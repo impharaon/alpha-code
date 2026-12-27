@@ -20,7 +20,8 @@ mod told;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::SessionId;
@@ -64,7 +65,10 @@ fn brought_back(host: &DesktopHost) -> usize {
 
 impl Talk {
     fn begun(name: &str) -> Self {
-        let world = World::new(name);
+        Self::begun_in(World::new(name))
+    }
+
+    fn begun_in(world: World) -> Self {
         let host = world.start();
         let mut rt = window(&host);
         ready_to_chat(&world, &mut rt, "acct_a");
@@ -467,6 +471,95 @@ fn a_late_press_on_a_card_of_an_engine_that_is_gone_decides_nothing() {
     let rules = std::fs::read_to_string(&talk.world.engine.state().rules).unwrap_or_default();
     assert!(!rules.contains("make deploy"), "{rules}");
     talk.quits();
+}
+
+/// `engineRestart`: the user always allows a tool, and the engine that asked ends while the answer is on its way: before
+/// the rule is written, after that, or as it is told the answer. No other engine writes the rule. One that was written is
+/// taken back by the next, because nobody confirmed the answer. The card goes and does not come back.
+#[test]
+fn a_rule_of_an_answer_is_written_by_the_engine_that_asked_or_by_none() {
+    const TOOL: &str = "mcp:github:create_issue";
+    // The window says no more than that, and nothing once the next engine is there.
+    const IS_OVER: &str = "This request was already answered or withdrawn.";
+    let mut seen = Vec::new();
+    for ends_at in ["inventory", "setRecord", "reply"] {
+        let mut world = World::new("lost-writing");
+        let told = Arc::<Mutex<Vec<String>>>::default();
+        let ends = Arc::<Mutex<Option<Arc<Engine>>>>::default();
+        let ((ended, has_ended), (go_on, goes_on)) = (channel(), channel::<()>());
+        let (log, last, engine, goes_on) =
+            (told.clone(), ends.clone(), world.engine.state.clone(), Mutex::new(goes_on));
+        let answer = move |asked: &Asked| {
+            let is_reply = asked.line.ends_with("/per_1/reply");
+            let of_rules = asked.line.strip_prefix("POST /api/rpc/codepuppy.tool-policy/");
+            let Some(what) = of_rules.or(is_reply.then_some("reply")) else {
+                return Engine::answer(&mut engine.lock().unwrap(), asked);
+            };
+            let starts = engine.lock().unwrap().starts.clone();
+            log.lock().unwrap().push(format!("{what} {}", starts.len()));
+            let ending = last.lock().unwrap().take_if(|_| what == ends_at);
+            if let Some(engine) = ending {
+                engine.watcher.lock().unwrap().as_ref().unwrap().engine_lost(starts.last().unwrap().generation);
+                ended.send(()).unwrap();
+                goes_on.lock().unwrap().recv().unwrap();
+            }
+            if is_reply {
+                return Reply::Lost;
+            }
+            let no_rules = json!({
+                "version": 1, "partition": { "account": "anonymous", "workspace": "w" },
+                "user": { "status": "absent" }, "managed": { "status": "ok" }, "classRecords": [], "services": [],
+                "invalid": { "count": 0, "entries": [] },
+            });
+            Reply::Json(200, json!({ "output": no_rules }))
+        };
+        Arc::get_mut(&mut world.engine).unwrap().url = serve(answer);
+        let mut talk = Talk::begun_in(world);
+        *ends.lock().unwrap() = Some(Arc::clone(&talk.world.engine));
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let policy = json!({ "directory": "/work", "canonical": TOOL, "askedBy": "policy", "bindingDigest": digest });
+        let asked = json!({ "id": "per_1", "sessionID": talk.session, "action": TOOL, "resources": ["call:1"],
+            "save": ["call:1"], "metadata": { "policy": policy } });
+        {
+            let mut state = talk.world.engine.state();
+            state.asking.push(asked.clone());
+            state.publish("permission.asked", &asked, &talk.session);
+        }
+        let always = card("allow-always");
+        until(&mut talk.rt, "the card", |rt| element(rt, &always).is_some());
+        press_only(&mut talk.rt, &always);
+        has_ended.recv_timeout(PATIENCE).unwrap();
+        // The window has followed the loss by the time what that engine still answered arrives.
+        talk.host.poll_background();
+        go_on.send(()).unwrap();
+        let sees = |talk: &mut Talk| {
+            until(&mut talk.rt, "the end of the answer", |rt| host_of(rt).pending_background_jobs() == 0);
+            refresh(&mut talk.rt);
+            let says_else = label_of(&talk.rt, WINDOW_ERROR_KEY).filter(|says| says != IS_OVER);
+            (told.lock().unwrap().join(", "), element(&talk.rt, &always).is_some(), says_else)
+        };
+        let at_once = sees(&mut talk);
+        talk.passes(1_000);
+        until(&mut talk.rt, "what became of the turn", |rt| node(rt, CUT_OFF).is_some());
+        seen.push((ends_at, at_once, sees(&mut talk)));
+        talk.quits();
+    }
+    // What each was told, by its number.
+    let ends = |ends_at, at_once: &str, then: &str| {
+        let [at_once, then] = [at_once, then].map(|told| (told.to_owned(), false, None));
+        (ends_at, at_once, then)
+    };
+    let taken_back = "inventory 2, setRecord 2, inventory 3, removeRecord 3";
+    let expected = [
+        ends("inventory", "inventory 2", "inventory 2"),
+        ends("setRecord", taken_back, taken_back),
+        ends(
+            "reply",
+            "inventory 2, setRecord 2, reply 2",
+            "inventory 2, setRecord 2, reply 2, inventory 3, removeRecord 3",
+        ),
+    ];
+    assert_eq!(seen, expected);
 }
 
 /// The user has the engine started anew in the middle of an answer, and that start fails: the chat is not left at

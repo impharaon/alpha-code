@@ -730,13 +730,19 @@ fn an_approval_carries_the_engines_facts_and_the_hosts_directory() {
     let [EngineLiveNotification::ApprovalAsked(approval)] = items.as_slice() else { panic!("{items:?}") };
     assert_eq!(approval.directory, Err(DirectoryRefusal::Unmapped), "reported, so it can still be answered");
 
-    let replied = json!({ "id": "evt_2", "type": "permission.replied",
-        "data": { "sessionID": SESSION, "requestID": "per_1", "reply": "once" } });
-    let settled = EngineLiveNotification::ApprovalSettled {
-        request: ApprovalRequestId::new("per_1").unwrap(),
-        session: SessionId::new(SESSION).unwrap(),
-    };
-    assert_eq!(projector.project(&replied), [settled]);
+    // `Permission.Reply` (`packages/schema/src/permission.ts`). No word, or one of a later engine, allows nothing.
+    let words = [("once", Some(true)), ("always", Some(true)), ("reject", Some(false)), ("later", None)];
+    let words = words.map(|(reply, is_allowed)| (json!(reply), is_allowed)).into_iter().chain([(Value::Null, None)]);
+    for (reply, is_allowed) in words {
+        let replied = json!({ "id": "evt_2", "type": "permission.replied",
+            "data": { "sessionID": SESSION, "requestID": "per_1", "reply": reply } });
+        let settled = EngineLiveNotification::ApprovalSettled {
+            request: ApprovalRequestId::new("per_1").unwrap(),
+            session: SessionId::new(SESSION).unwrap(),
+            is_allowed,
+        };
+        assert_eq!(projector.project(&replied), [settled]);
+    }
 }
 
 /// The questions a connector asked through the in-tree engine, as it stated them (recorded with

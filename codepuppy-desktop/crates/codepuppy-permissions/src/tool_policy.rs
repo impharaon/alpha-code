@@ -6,13 +6,18 @@
 //! read. It judges by the document; the desktop only writes it, because the folder it is in is closed
 //! to what runs in the fence.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
-use codepuppy_contracts::entities::ToolOrigin;
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::entities::{CanonicalDirectory, ToolOrigin};
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest};
+use codepuppy_contracts::storage::StorageFailure;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::press::Needed;
+use crate::{PersistPolicyFailure, PolicyWriteDelta};
 
 const VERSION: u32 = 1;
 
@@ -223,6 +228,108 @@ impl ToolPolicyRecord {
     /// What the tools it is about go by that are `digest` now. What has changed is asked about.
     pub fn state_for(&self, digest: Option<&str>) -> ToolPolicyState {
         if self.is_outdated(digest) { ToolPolicyState::Ask } else { self.state }
+    }
+}
+
+/// Where the user's rule about a tool is kept: with the project of a folder, or for every one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRulePlace {
+    pub directory: Option<CanonicalDirectory>,
+    pub is_everywhere: bool,
+}
+
+/// The user's rules about tools, as whoever keeps them reads and writes one.
+pub trait ToolRules: Send + Sync {
+    /// The rule at `place` about exactly this. Of a tool that is not there now nobody can say it: that is `None` too.
+    fn rule(
+        &self,
+        place: &ToolRulePlace,
+        about: &ToolPolicySelector,
+    ) -> Result<Option<ToolPolicyRecord>, StorageFailure>;
+    /// Writes `rule` at `place`, or takes the one about this away. The rule of an answer (`is_answer`) is written by
+    /// whoever asked, and by nobody once they are gone; what stood there before is put back by whoever keeps the rules.
+    fn set(
+        &self,
+        place: &ToolRulePlace,
+        about: &ToolPolicySelector,
+        rule: Option<&ToolPolicyRecord>,
+        is_answer: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>>;
+}
+
+/// A rule about a tool as an answer wrote it, and what stood in its place before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRuleChange {
+    place: ToolRulePlace,
+    before: Option<ToolPolicyRecord>,
+    written: ToolPolicyRecord,
+    /// Its turn among all that were written: a rule does not say itself when it was.
+    turn: u64,
+}
+
+impl ToolRuleChange {
+    /// Writes `rule` at `place` and says what that changed.
+    pub fn write(
+        rules: &dyn ToolRules,
+        place: ToolRulePlace,
+        rule: ToolPolicyRecord,
+    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
+        let before = rules.rule(&place, rule.selector()).map_err(PersistPolicyFailure::Definite)?;
+        let written = rules.set(&place, rule.selector(), Some(&rule), true);
+        let change = Self { place, before, written: rule, turn: 0 };
+        let tool_rules = Needed { added: vec![change], ..Needed::default() };
+        let delta = PolicyWriteDelta { tool_rules, ..PolicyWriteDelta::default() };
+        match written {
+            Ok(()) => Ok(delta),
+            Err(MutationFailure::Definite { error }) => Err(PersistPolicyFailure::Definite(error)),
+            Err(failure) => Err(PersistPolicyFailure::Unconfirmed { failure, delta: Box::new(delta) }),
+        }
+    }
+
+    /// Puts back what stood there, unless somebody wrote another rule since.
+    fn take_back(&self, rules: &dyn ToolRules) -> Result<(), MutationFailure<StorageFailure>> {
+        let now = rules.rule(&self.place, self.written.selector()).map_err(MutationFailure::definite)?;
+        if now.is_some_and(|now| now != self.written) {
+            return Ok(());
+        }
+        rules.set(&self.place, self.written.selector(), self.before.as_ref(), false)
+    }
+
+    /// Whether this was written over `earlier`.
+    fn covers(&self, earlier: &Self) -> bool {
+        let about = |change: &Self| (change.place.clone(), change.written.selector().clone());
+        self.turn > earlier.turn && about(self) == about(earlier)
+    }
+
+    /// What the answer that made this change as the `turn`th needs: this, and of the `unsettled` ones about the same
+    /// tool all that it stood on.
+    pub(crate) fn among<'a>(mut self, unsettled: impl Iterator<Item = &'a Self>, turn: u64) -> Needed<Self> {
+        self.turn = turn;
+        let mut earlier: Vec<_> = unsettled.filter(|earlier| self.covers(earlier)).collect();
+        earlier.sort_by_key(|earlier| Reverse(earlier.turn));
+        let mut there = self.before.as_ref();
+        let stood_on = earlier.into_iter().take_while(|earlier| {
+            let is_there = there == Some(&earlier.written);
+            there = earlier.before.as_ref();
+            is_there
+        });
+        let found = stood_on.cloned().collect();
+        let is_new = self.before.as_ref() != Some(&self.written);
+        Needed { added: is_new.then_some(self).into_iter().collect(), found }
+    }
+}
+
+impl Needed<ToolRuleChange> {
+    /// Drops what stood there before `other`: nothing of it does any more.
+    pub(crate) fn drop_covered(&mut self, other: &Self) {
+        self.added.retain(|ours| !other.added.iter().chain(&other.found).any(|later| later.covers(ours)));
+    }
+
+    /// Puts back what stood there before each of them, the last one first.
+    pub fn take_back(&self, rules: &dyn ToolRules) -> Result<(), MutationFailure<StorageFailure>> {
+        let mut written: Vec<_> = self.added.iter().collect();
+        written.sort_by_key(|change| Reverse(change.turn));
+        written.into_iter().try_for_each(|change| change.take_back(rules))
     }
 }
 

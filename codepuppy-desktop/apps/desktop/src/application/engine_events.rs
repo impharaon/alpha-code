@@ -16,7 +16,7 @@ use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport, risk_from_metadata};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
-use codepuppy_permissions::{PolicyBasis, RememberBasis};
+use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
 use codepuppy_session::{ChatListing, LiveEngine};
@@ -147,7 +147,8 @@ pub(super) struct EngineNews {
 
 enum ApprovalNews {
     Asked(Box<EngineApproval>, LookedUp),
-    Settled(ApprovalRequestId),
+    /// Nobody waits for the answer any more, and whether the call goes on, as far as the engine said.
+    Settled(ApprovalRequestId, Option<bool>),
     /// The user stopped computer use: no answer before this one allows it any more.
     ComputerStopped,
 }
@@ -335,7 +336,7 @@ impl HostCore {
                 let timeline = self.conversation.snapshot().timeline(&session);
                 if !timeline.is_some_and(SessionTimeline::is_running) {
                     for request in self.approvals.view().asked_by_engine(Some(&session)) {
-                        self.approval_over(request);
+                        self.approval_over(request, None);
                     }
                 }
                 self.server.news.histories.want(session);
@@ -488,7 +489,7 @@ impl HostCore {
         if is_lost || is_gone {
             self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
-                self.approval_over(request);
+                self.approval_over(request, None);
             }
             let questions: Vec<_> = self.server.news.questions.keys().cloned().collect();
             questions.into_iter().for_each(|id| self.question_over(id));
@@ -593,7 +594,9 @@ impl HostCore {
                 self.place(&asked.session);
                 self.look_up_request(asked);
             }
-            EngineLiveNotification::ApprovalSettled { request, .. } => self.approval_over(request),
+            EngineLiveNotification::ApprovalSettled { request, is_allowed, .. } => {
+                self.approval_over(request, is_allowed);
+            }
             EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
             EngineLiveNotification::ElicitationsRequired { directory } => {
@@ -614,10 +617,10 @@ impl HostCore {
         }
     }
 
-    /// The engine does not wait for the answer to `request` any more.
-    fn approval_over(&mut self, request: ApprovalRequestId) {
+    /// The engine does not wait for the answer to `request` any more; `is_allowed` is what it said of the call.
+    fn approval_over(&mut self, request: ApprovalRequestId, is_allowed: Option<bool>) {
         self.server.news.settled.insert(request.clone());
-        self.server.news.approvals.push_back(ApprovalNews::Settled(request));
+        self.server.news.approvals.push_back(ApprovalNews::Settled(request, is_allowed));
     }
 
     /// The folders of the chats the windows show.
@@ -915,7 +918,7 @@ impl HostCore {
         let Ok(approvals) = approvals else { return };
         // Nobody waits any more for those the engine does not name.
         for request in known.into_iter().filter(|request| approvals.iter().all(|asked| &asked.request != request)) {
-            self.approval_over(request);
+            self.approval_over(request, None);
         }
         for asked in approvals {
             if !self.approvals.has(&asked.request) && !self.server.news.settled.contains(&asked.request) {
@@ -981,10 +984,10 @@ impl HostCore {
             let Some(news) = self.server.news.approvals.pop_front() else { return };
             let work = match &news {
                 ApprovalNews::Asked(asked, looked_up) => self.ask_desk(asked, looked_up),
-                ApprovalNews::Settled(request) => {
-                    let request = request.clone();
+                ApprovalNews::Settled(request, is_allowed) => {
+                    let (request, is_allowed) = (request.clone(), *is_allowed);
                     Some(Box::new(move |desk: &mut ApprovalDesk| {
-                        desk.settled_by_engine(&request);
+                        desk.settled_by_engine(&request, is_allowed);
                         Ok(())
                     }) as DeskWork)
                 }
@@ -1151,14 +1154,8 @@ fn remember_basis(asked: &EngineApproval) -> RememberBasis {
         binding_digest: asked.binding_digest().map(str::to_owned),
         directory: asked.policy_directory().map(str::to_owned),
     });
-    let directory_write = asked.action == EXTERNAL_DIRECTORY_ACTION
-        && asked
-            .metadata
-            .get("directoryAccess")
-            .and_then(|access| access.get("access"))
-            .and_then(serde_json::Value::as_str)
-            == Some("write");
-    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy, directory_write }
+    let access = FolderAccess::stated(&asked.action, &asked.metadata);
+    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy, access }
 }
 
 /// Everything below `folder`, as a request names it.
@@ -1171,12 +1168,11 @@ fn whole(folder: &str) -> String {
 /// targets name, or what `opens_alone` says is opened as itself, are exactly what it asks to use. `None` for a request
 /// to read, and for one that names more or less than it asks for.
 fn folders_to_write(asked: &EngineApproval, opens_alone: impl Fn(&str) -> bool) -> Option<Vec<String>> {
-    let access = asked.metadata.get("directoryAccess")?;
-    if asked.action != EXTERNAL_DIRECTORY_ACTION || access.get("access")?.as_str()? != "write" {
+    if FolderAccess::stated(&asked.action, &asked.metadata) != Some(FolderAccess::Write) {
         return None;
     }
     let (mut opened, mut named): (Vec<String>, BTreeSet<String>) = Default::default();
-    for target in access.get("targets")?.as_array()? {
+    for target in asked.metadata.get("directoryAccess")?.get("targets")?.as_array()? {
         let [path, folder] = ["absolute", "directory"].map(|name| target.get(name).and_then(serde_json::Value::as_str));
         let (path, folder) = (path?, folder?);
         let opens = if opens_alone(path) { path } else { folder };
@@ -1342,7 +1338,6 @@ mod tests {
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_permissions::rules::AccountPartition;
-    use codepuppy_session::ListedChat;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, TextPart,
         TimelineEvent,
@@ -1350,6 +1345,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
+    use codepuppy_session::{ListedChat, ListedProject};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -1379,6 +1375,8 @@ mod tests {
         says: Mutex<VecDeque<EngineLiveNotification>>,
         /// The requests it got an answer to, and whether they were allowed.
         answers: Mutex<Vec<(String, bool)>>,
+        /// It says nothing to the answers it gets.
+        is_silent: AtomicBool,
         /// The prompts it was sent.
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// Which engine generation each prompt was submitted to.
@@ -1410,6 +1408,8 @@ mod tests {
         connection: Option<(EngineConnections, EngineConnectionHandle)>,
         /// Where its tool-policy documents are persisted on disk (`TOOL_POLICY_FOLDER`).
         tool_policy_dir: Mutex<Option<PathBuf>>,
+        /// Which of its generations was told to keep a rule about a tool.
+        tool_rules: Mutex<Vec<u64>>,
     }
 
     /// A connection to an engine that says nothing any more.
@@ -1504,14 +1504,27 @@ mod tests {
     }
 
     impl ApprovalReplyPort for Handle {
-        fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
-            self.0.answers.lock().unwrap().push((request.as_str().to_owned(), true));
-            Ok(())
+        fn reply_once(&self, request: &ApprovalRequestId, of: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.hears(request, of, true)?;
+            if self.0.is_silent.load(Ordering::SeqCst) { Err(unanswered()) } else { Ok(()) }
         }
 
-        fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
-            self.0.answers.lock().unwrap().push((request.as_str().to_owned(), false));
-            Ok(())
+        fn reply_reject(&self, request: &ApprovalRequestId, of: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.hears(request, of, false)
+        }
+    }
+
+    impl Engine {
+        /// An answer to what another engine asked is refused, as the connection does it.
+        fn hears(
+            &self,
+            request: &ApprovalRequestId,
+            of: &EpochFence,
+            is_allowed: bool,
+        ) -> Result<(), MutationFailure<Refusal>> {
+            self.answers.lock().unwrap().push((request.as_str().to_owned(), is_allowed));
+            let is_of_it = *self.generation.lock().unwrap() == Some(of.engine_generation);
+            is_of_it.then_some(()).ok_or(MutationFailure::definite(Refusal::StaleFence))
         }
     }
 
@@ -1601,6 +1614,7 @@ mod tests {
             use codepuppy_engine::sidecar_wire::{ToolPolicyWriteReply, ToolPolicyWriteRequest};
             use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord};
 
+            self.0.tool_rules.lock().unwrap().extend(self.0.generation.lock().unwrap().map(|told| told.get()));
             let Some(folder) = self.0.tool_policy_dir.lock().unwrap().clone() else {
                 return Err(codepuppy_engine::ToolRulesError::Starting);
             };
@@ -2714,6 +2728,70 @@ mod tests {
             settle(&host);
             assert_eq!(whose_card(&host, window), None, "{run}");
         }
+    }
+
+    /// The user allows for good while the desk is still at something else, and the engine that asked is gone before
+    /// their turn comes. Nobody waits for that answer: nothing is kept of it, no other engine hears of it and none is
+    /// started for it.
+    #[test]
+    fn an_answer_for_good_that_comes_after_its_engine_is_gone_changes_nothing() {
+        const KINDS: [&str; 3] = ["tool", "command", "folder"];
+        const NEXT: [&str; 3] = ["no other", "another", "another account"];
+        let mut seen = Vec::new();
+        for kind in KINDS {
+            for next in NEXT {
+                let (host, engine, window) = chat(&format!("gone-{kind}-{}", next.replace(' ', "-")));
+                let here = host.chat(window).unwrap().directory;
+                let asks = |what| ask_from(&host, &engine, ("ses_1", &here), "per_1", what, None);
+                match kind {
+                    "tool" => {
+                        let mut says = gate("mcp:github:create_issue", "policy");
+                        says["policy"]["bindingDigest"] = format!("sha256:{}", "a".repeat(64)).into();
+                        asks(("mcp:github:create_issue", &["call:1"], says));
+                    }
+                    "command" => asks(("shell", &["ls"], serde_json::Value::Null)),
+                    _ => {
+                        let folder = CanonicalDirectory::new(folder_beside(&host, "written")).unwrap();
+                        ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &folder);
+                    }
+                }
+                settle(&host);
+                let (go_on, waits_for_it) = std::sync::mpsc::channel::<()>();
+                let is_busy = move |_: &mut ApprovalDesk| {
+                    waits_for_it.recv().ok();
+                    Ok(())
+                };
+                host.core.borrow_mut().submit_desk_work(Box::new(is_busy)).unwrap();
+                host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+
+                let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+                match next {
+                    "another account" => lazy.account_changed(AccountEpoch::new(2)),
+                    _ => lazy.end_running(EngineDemand::user("test")),
+                }
+                if next == "another" {
+                    let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+                    lazy.give_back(next);
+                    host.poll_background();
+                }
+                go_on.send(()).unwrap();
+                settle(&host);
+                let rules = host.core.borrow().approvals.policy().rules().unwrap();
+                seen.push((
+                    (kind, next),
+                    (engine.tool_rules.lock().unwrap().clone(), answered(&engine), *engine.starts.lock().unwrap()),
+                    (waits(&host), rules == Default::default(), host.job_error(window)),
+                ));
+            }
+        }
+        let ways = KINDS.into_iter().flat_map(|kind| NEXT.map(|next| (kind, next)));
+        let nothing = |(kind, next)| {
+            let is_followed = next == "another";
+            // Where another engine runs already the window has moved on with it.
+            let said = (!is_followed).then_some(HostError::from(ApprovalError::from(Refusal::StaleFence)));
+            ((kind, next), (Vec::new(), Vec::new(), 1 + usize::from(is_followed)), (Vec::new(), true, said))
+        };
+        assert_eq!(seen, ways.map(nothing).collect::<Vec<_>>());
     }
 
     // ── computer use ────────────────────────────────────────────────────────────────────────
@@ -3862,6 +3940,74 @@ mod tests {
         shell(make, &format!("{}-{name}", project.as_str()))
     }
 
+    /// The engine has one project for a repository with its worktrees and copies, and names one folder of it. What a
+    /// chat asks for is of the folder it is in: what was allowed for good in another one does not answer it, and what
+    /// is allowed for good there is kept there.
+    #[test]
+    fn a_request_is_of_the_folder_of_its_chat_and_not_of_the_one_its_project_is_listed_under() {
+        let (host, engine, window) = chat("one-project");
+        let here = host.chat(window).unwrap().directory;
+        let copy = CanonicalDirectory::new(folder_beside(&host, "copy")).unwrap();
+        // Both have one remote, by which the engine calls both: the rule of the one is kept under that name as well.
+        let clone = r#"git -C "$1" init --quiet && git -C "$1" remote add origin https://git.example.test/a/notes.git"#;
+        let names = [&here, &copy].map(|folder| {
+            shell(clone, folder.as_str());
+            codepuppy_engine::project_of(folder)
+        });
+        assert!(names[0].is_some() && names[0] == names[1], "{names:?}");
+        let other = chat_in(&host, &copy, "ses_2");
+        let listed = |chat: &str, directory: &CanonicalDirectory| ListedChat {
+            session: session(chat),
+            title: None,
+            updated_ms: 1,
+            directory: directory.clone(),
+            project: Some(String::from("repository")),
+        };
+        host.core.borrow_mut().conversation.chats_heard(ChatListing {
+            projects: vec![ListedProject { id: String::from("repository"), folder: Some(here.clone()), name: None }],
+            chats: vec![listed("ses_1", &here), listed("ses_2", &copy)],
+            default_folder: None,
+        });
+        let asks = |from: &str, request: &str| {
+            ask_from(&host, &engine, (from, &here), request, ("shell", &["ls"], serde_json::Value::Null), None);
+            let mut says = engine.says.lock().unwrap();
+            let Some(EngineLiveNotification::ApprovalAsked(asked)) = says.back_mut() else { panic!("it asks") };
+            asked.directory = Err(DirectoryRefusal::Unstated);
+            drop(says);
+            settle(&host);
+        };
+        asks("ses_1", "per_here");
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        asks("ses_2", "per_copy");
+        let from = host.pending_approvals().pop().and_then(|card| card.origin).map(|from| from.directory);
+        assert_eq!((waits(&host), from), (vec![String::from("per_copy")], Some(copy)));
+        host.run_command(other, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        asks("ses_2", "per_again");
+        assert_eq!((answered(&engine).len(), waits(&host)), (3, Vec::new()));
+    }
+
+    /// Ruled 2026-12-27: the card about a folder outside of the project names what is to be done there, which is what
+    /// "always" keeps. A request that does not say has nothing to name.
+    #[test]
+    fn a_card_about_a_folder_names_what_is_to_be_done_there() {
+        let (host, engine, window) = chat("folder-access");
+        let folder = folder_beside(&host, "named");
+        let (file, whole) = (format!("{folder}/notes.md"), format!("{folder}/*"));
+        let named = ["write", "read", "later"].map(|access| {
+            ask_to_write(&host, &engine, &format!("per_{access}"), access, (&[&whole], &[(&file, &folder)]));
+            let page = host.page(window).unwrap();
+            let named = page.component::<Text>("conversation/approval:scope").map(|named| named.words.clone());
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            named
+        });
+        let words = codepuppy_ui::I18nCatalog::new(Locale::ZhCn);
+        let says = |access| Some(ChoiceLabel::from(words.text(access).to_owned()));
+        assert_eq!(named, [says(Message::ApprovalEditsFiles), says(Message::ApprovalReadsFiles), None]);
+    }
+
     /// The request as `approveRefusedWrites` of `packages/ext/src/policy/index.ts` makes it.
     #[test]
     fn a_folder_the_user_lets_be_written_is_opened_in_the_running_engine_and_kept() {
@@ -4071,6 +4217,45 @@ mod tests {
     fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
         let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
         (engine.answers.lock().unwrap().clone(), waiting)
+    }
+
+    /// What became of a call is not what became of the answer: one that was let through can fail, and a program goes
+    /// on after one of its calls was refused. The engine says which it was, and the user is not asked twice.
+    #[test]
+    fn an_answer_nobody_confirmed_stands_or_falls_with_the_engines_own_word() {
+        let (host, engine, window) = chat("own-word");
+        let shell = ("builtin:opencode:shell", ToolOrigin::Builtin);
+        let generation = host.core.borrow().server.generation();
+        let started = TimelineEvent::ExecutionStarted { turn_id: None };
+        host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(2), event: started });
+        for (seq, command, is_allowed, status) in
+            [(3, "cargo bench", true, ToolCallStatus::Error), (5, "cargo doc", false, ToolCallStatus::Completed)]
+        {
+            report(&host, seq, command, reported(shell));
+            engine.is_silent.store(true, Ordering::SeqCst);
+            ask_for(&host, &engine, command, ("shell", &[command]), Some(command));
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            settle(&host);
+            let unconfirmed = ApprovalError::Permissions(Refusal::ReplyUnconfirmed);
+            assert_eq!(host.job_error(window), Some(unconfirmed.into()), "{command}");
+            engine.is_silent.store(false, Ordering::SeqCst);
+
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalSettled {
+                request: ApprovalRequestId::new(command).unwrap(),
+                session: session("ses_1"),
+                is_allowed: Some(is_allowed),
+            });
+            settle(&host);
+            assert_eq!(host.job_error(window), None, "{command}: no card is left to give the same answer to");
+            report(&host, seq + 1, command, ReportedToolCall { status, ..reported(shell) });
+            settle(&host);
+
+            engine.answers.lock().unwrap().clear();
+            ask_for(&host, &engine, "per_next", ("shell", &[command]), None);
+            let next = String::from("per_next");
+            let answered = if is_allowed { (vec![(next, true)], vec![]) } else { (vec![], vec![next]) };
+            assert_eq!(answered_and_waiting(&host, &engine), answered, "{command}");
+        }
     }
 
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all

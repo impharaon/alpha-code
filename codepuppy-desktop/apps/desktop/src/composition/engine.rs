@@ -1990,16 +1990,22 @@ impl LazyEngine {
             .unwrap_or(DirectoryOpened::Opened)
     }
 
-    /// Saves `rule` in the engine's tool policy store.
-    pub fn save_tool_rule(
+    /// Runs `call` on the engine of `fence`. Where that is gone it runs on another one of the same account, started for
+    /// `demand` if none does, unless it `is_answer` to what that engine asked: nobody else waits for one.
+    pub fn on_live_under<T>(
         &self,
+        fence: &EpochFence,
+        is_answer: bool,
         demand: EngineDemand,
-        directory: Option<&CanonicalDirectory>,
-        of: codepuppy_engine::ToolRulesOf,
-        rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
-    ) -> Result<(), codepuppy_engine::ToolRulesError> {
-        self.with_engine_at_work(demand, |engine| engine.live.set_tool_rule(directory, of, rule))
-            .unwrap_or(Err(codepuppy_engine::ToolRulesError::Starting))
+        call: impl FnOnce(&dyn EngineLivePort) -> T,
+    ) -> Option<T> {
+        let held = match self.join(fence.engine_generation, LeaseOwner::Application, demand) {
+            None if !is_answer => {
+                self.request_blocking_for(LeaseOwner::Application, demand, fence.account_epoch).ok()?
+            }
+            there => there?,
+        };
+        self.try_using(held, |engine| call(engine.live.as_ref())).ok()
     }
 
     /// [`Self::open_directories`] for one directory.
@@ -2311,23 +2317,29 @@ impl LazyEngine {
         self.try_using(held, call).ok()
     }
 
+    /// Gives an answer to the engine that asked under `fence`. Once that is gone, or its account, it reaches nobody.
     fn reply(
         &self,
+        fence: &EpochFence,
         reply: impl FnOnce(&dyn ApprovalReplyPort) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>>,
     ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
-        let demand = EngineDemand::user("conversation.approval");
-        self.with_engine_at_work(demand, |engine| reply(engine.approvals.as_ref()))
-            .unwrap_or_else(|_| Err(unanswered()))
+        let reply = |engine: &EngineRuntimePorts| reply(engine.approvals.as_ref());
+        self.on_engine_of(fence.engine_generation, "conversation.approval", reply)
+            .unwrap_or(Err(MutationFailure::definite(codepuppy_permissions::DomainError::StaleFence)))
     }
 }
 
 impl ApprovalReplyPort for LazyEngine {
+    fn is_there(&self, fence: &EpochFence) -> bool {
+        self.on_engine_of(fence.engine_generation, "conversation.approval", |_| ()).is_some()
+    }
+
     fn reply_once(
         &self,
         request: &ApprovalRequestId,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
-        self.reply(|port| port.reply_once(request, fence))
+        self.reply(fence, |port| port.reply_once(request, fence))
     }
 
     fn reply_reject(
@@ -2335,7 +2347,7 @@ impl ApprovalReplyPort for LazyEngine {
         request: &ApprovalRequestId,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
-        self.reply(|port| port.reply_reject(request, fence))
+        self.reply(fence, |port| port.reply_reject(request, fence))
     }
 }
 
@@ -2593,19 +2605,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_hundred_questions_leave_an_idle_outdated_engine_as_it_is_until_work_begins() {
-        let activator = Arc::new(StandInActivator::default());
+    /// The engines `activator` starts, for the account of the epoch 1.
+    fn engines(activator: &Arc<StandInActivator>, data_root: &str) -> LazyEngine {
         let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
         let ids = Arc::new(SequentialIdMint::default());
         let diagnostics = Arc::new(RuntimeDiagnostics::default());
         let site = EngineSite {
             channel: BuildChannel::Dev,
-            data_root: DataRootKey::of_path(std::path::Path::new("/test/outdated-idle")),
+            data_root: DataRootKey::of_path(std::path::Path::new(data_root)),
             account_epoch: AccountEpoch::new(1),
             generation: EngineGeneration::new(1),
         };
-        let engine = LazyEngine::new(activator.clone(), site, clock, ids, diagnostics);
+        LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock, ids, diagnostics)
+    }
+
+    /// An answer and its rule are for the engine that asked: once that is gone nobody hears of them, and none is started
+    /// for them. What is left of an answer is taken back on the next engine, but on none of another account.
+    #[test]
+    fn an_answer_reaches_only_the_engine_that_asked_and_what_is_left_of_it_only_its_account() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = engines(&activator, "/test/answers");
+        let demand = EngineDemand::user("test");
+        let asked = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+        let engine_generation = asked.ports().generation;
+        engine.give_back(asked);
+        let fence = EpochFence { account_epoch: AccountEpoch::new(1), engine_generation, workspace_id: None };
+        let request = ApprovalRequestId::new("per_1").unwrap();
+        let answers = || [engine.reply_once(&request, &fence), engine.reply_reject(&request, &fence)];
+        let reaches = |is_answer| engine.on_live_under(&fence, is_answer, demand, |_| ()).is_some();
+        let starts = || activator.starts.load(Ordering::SeqCst);
+        assert_eq!((engine.is_there(&fence), answers(), reaches(true), starts()), (true, [Ok(()), Ok(())], true, 1));
+
+        engine.end_running(demand);
+        let nobody_waits = || Err(MutationFailure::definite(codepuppy_permissions::DomainError::StaleFence));
+        let unheard = (false, [nobody_waits(), nobody_waits()], false);
+        assert_eq!(((engine.is_there(&fence), answers(), reaches(true)), starts()), (unheard, 1));
+        assert_eq!((reaches(false), starts()), (true, 2));
+        engine.account_changed(AccountEpoch::new(2));
+        assert_eq!(([true, false].map(reaches), starts()), ([false, false], 2));
+    }
+
+    #[test]
+    fn a_hundred_questions_leave_an_idle_outdated_engine_as_it_is_until_work_begins() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = engines(&activator, "/test/outdated-idle");
         let scheduled = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
         let user_turn = EngineDemand::user(CONVERSATION_SEND);
 

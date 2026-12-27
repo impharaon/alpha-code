@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
+use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId, ServerOwner};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::{
@@ -23,9 +23,11 @@ use codepuppy_platform::package_managers::{
 };
 use codepuppy_storage::runtime_snapshot::read_published;
 use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
+use codepuppy_workspace::{DirectoryRequest, IdentityOptions, resolve_location};
 
 use super::engine::AllowedInstallGrant;
 use super::free_places::locations;
+use super::local::LexicalWorkspaces;
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
 
@@ -40,21 +42,15 @@ pub(super) struct PackageCommands {
     shown: Mutex<ShownPlaces>,
 }
 
-/// The engine's project partition for `cwd` (matching `partitions_of` in `capability-rules.json`).
-fn workspace_of(cwd: &Path) -> WorkspacePartition {
-    CanonicalDirectory::new(cwd.to_string_lossy().into_owned())
-        .ok()
-        .and_then(|dir| codepuppy_engine::project_of(&dir))
-        .map_or(WorkspacePartition::UserGlobal, |project_id| WorkspacePartition::Project { project_id })
-}
-
-/// The project partition of a chat session: the engine's explicit project id when present, otherwise
-/// [`workspace_of`] on the chat session's own directory (never the shell command's `workdir`).
-pub(super) fn workspace_of_chat(project: Option<&ProjectId>, chat_dir: &CanonicalDirectory) -> WorkspacePartition {
-    match project {
-        Some(project_id) => WorkspacePartition::Project { project_id: project_id.clone() },
-        None => workspace_of(Path::new(chat_dir.as_str())),
-    }
+/// Both names under which what was allowed for good in the project of `folder` counts, as its rules do
+/// (`codepuppy_permissions::partitions`): this desktop's and the engine's, `project` where that said it. The folder
+/// is that of the chat, never the one a command runs in.
+pub(super) fn workspace_of_chat(project: Option<&ProjectId>, folder: &CanonicalDirectory) -> Vec<WorkspacePartition> {
+    let request = DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: folder.as_str().to_owned() };
+    let own = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default());
+    let own = own.ok().and_then(|location| location.project_id().ok());
+    let engines = project.cloned().or_else(|| codepuppy_engine::project_of(folder));
+    own.into_iter().chain(engines).map(|project_id| WorkspacePartition::Project { project_id }).collect()
 }
 
 fn command_names_all_packages(resource: &str, packages: &[String]) -> bool {
@@ -93,19 +89,16 @@ impl PackageCommands {
     /// The user allowed `grant` for good, as its card showed it, bound directly to the project and command
     /// carried with the decision (never matched by words against another card).
     pub fn allowed_for_good(&self, grant: &AllowedInstallGrant<'_>) {
-        let workspace = match (grant.project, grant.directory) {
-            (Some(project_id), _) => WorkspacePartition::Project { project_id: project_id.clone() },
-            (None, Some(directory)) => workspace_of_chat(None, directory),
-            (None, None) => return,
-        };
-        let partition = PolicyPartition { account: self.account.clone(), workspace };
+        let Some(folder) = grant.directory else { return };
+        let partitions = self.partitions(workspace_of_chat(grant.project, folder));
         for to in grant.installs {
             let command =
                 grant.commands.iter().find(|resource| command_names_all_packages(resource, &to.packages)).cloned();
-            if let Some((needs, also)) = self.places_of(to) {
-                let mut install = self.install(&partition, to, [needs, also].concat());
-                if let Some(command) = command {
-                    install = install.with_command(command);
+            let Some((needs, also)) = self.places_of(to) else { continue };
+            for partition in &partitions {
+                let mut install = self.install(partition, to, [&*needs, &also].concat());
+                if let Some(command) = &command {
+                    install = install.with_command(command.clone());
                 }
                 // One that is not kept has its folders asked about again.
                 self.locations.change(|known| known.allow_for_good(install)).ok();
@@ -115,6 +108,12 @@ impl PackageCommands {
 
     fn install(&self, partition: &PolicyPartition, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
         AllowedInstall::new(partition, to.manager, &to.packages, places)
+    }
+
+    /// Where the rules of the account are that are kept in `workspaces`.
+    fn partitions(&self, workspaces: Vec<WorkspacePartition>) -> Vec<PolicyPartition> {
+        let of = |workspace| PolicyPartition { account: self.account.clone(), workspace };
+        workspaces.into_iter().map(of).collect()
     }
 
     fn shown(&self) -> MutexGuard<'_, ShownPlaces> {
@@ -127,12 +126,13 @@ impl PackageCommands {
     }
 
     /// Answers what the engine asks of a command of a shell, which has `writes` to write under.
-    /// `chat_workspace` resolves the project partition of the chat (`session_id`) that owns the tool call.
+    /// `chat_workspace` says the names of the project of the chat (`session_id`) that owns the tool call
+    /// ([`workspace_of_chat`]).
     pub fn answer(
         &self,
         request: &PackageManagerControl,
         writes: Option<&WriteFence>,
-        chat_workspace: impl Fn(&str) -> Option<WorkspacePartition>,
+        chat_workspace: impl Fn(&str) -> Option<Vec<WorkspacePartition>>,
     ) -> PackageManagerReply {
         match request {
             PackageManagerControl::Folders { input } => {
@@ -168,7 +168,7 @@ impl PackageCommands {
         &self,
         asked: &PackageFoldersQuestion,
         writes: Option<&WriteFence>,
-        chat_workspace: impl Fn(&str) -> Option<WorkspacePartition>,
+        chat_workspace: impl Fn(&str) -> Option<Vec<WorkspacePartition>>,
     ) -> Vec<String> {
         let profile = || self.fence.profile();
         let of_this_chat = |message: &String, call: &String| ToolCall {
@@ -178,15 +178,10 @@ impl PackageCommands {
         };
         let before: Vec<_> = asked.again.iter().map(|call| of_this_chat(&call.message_id, &call.call_id)).collect();
         let tried = self.shown().of_the_tries(&before);
-        let chat_partition = chat_workspace(&asked.session_id)
-            .map(|workspace| PolicyPartition { account: self.account.clone(), workspace });
-        let for_good =
-            (asked.allowed_for_good && chat_partition.is_some()).then(|| self.locations.read().ok()).flatten();
+        let project = chat_workspace(&asked.session_id);
+        let for_good = (asked.allowed_for_good && project.is_some()).then(|| self.locations.read().ok()).flatten();
         let writes = writes.map(WriteFence::open);
-        let partition = chat_partition.unwrap_or_else(|| PolicyPartition {
-            account: self.account.clone(),
-            workspace: WorkspacePartition::UserGlobal,
-        });
+        let partitions = self.partitions(project.unwrap_or_else(|| vec![WorkspacePartition::UserGlobal]));
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
@@ -195,8 +190,11 @@ impl PackageCommands {
             }
             let places = [needs, also].concat();
             let is_their_own = || asked.switched_on && self.managers.is_their_own(&to, profile);
-            if self.install(&partition, &to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own)
-            {
+            let is_agreed = |partition: &PolicyPartition| {
+                let install = self.install(partition, &to, places.clone());
+                install.needs_no_question(&tried, for_good.as_ref(), is_their_own)
+            };
+            if partitions.iter().any(is_agreed) {
                 agreed.extend(places);
             } else {
                 // Where each really is, without what has to be made on the way there.
@@ -443,50 +441,114 @@ mod tests {
         );
     }
 
-    #[test]
-    fn install_grant_belongs_to_chat_project_never_command_workdir() {
-        use std::ffi::OsString;
+    /// The shells of an engine around an empty data root, with a package manager whose `cargo` says nothing.
+    struct Bench {
+        base: PathBuf,
+        packages: PackageCommands,
+    }
 
-        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-        let make = "cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-chat.XXXXXX)\" && mkdir -p bin home data proj_a/.hg proj_b/.hg no_repo/sub prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo && printf 'eng_a' > proj_a/.hg/opencode && printf 'eng_b' > proj_b/.hg/opencode && pwd -P";
-        let base = PathBuf::from(sh(make, &beside).trim_end());
-        assert!(base.is_absolute() && base != beside);
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                sh("rm -rf \"$1\"", &self.0);
+    impl Bench {
+        /// `make` makes the folders of the case in its base; the engine was started for the one called `workspace`.
+        fn with(make: &str, workspace: &str) -> Self {
+            let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+            let own = "mkdir -p bin home data prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo";
+            let make = format!("cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-chat.XXXXXX)\" && {own} && {make} && pwd -P");
+            let base = PathBuf::from(sh(&make, &beside).trim_end());
+            assert!(base.is_absolute() && base != beside);
+            let [bin, home, data] = ["bin", "home", "data"].map(|name| base.join(name));
+            let root = DataRoot::new(data).unwrap();
+            let layout =
+                codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+            let variables = [("HOME", &home), ("PATH", &bin)];
+            let managers = PackageManagers::default()
+                .open(PackageManagerSetup {
+                    helper: PathBuf::from("/usr/bin/true"),
+                    port: 0,
+                    installations: Vec::new(),
+                    variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
+                    own_variables: Default::default(),
+                    user_proxy: || None,
+                    addons: Arc::new(|| None),
+                })
+                .unwrap();
+            let extensions = ExtensionRuntimeSnapshotStore::new(&layout, Arc::new(PlatformWriteHardening));
+            let fence = Arc::new(LiveFence::for_test(layout.clone(), home, directory(&base.join(workspace))));
+            let packages = PackageCommands::new(managers, extensions, fence, (layout, AccountPartition::Anonymous));
+            Self { base, packages }
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            sh("rm -rf \"$1\"", &self.base);
+        }
+    }
+
+    fn directory(folder: &Path) -> CanonicalDirectory {
+        CanonicalDirectory::new(folder.to_string_lossy().into_owned()).unwrap()
+    }
+
+    /// Ruled 2026-12-27: "always in this project" holds for its folder, never for others, and neither ends nor widens
+    /// when the engine calls the project something else. A new repository is one without a commit and a remote.
+    #[test]
+    fn an_install_allowed_for_good_in_a_new_repository_holds_there_after_its_first_commit_and_in_no_other() {
+        let mut seen = Vec::new();
+        for says_its_name in [true, false] {
+            let bench = Bench::with("git init --quiet new && git init --quiet other", "new");
+            let (packages, prefix) = (&bench.packages, bench.base.join("prefix_a"));
+            let [new, other] = ["new", "other"].map(|name| directory(&bench.base.join(name)));
+            let command = [format!("cargo install --root {} cp-new", prefix.display())];
+            let new_folder = Path::new(new.as_str());
+            let installs = packages.managers.of_commands(&command, new_folder, || packages.fence.profile());
+            assert_eq!(installs.len(), 1);
+            // As the engine that asks calls it, where that said so in time.
+            let its_folder = ProjectId::new("its-folder").unwrap();
+            packages.allowed_for_good(&AllowedInstallGrant {
+                project: says_its_name.then_some(&its_folder),
+                directory: Some(&new),
+                commands: &command,
+                installs: &installs,
+            });
+            let commit = ProjectId::new("first-commit").unwrap();
+            for (place, of_chat) in [
+                ("there after the first commit", workspace_of_chat(Some(&commit), &new)),
+                ("in another new repository", workspace_of_chat(None, &other)),
+            ] {
+                let asked: PackageFoldersQuestion = serde_json::from_value(serde_json::json!({
+                    "sessionID": "ses", "messageID": place, "callID": "call",
+                    "commands": command, "cwd": new.as_str(), "allowedForGood": true,
+                }))
+                .unwrap();
+                let asked = PackageManagerControl::Folders { input: Box::new(asked) };
+                let reply = packages.answer(&asked, None, |_| Some(of_chat.clone()));
+                seen.push((says_its_name, place, reply == PackageManagerReply::need(Vec::new())));
             }
         }
-        let _cleanup = Cleanup(base.clone());
-        let [bin, home, data, proj_a, proj_b, no_repo, prefix_a, prefix_b] =
-            ["bin", "home", "data", "proj_a", "proj_b", "no_repo", "prefix_a", "prefix_b"].map(|n| base.join(n));
+        let holds = [("there after the first commit", true), ("in another new repository", false)];
+        let holds = [true, false].map(|says| holds.map(|(place, holds)| (says, place, holds)));
+        assert_eq!(seen, holds.concat());
+    }
+
+    /// The extension of the engine looks a rule of this folder up by the same name (`folderNames` of
+    /// `packages/ext/src/policy/index.ts`, whose own case has this one).
+    #[test]
+    fn a_folder_has_the_name_the_extension_knows_it_by() {
+        let own = workspace_of_chat(ProjectId::new("engines").ok().as_ref(), &directory(Path::new("/repo/a")));
+        let keys: Vec<_> = own.iter().map(WorkspacePartition::key).collect();
+        let named = "prj_3630f4c1c0511e691471933e5af3b33fd317763b8d8dc7417aa95836228d83ab";
+        assert_eq!(keys, [named, "engines"]);
+    }
+
+    #[test]
+    fn install_grant_belongs_to_chat_project_never_command_workdir() {
+        let bench = Bench::with(
+            "mkdir -p proj_a/.hg proj_b/.hg no_repo/sub && printf 'eng_a' > proj_a/.hg/opencode && printf 'eng_b' > proj_b/.hg/opencode",
+            "proj_a",
+        );
+        let packages = &bench.packages;
+        let [proj_a, proj_b, no_repo, prefix_a, prefix_b] =
+            ["proj_a", "proj_b", "no_repo", "prefix_a", "prefix_b"].map(|n| bench.base.join(n));
         let sub = no_repo.join("sub");
-        let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout {
-            channel: BuildChannel::Dev,
-            root: DataRoot::new(data).unwrap(),
-        })
-        .unwrap();
-        let vars = [
-            (OsString::from("HOME"), home.as_os_str().to_os_string()),
-            (OsString::from("PATH"), bin.as_os_str().to_os_string()),
-        ]
-        .into_iter()
-        .collect();
-        let managers = PackageManagers::default()
-            .open(PackageManagerSetup {
-                helper: PathBuf::from("/usr/bin/true"),
-                port: 0,
-                installations: Vec::new(),
-                variables: vars,
-                own_variables: Default::default(),
-                user_proxy: || None,
-                addons: Arc::new(|| None),
-            })
-            .unwrap();
-        let extensions = ExtensionRuntimeSnapshotStore::new(&layout, Arc::new(PlatformWriteHardening));
-        let ws_a = CanonicalDirectory::new(proj_a.to_string_lossy().into_owned()).unwrap();
-        let fence = Arc::new(LiveFence::for_test(layout.clone(), home, ws_a));
-        let packages = PackageCommands::new(managers, extensions, fence, (layout, AccountPartition::Anonymous));
 
         let cmd_b = format!("cargo install --root {} cp-in-b", prefix_b.display());
         let found_b = packages.managers.of_commands(std::slice::from_ref(&cmd_b), &proj_b, || packages.fence.profile());

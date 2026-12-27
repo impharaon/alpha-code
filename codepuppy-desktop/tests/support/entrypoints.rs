@@ -1517,7 +1517,9 @@ impl Engine {
                 let decision = asked.body["decision"].as_str().unwrap().to_owned();
                 let rules = std::fs::read_to_string(&state.rules).unwrap_or_default();
                 state.decided.push(((*request).to_owned(), decision, rules));
-                state.publish("permission.replied", &json!({ "sessionID": id, "requestID": request }), id);
+                let reply = &asked.body["decision"];
+                let replied = json!({ "sessionID": id, "requestID": request, "reply": reply });
+                state.publish("permission.replied", &replied, id);
                 let waits = state.waiting.iter().position(|waits| waits.request == *request);
                 if let Some(WaitingCommand { session, body, answer, .. }) = waits.map(|at| state.waiting.remove(at)) {
                     let is_allowed = asked.body["decision"] == "once";

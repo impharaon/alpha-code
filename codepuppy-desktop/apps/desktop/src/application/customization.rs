@@ -5561,36 +5561,40 @@ mod tests {
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
     }
 
-    /// Only the ledger says that the publication which was kept is taken back. A start that cannot read it offers
-    /// nothing of it, neither then nor once the ledger is there again.
+    /// Only the ledger says whether the publication which was kept is taken back. A start that cannot read it offers
+    /// nothing of it. Once the ledger is there again, what was not taken back is offered.
     #[test]
     fn what_was_taken_back_does_not_come_back_with_a_ledger_that_cannot_be_read() {
-        let desk = Desk::new("kept-unread");
         let offer = Offer::connector(false);
-        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
-        *desk.web.revoked.lock().unwrap() = vec![1, 2];
-        desk.web.publish(2, std::slice::from_ref(&offer));
-        refresh(&mut rt);
-        assert_eq!(offered(&rt), Vec::<String>::new());
-        drop(rt);
+        for (is_taken_back, offers) in [(true, 0), (false, 1)] {
+            let desk = Desk::new(if is_taken_back { "kept-unread" } else { "kept-read-later" });
+            let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+            if is_taken_back {
+                *desk.web.revoked.lock().unwrap() = vec![1, 2];
+                desk.web.publish(2, std::slice::from_ref(&offer));
+                refresh(&mut rt);
+                assert_eq!(offered(&rt), Vec::<String>::new());
+            }
+            drop(rt);
 
-        desk.web.files.lock().unwrap().clear();
-        let ledger = desk.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
-        let aside = desk.root.join("ledger-before");
-        codepuppy_platform::own_files::place_folder(&ledger, &aside).unwrap();
-        write_durable(&ledger.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
-        let mut rt = desk.start();
-        let catalog = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions.view.catalog.len();
-        let unread = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
+            desk.web.files.lock().unwrap().clear();
+            let ledger = desk.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+            let aside = desk.root.join("ledger-before");
+            codepuppy_platform::own_files::place_folder(&ledger, &aside).unwrap();
+            write_durable(&ledger.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+            let mut rt = desk.start();
+            let catalog = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions.view.catalog.len();
+            let unread = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
 
-        codepuppy_platform::own_files::remove_folder(&ledger).unwrap();
-        codepuppy_platform::own_files::place_folder(&aside, &ledger).unwrap();
-        host(&rt).customization_action(rt.state.window(), CustomizationAction::ReadAgain).unwrap();
-        settle(&mut rt);
-        let read = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
-        assert_eq!((unread, read), ((true, 0), (false, 0)));
-        press(&mut rt, "app/customize-packages");
-        assert_eq!(offered(&rt), Vec::<String>::new());
+            codepuppy_platform::own_files::remove_folder(&ledger).unwrap();
+            codepuppy_platform::own_files::place_folder(&aside, &ledger).unwrap();
+            host(&rt).customization_action(rt.state.window(), CustomizationAction::ReadAgain).unwrap();
+            settle(&mut rt);
+            let read = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
+            assert_eq!((unread, read), ((true, 0), (false, offers)), "taken back: {is_taken_back}");
+            press(&mut rt, "app/customize-packages");
+            assert_eq!(offered(&rt).len(), offers);
+        }
     }
 
     #[test]

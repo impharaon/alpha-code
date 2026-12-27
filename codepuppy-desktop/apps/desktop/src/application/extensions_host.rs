@@ -2184,8 +2184,7 @@ impl ExtensionsHost {
     }
 
     /// What a refresh asks the published catalog for.
-    pub fn catalog_fetch(&mut self) -> Result<CatalogFetch, CustomizationError> {
-        self.take_up_kept_catalog();
+    pub fn catalog_fetch(&self) -> Result<CatalogFetch, CustomizationError> {
         match (&self.services.catalog, self.shelf.trust()) {
             (Some(source), Some(trust)) => {
                 Ok(CatalogFetch { http: Arc::clone(&self.services.http), source: source.clone(), trust: trust.clone() })

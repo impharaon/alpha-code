@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId,
+    CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId, WindowId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -332,8 +332,6 @@ pub struct SessionService {
     lost: BTreeSet<MessageId>,
     /// When what was sent in this run went to an engine last.
     handed_over: BTreeMap<MessageId, HandOver>,
-    /// The engines that ended by themselves.
-    pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     /// What was on its way [then](Self::nothing_goes_on_by_itself), until the user goes on in its chat.
     pub(crate) outlived: BTreeSet<MessageId>,
     pub(crate) shown: ShownChats,
@@ -534,8 +532,9 @@ impl SessionService {
                     // One that is taken back is not sent: that goes on with the next engine.
                     let is_sent = |rec: &&OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
                     let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_sent) else { continue };
-                    let is_gone =
-                        |engine| self.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine);
+                    let is_gone = |engine| {
+                        self.snapshot.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine)
+                    };
                     if rec.is_looked_for(is_gone) || rec.place.is_here() {
                         self.returned_queued.push(rec.key.clone());
                         self.finish_outgoing_return_to_draft(&id);

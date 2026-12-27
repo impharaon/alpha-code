@@ -961,7 +961,7 @@ impl SessionService {
     /// what waits here, or would wait here again because of it, rests until the user goes on in its chat. An engine
     /// the host replaced is no loss.
     pub fn engine_lost(&mut self, generation: EngineGeneration) {
-        self.lost_engines.insert(generation);
+        self.snapshot.lost_engines.insert(generation);
         self.nothing_goes_on_by_itself();
         self.snapshot.outgoing.values_mut().for_each(OutgoingRecord::rests);
     }
@@ -1429,7 +1429,7 @@ impl SessionService {
     }
 
     /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and its draft. Where a
-    /// later draft says it and an engine may have it after all, it is asked for before that one goes out.
+    /// later message or draft says it and an engine may have it after all, it is asked for before that one goes out.
     pub(crate) fn finish_outgoing_drop(&mut self, id: &MessageId) {
         self.stops_before_it_goes(id);
         let mut unknown = None;
@@ -1444,7 +1444,7 @@ impl SessionService {
             {
                 self.snapshot.chat_not_begun(session);
             }
-            if (rec.place.engine().is_some() || rec.is_unclear) && self.snapshot.is_in_a_draft(id) {
+            if (rec.place.engine().is_some() || rec.is_unclear) && self.is_said_again(&rec) {
                 let cause = codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed;
                 let (state, unconfirmed) = (SubmissionState::Unconfirmed { cause }, Some(cause));
                 unknown = Some(SubmissionRecord { state, unconfirmed, ..self.make_admitted_submission_record(&rec) });

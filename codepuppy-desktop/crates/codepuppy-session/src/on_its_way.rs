@@ -374,8 +374,8 @@ impl SessionService {
         let unclear = |repeated: &Repeated| {
             let sent = self.snapshot.submissions.get(&repeated.message).filter(|sent| sent.is_unknown());
             let sent = sent.map(PreparedPrompt::again);
-            // An engine has it that lets go of it, unless it is at it already.
-            let there = || self.snapshot.outgoing.get(&repeated.message).filter(|rec| rec.is_taken_out());
+            // An engine has it that lets go of it or was lost, unless it was at it already.
+            let there = || self.snapshot.outgoing.get(&repeated.message).filter(|rec| self.snapshot.may_be_out(rec));
             sent.or_else(|| there().map(OutgoingRecord::to_prepared)).map(Unclear::of)
         };
         let unclear = repeats.iter().filter_map(unclear).collect();

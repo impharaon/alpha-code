@@ -27,6 +27,7 @@ use crate::comments::{Claim, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
+use crate::service::PreparedPrompt;
 use crate::{
     AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
     Snapshot, SubmissionRecord, SubmissionState,
@@ -869,7 +870,13 @@ impl Snapshot {
 
     /// Whether the message `id` arrived and is not on its way out of the engine again.
     pub(crate) fn stays_there(&self, id: &MessageId) -> bool {
-        self.is_admitted(id) && !self.outgoing.get(id).is_some_and(OutgoingRecord::is_taken_out)
+        self.is_admitted(id) && !self.outgoing.get(id).is_some_and(|rec| self.may_be_out(rec))
+    }
+
+    /// Whether no engine may have `rec` any more: it is on its way out, or that engine was lost, which may have it still
+    /// or not.
+    pub(crate) fn may_be_out(&self, rec: &OutgoingRecord) -> bool {
+        rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.lost_engines.contains(&engine))
     }
 
     /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as
@@ -945,22 +952,21 @@ impl Snapshot {
         }
     }
 
-    /// Those of the messages that came `back` that went out before.
+    /// Those of the messages that came `back` that went out before, or are on their way out of an engine.
     fn unclear_of(&self, back: &[Repeated]) -> Vec<PersistedUnclear> {
-        let sent = back.iter().filter_map(|repeated| self.submissions.get(&repeated.message));
-        let unclear = sent.filter(|sent| !sent.is_on_its_way());
-        let unclear = unclear.map(|sent| PersistedUnclear {
-            refused: match sent.state {
+        let of = |repeated: &Repeated| {
+            let Some(sent) = self.submissions.get(&repeated.message) else {
+                let rec = self.outgoing.get(&repeated.message).filter(|rec| self.may_be_out(rec))?;
+                return Some(PersistedUnclear::from(&Unclear::of(rec.to_prepared())));
+            };
+            let refused = match sent.state {
                 SubmissionState::Rejected { error } if !sent.is_unknown() => Some(error),
                 _ => None,
-            },
-            pressed: sent.pressed,
-            submission: sent.submission.clone(),
-            draft: sent.confirmed.clone(),
-            comments: PersistedClaim::from(&sent.comments),
-            repeats: sent.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
-        });
-        unclear.collect()
+            };
+            let had = || PersistedUnclear::from(&Unclear::of(PreparedPrompt::again(sent)));
+            (!sent.is_on_its_way()).then(|| PersistedUnclear { refused, ..had() })
+        };
+        back.iter().filter_map(of).collect()
     }
 
     /// The last press in the chat of `key`, whoever sent something there.

@@ -1106,7 +1106,7 @@ impl Walked for World {
             drafts: self.drafts,
             queued: self.seen(self.queued(fx)),
             fences: mask(&snapshot.retiring_fences),
-            lost: mask(&self.sessions.lost_engines),
+            lost: mask(&self.sessions.snapshot().lost_engines),
             disk: seen_on_disk(self.disk_digest),
         }
     }
@@ -1489,7 +1489,7 @@ impl Walked for Pair {
             sent: each.map(|id| snapshot.submissions.get(id).map(SentDigest::of)),
             outlived: each.map(|id| self.sessions.outlived.contains(id)),
             is_in_draft: SAID.map(|said| self.is_to_be_sent(said)),
-            lost: self.sessions.lost_engines.len(),
+            lost: self.sessions.snapshot().lost_engines.len(),
         }
     }
 
@@ -1877,7 +1877,18 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     // for as long as the first did not arrive after all.
     let mut first_is_removed = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, Pump, EngineRetired, SendLost];
     first_is_removed.extend([LookedUp, Wish(OutgoingWish::Drop), Restart, EngineStarts, Delivered]);
+    // Nobody knows whether the removed one is with the engine that is gone. It is asked for however often the later one
+    // is taken back and sent.
+    let outlived = arrived_unheard(&fx, &mut cache, &[TakenIn, EngineLost { keeps_queue: true }]);
+    let mut is_asked_for = vec![PressChanged, Wish(OutgoingWish::BackToDraft), Wish(OutgoingWish::Drop), Press, Pump];
+    is_asked_for.extend([Wish(OutgoingWish::BackToDraft), Press, EngineStarts, Pump, Pump]);
+    // The first was with an engine that was lost, which is no word about where the later one is.
+    let mut later_is_there = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack];
+    later_is_there.extend([EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump, TakenIn]);
+    later_is_there.extend([SendLost, Enqueued]);
     let ways = [
+        (World { troubles: 4, ..outlived }, is_asked_for),
+        (unheard.clone(), later_is_there),
         (unheard.clone(), first_is_let_go.to_vec()),
         (unheard.clone(), both_come_back),
         (unheard, first_is_removed),
@@ -1896,5 +1907,5 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         }
         Ok::<_, String>(())
     });
-    assert_eq!(wrong, [Ok(()), Ok(()), Ok(()), Ok(())]);
+    assert_eq!(wrong, [const { Ok(()) }; 6]);
 }

@@ -467,6 +467,8 @@ pub struct Snapshot {
     tier_seq: u64,
     /// The last press whose tier each chat got, in whatever tier the engine is since.
     last_press: BTreeMap<SessionId, LastPress>,
+    /// The engines that ended by themselves.
+    pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     /// When the latest confirmed tier of each session went there (admitted tier-naming prompt, confirmed `SendNow`, or
     /// confirmed `Compact`). Unanswered sends at or before that are superseded.
     confirmed_tier_seq: BTreeMap<SessionId, HandOver>,

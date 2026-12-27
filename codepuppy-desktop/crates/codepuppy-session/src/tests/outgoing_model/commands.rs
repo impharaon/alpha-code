@@ -418,7 +418,7 @@ impl Walked for Commands {
             commands: self.pressed.iter().map(command).collect(),
             is_to_be_sent: [0, 1].map(|call| self.is_to_be_sent(call, fx)),
             is_at_work: snapshot.timeline(&fx.session_id).is_some_and(|chat| chat.is_at_work()),
-            lost: self.sessions.lost_engines.len(),
+            lost: self.sessions.snapshot().lost_engines.len(),
         }
     }
 

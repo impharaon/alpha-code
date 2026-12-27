@@ -1521,8 +1521,8 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: a switch of the 
   const fixed = edit("apps/desktop/src/bindings/conversation.rs", "    props.preedit = preedit;\n", "    props.preedit = preedit;\n    props.show_custom_agents = false;\n")(shown)
   for (const bypassed of [shown, fixed])
     expect(collectG5Violations(bypassed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
-  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
-    "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
+  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back_outgoing(id, Some(SendNotice::EngineOffline))",
+    "self.come_back_outgoing(id, Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady))))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
 })
 

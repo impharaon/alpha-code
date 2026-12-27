@@ -39,7 +39,7 @@ impl ToolRules for Tools {
 
 /// A disk that refuses what is written, or takes it without anybody being able to tell, until it is well again.
 #[derive(Default)]
-struct Disk {
+pub(super) struct Disk {
     is_full: AtomicBool,
     is_unseen: AtomicBool,
     hidden: Mutex<Vec<PathBuf>>,
@@ -61,19 +61,23 @@ impl WriteHardening for Disk {
 }
 
 impl Disk {
-    fn recovers(&self) {
+    pub(super) fn fills(&self) {
+        self.is_full.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn recovers(&self) {
         self.is_full.store(false, Ordering::SeqCst);
         self.is_unseen.store(false, Ordering::SeqCst);
         lock(&self.hidden).drain(..).for_each(|folder| may("700", &folder));
     }
 }
 
-fn may(mode: &str, folder: &Path) {
-    run_tool("/bin/chmod", &[mode, &folder.to_string_lossy()], &std::env::temp_dir());
+pub(super) fn may(mode: &str, path: &Path) {
+    run_tool("/bin/chmod", &[mode, &path.to_string_lossy()], &std::env::temp_dir());
 }
 
 /// The documents and the journal of `root`, each on a disk of its own.
-fn stores_of(root: &TestRoot) -> ((PolicyJsonStores, Arc<Disk>), (ApprovalDecisionJournalStore, Arc<Disk>)) {
+pub(super) fn stores_of(root: &TestRoot) -> ((PolicyJsonStores, Arc<Disk>), (ApprovalDecisionJournalStore, Arc<Disk>)) {
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.path.clone()).unwrap() };
     let layout = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().layout;
     let (rules, journal) = (Arc::<Disk>::default(), Arc::<Disk>::default());
@@ -254,7 +258,7 @@ fn a_command_allowed_for_good_is_asked_about_again_when_nobody_took_the_answer()
     let mut world = World::new("press-command");
     let failed = || Err(PermissionsError::SaveFailed.into());
     let card = world.asks_command("per_unwritten");
-    world.journal.is_full.store(true, Ordering::SeqCst);
+    world.journal.fills();
     assert_eq!((world.press(&card, always()), world.commands()), (failed(), Vec::new()));
     // The engine refuses it at its deadline.
     world.desk.settled_by_engine(&card.request);
@@ -298,7 +302,7 @@ fn a_site_is_in_force_only_when_its_card_says_so_and_what_failed_can_be_tried_ag
 
     let target = to("api.example.com", 443);
     let (connection, card) = waits_for(&mut desk, &target);
-    journal.is_full.store(true, Ordering::SeqCst);
+    journal.fills();
     let failed = Err(PermissionsError::SaveFailed.into());
     assert_eq!(egress.answer(&mut desk, &card, everywhere.clone()), failed);
     assert!(asks(&egress.decide(&target)) && !connection.is_finished(), "nothing is in force yet");

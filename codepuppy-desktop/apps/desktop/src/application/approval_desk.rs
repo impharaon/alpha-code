@@ -36,8 +36,7 @@ use codepuppy_permissions::egress_cua::{
     ComputerUseError, ComputerUseGrants, EgressDestination, InteractiveConfirmation, ScreenSignal,
 };
 use codepuppy_permissions::egress_documents::{
-    EgressDialRecord, EgressDialResult, EgressGrantRecord, EgressLogRecord, EgressPassBasis, EgressSite,
-    EgressSitesDocument,
+    EgressDialResult, EgressGrantRecord, EgressPassBasis, EgressSite, EgressSitesDocument,
 };
 use codepuppy_permissions::egress_held::{EgressProxyIdentity, EgressState, HeldGateVerdict, Vouched};
 use codepuppy_permissions::egress_notice::EgressNotice;
@@ -813,12 +812,6 @@ struct DeskEgress {
     servers: Vec<(Arc<EgressProxyHost>, LoopbackEgressServer)>,
     tell: Option<(EngineGeneration, TellEngine)>,
     policy: EgressState,
-    /// Lines of the pass log that are not on disk yet.
-    unwritten: Vec<EgressLogRecord>,
-    /// Where the whole lines of the pass log end; `None` until it was read.
-    log_end: Option<usize>,
-    /// The last change of the sites did not reach the disk.
-    is_unsaved: bool,
 }
 
 impl DeskEgress {
@@ -954,9 +947,7 @@ impl EgressDesk {
 
     fn save_sites(&self, sites: &EgressSitesDocument) -> Result<(), MutationFailure<StorageFailure>> {
         let saved = self.documents.save_egress_sites(sites);
-        let mut state = lock(&self.state);
-        state.is_unsaved = saved.is_err();
-        state.policy.bump_revision();
+        lock(&self.state).policy.sites_saved(saved.is_ok());
         saved
     }
 
@@ -1007,7 +998,7 @@ impl EgressDesk {
         if sites.rollback_added(added) {
             self.adopt(sites.clone());
             self.close_refused();
-        } else if !lock(&self.state).is_unsaved {
+        } else if !lock(&self.state).policy.has_unsaved_sites() {
             // Else the disk may still hold it, although it is not in force here.
             return Ok(());
         }
@@ -1032,8 +1023,10 @@ impl EgressDesk {
         self.changed.notify_all();
     }
 
-    /// Clears every in-memory "for this run" egress pass and open question (data clear).
+    /// Clears every in-memory "for this run" egress pass and open question, and what the documents do not hold yet, before
+    /// they are removed (data clear). What is written meanwhile goes with them. Not from a frame.
     pub fn clear_this_run(&self) {
+        let _writing = lock(&self.writing);
         lock(&self.state).policy.clear_this_run();
         self.changed.notify_all();
         self.close_refused();
@@ -1125,22 +1118,10 @@ impl EgressDesk {
     /// the next.
     fn write_log(&self) {
         let _writing = lock(&self.writing);
-        let (records, end) = {
-            let state = lock(&self.state);
-            (state.unwritten.clone(), state.log_end)
-        };
-        if records.is_empty() {
-            // Whoever wrote before this took it along.
-            return;
-        }
+        // Whoever wrote before this may have taken it along.
+        let Some((records, end)) = lock(&self.state).policy.unlogged() else { return };
         let written = self.documents.log_egress(&records, end);
-        let mut state = lock(&self.state);
-        // After a failure it is read once more: it may hold half of a line, or be another one.
-        state.log_end = written.ok();
-        if state.log_end.is_some() {
-            state.unwritten.drain(..records.len());
-        }
-        state.policy.bump_revision();
+        lock(&self.state).policy.logged(records.len(), written.ok());
     }
 }
 
@@ -1235,22 +1216,15 @@ impl EgressDecisionPort for EgressGate {
 
     fn let_through(&self, target: &EgressTarget, end: FarEnd) -> Option<u64> {
         let (desk, destination) = self.desk.upgrade().zip(destination_of(target))?;
-        let (vouched, is_unseen) = (lock(&self.vouched).clone()?, end == FarEnd::Unseen);
-        let number = {
-            let mut state = lock(&desk.state);
-            let (number, record) =
-                state.policy.record_pass(desk.run, &vouched, &destination, is_unseen, desk.clock.now_utc())?;
-            state.unwritten.push(record);
-            number
-        };
+        let (vouched, is_unseen, at) = (lock(&self.vouched).clone()?, end == FarEnd::Unseen, desk.clock.now_utc());
+        let number = lock(&desk.state).policy.record_pass(desk.run, &vouched, &destination, is_unseen, at)?;
         desk.write_log();
         Some(number)
     }
 
     fn dialled(&self, connection: u64, result: Result<(), DialFailure>) {
         let Some(desk) = self.desk.upgrade() else { return };
-        let record = EgressDialRecord::new(desk.run, connection, result_of(result));
-        lock(&desk.state).unwritten.push(EgressLogRecord::Dial(record));
+        lock(&desk.state).policy.record_dial(desk.run, connection, result_of(result));
         desk.write_log();
     }
 
@@ -1310,6 +1284,7 @@ mod tests {
     use super::*;
     use crate::application::input::tests::run_tool;
 
+    mod clear;
     mod press;
 
     /// An isolated temporary data root for one test desk, removed on drop so no persisted policy leaks

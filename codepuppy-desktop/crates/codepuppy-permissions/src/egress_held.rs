@@ -14,7 +14,9 @@ use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, UtcTimestamp};
 
 use crate::egress_cua::{EgressDestination, EgressError, EgressPolicy, PassBasis};
-use crate::egress_documents::{EgressLogRecord, EgressPassBasis, EgressPassRecord, EgressSitesDocument};
+use crate::egress_documents::{
+    EgressDialRecord, EgressDialResult, EgressLogRecord, EgressPassBasis, EgressPassRecord, EgressSitesDocument,
+};
 use crate::egress_notice::{EgressNotice, EgressTold, EgressWord};
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 use crate::network_activity::RunningWork;
@@ -193,6 +195,12 @@ pub struct EgressState {
     passes: u64,
     /// The last number of before the last data clear: what goes back to it or to one before is told of no more.
     forgotten: u64,
+    /// Lines of the pass log that are not on disk yet.
+    unlogged: Vec<EgressLogRecord>,
+    /// Where the whole lines of the pass log end; `None` until it was read.
+    log_end: Option<usize>,
+    /// The last change of the sites did not reach the disk.
+    has_unsaved_sites: bool,
     approvals: u64,
     /// Counts changes of what the settings page lists.
     revision: u64,
@@ -207,8 +215,14 @@ impl EgressState {
         self.revision
     }
 
-    pub const fn bump_revision(&mut self) {
+    /// Whether the last change of the sites `is_saved`.
+    pub const fn sites_saved(&mut self, is_saved: bool) {
+        self.has_unsaved_sites = !is_saved;
         self.revision += 1;
+    }
+
+    pub const fn has_unsaved_sites(&self) -> bool {
+        self.has_unsaved_sites
     }
 
     pub const fn served_len(&self) -> usize {
@@ -417,7 +431,8 @@ impl EgressState {
         self.revision += 1;
     }
 
-    /// Clears every in-memory "for this run" egress pass and open question (data clear).
+    /// Clears every in-memory "for this run" egress pass and open question, and what is kept for the documents, which
+    /// go with it (data clear). What was judged or let through before has nothing to be told of later.
     pub fn clear_this_run(&mut self) {
         if let Some(policy) = &mut self.policy {
             policy.clear_passes();
@@ -427,6 +442,9 @@ impl EgressState {
         self.has_running_work = false;
         self.passes += 1;
         self.forgotten = self.passes;
+        self.unlogged.clear();
+        self.log_end = None;
+        self.has_unsaved_sites = false;
         self.revision += 1;
     }
 
@@ -624,8 +642,8 @@ impl EgressState {
         EgressTold::new(request, destination).say(word, &hearer.running)
     }
 
-    /// Mints the numbered pass log record for a connection that `vouched` let through without a question. There is none
-    /// for one that was judged before a data clear.
+    /// Has a connection logged that `vouched` let through without a question, and returns its number in `run`. One that
+    /// was judged before a data clear has none.
     pub fn record_pass(
         &mut self,
         run: [u8; 16],
@@ -633,15 +651,37 @@ impl EgressState {
         destination: &EgressDestination,
         unseen_end: bool,
         now_utc: UtcTimestamp,
-    ) -> Option<(u64, EgressLogRecord)> {
+    ) -> Option<u64> {
         if vouched.after != self.forgotten {
             return None;
         }
         self.passes += 1;
         let at = SavedAt::from_utc(now_utc);
         let record = EgressPassRecord::new(run, self.passes, at, destination, &vouched.basis);
-        let record = if unseen_end { record.to_an_unseen_end() } else { record };
-        Some((self.passes, EgressLogRecord::Pass(record)))
+        self.unlogged.push(EgressLogRecord::Pass(if unseen_end { record.to_an_unseen_end() } else { record }));
+        Some(self.passes)
+    }
+
+    /// Has it logged what became of connection `number` of `run`, unless a data clear took that since.
+    pub fn record_dial(&mut self, run: [u8; 16], number: u64, result: EgressDialResult) {
+        if number > self.forgotten {
+            self.unlogged.push(EgressLogRecord::Dial(EgressDialRecord::new(run, number, result)));
+        }
+    }
+
+    /// The lines the pass log does not hold yet, oldest first, and where it ends, if that is known.
+    pub fn unlogged(&self) -> Option<(Vec<EgressLogRecord>, Option<usize>)> {
+        (!self.unlogged.is_empty()).then(|| (self.unlogged.clone(), self.log_end))
+    }
+
+    /// The first `count` of them are in the log, which ends at `end` now. Without an end they could not be written: they
+    /// are kept for the next time, and it is read once more, for it may hold half of a line, or be another one.
+    pub fn logged(&mut self, count: usize, end: Option<usize>) {
+        if end.is_some() {
+            self.unlogged.drain(..count.min(self.unlogged.len()));
+        }
+        self.log_end = end;
+        self.revision += 1;
     }
 
     /// What is allowed for this run, while a proxy works for the account that allowed it.
@@ -856,11 +896,15 @@ mod tests {
             HeldGateVerdict::Approved,
             "known destination overrides AllowPublic so it is not logged as an unapproved tier pass"
         );
-        let (n1, rec1) = state.record_pass([3; 16], &first, &pub_dest, false, clock.now_utc()).unwrap();
+        let logs = |state: &mut EgressState, vouched, unseen_end| {
+            state.record_pass([3; 16], vouched, &pub_dest, unseen_end, clock.now_utc())
+        };
+        assert_eq!(logs(&mut state, &first, false), Some(1));
         clock.advance_millis(5_000);
-        let (n2, rec2) = state.record_pass([3; 16], &first, &pub_dest, true, clock.now_utc()).unwrap();
-        assert_eq!((n1, n2), (1, 2));
-        let summary = summarize_passes([rec1.as_pass().unwrap(), rec2.as_pass().unwrap()]);
+        assert_eq!(logs(&mut state, &first, true), Some(2));
+        let (lines, end) = state.unlogged().unwrap();
+        assert_eq!((lines.len(), end), (2, None));
+        let summary = summarize_passes(lines.iter().filter_map(EgressLogRecord::as_pass));
         assert_eq!(summary.len(), 1);
         assert_eq!((summary[0].host.as_str(), summary[0].port, summary[0].count), ("cdn.test", 443, 2));
         assert!(summary[0].first < summary[0].last);
@@ -876,16 +920,19 @@ mod tests {
         let second = passes(&mut state);
         assert!(state.set_pass_basis(F1.engine_generation, None, &clock));
         assert!(matches!(state.judge(0, F1, &pub_dest, false), HeldGateVerdict::NeedsApproval { .. }));
-        for (number, let_through, basis) in [(3, &first, vouched()), (4, &second, later)] {
-            let at = SavedAt::from_utc(clock.now_utc());
-            let record = EgressPassRecord::new([3; 16], number, at, &pub_dest, &basis.unwrap());
-            assert_eq!(
-                state.record_pass([3; 16], let_through, &pub_dest, false, clock.now_utc()),
-                Some((number, EgressLogRecord::Pass(record)))
-            );
-        }
+        state.logged(2, Some(200));
+        let at = SavedAt::from_utc(clock.now_utc());
+        let ought = [(3, &first, vouched()), (4, &second, later)].map(|(number, let_through, basis)| {
+            assert_eq!(logs(&mut state, let_through, false), Some(number));
+            EgressLogRecord::Pass(EgressPassRecord::new([3; 16], number, at.clone(), &pub_dest, &basis.unwrap()))
+        });
+        assert_eq!(state.unlogged(), Some((ought.to_vec(), Some(200))));
         state.clear_this_run();
-        assert_eq!(state.record_pass([3; 16], &first, &pub_dest, false, clock.now_utc()), None);
+        assert_eq!((logs(&mut state, &first, false), state.unlogged()), (None, None));
+        assert!(state.set_pass_basis(F1.engine_generation, vouched(), &clock));
+        let next = passes(&mut state);
+        assert!(logs(&mut state, &next, false).is_some());
+        assert_eq!(state.unlogged().unwrap().1, None, "it is another log by now");
     }
 
     /// A card asks about the connection that waits. Once the tier let it through (BR-05), a refusal would refuse nothing.

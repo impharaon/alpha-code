@@ -40,13 +40,13 @@ impl EgressDesk {
         let sites = self.read_sites();
         let log = self.documents.egress_passes();
         let state = lock(&self.state);
-        let is_unsaved = sites.is_err() || log.is_err() || state.is_unsaved || !state.unwritten.is_empty();
-        let unwritten = state.unwritten.iter().filter_map(EgressLogRecord::as_pass);
+        let unwritten = state.policy.unlogged().map(|(lines, _)| lines).unwrap_or_default();
+        let is_unsaved = sites.is_err() || log.is_err() || state.policy.has_unsaved_sites() || !unwritten.is_empty();
         let open = state.open_fences();
         EgressListing {
             sites: sites.map(|sites| sites.sites().to_vec()).unwrap_or_default(),
             this_run: state.policy.this_run_grants(&open),
-            passes: summarize_passes(log.iter().flatten().chain(unwritten)),
+            passes: summarize_passes(log.iter().flatten().chain(unwritten.iter().filter_map(EgressLogRecord::as_pass))),
             is_unsaved,
         }
     }

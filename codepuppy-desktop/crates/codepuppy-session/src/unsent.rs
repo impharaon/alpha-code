@@ -873,13 +873,10 @@ impl Snapshot {
         self.is_admitted(id) && !self.outgoing.get(id).is_some_and(|rec| self.may_be_out(rec))
     }
 
-    /// Whether no engine may have `rec` any more: it is on its way out, or that engine is gone, which may have it still or
-    /// not. One that was lost is, and so is one before that another message went to in this run.
+    /// Whether no engine may have `rec` any more: it is on its way out, or that engine was lost, which may have it still
+    /// or not.
     pub(crate) fn may_be_out(&self, rec: &OutgoingRecord) -> bool {
-        let went_to = |other: &OutgoingRecord| other.place.engine().filter(|_| !other.is_from_restart());
-        let last = self.outgoing.values().filter_map(went_to).max();
-        let is_gone = |engine| self.lost_engines.contains(&engine) || last.is_some_and(|last| engine < last);
-        rec.is_taken_out() || rec.place.engine().is_some_and(is_gone)
+        rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.lost_engines.contains(&engine))
     }
 
     /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as

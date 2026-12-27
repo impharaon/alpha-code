@@ -2243,3 +2243,104 @@ fn c_1_recovering_unfinished_run_without_account_consumes_zero_start_wait_budget
         Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: true })
     );
 }
+
+#[test]
+fn plan_1_waiting_time_belongs_to_waiting_run_identity_not_cadence() {
+    use crate::{ScheduleCadence, SchedulePollStep, StartFacts};
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_a", CatchUpPolicy::SkipMissed));
+    let zone = crate::LocalZone::default();
+    let mut cadence = ScheduleCadence::default();
+
+    // 1. `auto_a` becomes due at T0 and hits AwaitAccount (`for_start: true`), starting `auto_a`'s wait.
+    harness.clock.advance_millis(HOUR);
+    let unknown_account = StartFacts { account_known: false, ..StartFacts::default() };
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &unknown_account),
+        Some(SchedulePollStep::AwaitAccount { record_not_started: false })
+    );
+    cadence.end_turn();
+
+    // `auto_a` is disabled (`decide_schedule` returns `None`).
+    service.set_enabled(&automation("auto_a"), false, &harness.ctx()).unwrap();
+    assert_eq!(cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &unknown_account), None);
+
+    // 35s later (> 30s), a new task `auto_b` becomes due for the first time while balance is unknown:
+    // its first wait must NOT record NotStarted.
+    harness.clock.advance_millis(34_000);
+    let at_b = UtcTimestamp::from_epoch_millis(harness.clock.now_utc().epoch_millis() + 1_000);
+    service
+        .upsert_task(
+            AutomationTask {
+                id: automation("auto_b"),
+                name: String::from("Task B"),
+                prompt: String::from("run b"),
+                enabled: true,
+                schedule: ScheduleSpec::OnceAt { at: at_b },
+                catch_up: CatchUpPolicy::RunOnceOnWake,
+                anchor: at_b,
+                next_due: None,
+            },
+            &harness.ctx(),
+        )
+        .unwrap();
+    harness.clock.advance_millis(1_000);
+    let needs_balance = StartFacts {
+        account_known: true,
+        account: Some(acct_a),
+        balance_known: false,
+        models_known: true,
+        ..StartFacts::default()
+    };
+    let first_wait_b = cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &needs_balance);
+    cadence.end_turn();
+
+    // 2. Back-to-back switch without any `None` poll in between: `auto_b` is disabled and `auto_c` becomes due
+    // 35s later; `auto_c` still gets its own full 30s wait window before `record_not_started` turns true.
+    harness.clock.advance_millis(34_000);
+    service.set_enabled(&automation("auto_b"), false, &harness.ctx()).unwrap();
+    let at_c = UtcTimestamp::from_epoch_millis(harness.clock.now_utc().epoch_millis() + 1_000);
+    service
+        .upsert_task(
+            AutomationTask {
+                id: automation("auto_c"),
+                name: String::from("Task C"),
+                prompt: String::from("run c"),
+                enabled: true,
+                schedule: ScheduleSpec::OnceAt { at: at_c },
+                catch_up: CatchUpPolicy::RunOnceOnWake,
+                anchor: at_c,
+                next_due: None,
+            },
+            &harness.ctx(),
+        )
+        .unwrap();
+    harness.clock.advance_millis(1_000);
+    let first_wait_c = cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &needs_balance);
+    cadence.end_turn();
+
+    assert_eq!(
+        (first_wait_b, first_wait_c),
+        (
+            Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: true }),
+            Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: true }),
+        )
+    );
+
+    harness.clock.advance_millis(29_999);
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &needs_balance),
+        Some(SchedulePollStep::AwaitBalance { record_not_started: false, refresh_balance: false })
+    );
+    cadence.end_turn();
+    harness.clock.advance_millis(1);
+    assert_eq!(
+        cadence.begin_turn(&service, Some(&zone), &harness.clock, false, &needs_balance),
+        Some(SchedulePollStep::AwaitBalance { record_not_started: true, refresh_balance: true })
+    );
+    cadence.end_turn();
+}

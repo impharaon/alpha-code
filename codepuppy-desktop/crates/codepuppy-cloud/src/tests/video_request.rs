@@ -135,6 +135,28 @@ fn a_question_is_found_by_its_request_id_after_a_restart_and_answered_without_pa
     assert!(!asked.h.storage.text(CloudStateFile::PendingRuns).contains("hello"), "no answer is written down");
 }
 
+/// Nothing of it is left in the cloud: the call that paid for it hears so and pays no second time, and whoever asks
+/// anew is not held up by it.
+#[test]
+fn a_question_whose_job_the_cloud_does_not_know_is_over_for_its_call_and_may_be_asked_anew() {
+    let asked = Asked::new();
+    asked.h.transport.answer(accepted("job_1"));
+    let id = asked.start(&asked.started(), "a").unwrap();
+    let jobs = asked.started();
+    asked.h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
+    assert_eq!(asked.follow(&jobs, "a", &id), Err(DomainError::Refused(CloudFailure::NotFound)));
+    let gone = VideoState::Failed { code: String::from("not-found") };
+    for jobs in [&jobs, &asked.started()] {
+        assert_eq!(asked.follow(jobs, "a", &id), Ok(gone.clone()));
+        assert_eq!(asked.start(jobs, "a").unwrap().state, gone);
+    }
+    assert_eq!((asked.sent(), jobs.runs().len()), ([1, 1, 0], 1));
+
+    asked.h.transport.answer(accepted("job_2"));
+    assert_eq!(asked.start(&jobs, "b").unwrap().state, running("job_2", None));
+    assert_eq!((asked.sent(), jobs.runs().len()), ([2, 1, 0], 2));
+}
+
 #[test]
 fn a_job_is_not_asked_about_more_than_once_a_second() {
     let asked = Asked::new();

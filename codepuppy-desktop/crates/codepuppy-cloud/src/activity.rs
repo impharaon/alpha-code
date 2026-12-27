@@ -251,7 +251,7 @@ impl RunActivity {
     pub const fn needs_attention(&self) -> bool {
         matches!(self.phase, RunPhase::Answered)
             || !self.allows_next_task()
-            || matches!(self.delivery, Some(Delivery::LocalBlocked(_) | Delivery::Failed))
+            || matches!(self.delivery, Some(Delivery::LocalBlocked(_) | Delivery::Failed | Delivery::Gone))
     }
 
     /// Whether this run belongs to `account` and `kind` and still needs progress or retry on the form.
@@ -261,16 +261,18 @@ impl RunActivity {
             && self.order.as_ref().and_then(|o| o.kind.as_deref()).or(self.kind.as_deref()) == Some(kind)
     }
 
-    /// Whether this run is an undelivered standalone tool entry not claimed by an ability form.
+    /// Whether this run is an undelivered standalone tool entry not claimed by an ability form. A task the cloud does
+    /// not know any more is one as well: no form may be about it, and only the user takes it away.
     pub fn is_unclaimed_attention(&self, claimed: &std::collections::BTreeSet<RequestId>) -> bool {
-        !claimed.contains(&self.request_id) && self.tool != FirstPartyCloudTool::Dispatch && self.needs_attention()
+        let is_entry = self.tool != FirstPartyCloudTool::Dispatch || self.delivery == Some(Delivery::Gone);
+        !claimed.contains(&self.request_id) && is_entry && self.needs_attention()
     }
 
     /// Whether the user may put this entry aside (`LedgerExit::PutAsideByUser`), removing it from
     /// the cloud work list and ledger. Both the page and the action ask this one rule (I-46).
     pub const fn may_put_aside(&self) -> bool {
         matches!(self.phase, RunPhase::Answered | RunPhase::Unconfirmed | RunPhase::NotReceived)
-            || matches!(self.delivery, Some(Delivery::Failed | Delivery::LocalBlocked(_)))
+            || matches!(self.delivery, Some(Delivery::Failed | Delivery::Gone | Delivery::LocalBlocked(_)))
     }
 
     /// Whether an ability form bound to this run may begin a send (either starting a new task once

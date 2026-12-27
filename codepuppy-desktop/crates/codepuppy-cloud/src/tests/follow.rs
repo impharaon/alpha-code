@@ -124,7 +124,7 @@ fn of_the_files_and_of_the_images_one_is_fetched_at_a_time() {
 }
 
 #[test]
-fn a_look_stops_what_is_to_end_asks_about_the_rest_and_ends_what_the_cloud_does_not_know() {
+fn a_look_stops_what_is_to_end_and_asks_about_the_rest_except_what_the_cloud_does_not_know() {
     let h = Harness::new(1);
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     let ids = ["job_stop", "job_done", "job_gone", "job_silent"];
@@ -141,8 +141,10 @@ fn a_look_stops_what_is_to_end_asks_about_the_rest_and_ends_what_the_cloud_does_
         heard.ended.iter().map(|one| (&one.job, one.phase)).collect::<Vec<_>>(),
         [(&jobs[1], JobPhase::Completed)]
     );
-    let left: Vec<_> = service.runs().iter().filter_map(|run| run.job().cloned()).collect();
-    assert_eq!(left, [jobs[0].clone(), jobs[3].clone()], "one that gave no answer is asked again");
+    let left = |runs: Vec<PendingRun>| runs.iter().filter_map(|run| run.job().cloned()).collect::<Vec<_>>();
+    assert_eq!(left(service.runs()), [&jobs[0], &jobs[2], &jobs[3]].map(Clone::clone));
+    let asked = left(service.pollable(&account(1)));
+    assert_eq!(asked, [jobs[0].clone(), jobs[3].clone()], "one that gave no answer is asked again");
     assert_eq!((h.transport.sent_on(CloudRoute::JobCancel), h.transport.sent_on(CloudRoute::JobStatus)), (1, 3));
 }
 

@@ -580,7 +580,7 @@ fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
         // The cloud does not know it any more: there is nothing to stop.
         h.transport.answer(Err(MutationFailure::Definite { error: CloudFailure::NotFound }));
         service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
-        assert!(service.runs().is_empty() && service.unwanted(&account(1)).is_empty());
+        assert_eq!((service.runs().len(), service.unwanted(&account(1))), (1, Vec::new()));
     }
 }
 

@@ -661,6 +661,8 @@ pub enum Delivery {
     Saved,
     /// They are not to be had, or not to be saved.
     Failed,
+    /// The cloud does not know the job any more.
+    Gone,
 }
 
 /// What became of one attempt.
@@ -763,26 +765,6 @@ impl DueRun {
         })
     }
 
-    /// The same after its files could not be fetched.
-    fn again(run: &RunActivity) -> Option<Self> {
-        let RunPhase::Job(phase) = run.phase else { return None };
-        Some(Self {
-            request_id: run.request_id.clone(),
-            account: run.account.clone(),
-            job: run.job.clone()?,
-            order: run.order.clone()?,
-            phase,
-            kind: run.kind.clone(),
-            failure: run.failure.clone(),
-            answer: run.answer.clone(),
-            local_failure: None,
-            delivery_failed: false,
-            created_at: run.created_at,
-            ended_at: run.ended_at?,
-            files: Vec::new(),
-        })
-    }
-
     pub(crate) fn activity(&self, delivery: Delivery) -> RunActivity {
         let saved_files = self
             .files
@@ -872,8 +854,6 @@ impl CloudJobService {
             due.local_failure = None;
             due.delivery_failed = false;
         });
-        let failed = ledger.take_undelivered(job);
-        ledger.document.due.extend(failed.as_ref().and_then(DueRun::again));
         ledger.document.due.iter().any(|due| due.job == *job)
     }
 

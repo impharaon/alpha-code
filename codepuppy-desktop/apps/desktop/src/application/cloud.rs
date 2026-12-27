@@ -5644,6 +5644,51 @@ pub(super) mod tests {
         absorptions
     }
 
+    /// It was paid for, so it does not vanish: whoever dispatched it, its row says that nothing of it is left, and goes
+    /// when the user takes it away.
+    #[test]
+    fn a_task_the_cloud_does_not_know_any_more_is_shown_until_the_user_puts_it_aside() {
+        let cloud = Cloud::start(|line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            _ => (404, Vec::new()),
+        });
+        let store = Folder::new("gone-store");
+        let (connected, epoch) = connected_store(&cloud, folder_store(&store.0), clock());
+        let (host, _) = application("gone-1", (connected, epoch));
+        let engine = super::super::sidecar_answers::AskingEngine {
+            generation: EngineGeneration::new(1),
+            account_epoch: epoch,
+            fence: None,
+        };
+        for (frame, tool, input) in [
+            (1, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#),
+            (2, CloudCallTool::CloudStatus, r#"{"job_id":"job_clip"}"#),
+        ] {
+            let request = CloudCallRequest {
+                call: CloudCallContext {
+                    directory: store.0.to_str().unwrap().to_owned(),
+                    session_id: String::from("ses_gone"),
+                    agent: String::from("build"),
+                    call_id: format!("call_{frame}"),
+                    message_id: String::from("msg_1"),
+                },
+                tool,
+                input: JsonDocument::from_json_text(input).unwrap(),
+            };
+            let answers = host.sidecar_answers();
+            answers.answer_request(&engine, frame, &codepuppy_engine::SidecarInbound::CloudCall(request)).unwrap();
+        }
+        drop(host);
+
+        let (host, _) = application("gone-2", connected_store(&cloud, folder_store(&store.0), clock()));
+        let mut window = open_customization_window(&host);
+        assert_eq!(cloud.bodies(CLIP_JOB).len(), 1, "it is not asked about again");
+        assert!(window_has_text(&window, "云端已没有这个任务的结果"));
+        press_window(&mut window, "cloud-task/dismiss#0");
+        assert!(host.cloud_snapshot().unwrap().pending.is_empty());
+        assert!(!window_has_text(&window, "云端已没有这个任务的结果"));
+    }
+
     #[test]
     fn i46_paid_image_missing_folder_pauses_on_tries_shows_reason_survives_restart_and_recovers() {
         let can_download = Arc::new(AtomicBool::new(false));

@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 
+use crate::AccountNow;
 use crate::activity::{JobStatus, Stopping};
 use crate::delivery::DueRun;
-use crate::jobs::{CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun};
+use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome, PendingRun};
 use crate::tools::CloudRequestPlanner;
-use crate::{AccountNow, DomainError};
 
 /// How often the cloud is asked about one task: at first, and once the youngest of them is this old.
 pub(crate) const LOOK_SOON: u64 = 3_000_000_000;
@@ -118,8 +118,8 @@ pub struct Heard {
 }
 
 impl CloudJobService {
-    /// Asks how far `runs` are, and has those stopped that are to end. What the cloud does not know any more has
-    /// ended; what it did not answer is asked again with the next look. Nobody is asked for an account that left.
+    /// Asks how far `runs` are, and has those stopped that are to end. What the cloud does not know any more
+    /// is not asked about again; what it did not answer is asked again with the next look. Nobody is asked for an account that left.
     pub fn look(&self, runs: &[PendingRun], planner: &CloudRequestPlanner<'_>, ctx: &CloudContext<'_>) -> Heard {
         let (mut heard, mut said) = (Heard::default(), Vec::new());
         let AccountNow { epoch, id } = ctx.account.current();
@@ -137,13 +137,7 @@ impl CloudJobService {
                 }
                 continue;
             }
-            match self.query(job, planner, ctx) {
-                Ok(status) => said.push(status),
-                Err(DomainError::Refused(CloudFailure::NotFound)) => {
-                    self.lost(job, ctx).ok();
-                }
-                Err(_) => {}
-            }
+            said.extend(self.query(job, planner, ctx).ok());
         }
         heard.ended = said.into_iter().filter(|status| status.phase.is_terminal()).collect();
         heard

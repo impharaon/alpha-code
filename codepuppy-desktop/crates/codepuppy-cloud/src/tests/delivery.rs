@@ -8,7 +8,6 @@ use codepuppy_contracts::storage::StorageFailure;
 use serde_json::{Value, json};
 
 use super::{Harness, account, epoch, job};
-use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
     Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec,
@@ -19,6 +18,7 @@ use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
+use crate::{CloudContext, DomainError, Hearer};
 
 fn order() -> TaskOrder {
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
@@ -136,21 +136,52 @@ fn files_that_were_not_to_be_had_are_fetched_again_when_the_user_says_so() {
     assert_eq!((service.activity(&account(1)).len(), service.hurry(&job("job_2"))), (1, false));
 }
 
+/// It was paid for: whoever asks about it, or wants it stopped, its row says that nothing of it is left, also after a
+/// restart, until the user puts it aside. Nobody asks for it again by himself.
 #[test]
-fn a_task_the_cloud_does_not_know_any_more_is_over() {
-    let h = Harness::new(1);
-    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
-    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
-    let call = CloudToolCall {
-        order: Some(order()),
-        ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
-    };
-    asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
-    service.lost(&job("job_1"), &h.ctx()).unwrap();
-    assert!(service.pollable(&account(1)).is_empty() && service.due(&account(1), h.clock.monotonic()).is_empty());
-    let shown = &service.activity(&account(1))[0];
-    assert_eq!((shown.phase, shown.delivery), (RunPhase::Job(JobPhase::Failed), Some(Delivery::Failed)));
-    assert_eq!(service.lost(&job("job_1"), &h.ctx()), Err(DomainError::UnknownJob));
+fn a_task_the_cloud_does_not_know_any_more_stays_until_it_is_put_aside() {
+    type Asks = fn(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>);
+    let about = |tool| CloudToolCall { job: Some(job("job_1")), ..CloudToolCall::new(tool, Vec::new()) };
+    let by: [(&str, Asks); 4] = [
+        ("a look", |jobs, planner, ctx| drop(jobs.look(&jobs.runs(), planner, ctx))),
+        ("the account's runs", |jobs, planner, ctx| drop(jobs.follow_account_runs(&account(1), planner, ctx))),
+        ("a stop", |jobs, planner, ctx| drop(jobs.stop(&job("job_1"), planner, ctx))),
+        ("a tool", |jobs, planner, ctx| {
+            let about = CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new());
+            let about = CloudToolCall { job: Some(job("job_1")), ..about };
+            drop(jobs.call(&about, Hearer::Engine, planner, ctx));
+        }),
+    ];
+    for (who, asks_for_it) in by {
+        let h = Harness::new(1);
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+        h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
+        let call = CloudToolCall {
+            order: Some(order()),
+            ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+        };
+        asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
+        h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
+        asks(|planner| asks_for_it(&service, planner, &h.ctx()));
+
+        let again = CloudJobService::load(h.storage.as_ref()).unwrap();
+        for service in [&service, &again] {
+            let [shown] = service.activity(&account(1)).try_into().unwrap();
+            let standing = (shown.phase, shown.delivery, shown.is_stopping, shown.may_put_aside());
+            let gone = (RunPhase::Job(JobPhase::Failed), Some(Delivery::Gone), false, true);
+            assert_eq!((standing, shown.allows_next_task()), (gone, true), "{who}");
+            assert!(service.pollable(&account(1)).is_empty() && service.unwanted(&account(1)).is_empty(), "{who}");
+            assert!(service.due(&account(1), h.clock.monotonic()).is_empty(), "{who}");
+        }
+        // The cloud has it after all: whoever asked for it heard so.
+        h.transport.answer(Ok(CloudAnswer::Body(status("running", &Value::Null))));
+        asks(|planner| again.call(&about(FirstPartyCloudTool::Status), Hearer::Engine, planner, &h.ctx())).unwrap();
+        assert_eq!(again.pollable(&account(1)).len(), 1, "{who}");
+
+        let row = service.runs().remove(0).request_id;
+        assert_eq!(service.put_aside(&row, &account(1), h.storage.as_ref()), Ok(true), "{who}");
+        assert!(CloudJobService::load(h.storage.as_ref()).unwrap().activity(&account(1)).is_empty(), "{who}");
+    }
 }
 
 #[test]

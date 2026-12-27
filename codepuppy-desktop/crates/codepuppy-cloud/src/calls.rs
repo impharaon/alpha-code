@@ -194,9 +194,15 @@ impl CloudJobService {
             (FirstPartyCloudTool::Cancel, Some(job)) => (self.stop(job, planner, ctx)?, None),
             _ => self.dispatch_kept(call, is_file || hearer == Hearer::Engine, is_file, planner, ctx)?,
         };
-        if let (FirstPartyCloudTool::Status, DispatchOutcome::Answered { body, .. }) = (call.tool, &outcome) {
+        match (call.tool, &call.job, &outcome) {
             // The caller gets the answer as it is; a run it cannot update is left as it was.
-            self.record_status(body, ctx).ok();
+            (FirstPartyCloudTool::Status, _, DispatchOutcome::Answered { body, .. }) => {
+                self.record_status(body, ctx).ok();
+            }
+            (FirstPartyCloudTool::Status, Some(job), DispatchOutcome::Refused { failure, .. }) => {
+                self.refused_about(job, failure, ctx);
+            }
+            _ => {}
         }
         let owed = match &outcome {
             DispatchOutcome::Answered { request_id, .. } | DispatchOutcome::Accepted { request_id, .. }

@@ -232,7 +232,7 @@ impl VideoCloudRecovery {
         let runs: Vec<PendingRun> = jobs
             .runs()
             .into_iter()
-            .filter(|run| run.account == *account && run.tool == FirstPartyCloudTool::VideoUnderstand)
+            .filter(|run| run.account == *account && run.tool == FirstPartyCloudTool::VideoUnderstand && !run.is_lost())
             .filter(|run| run.video.as_ref() == Some(source) && asked.is_none_or(|asked| asked == run.body_digest))
             .collect();
         let accepted = runs.iter().find_map(|run| match &run.state {
@@ -266,7 +266,7 @@ impl VideoCloudRecovery {
     pub fn resumable(&self, jobs: &CloudJobService, account: &AccountId) -> Vec<ResumableVideoJob> {
         jobs.runs()
             .into_iter()
-            .filter(|run| run.account == *account && run.tool == FirstPartyCloudTool::VideoUnderstand)
+            .filter(|run| run.account == *account && run.tool == FirstPartyCloudTool::VideoUnderstand && !run.is_lost())
             .filter_map(|run| match (run.state, run.video) {
                 (PendingState::Accepted { job, .. }, Some(source)) => {
                     Some(ResumableVideoJob { request_id: run.request_id, job, source })

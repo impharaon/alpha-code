@@ -209,7 +209,8 @@ pub struct PendingRun {
     /// Latest local filesystem failure while saving a paid generated image, kept across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_failure: Option<LocalIoFailure>,
-    /// Terminal artifact failure on the last save attempt of a paid generated image.
+    /// What was paid for is not to be had: the file of a generated image at the last attempt, or anything of a job the
+    /// cloud does not know any more ([`Self::is_lost`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_failed: bool,
 }
@@ -223,6 +224,11 @@ impl PendingRun {
     /// Whether nobody wants its job any more. It runs, and costs, until the cloud says that it ended.
     pub fn is_unwanted(&self) -> bool {
         self.stop_wanted || (!self.asked_by.is_empty() && self.asked_by.iter().all(|ask| ask.gave_up))
+    }
+
+    /// Whether the cloud does not know its job any more. It is not asked about again, and the user puts it aside.
+    pub const fn is_lost(&self) -> bool {
+        self.delivery_failed && self.job().is_some()
     }
 
     fn needs_image_fetch(&self) -> bool {
@@ -448,18 +454,12 @@ impl Ledger {
         }
     }
 
-    /// Takes the run of `job` out, whose files were not to be had.
-    pub(crate) fn take_undelivered(&mut self, job: &CloudJobId) -> Option<RunActivity> {
-        let is_it = |run: &RunActivity| run.job.as_ref() == Some(job) && run.delivery == Some(Delivery::Failed);
-        self.recent.iter().position(is_it).and_then(|at| self.recent.remove(at))
-    }
-
     /// Whether `run` is to end, and the cloud has said neither that it did nor that it does not stop it.
     fn is_stopping(&self, run: &PendingRun) -> bool {
         run.job().is_some_and(|job| match self.phases.get(job) {
             Some(JobPhase::Cancelling) => true,
             Some(phase) if phase.is_terminal() => false,
-            _ => run.is_unwanted() && !self.kept_on.contains(job),
+            _ => run.is_unwanted() && !run.is_lost() && !self.kept_on.contains(job),
         })
     }
 
@@ -510,6 +510,10 @@ impl Ledger {
     }
 
     pub(crate) fn activity_of_run(&self, run: &PendingRun) -> RunActivity {
+        if run.is_lost() {
+            let phase = RunPhase::Job(JobPhase::Failed);
+            return RunActivity { delivery: Some(Delivery::Gone), ..RunActivity::of(run, phase) };
+        }
         let phase = match &run.state {
             PendingState::Accepted { job, .. } => {
                 self.phases.get(job).copied().map_or(RunPhase::Accepted, RunPhase::Job)
@@ -2226,13 +2230,13 @@ impl CloudJobService {
             .collect()
     }
 
-    /// Accepted runs of `account`, the only ones that may be polled.
+    /// Accepted runs of `account` the cloud still knows, the only ones that may be polled.
     pub fn pollable(&self, account: &AccountId) -> Vec<PendingRun> {
         self.ledger()
             .document
             .runs
             .iter()
-            .filter(|run| run.account == *account && matches!(run.state, PendingState::Accepted { .. }))
+            .filter(|run| run.account == *account && run.job().is_some() && !run.is_lost())
             .cloned()
             .collect()
     }
@@ -2316,7 +2320,13 @@ impl CloudJobService {
         }
         // Shown until the run leaves the ledger, so a finished job whose result cannot be read yet
         // still says that it finished.
-        self.ledger().phases.insert(status.job.clone(), status.phase);
+        {
+            let mut ledger = self.ledger();
+            ledger.phases.insert(status.job.clone(), status.phase);
+            // The cloud has it after all.
+            let of_job = ledger.document.runs.iter_mut().filter(|run| run.job() == Some(&status.job));
+            of_job.for_each(|run| run.delivery_failed = false);
+        }
         if !status.phase.is_terminal() {
             return Ok(status);
         }
@@ -2394,23 +2404,29 @@ impl CloudJobService {
             CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new()) };
         match self.dispatch(&call, planner, ctx)? {
             DispatchOutcome::Answered { body, .. } => self.record_status(&body, ctx),
-            DispatchOutcome::Refused { failure, .. } => Err(DomainError::Refused(failure)),
+            DispatchOutcome::Refused { failure, .. } => {
+                self.refused_about(job, &failure, ctx);
+                Err(DomainError::Refused(failure))
+            }
             DispatchOutcome::DiscardedStaleEpoch { .. } => Err(DomainError::StaleEpoch),
             _ => Err(DomainError::Unreachable),
         }
     }
 
-    /// The cloud does not know `job` any more: the run is over, and what it made is not to be had.
-    pub fn lost(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<(), DomainError> {
-        let known = self.runs().into_iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
-        self.settle(job, None, None, ctx)?;
-        let ended = RunActivity {
-            ended_at: Some(ctx.clock.now_utc()),
-            delivery: Some(Delivery::Failed),
-            ..RunActivity::of(&known, RunPhase::Job(JobPhase::Failed))
-        };
-        self.ledger().keep_recent(ended);
-        Ok(())
+    /// The cloud answered a question about `job` with `failure`. One it does not know any more was paid for, and
+    /// nothing of it is to be had: its run says so from now on, until the user puts it aside.
+    pub(crate) fn refused_about(&self, job: &CloudJobId, failure: &CloudFailure, ctx: &CloudContext<'_>) {
+        if *failure != CloudFailure::NotFound {
+            return;
+        }
+        {
+            let (now, mut ledger) = (ctx.account.current(), self.ledger());
+            let mut runs = ledger.document.runs.iter_mut();
+            let Some(run) = runs.find(|run| run.job() == Some(job) && now.is(&run.account)) else { return };
+            run.delivery_failed = true;
+            ledger.phases.remove(job);
+        }
+        self.persist_best_effort(ctx.storage);
     }
 
     /// Stops `job`, which is on record first ([`Self::want_stop`]), and takes in what the cloud says about it.
@@ -2452,13 +2468,11 @@ impl CloudJobService {
         }
     }
 
-    /// The cloud refused to stop `job`: one it does not know is over. Where it did not look at the job at all it is
+    /// The cloud refused to stop `job`: nothing is left of one it does not know. Where it did not look at the job at all it is
     /// told again.
     fn stop_refused(&self, job: &CloudJobId, failure: &CloudFailure, ctx: &CloudContext<'_>) {
         match failure {
-            CloudFailure::NotFound => {
-                self.lost(job, ctx).ok();
-            }
+            CloudFailure::NotFound => self.refused_about(job, failure, ctx),
             CloudFailure::Unauthorized | CloudFailure::RateLimited => {}
             _ => {
                 self.ledger().kept_on.insert(job.clone());

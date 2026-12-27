@@ -22,11 +22,9 @@ fn frame(generation: u64, frame: u64) -> EngineCall {
 #[test]
 fn a_stop_reaches_the_call_it_names_and_no_equal_one() {
     let calls = CallsUnderWay::default();
-    let signals: Vec<CancelSignal> = (0..4).map(|_| CancelSignal::new()).collect();
     let names = [frame(1, 7), frame(1, 8), frame(2, 7), EngineCall { frame: None, ..frame(1, 0) }];
-    let _running: Vec<_> =
-        names.iter().zip(&signals).map(|(name, signal)| calls.begin(*name, epoch(1), signal.clone())).collect();
-    let stopped = || signals.iter().map(CancelSignal::is_cancelled).collect::<Vec<_>>();
+    let running: Vec<_> = names.iter().map(|name| calls.accept(*name, epoch(1))).collect();
+    let stopped = || running.iter().map(|one| one.signal().is_cancelled()).collect::<Vec<_>>();
     calls.stop(frame(1, 7));
     assert_eq!(stopped(), [true, false, false, false]);
     calls.stop(names[3]);
@@ -36,51 +34,65 @@ fn a_stop_reaches_the_call_it_names_and_no_equal_one() {
 }
 
 #[test]
-fn a_stop_before_its_call_counts_and_one_after_it_waits_for_nobody() {
+fn a_stop_after_its_call_is_kept_for_no_other() {
     let calls = CallsUnderWay::default();
-    let begun = |name| {
-        let signal = CancelSignal::new();
-        let under_way = calls.begin(name, epoch(1), signal.clone());
-        (under_way, signal.is_cancelled())
-    };
+    drop(calls.accept(frame(1, 7), epoch(1)));
     calls.stop(frame(1, 7));
-    let (early, was_stopped) = begun(frame(1, 7));
-    assert!(was_stopped, "the engine gave it up before its worker began");
-    drop(early);
-    // It has ended: what comes now is late, and must not be kept for a call under the same frame.
-    calls.stop(frame(1, 7));
-    assert!(!begun(frame(1, 7)).1);
-    // A frame of an engine that is gone is not one of the next engine.
-    calls.stop(frame(1, 9));
-    calls.engine_ended(EngineGeneration::new(1));
-    assert!(!begun(frame(1, 9)).1 && !begun(frame(2, 9)).1);
-    calls.stop(frame(2, 10));
-    calls.stop_all();
-    assert!(!begun(frame(2, 10)).1, "what was asked for is gone with everything else");
+    assert!(!calls.accept(frame(1, 7), epoch(1)).signal().is_cancelled());
 }
 
+/// The engine asked, took it back and ended, and only then the thread that answers it comes to run: it sends nothing,
+/// and there is nothing on record of it.
 #[test]
-fn nothing_is_kept_of_an_engine_that_is_gone() {
+fn what_was_taken_back_before_anybody_began_to_answer_it_is_never_sent() {
+    for (is_taken_back, has_ended) in [(true, false), (false, true), (true, true)] {
+        let what = format!("taken back: {is_taken_back}, the engine ended: {has_ended}");
+        let h = Harness::new(1);
+        let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+        let planner = CloudRequestPlanner::new(&limits, &consents);
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+        let calls = CallsUnderWay::default();
+        let accepted = calls.accept(frame(1, 7), epoch(1));
+        if is_taken_back {
+            calls.stop(frame(1, 7));
+        }
+        if has_ended {
+            calls.engine_ended(EngineGeneration::new(1));
+        }
+        let line = Stoppable(&h, accepted.signal(), None);
+        let ctx = CloudContext { transport: &line, ..h.ctx() };
+        for tool in [FirstPartyCloudTool::Vision, FirstPartyCloudTool::Dispatch] {
+            let CallAnswer { outcome, owed, .. } =
+                service.call(&asked(tool), accepted.hearer(), &planner, &ctx).unwrap();
+            assert_eq!((outcome, owed), (DispatchOutcome::CancelledBeforeSend, None), "{what}");
+        }
+        assert_eq!((h.transport.send_count(), service.runs()), (0, Vec::new()), "{what}");
+    }
+}
+
+/// What an engine asked for last may be read after it was let go. That ends nothing twice and is no call of anybody.
+#[test]
+fn a_call_of_an_engine_that_is_gone_is_stopped_as_it_comes_and_leaves_nothing() {
     let calls = CallsUnderWay::default();
-    let outlives_it = calls.begin(frame(1, 7), epoch(1), CancelSignal::new());
-    drop(calls.begin(frame(1, 8), epoch(1), CancelSignal::new()));
-    calls.stop(frame(1, 9));
+    let outlives_it = calls.accept(frame(1, 7), epoch(1));
     calls.engine_ended(EngineGeneration::new(1));
-    drop(outlives_it);
-    assert_eq!(format!("{calls:?}"), format!("{:?}", CallsUnderWay::default()));
+    let gone = format!("{calls:?}");
+    let late = calls.accept(frame(1, 8), epoch(1));
+    assert!(late.signal().is_cancelled());
+    assert!(!calls.accept(frame(2, 8), epoch(1)).signal().is_cancelled(), "the next engine is another");
+    drop((outlives_it, late));
+    assert_eq!(format!("{calls:?}"), gone, "of its calls nothing is kept");
 }
 
 #[test]
 fn a_sign_in_ends_the_waits_of_the_one_before() {
     let calls = CallsUnderWay::default();
-    let (before, now, all) = (CancelSignal::new(), CancelSignal::new(), CancelSignal::new());
-    let _before = calls.begin(frame(1, 1), epoch(1), before.clone());
-    let _now = calls.begin(frame(1, 2), epoch(2), now.clone());
+    let (before, now) = (calls.accept(frame(1, 1), epoch(1)), calls.accept(frame(1, 2), epoch(2)));
     calls.account_is(epoch(2));
-    assert!(before.is_cancelled() && !now.is_cancelled());
-    let _all = calls.begin(frame(3, 1), epoch(2), all.clone());
+    assert!(before.signal().is_cancelled() && !now.signal().is_cancelled());
+    let all = calls.accept(frame(3, 1), epoch(2));
     calls.stop_all();
-    assert!(now.is_cancelled() && all.is_cancelled());
+    assert!(now.signal().is_cancelled() && all.signal().is_cancelled());
 }
 
 #[test]

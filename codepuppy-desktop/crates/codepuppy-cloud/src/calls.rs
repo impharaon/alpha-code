@@ -1,7 +1,7 @@
 //! The calls of cloud tools: which of them a stop reaches, whose call it is, and when a paid answer counts as
 //! with the user.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, EngineGeneration, RequestId};
@@ -12,9 +12,6 @@ use crate::artifact::SavedImage;
 use crate::jobs::{CloudContext, CloudJobService, DeliveryClaim, DispatchOutcome};
 use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool};
 use crate::{CancelSignal, DomainError};
-
-/// How many finished calls of one engine are remembered. A stop that comes later than that is kept for nobody.
-const REMEMBERED: usize = 256;
 
 /// One call as the engine of `generation` names it. An equal call under another frame is another call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,10 +28,8 @@ pub struct CallsUnderWay(Arc<Mutex<Board>>);
 #[derive(Debug, Default)]
 struct Board {
     running: Vec<Running>,
-    /// Stops that came before the call they name began.
-    early: BTreeSet<EngineCall>,
-    /// The frames that are over, by engine: a stop of one of them is late, not early.
-    over: BTreeMap<EngineGeneration, BTreeSet<u64>>,
+    /// The engines that are gone. An engine is used once, so none of them asks again.
+    gone: BTreeSet<EngineGeneration>,
 }
 
 #[derive(Debug)]
@@ -44,55 +39,39 @@ struct Running {
     signal: CancelSignal,
 }
 
-impl Board {
-    fn is_over(&mut self, call: EngineCall) {
-        let Some(frame) = call.frame else { return };
-        let over = self.over.entry(call.generation).or_default();
-        over.insert(frame);
-        while over.len() > REMEMBERED {
-            over.pop_first();
-        }
-    }
-}
-
 impl CallsUnderWay {
     fn board(&self) -> MutexGuard<'_, Board> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `call` begins for the account of `epoch` and stops waiting as soon as `signal` says so. One whose stop came
-    /// first is stopped as it begins. It is under way until what this returns is dropped.
+    /// `call` was asked for by an engine of the account of `epoch`. It is under way from here on, whoever answers it and
+    /// whenever that begins, until what this returns is dropped. One of an engine that is gone is stopped already.
+    ///
+    /// Has to be told in the order in which the engine speaks: it cannot take back a call nobody has heard of.
     #[must_use]
-    pub fn begin(&self, call: EngineCall, epoch: AccountEpoch, signal: CancelSignal) -> CallUnderWay {
+    pub fn accept(&self, call: EngineCall, epoch: AccountEpoch) -> CallUnderWay {
+        let signal = CancelSignal::new();
         let mut board = self.board();
-        if board.early.remove(&call) {
+        if board.gone.contains(&call.generation) {
             signal.cancel();
+        } else {
+            board.running.push(Running { call, epoch, signal: signal.clone() });
         }
-        board.running.push(Running { call, epoch, signal: signal.clone() });
         drop(board);
-        CallUnderWay { calls: self.clone(), call, signal }
+        CallUnderWay { calls: self.clone(), call, epoch, signal }
     }
 
-    /// The engine wants `call` to stop: that one, and none that only equals it. Before it began that is kept for it;
-    /// after it ended there is nothing to stop.
+    /// The engine wants `call` to stop: that one, and none that only equals it. One that has ended waits for nobody.
     pub fn stop(&self, call: EngineCall) {
-        let Some(frame) = call.frame else { return };
-        let mut board = self.board();
-        let mut is_known = board.over.get(&call.generation).is_some_and(|over| over.contains(&frame));
-        for one in board.running.iter().filter(|one| one.call == call) {
-            one.signal.cancel();
-            is_known = true;
-        }
-        if !is_known {
-            board.early.insert(call);
+        if call.frame.is_some() {
+            self.board().running.iter().filter(|one| one.call == call).for_each(|one| one.signal.cancel());
         }
     }
 
-    /// The engine of `generation` is gone or let go: nobody waits for its calls any more, and it names no other.
+    /// The engine of `generation` is gone or let go: nobody waits for its calls any more, and it makes no other.
     pub fn engine_ended(&self, generation: EngineGeneration) {
         let mut board = self.board();
-        board.early.retain(|call| call.generation != generation);
-        board.over.remove(&generation);
+        board.gone.insert(generation);
         board.running.extract_if(.., |one| one.call.generation == generation).for_each(|one| one.signal.cancel());
     }
 
@@ -102,31 +81,41 @@ impl CallsUnderWay {
         board.running.iter().filter(|one| one.epoch != epoch).for_each(|one| one.signal.cancel());
     }
 
-    /// Everything the calls were about is gone: all of them stop, and no stop is kept.
+    /// Everything the calls were about is gone: all of them stop.
     pub fn stop_all(&self) {
-        let mut board = self.board();
-        board.running.iter().for_each(|one| one.signal.cancel());
-        (board.early, board.over) = (BTreeSet::new(), BTreeMap::new());
+        self.board().running.iter().for_each(|one| one.signal.cancel());
     }
 }
 
-/// One call that is under way ([`CallsUnderWay::begin`]).
+/// One call that is under way ([`CallsUnderWay::accept`]).
 #[derive(Debug)]
 pub struct CallUnderWay {
     calls: CallsUnderWay,
     call: EngineCall,
+    epoch: AccountEpoch,
     signal: CancelSignal,
+}
+
+impl CallUnderWay {
+    /// The sign-in of the engine that makes it.
+    pub const fn epoch(&self) -> AccountEpoch {
+        self.epoch
+    }
+
+    /// Says when nobody waits for it any more.
+    pub fn signal(&self) -> CancelSignal {
+        self.signal.clone()
+    }
+
+    /// Who hears its answer: a call under a frame is answered through the pipe of its engine.
+    pub const fn hearer(&self) -> Hearer {
+        if self.call.frame.is_some() { Hearer::Engine } else { Hearer::Caller }
+    }
 }
 
 impl Drop for CallUnderWay {
     fn drop(&mut self) {
-        let mut board = self.calls.board();
-        let at = board.running.iter().position(|one| one.signal.same_as(&self.signal));
-        // One whose engine went before it is on nobody's board any more.
-        if let Some(at) = at {
-            board.running.swap_remove(at);
-            board.is_over(self.call);
-        }
+        self.calls.board().running.retain(|one| !one.signal.same_as(&self.signal));
     }
 }
 

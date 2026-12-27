@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
+use codepuppy_cloud::CallUnderWay;
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
 };
@@ -807,11 +808,24 @@ struct Question {
     credentials: Arc<CredentialSources>,
     asked_at: Instant,
     message: SidecarInbound,
+    /// The cloud call it is, from the moment it was read.
+    call: Option<CallUnderWay>,
     reply: SidecarReply,
 }
 
 impl Question {
     fn answer(self) {
+        if let (SidecarInbound::CloudCall(asked), Some((answers, admitted)), Some(under_way)) =
+            (&self.message, &self.answers, &self.call)
+        {
+            let (reply, paid) = answers.answer_cloud_call(admitted, under_way, asked);
+            let Some(paid) = paid else { return self.send(Some(reply)) };
+            // What was paid for stays on record until the engine has it, and also where that wants it no more.
+            if let (Ok(written), false) = (self.reply.hand_over(&reply), under_way.signal().is_cancelled()) {
+                answers.note_cloud_handed_over(admitted, &paid, written);
+            }
+            return;
+        }
         let known = match (&self.message, &self.answers, &self.engine) {
             (SidecarInbound::Credentials, _, Some(engine)) => {
                 return engine.tell_credentials(&self.credentials, self.reply);
@@ -864,32 +878,19 @@ impl Question {
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
             (asked, Some((answers, admitted)), Some(engine)) => {
-                let (known, handover) =
-                    answers.answer_admitted_pipe(admitted, &engine.asking(), self.reply.request(), asked);
-                return self.send_cloud(known, handover);
+                answers.answer_admitted(admitted, &engine.asking(), asked)
             }
             _ => None,
         };
         self.send(known);
     }
 
-    /// Tells the engine what is known, or that nobody can answer.
+    /// Tells the engine what is known, or that nobody can answer. One that ended meanwhile needs no answer.
     fn send(self, known: Option<HostReply>) {
-        self.send_cloud(known, None);
-    }
-
-    /// [`Self::send`] of an answer that may be paid for: `handover` is the request whose answer it is. That one stays on
-    /// record until the engine has it, and also when the engine ended meanwhile.
-    fn send_cloud(self, known: Option<HostReply>, handover: Option<codepuppy_contracts::entities::RequestId>) {
-        let Some(answer) = known.or_else(|| not_served(&self.message)) else { return };
-        let Some(engine) = self.engine.filter(|engine| !engine.is_gone()) else { return };
-        match (self.answers, handover) {
-            (Some((answers, admitted)), Some(paid)) => {
-                if let (Ok(written), false) = (self.reply.hand_over(&answer), engine.is_gone()) {
-                    answers.note_cloud_handed_over(&admitted, &paid, written);
-                }
-            }
-            _ => drop(self.reply.send(&answer)),
+        if let Some(answer) = known.or_else(|| not_served(&self.message))
+            && self.engine.is_some_and(|engine| !engine.is_gone())
+        {
+            self.reply.send(&answer).ok();
         }
     }
 }
@@ -1195,7 +1196,14 @@ impl SidecarHost for EngineDesk {
             engine.launches.awaits_container(identity);
             answers = None;
         }
-        let question = Question { answers, engine, credentials, asked_at, message, reply };
+        let call = match (&message, &answers, &engine) {
+            // Here, so that nothing that takes it back is read before it.
+            (SidecarInbound::CloudCall(_), Some((answers, _)), Some(engine)) => {
+                Some(answers.accept_cloud_call(generation, reply.request(), engine.account_epoch))
+            }
+            _ => None,
+        };
+        let question = Question { answers, engine, credentials, asked_at, message, call, reply };
         if let Err(question) = aside(question, Question::answer) {
             question.send(None);
         }

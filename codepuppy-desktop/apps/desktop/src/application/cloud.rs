@@ -14,10 +14,10 @@ use codepuppy_cloud::video_archive::{
     ArchiveAttachment, ArchiveMessage, ArchiveMime, ArchivePass, ArchiveQueue, MAX_CLIP_BYTES, QueuedTurn,
 };
 use codepuppy_cloud::{
-    AccountNow, AdmissionCache, AfterNews, ArtifactRef, CallAnswer, CallCertainty, CallsUnderWay, CancelSignal,
-    ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure,
-    CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest,
-    DispatchOutcome, DomainError as CloudError, EngineCall, FirstPartyCloudTool, GeneratedImage, Hearer,
+    AccountNow, AdmissionCache, AfterNews, ArtifactRef, CallAnswer, CallCertainty, CallUnderWay, CallsUnderWay,
+    CancelSignal, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext,
+    CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
+    DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, Hearer,
     ImageSaveFailure, JobNews, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, RenewTarget,
     SendObservation, TaskFollower, TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent,
     VideoAction, VideoAnswer, VideoFailure, VideoStanding, VideoTranscript, caller_of,
@@ -29,6 +29,8 @@ use codepuppy_engine::sidecar_wire::{
     CloudCallTool, CloudFailureNext, CloudToolFailure, JsonDocument,
 };
 
+#[cfg(test)]
+use codepuppy_cloud::EngineCall;
 #[cfg(test)]
 use codepuppy_cloud::VideoState;
 use codepuppy_platform::ContainmentError;
@@ -655,10 +657,15 @@ impl CloudHost {
         self.call_for(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch, request)
     }
 
-    /// Runs the cloud tool `by` asks for, of an engine of the account `epoch`.
-    pub(super) fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
+    #[cfg(test)]
+    fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
+        self.answer_call(&self.calls.accept(by, epoch), request)
+    }
+
+    /// Runs the cloud tool that the call which is `under_way` asks for.
+    pub(super) fn answer_call(&self, under_way: &CallUnderWay, request: &CloudCallRequest) -> EngineCloudCall {
         let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
-        self.call_tool(by, epoch, first_party(request.tool), &request.call.directory, &input, caller)
+        self.call_tool(under_way, first_party(request.tool), &request.call.directory, &input, caller)
     }
 
     /// Confirms that a paid synchronous answer reached a live engine frame, removing it from `PendingRuns`.
@@ -671,13 +678,13 @@ impl CloudHost {
     /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
     fn call_tool(
         &self,
-        by: EngineCall,
-        epoch: AccountEpoch,
+        under_way: &CallUnderWay,
         tool: FirstPartyCloudTool,
         directory: &str,
         input: &str,
         caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
+        let epoch = under_way.epoch();
         let refused = |reply| EngineCloudCall { reply, news: None, credentials_moved: false, handover: None };
         if self.access(epoch).state == CloudAccessState::LoggedOut || self.is_unread() {
             return refused(signed_out());
@@ -694,7 +701,7 @@ impl CloudHost {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
         };
-        let _under_way = self.calls.begin(by, epoch, desk.line.cancel.clone());
+        desk.line.cancel = under_way.signal();
         if let Some(asked) = &call.clip {
             let (clip, duration_ms) = match read_clip(directory, &asked.path) {
                 Ok(clip) => clip,
@@ -717,8 +724,7 @@ impl CloudHost {
         {
             call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None });
         }
-        let hearer = if by.frame.is_some() { Hearer::Engine } else { Hearer::Caller };
-        let called = desk.run(|jobs, planner, ctx| jobs.call(&call, hearer, planner, ctx));
+        let called = desk.run(|jobs, planner, ctx| jobs.call(&call, under_way.hearer(), planner, ctx));
         let looked_up = desk.line.looks_up_requests();
         let mut saved = None;
         let (news, reply, owed) = match (place, called) {
@@ -2538,8 +2544,7 @@ pub(super) mod tests {
         let ask = |question: &str| {
             let input = serde_json::json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": question });
             host.call_tool(
-                EngineCall { generation: EngineGeneration::new(0), frame: None },
-                epoch,
+                &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
                 &input.to_string(),
@@ -2561,8 +2566,7 @@ pub(super) mod tests {
         assert!(sent[0].contains("what is said?") && sent[0].contains(&*String::from_utf8_lossy(CLIP)));
 
         host.call_tool(
-            EngineCall { generation: EngineGeneration::new(0), frame: None },
-            epoch,
+            &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
             FirstPartyCloudTool::Status,
             directory,
             r#"{"job_id":"job_clip"}"#,
@@ -2594,8 +2598,7 @@ pub(super) mod tests {
             let input = serde_json::json!({ "source": { "kind": "path", "path": path }, "question": "q" });
             let directory = project.0.to_str().unwrap();
             let called = host.call_tool(
-                EngineCall { generation: EngineGeneration::new(0), frame: None },
-                epoch,
+                &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
                 &input.to_string(),
@@ -4035,6 +4038,34 @@ pub(super) mod tests {
             assert_eq!(reply.certainty, Some(CloudCallCertainty::OutcomeUnknown));
             assert_ne!(reply.certainty, Some(CloudCallCertainty::NotRun));
             assert_eq!(host.cloud_snapshot().unwrap().pending.len(), 1, "already-sent call stays in ledger");
+        }
+    }
+
+    /// The frame was read, then the engine took it back and ended, and only then the thread that answers it came to run.
+    #[test]
+    fn a_call_taken_back_before_anybody_began_to_answer_it_is_never_sent() {
+        for (is_taken_back, is_let_go) in [(true, false), (false, true), (true, true)] {
+            let cloud = Cloud::start(|_| (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()));
+            let (cloud_host, epoch) = connected(&cloud);
+            let (host, _engine) = application("taken-back", (cloud_host, epoch));
+            let (answers, project) = (host.sidecar_answers(), Folder::new("taken-back"));
+            let id = || String::from("id");
+            let directory = project.0.to_str().unwrap().to_owned();
+            let call = CloudCallContext { directory, session_id: id(), agent: id(), call_id: id(), message_id: id() };
+            let input = JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap();
+            let request = CloudCallRequest { call, tool: CloudCallTool::CloudDispatch, input };
+            let (admitted, under_way) = (answers.admit().unwrap(), answers.accept_cloud_call(GENERATION, 77, epoch));
+            if is_taken_back {
+                answers.cancel_cloud_call(GENERATION, 77);
+            }
+            if is_let_go {
+                answers.engine_let_go(GENERATION);
+            }
+            let (_, paid) = std::thread::scope(|scope| {
+                scope.spawn(|| answers.answer_cloud_call(&admitted, &under_way, &request)).join().unwrap()
+            });
+            assert_eq!((cloud.bodies(DISPATCH).len(), paid), (0, None));
+            assert_eq!(host.cloud_snapshot().unwrap().pending, [], "nothing is on record of what was never sent");
         }
     }
 

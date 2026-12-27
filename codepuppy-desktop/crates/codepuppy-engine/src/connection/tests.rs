@@ -246,6 +246,36 @@ fn a_session_is_read_with_everybody_it_works_for() {
     );
 }
 
+/// The session says whether the chat was taken back. While it says nothing the messages are good all the same, and that it
+/// was not taken back is not what they say.
+#[test]
+fn a_history_tells_that_a_chat_was_not_taken_back_from_not_knowing() {
+    use codepuppy_session::timeline::HistoryCheckpoint::{Before, End};
+
+    let staged = json!({ "id": "ses_1", "revert": { "messageID": "msg_1", "files": [] } });
+    let seen = [Some(json!({ "id": "ses_1" })), Some(staged), None].map(|info| {
+        let server = LoopbackServer::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or_default();
+            match (path, &info) {
+                ("/api/session/active", _) => Reply::Json(200, json!({ "data": {} })),
+                ("/api/session/ses_1/inbox", _) => Reply::Json(200, json!({ "data": [] })),
+                ("/api/session/ses_1/message", _) => {
+                    let said = json!({ "id": "msg_1", "type": "user", "text": "hi" });
+                    Reply::Json(200, json!({ "data": [said], "cursor": {} }))
+                }
+                ("/api/session/ses_1", Some(info)) => Reply::Json(200, json!({ "data": info })),
+                _ => error(503, "ServiceUnavailableError"),
+            }
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        (snapshot.messages.len(), snapshot.checkpoint)
+    });
+    let before = Before(codepuppy_contracts::entities::MessageId::new("msg_1").unwrap());
+    assert_eq!(seen, [(1, Some(End)), (1, Some(before)), (1, None)]);
+}
+
 /// EP-08: the messages are those the engine writes (`packages/schema/src/session-message.ts`): a user
 /// message names no agent, a switch and an answer do.
 #[test]

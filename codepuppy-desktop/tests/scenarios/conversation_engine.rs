@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_automation::RunPhase;
-use codepuppy_contracts::entities::{EnginePurpose, InstallScope, SessionId};
+use codepuppy_contracts::entities::{
+    AccountId, ApprovalScope, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId, SessionId,
+};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
@@ -41,17 +43,22 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::encoding::decode_base64;
+use codepuppy_permissions::directory_fence::folder_rule;
+use codepuppy_permissions::partitions::partition_of;
+use codepuppy_permissions::rules::SavedAt;
+use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::{I18nCatalog, Locale, Message};
+use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
 use entrypoints::*;
 use feature_conversation::{
     COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF, EXPORT_MARKDOWN, EXPORTED, HELD,
     INFO_BUTTON, INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
+use feature_settings::allowed::ALLOWED;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
@@ -367,6 +374,84 @@ fn a_message_that_waited_runs_in_the_tier_that_was_sent_in_last() {
     run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
     run.wait("the chat of before", |rt| rows(rt).last().is_some_and(|last| last == "sixth"));
     assert_eq!(tier(&run.rt), Some(PermissionTier::Auto));
+    run.quits();
+}
+
+/// `revoke`: a message waits in an engine whose fence still has a folder open that the user takes back. It leaves that
+/// engine and is the next one's: that has it once, runs it once, in the tier it was sent in and not the one that is chosen
+/// since, and asks for the folder again.
+#[test]
+fn a_message_that_waited_is_taken_once_by_the_engine_after_its_folder_was_taken_back() {
+    let machine = machine("chat-folder-back");
+    let next_door = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("next-door-{}", std::process::id()));
+    std::fs::create_dir_all(&next_door).unwrap();
+    let next_door = next_door.canonicalize().unwrap();
+    let writes = |call: &str, file: &str| {
+        machine.gateway.calls_next(call, "write", &json!({ "path": next_door.join(file), "content": "kept" }));
+    };
+    let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+    // As it was allowed for good for this account.
+    let of = partition_of(&ApprovalScope::User, AccountId::new("acct_a").ok().as_ref()).unwrap();
+    let folder = CanonicalDirectory::new(next_door.to_str().unwrap()).unwrap();
+    let allowed = folder_rule(&folder, SavedAt::parse("2026-12-24").unwrap());
+    machine.world.root.compose().policy.save_rules(&[of], &[allowed]).unwrap();
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Auto);
+    writes("call_open", "first.txt");
+    machine.gateway.says_next("it is open");
+    run.send("write next door", SEND);
+    run.ends_with("it is open");
+    assert!(next_door.join("first.txt").exists());
+
+    let held = run.is_answered("the plan", "first");
+    run.queues("write there again", &[]);
+    let session = run.session();
+    let waits: Vec<InboxItemId> = {
+        let snapshot = run.host.session_snapshot();
+        snapshot.timeline(&session).unwrap().dock().queue().iter().map(|queued| queued.id.clone()).collect()
+    };
+    let [item] = waits.as_slice() else { panic!("one waits: {waits:?}") };
+    let message = MessageId::new(item.as_str()).unwrap();
+    choose_tier(&mut run.rt, PermissionTier::ReadOnly);
+    let old = run.engine.process(EnginePurpose::Interactive).unwrap();
+    let before = old.pid();
+
+    go(&mut run.rt, Surface::Settings);
+    press(&mut run.rt, "settings/tab-tools");
+    let rule = list_item_key(ALLOWED, 0);
+    run.wait("the folder on the page", |rt| node(rt, &rule).is_some());
+    // Not with `press`, which has every message go out first: this one waits for the end of the turn.
+    press_only(&mut run.rt, &rule);
+    run.wait("the folder to go", |rt| node(rt, &rule).is_none());
+    let has_left = |_: &Runtime<WindowShell>| {
+        let kept = old.connection().unwrap().fetch_history_snapshot(&session).unwrap();
+        kept.inbox.is_empty() && kept.messages.iter().all(|said| said.id != message)
+    };
+    run.wait("the message to leave the old engine", has_left);
+    writes("call_again", "second.txt");
+    machine.gateway.says_next("it is there too");
+    held.end();
+    press_only(&mut run.rt, Surface::Conversation.tab_key());
+    run.wait("the card for the folder", asks);
+    assert!(!next_door.join("second.txt").exists());
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("it is there too");
+
+    let process = run.engine.process(EnginePurpose::Interactive).unwrap();
+    assert_ne!(process.pid(), before, "another engine ran it");
+    let history = process.connection().unwrap().fetch_history_snapshot(&session).unwrap();
+    let times = history.messages.iter().filter(|said| said.id == message).count();
+    let worked_in = |last: LastAgent| (last.message_id, PermissionTier::from_agent_name(last.agent.as_deref()));
+    let last = history.last_agent.map(worked_in);
+    assert_eq!((times, history.inbox.len(), last), (1, 0, Some((message.clone(), PermissionTier::Auto))));
+    let snapshot = run.host.session_snapshot();
+    let shown = snapshot.timeline(&session).unwrap().messages().iter().filter(|said| said.id == message).count();
+    assert_eq!((shown, snapshot.outgoing.contains_key(&message)), (1, false));
+    // Two for each that writes, and the plan.
+    assert_eq!(told(&machine).len(), 5, "{:?}", told(&machine));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::ReadOnly), "what is chosen counts for what comes next");
+    std::fs::remove_dir_all(&next_door).unwrap();
     run.quits();
 }
 
@@ -1732,7 +1817,6 @@ fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use codepuppy_contracts::entities::MessageId;
     use codepuppy_contracts::permissions::ASK_AGENT;
     use codepuppy_contracts::ports::TimestampedIdMint;
     use codepuppy_contracts::primitives::AmbiguousCause;

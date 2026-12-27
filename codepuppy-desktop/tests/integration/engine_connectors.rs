@@ -1181,6 +1181,7 @@ fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_
         item: InboxItemId::new("msg_0").unwrap(),
         tier: Some(PermissionTier::Auto),
         is_chosen: false,
+        is_kept: false,
     };
     let compact = EngineControl::Compact { session, directory, tier: None };
     let goes_on = |control: &EngineControl| {

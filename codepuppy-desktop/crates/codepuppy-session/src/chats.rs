@@ -207,6 +207,7 @@ impl Snapshot {
         self.gone.insert(session.clone());
         self.helpers.remove(session);
         self.commands.retain(|_, of| &of.chat != session);
+        self.tiers_asked.retain(|asked| &asked.session != session);
         if self.chats.remove(session).is_some() {
             self.projects.arrange(&self.chats);
         }

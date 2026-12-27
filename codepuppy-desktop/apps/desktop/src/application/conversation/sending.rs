@@ -11,8 +11,7 @@ use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, Send
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use codepuppy_models::{ChatChoice, MessageModel, SessionBinding};
 use codepuppy_session::outgoing::{
-    OutgoingPlace, OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call,
-    submission_words,
+    OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
     EnginePresence, Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
@@ -66,10 +65,8 @@ impl Own<'_, ConversationScope> {
             ef.raise(ConversationEffect::Refused { key, error: HostError::PromptRefused(e) });
         }
         out.admitted.then(|| ef.look_again(ConversationEffect::Admitted));
-        if out.unconfirmed
-            && let Some(w) = win.filter(|w| !self.is_open(*w))
-        {
-            ef.look_again(ConversationEffect::GiveUp(w));
+        if out.unconfirmed && win.is_none_or(|w| !self.is_open(w)) {
+            ef.look_again(ConversationEffect::GiveUp(id.clone()));
         }
         out.pump.then(|| ef.look_again(ConversationEffect::PumpOutgoing));
     }
@@ -189,11 +186,9 @@ impl HostCore {
         self.follow_waiting_sends();
         let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
         let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
-        let lifted =
-            aside.map(|item| self.conversation.session.lift(&key, item, shown).ok_or(HostError::NoChatSession));
-        let lifted = lifted.transpose()?;
+        aside.map(|of| self.conversation.session.lift(&key, of, shown).ok_or(HostError::NoChatSession)).transpose()?;
         let sent = self.send_composed(key, dir, how);
-        lifted.into_iter().for_each(|lifted| self.conversation.session.lower(lifted));
+        self.conversation.session.lower();
         self.follow_waiting_sends();
         sent
     }
@@ -213,8 +208,7 @@ impl HostCore {
             }
             None | Some(Err(_)) => false,
         };
-        let choice = (model, variant, decided);
-        if choice.2
+        if decided
             && self.server.live().is_some_and(|e| !e.fence_taken_back)
             && codepuppy_session::slash_call(&words).is_none()
         {
@@ -222,14 +216,9 @@ impl HostCore {
         }
         self.conversation.unsent_read(&key);
         let outdated = self.outdated_lines(&key);
-        let id = self.conversation.session.prepare_outgoing_submission(
-            &key,
-            choice,
-            dir,
-            how,
-            &*self.kernel.ids,
-            &outdated,
-        )?;
+        let (session, ids) = (&mut self.conversation.session, &*self.kernel.ids);
+        let id = session.prepare_outgoing_submission(&key, (model, variant, decided), dir, how, ids, &outdated)?;
+        self.note_files(&id);
         self.conversation.host_sends.insert(id, HostSend::new(self.account.epoch(), asked));
         Ok(())
     }
@@ -265,13 +254,7 @@ impl HostCore {
             return false;
         }
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
-        let decided = rec
-            .submission
-            .model
-            .as_ref()
-            .filter(|_| rec.is_model_decided())
-            .map(|m| (m, rec.submission.variant.as_ref()));
-        let (_, Some(Err(r))) = self.message_model(&rec.key, &asked, decided) else { return false };
+        let (_, Some(Err(r))) = self.message_model(&rec.key, &asked, rec.decided_model()) else { return false };
         (!an_engine_may_help(r)).then(|| self.come_back_outgoing(id, Some(SendNotice::Blocked(r)))).is_some()
     }
 
@@ -295,8 +278,13 @@ impl HostCore {
     }
 
     pub(in crate::application) fn give_up_unconfirmed(&self, window: WindowId) {
-        if let Some(e) = self.server.engine() {
-            self.conversation.snapshot().unconfirmed_in_window(window).for_each(|(s, id)| e.prompt_given_up(s, id));
+        self.conversation.snapshot().unconfirmed_in_window(window).for_each(|id| self.give_up(id));
+    }
+
+    pub(super) fn give_up(&self, id: &MessageId) {
+        let sent = self.conversation.snapshot().submissions.get(id);
+        if let Some((engine, chat)) = self.server.engine().zip(sent.and_then(|r| r.submission.session_id.as_ref())) {
+            engine.prompt_given_up(chat, id);
         }
     }
 
@@ -342,8 +330,13 @@ impl HostCore {
 
     pub(in crate::application) fn take_back_sends(&mut self, of: impl Fn(&DraftKey) -> bool) -> bool {
         let taken = self.conversation.session.take_back_here_matching(of);
+        self.were_taken_back(&taken)
+    }
+
+    /// The messages `taken` are in their drafts again, or on the way there. Returns whether it is any.
+    pub(super) fn were_taken_back(&mut self, taken: &[(MessageId, WindowId)]) -> bool {
         let mut released = Vec::new();
-        for (id, window) in &taken {
+        for (id, window) in taken {
             released.extend(self.conversation.host_sends.remove(id).and_then(|hs| hs.starting));
             self.windows.redraw(*window);
         }
@@ -382,21 +375,19 @@ impl HostCore {
     }
 
     /// The engine `id` asked for runs, and is let go of again: a message holds one only as it is handed over, or what
-    /// keeps it here would keep the engine from making room for the next one. Returns whether that engine may have it.
-    fn engine_runs_for(&mut self, id: &MessageId, lazy: &LazyEngine, held: HeldEngine) -> bool {
-        let may_have_it = !lazy.keeps_out_of_the_fence_of(held.ports().generation);
+    /// keeps it here would keep the engine from making room for the next one.
+    fn engine_runs_for(&mut self, id: &MessageId, lazy: &LazyEngine, held: HeldEngine) {
         lazy.give_back(held);
         if let Some(hs) = self.conversation.host_sends.get_mut(id) {
             (hs.starting, hs.is_answered) = (None, true);
         }
         self.take_over_engine();
-        may_have_it
     }
 
     fn settle_engine_poll(&mut self, id: &MessageId, poll: EnginePoll, lazy: &LazyEngine) {
         match poll {
             EnginePoll::Starting => {}
-            EnginePoll::Ready(held) => _ = self.engine_runs_for(id, lazy, held),
+            EnginePoll::Ready(held) => self.engine_runs_for(id, lazy, held),
             EnginePoll::Failed(err) => self.fail_waiting_here(&err),
         }
     }
@@ -416,11 +407,8 @@ impl HostCore {
             if !self.conversation.snapshot().outgoing.contains_key(&id) {
                 self.cancel_starting(&id);
             } else {
-                if let Some((l, poll)) = lazy
-                    .as_ref()
-                    .zip(self.conversation.host_sends.get(&id).and_then(|h| h.starting.as_ref()))
-                    .map(|(l, s)| (l, l.poll(s)))
-                {
+                let starting = self.conversation.host_sends.get(&id).and_then(|sent| sent.starting.as_ref());
+                if let Some((l, poll)) = lazy.as_ref().zip(starting).map(|(l, s)| (l, l.poll(s))) {
                     self.settle_engine_poll(&id, poll, l);
                 }
                 if self.conversation.host_sends.get(&id).is_some_and(HostSend::waits_for_engine)
@@ -555,19 +543,10 @@ impl HostCore {
     fn verify_outgoing_model(&mut self, id: &MessageId, rec: &OutgoingRecord, ans: bool) -> Option<bool> {
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
         let nothing = submission_words(&rec.submission).trim().is_empty() || self.may_begin() == Err(NotNow::Ending);
-        let decided = rec
-            .submission
-            .model
-            .as_ref()
-            .filter(|_| rec.is_model_decided())
-            .map(|m| (m, rec.submission.variant.as_ref()));
-        let ((model, variant), verdict) = self.message_model(&rec.key, &asked, decided);
-        let (r, b) = match verdict.filter(|_| !nothing) {
-            Some(Ok(())) => (Some((model, variant)), None),
-            Some(Err(r)) => (None, Some(r)),
-            None => (None, None),
-        };
-        match rec.evaluate_send_check(r, b, nothing, ans, self.server.engine().is_some()) {
+        let (model, verdict) = self.message_model(&rec.key, &asked, rec.decided_model());
+        let (runs, blocked) = verdict.filter(|_| !nothing).map_or((false, None), |said| (said.is_ok(), said.err()));
+        let model = runs.then_some(model);
+        match rec.evaluate_send_check(model, blocked, nothing, ans, self.server.engine().is_some()) {
             PrepareDecision::DecideModel(m, v) => {
                 self.conversation.session.decide_outgoing_model(id, m, v);
                 Some(true)
@@ -596,11 +575,6 @@ impl HostCore {
             }
             return false;
         }
-        let probing_gone_there = matches!(rec.place, OutgoingPlace::There { engine } if self.server.generation() > engine || self.server.engine().is_some_and(|e| e.stays_down()))
-            && rec.wish == OutgoingWish::None;
-        if probing_gone_there {
-            return false;
-        }
         let ans = self.conversation.host_sends.get(id).is_some_and(|h| h.is_answered);
         let Some(changed) = self.verify_outgoing_model(id, &rec, ans) else { return false };
         if changed {
@@ -615,8 +589,8 @@ impl HostCore {
         let d = EngineDemand::user(CONVERSATION_SEND);
         let demand = if rec.is_model_decided() { d } else { EngineDemand { subject: d.subject, ..DISCOVERY } };
         let Some((lazy, held)) = self.request_engine_for(id, &rec, demand) else { return false };
-        let may_have_it = self.engine_runs_for(id, &lazy, held);
-        if rec.is_model_decided() { may_have_it } else { self.verify_outgoing_model(id, &rec, true).is_some() }
+        self.engine_runs_for(id, &lazy, held);
+        rec.is_model_decided() || self.verify_outgoing_model(id, &rec, true).is_some()
     }
 
     /// Hands `id` over to the engine of `target_gen`, which it holds from here on. Returns whether its next step is
@@ -633,7 +607,7 @@ impl HostCore {
                 return false;
             };
             let hold = EngineHold::new(Arc::clone(&lazy), held);
-            if hold.generation() != Some(target_gen) || lazy.keeps_out_of_the_fence_of(target_gen) {
+            if hold.generation() != Some(target_gen) {
                 drop(hold);
                 self.take_over_engine();
                 self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
@@ -663,7 +637,7 @@ impl HostCore {
         let (prompts, check) = (self.server.prompts().cloned(), self.file_check());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
-            match (check.holds_back(sent.submission()), &prompts) {
+            match (check.holds_back(&rec), &prompts) {
                 (Some(why), _) => PromptReceipt::held_back(why),
                 (None, Some(p)) => codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call),
                 (None, None) => PromptReceipt::unanswered(),

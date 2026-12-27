@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
-use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -15,15 +15,15 @@ use codepuppy_contracts::session::{
 
 use super::timeline::live;
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
-use crate::composer::{Mention, Mentioned, Picked, Then};
+use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::OutgoingStep;
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome};
-use crate::timeline::{MessageRole, TimelineEvent};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
 use crate::{
-    AttachmentRef, Command, Draft, DraftKey, ModelPick, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
-    UnsentTexts,
+    AttachmentRef, Command, Draft, DraftKey, LastAgent, LastModel, ModelPick, PromptReconcilePort, PromptTransportPort,
+    ReconcileOutcome, UnsentTexts,
 };
 
 /// The user types `text` behind what the composer of `key` shows.
@@ -545,13 +545,14 @@ fn what_nobody_knows_of_is_asked_for_before_it_is_said_again() {
         assert_eq!(sessions.snapshot().is_admitted(&first), arrives);
     }
 
-    // Unchanged it is the same message, and not sent once more when it is there.
+    // Nothing goes out when all of it is there. What was written behind it and taken away again was a change.
     for arrives in [true, false] {
         let (mut sessions, engine, ids, first) = unclear(arrives);
         says(&mut sessions, &chat, "one");
         sessions.apply(Command::RemoveDraftAttachment { key: chat.clone(), url: "file:///b".into() }).unwrap();
         send(&mut sessions, &engine, &ids);
-        assert!(engine.sent.lock().unwrap().iter().all(|sent| sent.message_id == first));
+        let again = engine.sent.lock().unwrap().iter().filter(|sent| sent.message_id != first).count();
+        assert_eq!(again, usize::from(!arrives), "and it is another message where not");
         assert_eq!(
             (engine.sent.lock().unwrap().len(), shown(&sessions, &chat)),
             (2 - usize::from(arrives), String::new())
@@ -568,6 +569,91 @@ fn what_nobody_knows_of_is_asked_for_before_it_is_said_again() {
     );
     assert_eq!((engine.sent.lock().unwrap().len(), shown(&sessions, &chat)), (1, String::new()));
     assert_eq!(sessions.snapshot().submissions.len(), 0);
+}
+
+/// Another engine is to get the first message while a later one that was made of it is a draft again. The user removes
+/// the first: that is no word about what is in the composer, which stays as it is until the first arrives after all.
+#[test]
+fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() {
+    let chat = key(1, Some("ses_1"));
+    let engine = EngineGeneration::new(1);
+    let next_run = |sessions: &SessionService| {
+        let mut sessions = sessions.clone();
+        sessions.keep_drafts();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        next
+    };
+    let (mut sessions, _, ids, first) = unclear(true);
+    let later = press(&mut sessions, &chat, &ids);
+    let id = later.submission().message_id.clone();
+    sessions.begin_prompt_submission(later);
+    let step = crate::outgoing::LeavingStep::Withdraw;
+    sessions.snapshot.outgoing.get_mut(&first).unwrap().place = crate::OutgoingPlace::Leaving { engine, step };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    sessions.settle_prompt_submission(&id, refused).unwrap();
+    let there = |sessions: &SessionService| (shown(sessions, &chat), files(sessions, &chat));
+    let mut seen = vec![there(&sessions)];
+    let item = InboxItemId::new(first.as_str()).unwrap();
+    assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None));
+    seen.extend([there(&sessions), there(&next_run(&sessions))]);
+    let mut arrived = sessions.clone();
+    sessions.finish_outgoing_drop(&first);
+    seen.extend([there(&sessions), there(&next_run(&sessions))]);
+    let whole = (String::from("one\n\ntwo"), vec![String::from("file:///a"), String::from("file:///b")]);
+    assert_eq!(seen, vec![whole; 5]);
+
+    arrived.settle_outgoing_delivered(&first);
+    let left = (String::from("two"), vec![String::from("file:///b")]);
+    assert_eq!([there(&arrived), there(&next_run(&arrived))], [left.clone(), left]);
+}
+
+/// The engine has the first message waiting as the one that was made of it is on its way there, and the user removes the
+/// first. That the engine has all the later one says is nothing then: it goes out once the first is out of it.
+#[test]
+fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
+    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, plan_outgoing_steps};
+
+    let chat = key(1, Some("ses_1"));
+    let engine = EngineGeneration::new(1);
+    let (mut sessions, _, ids, first) = unclear(true);
+    says(&mut sessions, &chat, "one");
+    let attachment = AttachmentRef { mime: String::new(), url: String::from("file:///a"), filename: None };
+    sessions.apply(Command::SetDraftAttachments { key: chat.clone(), attachments: vec![attachment] }).unwrap();
+    let on =
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("v5").unwrap() };
+    let picks = Command::SetDraftModel { key: chat.clone(), model: Some(on), variant: None };
+    sessions.apply(picks).unwrap();
+    let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+    assert_ne!(id, first);
+    sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine });
+    let item = InboxItemId::new(first.as_str()).unwrap();
+    let queued = QueuedPrompt { id: item.clone(), text: String::from("one"), delivery: PromptDelivery::Queue };
+    let enqueued = TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued });
+    sessions.apply_live_event(session("ses_1"), live(1, 1, enqueued));
+    assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None));
+    let found = PromptReceipt { arrived: vec![first.clone()], ..PromptReceipt::unanswered() };
+    sessions.settle_prompt_submission(&id, found).unwrap();
+
+    let next = |sessions: &SessionService| {
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
+            retiring_fences: &BTreeSet::new(),
+            engine_of: &|_| EnginePresence::Running { fence_taken_back: false },
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
+        steps.iter().any(
+            |step| matches!(step, OutgoingStep::Save { id: of, .. } | OutgoingStep::Send { id: of, .. } if *of == id),
+        )
+    };
+    let goes_first = next(&sessions);
+    sessions.finish_outgoing_drop(&first);
+    let sent = sessions.snapshot().outgoing.get(&id).map(|rec| rec.submission.text.clone());
+    assert_eq!((goes_first, next(&sessions), sent), (false, true, Some(String::from("one"))));
 }
 
 /// What is left of a message says where it mentions somebody by its own text, and fails with that text alone.
@@ -806,9 +892,9 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert_eq!(sessions.snapshot().waiting_in(&key), std::slice::from_ref(&item));
 
         // It cannot go out.
-        let lifted = sessions.lift(&key, &item, None).unwrap();
+        sessions.lift(&key, &item, None).unwrap();
         assert_eq!((shown(&sessions, &key).as_str(), files(&sessions, &key)), ("said", vec!["file:///a".into()]));
-        sessions.lower(lifted);
+        sessions.lower();
         assert_eq!((composer(&sessions), beside(&sessions, &key).as_slice()), (had.clone(), &is_as_it_was[..]));
 
         let mut taken_away = sessions.clone();
@@ -818,19 +904,23 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert!(!taken_away.withdraw_aside(&key, &item), "it is gone");
 
         let runs_on = on(if is_chosen { "small" } else { "the default" });
-        let lifted = sessions.lift(&key, &item, Some(runs_on.clone())).unwrap();
+        let had_tier = had.1;
+        sessions.lift(&key, &item, Some(runs_on.clone())).unwrap();
         let again = sends(&mut sessions, "large");
-        sessions.lower(lifted);
-        let (draft, tier, pick) = composer(&sessions);
-        assert_eq!((draft, tier, pick), (had.0, had.1, Some(runs_on)), "what comes next goes on as the page showed");
+        sessions.lower();
+        assert_eq!(composer(&sessions), had, "what comes next goes on as the page showed");
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: again.clone(), engine });
+        let went_on = composer(&sessions);
+        assert_eq!((went_on.1, went_on.2), (had_tier, had.2));
+        assert_eq!(sessions.snapshot().next_model(&key), Some((&runs_on.model.engine_ref(), None)));
         assert_eq!(beside(&sessions, &key), []);
         let sent = &sessions.snapshot().outgoing[&again];
         assert_eq!((sent.submission.text.as_str(), sent.submission.parts.len()), ("said", 1));
         assert_eq!(sent.submission.tier, Some(PermissionTier::FullUnsandboxed));
         assert_eq!(sent.submission.model, Some(on("large").model.engine_ref()));
         assert_eq!(sessions.snapshot().on_its_way(&key).len(), 1);
-        // With the id it may be known by, or as a message nobody has.
-        assert_eq!(again == first, receipt == nobody_knows);
+        // Whatever became of it, it is the message it was, by which the copies of its files are found.
+        assert_eq!(again, first);
     }
 }
 
@@ -859,9 +949,9 @@ fn a_message_from_beside_the_composer_widens_nothing_that_comes_after_it() {
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
 
     let item = sessions.snapshot().waiting_in(&chat)[0].clone();
-    let lifted = sessions.lift(&chat, &item, None).unwrap();
+    sessions.lift(&chat, &item, None).unwrap();
     let sent = press(&mut sessions, &chat, &ids);
-    sessions.lower(lifted);
+    sessions.lower();
     assert_eq!(sent.submission().tier, Some(PermissionTier::FullUnsandboxed));
     sessions.begin_prompt_submission(sent);
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
@@ -882,4 +972,299 @@ fn what_is_set_aside_in_a_new_chat_outlives_its_window() {
     assert_eq!((beside(&sessions, &chat).as_slice(), beside(&sessions, &other).as_slice()), (&said[..], &[][..]));
     sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
     assert_eq!((shown(&sessions, &other).as_str(), beside(&sessions, &other)), ("", said.to_vec()));
+}
+
+/// A message that was set aside goes out in its own tier, on its own model and to its own agent, and says nothing of how
+/// its chat goes on: that is as the last one that was written in it, in the window it goes from, in another one and in
+/// the next run, whatever is heard of it.
+#[test]
+fn a_message_from_beside_the_composer_chooses_nothing_for_its_chat() {
+    let (here, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let model = |name: &str| EngineModelRef {
+        provider_id: ProviderId::new("codepuppy").unwrap(),
+        model_id: ModelId::new(name).unwrap(),
+    };
+    let (open, read_only) = (PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly);
+    let nobody_knows = PromptReceipt::from(ambiguous(AmbiguousCause::Transport));
+    let nobody_knows = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..nobody_knows };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    let went = || PromptReceipt::from(PromptAdmission::Admitted);
+    let on = |sessions: &SessionService, key: &DraftKey| {
+        let snapshot = sessions.snapshot();
+        let model = snapshot.next_model(key).map(|(model, _)| model.model_id.as_str().to_owned());
+        (snapshot.tier(key), model)
+    };
+    let goes_on = (Some(read_only), Some("small".to_owned()));
+    for (first, text) in [(refused.clone(), "said"), (nobody_knows.clone(), "said"), (nobody_knows, "/review")] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let writes = |sessions: &mut SessionService, text: &str, tier, name| {
+            says(sessions, &here, text);
+            sessions.apply(Command::SelectTier { key: here.clone(), tier }).unwrap();
+            let model = Some(model(name));
+            sessions.apply(Command::SetDraftModel { key: here.clone(), model, variant: None }).unwrap();
+        };
+        let goes = |sessions: &mut SessionService| {
+            let sent = press(sessions, &here, &ids);
+            sessions.lower();
+            let id = sent.submission().message_id.clone();
+            sessions.begin_prompt_submission(sent);
+            id
+        };
+        writes(&mut sessions, text, open, "large");
+        let said = goes(&mut sessions);
+        types(&mut sessions, &here, "next");
+        sessions.settle_prompt_submission(&said, first).unwrap();
+        writes(&mut sessions, "next", read_only, "small");
+        let next = goes(&mut sessions);
+        sessions.settle_prompt_submission(&next, went()).unwrap();
+        assert_eq!((on(&sessions, &here), on(&sessions, &there)), (goes_on.clone(), goes_on.clone()));
+
+        let item = sessions.snapshot().waiting_in(&here)[0].clone();
+        sessions.lift(&here, &item, None).unwrap();
+        let again = goes(&mut sessions);
+        let sent = &sessions.snapshot().outgoing[&again].submission;
+        assert_eq!((sent.tier, sent.model.clone()), (Some(open), Some(model("large"))), "it goes as it was sent");
+        let restarted = |sessions: &SessionService| {
+            let mut next = SessionService::new();
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+            next.apply(Command::UnsentRead { texts }).unwrap();
+            next
+        };
+        let agrees = |sessions: &SessionService, when: &str| {
+            let next = restarted(sessions);
+            let of = [(sessions, &here), (sessions, &there), (&next, &there)].map(|(sessions, key)| on(sessions, key));
+            assert_eq!(of, [goes_on.clone(), goes_on.clone(), goes_on.clone()], "{text}, {when}");
+        };
+        agrees(&sessions, "on its way");
+        assert_eq!(sessions.snapshot().submitted_tier(&there), Some(open), "the engine may be in it");
+
+        // What is chosen in the composer meanwhile is chosen for what is written there.
+        let mut chosen = sessions.clone();
+        chosen.apply(Command::SelectTier { key: here.clone(), tier: open }).unwrap();
+        chosen.settle_prompt_submission(&again, went()).unwrap();
+        assert_eq!([&here, &there].map(|key| chosen.snapshot().tier(key)), [Some(open), Some(read_only)]);
+
+        sessions.settle_prompt_submission(&again, went()).unwrap();
+        sessions.keep_drafts();
+        agrees(&sessions, "taken");
+        // The engine gives what a command says an id of its own.
+        let made = if text == "said" { again } else { MessageId::new("msg_of_the_engine").unwrap() };
+        let agent = open.agent_name().map(str::to_owned);
+        let history = HistorySnapshot {
+            generation: EngineGeneration::new(2),
+            seq: EventSeq::new(0),
+            messages: Vec::new(),
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: Some(LastAgent { message_id: made.clone(), agent }),
+            last_model: Some(LastModel { message_id: made, model: model("large"), variant: None }),
+        };
+        for mut sessions in [restarted(&sessions), sessions] {
+            sessions.apply_history(session("ses_1"), history.clone()).unwrap();
+            assert_eq!(on(&sessions, &there), goes_on, "{text}: its history is read");
+            assert_eq!(
+                press_of(&mut sessions, &there, &ids),
+                (Some(read_only), read_only.agent_name().map(str::to_owned))
+            );
+        }
+    }
+}
+
+/// The tier and the agent the next message of `key` goes out in.
+fn press_of(
+    sessions: &mut SessionService,
+    key: &DraftKey,
+    ids: &SequentialIdMint,
+) -> (Option<PermissionTier>, Option<String>) {
+    types(sessions, key, "and then");
+    let sent = press(sessions, key, ids);
+    (sent.submission().tier, sent.submission().agent.clone())
+}
+
+/// A chat whose agent is that of the engine stays with it after a message from beside the composer went to another one.
+#[test]
+fn a_message_from_beside_the_composer_takes_its_agent_along() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let goes = |sessions: &mut SessionService, receipt: PromptReceipt| {
+        let sent = press(sessions, &chat, &ids);
+        sessions.lower();
+        let (id, agent) = (sent.submission().message_id.clone(), sent.submission().agent.clone());
+        sessions.begin_prompt_submission(sent);
+        types(sessions, &chat, "next");
+        sessions.settle_prompt_submission(&id, receipt).unwrap();
+        agent
+    };
+    let went = || PromptReceipt::from(PromptAdmission::Admitted);
+    types(&mut sessions, &chat, "said");
+    sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: Some("reviewer".into()) }).unwrap();
+    assert_eq!(goes(&mut sessions, definite(DefiniteSendError::Conflict).into()).as_deref(), Some("reviewer"));
+    sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: None }).unwrap();
+    goes(&mut sessions, went());
+    let item = sessions.snapshot().waiting_in(&chat)[0].clone();
+    sessions.lift(&chat, &item, None).unwrap();
+    assert_eq!(goes(&mut sessions, went()).as_deref(), Some("reviewer"));
+    assert_eq!(sessions.works_as(&chat), ENGINE_AGENT);
+    assert_eq!(goes(&mut sessions, went()).as_deref(), Some(ENGINE_AGENT), "and says so to the engine");
+}
+
+/// A draft comes from the message that came back into it, however its words are changed since: that is asked for before
+/// they go out, once for each press, and is carried out no second time. As long as something is there of it that holds,
+/// also in the next run. What was changed goes out whole.
+#[test]
+fn a_changed_message_asks_for_the_one_it_was_made_of() {
+    let chat = key(1, Some("ses_1"));
+    let rows = [
+        ("a sign behind it", "one!"),
+        ("a word before it", "well, one"),
+        ("other words", "two"),
+        ("nothing, and other words behind the file", ""),
+        ("a paragraph behind it", "one\n\ntwo"),
+        ("nothing at all, and then others", " "),
+    ];
+    let goes_with = |sent: &PromptSubmissionSnapshot| {
+        let url = |part: &PromptPartSnapshotV1| match part {
+            PromptPartSnapshotV1::File { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        (sent.text.clone(), sent.parts.iter().filter_map(url).collect::<Vec<_>>())
+    };
+    let mut seen = Vec::new();
+    for (what, text) in rows {
+        for is_next_run in [false, true] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+            let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+            says(&mut sessions, &chat, "one");
+            attach(&mut sessions, &chat, "a");
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+            let first = engine.sent_ids().remove(0);
+            says(&mut sessions, &chat, text.trim());
+            if text == " " {
+                sessions.apply(Command::SetDraftAttachments { key: chat.clone(), attachments: Vec::new() }).unwrap();
+            }
+            if text.trim().is_empty() {
+                says(&mut sessions, &chat, "three");
+            }
+            // An answer that comes late says what became of the first, and that is all.
+            let is_heard_late = |sessions: &SessionService| {
+                let mut sessions = sessions.clone();
+                sessions.settle_reconcile_probe(&first, ReconcileOutcome::Accepted).ok();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+                (shown(&sessions, &chat), files(&sessions, &chat))
+            };
+            let mut late = is_heard_late(&sessions);
+            if is_next_run {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                late = is_heard_late(&sessions);
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            engine.probed.lock().unwrap().clear();
+            engine.set_probe(ReconcileOutcome::Accepted);
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+            let asked: Vec<_> = engine.probed.lock().unwrap().iter().map(|(_, id)| id == &first).collect();
+            let sent = engine.sent.lock().unwrap().iter().skip(1).map(goes_with).collect::<Vec<_>>();
+            seen.push((what, is_next_run, asked, late, sent));
+        }
+    }
+    // One that was changed goes whole, with its file. What is behind the first is without what went with that.
+    let goes = |text| match text {
+        "" => (true, "three", vec!["file:///a"]),
+        " " => (false, "three", Vec::new()),
+        "one\n\ntwo" => (true, "two", Vec::new()),
+        text => (true, text, vec!["file:///a"]),
+    };
+    let expected = rows.iter().flat_map(|(what, text)| {
+        let (is_asked, text, files) = goes(*text);
+        let goes = (text.to_owned(), files.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        let asked = if is_asked { vec![true] } else { Vec::new() };
+        [false, true].map(|is_next_run| (*what, is_next_run, asked.clone(), goes.clone(), vec![goes.clone()]))
+    });
+    assert_eq!(seen, expected.collect::<Vec<_>>());
+}
+
+/// A message that was refused is known for as long as a draft says it, and no longer than until what was made of it goes,
+/// also when another one went out in between.
+#[test]
+fn a_refused_message_is_over_with_the_one_that_was_made_of_it() {
+    let chat = key(1, Some("ses_1"));
+    for is_beside in [false, true] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        says(&mut sessions, &chat, "one");
+        let sent = press(&mut sessions, &chat, &ids);
+        let first = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        if is_beside {
+            says(&mut sessions, &chat, "something else");
+        }
+        let refused = PromptReceipt::from(definite(DefiniteSendError::SelectionFailed));
+        sessions.settle_prompt_submission(&first, refused).unwrap();
+        if is_beside {
+            let between = press(&mut sessions, &chat, &ids);
+            let id = between.submission().message_id.clone();
+            sessions.begin_prompt_submission(between);
+            sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+            let item = sessions.snapshot().waiting_in(&chat).remove(0);
+            sessions.lift(&chat, &item, None).unwrap();
+        }
+        says(&mut sessions, &chat, "one, but better");
+        let is_known = |sessions: &SessionService| sessions.snapshot().submissions.contains_key(&first);
+        let was_known = is_known(&sessions);
+        let next = press(&mut sessions, &chat, &ids);
+        assert_ne!(next.submission().message_id, first);
+        sessions.begin_prompt_submission(next);
+        assert_eq!((was_known, is_known(&sessions)), (true, false), "{is_beside}");
+    }
+}
+
+/// The engine refused a message that came back while something else was written: it is the message it was, whole, when it
+/// goes out from beside that, or in the next run. Its id is what the copies of its files are found by.
+#[test]
+fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
+    let chat = key(1, Some("ses_1"));
+    let mut seen = Vec::new();
+    for (is_beside, is_next_sent) in [(true, false), (true, true), (false, false)] {
+        for is_next_run in [false, true] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+            says(&mut sessions, &chat, "one");
+            attach(&mut sessions, &chat, "a");
+            let sent = press(&mut sessions, &chat, &ids);
+            let submission = sent.submission().clone();
+            sessions.begin_prompt_submission(sent);
+            if is_beside {
+                says(&mut sessions, &chat, "something else");
+            }
+            let refused = PromptReceipt::from(definite(DefiniteSendError::SelectionFailed));
+            sessions.settle_prompt_submission(&submission.message_id, refused).unwrap();
+            if is_next_sent {
+                let next = press(&mut sessions, &chat, &ids);
+                let id = next.submission().message_id.clone();
+                sessions.begin_prompt_submission(next);
+                sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+            }
+            if is_next_run {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            // With nothing written there it is in the composer once the chat is shown again.
+            if let Some(item) = sessions.snapshot().waiting_in(&chat).first() {
+                sessions.lift(&chat, item, None).unwrap();
+            }
+            let again = press(&mut sessions, &chat, &ids);
+            let is_it = again.submission().message_id == submission.message_id;
+            let is_whole = again.submission().parts == submission.parts;
+            seen.push((is_beside, is_next_sent, is_next_run, is_it, again.is_unclear, is_whole));
+        }
+    }
+    let same = seen
+        .iter()
+        .map(|&(is_beside, is_next_sent, is_next_run, ..)| (is_beside, is_next_sent, is_next_run, true, false, true));
+    assert_eq!(seen, same.collect::<Vec<_>>());
 }

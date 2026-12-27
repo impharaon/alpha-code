@@ -1,6 +1,6 @@
 //! Drafts per window, single send, read-only reconciliation (AC-08, AC-19, G3).
 
-use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -318,6 +318,82 @@ fn new_session_draft_records_the_admitted_message_under_the_minted_session() {
     assert_eq!(engine.sent.lock().unwrap()[0].session_id, Some(minted.clone()));
     assert_eq!(engine.probed.lock().unwrap().as_slice(), [(minted.clone(), message_id.clone())]);
     assert_eq!(sessions.snapshot().admitted[&minted], vec![message_id]);
+}
+
+/// One nobody heard of is asked for before each further attempt, also when those between were refused.
+#[test]
+fn a_refusal_says_nothing_of_the_attempt_before_it() {
+    let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    write_draft(&mut sessions, &chat, TEXT);
+    let mut seen = Vec::new();
+    for answer in [
+        definite(DefiniteSendError::Conflict),
+        ambiguous(AmbiguousCause::Timeout),
+        definite(DefiniteSendError::Conflict),
+        definite(DefiniteSendError::Conflict),
+        PromptAdmission::Admitted,
+    ] {
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let message = sent.submission().message_id.clone();
+        seen.push((message.as_str().to_owned(), sent.is_unclear));
+        sessions.begin_prompt_submission(sent);
+        sessions.settle_prompt_submission(&message, answer.into()).unwrap();
+    }
+    let first = seen[0].0.clone();
+    assert_eq!(seen, [false, false, true, true, true].map(|is_unclear| (first.clone(), is_unclear)));
+}
+
+/// An id is for one chat: what came back is the same message there and another one elsewhere.
+#[test]
+fn what_came_back_keeps_its_id_only_for_the_chat_it_went_to() {
+    let elsewhere = CanonicalDirectory::new("/Users/a/other").unwrap();
+    for is_admitted in [true, false] {
+        let (mut sessions, ids, slot) = (SessionService::new(), SequentialIdMint::default(), key(1, None));
+        let press = |sessions: &mut SessionService, key: &DraftKey, directory: &CanonicalDirectory| {
+            let sent =
+                sessions.prepare_prompt_submission(key, directory.clone(), PromptOrigin::Composer, &ids).unwrap();
+            let submission = sent.submission().clone();
+            sessions.begin_prompt_submission(sent);
+            submission
+        };
+        write_draft(&mut sessions, &slot, "first");
+        let first = press(&mut sessions, &slot, &dir());
+        write_draft(&mut sessions, &slot, "second");
+        let second = press(&mut sessions, &slot, &elsewhere);
+        assert_ne!(first.session_id, second.session_id);
+        sessions.settle_prompt_submission(&first.message_id, ambiguous(AmbiguousCause::Timeout).into()).unwrap();
+        let answer = if is_admitted { PromptAdmission::Admitted } else { definite(DefiniteSendError::Conflict) };
+        sessions.settle_prompt_submission(&second.message_id, answer.into()).unwrap();
+        // The new chat of this window became the one the second message began.
+        let chat = if is_admitted { DraftKey { session: second.session_id.clone(), ..slot } } else { slot };
+        let again = press(&mut sessions, &chat, &dir());
+        let expected = if is_admitted { second.session_id } else { first.session_id };
+        assert_eq!(
+            (again.text.as_str(), again.message_id == first.message_id, again.session_id),
+            ("first", !is_admitted, expected)
+        );
+    }
+
+    // Also in another window, where something else was to begin a chat.
+    let (mut sessions, ids, slots) = (SessionService::new(), SequentialIdMint::default(), [key(1, None), key(2, None)]);
+    sessions.apply(Command::UnsentRead { texts: crate::unsent::UnsentTexts::default() }).unwrap();
+    let answers = [definite(DefiniteSendError::Conflict), ambiguous(AmbiguousCause::Timeout)];
+    let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
+    for (slot, text) in [(&slots[1], "other"), (&slots[0], "first")] {
+        write_draft(&mut sessions, slot, text);
+        submit(&mut sessions, slot, &engine, &ids);
+    }
+    sessions.apply(Command::EditDraft { key: slots[1].clone(), text: String::new() }).unwrap();
+    sessions.apply(Command::SetDraftAttachments { key: slots[1].clone(), attachments: Vec::new() }).unwrap();
+    sessions.apply(Command::WindowClosed { window: slots[0].window }).unwrap();
+    sessions.apply(Command::ChatShown { key: slots[1].clone() }).unwrap();
+    submit(&mut sessions, &slots[1], &engine, &ids);
+    let sent = engine.sent.lock().unwrap();
+    let is_same = |last: usize| {
+        (&sent[last].text, &sent[last].message_id, &sent[last].session_id)
+            == (&sent[1].text, &sent[1].message_id, &sent[1].session_id)
+    };
+    assert_eq!((sent.len(), is_same(0), is_same(2)), (3, false, true), "{sent:?}");
 }
 
 #[test]

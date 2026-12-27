@@ -13,7 +13,7 @@ use codepuppy_contracts::session::{
     ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
 };
 
-use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use super::{Heard, ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome, send_prepared};
@@ -432,18 +432,23 @@ fn run_row(row: &Row) {
                 );
             }
         }
-        FirstState::UnknownStillUnknown if row.expect.id == IdRel::Same => {
-            assert!(
-                engine.probed.lock().unwrap().iter().any(|(_, id)| id == &first_sub.message_id),
-                "{}: unchanged content must probe old id read-only before resending",
-                row.name
-            );
-        }
         FirstState::RefusedForCertain => {
             assert_eq!(engine.probe_count(), 0, "{}: definite refusal needs no probe", row.name);
         }
         _ => {}
     }
+
+    // Each attempt by itself: the first one is asked for once its answer is lost, and once more before anything made of
+    // it goes out. That is counted for each of the two, as the look-up of one says nothing of the other.
+    let (first, second) = (first_sub.message_id.clone(), sent.last().unwrap().message_id.clone());
+    let is_unknown = matches!(row.state, FirstState::UnknownStillUnknown | FirstState::UnknownFoundAdmitted);
+    let asks = |is_asked: bool| is_asked.then(|| Heard::Asked(first.clone()));
+    let first_attempt = [Some(Heard::Sent(first.clone())), asks(is_unknown)];
+    let is_sent_again = row.state != FirstState::UnknownFoundAdmitted;
+    let second_attempt =
+        [asks(is_unknown && !matches!(row.change, Change::Chat(_))), is_sent_again.then_some(Heard::Sent(second))];
+    let heard: Vec<_> = first_attempt.into_iter().chain(second_attempt).flatten().collect();
+    assert_eq!(*engine.heard.lock().unwrap(), heard, "{}: what the engine hears, in its order", row.name);
 
     let effective = sent.last().unwrap();
     assert_eq!(effective.agent.as_deref(), row.expect.agent, "{}: outgoing agent", row.name);
@@ -854,12 +859,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / typed a letter and backspaced back to unchanged -> same id, probed first",
+            name: "unknown / typed a letter and backspaced back to unchanged -> new id, the first one probed first",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::TypeAndBackspace,
             expect: Expect {
-                id: IdRel::Same,
+                id: IdRel::New,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ENGINE_AGENT),
@@ -869,12 +874,12 @@ fn design_4_12_identity_table() {
             },
         },
         Row {
-            name: "unknown / deleted and retyped same text -> same id at send press (probed first)",
+            name: "unknown / deleted and retyped same text -> new id",
             first: FirstSpec::existing(),
             state: FirstState::UnknownStillUnknown,
             change: Change::DeleteAndRetype,
             expect: Expect {
-                id: IdRel::Same,
+                id: IdRel::New,
                 chat: ChatRel::Same,
                 sent_count: 2,
                 agent: Some(ENGINE_AGENT),
@@ -1661,5 +1666,112 @@ fn wider_tier_is_assumed_for_unanswered_sends_across_send_revert_and_queued_auto
         sessions.settle_reconcile_probe(&lost_full, ReconcileOutcome::Accepted).unwrap();
         assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::Ask));
         assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    }
+}
+
+/// What came back is the message it was for as long as the user changes nothing the engine is told with it, whichever
+/// window or run sends it again: how often that is, the engine takes it once. One that was changed is another message,
+/// also when that was undone since, and the first is asked for before.
+#[test]
+fn what_came_back_is_the_same_message_until_it_is_changed() {
+    type Does = fn(&mut SessionService, &DraftKey);
+    let says = |sessions: &mut SessionService, chat: &DraftKey, text: &str| {
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+    };
+    const FILE: &str = "file:///Users/a/project/a.csv";
+    const OTHER: &str = "file:///Users/a/project/b.csv";
+    fn attaches(sessions: &mut SessionService, chat: &DraftKey, url: &str) {
+        let attach =
+            Command::AttachToDraft { key: chat.clone(), attachment: attachment(url), content: Some(digest(1)) };
+        sessions.apply(attach).unwrap();
+    }
+    fn picks(sessions: &mut SessionService, chat: &DraftKey, agent: Option<&str>) {
+        sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: agent.map(str::to_owned) }).unwrap();
+    }
+    fn runs_on(sessions: &mut SessionService, chat: &DraftKey, model: &str) {
+        let (key, model) = (chat.clone(), Some(model_ref("deepseek", model)));
+        sessions.apply(Command::SetDraftModel { key, model, variant: None }).unwrap();
+    }
+    fn in_tier(sessions: &mut SessionService, chat: &DraftKey, tier: PermissionTier) {
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+    }
+    let rows: [(&str, bool, Does); 9] = [
+        ("nothing", true, |_, _| {}),
+        ("a tier, and the one before", true, |sessions, chat| {
+            in_tier(sessions, chat, PermissionTier::ReadOnly);
+            in_tier(sessions, chat, PermissionTier::Auto);
+        }),
+        ("the file it has, the model and the agent it goes to", true, |sessions, chat| {
+            attaches(sessions, chat, FILE);
+            runs_on(sessions, chat, "v4");
+            picks(sessions, chat, Some("reviewer"));
+        }),
+        ("a file that is taken away again", false, |sessions, chat| {
+            attaches(sessions, chat, OTHER);
+            sessions.apply(Command::RemoveDraftAttachment { key: chat.clone(), url: OTHER.into() }).unwrap();
+        }),
+        ("a comment that is taken away again", false, |sessions, chat| {
+            let id = sessions.comment(chat, commented_line("src/a.rs"), String::from("看这里"));
+            sessions.remove_comment(chat, id);
+        }),
+        ("another agent, and the one before", false, |sessions, chat| {
+            picks(sessions, chat, None);
+            picks(sessions, chat, Some("reviewer"));
+        }),
+        // Which one it goes out on counts, and that is known at the press.
+        ("another model, and the one before", true, |sessions, chat| {
+            runs_on(sessions, chat, "v5");
+            runs_on(sessions, chat, "v4");
+        }),
+        ("another model", false, |sessions, chat| runs_on(sessions, chat, "v5")),
+        ("a line that is taken away again", false, |sessions, chat| {
+            for text in ["甲\n\n乙", "甲"] {
+                sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+            }
+        }),
+    ];
+    let chat = key(1, Some("ses_1"));
+    let shows = |sessions: &mut SessionService, chat: &DraftKey| {
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+    };
+    for (what, is_same, change) in rows {
+        for place in ["the same window", "another window that has it too", "the next run"] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::UnsentRead { texts: crate::unsent::UnsentTexts::default() }).unwrap();
+            let answers = [ambiguous(AmbiguousCause::Timeout), ambiguous(AmbiguousCause::Timeout)];
+            let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
+            in_tier(&mut sessions, &chat, PermissionTier::Auto);
+            says(&mut sessions, &chat, "甲");
+            attaches(&mut sessions, &chat, FILE);
+            runs_on(&mut sessions, &chat, "v4");
+            picks(&mut sessions, &chat, Some("reviewer"));
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+            let first = engine.sent_ids()[0].clone();
+            let from = match place {
+                "the same window" => chat.clone(),
+                place => {
+                    let from = key(2, Some("ses_1"));
+                    if place == "the next run" {
+                        sessions.keep_drafts();
+                        let texts = crate::unsent::UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                        sessions = SessionService::new();
+                        sessions.apply(Command::UnsentRead { texts }).unwrap();
+                    }
+                    shows(&mut sessions, &from);
+                    from
+                }
+            };
+            change(&mut sessions, &from);
+            for times in 1..=2 {
+                sessions.submit_prompt(&from, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+                let sent = engine.sent.lock().unwrap();
+                let last = sent.last().unwrap();
+                assert_eq!((sent.len(), last.text.as_str(), last.parts.len()), (1 + times, "甲", 1), "{what}, {place}");
+                assert_eq!(last.message_id == first, is_same, "{what}, {place}: {times}");
+                assert_eq!(last.message_id, sent[1].message_id, "{what}, {place}: once more it is that one");
+                let asked = engine.probed.lock().unwrap().iter().filter(|(_, id)| *id == first).count();
+                assert!(asked > times, "{what}, {place}: asked for before");
+            }
+        }
     }
 }

@@ -2842,6 +2842,10 @@ messages! {
     ChatExportJson = "chat.export.json" { zh: "导出 JSON", en: "Export JSON" }
     ChatExportFailed = "chat.export.failed" { zh: "没能导出", en: "The export failed" }
     ConversationReverted = "conversation.reverted" { zh: "已回退到检查点", en: "Reverted to a checkpoint" }
+    ConversationGoesBackLater = "conversation.reverted.later" {
+        zh: "本轮结束后回退到这条消息",
+        en: "Reverts to that message when this turn ends"
+    }
     ConversationRevertedUndo = "conversation.reverted.undo" { zh: "撤销回退", en: "Undo" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
     ConversationEngineStuck = "conversation.engine-stuck" {

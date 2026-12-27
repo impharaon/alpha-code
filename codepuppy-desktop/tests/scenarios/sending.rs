@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_account::Command as AccountCommand;
-use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::{
     EngineModelFacts, EngineModelRef, ModelId, ModelSource, PreflightBlockReason, ProviderId, SelectedInvalidReason,
@@ -35,7 +35,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome};
 use codepuppy_ui::host::{Ime, Runtime};
-use codepuppy_ui::{Message, Node};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_conversation::{FeatureAction as ConversationAction, HELD, STOP};
 use feature_models::FeatureAction as ModelsAction;
@@ -649,6 +649,61 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     assert_eq!(run.draft(), "as it was pressed, and more", "what was typed since is still there");
 }
 
+/// What the user edits until the press goes out as it is then. A file that is another one by the time its message goes
+/// out is none the user sent: the message is a draft again and says so, and goes with the file as it is at the next press.
+#[test]
+fn a_file_that_changes_while_its_message_waits_does_not_go_out_for_the_one_that_was_sent() {
+    let root = TempRoot::new("send-changed-file", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (run, gate) = begin_with_slow_models(&outside, &root);
+    poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
+    run.attach(&root.path, "report.md");
+    let write = |words: &str| std::fs::write(root.path.join("report.md"), words).unwrap();
+    write("as it is at the press");
+    press_send(&run.host, run.window, "read this");
+    let is_noted = |host: &DesktopHost| {
+        let snapshot = host.session_snapshot();
+        snapshot.outgoing.values().any(|sent| !sent.files_at_press.is_empty())
+    };
+    poll_until(&run.host, "the file as it is sent", |host| gate.entered() == 1 && is_noted(host));
+    write("something else");
+    gate.open();
+    poll_until(&run.host, "the message as a draft", |_| run.draft() == "read this");
+    let names = draft_attachment_names(&run.host, run.window);
+    let unread = I18nCatalog::new(Locale::EnUs).filled(Message::ConversationFileUnread, "report.md");
+    let tells = || format!("{:?}", run.host.place(run.window, Place::Notices)).contains(&unread);
+    let told = (tells(), names, outside.engine.prompts.submitted().len());
+    assert_eq!(told, (true, vec![String::from("report.md")], 0));
+
+    press_send(&run.host, run.window, "read this");
+    poll_until(&run.host, "the message with its file", |_| outside.engine.prompts.submitted().len() == 1);
+    run.host.flush_background();
+    assert_eq!((outside.engine.prompts.submitted().len(), run.draft().as_str()), (1, ""));
+    run.ends();
+}
+
+/// The file is what the folder said of it at the press, however long it takes to read what is sent before it.
+#[test]
+fn a_file_that_changes_right_after_the_press_does_not_go_out_for_the_one_that_was_sent() {
+    let root = TempRoot::new("send-changed-at-once", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (run, gate) = begin_with_slow_models(&outside, &root);
+    poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
+    run.attach(&root.path, "long.txt");
+    std::fs::File::options().write(true).open(root.path.join("long.txt")).unwrap().set_len(19 * 1024 * 1024).unwrap();
+    run.attach(&root.path, "report.md");
+    press_send(&run.host, run.window, "read this");
+    std::fs::write(root.path.join("report.md"), "something else").unwrap();
+    gate.open();
+    poll_until(&run.host, "the message, sent or as a draft", |_| {
+        run.draft() == "read this" || !outside.engine.prompts.submitted().is_empty()
+    });
+    let names = draft_attachment_names(&run.host, run.window);
+    let both = vec![String::from("long.txt"), String::from("report.md")];
+    assert_eq!((outside.engine.prompts.submitted().len(), names), (0, both));
+    run.ends();
+}
+
 /// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
 /// writes then is the next message there, and the other window keeps its own. A message that does not arrive is seen
 /// beside what was typed since, and in the composer when the chat is shown again with nothing there.
@@ -1186,6 +1241,33 @@ impl RetiringSetup {
         });
     }
 
+    /// The turn of `session` ends on the first engine, which gave `item` away before.
+    fn rests(&self, session: &SessionId, dir: &CanonicalDirectory, item: &InboxItemId) {
+        use codepuppy_session::dock::InboxEvent;
+        use codepuppy_session::timeline::TimelineEvent;
+        self.report_gen1(session, dir, 3, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item.clone() }));
+        self.report_gen1(session, dir, 4, TimelineEvent::ExecutionIdle);
+    }
+
+    /// The first engine rests and makes room for the next one.
+    fn both_rest(&self) {
+        self.rests(&self.ses_a, &self.dir_a, &self.item_a);
+        self.rests(&self.ses_b, &self.dir_b, &self.item_b);
+    }
+
+    /// The messages the next engine got, in order.
+    fn on_the_next(&self) -> Vec<String> {
+        let sent = self.outside.engine.submitted_by_generation.lock().unwrap();
+        sent.iter().filter(|(engine, _)| *engine != self.gen1).map(|(_, sent)| sent.message_id.to_string()).collect()
+    }
+
+    /// Both queued messages were taken from the first engine and wait here.
+    fn are_here(&self) {
+        poll_until(&self.host, "both messages here", |host| {
+            host.session_snapshot().outgoing.values().filter(|sent| sent.place.is_here()).count() == 2
+        });
+    }
+
     fn end(self) {
         drop(self.rt1);
         drop(self.w2);
@@ -1618,7 +1700,6 @@ fn relocated_queued_message_still_in_inbox_retries_withdraw_once_then_stays_in_o
     use codepuppy_session::QueuedProbe;
     use codepuppy_session::dock::InboxEvent;
     use codepuppy_session::timeline::TimelineEvent;
-    use codepuppy_ui::{I18nCatalog, Locale};
 
     let root = TempRoot::new("send-still-queued-retry", BuildChannel::Dev);
     let mut setup = RetiringSetup::start(&root, true, false);
@@ -1942,5 +2023,220 @@ fn relocated_queued_message_refused_by_permissions_comes_back_and_ends_old_engin
     assert_eq!(setup.host.session_snapshot().tier(&key_w3), Some(PermissionTier::ReadOnly));
     tells_credentials(&setup.host, w3, "notes_b.md");
     drop(rt3);
+    setup.end();
+}
+
+/// The row of a message that is taken from one engine for the next one is still there, and can be deleted. Then no
+/// engine gets it.
+#[test]
+fn a_message_that_is_deleted_as_it_moves_goes_to_no_engine() {
+    let root = TempRoot::new("send-move-deleted", BuildChannel::Dev);
+    let setup = RetiringSetup::start(&root, true, false);
+    let prompts = &setup.outside.engine.prompts;
+    let questions = prompts.hold_probes();
+    let _open = OpenOnDrop(Arc::clone(&questions));
+    prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
+    setup.outside.engine.take_folder_back();
+    poll_until(&setup.host, "the first question", |_| questions.entered() == 1);
+
+    setup.host.conversation_action(setup.w1, ConversationAction::CancelQueued(setup.item_a.clone())).unwrap();
+    questions.open();
+    setup.both_rest();
+    let other = setup.item_b.to_string();
+    poll_until(&setup.host, "the other message", |_| setup.on_the_next().contains(&other));
+    setup.host.flush_background();
+    assert_eq!(setup.on_the_next(), [other], "only what was not deleted");
+    assert_eq!(setup.host.draft(setup.w1), "");
+    setup.end();
+}
+
+/// Two windows show one chat. What the one shows as waiting a stop there takes back, though it was sent in the other.
+#[test]
+fn a_stop_takes_back_what_waits_in_its_chat_whichever_window_sent_it() {
+    use codepuppy_session::timeline::ExecutionStatus;
+    use codepuppy_ui::host::Env;
+
+    let root = TempRoot::new("send-stop-elsewhere", BuildChannel::Dev);
+    let setup = RetiringSetup::start(&root, true, false);
+    let shell = setup.host.open_window_in(setup.dir_a.clone());
+    let other = shell.window();
+    let mut rt = Box::new(shell.headless(VIEWPORT, Env::new(false, 2.0)));
+    rt.frame(0.0);
+    poll_until(&setup.host, "the other window", |host| host.chat(other).is_some());
+    setup.host.open_chat_session(other, Some(setup.ses_a.clone())).unwrap();
+
+    setup.outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
+    setup.outside.engine.take_folder_back();
+    setup.are_here();
+    // The chat rests, and the other one still keeps the engine.
+    setup.rests(&setup.ses_a, &setup.dir_a, &setup.item_a);
+    poll_until(&setup.host, "the end of the turn", |host| {
+        host.session_snapshot().timeline(&setup.ses_a).is_some_and(|chat| *chat.status() == ExecutionStatus::Idle)
+    });
+    let waits = |window| on_its_way(&setup.host, window).len();
+    assert_eq!((waits(setup.w1), waits(other)), (1, 1));
+
+    let stopped = setup.host.conversation_action(other, ConversationAction::Stop);
+    assert_eq!((stopped, waits(setup.w1), waits(other)), (Ok(()), 0, 0));
+    assert_eq!(setup.host.draft(setup.w1), "queued for a", "it is where it was typed");
+    setup.rests(&setup.ses_b, &setup.dir_b, &setup.item_b);
+    poll_until(&setup.host, "the other chat", |_| !setup.on_the_next().is_empty());
+    setup.host.flush_background();
+    assert_eq!(setup.on_the_next(), [setup.item_b.to_string()]);
+    drop(rt);
+    setup.end();
+}
+
+/// The engine a queued message is at still has a folder that was taken back. Sent now it does not begin there: what its
+/// chat does there ends, and on the next engine it is the first, in the tier that showed at the press. So it is when the
+/// folder is taken back only once the press is on its way to the engine.
+#[test]
+fn send_now_begins_on_the_next_engine_once_a_folder_was_taken_back() {
+    use codepuppy_contracts::session::PromptDelivery;
+    use codepuppy_session::EngineControl;
+
+    for is_late in [false, true] {
+        let root = TempRoot::new("send-now-moves", BuildChannel::Dev);
+        let setup = RetiringSetup::start(&root, false, false);
+        let (window, engine) = (setup.w2.as_ref().unwrap().0, &setup.outside.engine);
+        poll_until(&setup.host, "the message in the queue", |host| {
+            let snapshot = host.session_snapshot();
+            snapshot.timeline(&setup.ses_b).is_some_and(|chat| !chat.dock().queue().is_empty())
+        });
+        engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent; 3]);
+        let before = is_late.then(|| engine.prompts.hold());
+        let _open = before.clone().map(OpenOnDrop);
+        if let Some(before) = &before {
+            press_send(&setup.host, setup.w1, "goes before");
+            poll_until(&setup.host, "the one before", |_| before.entered() == 1);
+        } else {
+            engine.take_folder_back();
+        }
+        setup.host.conversation_action(window, ConversationAction::SelectTier(PermissionTier::Ask)).unwrap();
+        setup.host.conversation_action(window, ConversationAction::SteerQueued(setup.item_b.clone())).unwrap();
+        if let Some(before) = &before {
+            engine.take_folder_back();
+            before.open();
+        }
+        let asked = || {
+            let controls = engine.controls_by_generation.lock().unwrap();
+            let of = |is_it: &dyn Fn(&EngineControl) -> bool| controls.iter().filter(|(_, asked)| is_it(asked)).count();
+            let ends = |asked: &EngineControl| matches!(asked, EngineControl::Interrupt { session, .. } if *session == setup.ses_b);
+            (of(&|asked| matches!(asked, EngineControl::SendNow(_))), of(&ends))
+        };
+        for _ in 0..500 {
+            if asked() != (0, 0) {
+                break;
+            }
+            setup.host.poll_background();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(asked(), (0, 1), "late: {is_late}: sent now there, and what its chat did ended");
+        assert_eq!(setup.host.job_error(window), None, "late: {is_late}");
+
+        setup.both_rest();
+        let all = if is_late { 3 } else { 2 };
+        poll_until(&setup.host, "all on the next engine", |_| setup.on_the_next().len() == all);
+        assert_eq!(setup.on_the_next()[0], setup.item_b.as_str(), "late: {is_late}: the one of the press first");
+        let sent = engine.prompts.submitted();
+        let sent = sent.iter().rfind(|sent| sent.message_id.as_str() == setup.item_b.as_str()).unwrap();
+        assert_eq!((sent.delivery, sent.tier), (PromptDelivery::Steer, Some(PermissionTier::Ask)), "late: {is_late}");
+        setup.end();
+    }
+}
+
+/// A message is on its way to an engine and waits for the one before it as a folder is taken back. That engine does not
+/// get it any more, and the next one does, once.
+#[test]
+fn a_folder_taken_back_as_a_message_leaves_keeps_it_from_that_engine() {
+    use codepuppy_session::outgoing::OutgoingPlace;
+
+    let root = TempRoot::new("send-fence-at-the-door", BuildChannel::Dev);
+    let setup = RetiringSetup::start(&root, false, false);
+    let window = setup.w2.as_ref().unwrap().0;
+    let answers = setup.outside.engine.prompts.hold();
+    let _open = OpenOnDrop(Arc::clone(&answers));
+    press_send(&setup.host, setup.w1, "goes before");
+    poll_until(&setup.host, "the one before", |_| answers.entered() == 1);
+    press_send(&setup.host, window, "is late");
+    let place = |host: &DesktopHost| {
+        let snapshot = host.session_snapshot();
+        let late = snapshot.outgoing.iter().find(|(_, sent)| sent.submission.text == "is late");
+        late.map(|(id, sent)| (id.clone(), sent.place))
+    };
+    let goes = |host: &DesktopHost| matches!(place(host), Some((_, OutgoingPlace::Going { .. })));
+    poll_until(&setup.host, "the message on its way", goes);
+    let late = place(&setup.host).unwrap().0;
+
+    setup.outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent; 3]);
+    setup.outside.engine.take_folder_back();
+    answers.open();
+    poll_until(&setup.host, "what became of it", |host| !goes(host));
+    let sent = || {
+        let sent = setup.outside.engine.submitted_by_generation.lock().unwrap();
+        let of_it = |is_first: bool| {
+            let to = sent.iter().filter(|(engine, _)| (*engine == setup.gen1) == is_first);
+            to.filter(|(_, sent)| sent.message_id == late).count()
+        };
+        (of_it(true), of_it(false))
+    };
+    assert_eq!(sent(), (0, 0), "the engine that still has the folder, and the next one");
+    setup.both_rest();
+    poll_until(&setup.host, "all on the next engine", |_| setup.on_the_next().len() == 4);
+    setup.host.flush_background();
+    assert_eq!(sent(), (0, 1));
+    setup.end();
+}
+
+/// The window of a chat is closed, and what became of its message is not known. Nobody can look for it, so the engine
+/// is not kept for it.
+#[test]
+fn a_message_without_a_window_whose_answer_is_lost_keeps_no_engine() {
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::session::PromptAdmission;
+    use codepuppy_engine::EngineLiveNotification;
+    use codepuppy_session::timeline::{LiveEvent, TimelineEvent};
+
+    let root = TempRoot::new("send-lost-windowless", BuildChannel::Dev);
+    let setup = RetiringSetup::start(&root, true, false);
+    let engine = &setup.outside.engine;
+    engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
+    engine.prompts.admissions.lock().unwrap().extend([PromptAdmission::Admitted, ambiguous(AmbiguousCause::Timeout)]);
+    let next = codepuppy_contracts::entities::EngineGeneration::new(setup.gen1.get() + 1);
+    let said = HistorySnapshot {
+        generation: next,
+        seq: EventSeq::new(5),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+        checkpoint: None,
+        last_agent: None,
+        last_model: None,
+    };
+    engine.live.histories.lock().unwrap().insert(setup.ses_a.clone(), said);
+    engine.take_folder_back();
+    setup.are_here();
+    setup.both_rest();
+    poll_until(&setup.host, "both on the next engine", |_| setup.on_the_next().len() == 2);
+    setup.host.flush_background();
+    assert_eq!(setup.on_the_next()[1], setup.item_b.to_string(), "the one whose answer is lost");
+    let stops = engine.stop_count();
+
+    // The other chat is done.
+    assert_eq!(engine.submitted_by_generation.lock().unwrap().last().unwrap().0, next);
+    engine.live.report(EngineLiveNotification::SessionEvent {
+        session: setup.ses_a.clone(),
+        directory: Ok(setup.dir_a.clone()),
+        event: LiveEvent { generation: next, seq: EventSeq::new(9), event: TimelineEvent::ExecutionIdle },
+    });
+    for _ in 0..500 {
+        setup.outside.idle();
+        if engine.stop_count() > stops {
+            break;
+        }
+        setup.host.poll_background();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(engine.stop_count(), stops + 1, "the engine nobody needs");
     setup.end();
 }

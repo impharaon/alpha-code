@@ -6,9 +6,10 @@ use codepuppy_contracts::entities::{InboxItemId, MessageId};
 use codepuppy_contracts::permissions::PermissionTier;
 
 use super::{Composer, DraftId, KeptDraft, set};
+use crate::composer::ENGINE_AGENT;
 use crate::on_its_way::Repeated;
 use crate::outgoing::OutgoingWish;
-use crate::{Draft, DraftKey, ModelPick, ReviewComment, SessionService, Snapshot, unsent};
+use crate::{Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, unsent};
 
 /// A message that is set aside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,10 +24,11 @@ pub struct SetAside<'a> {
 }
 
 /// What the user has in the composer, out of the way while a message that was set aside goes out through it.
-#[derive(Debug)]
-#[must_use = "the composer is given back with `SessionService::lower`"]
-pub struct Lifted {
-    key: DraftKey,
+#[derive(Clone, Debug)]
+pub(crate) struct Lifted {
+    pub(crate) key: DraftKey,
+    /// What the chat goes on with, whatever the message goes out with.
+    pub(crate) goes_on: GoesOn,
     /// The message, which is as it was if it does not go out after all.
     id: DraftId,
     kept: KeptDraft,
@@ -39,8 +41,13 @@ pub struct Lifted {
     composer: Option<Composer>,
     is_composing: bool,
     latest: Option<MessageId>,
-    /// The tier and the model the composer showed.
-    shown: (Option<PermissionTier>, Option<ModelPick>),
+}
+
+impl Lifted {
+    /// What the user has in the composer, and the edit there.
+    pub(crate) const fn holds(&self) -> (Option<&Draft>, Option<&unsent::Aside>) {
+        (self.draft.as_ref(), self.before_edit.as_ref())
+    }
 }
 
 impl KeptDraft {
@@ -103,46 +110,56 @@ impl SessionService {
     /// The message `item` that is set aside in the chat of `key` is in the composer now, with the model, the tier and
     /// everything else it was sent with, to go out from there; what the user has there is given back with
     /// [`Self::lower`]. `runs_on` is the model the composer shows. `None` when `item` is not set aside.
-    pub fn lift(&mut self, key: &DraftKey, item: &InboxItemId, runs_on: Option<ModelPick>) -> Option<Lifted> {
+    pub fn lift(&mut self, key: &DraftKey, item: &InboxItemId, runs_on: Option<ModelPick>) -> Option<()> {
         let id = self.snapshot.beside_as(key, item)?;
         let kept = self.snapshot.unsent.drafts[&id].clone();
+        let tier = self.snapshot.chosen_tiers.remove(key);
+        let goes_on = self.goes_on_in(key, runs_on);
         let snapshot = &mut self.snapshot;
-        let shown = (snapshot.tier(key), runs_on);
         let lifted = Lifted {
             key: key.clone(),
+            goes_on,
             id,
             draft: snapshot.drafts.remove(key),
             comments: snapshot.comments.remove(key),
-            tier: snapshot.chosen_tiers.remove(key),
+            tier,
             pick: snapshot.picked_models.remove(key),
             before_edit: snapshot.aside.remove(key),
             back: self.back.remove(key),
             composer: self.typed.composers.remove(key),
             is_composing: self.composing.remove(key),
             latest: snapshot.latest.remove(key),
-            shown,
             kept,
         };
         set(&mut snapshot.chosen_tiers, key, lifted.kept.written.tier);
         set(&mut snapshot.picked_models, key, lifted.kept.written.pick.clone());
+        self.lifted = Some(lifted);
         self.take(id, key);
-        Some(lifted)
+        Some(())
+    }
+
+    /// What the chat of `key` goes on with, where nothing is chosen for the next message: with the tier of a new chat
+    /// where nobody knows one, and on `runs_on` where nobody knows a model.
+    fn goes_on_in(&self, key: &DraftKey, runs_on: Option<ModelPick>) -> GoesOn {
+        let (model, variant) = match (self.snapshot.bound_model(key), runs_on) {
+            (Some((model, variant)), _) => (Some(model.clone()), variant.cloned()),
+            (None, Some(on)) => (Some(on.model.engine_ref()), on.variant),
+            (None, None) => (None, None),
+        };
+        GoesOn {
+            tier: self.snapshot.tier(key).unwrap_or_default(),
+            agent: self.agent_to_name(key, &Draft::default()).unwrap_or_else(|| ENGINE_AGENT.to_owned()),
+            model,
+            variant,
+        }
     }
 
     /// The composer is as the user left it. The message that was [lifted](Self::lift) is on its way from here, or set
-    /// aside as before when it did not go out. The tier and the model it went with are its own: what is written next
-    /// goes on with those the composer showed, and with the tier of a new chat where it showed none.
-    pub fn lower(&mut self, lifted: Lifted) {
-        let Lifted { key, id, kept, draft, comments, mut tier, mut pick, before_edit, back, composer, .. } = lifted;
-        let has_gone = self.is_empty(&key);
-        if has_gone {
-            let (shown_tier, runs_on) = lifted.shown;
-            let shown = shown_tier.unwrap_or_default();
-            tier = tier.or(kept.written.tier.filter(|own| *own != shown).map(|_| shown));
-            let went_on = (kept.written.draft.model.as_ref(), kept.written.draft.variant.as_ref());
-            let is_another = |pick: &ModelPick| (Some(&pick.model.engine_ref()), pick.variant.as_ref()) != went_on;
-            let has_its_own = draft.as_ref().is_some_and(|draft| draft.model.is_some());
-            pick = pick.or_else(|| runs_on.filter(|runs_on| !has_its_own && is_another(runs_on)));
+    /// aside as before when it did not go out.
+    pub fn lower(&mut self) {
+        let Some(lifted) = self.lifted.take() else { return };
+        let Lifted { key, id, kept, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
+        if self.is_empty(&key) {
             self.snapshot.unsent.drafts.remove(&id);
         } else {
             self.snapshot.unsent.drafts.insert(id, KeptDraft { key: key.clone(), ..kept });

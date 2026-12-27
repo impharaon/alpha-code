@@ -41,7 +41,7 @@ use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{
     ADD, ADD_ROWS, APPROVAL, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES,
-    EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, QUEUE, REVERTED,
+    EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, GOES_BACK, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, QUEUE, REVERTED,
     REVERTED_DETAIL, STOP, UNDO_EDIT, elicitation_page,
 };
 use production::poll_until;
@@ -347,6 +347,33 @@ fn an_old_message_is_edited_and_sent_again() {
     let mut rt = window(&host);
     go_back_to(&host, &mut rt, &session);
     until(&mut rt, "the chat of before", |rt| rows(rt) == [said.as_str(), "nothing"]);
+    quit(host, vec![rt]);
+}
+
+/// A chat whose turn is still ending goes back once that is over. Until then it says so, and the message the user picks
+/// meanwhile is the one it goes back to.
+#[test]
+fn a_chat_that_still_answers_says_that_it_goes_back_when_its_turn_ends() {
+    let world = World::new("chat-edit-later");
+    let host = world.start();
+    let mut rt = window(&host);
+    let session = talk(&world, &mut rt);
+    send(&world, &mut rt, "one more");
+    world.engine.state().ends_slowly = true;
+    let staged = |world: &World| world.engine.asked(&format!("POST /api/session/{session}/revert/stage"));
+
+    let edit = edit_button(&rt, TALK[0]);
+    press(&mut rt, &edit);
+    until(&mut rt, "what it waits for", |rt| says(rt, GOES_BACK).is_some());
+    assert_eq!((staged(&world), value(&rt, COMPOSER).as_str(), says(&rt, REVERTED)), (1, "", None));
+
+    let edit = edit_button(&rt, TALK[2]);
+    press(&mut rt, &edit);
+    until(&mut rt, "the later press", |rt| staged(&world) == 2 && says(rt, GOES_BACK).is_some());
+    world.engine.end_turn(&session);
+    until(&mut rt, "the text of the message picked last", |rt| value(rt, COMPOSER) == TALK[2]);
+    until(&mut rt, "the way back", |rt| says(rt, REVERTED).is_some());
+    assert_eq!((staged(&world), says(&rt, GOES_BACK)), (3, None));
     quit(host, vec![rt]);
 }
 

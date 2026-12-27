@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
-use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
+use codepuppy_session::timeline::{HistoryCheckpoint, HistoryExecution, HistoryMessage};
 use codepuppy_session::{ChatListing, Helper, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
 use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
 use serde_json::Value;
@@ -447,7 +447,12 @@ pub(super) fn fetch(
     let last = last_prompt(&stored, &inbox);
     // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
     let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
-    let checkpoint = info.as_ref().and_then(checkpoint);
+    let checkpoint = match (&last, &info) {
+        // Nobody said anything that could be taken back.
+        (None, _) => Some(HistoryCheckpoint::End),
+        (Some(_), Some(info)) => Some(checkpoint(info).map_or(HistoryCheckpoint::End, HistoryCheckpoint::Before)),
+        (Some(_), None) => None,
+    };
     let last_model = last.as_ref().zip(info.as_ref()).and_then(|((message_id, _), info)| model_of(message_id, info));
     let last_agent = last.and_then(|(message_id, agent)| {
         let agent = match agent {

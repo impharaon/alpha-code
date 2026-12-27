@@ -108,7 +108,15 @@ mod tests {
         let chat =
             DraftKey { window: WindowId::new(1), workspace: key.workspace.clone(), session: Some(session.clone()) };
         let directory = CanonicalDirectory::new("/work/repo").unwrap();
-        let now = SendNow { key: chat, session: session.clone(), directory, item, tier: None, is_chosen: false };
+        let now = SendNow {
+            key: chat,
+            session: session.clone(),
+            directory,
+            item,
+            tier: None,
+            is_chosen: false,
+            is_kept: false,
+        };
         let controls = controls_of(vec![
             SessionEffect::Dock(DockEffect::SendNow(now.clone())),
             SessionEffect::Prefetch(PrefetchEffect::Start {

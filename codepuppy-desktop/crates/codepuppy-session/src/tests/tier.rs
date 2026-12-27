@@ -5,10 +5,10 @@ use codepuppy_contracts::entities::{EngineGeneration, MessageId};
 use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
 use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::AmbiguousCause;
-use codepuppy_contracts::session::PromptAdmission;
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
 
 use super::timeline::message;
-use super::{ScriptedEngine, ambiguous, dir, key, session};
+use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome, send_prepared};
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole};
@@ -554,4 +554,153 @@ fn what_is_sent_before_the_document_is_read_was_pressed_after_all_of_it() {
     sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
     sessions.apply(Command::UnsentRead { texts: kept }).unwrap();
     assert_eq!(sessions.snapshot().tier(&key(2, Some("ses_1"))), Some(read));
+}
+
+/// The chat is in `Ask`. A switch to another tier, by sending a waiting message now or by summing up, was asked for and
+/// nobody knows whether the engine did it: until something confirms a tier it may be in either, so the next press names
+/// its own.
+#[test]
+fn a_switch_nobody_confirmed_counts_until_a_tier_is_confirmed() {
+    use codepuppy_contracts::entities::InboxItemId;
+
+    use super::timeline::live;
+    use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
+    use crate::timeline::TimelineEvent;
+    use crate::{ControlFailure, EngineControl, SessionEffect};
+
+    let ways = [("sent now", false), ("summed up", true)];
+    let mut seen = Vec::new();
+    for (way, sums_up) in ways {
+        let mut sessions = SessionService::new();
+        let (chat, ses) = (key(1, Some("ses_1")), session("ses_1"));
+        let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::StillUnknown);
+        let ids = SequentialIdMint::default();
+        sessions.apply_live_event(ses.clone(), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("waits") }).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        let item = InboxItemId::new("msg_elsewhere").unwrap();
+        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        sessions.apply_live_event(ses.clone(), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
+        sessions.take_effects();
+
+        let choose = |sessions: &mut SessionService, tier| {
+            sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+        };
+        let now = |sessions: &mut SessionService| {
+            sessions.apply(Command::SendNow { key: chat.clone(), directory: dir(), item: item.clone() }).unwrap();
+            let effects = sessions.take_effects();
+            let [SessionEffect::Dock(DockEffect::SendNow(request))] = effects.as_slice() else { panic!("{effects:?}") };
+            request.clone()
+        };
+        let may_be_in = |sessions: &SessionService| sessions.snapshot().submitted_tier(&chat);
+        choose(&mut sessions, PermissionTier::FullUnsandboxed);
+        let lost = Err(ControlFailure::Unconfirmed);
+        let answered = if sums_up {
+            let asked = sessions.compact_chat(&chat, dir());
+            let Some(EngineControl::Compact { session, tier, .. }) = asked else { panic!("{asked:?}") };
+            Command::CompactAnswered { session, tier, result: lost }
+        } else {
+            Command::SendNowAnswered { request: now(&mut sessions), result: lost }
+        };
+        sessions.apply(answered).unwrap();
+        choose(&mut sessions, PermissionTier::Ask);
+        let widest = may_be_in(&sessions);
+        let request = now(&mut sessions);
+        let named = (request.tier, request.is_chosen);
+        sessions.apply(Command::SendNowAnswered { request, result: Ok(()) }).unwrap();
+        seen.push((way, widest, named, may_be_in(&sessions)));
+    }
+    let (ask, open) = (Some(PermissionTier::Ask), Some(PermissionTier::FullUnsandboxed));
+    assert_eq!(seen, ways.map(|(way, _)| (way, open, (ask, true), ask)));
+}
+
+/// "Send now" is a press as any other. The message goes on in the tier that was chosen then, also where the engine is in
+/// that already and is asked for none: the next engine gets it in that, and not in the wider one it was written in. With
+/// the same tier it goes on as it is, with the agent it names.
+#[test]
+fn a_message_that_is_sent_now_goes_on_in_the_tier_of_that_press() {
+    use codepuppy_contracts::entities::InboxItemId;
+
+    use super::timeline::live;
+    use crate::SessionEffect;
+    use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
+    use crate::timeline::TimelineEvent;
+
+    let ways = [
+        (PermissionTier::FullUnsandboxed, None, PermissionTier::ReadOnly),
+        (PermissionTier::FullUnsandboxed, None, PermissionTier::FullUnsandboxed),
+        (PermissionTier::Auto, Some("explains"), PermissionTier::Auto),
+    ];
+    let seen = ways.map(|(written_in, agent, now_in)| {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let (chat, ses) = (key(1, Some("ses_1")), session("ses_1"));
+        let engine = ScriptedEngine::new([], ReconcileOutcome::StillUnknown);
+        sessions.apply_live_event(ses.clone(), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
+        let mut items = Vec::new();
+        for (text, tier) in [("waits", written_in), ("and this", now_in)] {
+            choose(&mut sessions, &chat, tier);
+            if let Some(agent) = agent {
+                sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: Some(agent.to_owned()) }).unwrap();
+            }
+            send(&mut sessions, &chat, text, &engine, &ids);
+            let id = InboxItemId::new(engine.sent_ids().pop().unwrap().as_str()).unwrap();
+            let item = QueuedPrompt { id: id.clone(), text: text.to_owned(), delivery: PromptDelivery::Queue };
+            let seq = 2 + items.len() as u64;
+            sessions.apply_live_event(ses.clone(), live(1, seq, TimelineEvent::Inbox(InboxEvent::Enqueued { item })));
+            items.push(id);
+        }
+        sessions.take_effects();
+        sessions.apply(Command::SendNow { key: chat, directory: dir(), item: items[0].clone() }).unwrap();
+        let effects = sessions.take_effects();
+        let [SessionEffect::Dock(DockEffect::SendNow(request))] = effects.as_slice() else { panic!("{effects:?}") };
+        let goes_on = &sessions.snapshot().outgoing[&engine.sent_ids()[0]].submission;
+        (request.is_chosen, goes_on.tier, goes_on.agent.clone())
+    });
+    let agents = [READONLY_AGENT, UNSANDBOXED_AGENT, "explains"].map(|agent| Some(agent.to_owned()));
+    let expected = ways.iter().zip(agents).map(|((_, _, now_in), agent)| (false, Some(*now_in), agent));
+    assert_eq!(seen.to_vec(), expected.collect::<Vec<_>>());
+}
+
+/// A retry that is refused for certain takes back only itself, and one nobody heard of nothing of the one before. What
+/// the first went out in counts until it is known, and is what the chat ran in once it is found. Of several nobody heard
+/// of the widest counts.
+#[test]
+fn a_later_attempt_leaves_what_the_one_before_went_out_in() {
+    let (open, read) = (PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly);
+    let refused = || definite(DefiniteSendError::SelectionFailed);
+    let lost = || ambiguous(AmbiguousCause::Timeout);
+    let ways = [
+        ("refused", [open, read], vec![lost(), refused()]),
+        ("refused, then lost", [open, read], vec![lost(), refused(), lost()]),
+        ("lost, then lost", [open, read], vec![lost(), lost()]),
+        ("lost, then refused twice", [open, read], vec![lost(), refused(), refused()]),
+        ("a wider one refused, then lost", [read, open], vec![lost(), refused(), lost()]),
+        ("a wider one lost, then lost", [read, open], vec![lost(), lost(), lost()]),
+    ];
+    let seen = ways.map(|(way, tiers, answers)| {
+        let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+        let presses = answers.len();
+        let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("reads and writes") }).unwrap();
+        for press in 0..presses {
+            choose(&mut sessions, &chat, tiers.get(press).copied().unwrap_or(read));
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        }
+        let may_be_in = sessions.snapshot().submitted_tier(&chat);
+        engine.set_probe(ReconcileOutcome::Accepted);
+        let id = engine.sent_ids().remove(0);
+        assert_eq!(sessions.reconcile(&id, &engine).unwrap(), ReconcileOutcome::Accepted);
+        let snapshot = sessions.snapshot();
+        (way, may_be_in, snapshot.submitted_tier(&chat), snapshot.tier(&chat))
+    });
+    let expected = [
+        ("refused", open),
+        ("refused, then lost", open),
+        ("lost, then lost", open),
+        ("lost, then refused twice", open),
+        ("a wider one refused, then lost", read),
+        ("a wider one lost, then lost", open),
+    ];
+    assert_eq!(seen, expected.map(|(way, tier)| (way, Some(tier), Some(tier), Some(read))));
 }

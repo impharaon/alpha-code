@@ -9,9 +9,11 @@ use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use super::*;
 use crate::composer::{SentCommand, SlashCall};
 use crate::service::{probe_outgoing, probe_submission, send_prepared};
-use crate::{CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort};
+use crate::{CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, send_what_did_not_arrive};
 
 const CALLS: [&str; 2] = ["/init", "/review"];
+/// How often the user presses: one that came back can be sent once more.
+const PRESSES: usize = 3;
 /// How much can go wrong or be changed on one way: another run is one of it.
 const WRONG: u8 = 2;
 
@@ -21,7 +23,7 @@ struct Commands {
     /// The application and its engine go on all the time, and the user changes the order. Else they end.
     is_one_run: bool,
     window: u64,
-    /// The messages in the order they were pressed, each with the command it is.
+    /// The messages in the order they were pressed, each with the command it is. One is known by its place here.
     pressed: Vec<(MessageId, usize)>,
     /// How often the application started again, each time with the clock turned back: what is sent then has a lower id.
     restarts: u8,
@@ -34,7 +36,7 @@ struct Commands {
     seq: u64,
     engine: u8,
     engine_runs: bool,
-    /// The commands the engine carried out.
+    /// The messages the engine carried out.
     ran: Vec<usize>,
     /// Those that were lost on the way there and may still arrive. One that was looked for and had left nothing does
     /// not: that is as far as an engine that takes no id for a command can be asked.
@@ -180,7 +182,7 @@ impl Commands {
 
     fn chat(&self) -> Chat {
         let ran = &self.ran[..self.looked.unwrap_or(self.ran.len())];
-        let made = ran.iter().map(|call| made_by(*call).as_str().to_owned());
+        let made = ran.iter().map(|press| made_by(*press).as_str().to_owned());
         let has = made.chain(["msg_old".to_owned()]).collect();
         Chat { has, refuses: false, is_called: AtomicBool::new(false) }
     }
@@ -203,8 +205,8 @@ impl Commands {
         self.jobs.iter().any(is_sent) && self.sessions.snapshot().command_of(id).is_some()
     }
 
-    fn call_of(&self, id: &MessageId) -> usize {
-        self.pressed.iter().find(|(message, _)| message == id).unwrap().1
+    fn press_of(&self, id: &MessageId) -> usize {
+        self.pressed.iter().position(|(message, _)| message == id).unwrap()
     }
 
     fn hears(&mut self, event: TimelineEvent, fx: &Fixture) {
@@ -213,12 +215,12 @@ impl Commands {
         self.sessions.apply_live_event(fx.session_id.clone(), live);
     }
 
-    /// The engine has `call`, and says so.
-    fn arrives(&mut self, call: usize, fx: &Fixture) {
-        self.late.remove(&call);
-        self.ran.push(call);
+    /// The engine has the message `press`, and says so.
+    fn arrives(&mut self, press: usize, fx: &Fixture) {
+        self.late.remove(&press);
+        self.ran.push(press);
         self.hears(TimelineEvent::ExecutionStarted { turn_id: None }, fx);
-        self.hears(started(&made_by(call)), fx);
+        self.hears(started(&made_by(press)), fx);
     }
 
     fn goes_wrong(&self) -> Option<Self> {
@@ -247,7 +249,7 @@ impl Commands {
 
     fn the_answer(&self, index: usize, fx: &Fixture, out: &mut Vec<(CommandEvent, bool, Self)>) {
         let (step, id, is_taken_in) = self.jobs[index].clone();
-        let call = self.call_of(&id);
+        let press = self.press_of(&id);
         let mut ends = |event: CommandEvent, is_free: bool, end: &mut dyn FnMut(&mut Self)| {
             let next = if is_free { Some(self.clone()) } else { self.goes_wrong() };
             let Some(mut next) = next else { return };
@@ -260,7 +262,7 @@ impl Commands {
         };
         let command = self.sessions.snapshot().command_of(&id).cloned();
         match step {
-            ActiveStep::Save { for_engine } => ends(CommandEvent::Saved(call), true, &mut |next| {
+            ActiveStep::Save { for_engine } => ends(CommandEvent::Saved(press), true, &mut |next| {
                 next.sessions.settle_outgoing_save(&id, for_engine, true, next.now_ms);
             }),
             // One is handed over after the other.
@@ -273,39 +275,58 @@ impl Commands {
                 let prepared = self.sessions.snapshot().prepared(&id).unwrap();
                 let nobody_knows = PromptReceipt { command: command.clone(), ..unknown() };
                 let chat = self.chat();
-                let receipt = send_prepared(&chat, prepared.submission(), prepared.looked());
+                let send = |chat: &Chat| {
+                    send_what_did_not_arrive(chat, &prepared, |said, looked| send_prepared(chat, said, looked))
+                };
+                let receipt = send(&chat);
+                // What it was before the user sent it again is looked for with it.
+                let left_nothing = |sent: &&PromptSubmissionSnapshot| {
+                    let command = prepared.commands.get(&sent.message_id);
+                    probe_submission(&chat, sent, command) == ReconcileOutcome::Absent
+                };
+                let before = prepared.unclear.iter().map(|sent| &sent.submission).filter(left_nothing);
+                let left_nothing: Vec<_> = before.map(|sent| self.press_of(&sent.message_id)).collect();
+                let looks = |next: &mut Self| next.late.retain(|press| !left_nothing.contains(press));
                 let goes = !is_taken_in && chat.is_called.load(Ordering::SeqCst);
                 let runs = self.runs(engine);
-                ends(CommandEvent::SendLost(call), !runs, &mut |next| {
+                ends(CommandEvent::SendLost(press), !runs, &mut |next| {
                     sent(next, nobody_knows.clone());
-                    next.late.extend((runs && goes).then_some(call));
+                    if runs && goes {
+                        looks(next);
+                        next.late.insert(press);
+                    }
                 });
                 if !self.runs(engine) {
                     return;
                 }
                 if is_taken_in {
-                    ends(CommandEvent::SendAdmitted(call), true, &mut |next| {
+                    ends(CommandEvent::SendAdmitted(press), true, &mut |next| {
                         sent(next, PromptReceipt { command: command.clone(), ..PromptAdmission::Admitted.into() });
                     });
                     return;
                 }
                 if !goes {
-                    ends(CommandEvent::NotSent(call), true, &mut |next| sent(next, receipt.clone()));
+                    ends(CommandEvent::NotSent(press), true, &mut |next| {
+                        sent(next, receipt.clone());
+                        looks(next);
+                    });
                     if self.looked.is_none() && !self.late.is_empty() {
                         let next = Self { looked: Some(self.ran.len()), ..self.clone() };
-                        out.push((CommandEvent::Looked(call), true, next));
+                        out.push((CommandEvent::Looked(press), true, next));
                     }
                     return;
                 }
                 let refusing = Chat { refuses: true, ..self.chat() };
-                let refused = send_prepared(&refusing, prepared.submission(), prepared.looked());
-                ends(CommandEvent::SendRefused(call), false, &mut |next| {
+                let refused = send(&refusing);
+                ends(CommandEvent::SendRefused(press), false, &mut |next| {
                     sent(next, refused.clone());
+                    looks(next);
                     // It was looked for before it went once more.
-                    next.late.remove(&call);
+                    next.late.remove(&press);
                 });
                 let mut next = self.clone();
                 next.jobs[index].2 = true;
+                looks(&mut next);
                 // What an earlier run left goes out only when the user sends it.
                 let is_going = |rec: &OutgoingRecord| {
                     !(rec.from_restart || rec.waits_for_user())
@@ -315,19 +336,20 @@ impl Commands {
                 let is_now = self.sessions.snapshot().outgoing[&id].wish == OutgoingWish::Now;
                 next.overtook |=
                     !is_now && before.any(|id| self.sessions.snapshot().outgoing.get(id).is_some_and(is_going));
-                next.arrives(call, fx);
-                out.push((CommandEvent::TakenIn(call), true, next));
+                next.arrives(press, fx);
+                out.push((CommandEvent::TakenIn(press), true, next));
             }
             // A command is in no queue it could be taken out of.
-            ActiveStep::Withdraw { .. } => panic!("{} is withdrawn", CALLS[call]),
+            ActiveStep::Withdraw { .. } => panic!("{} is withdrawn", CALLS[self.pressed[press].1]),
             ActiveStep::Ask { .. } if self.looked.is_some() => {}
             ActiveStep::Ask { engine } => {
-                let prepared = self.sessions.snapshot().prepared(&id).unwrap();
-                let found = self.runs(engine).then(|| probe_outgoing(&self.chat(), &prepared));
-                ends(CommandEvent::Asked(call), true, &mut |next| {
+                // One that a later press took the place of is none any more, whatever is said of it.
+                let prepared = self.sessions.snapshot().prepared(&id).filter(|_| self.runs(engine));
+                let found = prepared.map(|prepared| probe_outgoing(&self.chat(), &prepared));
+                ends(CommandEvent::Asked(press), true, &mut |next| {
                     let (found, now_ms) = (found.unwrap_or(QueuedProbe::StillUnknown), next.now_ms);
                     if found == QueuedProbe::Absent {
-                        next.late.remove(&call);
+                        next.late.remove(&press);
                     }
                     next.sessions.settle_outgoing_ask(&id, engine, found, false, now_ms);
                 });
@@ -350,9 +372,9 @@ impl Commands {
     }
 }
 
-/// The message the engine makes of `call`, which has an id of the engine.
-fn made_by(call: usize) -> MessageId {
-    MessageId::new(format!("msg_of{call}")).unwrap()
+/// The message the engine makes of the one that was pressed as `press`, which has an id of the engine.
+fn made_by(press: usize) -> MessageId {
+    MessageId::new(format!("msg_of{press}")).unwrap()
 }
 
 impl Walked for Commands {
@@ -375,13 +397,12 @@ impl Walked for Commands {
             )
         };
         let had = |sent: &SentCommand| {
-            let of = |call: usize| u8::from(sent.had(made_by(call).as_str())) << call;
-            of(0) | of(1) | u8::from(sent.had("msg_old")) << 2
+            let of = |press: usize| u8::from(sent.had(made_by(press).as_str())) << press;
+            (0..PRESSES).map(of).sum::<u8>() | u8::from(sent.had("msg_old")) << PRESSES
         };
-        let place = |id: &MessageId| self.pressed.iter().position(|(message, _)| message == id).unwrap();
         let command = |(id, _): &(MessageId, usize)| {
             let of = snapshot.commands.get(id)?;
-            let others = of.sent.others.iter().map(|(id, other)| (place(id), had(other)));
+            let others = of.sent.others.iter().map(|(id, other)| (self.press_of(id), had(other)));
             Some((of.may_run, had(&of.sent), others.collect()))
         };
         CommandKey {
@@ -397,7 +418,7 @@ impl Walked for Commands {
             commands: self.pressed.iter().map(command).collect(),
             is_to_be_sent: [0, 1].map(|call| self.is_to_be_sent(call, fx)),
             is_at_work: snapshot.timeline(&fx.session_id).is_some_and(|chat| chat.is_at_work()),
-            lost: self.sessions.lost_engines.len(),
+            lost: self.sessions.snapshot().lost_engines.len(),
         }
     }
 
@@ -405,16 +426,14 @@ impl Walked for Commands {
         let mut out = Vec::new();
         let key = fx.key_for(self.window);
         let typed = CALLS.iter().position(|call| self.typed(fx) == *call);
-        // One that came back can be sent once more.
-        if let Some(call) = typed.filter(|_| self.pressed.len() < 3) {
+        if let Some(call) = typed.filter(|_| self.pressed.len() < PRESSES) {
             let mut next = self.clone();
             let ids = TimestampedIdMint::new(i64::from(WRONG - self.restarts), 1);
             (0..self.pressed.len()).for_each(|_| drop(ids.mint_message_id()));
             let prepared =
                 next.sessions.prepare_prompt_submission(&key, fx.directory.clone(), PromptOrigin::Composer, &ids);
             let id = prepared.unwrap().submission().message_id.clone();
-            next.pressed.retain(|(message, _)| *message != id);
-            let is_first = next.pressed.is_empty() && self.pressed.is_empty();
+            let is_first = self.pressed.is_empty();
             next.pressed.push((id, call));
             if is_first {
                 next.sessions.apply(Command::EditDraft { key: key.clone(), text: String::from(CALLS[1]) }).unwrap();
@@ -432,16 +451,16 @@ impl Walked for Commands {
                 && !rec.is_in_draft()
             {
                 next.sessions.set_outgoing_wish(id, OutgoingWish::Now);
-                out.push((CommandEvent::Now(self.call_of(id)), false, next));
+                out.push((CommandEvent::Now(self.press_of(id)), false, next));
             }
             if self.engine_runs && rec.is_in_draft() && rec.active_step.is_none() && self.looked.is_none() {
                 let found = probe_submission(&self.chat(), &rec.submission, snapshot.command_of(id));
                 let mut next = self.clone();
                 next.sessions.settle_reconcile_probe(id, found).unwrap();
                 if found == ReconcileOutcome::Absent {
-                    next.late.remove(&self.call_of(id));
+                    next.late.remove(&self.press_of(id));
                 }
-                out.push((CommandEvent::LookedUp(self.call_of(id)), true, next));
+                out.push((CommandEvent::LookedUp(self.press_of(id)), true, next));
             }
             let due = rec.retry_at_ms.map(|wait| wait.due_ms());
             if let Some(due) = due.filter(|due| self.now_ms < *due && *due < u64::MAX) {
@@ -462,7 +481,7 @@ impl Walked for Commands {
         if !self.engine_runs {
             next.seq += 1;
             (next.engine, next.engine_runs) = (self.engine + 1, true);
-            let said = self.ran.iter().map(|call| made_by(*call));
+            let said = self.ran.iter().map(|press| made_by(*press));
             let said = [MessageId::new("msg_old").unwrap()].into_iter().chain(said);
             let messages = said.map(|id| super::super::timeline::message(id.as_str(), MessageRole::User, Vec::new()));
             let snapshot = crate::timeline::HistorySnapshot {
@@ -473,10 +492,10 @@ impl Walked for Commands {
             out.push((CommandEvent::EngineStarts, true, next));
             return Ok(out);
         }
-        for call in &self.late {
+        for press in &self.late {
             let mut next = self.clone();
-            next.arrives(*call, fx);
-            out.push((CommandEvent::ArrivesLate(*call), false, next));
+            next.arrives(*press, fx);
+            out.push((CommandEvent::ArrivesLate(*press), false, next));
         }
         if let Some(mut next) = self.goes_wrong().filter(|_| self.is_one_run) {
             next.hears(TimelineEvent::ExecutionStarted { turn_id: None }, fx);
@@ -497,32 +516,31 @@ impl Walked for Commands {
         let snapshot = self.sessions.snapshot();
         let shown = snapshot.on_its_way(&fx.key_for(self.window));
         for (call, text) in CALLS.iter().enumerate() {
-            let has_run = self.ran.iter().filter(|ran| **ran == call).count();
-            if has_run > 1 {
-                return Err(format!("I1: {text} is carried out twice"));
-            }
-            let mut messages = self.pressed.iter().filter(|(_, of)| *of == call).map(|(id, _)| id).peekable();
+            let mut messages = self.pressed.iter().enumerate().filter(|(_, (_, of))| *of == call).peekable();
             if messages.peek().is_none() {
                 continue;
             }
-            let (mut is_known, mut is_on_its_way) = (false, false);
-            for id in messages {
+            let (mut is_known, mut is_on_its_way, mut has_run) = (false, false, false);
+            for (press, (id, _)) in messages {
+                let ran = self.ran.iter().filter(|ran| **ran == press).count();
+                if ran > 1 {
+                    return Err(format!("I1: {text}, sent once, is carried out twice"));
+                }
                 let is_going = snapshot.outgoing.get(id).is_some_and(|rec| !rec.is_in_draft());
-                is_known |= snapshot.is_admitted(id);
-                is_on_its_way |= is_going;
-                if is_going && !self.is_handed_over(id) && !shown.iter().any(|sent| sent.message == id) && has_run == 0
-                {
+                if is_going && !self.is_handed_over(id) && !shown.iter().any(|sent| sent.message == id) && ran == 0 {
                     return Err(format!("V: {text} is with no engine and is not to be seen"));
                 }
+                if snapshot.is_admitted(id) && ran == 0 {
+                    return Err(format!("C: {text} is said to be carried out and never was"));
+                }
+                (is_known, is_on_its_way) = (is_known || snapshot.is_admitted(id), is_on_its_way || is_going);
+                has_run |= ran > 0;
             }
             let is_to_be_sent = self.is_to_be_sent(call, fx);
-            if is_known && has_run == 0 {
-                return Err(format!("C: {text} is said to be carried out and never was"));
-            }
             if is_known && is_to_be_sent {
                 return Err(format!("I2: {text} is known to be carried out and is there to be sent again"));
             }
-            if !is_known && !is_on_its_way && !is_to_be_sent && has_run == 0 {
+            if !is_known && !is_on_its_way && !is_to_be_sent && !has_run {
                 return Err(format!("I2: {text} is nowhere"));
             }
         }
@@ -534,7 +552,9 @@ impl Walked for Commands {
         let is_somewhere = |call: usize| {
             let mut messages = self.pressed.iter().filter(|(_, of)| *of == call);
             // The next run does not know any more what an engine told this one.
-            self.is_to_be_sent(call, fx) || self.ran.contains(&call) || messages.any(|(id, _)| snapshot.is_admitted(id))
+            self.is_to_be_sent(call, fx)
+                || self.ran.iter().any(|press| self.pressed[*press].1 == call)
+                || messages.any(|(id, _)| snapshot.is_admitted(id))
         };
         snapshot.outgoing.values().all(OutgoingRecord::is_in_draft) && [0, 1].into_iter().all(is_somewhere)
     }

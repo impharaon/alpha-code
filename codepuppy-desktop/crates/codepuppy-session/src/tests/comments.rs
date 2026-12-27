@@ -351,3 +351,59 @@ fn editing_a_message_restores_its_comments_and_undo_brings_back_prior_comments()
     assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("before draft"));
     assert_eq!(notes(&sessions, &chat), ["keep prior"]);
 }
+
+/// What goes to the engine with it is what makes it the same message: a comment that is about another turn by now says so.
+#[test]
+fn a_message_whose_comment_is_outdated_since_is_another_message() {
+    for is_outdated in [false, true] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        write(&mut sessions, &chat, "check it");
+        sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "let a = 1;"), String::from("why"));
+        let first = send(&mut sessions, &chat, &ids, ambiguous(AmbiguousCause::Timeout).into());
+        let now = sessions.prepare_with_comments(&chat, dir(), PromptOrigin::Composer, &ids, &|_| is_outdated).unwrap();
+        let again = now.submission();
+        assert_eq!((again.message_id == first.message_id, again.parts == first.parts), (!is_outdated, !is_outdated));
+    }
+}
+
+/// The user removes a message with a comment while a later one that was made of it is a draft again. The comment stays
+/// there until the engine turns out to have been at the removed one already: that has it then, and no draft does.
+#[test]
+fn the_comment_of_a_removed_message_is_gone_once_that_was_carried_out() {
+    use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
+
+    use crate::OutgoingPlace;
+    use crate::outgoing::LeavingStep;
+
+    let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    let says = |sessions: &mut SessionService, text: &str| {
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+    };
+    says(&mut sessions, "one");
+    sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), String::from("why"));
+    let mut sent = Vec::new();
+    let lost = PromptReceipt::from(ambiguous(AmbiguousCause::Timeout));
+    for (then, receipt) in [("one, but better", lost), ("", definite(DefiniteSendError::Conflict).into())] {
+        let pressed = prepared(&mut sessions, &chat, &ids);
+        let id = pressed.submission().message_id.clone();
+        sessions.begin_prompt_submission(pressed);
+        if let Some(first) = sent.first() {
+            let (engine, step) = (EngineGeneration::new(1), LeavingStep::Withdraw);
+            sessions.snapshot.outgoing.get_mut(first).unwrap().place = OutgoingPlace::Leaving { engine, step };
+        }
+        sessions.settle_prompt_submission(&id, receipt).unwrap();
+        if !then.is_empty() {
+            says(&mut sessions, then);
+        }
+        sent.push(id);
+    }
+    let there = |sessions: &SessionService| {
+        let text = sessions.snapshot().drafts.get(&chat).map(|draft| draft.text.clone());
+        (text.unwrap_or_default(), sessions.snapshot().comments_of(&chat).len())
+    };
+    sessions.delete_waiting(&chat, &InboxItemId::new(sent[0].as_str()).unwrap()).unwrap();
+    let removed = there(&sessions);
+    sessions.settle_outgoing_delivered(&sent[0]);
+    let better = || String::from("one, but better");
+    assert_eq!((removed, there(&sessions)), ((better(), 1), (better(), 0)));
+}

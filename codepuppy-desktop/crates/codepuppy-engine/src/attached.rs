@@ -5,14 +5,17 @@
 //! file. The one for documents reads below the folder of the chat only, so a document is copied there; a clip is
 //! read where it is.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Error, ErrorKind, Result, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_platform::crypto::encode_base64;
-use codepuppy_platform::network::cloud::attachment::attachment_bytes;
+use codepuppy_platform::fs_identity::file_revision;
+use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
 use codepuppy_session::timeline::AttachmentPart;
 use codepuppy_session::{MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,8 @@ const OWN_DIRECTORY: &str = ".codepuppy";
 const MAX_NAME_CHARS: usize = 128;
 /// A record is some hundred bytes; what is larger is none.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// As much of a file is read to see whether it is still the one that was sent; no larger clip gets a transcript either.
+const MAX_COMPARED_BYTES: u64 = 100 * 1024 * 1024;
 
 impl Reader {
     /// The one for a file called `name`: the tools go by the extension.
@@ -90,9 +95,8 @@ struct ClipRecord {
     duration_ms: Option<u64>,
 }
 
-/// What the engine gets for the file at `path` that is attached to `message` as its attachment number `index`,
-/// for a chat in `folder`. `None` for a file that goes along as it is: a picture, a text, a folder.
-pub(crate) fn record_of(path: &Path, folder: &Path, message: &MessageId, index: usize) -> Result<Option<Value>> {
+/// What the engine gets for the file at `path` that is attached to `message`, for a chat in `folder`. `None` for a file that goes along as it is: a picture, a text, a folder.
+pub(crate) fn record_of(path: &Path, folder: &Path, message: &MessageId) -> Result<Option<Value>> {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     if let Some(kind) = classify_attachment(&name, "").media() {
         let kind = match kind {
@@ -104,8 +108,12 @@ pub(crate) fn record_of(path: &Path, folder: &Path, message: &MessageId, index: 
         return Ok(Some(under(CLIP, &record)?));
     }
     let Some(reader) = Reader::of(&name).filter(|_| !path.is_dir()) else { return Ok(None) };
-    let copy = format!("attachments/{}/{}", copy_id(message, index), copy_name(&name, reader));
-    let size = put_copy(path, folder, &copy)?;
+    let copy = copy_of(path, reader, message);
+    let size = match size_of_copy(folder, &copy) {
+        // The one that was made as the message went out first: that is what the user sent.
+        Some(size) => size,
+        None => put_copy(path, folder, &copy)?,
+    };
     let record = DocumentRecord { v: 1, name, mime: reader.mime().to_owned(), size, path: copy, reader };
     Ok(Some(under(DOCUMENT, &record)?))
 }
@@ -115,9 +123,99 @@ fn under(name: &str, record: &impl Serialize) -> Result<Value> {
     Ok(json!({ "uri": format!("data:text/plain;base64,{}", encode_base64(&bytes)), "name": name }))
 }
 
+/// Where the copy of the document at `path` is that is attached to `message`, seen from [`OWN_DIRECTORY`].
+fn copy_of(path: &Path, reader: Reader, message: &MessageId) -> String {
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    format!("attachments/{}/{}", copy_id(message, path), copy_name(&name, reader))
+}
+
+/// How large `copy` is, when `folder` has it. A link in its place, or on the way there, is none.
+fn size_of_copy(folder: &Path, copy: &str) -> Option<u64> {
+    let there = folder.canonicalize().ok()?.join(OWN_DIRECTORY).join(copy);
+    let is_there = there.canonicalize().is_ok_and(|real| real == there);
+    fs::metadata(&there).ok().filter(|copy| is_there && copy.is_file()).map(|copy| copy.len())
+}
+
+/// Whether `part` of `submission` goes out as the copy that is there of it, whatever became of the file itself.
+pub fn is_copied(submission: &PromptSubmissionSnapshot, part: &PromptPartSnapshotV1) -> bool {
+    let copy = attached_at(part).and_then(|path| copy_in(submission, &path));
+    copy.is_some_and(|copy| size_of_copy(Path::new(submission.directory.as_str()), &copy).is_some())
+}
+
+fn copy_in(submission: &PromptSubmissionSnapshot, path: &Path) -> Option<String> {
+    let reader = Reader::of(&path.file_name()?.to_string_lossy())?;
+    Some(copy_of(path, reader, &submission.message_id))
+}
+
+/// Makes the copies of `submission` that are not there yet, each of the file as `at_press` knows it. Returns the name of
+/// the one that is another by now, of which there is no copy then. One that cannot be made is told as it goes out.
+pub fn copy_as_pressed(
+    submission: &PromptSubmissionSnapshot,
+    at_press: &BTreeMap<String, Sha256Digest>,
+) -> Option<String> {
+    let folder = Path::new(submission.directory.as_str());
+    submission.parts.iter().find_map(|part| {
+        let PromptPartSnapshotV1::File { url, filename, .. } = part else { return None };
+        let (path, was) = attached_at(part).zip(at_press.get(url))?;
+        if is_copied(submission, part) || record_of(&path, folder, &submission.message_id).is_err() || is_at(&path, was)
+        {
+            return None;
+        }
+        if let Some(copy) = copy_in(submission, &path) {
+            fs::remove_file(folder.join(OWN_DIRECTORY).join(copy)).ok();
+        }
+        filename.clone().or_else(|| Some(path.file_name()?.to_string_lossy().into_owned()))
+    })
+}
+
+/// What the files are that `submission` has attached, each by its address, as the system says it without a look at what
+/// is in them. A larger one than a message takes whole is not told: what the system says of it changes by itself. `None`
+/// where there is none to tell.
+pub fn versions_of(submission: &PromptSubmissionSnapshot) -> Option<BTreeMap<String, Sha256Digest>> {
+    let files = submission.parts.iter().filter_map(|part| match part {
+        PromptPartSnapshotV1::File { url, .. } => Some((url, attached_at(part)?)),
+        _ => None,
+    });
+    let files = files.filter(|(_, path)| is_read_whole(path));
+    let files: BTreeMap<_, _> = files.filter_map(|(url, path)| Some((url.clone(), version_at(&path)?))).collect();
+    (!files.is_empty()).then_some(files)
+}
+
+/// The files `at_press` has, each by what is in it as it was then. One that changed since stays as it was told.
+pub fn read_as_pressed(at_press: &BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
+    let read = |url: &str, was| {
+        let path = attachment_path(url)?;
+        // It is what it was as this was read.
+        file_revision(&path, MAX_COMPARED_BYTES).ok().filter(|_| version_at(&path) == Some(was))
+    };
+    at_press.iter().map(|(url, was)| (url.clone(), read(url, *was).unwrap_or(*was))).collect()
+}
+
+/// Whether the file at `path` is the one that was told as `was`, by what is in it or by what the system says.
+pub fn is_at(path: &Path, was: &Sha256Digest) -> bool {
+    is_read_whole(path)
+        && [0, MAX_COMPARED_BYTES].into_iter().any(|up_to| file_revision(path, up_to).is_ok_and(|now| now == *was))
+}
+
+fn is_read_whole(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() <= MAX_COMPARED_BYTES)
+}
+
+fn version_at(path: &Path) -> Option<Sha256Digest> {
+    file_revision(path, 0).ok()
+}
+
+/// Where the file is that the user attached as `part` by its path. One the message only mentions has a kind of its own.
+pub(crate) fn attached_at(part: &PromptPartSnapshotV1) -> Option<PathBuf> {
+    match part {
+        PromptPartSnapshotV1::File { mime, url, .. } if mime.is_empty() => attachment_path(url),
+        _ => None,
+    }
+}
+
 /// Copies `file` to `copy` in the own directory of `folder`, and says how large it is. A repository that has a
 /// link in its place gets no copy anywhere else, and one with a link in the place of what is written once has
-/// nothing written behind it.
+/// nothing written behind it. It is there whole or not at all.
 fn put_copy(file: &Path, folder: &Path, copy: &str) -> Result<u64> {
     if fs::metadata(file)?.len() > MAX_ATTACHMENT_BYTES {
         return Err(Error::from(ErrorKind::FileTooLarge));
@@ -138,14 +236,18 @@ fn put_copy(file: &Path, folder: &Path, copy: &str) -> Result<u64> {
     if parent.canonicalize()? != parent {
         return Err(Error::from(ErrorKind::NotADirectory));
     }
-    // Sent again, the copy is there already; one of a file that cannot be written to could not be written over.
-    fs::remove_file(&target).ok();
-    fs::copy(file, &target)
+    let beside = parent.join(".part");
+    // What is left of one that was broken off. That of a file that cannot be written to could not be written over.
+    fs::remove_file(&beside).ok();
+    let size = fs::copy(file, &beside)?;
+    fs::File::open(&beside)?.sync_all()?;
+    fs::rename(&beside, &target).map(|()| size)
 }
 
-/// The name of the directory of a copy, in the form of a UUID: the same for a message that is sent again.
-fn copy_id(message: &MessageId, index: usize) -> String {
-    let digest = Sha256Digest::hash_bytes(format!("{}/{index}", message.as_str()).as_bytes());
+/// The name of the directory of the copy of `path`, in the form of a UUID: the same for a message that is sent again,
+/// also when less of it is.
+fn copy_id(message: &MessageId, path: &Path) -> String {
+    let digest = Sha256Digest::hash_bytes(format!("{}/{}", message.as_str(), path.display()).as_bytes());
     let hex: String = digest.as_bytes().iter().take(16).map(|byte| format!("{byte:02x}")).collect();
     [&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-")
 }
@@ -193,6 +295,9 @@ pub(crate) fn attached_document(name: &str, data: &str, folder: &Path) -> Option
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_contracts::session::PromptDelivery;
+
     use super::*;
 
     struct Folder(std::path::PathBuf);
@@ -233,7 +338,7 @@ mod tests {
     fn a_document_is_copied_below_the_folder_and_a_clip_stays_where_it_is() {
         let folder = Folder::new("record");
         let work = folder.0.join("work");
-        let send = |name: &str| record_of(&folder.file(name), &work, &message(), 0).unwrap();
+        let send = |name: &str| record_of(&folder.file(name), &work, &message()).unwrap();
         let record = send("季度 报告.DOCX").unwrap();
         assert_eq!(record["name"], DOCUMENT);
         let meta = read(&record);
@@ -251,7 +356,7 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&locked, permissions).unwrap();
         for _ in 0..2 {
-            assert!(record_of(&locked, &work, &message(), 1).unwrap().is_some());
+            assert!(record_of(&locked, &work, &message()).unwrap().is_some());
         }
         for (name, reader) in [("a.xlsx", "excel"), ("a.pptx", "powerpoint"), ("a.pdf", "pdf")] {
             assert_eq!(read(&send(name).unwrap())["reader"], reader, "{name}");
@@ -268,7 +373,106 @@ mod tests {
         for name in ["a.png", "a.rs", "a.txt", "docx"] {
             assert_eq!(send(name), None, "{name} goes along as it is");
         }
-        assert!(record_of(&folder.0.join("gone.pdf"), &work, &message(), 0).is_err());
+        assert!(record_of(&folder.0.join("gone.pdf"), &work, &message()).is_err());
+    }
+
+    /// The copy is of the message: what becomes of the file after it was made, the message goes out with it again. One that
+    /// was broken off as it was written is none.
+    #[test]
+    fn a_message_that_is_sent_again_takes_the_copy_it_has() {
+        let folder = Folder::new("again");
+        let work = folder.0.join("work");
+        let report = folder.file("report.pdf");
+        let send = |message: &str| {
+            let record = record_of(&report, &work, &MessageId::new(message).unwrap());
+            let meta = record.map_err(|error| error.kind()).map(|record| read(&record.unwrap()));
+            meta.map(|meta| {
+                let copy = work.join(OWN_DIRECTORY).join(meta["path"].as_str().unwrap());
+                let beside = fs::read_dir(copy.parent().unwrap()).unwrap().count() - 1;
+                (fs::read_to_string(&copy).unwrap(), meta["size"].as_u64().unwrap(), beside)
+            })
+        };
+        let first = send("msg_1");
+        fs::write(&report, "another report").unwrap();
+        let after_a_change = (send("msg_1"), send("msg_2"));
+        fs::remove_file(&report).unwrap();
+        let after_it_is_gone = (send("msg_1"), send("msg_3"));
+        let old = || Ok((String::from("report.pdf"), 10, 0));
+        let new = Ok((String::from("another report"), 14, 0));
+        assert_eq!((first, after_a_change, after_it_is_gone), (old(), (old(), new), (old(), Err(ErrorKind::NotFound))));
+
+        // The copy of a second one was broken off half way.
+        let (report, broken) = (folder.file("plan.pdf"), MessageId::new("msg_4").unwrap());
+        let directory = work.join(OWN_DIRECTORY).join("attachments").join(copy_id(&broken, &report));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(".part"), "pl").unwrap();
+        // As the file it is of, it cannot be written to.
+        let mut permissions = fs::metadata(directory.join(".part")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(directory.join(".part"), permissions).unwrap();
+        let record = read(&record_of(&report, &work, &broken).unwrap().unwrap());
+        assert_eq!((&record["size"], fs::read_dir(&directory).unwrap().count()), (&json!(8), 1));
+    }
+
+    /// The copy is of the file as it was at the press, however late that one changes, and it is found again when less of
+    /// the message goes out.
+    #[test]
+    fn a_copy_is_of_the_file_the_message_was_sent_with() {
+        let folder = Folder::new("version");
+        let work = folder.0.join("work");
+        let files = ["a.pdf", "b.pdf"].map(|name| folder.file(name));
+        let part = |path: &PathBuf| PromptPartSnapshotV1::File {
+            mime: String::new(),
+            url: format!("file://{}", path.display()),
+            filename: None,
+        };
+        let sent = |message: &str| PromptSubmissionSnapshot {
+            message_id: MessageId::new(message).unwrap(),
+            session_id: None,
+            directory: CanonicalDirectory::new(work.to_str().unwrap()).unwrap(),
+            delivery: PromptDelivery::Queue,
+            text: String::new(),
+            parts: files.iter().map(part).collect(),
+            agent: None,
+            tier: None,
+            model: None,
+            variant: None,
+        };
+        let copied =
+            |sent: &PromptSubmissionSnapshot| sent.parts.iter().map(|part| is_copied(sent, part)).collect::<Vec<_>>();
+        for is_read in [false, true] {
+            let (message, was) = (sent(&format!("msg_{is_read}")), ["a.pdf", "b.pdf"]);
+            files.iter().zip(was).for_each(|(file, was)| fs::write(file, was).unwrap());
+            let mut at_press = versions_of(&message).unwrap();
+            assert_eq!(at_press.len(), 2);
+            if is_read {
+                at_press = read_as_pressed(&at_press);
+                // Written again with the same in it, it is the same one.
+                fs::write(&files[0], "a.pdf").unwrap();
+            }
+            fs::write(&files[1], "other").unwrap();
+            assert_eq!(copy_as_pressed(&message, &at_press), Some(String::from("b.pdf")), "{is_read}");
+            assert_eq!(copied(&message), [true, false], "{is_read}");
+
+            fs::write(&files[1], "b.pdf").unwrap();
+            assert_eq!(copy_as_pressed(&message, &versions_of(&message).unwrap()), None);
+            files.iter().for_each(|file| fs::write(file, "changed since").unwrap());
+            assert_eq!(copy_as_pressed(&message, &at_press), None, "{is_read}");
+            let mut left = message.clone();
+            left.parts.remove(0);
+            assert_eq!(copied(&left), [true], "{is_read}");
+            let record = read(&record_of(&files[1], &work, &left.message_id).unwrap().unwrap());
+            let copy = work.join(OWN_DIRECTORY).join(record["path"].as_str().unwrap());
+            assert_eq!(fs::read_to_string(copy).unwrap(), "b.pdf", "{is_read}");
+        }
+        // What is read once the file is another one says nothing of the one that was sent.
+        let at_press = versions_of(&sent("msg_late")).unwrap();
+        fs::write(&files[0], "another one").unwrap();
+        let read = read_as_pressed(&at_press);
+        let is_told = |file: &PathBuf| {
+            read[&format!("file://{}", file.display())] == Sha256Digest::hash_bytes(&fs::read(file).unwrap())
+        };
+        assert_eq!([is_told(&files[0]), is_told(&files[1])], [false, true]);
     }
 
     /// As much as the engine takes of any other file, and as the released client took.
@@ -280,10 +484,10 @@ mod tests {
         let sized = |bytes: u64| fs::File::options().write(true).open(&plan).unwrap().set_len(bytes).unwrap();
         let copies = || fs::read_dir(work.join(OWN_DIRECTORY).join("attachments")).map_or(0, Iterator::count);
         sized(20 * 1024 * 1024 + 1);
-        let sent = record_of(&plan, &work, &message(), 0);
+        let sent = record_of(&plan, &work, &message());
         assert_eq!((sent.map_err(|error| error.kind()), copies()), (Err(ErrorKind::FileTooLarge), 0));
         sized(20 * 1024 * 1024);
-        assert!(record_of(&plan, &work, &message(), 0).unwrap().is_some());
+        assert!(record_of(&plan, &work, &message()).unwrap().is_some());
         assert_eq!(copies(), 1);
     }
 
@@ -302,7 +506,7 @@ mod tests {
         let folder = Folder::new("shown");
         let work = folder.0.join("work");
         for name in ["说明.pdf", "会议.mov"] {
-            let record = record_of(&folder.file(name), &work, &message(), 0).unwrap().unwrap();
+            let record = record_of(&folder.file(name), &work, &message()).unwrap().unwrap();
             let data = record["uri"].as_str().unwrap().split_once(',').unwrap().1;
             let shown = recorded(record["name"].as_str().unwrap(), data).unwrap();
             assert_eq!(shown.filename.as_deref(), Some(name));

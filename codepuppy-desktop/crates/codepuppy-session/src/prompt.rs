@@ -1,10 +1,6 @@
-//! Prompt submission preparation (`promptSubmission` in `engine-client.ts`): unchanged content
-//! reuses the same pre-minted message id, any change mints a new one. The engine is idempotent
-//! by message id (first arrival wins), so a user retry of unchanged content never duplicates.
+//! Prompt submission preparation: what a press of send makes of a draft.
 
-use std::collections::BTreeMap;
-
-use codepuppy_contracts::entities::{CanonicalDirectory, IdError, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, IdError, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
@@ -43,33 +39,20 @@ impl PromptOrigin {
 /// Content and destination of the next submission, before its ids are assigned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptInput {
+    /// The message it is another attempt of. `None`: one of its own, whose id is made with the submission.
+    pub message_id: Option<MessageId>,
     pub directory: CanonicalDirectory,
-    /// `None` starts a new session; its id is minted with the submission.
+    /// `None` starts a new session whose id is made with the submission.
     pub session_id: Option<SessionId>,
     pub origin: PromptOrigin,
     pub text: String,
     pub parts: Vec<PromptPartSnapshotV1>,
-    /// The agent the user explicitly picked (`None` counts as a pick). Part of message identity (U-39).
-    pub picked_agent: Option<String>,
-    /// The execution agent sent to the engine, computed anew from the present tier and `picked_agent`.
+    /// The execution agent sent to the engine, by the present tier and the agent the user picked.
     pub agent: Option<String>,
     /// What the chat shows as the tier of this submission.
     pub tier: Option<PermissionTier>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
-    /// Content revisions of attachments in this submission, by attachment URL.
-    pub attachment_revisions: BTreeMap<String, Sha256Digest>,
-}
-
-/// Previous submission of a draft, together with the draft-side identity facts (user-picked agent and
-/// attachment revisions) kept outside the wire snapshot (U-39, design §4.12).
-#[derive(Clone, Copy, Debug)]
-pub struct PreviousSubmission<'a> {
-    pub snapshot: &'a PromptSubmissionSnapshot,
-    /// The agent the user picked when `snapshot` was sent (`SubmissionRecord::confirmed.agent`).
-    pub picked_agent: Option<&'a str>,
-    /// Content revisions of attachments when `snapshot` was sent (`SubmissionRecord::confirmed.revisions`).
-    pub attachment_revisions: &'a BTreeMap<String, Sha256Digest>,
 }
 
 /// Whether `after` agrees with `before` on a file's revision. `before == None` means the revision
@@ -83,62 +66,23 @@ pub(crate) fn same_revision(before: Option<&Sha256Digest>, after: Option<&Sha256
     }
 }
 
-/// Whether every attachment revision known when the earlier attempt was sent still matches `after`.
-pub(crate) fn same_revisions(before: &BTreeMap<String, Sha256Digest>, after: &BTreeMap<String, Sha256Digest>) -> bool {
-    before.iter().all(|(url, digest)| same_revision(Some(digest), after.get(url)))
-}
-
-/// Same destination and content. A new-session input matches the previous submission of the
-/// same draft, whose session id was minted for it. Delivery, tier and the tier-derived execution
-/// agent are not content; the agent the user picked (`picked_agent`) and attachment revisions are
-/// (U-39, design §4.12). Identity is decided when send is pressed by comparing what is being sent
-/// with what was sent, never by keystroke history.
-fn same_content(previous: PreviousSubmission<'_>, next: &PromptInput) -> bool {
-    let same_session = match &next.session_id {
-        Some(session) => previous.snapshot.session_id.as_ref() == Some(session),
-        None => previous.snapshot.session_id.is_some(),
+/// Assigns the ids of a submission. That two say the same makes them no less two; another attempt of one keeps its id, by
+/// which the engine takes it once, and says the delivery, the tier and the execution agent of now. A new chat gets its
+/// session id with its first message.
+pub fn prepare_submission(next: PromptInput, ids: &dyn IdMintPort) -> Result<PromptSubmissionSnapshot, IdError> {
+    let session_id = match next.session_id {
+        Some(session) => session,
+        None => ids.mint_session_id()?,
     };
-    same_session
-        && previous.snapshot.directory == next.directory
-        && previous.snapshot.text == next.text
-        && previous.snapshot.parts == next.parts
-        && same_revisions(previous.attachment_revisions, &next.attachment_revisions)
-        && previous.picked_agent == next.picked_agent.as_deref()
-        && previous.snapshot.model == next.model
-        && previous.snapshot.variant == next.variant
-}
-
-/// Assigns the submission ids. `previous` must be the last submission prepared for the same
-/// draft. Unchanged content reuses its session and message ids (delivery, tier and the tier-derived
-/// execution agent are those of now); any content change mints a new message id. A new session keeps
-/// the id minted for it while the directory is unchanged, so an unconfirmed creation is never duplicated.
-pub fn prepare_submission(
-    previous: Option<PreviousSubmission<'_>>,
-    next: PromptInput,
-    ids: &dyn IdMintPort,
-) -> Result<PromptSubmissionSnapshot, IdError> {
-    let delivery = next.origin.delivery();
-    if let Some(previous) = previous.filter(|previous| same_content(*previous, &next)) {
-        return Ok(PromptSubmissionSnapshot {
-            delivery,
-            agent: next.agent,
-            tier: next.tier,
-            ..previous.snapshot.clone()
-        });
-    }
-    let pending_session = previous
-        .map(|previous| previous.snapshot)
-        .filter(|previous| previous.directory == next.directory)
-        .and_then(|previous| previous.session_id.clone());
-    let session_id = match (next.session_id, pending_session) {
-        (Some(session), _) | (None, Some(session)) => session,
-        (None, None) => ids.mint_session_id()?,
+    let message_id = match next.message_id {
+        Some(message) => message,
+        None => ids.mint_message_id()?,
     };
     Ok(PromptSubmissionSnapshot {
-        message_id: ids.mint_message_id()?,
+        message_id,
         session_id: Some(session_id),
         directory: next.directory,
-        delivery,
+        delivery: next.origin.delivery(),
         text: next.text,
         parts: next.parts,
         agent: next.agent,

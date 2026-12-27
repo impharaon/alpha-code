@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{EngineGeneration, MessageId, WorkspaceId};
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, PartId, WorkspaceId};
 use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
@@ -14,9 +14,13 @@ use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
+use crate::timeline::{
+    EventSeq, HistoryCheckpoint, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts,
+    MessageRole, PartPayload, TextPart,
+};
 use crate::{
-    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish,
-    QueuedProbe, ReconcileOutcome, UnsentTexts,
+    AttachmentRef, Command, DraftKey, LastPress, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish,
+    Press, QueuedProbe, ReconcileOutcome, UnsentTexts,
 };
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -514,13 +518,13 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         b"[]",
         b"{\"v\":4,\"drafts\":",
         b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
-        b"{\"v\":6,\"drafts\":{}}",
+        b"{\"v\":7,\"drafts\":{}}",
         b"{\"v\":4,\"drafts\":{\"1\":{\"text\":\"x\"}}}",
     ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read = UnsentTexts::decode(
-        br#"{"v":6,"pressed":3,"drafts":{
+        br#"{"v":7,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     );
@@ -557,6 +561,15 @@ enum Act {
     TakeBack,
     /// The engine of this run is asked for a message of the one before.
     Ask(QueuedProbe),
+    /// The first message on its way is not wanted any more, is taken back with all of the chat, or is to go now.
+    Delete,
+    Stop,
+    Now,
+    /// The engine lets go of the one the user does not want there any more.
+    LetsGo,
+    /// An old message of the chat is edited, and the chat goes on from its end again.
+    GoBack(u64),
+    UndoEdit(u64),
     Close(u64),
     Open(u64),
     /// The next run goes on with what this one kept.
@@ -604,6 +617,42 @@ const ACTS: [Act; 35] = [
     Act::Restart,
     Act::RestartEarlier,
 ];
+
+/// What the user can do about what waits and about what was said, with what makes a difference to it.
+const ACTS_ON_WHAT_WAITS: [Act; 19] = [
+    Act::Delete,
+    Act::Stop,
+    Act::Now,
+    Act::LetsGo,
+    Act::GoBack(1),
+    Act::UndoEdit(1),
+    Act::GoBack(2),
+    Act::Write(1),
+    Act::WriteMore(1),
+    Act::Clear(1),
+    Act::Attach(1),
+    Act::Send(1),
+    Act::SendAside(1),
+    Act::HandOver,
+    Act::Admit,
+    Act::NobodyKnows,
+    Act::Close(2),
+    Act::Open(2),
+    Act::Restart,
+];
+
+/// What the engine has of what was said in the chat before all of this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Talk {
+    Said,
+    /// The chat is taken back to it.
+    Back,
+    /// Something else was said in its place since.
+    Gone,
+}
+
+/// The message the chat of [`Desk::with_talk`] can be taken back to.
+const SAID: &str = "monday then";
 
 /// One draft or message, part by part.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -665,15 +714,64 @@ struct Desk {
     windows: u64,
     /// Both windows show one draft, which nobody changed since the second one was given it.
     is_shared: bool,
+    /// Something was said in the chat before all of this.
+    talk: Option<Talk>,
 }
 
 impl Desk {
     fn new(chat: Option<&'static str>) -> Self {
         let sessions = run_with(UnsentTexts::default());
         let (pressed, open) = (Vec::new(), BTreeMap::new());
-        let mut desk = Self { sessions, pressed, is_turned_back: false, chat, open, windows: 0, is_shared: false };
+        let mut desk =
+            Self { sessions, pressed, is_turned_back: false, chat, open, windows: 0, is_shared: false, talk: None };
         [1, 2].into_iter().for_each(|window| desk.opens(window));
         desk
+    }
+
+    /// The same in a chat in which [`SAID`] was said.
+    fn with_talk() -> Self {
+        let mut desk = Self { talk: Some(Talk::Said), ..Self::new(Some("ses_1")) };
+        desk.reads();
+        desk
+    }
+
+    /// The history of the chat is read, as the engine has it.
+    fn reads(&mut self) {
+        let Some(talk) = self.talk else { return };
+        let said = MessageId::new("msg_0").unwrap();
+        let text = TextPart { text: SAID.to_owned() };
+        let part = HistoryPart { id: PartId::new("prt_0").unwrap(), payload: PartPayload::Text(text) };
+        let message = HistoryMessage {
+            id: said.clone(),
+            role: MessageRole::User,
+            turn_id: None,
+            facts: MessageFacts::default(),
+            parts: vec![part],
+        };
+        let snapshot = HistorySnapshot {
+            generation: EngineGeneration::new(1),
+            seq: EventSeq::new(1),
+            messages: [message].into_iter().filter(|_| talk != Talk::Gone).collect(),
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: Some(if talk == Talk::Back { HistoryCheckpoint::Before(said) } else { HistoryCheckpoint::End }),
+            last_agent: None,
+            last_model: None,
+        };
+        self.sessions.apply(Command::ApplyHistory { session: session("ses_1"), snapshot }).unwrap();
+    }
+
+    /// What was in the composer of `window` as the edit there began.
+    fn put_by(&self, window: u64) -> Option<Said> {
+        let snapshot = self.sessions.snapshot();
+        let before = snapshot.unsent.before(snapshot.aside.get(&key(*self.open.get(&window)?, self.chat))?);
+        let before = before.cloned().unwrap_or_default();
+        Some(Said {
+            text: before.draft.text,
+            files: before.draft.attachments.into_iter().map(|file| file.url).collect(),
+            notes: before.comments.into_iter().map(|comment| comment.note).collect(),
+            ..Said::default()
+        })
     }
 
     fn key(&self, window: u64) -> DraftKey {
@@ -685,13 +783,15 @@ impl Desk {
         self.open.insert(window, self.windows);
         let left = self.left().len();
         self.sessions.apply(Command::ChatShown { key: self.key(window) }).unwrap();
-        self.is_shared = self.draft(window).has_content() && self.left().len() == left && self.open.len() == 2;
+        let has_any = self.draft(window).has_content() || self.put_by(window).is_some();
+        self.is_shared = has_any && self.left().len() == left && self.open.len() == 2;
     }
 
     /// The next run with what is kept now, with as many windows on the chat as there are now.
     fn restarted(&self) -> Self {
         let sessions = run_with(kept(&self.sessions));
         let mut next = Self { sessions, open: BTreeMap::new(), windows: 0, is_shared: false, ..self.clone() };
+        next.reads();
         self.open.keys().for_each(|window| next.opens(*window));
         next
     }
@@ -700,7 +800,7 @@ impl Desk {
     fn draft(&self, window: u64) -> Said {
         let (snapshot, key) = (self.sessions.snapshot(), self.key(window));
         let draft = snapshot.drafts.get(&key).cloned().unwrap_or_default();
-        let back = self.sessions.back.get(&key).into_iter().flatten();
+        let back = self.sessions.back_in(&key).into_iter();
         let mut said = Said {
             text: draft.text,
             files: draft.attachments.into_iter().map(|file| file.url).collect(),
@@ -717,17 +817,37 @@ impl Desk {
         said
     }
 
+    /// Whether one draft alone says `said` on the disk.
+    fn is_kept_once(&self, said: &Said) -> bool {
+        let kept: Value = serde_json::from_slice(&self.sessions.snapshot().unsent.encode()).unwrap();
+        let count = |of: &Value| of.as_array().map_or(0, Vec::len);
+        let is_it = |draft: &&Value| {
+            draft["text"].as_str().unwrap_or_default() == said.text
+                && (count(&draft["attachments"]), count(&draft["comments"])) == (said.files.len(), said.notes.len())
+        };
+        kept["drafts"].as_object().into_iter().flatten().map(|(_, draft)| draft).filter(is_it).count() == 1
+    }
+
     /// The drafts no open window shows, as the disk has them.
     fn left(&self) -> Vec<Said> {
         let kept: Value = serde_json::from_slice(&self.sessions.snapshot().unsent.encode()).unwrap();
-        let drafts = kept["drafts"].as_object().into_iter().flatten().map(|(_, draft)| draft);
+        let all = || kept["drafts"].as_object().into_iter().flatten();
+        let edited_over = |id: &String| {
+            all().find(|(_, draft)| {
+                draft["beforeEdit"]["before"].as_u64().is_some_and(|before| id.parse() == Ok(before))
+            })
+        };
         let is_open = |draft: &&Value| self.open.values().any(|window| draft["key"]["window"] == json!(window));
         let list = |of: &Value, name: &str| -> Vec<String> {
             of.as_array().into_iter().flatten().map(|of| said(&of[name])).collect()
         };
         let chosen = |of: &Value| (!of.is_null()).then(|| said(of));
-        let is_left = |draft: &&Value| !draft["waits"].is_null() || draft["isLeft"] == json!(true) || !is_open(draft);
-        let left = drafts.filter(is_left).map(|draft| {
+        let is_left = |(id, draft): &(&String, &Value)| {
+            // One that made room for an edit is where that is.
+            let draft = edited_over(id).filter(|_| draft["isBeneath"] == json!(true)).map_or(*draft, |(_, edit)| edit);
+            !draft["waits"].is_null() || draft["isLeft"] == json!(true) || !is_open(&draft)
+        };
+        let left = all().filter(is_left).map(|(_, draft)| {
             let back = list(&draft["back"], "message");
             // What came back was sent with its tier. What is chosen for a message after it counts instead.
             let is_last = |id: &String| {
@@ -736,8 +856,20 @@ impl Desk {
                 since.into_iter().all(|sent| !snapshot.outgoing.contains_key(sent) && !snapshot.is_admitted(sent))
             };
             let is_chosen = draft["waits"].is_null() || back.last().is_none_or(is_last);
+            // What goes on being chosen is what is chosen in the edit.
+            if draft["isBeneath"] == json!(true) {
+                return Said {
+                    text: said(&draft["text"]),
+                    files: list(&draft["attachments"], "url"),
+                    notes: list(&draft["comments"], "note"),
+                    ..Said::default()
+                };
+            }
+            // Once the chat is at its end again, the words of the edited message are there.
+            let is_over =
+                !draft["beforeEdit"].is_null() && self.talk == Some(Talk::Said) && draft["text"] == json!(SAID);
             Said {
-                text: said(&draft["text"]),
+                text: if is_over { String::new() } else { said(&draft["text"]) },
                 files: list(&draft["attachments"], "url"),
                 notes: list(&draft["comments"], "note"),
                 agent: chosen(&draft["agent"]),
@@ -750,10 +882,17 @@ impl Desk {
     }
 
     fn there(&self) -> There {
+        let once = |is_same: bool| self.open.keys().copied().filter(move |window| !(is_same && *window == 2));
         let is_same = self.is_shared && self.draft(1) == self.draft(2);
-        let counted = self.open.keys().filter(|window| !(is_same && **window == 2));
-        let mut drafts: Vec<Said> = counted.map(|window| self.draft(*window)).collect();
+        let mut drafts: Vec<Said> = once(is_same).map(|window| self.draft(window)).collect();
         drafts.append(&mut self.left());
+        let is_same = self.is_shared && self.put_by(1) == self.put_by(2);
+        // One window can have the draft another one had before the edit there.
+        let is_one = |said: &Said| {
+            self.is_kept_once(said) && self.open.keys().any(|of| self.draft(*of).content() == said.content())
+        };
+        let before = once(is_same).filter_map(|window| self.put_by(window)).filter(|said| !is_one(said));
+        drafts.extend(before.collect::<Vec<_>>());
         drafts.retain(|said| *said != Said::default());
         drafts.sort();
         // The same is chosen in both for whatever is written next, and nothing is: that is no more than once.
@@ -791,9 +930,12 @@ impl Desk {
         next.sessions.keep_drafts();
         let is_changed = |(window, was): &&(u64, Said)| next.open.contains_key(window) && next.draft(*window) != *was;
         let changed: Vec<u64> = before.iter().filter(is_changed).map(|(window, _)| *window).collect();
-        let is_heard =
-            matches!(act, Act::HandOver | Act::Admit | Act::Refuse | Act::NobodyKnows | Act::TakeBack | Act::Ask(_));
-        if is_heard || matches!(act, Act::Restart | Act::RestartEarlier | Act::Open(_)) {
+        // What a stop takes back comes into the draft like what comes back by itself.
+        let is_heard = matches!(
+            act,
+            Act::HandOver | Act::Admit | Act::Refuse | Act::NobodyKnows | Act::TakeBack | Act::Stop | Act::Ask(_)
+        );
+        if is_heard || matches!(act, Act::Restart | Act::RestartEarlier | Act::Open(_) | Act::UndoEdit(_)) {
             // Nobody went on with anything.
         } else if changed.len() == 1 {
             // The other one goes on showing what it did, which is a draft of its own from then on.
@@ -817,6 +959,8 @@ impl Desk {
             | Act::Send(window)
             | Act::SendAside(window)
             | Act::TakeAway(window)
+            | Act::GoBack(window)
+            | Act::UndoEdit(window)
             | Act::Close(window) => self.open.contains_key(&window) && self.does_in(window, act),
             Act::Open(window) if !self.open.contains_key(&window) => {
                 self.opens(window);
@@ -887,14 +1031,41 @@ impl Desk {
             }
             Act::SendAside(_) if self.pressed.len() < 2 => {
                 let Some(item) = sessions.snapshot().waiting_in(&key).first().cloned() else { return false };
-                let lifted = sessions.lift(&key, &item, None).unwrap();
+                sessions.lift(&key, &item, None).unwrap();
                 self.presses_send(&key);
-                self.sessions.lower(lifted);
+                self.sessions.lower();
                 return true;
             }
             Act::TakeAway(_) => {
                 let Some(item) = sessions.snapshot().waiting_in(&key).first().cloned() else { return false };
                 return sessions.withdraw_aside(&key, &item);
+            }
+            // One edit at a time: what was said in it would be gone with the next one.
+            Act::GoBack(_) if self.talk == Some(Talk::Said) => {
+                let said = MessageId::new("msg_0").unwrap();
+                if sessions.edit_message(&key, &said, str::to_owned).is_none() {
+                    return false;
+                }
+                self.talk = Some(Talk::Back);
+                self.is_shared = false;
+                sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+                self.reads();
+                return true;
+            }
+            Act::UndoEdit(_) if self.talk == Some(Talk::Back) => {
+                let is_edit = self.open.keys().any(|window| self.put_by(*window).is_some());
+                if self.sessions.undo_edit(&key).is_none() {
+                    return false;
+                }
+                self.talk = Some(Talk::Said);
+                self.sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+                self.reads();
+                // What they had before is one draft still, unless something was written since.
+                if is_edit {
+                    let is_one = |shown: Said| shown == self.draft(2) && self.is_kept_once(&shown);
+                    self.is_shared = self.open.len() == 2 && is_one(self.draft(1));
+                }
+                return true;
             }
             Act::Close(_) => {
                 self.open.remove(&window);
@@ -927,11 +1098,18 @@ impl Desk {
     /// What becomes of a message.
     fn becomes_of_it(&mut self, act: Act) -> bool {
         let is_going = |sent: &OutgoingRecord| matches!(sent.place, OutgoingPlace::Going { .. }) && !sent.from_restart;
+        let is_wanted = |sent: &OutgoingRecord| sent.wish == OutgoingWish::None && !sent.is_in_draft();
+        let is_unwanted = |sent: &OutgoingRecord| {
+            let is_there = matches!(sent.place, OutgoingPlace::There { .. });
+            is_there && matches!(sent.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft)
+        };
         let id = match act {
             Act::HandOver | Act::TakeBack => self.message(|sent| sent.place.is_here()),
             // The chat is new for as long as no engine said that it has it, and none can be asked for it.
             Act::Ask(_) | Act::Admit if self.chat.is_none() => None,
             Act::Ask(_) => self.message(|sent| sent.from_restart && !sent.place.is_here()),
+            Act::Delete | Act::Now | Act::Stop => self.message(is_wanted),
+            Act::LetsGo => self.message(is_unwanted),
             _ => self.message(is_going),
         };
         let Some(id) = id else { return false };
@@ -949,6 +1127,31 @@ impl Desk {
                 self.sessions.finish_outgoing_return_to_draft(&id);
                 return true;
             }
+            Act::Delete | Act::Now => {
+                let (key, item) = (self.key(*self.open.keys().next().unwrap()), InboxItemId::new(id.as_str()).unwrap());
+                if act == Act::Now {
+                    self.sessions.wants_now(&item, None);
+                } else {
+                    self.sessions.delete_waiting(&key, &item).unwrap();
+                    if self.sessions.snapshot().outgoing.get(&id).is_some_and(|sent| sent.place.is_here()) {
+                        self.sessions.begin_outgoing_step(&OutgoingStep::DropLocal { id });
+                    }
+                }
+                return true;
+            }
+            Act::Stop => {
+                return !self.sessions.stop_waiting_in(&self.key(*self.open.keys().next().unwrap())).is_empty();
+            }
+            Act::LetsGo => {
+                let engine = self.sessions.snapshot().outgoing[&id].place.engine().unwrap();
+                let (session, item) = (session("ses_1"), InboxItemId::new(id.as_str()).unwrap());
+                let withdraw = OutgoingStep::Withdraw { id: id.clone(), engine, session: session.clone(), item };
+                self.sessions.begin_outgoing_step(&withdraw);
+                self.sessions.settle_outgoing_withdraw(&id, engine, Ok(()));
+                self.sessions.begin_outgoing_step(&OutgoingStep::Ask { id: id.clone(), engine, session });
+                self.sessions.settle_outgoing_ask(&id, engine, QueuedProbe::Absent, false, 0);
+                return true;
+            }
             Act::Ask(found) => {
                 let chat = session(self.chat.unwrap());
                 let engine = EngineGeneration::new(1);
@@ -961,6 +1164,11 @@ impl Desk {
             _ => unknown(),
         };
         self.sessions.settle_prompt_submission(&id, receipt).unwrap();
+        // What is said next stands in the place of what the chat was taken back to.
+        if act == Act::Admit && self.talk == Some(Talk::Back) {
+            self.talk = Some(Talk::Gone);
+            self.reads();
+        }
         true
     }
 
@@ -971,7 +1179,9 @@ impl Desk {
         let sent: Vec<_> = snapshot.outgoing.iter().map(|(id, sent)| (id, sent.place, sent.from_restart)).collect();
         let known: Vec<_> = snapshot.submissions.iter().map(|(id, sent)| (id, sent.state)).collect();
         let (left, admitted) = (self.left(), &snapshot.admitted);
-        let own = (self.is_shared, self.is_turned_back, &self.pressed);
+        let wishes: Vec<_> = snapshot.outgoing.values().map(|sent| sent.wish).collect();
+        let put_by: Vec<_> = self.open.keys().map(|window| self.put_by(*window)).collect();
+        let own = (self.is_shared, self.is_turned_back, &self.pressed, self.talk, wishes, put_by);
         format!("{drafts:?}{left:?}{sent:?}{known:?}{admitted:?}{own:?}{:?}", self.chat)
     }
 }
@@ -1048,9 +1258,12 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
         let repeats = |sent: &OutgoingRecord| sent.repeats.iter().any(|before| snapshot.is_admitted(&before.message));
         snapshot.outgoing.values().any(|sent| sent.confirmed.text == gone.0 && repeats(sent))
     };
-    // What is chosen in one of the windows that show a draft is chosen there: the other one has it as it was.
+    // What is chosen in one of the windows that show a draft is chosen there: the other one has it as it was, with what
+    // was there before an edit.
     let is_one = before.is_shared && before.draft(1) == before.draft(2) && !after.is_shared;
-    let shared: Vec<_> = is_one.then(|| before.draft(1).content()).into_iter().collect();
+    let shared = is_one.then(|| [Some(before.draft(1)), before.put_by(1)]).into_iter().flatten().flatten();
+    let shared: Vec<_> = shared.map(|said| said.content()).collect();
+    let is_shared = |new: &(String, Vec<String>, Vec<String>)| shared.contains(new);
     // What the user removed or sent leaves the composer empty, and what is set aside goes past it.
     let is_untouched = match act {
         Act::Clear(window) => after.draft(window).text.is_empty(),
@@ -1067,7 +1280,21 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
         return Err(format!("the composer\n  was {:?}\n  is  {:?}", before.there(), after.there()));
     }
     let is_kept = match act {
-        Act::TakeAway(_) => gone.len() == 1 && new.is_empty(),
+        Act::TakeAway(_) | Act::Delete => gone.len() == 1 && new.is_empty(),
+        Act::GoBack(_) => {
+            let edited = new.iter().position(|new| new.0 == SAID);
+            let mut others = new.iter().enumerate().filter(|(place, _)| Some(*place) != edited);
+            gone.is_empty() && edited.is_some() && others.all(|(_, new)| is_shared(new))
+        }
+        // The words of the message go. Whatever was written since stands with what was there before. Where nothing was,
+        // the next run takes them for typed, and they stay.
+        Act::UndoEdit(window) => {
+            let is_in = |was: &(String, Vec<String>, Vec<String>)| {
+                was.0 == SAID
+                    || has.iter().any(|now| now.0.contains(&was.0) && was.1.iter().all(|file| now.1.contains(file)))
+            };
+            gone.iter().all(is_in) && (before.put_by(window).is_none() || !after.draft(window).text.contains(SAID))
+        }
         // It is there: its words go, wherever nobody changed them. What was attached or noted behind them stays.
         Act::Ask(QueuedProbe::Delivered) => {
             let is_rest = |new: &(String, Vec<String>, Vec<String>)| {
@@ -1082,7 +1309,7 @@ fn check(before: &Desk, act: Act, after: &Desk) -> Result<(), String> {
         | Act::Detach(window)
         | Act::Note(window)
         | Act::Rewrite(window) => gone.is_empty() || gone == [before.draft(window).content()],
-        _ => gone.iter().all(is_said) && (new.is_empty() || new == shared),
+        _ => gone.iter().all(is_said) && new.iter().all(is_shared),
     };
     is_kept.then_some(()).ok_or_else(|| format!("what was there before it\n  was {had:?}\n  is  {has:?}"))
 }
@@ -1119,11 +1346,25 @@ fn a_restart_gives_back_what_was_there() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The same with all the user can do about what waits and about what was said.
+#[test]
+fn a_restart_gives_back_what_was_there_whatever_became_of_what_waits() {
+    let (go_on, more, send) = (Act::Write(1), Act::WriteMore(1), Act::Send(1));
+    let begins = [
+        vec![],
+        vec![go_on, Act::Attach(1), send, go_on, more],
+        vec![go_on, send, Act::HandOver, Act::Admit, go_on],
+        vec![go_on, more, Act::GoBack(1)],
+        vec![go_on, send, Act::HandOver, Act::Admit, Act::GoBack(1)],
+    ];
+    let begins = begins.into_iter().map(|acts| (Desk::with_talk(), acts)).collect();
+    let (states, asides) = walk(begins, &ACTS_ON_WHAT_WAITS, 3);
+    assert!(states > 200 && asides > 0, "it went through too little: {states}, {asides}");
+}
+
 /// The same after every act of every order of acts, from nothing and from where most is under way.
 #[test]
 fn a_restart_gives_back_what_was_there_whatever_was_done() {
-    // With 4 it takes far longer than ten seconds.
-    const DEPTH: usize = 3;
     let (go_on, more, send) = (Act::Write(1), Act::WriteMore(1), Act::Send(1));
     let begins = [
         vec![],
@@ -1140,26 +1381,32 @@ fn a_restart_gives_back_what_was_there_whatever_was_done() {
     // What was sent last, with the lower id, counts.
     let last = [Act::HandOver, Act::Admit, Act::RestartEarlier, Act::Choose(1, READ), go_on, send, Act::HandOver];
     let last = [Act::Choose(1, FULL), go_on, send].into_iter().chain(last).chain([Act::NobodyKnows]);
-    let in_a_chat = begins.into_iter().chain([last.collect()]).map(|acts| (Some("ses_1"), acts));
+    let in_a_chat = begins.into_iter().chain([last.collect()]).map(|acts| (Desk::new(Some("ses_1")), acts));
     // The first message of a new chat is under way, or nobody knows of it.
     let new = [vec![go_on, send, Act::HandOver], vec![go_on, send, Act::HandOver, Act::NobodyKnows]];
-    let begins: Vec<_> = in_a_chat.chain(new.map(|acts| (None, acts))).collect();
+    // With 4 it takes far longer than ten seconds.
+    let (states, asides) = walk(in_a_chat.chain(new.map(|acts| (Desk::new(None), acts))).collect(), &ACTS, 3);
+    assert!(states > 500 && asides > 20, "it went through too little: {states}, {asides}");
+}
+
+/// Does each of `can` after each other, `depth` times, from each of `begins`, and checks each and a restart after it.
+/// Returns how many states it went through, and how many of them had a message aside.
+fn walk(begins: Vec<(Desk, Vec<Act>)>, can: &[Act], depth: usize) -> (usize, usize) {
     let (mut seen, mut steps, mut asides, mut wrong) = (BTreeSet::new(), 0, 0, BTreeMap::new());
     let mut restarted = BTreeSet::new();
     let mut now: Vec<(Vec<Act>, Desk)> = Vec::new();
     let mut later = Vec::new();
-    for (chat, acts) in begins {
-        let begin = Desk::new(chat);
+    for (begin, acts) in begins {
         let desk = acts.iter().fold(begin, |desk, act| desk.after(*act).unwrap_or_else(|| panic!("{acts:?}: {act:?}")));
         seen.insert(desk.state());
         // Where another run or a new chat is part of it already, two more acts are enough.
-        let is_far = chat.is_none() || desk.is_turned_back;
+        let is_far = desk.chat.is_none() || desk.is_turned_back;
         (if is_far { &mut later } else { &mut now }).push((acts, desk));
     }
-    for depth in 1..=DEPTH {
-        let mut next = if depth == 1 { std::mem::take(&mut later) } else { Vec::new() };
+    for step in 1..=depth {
+        let mut next = if step == 1 { std::mem::take(&mut later) } else { Vec::new() };
         let done = of_each(&now, |(acts, desk)| {
-            let all = ACTS.into_iter().filter_map(|act| Some((act, desk.after(act)?)));
+            let all = can.iter().copied().filter_map(|act| Some((act, desk.after(act)?)));
             all.map(|(act, after)| (acts, act, check(desk, act, &after), after.state(), after)).collect::<Vec<_>>()
         });
         let done: Vec<_> = done.into_iter().flatten().collect();
@@ -1177,7 +1424,7 @@ fn a_restart_gives_back_what_was_there_whatever_was_done() {
         for (acts, act, checked, state, after) in done {
             if let Err(why) = checked {
                 wrong.entry(format!("{act:?}")).or_insert(format!("after {acts:?} and {act:?}: {why}"));
-            } else if depth < DEPTH && seen.insert(state) {
+            } else if step < depth && seen.insert(state) {
                 let snapshot = after.sessions.snapshot();
                 asides += usize::from(snapshot.submissions.keys().any(|message| snapshot.is_aside(message)));
                 next.push((acts.iter().copied().chain([act]).collect(), after));
@@ -1187,7 +1434,69 @@ fn a_restart_gives_back_what_was_there_whatever_was_done() {
     }
     assert!(wrong.is_empty(), "{}", wrong.into_values().collect::<Vec<_>>().join("\n"));
     println!("{} states, {asides} of them with a message aside, and {steps} acts", seen.len());
-    assert!(seen.len() > 500 && asides > 20, "it went through too little");
+    (seen.len(), asides)
+}
+
+/// Nothing is left of the last message but the tier the user chose with it. The next run goes on in that one, and takes
+/// no engine to be in it.
+#[test]
+fn the_tier_of_a_message_that_is_none_any_more_is_kept_as_what_the_user_chose() {
+    for is_unheard in [true, false] {
+        let mut sessions = run_with(UnsentTexts::default());
+        let chat = key(1, Some("ses_1"));
+        let of = |id: &str, tier| LastPress {
+            is_unheard,
+            ..LastPress::new(MessageId::new(id).unwrap(), Press(3), Some(tier))
+        };
+        sessions.is_pressed_last(&session("ses_1"), of("msg_1", PermissionTier::ReadOnly));
+        sessions.snapshot.sync_outgoing_to_unsent();
+        let next = run_with(kept(&sessions));
+        let is_heard = next.snapshot().confirmed_tier_seq.contains_key(&session("ses_1"));
+        let seen = (next.snapshot().tier(&chat), is_heard);
+        assert_eq!(seen, (is_unheard.then_some(PermissionTier::ReadOnly), false), "{is_unheard}");
+    }
+}
+
+/// That is so for one the engine lets go of because another message says what it does.
+#[test]
+fn a_message_another_one_says_leaves_its_tier_to_the_chat() {
+    let (mut sessions, ids, chat) =
+        (run_with(UnsentTexts::default()), SequentialIdMint::default(), key(1, Some("ses_1")));
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("one") }).unwrap();
+    let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let id = sent.submission().message_id.clone();
+    sessions.begin_prompt_submission(sent);
+    sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+    let rec = sessions.snapshot.outgoing.get_mut(&id).unwrap();
+    (rec.is_replaced, rec.place) = (true, crate::OutgoingPlace::Here { prior_engine: None });
+    sessions.finish_outgoing_return_to_draft(&id);
+    let tier = |sessions: &SessionService| sessions.snapshot().tier(&chat);
+    let next = run_with(kept(&sessions));
+    assert_eq!([tier(&sessions), tier(&next)], [Some(PermissionTier::ReadOnly); 2]);
+}
+
+/// The next run knows what the files of a message were as it was sent: one that changed meanwhile is another one there too.
+#[test]
+fn what_the_files_were_at_the_press_is_kept_with_the_message() {
+    let mut sessions = run_with(UnsentTexts::default());
+    let key = key(1, Some("ses_1"));
+    let attachment = AttachmentRef { mime: String::new(), url: "file:///a.pdf".into(), filename: None };
+    sessions.apply(Command::AttachToDraft { key: key.clone(), attachment, content: None }).unwrap();
+    let ids = TimestampedIdMint::new(1, 1);
+    let sent = sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let id = sent.submission().message_id.clone();
+    let files = BTreeMap::from([(String::from("file:///a.pdf"), Sha256Digest::hash_bytes(b"a"))]);
+    let of = |sessions: &SessionService| sessions.snapshot().outgoing[&id].files_at_press.clone();
+    assert_eq!(of(&sessions), BTreeMap::new());
+    sessions.note_files_at_press(&id, &BTreeMap::new(), files.clone());
+    // What is known of an earlier press of it comes late.
+    sessions.note_files_at_press(
+        &id,
+        &BTreeMap::new(),
+        BTreeMap::from([(String::from("file:///a"), Sha256Digest::hash_bytes(b"of another press"))]),
+    );
+    assert_eq!((of(&sessions), of(&run_with(kept(&sessions)))), (files.clone(), files));
 }
 
 /// Nobody knows what became of the first message of a new chat. It is a draft again once, in the run that finds that out:

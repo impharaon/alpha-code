@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId,
+    CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId, WindowId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -28,7 +28,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot, SendFailure,
 };
 
-use crate::comments::{Claim, OpenClaims, without_comments};
+use crate::comments::{Claim, OpenClaims, is_comments, without_comments};
 use crate::composer::{
     CallKind, ENGINE_AGENT, Looked, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts,
     slash_call,
@@ -39,18 +39,19 @@ use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
-use crate::prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission, same_revisions};
+use crate::prompt::{PromptInput, PromptOrigin, prepare_submission, same_revision};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
-use crate::unsent::{Aside, ShownChats, TypedTexts};
+use crate::unsent::beside::Lifted;
+use crate::unsent::{Aside, ShownChats, TypedTexts, Written};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
     DraftKey, HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort,
-    QueuedProbe, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
-    tier_of_submission, wider_tier,
+    QueuedProbe, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, TierAsked,
+    is_wider, tier_of_submission,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -145,6 +146,8 @@ pub enum HeldBack {
     /// takes no id for a command, so nothing else would tell later whether it ran.
     Command(SentCommand),
     File(RefusedFile),
+    /// The engine still has a folder that was taken back by now.
+    OldFence,
 }
 
 /// A file a message names or carries that does not go along.
@@ -323,14 +326,12 @@ pub fn probe_outgoing(ports: &dyn PromptReconcilePort, prepared: &PreparedPrompt
 pub struct SessionService {
     pub(crate) snapshot: Snapshot,
     trusted: TrustedBindingSet,
-    effects: Vec<SessionEffect>,
+    pub(crate) effects: Vec<SessionEffect>,
     started: Vec<StartedChat>,
     /// The commands nobody knows the outcome of whose chat has something new.
     lost: BTreeSet<MessageId>,
     /// When what was sent in this run went to an engine last.
     handed_over: BTreeMap<MessageId, HandOver>,
-    /// The engines that ended by themselves.
-    pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     /// What was on its way [then](Self::nothing_goes_on_by_itself), until the user goes on in its chat.
     pub(crate) outlived: BTreeSet<MessageId>,
     pub(crate) shown: ShownChats,
@@ -344,6 +345,8 @@ pub struct SessionService {
     /// How many comments were written on lines.
     pub(crate) comments_written: u64,
     pub(crate) open_claims: OpenClaims,
+    /// What the user has in a composer while a message that was set aside goes out through it.
+    pub(crate) lifted: Option<Lifted>,
     /// Plain notices for waiting go-back wishes that failed or were dropped.
     checkpoint_notices: Vec<CheckpointNotice>,
     /// Chat keys whose relocating outgoing messages were returned on account change so the host says why.
@@ -477,33 +480,22 @@ impl SessionService {
             Command::SetScrollAnchor { viewport, anchor } => {
                 self.snapshot.viewports.insert(viewport, anchor);
             }
-            Command::SendNow { key, directory, item } => {
-                let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
-                let tier = self.snapshot.tier(&key);
-                let is_chosen = tier.is_some_and(|want| self.snapshot.needs_tier_switch(&key, want));
-                let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                let request = SendNow { key, session: session.clone(), directory, item: item.clone(), tier, is_chosen };
-                if let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? {
-                    let seq = self.next_tier_seq();
-                    self.snapshot.pending_send_now_seq.insert((session, item), seq);
-                    self.effects.push(SessionEffect::Dock(effect));
-                }
-            }
+            Command::SendNow { key, directory, item } => self.send_now(key, directory, item)?,
             Command::SendNowAnswered { request: SendNow { key, session, item, tier, is_chosen, .. }, result } => {
                 if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
                     timeline.dock_mut().send_now_answered(&item);
                 }
-                let seq = self.snapshot.pending_send_now_seq.remove(&(session.clone(), item.clone()));
+                let asked = self.tier_answered(&session, Some(&item), result);
                 if let (Some(tier), Ok(())) = (tier.filter(|_| is_chosen), result) {
-                    let seq = seq.unwrap_or_else(|| self.next_tier_seq());
+                    let seq = asked.map_or_else(|| self.next_tier_seq(), |asked| asked.seq);
                     self.confirm_tier(Some(&key), &session, Some(&item), tier, seq);
                 }
             }
             Command::CompactAnswered { session, tier, result } => {
-                let pending = self.snapshot.pending_compact_tier.remove(&session);
+                let asked = self.tier_answered(&session, None, result);
                 if let (Some(tier), Ok(())) = (tier, result) {
-                    let (key, seq) = match pending {
-                        Some((key, seq)) => (Some(key), seq),
+                    let (key, seq) = match asked {
+                        Some(asked) => (Some(asked.key), asked.seq),
                         None => (None, self.next_tier_seq()),
                     };
                     self.confirm_tier(key.as_ref(), &session, None, tier, seq);
@@ -540,8 +532,9 @@ impl SessionService {
                     // One that is taken back is not sent: that goes on with the next engine.
                     let is_sent = |rec: &&OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
                     let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_sent) else { continue };
-                    let is_gone =
-                        |engine| self.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine);
+                    let is_gone = |engine| {
+                        self.snapshot.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine)
+                    };
                     if rec.is_looked_for(is_gone) || rec.place.is_here() {
                         self.returned_queued.push(rec.key.clone());
                         self.finish_outgoing_return_to_draft(&id);
@@ -552,8 +545,7 @@ impl SessionService {
                 self.nothing_goes_on_by_itself();
                 self.snapshot.retiring_fences.clear();
                 self.snapshot.timelines.clear();
-                self.snapshot.pending_send_now_seq.clear();
-                self.snapshot.pending_compact_tier.clear();
+                self.snapshot.tiers_asked.clear();
                 self.snapshot.sync_outgoing_to_unsent();
             }
             Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
@@ -637,7 +629,7 @@ impl SessionService {
                     self.settle_outgoing_delivered(&message_id);
                 } else {
                     let externally_cancelled = self.snapshot.outgoing.get(&message_id).is_some_and(|rec| {
-                        rec.wish == OutgoingWish::None
+                        matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
                             && matches!(rec.active_step, None | Some(ActiveStep::Save { .. }))
                             && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.retiring_fences.contains(&engine))
                     });
@@ -651,7 +643,7 @@ impl SessionService {
                 self.settle_seen(&message_id);
                 self.settle_outgoing_delivered(&message_id);
                 if !is_known {
-                    self.drop_waiting_revert_on(&session, CheckpointDropReason::ChatChanged);
+                    self.ends_overtaken_revert(&session);
                     if !self.snapshot.is_admitted(&message_id) {
                         self.look_for_commands(&session);
                     }
@@ -680,7 +672,7 @@ impl SessionService {
         let (last, last_model) = (snapshot.last_agent.take(), snapshot.last_model.take());
         let held = || SessionTimeline::new(session.clone());
         let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
-        let report = timeline.apply_history(snapshot, &self.trusted).ok_or(DomainError::StaleSnapshot)?;
+        let mut report = timeline.apply_history(snapshot, &self.trusted).ok_or(DomainError::StaleSnapshot)?;
         if let Some(last) = last {
             self.found_agent(&session, last);
         }
@@ -693,7 +685,7 @@ impl SessionService {
         }
         self.look_for_commands(&session);
         self.settle_undone(&session);
-        self.reconcile_moving_from_history(&session);
+        report.needs_another_snapshot |= self.reconcile_moving_from_history(&session);
         if let Some(timeline) = self.snapshot.timeline(&session) {
             let delivered: BTreeSet<MessageId> = timeline
                 .messages()
@@ -759,39 +751,38 @@ impl SessionService {
         let has_comments = !self.snapshot.comments_of(key).is_empty();
         let draft = self.snapshot.drafts.get(key).cloned().or_else(|| has_comments.then(Draft::default));
         let draft = draft.ok_or(DomainError::NoDraft)?;
-        let again = self.sent_before(key, &directory, &draft);
-        let latest = || self.snapshot.latest_submission(key).filter(|sent| self.snapshot.came_back(sent));
-        let prior = again.or_else(latest);
-        let parts = self.prompt_parts(key, &draft, prior);
-        let (parts, comments) = self.snapshot.with_comments(key, &draft.text, parts, is_outdated);
-        let previous = prior.map(|sent| PreviousSubmission {
-            snapshot: &sent.submission,
-            picked_agent: sent.confirmed.agent.as_deref(),
-            attachment_revisions: &sent.confirmed.revisions,
-        });
+        let mut comments = self.snapshot.claimed(key, &draft.text, is_outdated);
+        let again = self.sent_before(key, &directory, &comments);
+        // It is known to call nothing.
+        comments.is_sure |= again.is_some();
+        let mut parts = self.prompt_parts(key, &draft, again);
+        parts.extend(comments.part());
+        // The chat that a message which came back may have begun is begun once.
+        let may_be_begun = || {
+            let sent = self.snapshot.latest_submission(key).filter(|sent| self.snapshot.came_back(sent))?;
+            sent.submission.session_id.clone().filter(|_| sent.submission.directory == directory)
+        };
+        let of_it = key.session.clone().or_else(|| again?.submission.session_id.clone());
+        let session_id = of_it.or_else(|| self.snapshot.begins(key, &directory)).or_else(may_be_begun);
+        let is_unclear = again.is_some_and(SubmissionRecord::is_unknown);
         let input = PromptInput {
-            session_id: key.session.clone().or_else(|| self.snapshot.begins(key, &directory)),
+            message_id: again.map(|sent| sent.submission.message_id.clone()),
+            session_id,
             directory,
             origin,
             text: draft.text.clone(),
             parts,
-            picked_agent: draft.agent.clone(),
             agent: self.agent_to_name(key, &draft),
             tier: self.snapshot.tier(key),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
-            attachment_revisions: draft.revisions.clone(),
         };
-        let submission = prepare_submission(previous, input, ids)?;
+        let submission = prepare_submission(input, ids)?;
         let pressed = self.snapshot.unsent.next_press();
-        let before = self.snapshot.submissions.get(&submission.message_id);
-        let is_unclear = before.is_some_and(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }))
-            && self.snapshot.may_have_gone(&submission.message_id);
         let (starts_chat, ends_edit) = (key.session.is_none(), self.snapshot.aside.contains_key(key));
         let key = key.clone();
-        let (repeats, unclear) = self.repeats(&key, &submission);
-        let messages = unclear.iter().map(|sent| &sent.submission.message_id).chain([&submission.message_id]);
-        let commands = self.snapshot.commands_of(messages);
+        let (repeats, unclear) = self.repeats(&key, &submission.message_id);
+        let commands = self.snapshot.commands_of(unclear.iter().map(|sent| &sent.submission.message_id));
         let prepared = PreparedPrompt {
             key,
             pressed,
@@ -805,26 +796,15 @@ impl SessionService {
             unclear,
             is_unclear,
         };
+        if let Some(lifted) = self.lifted.as_ref().filter(|lifted| lifted.key == prepared.key) {
+            let message = prepared.submission.message_id.clone();
+            self.snapshot.goes_on.insert(message, lifted.goes_on.clone());
+        }
         self.take_for_sending(&prepared);
+        if let Some(session) = &prepared.submission.session_id {
+            self.overtakes_revert(session);
+        }
         Ok(prepared)
-    }
-
-    /// The message with the content of `draft` that was sent from there, came back and did not arrive,
-    /// as far as anybody knows. Decided purely by comparing content at send press, never by keystroke history.
-    fn sent_before(&self, key: &DraftKey, directory: &CanonicalDirectory, draft: &Draft) -> Option<&SubmissionRecord> {
-        // Its window can be another one by now: the draft says which messages it has.
-        let back = self.back.get(key).map(Vec::as_slice).unwrap_or_default();
-        let is_there = |sent: &SubmissionRecord| back.iter().any(|back| back.message == sent.submission.message_id);
-        let before = self.snapshot.submissions.values().filter(|sent| {
-            let had = &sent.confirmed;
-            self.snapshot.came_back(sent)
-                && (sent.key == *key || is_there(sent))
-                && sent.submission.directory == *directory
-                && same_revisions(&had.revisions, &draft.revisions)
-                && (&had.text, &had.attachments, &had.agent, &had.model, &had.variant)
-                    == (&draft.text, &draft.attachments, &draft.agent, &draft.model, &draft.variant)
-        });
-        before.max_by_key(|sent| sent.pressed)
     }
 
     /// Records that `prepared` is on its way to the engine.
@@ -870,6 +850,8 @@ impl SessionService {
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,
+                files_at_press: BTreeMap::new(),
+                is_replaced: false,
                 has_begun: false,
                 beside: BTreeSet::new(),
             };
@@ -884,7 +866,6 @@ impl SessionService {
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
         if let Some(session) = &submission.session_id {
-            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
             self.snapshot.forget_timed_out(&ElicitationOwner::Session(session.clone()));
             let (directory, text) = (submission.directory.clone(), Some(submission.text.as_str()));
             self.snapshot.chat_used(session.clone(), directory, text);
@@ -893,7 +874,7 @@ impl SessionService {
             // The prompt starts the session, so nobody gave it another agent or model before.
             let started = LastAgent { message_id: message_id.clone(), agent: submission.agent.clone() };
             self.snapshot.last_agents.entry(session.clone()).or_insert((pressed, started));
-            if let Some(started) = sent_on(&submission) {
+            if let Some(started) = self.snapshot.last_model(&submission) {
                 self.snapshot.last_models.entry(session.clone()).or_insert((pressed, started));
             }
         }
@@ -901,24 +882,23 @@ impl SessionService {
         let Snapshot { outgoing, submissions, .. } = &self.snapshot;
         self.handed_over.retain(|sent, _| outgoing.contains_key(sent) || submissions.contains_key(sent));
         self.handed_over.insert(message_id.clone(), seq.clone());
-        let (unconfirmed, sent_before, sent_before_seq, prior_unconfirmed_tier) = self
-            .snapshot
-            .submissions
-            .get(&message_id)
-            .map(|before| match before.state {
-                SubmissionState::Unconfirmed { cause } => {
-                    let wider = wider_tier(tier_of_submission(&before.submission), before.prior_unconfirmed_tier);
-                    (Some(cause), Some(before.submission.clone()), Some(before.seq.clone()), wider)
-                }
-                SubmissionState::Sending => (
-                    before.unconfirmed,
-                    before.sent_before.clone(),
-                    before.sent_before_seq.clone(),
-                    before.prior_unconfirmed_tier,
-                ),
-                SubmissionState::Rejected { .. } => (None, None, None, None),
-            })
-            .unwrap_or((None, None, None, None));
+        let before = self.snapshot.submissions.get(&message_id);
+        let (unconfirmed, sent_before, sent_before_seq) = match before {
+            Some(before) if before.is_on_its_way() => {
+                (before.unconfirmed, before.sent_before.clone(), before.sent_before_seq.clone())
+            }
+            // It can arrive still, also when a later attempt was refused.
+            Some(before) if before.is_unknown() => {
+                let sent = before.sent_before.as_ref().filter(|sent| is_wider(sent, &before.submission));
+                let sent = sent.unwrap_or(&before.submission).clone();
+                let cause = match before.state {
+                    SubmissionState::Unconfirmed { cause } => Some(cause),
+                    _ => before.unconfirmed,
+                };
+                (cause, Some(sent), Some(before.seq.clone()))
+            }
+            _ => (None, None, None),
+        };
         let state = SubmissionState::Sending;
         let is_stopped = false;
         let record = SubmissionRecord {
@@ -931,13 +911,20 @@ impl SessionService {
             seq,
             sent_before,
             sent_before_seq,
-            prior_unconfirmed_tier,
             repeats,
             unclear,
             ends_edit,
             is_stopped,
             comments,
         };
+        // One that was refused is over with the message that was made of it.
+        for repeated in &record.repeats {
+            let submissions = &mut self.snapshot.submissions;
+            let is_over = |sent: &SubmissionRecord| matches!(sent.state, SubmissionState::Rejected { .. });
+            if submissions.get(&repeated.message).is_some_and(|sent| is_over(sent) && !sent.is_unknown()) {
+                submissions.remove(&repeated.message);
+            }
+        }
         self.snapshot.submissions.insert(message_id, record);
     }
 
@@ -959,6 +946,7 @@ impl SessionService {
         if is_unknown.is_none() {
             self.snapshot.submissions.remove(message_id);
             self.snapshot.outgoing.remove(message_id);
+            self.release_unused_latest(message_id);
             begins.into_iter().for_each(|session| self.snapshot.chat_not_begun(&session));
         } else {
             let mut drop_copy = None;
@@ -976,7 +964,7 @@ impl SessionService {
                 }
             }
             if let Some(rec_copy) = drop_copy {
-                self.purge_draft_copies_of(message_id, &rec_copy);
+                self.removes_draft_of(message_id, &rec_copy);
             }
         }
         self.snapshot.sync_outgoing_to_unsent();
@@ -1016,7 +1004,10 @@ impl SessionService {
         receipt: PromptReceipt,
     ) -> Result<SubmitOutcome, DomainError> {
         let outcome = self.settle_prompt_submission_inner(message_id, receipt)?;
-        self.sync_outgoing_after_send_settled(message_id, &outcome);
+        // All of it can be with the one it repeats, and that is settled.
+        if !matches!(&outcome, SubmitOutcome::Admitted { message_id: of, .. } if of != message_id) {
+            self.sync_outgoing_after_send_settled(message_id, &outcome);
+        }
         Ok(outcome)
     }
 
@@ -1026,10 +1017,13 @@ impl SessionService {
         receipt: PromptReceipt,
     ) -> Result<SubmitOutcome, DomainError> {
         if let Some(last) = receipt.arrived.last() {
+            receipt.arrived.iter().for_each(|earlier| self.is_there_after_all(earlier, message_id));
             let is_left = self.earlier_arrived(message_id, &receipt.arrived);
             for earlier in &receipt.arrived {
                 // One the engine reported meanwhile is settled.
-                self.settle_admitted(earlier).ok();
+                if let Ok(settled) = self.settle_admitted(earlier) {
+                    self.sync_outgoing_after_send_settled(earlier, &settled);
+                }
             }
             if !is_left {
                 return self.settle_admitted(last);
@@ -1054,19 +1048,13 @@ impl SessionService {
                 failure
             }
             _ => {
-                if found_before_send
-                    && let Some(record) = self.snapshot.submissions.get_mut(message_id)
-                    && record.forget_last_attempt()
-                {
-                    record.prior_unconfirmed_tier = None;
+                if found_before_send && let Some(record) = self.snapshot.submissions.get_mut(message_id) {
+                    record.forget_last_attempt();
                 }
                 return self.settle_admitted(message_id);
             }
         };
         let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
-        if !found_before_send {
-            record.sent_before = None;
-        }
         let (message_id, was_on_its_way) = (message_id.clone(), record.is_on_its_way());
         let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
         let error = match (failure, record.state) {
@@ -1082,10 +1070,13 @@ impl SessionService {
             }
         };
         record.state = SubmissionState::Rejected { error };
+        let is_unknown = record.is_unknown();
         self.snapshot.commands.remove(&message_id);
         if was_on_its_way {
             self.comes_back(&message_id);
         }
+        // That attempt alone is over.
+        self.snapshot.submissions.get_mut(&message_id).map(SubmissionRecord::forget_last_attempt);
         // One that was not the last (or whose window already closed) has nothing left to reconcile on a page and is
         // dropped; the caller still learns of the refusal and parks it for the chat.
         let landed_key = self.snapshot.submissions.get(&message_id).map(|record| record.key.clone()).unwrap_or(key);
@@ -1094,12 +1085,12 @@ impl SessionService {
         let is_last = self.snapshot.latest.get(&landed_key) == Some(&message_id)
             && !self.snapshot.is_aside(&message_id)
             && !later.any(|rec| rec.key == landed_key && !rec.is_in_draft());
-        if self.closed.contains(&landed_key.window) {
-            if self.snapshot.latest.get(&landed_key) == Some(&message_id) {
-                self.snapshot.latest.remove(&landed_key);
-            }
-            self.snapshot.submissions.remove(&message_id);
-        } else if !is_last {
+        let is_closed = self.closed.contains(&landed_key.window);
+        if is_closed {
+            self.snapshot.latest.retain(|key, latest| *key != landed_key || *latest != message_id);
+        }
+        // One before it that nobody heard of can arrive still, and a draft that is this message goes out as it.
+        if (is_closed || !is_last) && !is_unknown && !self.snapshot.is_in_a_draft(&message_id) {
             self.snapshot.submissions.remove(&message_id);
             self.release_unused_latest(&message_id);
         }
@@ -1267,8 +1258,9 @@ impl SessionService {
     pub fn compact_chat(&mut self, key: &DraftKey, directory: CanonicalDirectory) -> Option<EngineControl> {
         let session = key.session.clone()?;
         let tier = self.snapshot.tier(key);
-        let seq = self.next_tier_seq();
-        self.snapshot.pending_compact_tier.insert(session.clone(), (key.clone(), seq));
+        if let Some(tier) = tier {
+            self.asks_for_tier(key.clone(), session.clone(), None, tier);
+        }
         Some(EngineControl::Compact { session, directory, tier })
     }
 
@@ -1291,7 +1283,7 @@ impl SessionService {
             self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
         }
         let chat = self.snapshot.timeline(session)?;
-        let generation = chat.generation();
+        let (generation, since) = (chat.generation(), (chat.last_said().cloned(), chat.checkpoint().cloned()));
         let (text, edited_comments) = chat.written_and_comments_in(message)?;
         let files = chat.sent_with(message);
         let named = files.iter().filter_map(|file| Some((file.url.as_str(), file.filename.as_deref()?)));
@@ -1313,7 +1305,9 @@ impl SessionService {
                 edited_comments,
                 before_comments,
                 phase: MovingPhase::InFlight,
+                since,
                 generation,
+                is_overtaken: false,
                 retries: 0,
             },
         );
@@ -1331,7 +1325,7 @@ impl SessionService {
             self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
         }
         let timeline = self.snapshot.timeline(session)?;
-        timeline.checkpoint()?;
+        let since = (timeline.last_said().cloned(), Some(timeline.checkpoint()?.clone()));
         let generation = timeline.generation();
         self.snapshot.moving.insert(
             session.clone(),
@@ -1342,7 +1336,9 @@ impl SessionService {
                 edited_comments: Vec::new(),
                 before_comments: Vec::new(),
                 phase: MovingPhase::InFlight,
+                since,
                 generation,
+                is_overtaken: false,
                 retries: 0,
             },
         );
@@ -1379,13 +1375,14 @@ impl SessionService {
                 if moving.retries == 0 {
                     moving.phase = MovingPhase::WaitingForTurnEnd;
                     self.snapshot.moving.insert(session.clone(), moving);
+                    self.ends_overtaken_revert(session);
                 } else {
                     self.checkpoint_notices
                         .push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::Busy });
                 }
             }
             Err(ControlFailure::Unconfirmed) => {
-                moving.phase = MovingPhase::ReconcilingUnconfirmed;
+                moving.phase = MovingPhase::ReconcilingUnconfirmed { is_read_again: false };
                 self.snapshot.moving.insert(session.clone(), moving);
             }
             Err(ControlFailure::Refused) => {
@@ -1401,27 +1398,23 @@ impl SessionService {
 
     /// Swaps the reverted message's content into the composer if the user has not edited the composer since.
     fn apply_revert_to_draft(&mut self, moving: MovingChat) {
-        let MovingChat { key, edited, edited_comments, before_comments, .. } = moving;
+        let MovingChat { key, message: of, edited, edited_comments, before_comments, .. } = moving;
         let Some((edited, before)) = edited else { return };
         let now = self.snapshot.drafts.get(&key).cloned().unwrap_or_default();
         let now_comments = self.snapshot.comments_of(&key).to_vec();
         if (&now.text, &now.attachments) != (&before.text, &before.attachments) || now_comments != before_comments {
             return;
         }
-        let (draft, comments) = match self.snapshot.aside.remove(&key) {
-            Some(aside) if aside.is_untouched(&now, &now_comments) => (aside.draft, aside.comments),
-            // What was made of the last message that was edited is unsent as well.
-            Some(Aside { draft: Draft { text, attachments, mentions, revisions, .. }, mut comments, .. }) => {
-                let mut both = now;
-                both.put_before(&text, attachments, mentions, revisions);
-                for comment in now_comments {
-                    if !comments.iter().any(|kept| kept.id == comment.id) {
-                        comments.push(comment);
-                    }
+        let before = match self.snapshot.aside.remove(&key) {
+            Some(aside) if aside.is_untouched(&now, &now_comments) => aside.before,
+            edit => {
+                // What was made of the last message that was edited is unsent as well.
+                if let Some(edit) = edit {
+                    self.snapshot.aside.insert(key.clone(), edit);
+                    self.end_edit(&key);
                 }
-                (both, comments)
+                self.makes_room_for_edit(&key)
             }
-            None => (now, now_comments),
         };
         self.snapshot.clear_comments(&key);
         for crate::comments::RestoredComment { line, note } in edited_comments {
@@ -1431,9 +1424,12 @@ impl SessionService {
         let Draft { text, attachments, mentions, revisions, .. } = edited.clone();
         self.snapshot
             .aside
-            .insert(key.clone(), Aside { draft, comments, edited, edited_comments: placed_comments, is_undone: false });
+            .insert(key.clone(), Aside { of, before, edited, edited_comments: placed_comments, is_undone: false });
+        // It is none of those that came back, also where it says what one of them did.
+        self.back.remove(&key);
         self.edit_draft(key.clone(), |draft| {
             (draft.text, draft.attachments, draft.mentions, draft.revisions) = (text, attachments, mentions, revisions);
+            draft.made_of = None;
         });
         // Also when the message says what was there.
         self.keep_draft(&key);
@@ -1465,7 +1461,7 @@ impl SessionService {
             return;
         }
         let target = self.snapshot.moving.get(session).and_then(|m| m.message.clone());
-        if phase == MovingPhase::ReconcilingUnconfirmed && target.as_ref() == moved_to {
+        if phase != MovingPhase::WaitingForTurnEnd && target.as_ref() == moved_to {
             if let Some(moving) = self.snapshot.moving.remove(session) {
                 self.apply_revert_to_draft(moving);
             }
@@ -1474,45 +1470,69 @@ impl SessionService {
         }
     }
 
-    /// Reconciles a waiting/unconfirmed `Revert` wish against a newly arrived history snapshot of `session`.
-    fn reconcile_moving_from_history(&mut self, session: &SessionId) {
-        let Some(phase) = self.snapshot.moving.get(session).map(|m| m.phase) else { return };
-        match phase {
-            MovingPhase::InFlight => {}
-            MovingPhase::WaitingForTurnEnd => {
-                if self.snapshot.timeline(session).is_some_and(|timeline| timeline.status().rests()) {
-                    self.retry_waiting_revert(session);
-                }
+    /// Ends a `Revert` wish that waits in `session` once the user said something there since it was made: going back would
+    /// take that away. One whose answer was lost may have taken effect before, which its history tells first.
+    fn ends_overtaken_revert(&mut self, session: &SessionId) -> bool {
+        let is_told_first = MovingPhase::ReconcilingUnconfirmed { is_read_again: false };
+        let is_overtaken = |(moving, chat): (&MovingChat, &SessionTimeline)| {
+            let is_overtaken = moving.is_overtaken || moving.since.0.as_ref() != chat.last_said();
+            moving.phase != is_told_first && is_overtaken
+        };
+        let waits = self.snapshot.moving.get(session).zip(self.snapshot.timeline(session));
+        let ends = waits.is_some_and(is_overtaken);
+        if ends {
+            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
+        }
+        ends
+    }
+
+    /// Reconciles a waiting/unconfirmed `Revert` wish against a newly arrived history snapshot of `session`. Returns
+    /// whether that has to be read again, as it does not say what became of the wish.
+    fn reconcile_moving_from_history(&mut self, session: &SessionId) -> bool {
+        let Some(timeline) = self.snapshot.timelines.get(session) else { return false };
+        let Some(moving) = self.snapshot.moving.get_mut(session) else { return false };
+        let (is_known, rests) = (timeline.is_checkpoint_known(), timeline.status().rests());
+        if let (MovingPhase::ReconcilingUnconfirmed { is_read_again }, Some(target)) = (moving.phase, &moving.message) {
+            if timeline.checkpoint() == Some(target) || timeline.message(target).is_none() {
+                let moving = self.snapshot.moving.remove(session);
+                moving.into_iter().for_each(|moving| self.apply_revert_to_draft(moving));
+                return false;
             }
-            MovingPhase::ReconcilingUnconfirmed => {
-                let Some(timeline) = self.snapshot.timeline(session) else { return };
-                let Some(target) = self.snapshot.moving.get(session).and_then(|m| m.message.clone()) else { return };
-                let took_effect = timeline.checkpoint() == Some(&target) || timeline.message(&target).is_none();
-                let rests = timeline.status().rests();
-                if took_effect {
-                    if let Some(moving) = self.snapshot.moving.remove(session) {
-                        self.apply_revert_to_draft(moving);
-                    }
-                    return;
-                }
-                let Some(moving) = self.snapshot.moving.get_mut(session) else { return };
-                if moving.retries == 0 {
-                    if rests {
-                        moving.retries += 1;
-                        moving.phase = MovingPhase::InFlight;
-                        self.effects.push(SessionEffect::Control(EngineControl::Revert {
-                            session: session.clone(),
-                            message: target,
-                        }));
-                    } else {
-                        moving.phase = MovingPhase::WaitingForTurnEnd;
-                    }
-                } else if let Some(moving) = self.snapshot.moving.remove(session) {
-                    let reason = if rests { CheckpointDropReason::Refused } else { CheckpointDropReason::Busy };
-                    self.checkpoint_notices.push(CheckpointNotice { key: moving.key, reason });
-                }
+            moving.phase = MovingPhase::ReconcilingUnconfirmed { is_read_again: true };
+            if !is_known && !is_read_again {
+                return true;
+            }
+            if is_known && timeline.checkpoint() != moving.since.1.as_ref() {
+                self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
             }
         }
+        if self.ends_overtaken_revert(session) {
+            return false;
+        }
+        let Some(moving) = self.snapshot.moving.get_mut(session) else { return false };
+        match moving.phase {
+            MovingPhase::ReconcilingUnconfirmed { .. } if is_known && moving.retries > 0 => {
+                let reason = if rests { CheckpointDropReason::Refused } else { CheckpointDropReason::Busy };
+                self.drop_waiting_revert_on(session, reason);
+            }
+            MovingPhase::ReconcilingUnconfirmed { .. } if is_known => {
+                moving.phase = MovingPhase::WaitingForTurnEnd;
+            }
+            _ => {}
+        }
+        if rests {
+            self.retry_waiting_revert(session);
+        }
+        false
+    }
+
+    /// The user writes on in `session`, which ends a `Revert` wish there: one that waits now, and one that is under way as
+    /// soon as its request comes back undone.
+    fn overtakes_revert(&mut self, session: &SessionId) {
+        if let Some(moving) = self.snapshot.moving.get_mut(session) {
+            moving.is_overtaken = true;
+        }
+        self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
     }
 
     /// Drops a waiting or reconciling `Revert` wish on `session` (leaving any in-flight request untouched) and
@@ -1587,12 +1607,13 @@ impl SessionService {
 
     /// Puts what was in the composer of `key` before the edit there again, before what was written since.
     fn end_edit(&mut self, key: &DraftKey) {
-        let Some(Aside { draft: Draft { text, attachments, mentions, revisions, .. }, comments, .. }) =
-            self.snapshot.aside.remove(key)
-        else {
-            return;
-        };
-        self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions, revisions));
+        let Some(aside) = self.snapshot.aside.remove(key) else { return };
+        let before = aside.before.filter(|_| self.snapshot.unsent.before(&aside).is_some());
+        if let Some(id) = before.filter(|_| self.is_empty(key)) {
+            self.take(id, key);
+            return self.release_attachments(key);
+        }
+        let Written { draft, comments, back, .. } = before.and_then(|id| self.joins(id)).unwrap_or_default();
         if !comments.is_empty() {
             self.snapshot.change_comments(key, |now| {
                 let is_there = |old: &&crate::ReviewComment| now.iter().any(|comment| comment.id == old.id);
@@ -1600,14 +1621,21 @@ impl SessionService {
                 now.splice(..0, back);
             });
         }
-        self.keep_draft(key);
+        self.back.entry(key.clone()).or_default().splice(..0, back.into_iter().map(Repeated::from));
+        self.back.retain(|_, back| !back.is_empty());
+        let Draft { text, attachments, mentions, revisions, .. } = draft;
+        self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions, revisions));
     }
 
-    /// The user took an edit back and nobody heard what became of it: the chat `session` says it.
+    /// The user took an edit back and nobody heard what became of it: the chat `session` says it. One that is at its end
+    /// without the message went on past the edit, whose words are nowhere but in the composer.
     fn settle_undone(&mut self, session: &SessionId) {
-        let of_session = |(key, aside): (&DraftKey, &Aside)| aside.is_undone && key.session.as_ref() == Some(session);
-        let is_at_end = || self.snapshot.timeline(session).is_some_and(SessionTimeline::is_at_end);
-        if self.snapshot.aside.iter().any(of_session) && is_at_end() {
+        let Some(chat) = self.snapshot.timeline(session).filter(|chat| chat.is_at_end()) else { return };
+        let is_there = |aside: &Aside| aside.of.as_ref().is_none_or(|of| chat.message(of).is_some());
+        let is_over = |(key, aside): (&DraftKey, &Aside)| {
+            aside.is_undone && key.session.as_ref() == Some(session) && is_there(aside)
+        };
+        if self.snapshot.aside.iter().any(is_over) {
             self.edits_undone(session);
         }
     }
@@ -1619,11 +1647,11 @@ impl SessionService {
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
         since.presses_go_on_from(self.snapshot.unsent.pressed_last());
         self.snapshot.unsent.goes_on_from(since.unsent.pressed_last());
-        self.snapshot.aside.extend(since.aside);
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
         }
         self.snapshot.commands.extend(since.commands);
+        self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| {
                 let before = had.text.trim();
@@ -1652,7 +1680,7 @@ impl SessionService {
         self.snapshot.viewports.extend(since.viewports);
         self.snapshot.chats_used_since(since.chats);
         self.started.extend(started);
-        self.drafts_join(&since.unsent, &typed);
+        self.drafts_join(&since.unsent, &typed, since.aside);
         self.composing = composing;
         closed.into_iter().for_each(|window| self.window_closed(window));
         self.composers(|_| true).iter().for_each(|key| self.keep_draft(key));
@@ -1669,8 +1697,9 @@ impl SessionService {
         }
         // A file that comes or goes says nothing about what another window typed in this chat.
         if is_typed {
-            let text = self.snapshot.drafts.get(&key).map(|draft| draft.text.clone()).unwrap_or_default();
-            self.text_changed(&key, &text);
+            if self.snapshot.drafts.get(&key).is_none_or(|draft| draft.text.is_empty()) {
+                self.text_is_cleared(&key);
+            }
             self.typed.typed(&key);
         }
         self.keep_draft(&key);
@@ -1736,12 +1765,17 @@ impl SessionService {
     /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in one put aside, nor in a
     /// message that did not arrive yet.
     pub(crate) fn release_attachments(&mut self, key: &DraftKey) {
+        let lifted = self.lifted.as_ref().filter(|lifted| lifted.key == *key).map(Lifted::holds);
+        let (held, held_edit) = lifted.unwrap_or_default();
+        let edits = self.snapshot.aside.get(key).into_iter().chain(held_edit);
+        let before = edits.filter_map(|aside| self.snapshot.unsent.before(aside)).map(|before| &before.draft);
         let kept: BTreeSet<String> = self
             .snapshot
             .drafts
             .get(key)
             .into_iter()
-            .chain(self.snapshot.aside.get(key).map(|aside| &aside.draft))
+            .chain(held)
+            .chain(before)
             .chain(self.snapshot.sent_from(key))
             .chain(self.snapshot.unsent.waiting_for(key))
             .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
@@ -1754,7 +1788,7 @@ impl SessionService {
     /// goes on with the agent a session has until a prompt names another, so an automatic prompt names
     /// `build` whenever the engine is not guaranteed to be in `Auto` (including after any unanswered send of
     /// another tier). Computed anew from the tier of now (U-39).
-    fn agent_to_name(&self, key: &DraftKey, draft: &Draft) -> Option<String> {
+    pub(crate) fn agent_to_name(&self, key: &DraftKey, draft: &Draft) -> Option<String> {
         let snapshot = &self.snapshot;
         let Some(tier) = snapshot.tier(key) else { return draft.agent.clone() };
         if let Some(agent) = tier.agent_name() {
@@ -1762,6 +1796,11 @@ impl SessionService {
         }
         if draft.agent.is_some() {
             return draft.agent.clone();
+        }
+        let last = snapshot.pressed_in(key).and_then(|(_, message, _)| snapshot.goes_on.get(message));
+        if let Some(on) = last {
+            let is_its = PermissionTier::from_agent_name(Some(&on.agent)) == tier;
+            return Some(if is_its { on.agent.clone() } else { ENGINE_AGENT.to_owned() });
         }
         if snapshot.needs_tier_switch(key, tier) {
             return Some(ENGINE_AGENT.to_owned());
@@ -1785,33 +1824,42 @@ impl SessionService {
         }
     }
 
-    /// The parts of the next submission of `key`: each file, followed by its ready transcript.
-    /// A resend of the same text, files and attachment revisions reuses the parts sent before, so a
-    /// transcript that got ready meanwhile never changes the content (and the message id) of a retry.
+    /// The parts of the next submission of `key`: each file, followed by its ready transcript. That of a message which
+    /// came back goes along again with the same file: it is paid for, whoever holds the file by now. One that got ready
+    /// since is not in what goes out `again`: it says what it did.
     fn prompt_parts(
         &self,
         key: &DraftKey,
         draft: &Draft,
-        previous: Option<&SubmissionRecord>,
+        again: Option<&SubmissionRecord>,
     ) -> Vec<PromptPartSnapshotV1> {
+        let back = self.back_in(key);
+        let back = back.iter().filter_map(|back| self.snapshot.submissions.get(&back.message));
+        let before: Vec<_> = again.map_or_else(|| back.collect(), |sent| vec![sent]);
+        let heard = |file: &AttachmentRef| {
+            let of = |sent: &&SubmissionRecord| {
+                let is_it = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url, .. } if *url == file.url);
+                let mut parts = sent.submission.parts.iter().skip_while(|part| !is_it(part)).skip(1);
+                let is_transcript = |part: &&PromptPartSnapshotV1| {
+                    matches!(part, PromptPartSnapshotV1::Text { .. }) && !is_comments(part)
+                };
+                parts.next().filter(is_transcript).cloned()
+            };
+            let had = |sent: &&&SubmissionRecord| {
+                same_revision(sent.confirmed.revisions.get(&file.url), draft.revisions.get(&file.url))
+            };
+            before.iter().filter(had).find_map(of)
+        };
         let files = draft.parts();
-        let mentioned = mention_parts(&draft.text, &draft.mentions);
-        if let Some(previous) = previous.filter(|sent| same_revisions(&sent.confirmed.revisions, &draft.revisions)) {
-            let is_transcript = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { .. });
-            let before = previous.submission.parts.iter().filter(|part| !is_transcript(part));
-            if previous.submission.text == draft.text && before.eq(files.iter().chain(&mentioned)) {
-                return previous.submission.parts.clone();
-            }
-        }
         let mut parts = Vec::with_capacity(files.len());
         for (attachment, file) in draft.attachments.iter().zip(files) {
             parts.push(file);
             let label = attachment.filename.as_deref().unwrap_or(&attachment.url);
-            if let Some(binding) = self.snapshot.media.binding(key, &attachment.url, label) {
-                parts.push(binding.prompt_part());
-            }
+            let ready = || self.snapshot.media.binding(key, &attachment.url, label);
+            let transcript = if again.is_none() { ready() } else { None };
+            parts.extend(transcript.map(|binding| binding.prompt_part()).or_else(|| heard(attachment)));
         }
-        parts.extend(mentioned);
+        parts.extend(mention_parts(&draft.text, &draft.mentions));
         parts
     }
 
@@ -1869,6 +1917,8 @@ impl SessionService {
     fn supersede_latest(&mut self, key: &DraftKey, message_id: &MessageId) {
         if let Some(previous) = self.snapshot.latest.insert(key.clone(), message_id.clone())
             && &previous != message_id
+            // Beside the composer it is the message it was.
+            && !self.snapshot.is_in_a_draft(&previous)
             && matches!(
                 self.snapshot.submissions.get(&previous).map(|record| &record.state),
                 Some(SubmissionState::Rejected { .. })
@@ -1895,6 +1945,53 @@ impl SessionService {
         HandOver { count: self.snapshot.tier_seq, earlier: None }
     }
 
+    /// Asks the engine to send the message `item` now that waits in its queue, or has it go to the next engine first.
+    fn send_now(&mut self, key: DraftKey, directory: CanonicalDirectory, item: InboxItemId) -> Result<(), DomainError> {
+        let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
+        let tier = self.snapshot.tier(&key);
+        let is_chosen = tier.is_some_and(|want| self.snapshot.needs_tier_switch(&key, want));
+        let kept = MessageId::new(item.as_str()).ok().and_then(|id| self.snapshot.outgoing.get(&id));
+        if kept.is_some_and(OutgoingRecord::is_given_up) {
+            return Err(DomainError::Dock(crate::DockRefusal::UnknownItem));
+        }
+        let is_kept = kept.is_some();
+        let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
+        let (asked_in, of, chosen) = (key.clone(), session.clone(), tier.filter(|_| is_chosen));
+        let request = SendNow { key, session: of, directory, item: item.clone(), tier, is_chosen, is_kept };
+        let effect = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)?;
+        self.overtakes_revert(&session);
+        let Some(effect) = effect else { return Ok(()) };
+        self.wants_now(&item, tier);
+        if let Some(tier) = chosen {
+            self.asks_for_tier(asked_in, session, Some(item), tier);
+        }
+        self.effects.push(SessionEffect::Dock(effect));
+        Ok(())
+    }
+
+    fn asks_for_tier(&mut self, key: DraftKey, session: SessionId, item: Option<InboxItemId>, tier: PermissionTier) {
+        let seq = self.next_tier_seq();
+        self.snapshot.tiers_asked.push(TierAsked { key, session, item, tier, seq, is_lost: false });
+    }
+
+    /// The first request for a tier in `session` that waits for its answer has `result`. Returns it unless nobody knows
+    /// what became of it: then it goes on counting.
+    fn tier_answered(
+        &mut self,
+        session: &SessionId,
+        item: Option<&InboxItemId>,
+        result: Result<(), ControlFailure>,
+    ) -> Option<TierAsked> {
+        let asked = &mut self.snapshot.tiers_asked;
+        let is_it = |asked: &TierAsked| !asked.is_lost && asked.session == *session && asked.item.as_ref() == item;
+        let at = asked.iter().position(is_it)?;
+        if result == Err(ControlFailure::Unconfirmed) {
+            asked[at].is_lost = true;
+            return None;
+        }
+        Some(asked.remove(at))
+    }
+
     /// When `message` went to an engine last, which in an earlier run was with the press `pressed`. Whatever is heard
     /// of it later is of then.
     pub(crate) fn handed_over_at(&self, message: &MessageId, pressed: Press) -> HandOver {
@@ -1914,8 +2011,8 @@ impl SessionService {
             self.snapshot.last_agents.insert(session.clone(), (since, last));
             self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
         }
-        let tier = tier_of_submission(submission).filter(|_| is_newer);
-        self.is_pressed_last(session, LastPress { message: submission.message_id.clone(), pressed, tier });
+        let tier = self.snapshot.tier_after(submission).filter(|_| is_newer);
+        self.is_pressed_last(session, LastPress::new(submission.message_id.clone(), pressed, tier));
     }
 
     /// The chat `session` got the tier of `now`, which is the last one unless one after it is known.
@@ -1968,7 +2065,7 @@ impl SessionService {
         let Some(message_id) = message_id else { return };
         let last = self.snapshot.last_press.get(session).map(|last| last.pressed);
         let pressed = sent.map(|sent| sent.pressed).max(last).unwrap_or_else(|| self.snapshot.press_of(&message_id));
-        let press = LastPress { message: message_id.clone(), pressed, tier: Some(tier) };
+        let press = LastPress::new(message_id.clone(), pressed, Some(tier));
         self.snapshot.last_press.insert(session.clone(), press);
         let keep_picked_agent = (!needed_switch)
             .then(|| {
@@ -2004,13 +2101,18 @@ impl SessionService {
             let before = self.snapshot.last_press.get(session).map(|before| before.pressed);
             pressed = pressed.max(*since).max(before.unwrap_or_default());
         }
-        let tier = Some(PermissionTier::from_agent_name(last.agent.as_deref()));
-        self.is_pressed_last(session, LastPress { message: last.message_id.clone(), pressed, tier });
+        let of_chat = self.snapshot.goes_on.get(&last.message_id).map(|on| on.tier);
+        let tier = of_chat.or_else(|| Some(PermissionTier::from_agent_name(last.agent.as_deref())));
+        self.is_pressed_last(session, LastPress::new(last.message_id.clone(), pressed, tier));
         self.snapshot.last_agents.insert(session.clone(), (pressed, last));
     }
 
     /// The history of `session` says on which model its last prompt ran.
-    fn found_model(&mut self, session: &SessionId, last: LastModel) {
+    fn found_model(&mut self, session: &SessionId, mut last: LastModel) {
+        if let Some(on) = self.snapshot.goes_on.get(&last.message_id) {
+            let Some(model) = on.model.clone() else { return };
+            (last.model, last.variant) = (model, on.variant.clone());
+        }
         let mut pressed = self.snapshot.press_of(&last.message_id);
         if let Some((since, known)) = self.snapshot.last_models.get(session) {
             let found = &last.message_id;
@@ -2026,7 +2128,7 @@ impl SessionService {
     /// same words typed again are another message. The first message of a new chat makes it a session.
     pub(crate) fn record_admitted(&mut self, admitted: &SubmissionRecord) {
         let sent = admitted;
-        let SubmissionRecord { key, submission, confirmed, ends_edit, comments, .. } = sent;
+        let SubmissionRecord { key, submission, confirmed, ends_edit, .. } = sent;
         let message_id = &submission.message_id;
         if let Some(session) = &submission.session_id {
             let admitted = self.snapshot.admitted.entry(session.clone()).or_default();
@@ -2035,7 +2137,7 @@ impl SessionService {
             }
             self.record_agent(session, sent);
             let is_last = self.snapshot.last_models.get(session).is_none_or(|(since, _)| *since <= sent.pressed);
-            if let Some(last) = sent_on(submission).filter(|_| is_last) {
+            if let Some(last) = self.snapshot.last_model(submission).filter(|_| is_last) {
                 self.snapshot.last_models.insert(session.clone(), (sent.pressed, last));
             }
         }
@@ -2051,7 +2153,9 @@ impl SessionService {
             .is_some_and(|(confirmed_seq, last)| {
                 sent.seq >= confirmed_seq && PermissionTier::from_agent_name(last.agent.as_deref()) == admitted_tier
             });
-        if tier_still_current && self.snapshot.chosen_tiers.get(key) == Some(&admitted_tier) {
+        // What the composer has was not sent with one from beside it.
+        let is_of_composer = !self.snapshot.goes_on.contains_key(message_id);
+        if is_of_composer && tier_still_current && self.snapshot.chosen_tiers.get(key) == Some(&admitted_tier) {
             self.snapshot.chosen_tiers.remove(key);
         }
         let model_still_current = submission
@@ -2060,7 +2164,8 @@ impl SessionService {
             .and_then(|session| self.snapshot.last_models.get(session))
             .is_none_or(|(since, _)| *since <= sent.pressed);
         let picked = self.snapshot.picked_models.get(key);
-        if model_still_current
+        if is_of_composer
+            && model_still_current
             && picked.is_some_and(|pick| {
                 (Some(pick.model.engine_ref()), &pick.variant) == (submission.model.clone(), &submission.variant)
             })
@@ -2071,7 +2176,6 @@ impl SessionService {
             self.snapshot.latest.remove(key);
         }
         self.snapshot.media.mark_sent(key, message_id, &confirmed.attachments);
-        self.comments_sent(message_id, key, comments.clone());
         self.has_arrived(sent);
         if *ends_edit {
             // What waited for the edited message to go out is still unsent.
@@ -2099,10 +2203,4 @@ fn attached_again(sent: &AttachmentPart, address: impl Fn(&str) -> String) -> Op
         path => (String::new(), address(path)),
     };
     Some(AttachmentRef { mime, url, filename })
-}
-
-/// The model `submission` names for its session, if it names one.
-fn sent_on(submission: &PromptSubmissionSnapshot) -> Option<LastModel> {
-    let (message_id, variant) = (submission.message_id.clone(), submission.variant.clone());
-    submission.model.clone().map(|model| LastModel { message_id, model, variant })
 }

@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { homeVariables } from "../test-isolation/home"
 import { detachedEnvironment, developerFolders, place } from "./detached"
+import { checkSummary } from "./evidence/runner"
 import { expect, foreign, watch } from "./verify-candidate"
 
 /**
@@ -36,7 +37,7 @@ export function player(folder: string, app: string, more: Record<string, string>
     const seconds = Math.round((performance.now() - began) / 100) / 10
     const seen = foreign(what, await watched.end(), folder, developerFolders())
     // All it said: a run that went wrong is told by the order of what happened in it, and not tried again.
-    expect(exit === 0 && out.includes(`test result: ok. ${tests} passed; 0 failed`), `${what} ended with ${exit}:\n${out}${err}`)
+    expect(checkSummary(out, tests, exit), `${what} ended with ${exit}:\n${out}${err}`)
     return { out, pid: child.pid, facts: { test: `codepuppy-desktop/tests/scenarios/${name}.rs`, testProgramSha256: program.sha256, exit, seconds, environment: Object.keys(environment).sort(), ...seen } }
   }
 }

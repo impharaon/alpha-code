@@ -13,6 +13,7 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import { permissionIssues } from "./evidence/runner"
 import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { ENGINE_DIRECTORY, RUNTIME_MANIFEST } from "./candidate"
@@ -44,12 +45,15 @@ function plan() {
   console.log(`${missing().length} items without a scene`)
 }
 
-function summary({ records }: Report) {
+export function permissionSummary(report: Report) {
+  const { records } = report
+  const diag = permissionIssues(report)
+  const validity = !diag.valid ? "invalid" : diag.failed ? "failed" : diag.incomplete ? "partial" : "complete"
   const count = (field: "compatibility" | "correctness") => {
     const of = (verdict: string) => records.filter((record) => record[field] === verdict).length
     return `${field}: ${["pass", "fail", "unverified", "notApplicable"].map((verdict) => `${of(verdict)} ${verdict}`).join(", ")}`
   }
-  return `${records.length} records, ${count("compatibility")}; ${count("correctness")}`
+  return `diagnostic ${validity}, ${report.run.problems.length} runner problems, ${records.length} records, ${count("compatibility")}; ${count("correctness")}`
 }
 
 async function main() {
@@ -71,7 +75,9 @@ async function main() {
     const report: Report = JSON.parse(readFileSync(resolve(values.check), "utf8"))
     const problems = [...reportProblems(report, subject), ...without]
     if (problems.length > 0) throw new Error(`these are no records of this candidate:\n${problems.join("\n")}`)
-    return console.log(summary(report))
+    console.log(permissionSummary(report))
+    if (permissionIssues(report).failed) throw new Error("failed permission checks")
+    return
   }
   if (!values.evidence) throw new Error("--evidence names the folder the records go to")
   const foreign = [...sourceProblems(candidate), ...without]
@@ -95,10 +101,10 @@ async function main() {
     const observations = readdirSync(facts).toSorted().map((file): Observation => JSON.parse(readFileSync(join(facts, file), "utf8")))
     const report = reportOf(subject, { id: run, testProgramSha256: sha256(digests.join("\n")), problems: [...wentWrong] }, observations)
     mkdirSync(resolve(values.evidence), { recursive: true })
-    writeFileSync(join(resolve(values.evidence), EVIDENCE_FILE), `${JSON.stringify(report, null, 2)}\n`)
+    writeFileSync(join(resolve(values.evidence), EVIDENCE_FILE), `${JSON.stringify(report, null, 2)}\n`, {flag:"wx"})
     const problems = reportProblems(report, subject)
     if (problems.length > 0) throw new Error(`the records do not hold:\n${problems.join("\n")}`)
-    console.log(summary(report))
+    console.log(permissionSummary(report))
     const failed = report.records.filter(({ compatibility, correctness }) => [compatibility, correctness].includes("fail"))
     if (failed.length > 0) throw new Error(`not as expected:\n${failed.map(({ caseId, fromTier, toTier, difference }) => `${caseId}/${fromTier}-${toTier}: ${difference}`).join("\n")}`)
   } finally {

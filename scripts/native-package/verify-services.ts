@@ -18,6 +18,7 @@ import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { ENGINE_DIRECTORY, SERVICE_TARGET } from "./candidate"
 import { detachedFolder, machineFacts, madeFrom, openCandidate, sourceProblems, unpack } from "./detached"
+import { outcomes } from "./evidence/runner"
 import { player } from "./play"
 import { expect, problems } from "./verify-candidate"
 
@@ -69,7 +70,9 @@ async function main() {
     const play = player(folder, app, { CODEPUPPY_PINNED_FILES: pinned })
     const tests = Object.keys(SHOWN)
     const { out, facts: played } = await play("the services", SCENES, scenes, tests.length, "--ignored", "--test-threads=1")
-    const held = (test: string) => new RegExp(`^test ${test} \\.\\.\\. (?:.*\\n)*?.*\\bok$`, "m").test(out)
+    const actual = outcomes(out)
+    const held = (test: string) => actual.get(test) === "ok"
+    expect(tests.length > 0 && actual.size === tests.length, "unexpected service selection")
     for (const test of tests) expect(held(test), `${test} was not played`)
     const facts = {
       schemaVersion: 1,
@@ -89,11 +92,11 @@ async function main() {
       ],
     }
     console.log(JSON.stringify(facts, null, 2))
-    if (problems.length > 0) throw new Error(`the candidate does not hold:\n${problems.join("\n")}`)
     if (values.evidence) {
       mkdirSync(resolve(values.evidence), { recursive: true })
-      writeFileSync(join(resolve(values.evidence), EVIDENCE_FILE), `${JSON.stringify(facts, null, 2)}\n`)
+      writeFileSync(join(resolve(values.evidence), EVIDENCE_FILE), `${JSON.stringify(facts, null, 2)}\n`, {flag:"wx"})
     }
+    if (problems.length > 0) throw new Error(`the candidate does not hold:\n${problems.join("\n")}`)
   } finally {
     rmSync(folder, { recursive: true, force: true })
   }

@@ -4,6 +4,7 @@ import { expect, test } from "bun:test"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { registeredTests } from "../native-architecture/ts-tests"
+import { permissionSummary } from "./verify-permissions"
 import { repository } from "./engine-runtime"
 import { differences, EXPECTATIONS, factsOf, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, recordOf, reportOf, reportProblems } from "./permissions"
 
@@ -101,4 +102,11 @@ test("what nobody has a scene for is named", () => {
   const named = new Set(missing().map(({ scene }) => scene.id))
   for (const [id, { scene, blocked }] of Object.entries(EXPECTATIONS.scenes)) expect([id, named.has(id)]).toEqual([id, !scene && !blocked])
   expect(reportOf(CANDIDATE, RUN, []).records.map((record) => record.correctness)).toEqual(ITEMS.map(() => "unverified"))
+})
+
+test("runner problems invalidate a zero-failure count, missing items stay diagnostic", () => {
+  const made = report()
+  expect(permissionSummary(made)).toContain("diagnostic partial")
+  made.run = { ...made.run, problems: ["program ended with 101"] }
+  expect(permissionSummary(made)).toContain("diagnostic invalid, 1 runner problems")
 })

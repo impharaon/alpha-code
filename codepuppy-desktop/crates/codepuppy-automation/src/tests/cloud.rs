@@ -280,13 +280,14 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         panic!("expected Open");
     };
     assert_eq!(AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules().len(), 1);
-    let OpenCloudWishAction::CreateSchedule { on, purpose, .. } = open.action else {
+    let OpenCloudWishAction::CreateSchedule { attempt: attempt_1, on, purpose, .. } = open.action else {
         panic!("expected CreateSchedule")
     };
     assert!(on);
 
     let (res, orphan) = service.settle_cloud_wish(
         CloudWishAnswer::Created {
+            attempt: attempt_1.clone(),
             account: account("acct_a"),
             id: id.clone(),
             purpose: purpose.clone(),
@@ -304,6 +305,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
     let (res, _) = service.settle_cloud_wish(
         CloudWishAnswer::Created {
+            attempt: attempt_1,
             account: account("acct_a"),
             id: id.clone(),
             purpose: purpose.clone(),
@@ -320,9 +322,17 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     );
 
     // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
-    service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap();
+    let BeginCloudWish::Open(open_2) =
+        service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+    else {
+        panic!("expected Open");
+    };
+    let OpenCloudWishAction::CreateSchedule { attempt: attempt_2, .. } = open_2.action else {
+        panic!("expected CreateSchedule");
+    };
     let (res, orphan) = service.settle_cloud_wish(
         CloudWishAnswer::Created {
+            attempt: attempt_2.clone(),
             account: account("acct_a"),
             id: id.clone(),
             purpose: purpose.clone(),
@@ -341,6 +351,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
     let (res, orphan) = service.settle_cloud_wish(
         CloudWishAnswer::Created {
+            attempt: attempt_2.clone(),
             account: account("acct_a"),
             id: id.clone(),
             purpose,
@@ -353,6 +364,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     assert_eq!(
         orphan,
         Some(CreatedOrphan {
+            attempt: attempt_2,
             account: account("acct_a"),
             automation: id,
             schedule: CloudScheduleId::new("sch_10").unwrap(),
@@ -476,10 +488,18 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
     }
 
     // Begin moving all three to the cloud at 08:59:55 (before 09:00:00).
+    let mut attempts = Vec::new();
     for id in [&moved_id, &skip_refused_id, &catch_refused_id] {
-        service
+        let crate::BeginCloudWish::Open(open) = service
             .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected Open");
+        };
+        let crate::OpenCloudWishAction::CreateSchedule { attempt, .. } = open.action else {
+            panic!("expected CreateSchedule");
+        };
+        attempts.push(attempt);
     }
 
     // Reload from disk (proving restart persistence) and advance to 09:03:00 (past 09:00 + 2-min grace)
@@ -496,6 +516,7 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
     // `moved_id` succeeds in cloud -> attached in cloud, 0 local runs.
     let (res, _) = reloaded.settle_cloud_wish(
         CloudWishAnswer::Created {
+            attempt: attempts[0].clone(),
             account: acct.clone(),
             id: moved_id.clone(),
             purpose: CreatedSchedulePurpose::MoveToCloud,
@@ -508,9 +529,10 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
 
     // `skip_refused_id` and `catch_refused_id` are definitely refused -> local execution resumes and
     // applies each plan's missed-time CatchUpPolicy (`SkipMissed` skips 09:00; `RunOnceOnWake` catches up once).
-    for id in [&skip_refused_id, &catch_refused_id] {
+    for (id, attempt) in [(&skip_refused_id, &attempts[1]), (&catch_refused_id, &attempts[2])] {
         let (res, _) = reloaded.settle_cloud_wish(
             CloudWishAnswer::Created {
+                attempt: attempt.clone(),
                 account: acct.clone(),
                 id: id.clone(),
                 purpose: CreatedSchedulePurpose::MoveToCloud,
@@ -543,6 +565,7 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
     let served_id = automation("auto_served_domain");
     let unknown_id = automation("auto_unknown_domain");
     let mut service = AutomationService::load(&harness.storage).unwrap();
+    let mut move_attempts = Vec::new();
     for id in [&served_id, &unknown_id] {
         service
             .upsert_task(
@@ -559,12 +582,16 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
                 &harness.ctx(),
             )
             .unwrap();
-        assert!(matches!(
-            service
-                .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
-                .unwrap(),
-            BeginCloudWish::Open(_)
-        ));
+        let BeginCloudWish::Open(open) = service
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .unwrap()
+        else {
+            panic!("expected Open");
+        };
+        let crate::OpenCloudWishAction::CreateSchedule { attempt, .. } = open.action else {
+            panic!("expected CreateSchedule");
+        };
+        move_attempts.push(attempt);
     }
 
     // Cross the task's actual scheduled `next_due` slot (`START` is 09:00 +08:00 -> next 09:00 is `START + 24h`).
@@ -578,8 +605,8 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
         .unwrap();
 
     // Ending both open moves settles the 09:00 slot in the same commit; unknown counts as served (`Skipped` pass).
-    service.apply_orphan_outcome(&acct, &served_id, None, &harness.ctx()).unwrap();
-    service.apply_orphan_outcome(&acct, &unknown_id, None, &harness.ctx()).unwrap();
+    service.apply_orphan_outcome(&move_attempts[0], None, &harness.ctx()).unwrap();
+    service.apply_orphan_outcome(&move_attempts[1], None, &harness.ctx()).unwrap();
 
     let mut reloaded = AutomationService::load(&harness.storage).unwrap();
     let tick = reloaded.tick(&harness.ctx()).unwrap();
@@ -640,4 +667,465 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
     };
     let reloaded = AutomationService::load(&harness.storage).unwrap();
     assert_eq!((turns.len(), turns[0].on, reloaded.pause_wish()), (1, true, Some(false)));
+}
+
+#[test]
+fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
+    use crate::{
+        BeginCloudWish, CloudCreateReply, CloudLookUpdate, CloudWish, CloudWishAnswer, InFlightCloudWishes,
+        OpenCloudWishAction, TaskOptions,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Act {
+        Move,
+        LoseAnswer,
+        Retry,
+        Disable,
+        Pause,
+        Restart,
+        ClockSetBack,
+    }
+    const ACTS: [Act; 7] =
+        [Act::Move, Act::LoseAnswer, Act::Retry, Act::Disable, Act::Pause, Act::Restart, Act::ClockSetBack];
+
+    const SLOT_0900_MS: i64 = START + 24 * (HOUR as i64);
+    let t_0859_50 = SLOT_0900_MS - 10_000;
+    let slot_0900 = at(SLOT_0900_MS);
+    let slot_0905 = at(SLOT_0900_MS + 300_000);
+    let acct = account("acct_a");
+    let cloud_owner = owner();
+    let plan_id = automation("auto_walk");
+    let other_id = automation("auto_other");
+    let sch_id = CloudScheduleId::new("sch_walk").unwrap();
+    let paid_job = CloudJobId::new("job_paid_0900").unwrap();
+
+    #[derive(Clone)]
+    struct CloudSim {
+        cloud_now_ms: i64,
+        schedule_enabled: Option<bool>,
+        next_fire_ms: Option<i64>,
+        delayed_commit: Option<(bool, i64)>,
+        fired_0900: bool,
+    }
+
+    impl CloudSim {
+        fn cron_next(at_ms: i64) -> i64 {
+            if at_ms < SLOT_0900_MS { SLOT_0900_MS } else { SLOT_0900_MS + 86_400_000 }
+        }
+
+        fn set_schedule(&mut self, on: bool, at_ms: i64) {
+            self.schedule_enabled = Some(on);
+            self.next_fire_ms = on.then(|| Self::cron_next(at_ms));
+        }
+
+        fn delete_schedule(&mut self) {
+            self.schedule_enabled = None;
+            self.next_fire_ms = None;
+            self.delayed_commit = None;
+        }
+
+        fn commit_delayed(&mut self) {
+            if let Some((on, posted_ms)) = self.delayed_commit.take()
+                && self.schedule_enabled.is_none()
+            {
+                self.set_schedule(on, posted_ms);
+            }
+        }
+
+        fn maybe_fire(&mut self) {
+            if self.cloud_now_ms >= SLOT_0900_MS {
+                self.commit_delayed();
+            }
+            if let Some(fire_ms) = self.next_fire_ms
+                && self.cloud_now_ms >= fire_ms
+                && self.schedule_enabled == Some(true)
+            {
+                if fire_ms == SLOT_0900_MS {
+                    self.fired_0900 = true;
+                }
+                self.next_fire_ms = Some(fire_ms + 86_400_000);
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct WalkState {
+        disk: Vec<u8>,
+        service: AutomationService,
+        local_now_ms: i64,
+        next_req: u64,
+        cloud: CloudSim,
+    }
+
+    // Build initial persisted baseline once at 08:59:50 with a settled run of another task at 09:05:00.
+    let init = {
+        let harness = Harness::at(t_0859_50);
+        harness.engine.set_account(Some(acct.clone()));
+        let mut service = AutomationService::load(&harness.storage).unwrap();
+        service
+            .add_in_cloud(
+                AutomationTask {
+                    id: other_id.clone(),
+                    name: String::from("Other"),
+                    prompt: String::from("other"),
+                    enabled: true,
+                    schedule: ScheduleSpec::cron("5 9 * * *").unwrap(),
+                    catch_up: CatchUpPolicy::SkipMissed,
+                    anchor: at(START),
+                    next_due: None,
+                },
+                None,
+                TaskOptions::default(),
+                place("sch_other"),
+                &harness.ctx(),
+            )
+            .unwrap();
+        service
+            .record_cloud_runs(
+                vec![
+                    CloudRun::queued(
+                        other_id,
+                        cloud_owner.clone(),
+                        None,
+                        CloudJobId::new("job_other_905").unwrap(),
+                        slot_0905,
+                    )
+                    .with_completed_answer(Some(String::from("other")), None),
+                ],
+                &harness.ctx(),
+            )
+            .unwrap();
+        service
+            .upsert_task(
+                AutomationTask {
+                    id: plan_id.clone(),
+                    name: String::from("Walk Plan"),
+                    prompt: String::from("walk"),
+                    enabled: true,
+                    schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                    catch_up: CatchUpPolicy::RunOnceOnWake,
+                    anchor: at(START),
+                    next_due: None,
+                },
+                &harness.ctx(),
+            )
+            .unwrap();
+        assert_eq!(service.task(&plan_id).unwrap().next_due, Some(slot_0900));
+        WalkState {
+            disk: harness.storage.get().unwrap(),
+            service,
+            local_now_ms: t_0859_50,
+            next_req: 10,
+            cloud: CloudSim {
+                cloud_now_ms: t_0859_50,
+                schedule_enabled: None,
+                next_fire_ms: None,
+                delayed_commit: None,
+                fired_0900: false,
+            },
+        }
+    };
+
+    let make_place = |enabled: bool, cloud_now_ms: i64| {
+        let next_due =
+            enabled.then(|| if cloud_now_ms < SLOT_0900_MS { at(SLOT_0900_MS) } else { at(SLOT_0900_MS + 86_400_000) });
+        CloudPlace::of_remote(sch_id.clone(), cloud_owner.clone(), enabled, next_due, None)
+    };
+
+    let apply_act = |st: &mut WalkState, act: Act, step: usize| {
+        let harness = Harness::at(st.local_now_ms);
+        for _ in 0..st.next_req {
+            let _ = codepuppy_contracts::ports::IdMintPort::mint_request_id(&harness.ids);
+        }
+        st.next_req += 4;
+        harness.engine.set_account(Some(acct.clone()));
+        harness.storage.put(&st.disk);
+
+        match act {
+            Act::Move => {
+                if st.service.cloud_place(&plan_id).is_none()
+                    && let BeginCloudWish::Open(open) = st
+                        .service
+                        .begin_cloud_wish(
+                            CloudWish::MoveToCloud(plan_id.clone()),
+                            Some(cloud_owner.clone()),
+                            Some(&acct),
+                            &harness.ctx(),
+                        )
+                        .unwrap()
+                {
+                    let OpenCloudWishAction::CreateSchedule { attempt, on, purpose, .. } = open.action else {
+                        unreachable!()
+                    };
+                    st.cloud.delayed_commit = None;
+                    st.cloud.set_schedule(on, st.cloud.cloud_now_ms);
+                    st.cloud.maybe_fire();
+                    let (res, _) = st.service.settle_cloud_wish(
+                        CloudWishAnswer::Created {
+                            attempt,
+                            account: acct.clone(),
+                            id: plan_id.clone(),
+                            purpose,
+                            reply: CloudCreateReply::Made(Box::new(make_place(on, st.cloud.cloud_now_ms))),
+                        },
+                        true,
+                        &harness.ctx(),
+                    );
+                    res.unwrap();
+                }
+            }
+            Act::LoseAnswer => {
+                if st.service.cloud_place(&plan_id).is_none()
+                    && let BeginCloudWish::Open(open) = st
+                        .service
+                        .begin_cloud_wish(
+                            CloudWish::MoveToCloud(plan_id.clone()),
+                            Some(cloud_owner.clone()),
+                            Some(&acct),
+                            &harness.ctx(),
+                        )
+                        .unwrap()
+                {
+                    let OpenCloudWishAction::CreateSchedule { attempt, on, purpose, .. } = open.action else {
+                        unreachable!()
+                    };
+                    if st.cloud.schedule_enabled.is_none() && st.cloud.delayed_commit.is_none() {
+                        st.cloud.delayed_commit = Some((on, st.cloud.cloud_now_ms));
+                    }
+                    let (res, _) = st.service.settle_cloud_wish(
+                        CloudWishAnswer::Created {
+                            attempt,
+                            account: acct.clone(),
+                            id: plan_id.clone(),
+                            purpose,
+                            reply: CloudCreateReply::Unclear,
+                        },
+                        true,
+                        &harness.ctx(),
+                    );
+                    res.unwrap();
+                }
+            }
+            Act::Retry => {
+                if st.service.cloud_place(&plan_id).is_none()
+                    && let BeginCloudWish::Open(open) = st
+                        .service
+                        .begin_cloud_wish(
+                            CloudWish::MoveToCloud(plan_id.clone()),
+                            Some(cloud_owner.clone()),
+                            Some(&acct),
+                            &harness.ctx(),
+                        )
+                        .unwrap()
+                {
+                    let OpenCloudWishAction::CreateSchedule { attempt, on, purpose, .. } = open.action else {
+                        unreachable!()
+                    };
+                    let reply = if st.cloud.delayed_commit.is_some() && !step.is_multiple_of(2) {
+                        // Press #2 gets definite 4xx before Press #1 commits on server; Press #1 then commits!
+                        st.cloud.commit_delayed();
+                        CloudCreateReply::CertainlyNotMade
+                    } else {
+                        st.cloud.delayed_commit = None;
+                        st.cloud.set_schedule(on, st.cloud.cloud_now_ms);
+                        CloudCreateReply::Made(Box::new(make_place(on, st.cloud.cloud_now_ms)))
+                    };
+                    st.cloud.maybe_fire();
+                    let (res, _) = st.service.settle_cloud_wish(
+                        CloudWishAnswer::Created {
+                            attempt,
+                            account: acct.clone(),
+                            id: plan_id.clone(),
+                            purpose,
+                            reply,
+                        },
+                        true,
+                        &harness.ctx(),
+                    );
+                    res.unwrap();
+                }
+            }
+            Act::Disable => {
+                let want = !st.service.task(&plan_id).unwrap().enabled;
+                if let BeginCloudWish::Open(open) = st
+                    .service
+                    .begin_cloud_wish(
+                        CloudWish::Turn { id: plan_id.clone(), enabled: want },
+                        Some(cloud_owner.clone()),
+                        Some(&acct),
+                        &harness.ctx(),
+                    )
+                    .unwrap()
+                    && let OpenCloudWishAction::TurnSchedule { id, on, enabled, .. } = open.action
+                {
+                    st.cloud.set_schedule(on, st.cloud.cloud_now_ms);
+                    st.cloud.maybe_fire();
+                    let (res, _) = st.service.settle_cloud_wish(
+                        CloudWishAnswer::Turned { id, enabled, place: Box::new(make_place(on, st.cloud.cloud_now_ms)) },
+                        true,
+                        &harness.ctx(),
+                    );
+                    res.unwrap();
+                }
+            }
+            Act::Pause => {
+                let want = !st.service.shown_paused();
+                if let BeginCloudWish::Open(open) = st
+                    .service
+                    .begin_cloud_wish(CloudWish::PauseAll(want), Some(cloud_owner.clone()), Some(&acct), &harness.ctx())
+                    .unwrap()
+                    && let OpenCloudWishAction::PauseAll { paused, turns } = open.action
+                {
+                    let mut places = Vec::new();
+                    for t in turns {
+                        if t.schedule == sch_id {
+                            st.cloud.set_schedule(t.on, st.cloud.cloud_now_ms);
+                        }
+                        let next_due = t.on.then(|| {
+                            if st.cloud.cloud_now_ms < SLOT_0900_MS {
+                                at(SLOT_0900_MS)
+                            } else {
+                                at(SLOT_0900_MS + 86_400_000)
+                            }
+                        });
+                        places
+                            .push((t.id, CloudPlace::of_remote(t.schedule, cloud_owner.clone(), t.on, next_due, None)));
+                    }
+                    st.cloud.maybe_fire();
+                    let (res, _) = st.service.settle_cloud_wish(
+                        CloudWishAnswer::PauseAll { paused, places, settled: Some((paused, true)), elsewhere: None },
+                        true,
+                        &harness.ctx(),
+                    );
+                    res.unwrap();
+                }
+            }
+            Act::Restart => {
+                st.service = AutomationService::load(&harness.storage).unwrap();
+                st.service.realign_schedules(&harness.ctx());
+            }
+            Act::ClockSetBack => {
+                // Cross 09:00:00 in real time first so whichever side owns 09:00 executes it, then set local clock back.
+                harness.clock.advance_millis(20_000);
+                st.local_now_ms += 20_000;
+                st.cloud.cloud_now_ms += 20_000;
+                st.cloud.maybe_fire();
+                st.service.tick(&harness.ctx()).unwrap();
+                let delta = if step.is_multiple_of(2) { -15_000 } else { -600_000 };
+                harness.clock.shift_wall_millis(delta);
+                st.local_now_ms += delta;
+                st.service.realign_schedules(&harness.ctx());
+            }
+        }
+        if let Some(bytes) = harness.storage.get() {
+            st.disk = bytes;
+        }
+    };
+
+    let verify_end = |mut st: WalkState, seq: &[Act]| {
+        let harness = Harness::at(st.local_now_ms);
+        for _ in 0..st.next_req {
+            let _ = codepuppy_contracts::ports::IdMintPort::mint_request_id(&harness.ids);
+        }
+        harness.engine.set_account(Some(acct.clone()));
+        harness.storage.put(&st.disk);
+
+        // Advance real cloud & local clock by 30s (crossing 09:00:00 if not yet crossed).
+        harness.clock.advance_millis(30_000);
+        st.local_now_ms += 30_000;
+        st.cloud.cloud_now_ms += 30_000;
+        st.cloud.maybe_fire();
+
+        // Run background `look()` (even if local clock is still behind 09:00:00 after a -10m setback!).
+        if let Some(record) =
+            st.service.cloud_ledger_record(cloud_owner.clone(), harness.clock.now_utc(), InFlightCloudWishes::default())
+        {
+            let mut fired = Vec::new();
+            if st.cloud.fired_0900 && slot_0900 >= record.since {
+                fired.push((sch_id.clone(), paid_job.clone(), slot_0900));
+            }
+            let runs: Vec<CloudRun> =
+                record
+                    .open_runs_with_fired(&fired, |sid, auto| {
+                        st.cloud.schedule_enabled.is_some() && sid == &sch_id && auto == &plan_id
+                    })
+                    .into_iter()
+                    .map(|r| {
+                        if r.job == paid_job {
+                            r.with_completed_answer(Some(String::from("Paid-0900")), None)
+                        } else {
+                            r
+                        }
+                    })
+                    .collect();
+            let (adopted, orphan_entries) = record.partition_orphans(|auto, tasks| {
+                st.cloud.schedule_enabled.is_some() && tasks.contains_key(&sch_id) && auto == &plan_id
+            });
+            let mut orphans: Vec<_> = adopted.into_iter().map(|a| (a, None)).collect();
+            for o in orphan_entries {
+                st.cloud.delete_schedule();
+                orphans.push((o.attempt.clone(), None));
+            }
+            let places =
+                st.cloud.schedule_enabled.into_iter().map(|en| make_place(en, st.cloud.cloud_now_ms)).collect();
+            st.service
+                .apply_cloud_look(
+                    &acct,
+                    CloudLookUpdate { places, orphans, runs, ..CloudLookUpdate::default() },
+                    &harness.ctx(),
+                )
+                .unwrap();
+        }
+
+        // Now advance local clock past 09:01:00 (including catching up from any -10m setback) and run local `tick()`.
+        let catch_up_ms = (SLOT_0900_MS + 60_000).saturating_sub(st.local_now_ms);
+        if catch_up_ms > 0 {
+            harness.clock.advance_millis(u32::try_from(catch_up_ms).unwrap());
+        }
+        st.service.tick(&harness.ctx()).unwrap();
+
+        let cloud_paid = usize::from(st.cloud.fired_0900);
+        let history = st.service.history(&plan_id);
+        let all_local_runs = history.len();
+        let current_clock_local_runs = history.iter().filter(|r| !r.from_other_clock).count();
+
+        if cloud_paid > 0 {
+            assert_eq!(cloud_paid + all_local_runs, 1, "slot paid twice (cloud + local) on {seq:?}");
+            assert_eq!(
+                st.service.cloud_run(&paid_job).and_then(|r| r.answer.as_ref()).map(|a| a.summary.as_str()),
+                Some("Paid-0900"),
+                "paid result lost/unknown on {seq:?}"
+            );
+        } else {
+            assert!(current_clock_local_runs <= 1, "local slot ran twice on {seq:?}");
+        }
+    };
+
+    fn dfs(
+        state: &WalkState,
+        seq: &mut Vec<Act>,
+        checked: &mut usize,
+        apply_act: &dyn Fn(&mut WalkState, Act, usize),
+        verify_end: &dyn Fn(WalkState, &[Act]),
+    ) {
+        if seq.len() == 5 {
+            return;
+        }
+        let step = seq.len() + 1;
+        for act in ACTS {
+            let mut next = state.clone();
+            seq.push(act);
+            apply_act(&mut next, act, step);
+            verify_end(next.clone(), seq);
+            *checked += 1;
+            dfs(&next, seq, checked, apply_act, verify_end);
+            seq.pop();
+        }
+    }
+
+    let mut checked = 0usize;
+    let mut seq = Vec::with_capacity(5);
+    dfs(&init, &mut seq, &mut checked, &apply_act, &verify_end);
+    assert_eq!(checked, 7 + 49 + 343 + 2_401 + 16_807);
 }

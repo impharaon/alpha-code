@@ -1730,6 +1730,7 @@ mod tests {
         names: Mutex<VecDeque<CloudJobId>>,
         /// `status` as the platform spells it; a job nobody moved is queued.
         phases: Mutex<BTreeMap<CloudJobId, &'static str>>,
+        answers: Mutex<BTreeMap<CloudJobId, &'static str>>,
         /// How often it was asked how far a job is.
         asked: AtomicUsize,
         /// The jobs it was told to stop, each time.
@@ -1745,6 +1746,7 @@ mod tests {
         on_schedule_change: Mutex<Option<ScheduleChangeHook>>,
         schedule_makes: AtomicUsize,
         schedule_make_ambiguous: AtomicBool,
+        schedule_make_refusal: Mutex<Option<CloudFailure>>,
         fail_next_schedules: AtomicUsize,
         schedule_deletes: AtomicUsize,
         schedules_override: Mutex<Option<Result<Vec<serde_json::Value>, bool>>>,
@@ -1764,6 +1766,7 @@ mod tests {
             Self {
                 names: Mutex::default(),
                 phases: Mutex::default(),
+                answers: Mutex::default(),
                 asked: AtomicUsize::new(0),
                 stopped: Mutex::default(),
                 account_status: Mutex::new(Some(100_000)),
@@ -1774,6 +1777,7 @@ mod tests {
                 on_schedule_change: Mutex::default(),
                 schedule_makes: AtomicUsize::new(0),
                 schedule_make_ambiguous: AtomicBool::new(false),
+                schedule_make_refusal: Mutex::default(),
                 fail_next_schedules: AtomicUsize::new(0),
                 schedule_deletes: AtomicUsize::new(0),
                 schedules_override: Mutex::default(),
@@ -1848,9 +1852,15 @@ mod tests {
                     self.asked.fetch_add(1, Ordering::SeqCst);
                     let job = request.job().unwrap();
                     let status = self.phases.lock().unwrap().get(job).copied().unwrap_or("queued");
+                    let result = self.answers.lock().unwrap().get(job).copied().map(|ans| {
+                        serde_json::json!({
+                            "kind": "research", "question": "q", "searchBackend": "native",
+                            "subQuestions": ["q"], "finalAnswer": ans, "citations": [],
+                        })
+                    });
                     let body = serde_json::json!({
                         "schema_version": 1, "job_id": job.as_str(), "status": status, "autonomy": "pipeline",
-                        "kind": "code-review", "progress": { "phase": status }, "artifact_ids": [], "result": null,
+                        "kind": "code-review", "progress": { "phase": status }, "artifact_ids": [], "result": result,
                         "error": null,
                     });
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
@@ -1899,11 +1909,17 @@ mod tests {
                     Ok(CloudAnswer::Body(view.to_string().into_bytes()))
                 }
                 CloudRoute::FiredJobs => {
+                    let since = request
+                        .query()
+                        .iter()
+                        .find_map(|(k, v)| (*k == "since").then(|| v.parse::<i64>().ok()).flatten())
+                        .unwrap_or(0);
                     if let Some(scripted) = self.fired_override.lock().unwrap().clone() {
                         return match scripted {
                             Ok(list) => {
                                 let jobs: Vec<_> = list
                                     .into_iter()
+                                    .filter(|(_, _, at)| *at >= since)
                                     .map(|(sid, jid, at)| serde_json::json!({ "schedule_id": sid, "job_id": jid, "fired_at": at }))
                                     .collect();
                                 Ok(CloudAnswer::Body(serde_json::json!({ "jobs": jobs }).to_string().into_bytes()))
@@ -1921,6 +1937,9 @@ mod tests {
                     let n = self.schedule_makes.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Some(hook) = self.on_schedule_make.lock().unwrap().as_ref() {
                         hook();
+                    }
+                    if let Some(failure) = self.schedule_make_refusal.lock().unwrap().take() {
+                        return Err(MutationFailure::definite(failure));
                     }
                     let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
                     let view = serde_json::json!({
@@ -6879,6 +6898,335 @@ mod tests {
         assert_eq!(
             (patches_sent_on_resume, wish_on_disk_while_unconfirmed, enabled_after_look, reloaded.pause_wish()),
             (1, Some(false), true, None)
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn ord_2_paid_answer_and_files_are_fetched_after_retry_disable_pause_or_other_account_move() {
+        let world = World::new("ord-2-paid-answer-fetched");
+        let other_id = AutomationId::new("auto_other_settled").unwrap();
+        let retried_id = AutomationId::new("auto_retried").unwrap();
+        let disabled_id = AutomationId::new("auto_disabled").unwrap();
+        let paused_id = AutomationId::new("auto_paused").unwrap();
+        let switched_id = AutomationId::new("auto_switched").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        seed_cloud_task(&host, &other_id, "sch_other", "acct_a", true);
+        for (id, name) in [
+            (&retried_id, "重试迁云"),
+            (&disabled_id, "停用迁云"),
+            (&paused_id, "暂停迁云"),
+            (&switched_id, "换号迁云"),
+        ] {
+            host.upsert_automation(AutomationTask {
+                id: id.clone(),
+                name: String::from(name),
+                prompt: String::from("汇总"),
+                enabled: true,
+                schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                catch_up: CatchUpPolicy::RunOnceOnWake,
+                anchor,
+                next_due: None,
+            })
+            .unwrap();
+        }
+
+        // Advance to 08:59:50 (10s before 09:00:00).
+        world.clock.advance_millis(69_190_000);
+        let slot_0900 = host.core.borrow().kernel.clock.now_utc().epoch_millis() + 10_000;
+        let slot_0905 = slot_0900 + 300_000;
+
+        // Account `acct_a` also has another task's settled CloudRun at 09:05:00.
+        host.core
+            .borrow_mut()
+            .automation_inline(|h, ids, clock| {
+                let owner = codepuppy_automation::CloudOwner {
+                    account: AccountId::new("acct_a").unwrap(),
+                    name: String::from("a"),
+                };
+                let settled_run = codepuppy_automation::CloudRun::queued(
+                    other_id.clone(),
+                    owner,
+                    None,
+                    job("job_other_905"),
+                    UtcTimestamp::from_epoch_millis(slot_0905),
+                )
+                .with_completed_answer(Some(String::from("other")), None);
+                h.in_ledger(ids, clock, |s, c| s.record_cloud_runs(vec![settled_run], c))
+            })
+            .unwrap();
+
+        // All four press MoveToCloud at 08:59:50: server creates sch_made_1..4, HTTP answers + immediate retries are lost.
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        world.cloud.schedule_make_ambiguous.store(true, Ordering::SeqCst);
+        for id in [&retried_id, &disabled_id, &paused_id, &switched_id] {
+            host.core.borrow_mut().select_automation(window, Some(id.clone()));
+            world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
+            let cloud = Arc::clone(&world.cloud);
+            *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
+                cloud.fail_next_schedules.store(usize::MAX, Ordering::SeqCst);
+            }));
+            host.automation_action(
+                window,
+                AutomationAction::Set { id: Some(id.clone()), setting: feature_automation::Setting::InCloud(true) },
+            )
+            .unwrap();
+            rest(&host);
+        }
+        *world.cloud.on_schedule_make.lock().unwrap() = None;
+
+        // Each created schedule fires and completes its paid job at 09:00:00 with a paid answer.
+        for (jid, ans) in [
+            ("job_retried", "Ans retried"),
+            ("job_disabled", "Ans disabled"),
+            ("job_paused", "Ans paused"),
+            ("job_switched", "Ans switched"),
+        ] {
+            world.cloud.moves(job(jid), "completed");
+            world.cloud.answers.lock().unwrap().insert(job(jid), ans);
+        }
+        *world.cloud.fired_override.lock().unwrap() = Some(Ok(vec![
+            (String::from("sch_made_1"), String::from("job_retried"), slot_0900),
+            (String::from("sch_made_2"), String::from("job_disabled"), slot_0900),
+            (String::from("sch_made_3"), String::from("job_paused"), slot_0900),
+            (String::from("sch_made_4"), String::from("job_switched"), slot_0900),
+        ]));
+
+        // Advance to 09:06:00 BEFORE background `look()` succeeds (`fail_next_schedules` still blocks `look()`).
+        world.clock.advance_millis(370_000);
+        world.cloud.schedule_make_ambiguous.store(false, Ordering::SeqCst);
+
+        // (a) `retried_id` retries MoveToCloud (allow one `schedules()` call for `create_schedule` to adopt `sch_made_1`,
+        // while blocking the subsequent background `look()` until all four acts are staged).
+        let server_schedules = world.cloud.schedules_override.lock().unwrap().clone();
+        *world.cloud.schedules_override.lock().unwrap() = server_schedules.clone();
+        world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
+        // Hold `fired_override` temporarily failing so any opportunistic `look()` does not settle yet.
+        let saved_fired = world.cloud.fired_override.lock().unwrap().clone();
+        *world.cloud.fired_override.lock().unwrap() = Some(Err(false));
+        host.core.borrow_mut().select_automation(window, Some(retried_id.clone()));
+        host.automation_action(
+            window,
+            AutomationAction::SaveAgain { id: retried_id, row: feature_automation::Row::Place },
+        )
+        .unwrap();
+        rest(&host);
+
+        // (b) `disabled_id` is disabled locally (`next_due` becomes `None`).
+        host.automation_action(window, AutomationAction::SetEnabled { id: disabled_id, enabled: false }).unwrap();
+        rest(&host);
+
+        // (c) `switched_id`: `acct_b` signs in and moves `switched_id` into `acct_b`'s cloud (`sch_made_5`), then `acct_a` returns.
+        switch_account_now(&host, Some("acct_b"));
+        rest(&host);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(switched_id), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        *world.cloud.schedules_override.lock().unwrap() = server_schedules;
+
+        // (d) `paused_id`: all automations are paused (`next_due` becomes `None`).
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        rest(&host);
+
+        // Now network recovers for `look()` under `acct_a`: all four paid answers from 09:00 MUST be fetched!
+        *world.cloud.fired_override.lock().unwrap() = saved_fired;
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+
+        let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        let has_answer = |jid: &str, expected: &str| {
+            loaded.cloud_run(&job(jid)).and_then(|r| r.answer.as_ref()).is_some_and(|a| a.summary == expected)
+        };
+        assert_eq!(
+            (
+                has_answer("job_retried", "Ans retried"),
+                has_answer("job_disabled", "Ans disabled"),
+                has_answer("job_paused", "Ans paused"),
+                has_answer("job_switched", "Ans switched"),
+            ),
+            (true, true, true, true)
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn ord_4_clock_behind_or_set_back_never_starts_cloud_served_slot_twice() {
+        let world = World::new("ord-4-clock-lag-and-setback");
+        let lag_id = AutomationId::new("auto_lag").unwrap();
+        let setback_id = AutomationId::new("auto_setback").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        for (id, name) in [(&lag_id, "本机慢钟"), (&setback_id, "回拨时钟")] {
+            host.upsert_automation(AutomationTask {
+                id: id.clone(),
+                name: String::from(name),
+                prompt: String::from("汇总"),
+                enabled: true,
+                schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                catch_up: CatchUpPolicy::RunOnceOnWake,
+                anchor,
+                next_due: None,
+            })
+            .unwrap();
+        }
+
+        // Advance to local 08:59:50 (10s before 09:00:00).
+        world.clock.advance_millis(69_190_000);
+        let slot_0900 = host.core.borrow().kernel.clock.now_utc().epoch_millis() + 10_000;
+
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        world.cloud.schedule_make_ambiguous.store(true, Ordering::SeqCst);
+        for id in [&lag_id, &setback_id] {
+            world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
+            let cloud = Arc::clone(&world.cloud);
+            *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
+                cloud.fail_next_schedules.store(usize::MAX, Ordering::SeqCst);
+            }));
+            host.automation_action(
+                window,
+                AutomationAction::Set { id: Some(id.clone()), setting: feature_automation::Setting::InCloud(true) },
+            )
+            .unwrap();
+            rest(&host);
+        }
+        *world.cloud.on_schedule_make.lock().unwrap() = None;
+
+        // Cloud clock hits 09:00:00 and both orphan schedules fire & complete paid jobs at `slot_0900`,
+        // while local clock is STILL at 08:59:55 (5s behind cloud!) when `look()` reconciles `lag_id` & `setback_id`!
+        world.clock.advance_millis(5_000);
+        world.cloud.moves(job("job_lag_9"), "completed");
+        world.cloud.moves(job("job_sb_9"), "completed");
+        *world.cloud.fired_override.lock().unwrap() = Some(Ok(vec![
+            (String::from("sch_made_1"), String::from("job_lag_9"), slot_0900),
+            (String::from("sch_made_2"), String::from("job_sb_9"), slot_0900),
+        ]));
+        world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+
+        // 1. Local clock catches up across 09:00:00 -> 09:01:00: `lag_id` must NOT run 09:00 locally!
+        world.clock.advance_millis(65_000);
+        rest(&host);
+        let lag_local_runs = runs(&host).into_iter().filter(|r| r.automation == lag_id).count();
+
+        // 2. Now set local wall clock BACK 10 minutes to 08:51:00 (> 5 min setback) and advance across 09:00:00 again:
+        // `setback_id` (and `lag_id`) already ran `slot_0900` in the cloud, so neither may start 09:00 locally!
+        world.clock.adjust_wall_millis(-600_000);
+        world.clock.advance_millis(1_000);
+        rest(&host);
+        world.clock.advance_millis(600_000);
+        rest(&host);
+        let setback_local_runs = runs(&host).into_iter().filter(|r| r.automation == setback_id).count();
+
+        assert_eq!((lag_local_runs, setback_local_runs), (0, 0));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn ord_5_refused_second_move_attempt_never_clears_first_open_attempt() {
+        let world = World::new("ord-5-refused-retry-keeps-first");
+        let daily_id = AutomationId::new("auto_daily_p5").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        host.upsert_automation(AutomationTask {
+            id: daily_id.clone(),
+            name: String::from("重试不抹前账"),
+            prompt: String::from("汇总"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::RunOnceOnWake,
+            anchor,
+            next_due: None,
+        })
+        .unwrap();
+
+        // Advance to 08:59:50 (10s before 09:00:00).
+        world.clock.advance_millis(69_190_000);
+        let slot_0900 = host.core.borrow().kernel.clock.now_utc().epoch_millis() + 10_000;
+
+        // 1. Press #1 on MoveToCloud: answer is lost (`Unclear`) while Press #1's POST is still committing `sch_1`
+        // on the server (so `schedules_override` is still `[]` when Press #2 runs its pre-check!).
+        let delayed_sch: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let delayed_out = Arc::clone(&delayed_sch);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        world.cloud.schedule_make_ambiguous.store(true, Ordering::SeqCst);
+        {
+            let cloud = Arc::clone(&world.cloud);
+            *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
+                cloud.fail_next_schedules.store(usize::MAX, Ordering::SeqCst);
+            }));
+        }
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(daily_id.clone()), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+        *world.cloud.on_schedule_make.lock().unwrap() = None;
+        if let Some(Ok(mut list)) = world.cloud.schedules_override.lock().unwrap().take() {
+            *delayed_out.lock().unwrap() = std::mem::take(&mut list);
+        }
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+
+        // 2. Press #2 on MoveToCloud (retry): `GET /schedules` sees `[]` (Press #1 not visible yet), and Press #2's
+        // `POST` receives a definite 4xx refusal (`CertainlyNotMade`). Press #1 MUST remain open on disk!
+        world.cloud.schedule_make_ambiguous.store(false, Ordering::SeqCst);
+        *world.cloud.schedule_make_refusal.lock().unwrap() =
+            Some(CloudFailure::InvalidRequest { code: Some(String::from("schedule_limit_reached")) });
+        world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
+        *world.cloud.fired_override.lock().unwrap() = Some(Err(false));
+        host.automation_action(
+            window,
+            AutomationAction::SaveAgain { id: daily_id.clone(), row: feature_automation::Row::Place },
+        )
+        .unwrap();
+        rest(&host);
+        let still_holding_after_press2 =
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().is_moving_to_cloud(&daily_id);
+
+        // Press #1's `sch_made_1` now commits on the server and fires `job_p1` at 09:00:00 while local clock crosses 09:00:05.
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(delayed_sch.lock().unwrap().clone()));
+        world.clock.advance_millis(15_000);
+        rest(&host);
+        let local_starts_at_0900 = world.inbox().counts().0;
+
+        // At 09:01:00 `look()` succeeds: fetches `job_p1` and deletes orphan `sch_made_1`!
+        world.cloud.moves(job("job_p1"), "completed");
+        world.cloud.answers.lock().unwrap().insert(job("job_p1"), "Paid Press 1");
+        *world.cloud.fired_override.lock().unwrap() =
+            Some(Ok(vec![(String::from("sch_made_1"), String::from("job_p1"), slot_0900)]));
+        world.clock.advance_millis(55_000);
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+
+        let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        assert_eq!(
+            (
+                local_starts_at_0900,
+                still_holding_after_press2,
+                world.cloud.schedule_deletes.load(Ordering::SeqCst),
+                loaded.cloud_run(&job("job_p1")).is_some(),
+            ),
+            (0, true, 1, true)
         );
         host.shutdown(PATIENCE);
     }

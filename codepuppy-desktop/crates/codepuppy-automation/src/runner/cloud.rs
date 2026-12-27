@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    AccountId, ArtifactId, AutomationId, CanonicalDirectory, CloudJobId, CloudScheduleId, PreviewResourceRef,
+    AccountId, ArtifactId, AutomationId, CanonicalDirectory, CloudJobId, CloudScheduleId, PreviewResourceRef, RequestId,
 };
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEdit, TaskEntry, TaskOptions, first_line,
+    AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, RunFailureReason, RunPhase, TaskEdit, TaskEntry,
+    TaskOptions, first_line,
 };
-use crate::{AutomationContext, AutomationTask, DomainError};
+use crate::{AutomationContext, AutomationTask, DomainError, LocalZone};
 
 /// How far back the cloud is asked for what ran while nobody looked, when nothing is known yet.
 const LOOKS_BACK_MILLIS: i64 = 7 * 24 * 3_600_000;
@@ -127,12 +128,20 @@ pub struct CloudTurn {
 /// Remaining schedule id and active jobs of an orphan cloud schedule (`None` once completely removed).
 pub type OrphanRemaining = Option<(Option<CloudScheduleId>, Vec<CloudJobId>)>;
 
-/// A cloud schedule creation initiated by this machine whose outcome or orphan cleanup is not yet settled.
+/// A cloud schedule creation attempt initiated by this machine, persisted with its own [`RequestId`]
+/// before anything leaves and kept until the cloud confirms what became of THAT attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingCloudSchedule {
+    pub attempt: RequestId,
     pub account: AccountId,
     pub automation: AutomationId,
+    pub since: UtcTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_slot: Option<UtcTimestamp>,
+    pub seen_until: UtcTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<CanonicalDirectory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<CloudScheduleId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -145,7 +154,7 @@ pub struct PendingCloudSchedule {
 /// Cloud wishes currently being executed directly on a user press and therefore excluded from concurrent background looks.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InFlightCloudWishes<'a> {
-    pub makes: &'a [(AccountId, AutomationId)],
+    pub makes: &'a [(RequestId, AccountId, AutomationId)],
     pub tasks: &'a [AutomationId],
     pub pause: bool,
 }
@@ -153,7 +162,7 @@ pub struct InFlightCloudWishes<'a> {
 /// Token identifying one in-flight [`OpenCloudWish`] inside [`InFlightCloudWishSet`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InFlightWishTag {
-    make: Option<(AccountId, AutomationId)>,
+    make: Option<(RequestId, AccountId, AutomationId)>,
     task: Option<AutomationId>,
     pub pause_want: Option<bool>,
     pub counts_as_look: bool,
@@ -163,7 +172,7 @@ pub struct InFlightWishTag {
 /// Tracks open cloud wishes currently executing on a direct user press so background looks do not race them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InFlightCloudWishSet {
-    makes: Vec<(AccountId, AutomationId)>,
+    makes: Vec<(RequestId, AccountId, AutomationId)>,
     tasks: Vec<AutomationId>,
     pause: bool,
 }
@@ -212,7 +221,7 @@ impl InFlightCloudWishSet {
 #[derive(Clone, Debug, Default)]
 pub struct CloudLookUpdate {
     pub places: Vec<CloudPlace>,
-    pub orphans: Vec<(AutomationId, OrphanRemaining)>,
+    pub orphans: Vec<(RequestId, OrphanRemaining)>,
     pub removed_wishes: Vec<(AutomationId, OrphanRemaining)>,
     pub brought_home: Vec<AutomationId>,
     pub pause_settled: Option<(bool, bool)>,
@@ -255,19 +264,24 @@ impl CloudLedgerRecord {
             if self.runs.contains_key(job) {
                 continue;
             }
-            let orphan_id = (!self.tasks.contains_key(schedule))
+            let orphan_found = (!self.tasks.contains_key(schedule))
                 .then(|| {
                     self.orphans.iter().find_map(|o| {
-                        (o.schedule.as_ref() == Some(schedule) || schedule_matches(schedule, &o.automation))
-                            .then_some(&o.automation)
+                        (o.schedule.as_ref() == Some(schedule) || schedule_matches(schedule, &o.automation)).then(
+                            || {
+                                let project = self
+                                    .local_tasks
+                                    .iter()
+                                    .find(|(k, _)| k == &o.automation)
+                                    .and_then(|(_, p)| p.clone())
+                                    .or_else(|| o.project.clone());
+                                (o.automation.clone(), project)
+                            },
+                        )
                     })
                 })
                 .flatten();
-            let found = self
-                .tasks
-                .get(schedule)
-                .map(|t| (t.automation.clone(), t.project.clone()))
-                .or_else(|| orphan_id.and_then(|id| self.local_tasks.iter().find(|(k, _)| k == id).cloned()));
+            let found = self.tasks.get(schedule).map(|t| (t.automation.clone(), t.project.clone())).or(orphan_found);
             if let Some((automation, project)) = found {
                 open.push(CloudRun {
                     job: job.clone(),
@@ -288,12 +302,25 @@ impl CloudLedgerRecord {
         open
     }
 
-    /// Pending orphan entries of this machine that are not already adopted by a recorded cloud task.
-    pub fn active_orphans(
+    /// Partitions pending attempts of this machine into `(adopted_attempt_ids, orphans_to_reconcile)`:
+    /// an attempt whose schedule is now live in `self.tasks` settles without deleting the live schedule
+    /// once `fired_jobs` since `self.since` have been read.
+    pub fn partition_orphans(
         &self,
         kept_matches: impl Fn(&AutomationId, &BTreeMap<CloudScheduleId, RecordedCloudTask>) -> bool,
-    ) -> Vec<&PendingCloudSchedule> {
-        self.orphans.iter().filter(|o| !kept_matches(&o.automation, &self.tasks)).collect()
+    ) -> (Vec<RequestId>, Vec<&PendingCloudSchedule>) {
+        let mut adopted = Vec::new();
+        let mut to_reconcile = Vec::new();
+        for item in &self.orphans {
+            let matches_kept = kept_matches(&item.automation, &self.tasks);
+            let same_or_unknown = item.schedule.as_ref().is_none_or(|sid| self.tasks.contains_key(sid));
+            if matches_kept && same_or_unknown {
+                adopted.push(item.attempt.clone());
+            } else {
+                to_reconcile.push(item);
+            }
+        }
+        (adopted, to_reconcile)
     }
 
     /// Recorded cloud tasks carrying an open [`CloudTaskWish::Remove`].
@@ -491,7 +518,9 @@ pub struct OpenCloudWish {
 impl OpenCloudWish {
     pub fn in_flight_tag(&self) -> InFlightWishTag {
         let make = match &self.action {
-            OpenCloudWishAction::CreateSchedule { id, .. } => Some((self.owner.account.clone(), id.clone())),
+            OpenCloudWishAction::CreateSchedule { attempt, id, .. } => {
+                Some((attempt.clone(), self.owner.account.clone(), id.clone()))
+            }
             _ => None,
         };
         let task = match &self.action {
@@ -513,10 +542,29 @@ impl OpenCloudWish {
 /// Which cloud operation [`OpenCloudWish`] carries out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenCloudWishAction {
-    CreateSchedule { id: AutomationId, spec: CloudScheduleSpec, on: bool, purpose: CreatedSchedulePurpose },
-    ChangeSchedule { id: AutomationId, schedule: CloudScheduleId, spec: CloudScheduleSpec, edit: Box<TaskEdit> },
-    TurnSchedule { id: AutomationId, schedule: CloudScheduleId, on: bool, enabled: bool },
-    PauseAll { paused: bool, turns: Vec<CloudTurn> },
+    CreateSchedule {
+        attempt: RequestId,
+        id: AutomationId,
+        spec: CloudScheduleSpec,
+        on: bool,
+        purpose: CreatedSchedulePurpose,
+    },
+    ChangeSchedule {
+        id: AutomationId,
+        schedule: CloudScheduleId,
+        spec: CloudScheduleSpec,
+        edit: Box<TaskEdit>,
+    },
+    TurnSchedule {
+        id: AutomationId,
+        schedule: CloudScheduleId,
+        on: bool,
+        enabled: bool,
+    },
+    PauseAll {
+        paused: bool,
+        turns: Vec<CloudTurn>,
+    },
     Remove(Box<TaskWishSnapshot>),
     BringHome(Box<TaskWishSnapshot>),
 }
@@ -540,6 +588,7 @@ pub enum CloudCreateReply {
 /// Newly created cloud schedule that could not be attached locally and must be torn down as an orphan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedOrphan {
+    pub attempt: RequestId,
     pub account: AccountId,
     pub automation: AutomationId,
     pub schedule: CloudScheduleId,
@@ -549,6 +598,7 @@ pub struct CreatedOrphan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudWishAnswer {
     Created {
+        attempt: RequestId,
         account: AccountId,
         id: AutomationId,
         purpose: CreatedSchedulePurpose,
@@ -590,7 +640,8 @@ impl CloudWishAnswer {
     /// Returns the created schedule info when this answer carries a `Made` schedule (for `if_lost` orphan handling).
     pub fn created_orphan(&self) -> Option<CreatedOrphan> {
         match self {
-            Self::Created { account, id, reply: CloudCreateReply::Made(place), .. } => Some(CreatedOrphan {
+            Self::Created { attempt, account, id, reply: CloudCreateReply::Made(place), .. } => Some(CreatedOrphan {
+                attempt: attempt.clone(),
                 account: account.clone(),
                 automation: id.clone(),
                 schedule: place.schedule.clone(),
@@ -825,6 +876,16 @@ impl AutomationService {
         (turns, stays)
     }
 
+    fn note_unasked_cloud_place(&mut self, place: &CloudPlace) {
+        if let Some(due) = place.next_due.filter(|_| place.enabled) {
+            self.document
+                .unasked_cloud_since
+                .entry(place.schedule.clone())
+                .and_modify(|s| *s = (*s).min(due))
+                .or_insert(due);
+        }
+    }
+
     /// A new task the cloud starts at `place`. When that cannot be written there is none: this machine would
     /// start it by itself, which nobody asked for.
     pub fn add_in_cloud(
@@ -836,9 +897,8 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         task.schedule.validate()?;
-        let id = task.id.clone();
-        let owner_account = place.owner.account.clone();
-        let before_pending = self.document.pending_cloud_schedules.clone();
+        let before = self.document.clone();
+        self.note_unasked_cloud_place(&place);
         let task = AutomationTask { next_due: None, ..task };
         self.document.tasks.push(TaskEntry {
             task,
@@ -848,13 +908,7 @@ impl AutomationService {
             cloud: Some(place),
             cloud_passes: Vec::new(),
         });
-        self.document.pending_cloud_schedules.retain(|entry| entry.account != owner_account || entry.automation != id);
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document.tasks.retain(|entry| entry.task.id != id);
-            self.document.pending_cloud_schedules = before_pending;
-        }
-        written
+        self.persist_or_restore(before, ctx)
     }
 
     /// The cloud starts the task from now on, or with `None` this machine does. When that cannot be written
@@ -866,21 +920,19 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
-        let owner_account = place.as_ref().map(|place| place.owner.account.clone());
-        let before_pending = self.document.pending_cloud_schedules.clone();
-        let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
-        let before = entry.clone();
-        entry.cloud = place.map(|place| place.after(before.cloud.as_ref(), now));
-        entry.task.next_due = entry.next_from(now, ctx.zone, paused);
-        if let Some(account) = &owner_account {
-            self.document.pending_cloud_schedules.retain(|item| &item.account != account || &item.automation != id);
+        let before = self.document.clone();
+        if let Some(p) = &place {
+            self.note_unasked_cloud_place(p);
         }
-        let written = self.persist(ctx);
-        if let (Err(_), Some(entry)) = (&written, self.entry_mut(id)) {
-            *entry = before;
-            self.document.pending_cloud_schedules = before_pending;
-        }
-        written
+        let cloud_runs = &self.document.cloud_runs;
+        let Some(entry) = self.document.tasks.iter_mut().find(|entry| &entry.task.id == id) else {
+            self.document = before;
+            return Err(DomainError::UnknownAutomation);
+        };
+        let prev_cloud = entry.cloud.clone();
+        entry.cloud = place.map(|place| place.after(prev_cloud.as_ref(), now));
+        entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
+        self.persist_or_restore(before, ctx)
     }
 
     /// Whether any cloud wish (`PendingCloudSchedule`, `pause_wish`, `Remove`, `BringHome`) is open on disk.
@@ -892,7 +944,8 @@ impl AutomationService {
 
     /// Whether an open `MoveToCloud` wish currently holds local execution of `id` so at most one executor runs a slot.
     pub fn is_moving_to_cloud(&self, id: &AutomationId) -> bool {
-        self.document.pending_cloud_schedules.iter().any(|item| item.moving_to_cloud && &item.automation == id)
+        self.cloud_place(id).is_none()
+            && self.document.pending_cloud_schedules.iter().any(|item| item.moving_to_cloud && &item.automation == id)
     }
 
     /// Records an open `Remove` wish on disk before telling the cloud (or deletes immediately when local/settled).
@@ -1068,26 +1121,32 @@ impl AutomationService {
                 };
                 let owner = owner.ok_or(DomainError::InvalidState)?;
                 let (id, on) = (task.id.clone(), self.cloud_schedule_enabled(task.enabled));
-                self.note_pending_cloud_schedule_for(owner.account.clone(), id.clone(), false, ctx)?;
+                let attempt =
+                    self.open_cloud_attempt(owner.account.clone(), id.clone(), project.clone(), false, None, ctx)?;
                 let purpose = CreatedSchedulePurpose::Make { task, project, options };
                 Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
                     owner,
                     elsewhere: None,
-                    action: OpenCloudWishAction::CreateSchedule { id, spec, on, purpose },
+                    action: OpenCloudWishAction::CreateSchedule { attempt, id, spec, on, purpose },
                 })))
             }
             CloudWish::MoveToCloud(id) => {
-                let task_enabled = self.task(&id).ok_or(DomainError::UnknownAutomation)?.enabled;
+                let task = self.task(&id).ok_or(DomainError::UnknownAutomation)?;
+                let (task_enabled, due) = (task.enabled, task.next_due);
                 let Some(spec) = self.cloud_schedule_spec(&id, None)? else {
                     return Ok(BeginCloudWish::UnsupportedCloudInterval);
                 };
                 let owner = owner.ok_or(DomainError::InvalidState)?;
                 let on = self.cloud_schedule_enabled(task_enabled);
-                self.note_pending_cloud_schedule_for(owner.account.clone(), id.clone(), true, ctx)?;
+                let project = self.workspace_directory(&id).cloned();
+                let first_slot = on.then_some(due).flatten();
+                let attempt =
+                    self.open_cloud_attempt(owner.account.clone(), id.clone(), project, true, first_slot, ctx)?;
                 Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
                     owner,
                     elsewhere: None,
                     action: OpenCloudWishAction::CreateSchedule {
+                        attempt,
                         id,
                         spec,
                         on,
@@ -1117,11 +1176,14 @@ impl AutomationService {
                         return Ok(BeginCloudWish::UnsupportedCloudInterval);
                     };
                     let owner = owner.ok_or(DomainError::InvalidState)?;
-                    self.note_pending_cloud_schedule_for(owner.account.clone(), id.clone(), false, ctx)?;
+                    let project = self.workspace_directory(&id).cloned();
+                    let attempt =
+                        self.open_cloud_attempt(owner.account.clone(), id.clone(), project, false, None, ctx)?;
                     return Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
                         owner,
                         elsewhere: None,
                         action: OpenCloudWishAction::CreateSchedule {
+                            attempt,
                             id,
                             spec,
                             on,
@@ -1190,30 +1252,30 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> (Result<SettledCloudWish, DomainError>, Option<CreatedOrphan>) {
         match answer {
-            CloudWishAnswer::Created { account, id, purpose, reply } => match (reply, is_current) {
+            CloudWishAnswer::Created { attempt, account, id, purpose, reply } => match (reply, is_current) {
                 (CloudCreateReply::Made(place), false) => (
-                    self.update_pending_cloud_schedule(&account, &id, Some(place.schedule), Vec::new(), ctx)
+                    self.update_cloud_attempt(&attempt, Some(place.schedule), Vec::new(), ctx)
                         .map(|()| SettledCloudWish { stale_epoch: true, ..SettledCloudWish::default() }),
                     None,
                 ),
                 (CloudCreateReply::CertainlyNotMade, true) => {
-                    (self.clear_pending_cloud_schedule(&account, &id, ctx).map(|()| SettledCloudWish::default()), None)
+                    (self.settle_cloud_attempt(&attempt, false, ctx).map(|()| SettledCloudWish::default()), None)
                 }
                 (CloudCreateReply::CertainlyNotMade, false) | (CloudCreateReply::Unclear, _) => {
                     (Ok(SettledCloudWish { stale_epoch: !is_current, ..SettledCloudWish::default() }), None)
                 }
                 (CloudCreateReply::Made(place), true) => {
                     let schedule = place.schedule.clone();
-                    let res = match purpose {
-                        CreatedSchedulePurpose::Make { task, project, options } => {
-                            self.add_in_cloud(*task, project, options, *place, ctx)
+                    let res = self.attach_created_schedule(&attempt, &id, purpose, *place, ctx);
+                    if res.is_err() {
+                        if let Some(item) =
+                            self.document.pending_cloud_schedules.iter_mut().find(|item| item.attempt == attempt)
+                        {
+                            item.schedule = Some(schedule.clone());
                         }
-                        CreatedSchedulePurpose::MoveToCloud => self.move_task(&id, Some(*place), ctx),
-                        CreatedSchedulePurpose::RecreateGone { enabled } => {
-                            self.set_enabled(&id, enabled, ctx).and_then(|()| self.move_task(&id, Some(*place), ctx))
-                        }
-                    };
-                    let orphan = res.is_err().then_some(CreatedOrphan { account, automation: id, schedule });
+                        self.persist(ctx).ok();
+                    }
+                    let orphan = res.is_err().then_some(CreatedOrphan { attempt, account, automation: id, schedule });
                     (res.map(|()| SettledCloudWish::default()), orphan)
                 }
             },
@@ -1294,109 +1356,195 @@ impl AutomationService {
         }
     }
 
-    /// Cloud schedule creations started by this machine whose outcome or orphan teardown is not yet settled.
+    /// Cloud schedule creation attempts started by this machine whose outcome or orphan teardown is not yet settled.
     pub fn pending_cloud_schedules(&self) -> &[PendingCloudSchedule] {
         &self.document.pending_cloud_schedules
     }
 
-    /// Persists a pending cloud schedule creation on disk BEFORE any `POST` leaves to the cloud.
-    pub fn note_pending_cloud_schedule(
-        &mut self,
-        account: AccountId,
-        automation: AutomationId,
-        ctx: &AutomationContext<'_>,
-    ) -> Result<(), DomainError> {
-        self.note_pending_cloud_schedule_for(account, automation, false, ctx)
+    pub(super) fn note_pending_attempt_clock(&mut self, now: UtcTimestamp) -> bool {
+        let mut changed = false;
+        for item in &mut self.document.pending_cloud_schedules {
+            let since = item.since.min(now);
+            let seen_until = item.seen_until.max(now);
+            if (since, seen_until) != (item.since, item.seen_until) {
+                (item.since, item.seen_until) = (since, seen_until);
+                changed = true;
+            }
+        }
+        changed
     }
 
-    fn note_pending_cloud_schedule_for(
+    fn open_cloud_attempt(
         &mut self,
         account: AccountId,
         automation: AutomationId,
+        project: Option<CanonicalDirectory>,
         moving_to_cloud: bool,
+        first_slot: Option<UtcTimestamp>,
         ctx: &AutomationContext<'_>,
-    ) -> Result<(), DomainError> {
-        let before = self.document.pending_cloud_schedules.clone();
-        match self
-            .document
-            .pending_cloud_schedules
-            .iter_mut()
-            .find(|item| item.account == account && item.automation == automation)
-        {
-            Some(existing) if existing.moving_to_cloud || !moving_to_cloud => return Ok(()),
-            Some(existing) => existing.moving_to_cloud = true,
-            None => self.document.pending_cloud_schedules.push(PendingCloudSchedule {
-                account,
-                automation,
-                schedule: None,
-                jobs: Vec::new(),
-                moving_to_cloud,
-            }),
-        }
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document.pending_cloud_schedules = before;
-        }
-        written
+    ) -> Result<RequestId, DomainError> {
+        let attempt = ctx.ids.mint_request_id()?;
+        let now = ctx.clock.now_utc();
+        let since = first_slot.map_or(now, |due| now.min(due));
+        let before = self.document.clone();
+        self.note_pending_attempt_clock(now);
+        self.document.pending_cloud_schedules.push(PendingCloudSchedule {
+            attempt: attempt.clone(),
+            account,
+            automation,
+            since,
+            first_slot,
+            seen_until: now,
+            project,
+            schedule: None,
+            jobs: Vec::new(),
+            moving_to_cloud,
+        });
+        self.persist_or_restore(before, ctx)?;
+        Ok(attempt)
     }
 
-    /// Records the discovered cloud schedule id and remaining active jobs of a pending orphan entry.
-    pub fn update_pending_cloud_schedule(
+    fn attach_created_schedule(
         &mut self,
-        account: &AccountId,
-        automation: &AutomationId,
+        attempt: &RequestId,
+        id: &AutomationId,
+        purpose: CreatedSchedulePurpose,
+        place: CloudPlace,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let before = self.document.clone();
+        let now = ctx.clock.now_utc();
+        self.note_pending_attempt_clock(now);
+        self.note_unasked_cloud_place(&place);
+        let owner_account = place.owner.account.clone();
+        self.document.pending_cloud_schedules.retain(|item| &item.attempt != attempt);
+        for item in &mut self.document.pending_cloud_schedules {
+            if item.account == owner_account && &item.automation == id {
+                item.moving_to_cloud = false;
+            }
+        }
+        match purpose {
+            CreatedSchedulePurpose::Make { task, project, options } => {
+                task.schedule.validate()?;
+                let task = AutomationTask { next_due: None, ..*task };
+                self.document.tasks.push(TaskEntry {
+                    task,
+                    agent: None,
+                    workspace_directory: project,
+                    options,
+                    cloud: Some(place),
+                    cloud_passes: Vec::new(),
+                });
+            }
+            CreatedSchedulePurpose::MoveToCloud => {
+                let paused = self.is_effectively_paused();
+                let cloud_runs = &self.document.cloud_runs;
+                let entry = self
+                    .document
+                    .tasks
+                    .iter_mut()
+                    .find(|entry| &entry.task.id == id)
+                    .ok_or(DomainError::UnknownAutomation)?;
+                entry.cloud = Some(place.after(entry.cloud.as_ref(), now));
+                entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
+            }
+            CreatedSchedulePurpose::RecreateGone { enabled } => {
+                let paused = self.is_effectively_paused();
+                let cloud_runs = &self.document.cloud_runs;
+                let entry = self
+                    .document
+                    .tasks
+                    .iter_mut()
+                    .find(|entry| &entry.task.id == id)
+                    .ok_or(DomainError::UnknownAutomation)?;
+                entry.task.enabled = enabled;
+                entry.cloud = Some(place.after(entry.cloud.as_ref(), now));
+                entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
+                if !enabled {
+                    self.cancel_waiting(now, |automation| automation == id);
+                }
+            }
+        }
+        self.persist_or_restore(before, ctx)
+    }
+
+    /// Records the discovered cloud schedule id and remaining active jobs on `attempt`.
+    pub fn update_cloud_attempt(
+        &mut self,
+        attempt: &RequestId,
         schedule: Option<CloudScheduleId>,
         jobs: Vec<CloudJobId>,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let before = self.document.pending_cloud_schedules.clone();
-        match self
-            .document
-            .pending_cloud_schedules
-            .iter_mut()
-            .find(|item| &item.account == account && &item.automation == automation)
-        {
-            Some(existing) => {
-                if schedule.is_some() {
-                    existing.schedule = schedule;
-                }
-                existing.jobs = jobs;
+        let before = self.document.clone();
+        self.note_pending_attempt_clock(ctx.clock.now_utc());
+        if let Some(existing) = self.document.pending_cloud_schedules.iter_mut().find(|item| &item.attempt == attempt) {
+            if schedule.is_some() {
+                existing.schedule = schedule;
             }
-            None => self.document.pending_cloud_schedules.push(PendingCloudSchedule {
-                account: account.clone(),
-                automation: automation.clone(),
-                schedule,
-                jobs,
-                moving_to_cloud: false,
-            }),
+            existing.jobs = jobs;
         }
-        if self.document.pending_cloud_schedules == before {
+        if self.document == before {
             return Ok(());
         }
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document.pending_cloud_schedules = before;
-        }
-        written
+        self.persist_or_restore(before, ctx)
     }
 
-    /// Clears a pending cloud schedule entry once creation was definitely refused or its orphan teardown finished.
-    pub fn clear_pending_cloud_schedule(
+    /// Settles `attempt` once its outcome is known: removes only `attempt`, marks any unconfirmed due slots
+    /// during an open `MoveToCloud` attempt as served via [`CloudPass`], and advances `next_due` past all
+    /// cloud-served slots in the same ledger commit.
+    pub fn settle_cloud_attempt(
         &mut self,
-        account: &AccountId,
-        automation: &AutomationId,
+        attempt: &RequestId,
+        count_unknown_slots: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let before = self.document.pending_cloud_schedules.clone();
-        self.document.pending_cloud_schedules.retain(|item| &item.account != account || &item.automation != automation);
-        if self.document.pending_cloud_schedules == before {
+        let before = self.document.clone();
+        let now = ctx.clock.now_utc();
+        self.note_pending_attempt_clock(now);
+        let Some(pos) = self.document.pending_cloud_schedules.iter().position(|item| &item.attempt == attempt) else {
+            return Ok(());
+        };
+        let removed = self.document.pending_cloud_schedules.remove(pos);
+        if count_unknown_slots && removed.moving_to_cloud && self.cloud_place(&removed.automation).is_none() {
+            let horizon = removed.seen_until.max(now);
+            let cloud_runs = &self.document.cloud_runs;
+            if let Some(entry) = self.document.tasks.iter_mut().find(|entry| entry.task.id == removed.automation)
+                && let Some(mut slot) = removed.first_slot.filter(|first| *first <= horizon)
+            {
+                let mut added = false;
+                for _ in 0..=MAX_HISTORY_PER_AUTOMATION {
+                    if entry.cloud_served_phase(slot, ctx.zone, cloud_runs).is_none() {
+                        entry.cloud_passes.push(CloudPass { at: slot, reason: String::from("unknown") });
+                        added = true;
+                    }
+                    let Some(next) = entry.task.schedule.next_after(slot, entry.task.anchor, ctx.zone) else {
+                        break;
+                    };
+                    if next > horizon {
+                        break;
+                    }
+                    slot = next;
+                }
+                if added {
+                    entry.cloud_passes.sort_by_key(|pass| pass.at);
+                    entry.cloud_passes.dedup_by_key(|pass| pass.at);
+                    let excess = entry.cloud_passes.len().saturating_sub(MAX_HISTORY_PER_AUTOMATION);
+                    entry.cloud_passes.drain(..excess);
+                }
+            }
+            if !self.is_moving_to_cloud(&removed.automation) {
+                let paused = self.document.paused;
+                let cloud_runs = &self.document.cloud_runs;
+                if let Some(entry) = self.document.tasks.iter_mut().find(|entry| entry.task.id == removed.automation) {
+                    entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
+                }
+            }
+        }
+        if self.document == before {
             return Ok(());
         }
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document.pending_cloud_schedules = before;
-        }
-        written
+        self.persist_or_restore(before, ctx)
     }
 
     /// Snapshots what the ledger knows of `owner`'s cloud tasks, runs, and open wishes,
@@ -1431,7 +1579,9 @@ impl AutomationService {
             .pending_cloud_schedules()
             .iter()
             .filter(|item| item.account == owner.account)
-            .filter(|item| !in_flight.makes.contains(&(item.account.clone(), item.automation.clone())))
+            .filter(|item| {
+                !in_flight.makes.iter().any(|(_, acc, auto)| acc == &item.account && auto == &item.automation)
+            })
             .cloned()
             .collect();
         let pause_wish = self.document.pause_wish.filter(|_| !in_flight.pause);
@@ -1448,65 +1598,16 @@ impl AutomationService {
         Some(CloudLedgerRecord { owner, since, tasks, local_tasks, runs, orphans, pause_wish })
     }
 
-    /// Clears an ended open `PendingCloudSchedule` orphan and, when it held an open `MoveToCloud` wish
-    /// (`moving_to_cloud`), settles any scheduled slot that fell due by `now` in the same commit so the
-    /// slot is never executed a second time here (unknown outcome counts as served via [`CloudPass`]).
-    fn settle_ended_open_move(
-        &mut self,
-        account: &AccountId,
-        automation: &AutomationId,
-        ctx: &AutomationContext<'_>,
-    ) -> Result<(), DomainError> {
-        let before = self.document.clone();
-        let was_moving = self.is_moving_to_cloud(automation);
-        self.document.pending_cloud_schedules.retain(|item| &item.account != account || &item.automation != automation);
-        let ended_move = was_moving && !self.is_moving_to_cloud(automation);
-        if ended_move {
-            let now = ctx.clock.now_utc();
-            let paused = self.document.paused;
-            let due_settlement = self
-                .entry(automation)
-                .filter(|entry| entry.cloud.is_none())
-                .and_then(|entry| entry.task.next_due)
-                .filter(|due| *due <= now)
-                .map(|due| {
-                    let recorded =
-                        self.document.cloud_runs.iter().any(|run| &run.automation == automation && run.at >= due)
-                            || self.cloud_passes(automation).iter().any(|pass| pass.at >= due);
-                    (due, recorded)
-                });
-            if let Some((due, recorded)) = due_settlement
-                && let Some(entry) = self.entry_mut(automation)
-            {
-                let (_, latest) = entry.task.schedule.slots_within(due, now, entry.task.anchor, ctx.zone);
-                let served_slot = latest.unwrap_or(due);
-                entry.task.next_due = entry.next_from(now, ctx.zone, paused);
-                if !recorded {
-                    entry.cloud_passes.push(CloudPass { at: served_slot, reason: String::from("unknown") });
-                    entry.cloud_passes.sort_by_key(|pass| pass.at);
-                    entry.cloud_passes.dedup_by_key(|pass| pass.at);
-                    let excess = entry.cloud_passes.len().saturating_sub(MAX_HISTORY_PER_AUTOMATION);
-                    entry.cloud_passes.drain(..excess);
-                }
-            }
-        }
-        if self.document == before {
-            return Ok(());
-        }
-        self.persist_or_restore(before, ctx)
-    }
-
-    /// Applies one orphan reconciliation step (`None` = gone, `Some((schedule, jobs))` = remaining).
+    /// Applies one orphan reconciliation step (`None` = gone, `Some((schedule, jobs))` = remaining) to `attempt`.
     pub fn apply_orphan_outcome(
         &mut self,
-        account: &AccountId,
-        automation: &AutomationId,
+        attempt: &RequestId,
         remaining: OrphanRemaining,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         match remaining {
-            None => self.settle_ended_open_move(account, automation, ctx),
-            Some((schedule, jobs)) => self.update_pending_cloud_schedule(account, automation, schedule, jobs, ctx),
+            None => self.settle_cloud_attempt(attempt, true, ctx),
+            Some((schedule, jobs)) => self.update_cloud_attempt(attempt, schedule, jobs, ctx),
         }
     }
 
@@ -1528,10 +1629,34 @@ impl AutomationService {
             has_deferred_wishes: _,
         } = update;
         self.cloud_has(account, &places, ctx);
+        let unsettled_without_task: Vec<(AutomationId, CloudJobId)> = runs
+            .iter()
+            .filter(|run| !run.is_settled() && self.task(&run.automation).is_none())
+            .map(|run| (run.automation.clone(), run.job.clone()))
+            .collect();
         self.record_cloud_passes(passes, ctx)?;
         self.record_cloud_runs(runs, ctx)?;
-        for (automation, remaining) in orphans {
-            self.apply_orphan_outcome(account, &automation, remaining, ctx)?;
+        for (attempt, remaining) in orphans {
+            let remaining = match remaining {
+                None => {
+                    let keep_jobs: Vec<CloudJobId> = self
+                        .document
+                        .pending_cloud_schedules
+                        .iter()
+                        .find(|item| item.attempt == attempt)
+                        .map(|item| {
+                            unsettled_without_task
+                                .iter()
+                                .filter(|(auto, _)| auto == &item.automation)
+                                .map(|(_, job)| job.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (!keep_jobs.is_empty()).then_some((None, keep_jobs))
+                }
+                some => some,
+            };
+            self.apply_orphan_outcome(&attempt, remaining, ctx)?;
         }
         for id in brought_home {
             if self.cloud_place(&id).and_then(|place| place.wish.as_ref()) == Some(&CloudTaskWish::BringHome) {
@@ -1566,7 +1691,12 @@ impl AutomationService {
             let gone =
                 || CloudPlace { enabled: false, next_due: None, stopped_by: Some(GONE.to_owned()), ..place.clone() };
             let now = now.unwrap_or_else(gone).after(Some(&*place), time);
-            changed |= now != *place;
+            let prev_unasked = self.document.unasked_cloud_since.remove(&now.schedule);
+            let next_unasked = now.next_due.filter(|_| now.enabled);
+            if let Some(due) = next_unasked {
+                self.document.unasked_cloud_since.insert(now.schedule.clone(), due);
+            }
+            changed |= now != *place || prev_unasked != next_unasked;
             *place = now;
         }
         if changed {
@@ -1584,16 +1714,31 @@ impl AutomationService {
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
         let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
         let last = runs().map(|run| run.at).max();
-        let orphan_due = self
+        let earliest_attempt = self
             .document
             .pending_cloud_schedules
             .iter()
             .filter(|item| &item.account == account)
-            .filter_map(|item| self.task(&item.automation)?.next_due)
-            .filter(|due| *due >= back)
+            .map(|item| item.since)
             .min();
+        let earliest_schedule = self
+            .in_cloud_of(account)
+            .filter_map(|(_, place)| {
+                let recorded = self.document.unasked_cloud_since.get(&place.schedule).copied();
+                let live = place.next_due.filter(|_| place.enabled);
+                match (recorded, live) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            })
+            .filter(|at| *at >= back)
+            .min();
+        let earliest = match (earliest_attempt, earliest_schedule) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let base = open.or(last).unwrap_or(back);
-        orphan_due.map_or(base, |due| base.min(due))
+        earliest.map_or(base, |since| base.min(since))
     }
 
     /// The runs the cloud made for `account`, oldest first, also of tasks that have left it since.
@@ -1718,8 +1863,48 @@ impl TaskEntry {
         }
     }
 
-    /// When it is due here next. What the cloud starts never is.
-    pub(super) fn next_from(&self, now: UtcTimestamp, zone: &crate::LocalZone, paused: bool) -> Option<UtcTimestamp> {
-        if self.cloud.is_some() { None } else { self.task.next_from(now, zone, paused) }
+    /// Representative terminal [`RunPhase`] when `slot` of `self` was already served in the cloud
+    /// (`cloud_runs` or `self.cloud_passes` within `[slot, next_slot)`), read solely by `slot`'s own time.
+    pub(super) fn cloud_served_phase(
+        &self,
+        slot: UtcTimestamp,
+        zone: &LocalZone,
+        cloud_runs: &[CloudRun],
+    ) -> Option<RunPhase> {
+        let next_slot = self.task.schedule.next_after(slot, self.task.anchor, zone);
+        let in_slot = |at: UtcTimestamp| at >= slot && next_slot.is_none_or(|next| at < next);
+        if let Some(run) = cloud_runs.iter().find(|run| run.automation == self.task.id && in_slot(run.at)) {
+            let phase = match run.state {
+                CloudJobState::Failed => RunPhase::Failed { reason: RunFailureReason::TurnFailed },
+                _ => RunPhase::Cancelled,
+            };
+            return Some(phase);
+        }
+        if self.cloud_passes.iter().any(|pass| in_slot(pass.at)) {
+            return Some(RunPhase::Cancelled);
+        }
+        None
+    }
+
+    /// Next due slot here after `now` that has not already been served in the cloud. What the cloud starts never is.
+    pub(super) fn next_from(
+        &self,
+        now: UtcTimestamp,
+        zone: &LocalZone,
+        paused: bool,
+        cloud_runs: &[CloudRun],
+    ) -> Option<UtcTimestamp> {
+        if self.cloud.is_some() || paused || !self.task.enabled {
+            return None;
+        }
+        let mut cursor = now;
+        for _ in 0..=MAX_HISTORY_PER_AUTOMATION {
+            let cand = self.task.schedule.next_after(cursor, self.task.anchor, zone)?;
+            if self.cloud_served_phase(cand, zone, cloud_runs).is_none() {
+                return Some(cand);
+            }
+            cursor = cand;
+        }
+        None
     }
 }

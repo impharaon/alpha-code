@@ -62,7 +62,7 @@ impl HostCore {
 
     /// Has the system start the application when the user logs in, or not any more.
     pub(in crate::application) fn start_at_login(&mut self, window: WindowId, on: bool) -> Result<(), HostError> {
-        if !self.begins(window, &Press::Login)? {
+        if !self.own::<AutomationScope>().begins(window, &Press::Login)? {
             return Ok(());
         }
         let failed = if on { Message::AutomationLoginNotOn } else { Message::AutomationLoginNotOff };
@@ -82,7 +82,7 @@ impl HostCore {
             let turn = Job::on(LaneName::Host, turn).asked_in(window).within(&[]);
             Ok(self.submit(turn.if_lost(move |own, _, _| own.end_press(Some(window), Some(&Press::Login))))?)
         });
-        self.has_begun(window, &Press::Login, begun)
+        self.own::<AutomationScope>().has_begun(window, &Press::Login, begun)
     }
 
     /// Opens the page of the system where the user allows it.

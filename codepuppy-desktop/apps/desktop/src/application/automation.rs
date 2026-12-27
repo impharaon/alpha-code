@@ -574,7 +574,7 @@ impl HostCore {
     /// On a frame (`on_frame == true`), never reads `self.settings` again and never probes the engine activator.
     fn sync_automation_context_with(&self, settings: &SettingsSnapshot, on_frame: bool) {
         let saved = saved_default(settings);
-        let default_model = self.resolved_automation_model(settings);
+        let default_model = resolved_automation_model(&self.models, settings);
         let has_local_work =
             self.automation.view.service().is_some_and(|s| s.tasks().next().is_some() || !s.snapshot().runs.is_empty());
         let engine_takes_runs = if on_frame {
@@ -604,17 +604,11 @@ impl HostCore {
         self.sync_automation_context_with(&self.settings.shared_snapshot(), false);
     }
 
-    fn resolved_automation_model(&self, settings: &SettingsSnapshot) -> Option<EngineModelRef> {
-        let saved = saved_default(settings);
-        let models = self.models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
-        models.chat_model().map(ModelKey::engine_ref)
-    }
-
     /// The model `codepuppy-models` resolves for a new plan or parsing question: an explicit saved default
     /// always counts; on `自动`, asks `codepuppy-models` so an account running on the user's own key never
     /// leaves `None` for an engine fallback to bill another payer.
     pub(super) fn automation_model(&self) -> Option<EngineModelRef> {
-        self.resolved_automation_model(&self.settings.shared_snapshot())
+        resolved_automation_model(&self.models, &self.settings.shared_snapshot())
     }
 
     /// Starts a run of the automation `id` by hand.
@@ -904,6 +898,12 @@ impl HostCore {
     }
 }
 
+fn resolved_automation_model(models: &ModelsScope, settings: &SettingsSnapshot) -> Option<EngineModelRef> {
+    let saved = saved_default(settings);
+    let resolved = models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
+    resolved.chat_model().map(ModelKey::engine_ref)
+}
+
 /// Whether `job` is still tracked in `PendingRuns`: for `Some(current)` (can be queried right now under
 /// `current`), or for `None` (tracked for any account, so never treated as abandoned across sign-in changes).
 fn cloud_job_tracked(
@@ -961,15 +961,17 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         if let Some(press) = &press
-            && !core.begins(window, press)?
+            && !core.own::<AutomationScope>().begins(window, press)?
         {
             return Ok(());
         }
         core.kernel.redraw();
         let mut begun = Ok(());
         match action {
-            AutomationAction::Filter(filter) => core.on_automation_page(window, |part| part.filter = filter),
-            AutomationAction::StartNew => core.on_automation_page(window, |part| {
+            AutomationAction::Filter(filter) => {
+                core.own::<AutomationScope>().on_page(window, |part| part.filter = filter);
+            }
+            AutomationAction::StartNew => core.own::<AutomationScope>().on_page(window, |part| {
                 part.new_task();
             }),
             AutomationAction::CancelNew => core.leave_new_automation(window),
@@ -979,8 +981,12 @@ impl DesktopHost {
                     core.type_automation(window, feature_automation::TextInput::Sentence, template.sentence);
                 }
             }
-            AutomationAction::ShowTab(tab) => core.on_shown_page(window, |page| page.tab = tab),
-            AutomationAction::ShowAllRuns => core.on_shown_page(window, |page| page.shows_all = true),
+            AutomationAction::ShowTab(tab) => {
+                core.own::<AutomationScope>().on_shown_page(window, |page| page.tab = tab);
+            }
+            AutomationAction::ShowAllRuns => {
+                core.own::<AutomationScope>().on_shown_page(window, |page| page.shows_all = true);
+            }
             AutomationAction::Create => begun = core.make_automation(window),
             AutomationAction::AskModel => begun = core.ask_model_when(window),
             AutomationAction::Set { id, setting } => begun = core.set_automation(window, id, setting),
@@ -1012,7 +1018,7 @@ impl DesktopHost {
             }
         }
         match press {
-            Some(press) => core.has_begun(window, &press, begun),
+            Some(press) => core.own::<AutomationScope>().has_begun(window, &press, begun),
             None => begun,
         }
     }

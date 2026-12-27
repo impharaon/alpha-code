@@ -330,6 +330,46 @@ impl Own<'_, AutomationScope> {
         }
         self.prune_reports();
     }
+
+    /// Changes what `window` keeps of the automations.
+    pub(super) fn on_page(&mut self, window: WindowId, change: impl FnOnce(&mut AutomationWindow)) {
+        if let Some(part) = self.window(window) {
+            change(part);
+        }
+    }
+
+    /// Changes the page of the automation that `window` shows.
+    pub(super) fn on_shown_page(&mut self, window: WindowId, change: impl FnOnce(&mut TaskPage)) {
+        let Some((scope, part)) = self.both(window) else { return };
+        if let Page::Task(task) = part.shown(&scope.view) {
+            let id = task.id.clone();
+            change(part.page_mut(&id));
+        }
+    }
+
+    /// Whether `press` of `window` begins now; `false` while the same press is still on its way.
+    pub(super) fn begins(&mut self, window: WindowId, press: &Press) -> Result<bool, HostError> {
+        let part = self.window(window).ok_or(HostError::UnknownWindow)?;
+        if part.waits_for(press) {
+            return Ok(false);
+        }
+        part.begin(press.clone());
+        self.redraw(window);
+        Ok(true)
+    }
+
+    /// `begun` is how `press` of `window` began. One that did not is over.
+    pub(super) fn has_begun(
+        &mut self,
+        window: WindowId,
+        press: &Press,
+        begun: Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if begun.is_err() {
+            self.end_press(Some(window), Some(press));
+        }
+        begun
+    }
 }
 
 impl HostCore {
@@ -431,52 +471,13 @@ impl HostCore {
         self.windows.redraw(window);
     }
 
-    /// Changes what `window` keeps of the automations.
-    pub(super) fn on_automation_page(&mut self, window: WindowId, change: impl FnOnce(&mut AutomationWindow)) {
-        if let Some(part) = self.own::<AutomationScope>().window(window) {
-            change(part);
-        }
-    }
-
-    /// Changes the page of the automation that `window` shows.
-    pub(super) fn on_shown_page(&mut self, window: WindowId, change: impl FnOnce(&mut TaskPage)) {
-        if let Some(id) = self.shown_automation(window) {
-            self.on_automation_page(window, |part| change(part.page_mut(&id)));
-        }
-    }
-
     /// `window` makes no new automation after all. Without any other there is nothing to go back to here.
     pub(super) fn leave_new_automation(&mut self, window: WindowId) {
-        self.on_automation_page(window, |part| part.new = None);
+        self.own::<AutomationScope>().on_page(window, |part| part.new = None);
         let has_none = self.automations().service().is_none_or(|service| service.tasks().next().is_none());
         if has_none {
             self.switch_surface(window, Surface::Conversation);
         }
-    }
-
-    /// Whether `press` of `window` begins now; `false` while the same press is still on its way.
-    pub(super) fn begins(&mut self, window: WindowId, press: &Press) -> Result<bool, HostError> {
-        let mut own = self.own::<AutomationScope>();
-        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-        if part.waits_for(press) {
-            return Ok(false);
-        }
-        part.begin(press.clone());
-        self.windows.redraw(window);
-        Ok(true)
-    }
-
-    /// `begun` is how `press` of `window` began. One that did not is over.
-    pub(super) fn has_begun(
-        &mut self,
-        window: WindowId,
-        press: &Press,
-        begun: Result<(), HostError>,
-    ) -> Result<(), HostError> {
-        if begun.is_err() {
-            self.own::<AutomationScope>().end_press(Some(window), Some(press));
-        }
-        begun
     }
 
     /// Makes the automation `window` wrote.
@@ -496,7 +497,7 @@ impl HostCore {
             return Ok(());
         };
         let Ok(task) = built else {
-            self.on_automation_page(window, |part| {
+            self.own::<AutomationScope>().on_page(window, |part| {
                 part.new_task().failure = Some(Message::AutomationPromptBlank.into());
             });
             return Ok(());
@@ -505,11 +506,11 @@ impl HostCore {
         // 自动 stays None in the ledger and is resolved anew at every start; an explicit saved default is kept.
         let model = saved_default(&self.settings.shared_snapshot());
         let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
-        self.on_automation_page(window, |part| part.new_task().failure = None);
-        if !self.begins(window, &Press::Make)? {
+        self.own::<AutomationScope>().on_page(window, |part| part.new_task().failure = None);
+        if !self.own::<AutomationScope>().begins(window, &Press::Make)? {
             return Ok(());
         }
-        self.on_automation_page(window, |part| part.new_task().id = Some(id.clone()));
+        self.own::<AutomationScope>().on_page(window, |part| part.new_task().id = Some(id.clone()));
         self.in_turn(window, Wish::Make(Box::new(Making { task, project, options, in_cloud: new.in_cloud })))
     }
 
@@ -526,8 +527,8 @@ impl HostCore {
                 settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
             })
         };
-        self.has_begun(window, &Press::Make, begun).or_else(|error| {
-            self.on_automation_page(window, |part| part.new_task().failure = Some(words(&error)));
+        self.own::<AutomationScope>().has_begun(window, &Press::Make, begun).or_else(|error| {
+            self.own::<AutomationScope>().on_page(window, |part| part.new_task().failure = Some(words(&error)));
             Ok(())
         })
     }
@@ -540,11 +541,11 @@ impl HostCore {
         setting: Setting,
     ) -> Result<(), HostError> {
         if setting == Setting::Project {
-            self.on_automation_page(window, |part| part.asks_folder = Some(id));
+            self.own::<AutomationScope>().on_page(window, |part| part.asks_folder = Some(id));
             return Ok(());
         }
         let Some(id) = id else {
-            self.on_automation_page(window, |part| {
+            self.own::<AutomationScope>().on_page(window, |part| {
                 let new = part.new_task();
                 match setting {
                     Setting::When(part, index) => new.choose(plan_field(part), index),
@@ -666,10 +667,8 @@ impl HostCore {
                 settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
             }),
         };
-        let told = self
-            .has_begun(window, &press, begun)
-            .err()
-            .and_then(|error| self.own::<AutomationScope>().saved(window, ticket, Err(error)));
+        let mut own = self.own::<AutomationScope>();
+        let told = own.has_begun(window, &press, begun).err().and_then(|error| own.saved(window, ticket, Err(error)));
         told.map_or(Ok(()), Err)
     }
 
@@ -737,7 +736,7 @@ impl DesktopHost {
         };
         let done = folder.and_then(|folder| {
             let Some(id) = id else {
-                core.on_automation_page(window, |part| part.new_task().project = Some(folder));
+                core.own::<AutomationScope>().on_page(window, |part| part.new_task().project = Some(folder));
                 return Ok(());
             };
             core.save_automation(window, id, Change::Project(folder))

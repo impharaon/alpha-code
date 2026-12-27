@@ -32,8 +32,8 @@ pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{
     AutomationChangeQueue, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure, Repeat,
-    RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, cloud_cron, limits, upcoming,
-    upcoming_in_cloud,
+    RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions,
+    cloud_cron, limits, upcoming, upcoming_in_cloud,
 };
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{

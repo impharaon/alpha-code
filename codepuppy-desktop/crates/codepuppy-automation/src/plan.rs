@@ -524,6 +524,15 @@ impl PendingScheduleQuestion {
     }
 }
 
+/// Engine schedule questions in `open` that no window in `waited` still awaits and are not yet in `ending`.
+pub fn abandoned_questions(
+    open: &[StagedPromptRef],
+    waited: &[StagedPromptRef],
+    ending: &[StagedPromptRef],
+) -> Vec<StagedPromptRef> {
+    open.iter().filter(|s| !waited.contains(s) && !ending.contains(s)).cloned().collect()
+}
+
 /// How long one run may take, in minutes: what is on offer, with `chosen`.
 pub fn limits(chosen: u16) -> Vec<u16> {
     with(&LIMITS, chosen)

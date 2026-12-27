@@ -13,9 +13,9 @@ import { below } from "./rust-walk"
 
 export const DEFAULT_HINT_BASE = "29fbb46e5b"
 export const LOOKED_THROUGH = [
-  "background.rs", "data_clear/host.rs", "memory_worker.rs", "receipts.rs", "runtimes.rs", "settings.rs",
-  "settings/editors.rs", "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs", "settings/sounds.rs",
-  "settings_writer.rs", "startup.rs",
+  "automation/changes.rs", "automation/login.rs", "automation/model.rs", "background.rs", "data_clear/host.rs",
+  "memory_worker.rs", "receipts.rs", "runtimes.rs", "settings.rs", "settings/editors.rs", "settings/language.rs",
+  "settings/rows.rs", "settings/shortcuts.rs", "settings/sounds.rs", "settings_writer.rs", "startup.rs",
 ]
 export const HINT_ANSWERS = [
   "violation", "coordination of several domains", "window", "pure helper", "not clear",

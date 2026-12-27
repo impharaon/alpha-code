@@ -81,7 +81,7 @@ impl HostCore {
     pub(in crate::application) fn begin_waiting_changes(&mut self) {
         while let Some(((window, press), wish)) = self.automation.changes.0.take_ready() {
             let begun = self.begin_change(window, wish);
-            if let Err(error) = self.has_begun(window, &press, begun) {
+            if let Err(error) = self.own::<AutomationScope>().has_begun(window, &press, begun) {
                 self.windows.tell(window, error);
             }
         }

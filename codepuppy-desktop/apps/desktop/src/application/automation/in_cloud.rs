@@ -589,11 +589,11 @@ impl HostCore {
         window: WindowId,
         paused: bool,
     ) -> Result<(), HostError> {
-        if !self.begins(window, &Press::PauseAll)? {
+        if !self.own::<AutomationScope>().begins(window, &Press::PauseAll)? {
             return Ok(());
         }
         let begun = self.in_turn(window, Wish::Pause(paused));
-        self.has_begun(window, &Press::PauseAll, begun)
+        self.own::<AutomationScope>().has_begun(window, &Press::PauseAll, begun)
     }
 
     /// The same here and in the cloud, which switches all of its own or none. Those another account has there stay

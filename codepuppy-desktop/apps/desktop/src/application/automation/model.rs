@@ -2,7 +2,7 @@
 //! it says only fills in the page: the user looks at it and makes the automation. The question has a session of
 //! its own that no list shows, and ends with the page or the sentence it was asked for.
 
-use codepuppy_automation::{Question, QuestionFailure};
+use codepuppy_automation::{Question, QuestionFailure, abandoned_questions};
 use codepuppy_contracts::entities::StagedPromptRef;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 
@@ -44,7 +44,7 @@ impl HostCore {
             return Ok(());
         }
         let failure = (!self.text_passes(&new.sentence)).then_some(Message::AutomationModelBlocked);
-        self.on_automation_page(window, |part| part.new_task().failure = failure.map(Into::into));
+        self.own::<AutomationScope>().on_page(window, |part| part.new_task().failure = failure.map(Into::into));
         if failure.is_some() {
             return Ok(());
         }
@@ -56,10 +56,10 @@ impl HostCore {
         )
         .map_err(|_| HostError::RandomSource)?;
         let (staged, sentence) = (question.staged.clone(), new.draft.sentence);
-        if !self.begins(window, &Press::Ask)? {
+        if !self.own::<AutomationScope>().begins(window, &Press::Ask)? {
             return Ok(());
         }
-        self.on_automation_page(window, |part| part.new_task().chosen.clear());
+        self.own::<AutomationScope>().on_page(window, |part| part.new_task().chosen.clear());
         let job = AutomationJob {
             window: Some(window),
             press: Some(Press::Ask),
@@ -78,7 +78,7 @@ impl HostCore {
         };
         let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
         let begun = self.automation_engine_job(job, ask);
-        self.has_begun(window, &Press::Ask, begun)
+        self.own::<AutomationScope>().has_begun(window, &Press::Ask, begun)
     }
 
     pub(super) fn follow_questions(&mut self) -> bool {
@@ -87,20 +87,21 @@ impl HostCore {
             return false;
         }
         let now = self.kernel.clock.monotonic();
-        let (mut waited, mut due) = (Vec::new(), Vec::new());
-        let mut own = self.own::<AutomationScope>();
-        for window in own.windows() {
-            let Some(asked) = own.window(window).and_then(|part| part.new.as_mut()?.question.as_mut()) else {
-                continue;
-            };
-            waited.push(asked.staged.clone());
-            if asked.take_due(now) {
-                due.push((window, asked.staged.clone()));
+        let (due, left) = {
+            let mut own = self.own::<AutomationScope>();
+            let (mut due, mut waited) = (Vec::new(), Vec::new());
+            for window in own.windows() {
+                if let Some(asked) = own.window(window).and_then(|part| part.new.as_mut()?.question.as_mut()) {
+                    waited.push(asked.staged.clone());
+                    if asked.take_due(now) {
+                        due.push((window, asked.staged.clone()));
+                    }
+                }
             }
-        }
-        let left: Vec<_> =
-            open.into_iter().filter(|staged| !waited.contains(staged) && !own.ending.contains(staged)).collect();
-        own.ending.extend(left.iter().cloned());
+            let left = abandoned_questions(&open, &waited, &own.ending);
+            own.ending.extend(left.iter().cloned());
+            (due, left)
+        };
         let did = !(due.is_empty() && left.is_empty());
         for (window, staged) in due {
             self.look_question_up(window, staged);

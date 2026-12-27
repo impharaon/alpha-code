@@ -1504,4 +1504,268 @@ mod tests {
         desktop.settle();
         assert_eq!(cloud.0.load(Ordering::SeqCst), after_wallet_load + 1);
     }
+
+    #[test]
+    fn signing_out_after_cold_start_removes_tokens_wallet_engine_cloud_and_egress_of_ended_account() {
+        use crate::composition::engine::{
+            Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts,
+            EngineSite, EngineStart, LazyEngine,
+        };
+        use crate::runtime::resource_registry::DataRootKey;
+        use crate::runtime::{StartFailure, StopReport};
+        use codepuppy_account::{CredentialSealer, SealError, TokenPurpose};
+        use codepuppy_contracts::entities::{
+            ApprovalRequestId, EngineGeneration, MessageId, ServerOwner, SessionId, StagedPromptRef,
+        };
+        use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner};
+        use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+        use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+        use codepuppy_models::EngineModelsSnapshot;
+        use codepuppy_platform::ProxyFence;
+        use codepuppy_platform::proxy::parse_authority;
+        use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, HistorySnapshot, ReconcileOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlipSealer;
+        impl CredentialSealer for FlipSealer {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+                Ok(plaintext.iter().map(|b| !b).collect())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+                Ok(sealed.iter().map(|b| !b).collect())
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct IdleEngine(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl codepuppy_session::PromptTransportPort for IdleEngine {
+            fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
+                PromptAdmission::Admitted
+            }
+        }
+        impl codepuppy_session::PromptReconcilePort for IdleEngine {
+            fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+                ReconcileOutcome::StillUnknown
+            }
+        }
+        impl EngineControlPort for IdleEngine {
+            fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+                Ok(())
+            }
+        }
+        impl codepuppy_permissions::ApprovalReplyPort for IdleEngine {
+            fn reply_once(
+                &self,
+                _: &ApprovalRequestId,
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+                Ok(())
+            }
+            fn reply_reject(
+                &self,
+                _: &ApprovalRequestId,
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+                Ok(())
+            }
+        }
+        impl RegistrationSource for IdleEngine {
+            fn snapshot(&self) -> Result<EngineModelsSnapshot, codepuppy_models::CatalogError> {
+                Err(codepuppy_models::CatalogError::Unavailable)
+            }
+        }
+        impl codepuppy_automation::AutomationEnginePort for IdleEngine {
+            fn stage(
+                &self,
+                _: &codepuppy_automation::StageRequest,
+            ) -> Result<(), MutationFailure<codepuppy_automation::EngineRefusal>> {
+                Ok(())
+            }
+            fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<codepuppy_automation::EngineRefusal>> {
+                Ok(())
+            }
+            fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<codepuppy_automation::EngineRefusal>> {
+                Ok(())
+            }
+            fn probe(&self, _: &StagedPromptRef) -> codepuppy_automation::StagedProbe {
+                codepuppy_automation::StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
+            }
+        }
+        impl EngineLivePort for IdleEngine {
+            fn next_notification(&self) -> Option<EngineLiveNotification> {
+                None
+            }
+            fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+                Err(EngineReadError::SessionNotFound)
+            }
+            fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+                Ok(Vec::new())
+            }
+        }
+        impl EngineActivatorPort for IdleEngine {
+            fn engine_owner(&self) -> ServerOwner {
+                ServerOwner::Managed
+            }
+            fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                let p = Arc::new(self.clone());
+                Ok(EngineRuntimePorts {
+                    instance: EngineInstanceId(n as u64),
+                    generation: start.generation,
+                    prompts: p.clone(),
+                    control: p.clone(),
+                    approvals: p.clone(),
+                    registration: p.clone(),
+                    automation: p.clone(),
+                    live: p,
+                })
+            }
+            fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                StopReport::Released
+            }
+            fn disconnect_engine(&self, _: EngineInstanceId) {}
+            fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+                false
+            }
+        }
+
+        struct ColdCloud;
+        impl CloudTransportPort for ColdCloud {
+            fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+                let body = match request.route() {
+                    CloudRoute::AccountOverview => serde_json::json!({
+                        "schema_version": 1,
+                        "balanceFen": 50_000,
+                        "walletUsedFen": 0,
+                        "plan": { "id": "none", "status": "none" },
+                        "usage": { "todayTokens": 0, "weekTokens": 0, "tasksThisMonth": 0 },
+                        "usageSeries": [],
+                    }),
+                    CloudRoute::AccountStatus => serde_json::json!({
+                        "schema_version": 1,
+                        "account": {
+                            "suspended": false,
+                            "plan": { "status": "none", "tier": "free" },
+                            "wallet": { "balance_fen": 50_000, "available_fen": 50_000 },
+                            "admission": { "ok": true },
+                        },
+                    }),
+                    CloudRoute::Schedules => serde_json::json!({ "schedules": [] }),
+                    CloudRoute::FiredJobs => serde_json::json!({ "jobs": [] }),
+                    _ => return Err(MutationFailure::definite(CloudFailure::NotFound)),
+                };
+                Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+            }
+            fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+                Some(Redacted::new(format!("{route:?} of {}", epoch.get())))
+            }
+            fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
+                ReconcileFinding::NotReceived
+            }
+        }
+
+        let boot = |root: &Root, idle: Arc<IdleEngine>| -> (Desktop, Arc<LazyEngine>) {
+            let (browser, website) = (Arc::new(Browser::default()), Arc::new(Website::default()));
+            let system = HostEnvironment::system(|_| None);
+            let seams = HostSeams {
+                clock: system.clock,
+                ids: system.ids,
+                secrets: system.secrets,
+                key_store: Arc::new(OsMasterKeyStore::for_host(None, None)),
+                http: Arc::new(SystemHttpClient::default()),
+                browser: browser.clone(),
+                engine: None,
+                egress_listener: None,
+                process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
+                user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
+            };
+            let sealer: Arc<dyn CredentialSealer> = Arc::new(FlipSealer);
+            let composition = crate::compose_with_sealer(
+                &root.layout(),
+                &EngineStorageRoots::IsolatedUnderDataRoot,
+                Arc::clone(&sealer),
+            )
+            .unwrap()
+            .with_package_sealer(sealer);
+            let diagnostics = Arc::new(RuntimeDiagnostics::default());
+            let ports = production_ports(&composition, BuildChannel::Dev, None, seams, diagnostics);
+            let carrier = Arc::clone(&ports.web_surfaces);
+            let site = EngineSite {
+                channel: BuildChannel::Dev,
+                data_root: DataRootKey::of_path(composition.layout.root()),
+                account_epoch: AccountEpoch::new(1),
+                generation: EngineGeneration::new(1),
+            };
+            let lazy = Arc::new(LazyEngine::new(
+                idle,
+                site,
+                Arc::clone(&ports.clock),
+                Arc::clone(&ports.ids),
+                Arc::clone(&ports.diagnostics),
+            ));
+            let mut environment = HostEnvironment::connected(ports).unwrap();
+            environment.gateway = website.clone();
+            environment.catalog_feed = None;
+            environment.cloud_transport = Some(Arc::new(ColdCloud));
+            environment.engine = Some(Arc::clone(&lazy));
+            let account =
+                AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+            let config =
+                HostConfig { workspace: None, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn };
+            let host = composition.desktop_host(config, environment);
+            let window = host.open_window(Surface::Account).window();
+            let _ = host.present(window, codepuppy_ui::host::Env::new(false, 1.0), 1280.0);
+            let desktop = Desktop { host, window, browser, website, carrier };
+            desktop.settle();
+            (desktop, lazy)
+        };
+
+        let root = Root::new();
+        // Run 1: sign in Account A and persist `credentials/auth.json` (with no pending PKCE).
+        {
+            let (run1, _) = boot(&root, Arc::new(IdleEngine::default()));
+            run1.sign_in("a");
+            assert_eq!(run1.epoch(), AccountEpoch::new(2));
+        }
+
+        // Run 2 (cold start): restore Account A, activate wallet, engine, cloud reads and egress tunnel, then sign out.
+        let idle = Arc::new(IdleEngine::default());
+        let (run2, lazy) = boot(&root, Arc::clone(&idle));
+        let epoch_a = run2.epoch();
+        assert_eq!(
+            (run2.host.account_snapshot().unwrap().auth_state, epoch_a),
+            (AuthState::SignedIn, AccountEpoch::new(2))
+        );
+        run2.open_wallet();
+        assert_eq!(run2.wallets().len(), 1);
+        let held = lazy.request_blocking_for(LeaseOwner::Application, EngineDemand::user("test"), epoch_a).unwrap();
+        lazy.give_back(held);
+        assert_eq!(idle.0.load(Ordering::SeqCst), 1);
+        assert!(run2.host.core.borrow().account.reads.overview.said.is_some());
+        let egress = Arc::clone(run2.host.core.borrow().account.egress().unwrap());
+        let fence_a = ProxyFence { account_epoch: epoch_a, engine_generation: EngineGeneration::new(1) };
+        let lease = egress.proxy().mint_engine_lease(fence_a).unwrap();
+        let tunnel = egress.proxy().open_tunnel(lease.lease, &parse_authority("codepuppy.cn:443").unwrap()).unwrap();
+        assert!(egress.proxy().tunnel_live(tunnel));
+
+        run2.act(AccountAction::SignOut { epoch: epoch_a });
+        let service = run2.host.account_service().unwrap();
+        let invoke = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+        let after_epoch = run2.epoch();
+        let cloud_cleared = run2.host.core.borrow().account.reads.overview.said.is_none();
+        assert_eq!(
+            (
+                after_epoch > epoch_a,
+                service.credential_for(invoke).is_ok(),
+                run2.wallets().is_empty() && root.wallets().is_empty(),
+                lazy.current_account_epoch() == after_epoch && idle.1.load(Ordering::SeqCst) == 1,
+                cloud_cleared,
+                egress.proxy().tunnel_live(tunnel),
+            ),
+            (true, false, true, true, true, false),
+        );
+    }
 }

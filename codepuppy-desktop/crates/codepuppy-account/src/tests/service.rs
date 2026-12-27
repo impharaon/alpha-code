@@ -1738,3 +1738,65 @@ fn every_order_up_to_five_acts_never_revives_an_ended_identity_or_throws_away_a_
     let mut seq = Vec::with_capacity(5);
     walk(&mut seq, 5);
 }
+
+#[test]
+fn signing_out_or_switching_after_cold_start_always_advances_epoch_and_revokes_tokens() {
+    let epoch_a = AccountEpoch::new(2);
+
+    // Cold-start Run 2: restore Account A at epoch 2 with no pending PKCE (`pkce_known` starts false), then sign out.
+    let second = harness();
+    let stored_table = CredentialTable::from_issued(issued("a", at(600_000), true), at(0)).unwrap();
+    let restored_a = RestoredAccount {
+        auth: Some(crate::StoredAuth {
+            epoch: epoch_a,
+            identity: identity("a"),
+            edition: Some(Edition::Cn),
+            table: stored_table.clone(),
+        }),
+        ..RestoredAccount::default()
+    };
+    let snap = second.service.restore_signed_in(restored_a);
+    assert_eq!((snap.auth_state, snap.epoch), (AuthState::SignedIn, epoch_a));
+
+    let out = second.service.sign_out();
+    let invoke = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+    let access_after = second
+        .service
+        .model_access(
+            out.snapshot.epoch,
+            &crate::ProcessEndpointOverrides::default(),
+            &codepuppy_contracts::settings::EndpointOverridesV1::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            out.snapshot.auth_state,
+            out.snapshot.epoch,
+            second.service.credential_for(invoke).err(),
+            access_after.platform,
+        ),
+        (
+            AuthState::SignedOut,
+            AccountEpoch::new(3),
+            Some(DomainError::Credential(CredentialError::NotHeld(invoke))),
+            None,
+        ),
+    );
+
+    // Cold-start Run 3: restore Account A at epoch 2 with no pending PKCE, then switch directly to Account B.
+    let third = harness();
+    third.service.restore_signed_in(RestoredAccount {
+        auth: Some(crate::StoredAuth {
+            epoch: epoch_a,
+            identity: identity("a"),
+            edition: Some(Edition::Cn),
+            table: stored_table,
+        }),
+        ..RestoredAccount::default()
+    });
+    let switched = third.service.complete_sign_in(epoch_a, grant("b", None)).unwrap();
+    assert_eq!(
+        (switched.snapshot.account.map(|id| id.to_string()), switched.snapshot.epoch),
+        (Some(String::from("acct_b")), AccountEpoch::new(3)),
+    );
+}

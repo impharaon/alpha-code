@@ -803,6 +803,17 @@ impl AccountService {
         Ok(self.commit_sign_in(state, grant, table, received))
     }
 
+    /// Unconditionally advances the epoch, drops all live credentials, renewals and pending challenges
+    /// in memory, wakes renewal waiters, and clears the persisted PKCE slot when a challenge was held or unread.
+    fn advance_epoch(&self, state: &mut State) {
+        let pkce_was_unknown = !state.pkce_known;
+        let had_pkce = state.next_epoch();
+        self.settled.notify_all();
+        if pkce_was_unknown || had_pkce {
+            let _ = self.ports.clear(CredentialSlot::Pkce);
+        }
+    }
+
     fn commit_sign_in(
         &self,
         mut state: MutexGuard<'_, State>,
@@ -810,12 +821,8 @@ impl AccountService {
         table: CredentialTable,
         received: (UtcTimestamp, MonotonicInstant),
     ) -> Applied {
-        let clear_pkce = !state.pkce_known || state.next_epoch();
+        self.advance_epoch(&mut state);
         state.auth_known = true;
-        self.settled.notify_all();
-        if clear_pkce {
-            let _ = self.ports.clear(CredentialSlot::Pkce);
-        }
         // End any earlier stored identity on disk FIRST, regardless of whether the key store can seal the new one.
         let _ = self.end_stored(&mut state);
         state.identity = Some(grant.identity);
@@ -848,12 +855,8 @@ impl AccountService {
     }
 
     fn sign_out_locked(&self, state: &mut State) -> Persisted {
-        let clear_pkce = !state.pkce_known || state.next_epoch();
+        self.advance_epoch(state);
         state.auth_known = true;
-        self.settled.notify_all();
-        if clear_pkce {
-            let _ = self.ports.clear(CredentialSlot::Pkce);
-        }
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
@@ -899,9 +902,12 @@ impl AccountService {
         stored
     }
 
-    /// The credential for exactly `purpose`, refused when absent or expired.
+    /// The credential for exactly `purpose`, refused when absent, signed out or expired.
     pub fn credential_for(&self, purpose: TokenPurpose) -> Result<CredentialLease, DomainError> {
         let state = self.state();
+        if state.auth != AuthState::SignedIn {
+            return Err(DomainError::Credential(CredentialError::NotHeld(purpose)));
+        }
         let token = state.credentials.token_for(purpose, self.time_for(&state))?.clone();
         Ok(CredentialLease { epoch: state.epoch, generation: state.generation, purpose, token })
     }
@@ -964,9 +970,7 @@ impl AccountService {
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
-                if state.next_epoch() {
-                    let _ = self.ports.clear(CredentialSlot::Pkce);
-                }
+                self.advance_epoch(&mut state);
                 state.auth = AuthState::ReauthRequired;
                 let persisted = self.end_stored(&mut state);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
@@ -1111,6 +1115,9 @@ impl AccountService {
                 let state = self.state();
                 if state.epoch != epoch {
                     return Err(DomainError::StaleEpoch);
+                }
+                if state.auth != AuthState::SignedIn {
+                    return Err(DomainError::NotSignedIn);
                 }
                 (state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?, state.generation)
             };
@@ -1331,10 +1338,14 @@ impl AccountService {
         if state.epoch != epoch {
             return Err(DomainError::StaleEpoch);
         }
-        let credential = match state.credentials.token_for(purpose, self.time_for(&state)) {
-            Ok(token) => Some(Some(token.access_token.clone())),
-            Err(CredentialError::Expired(_)) => Some(None),
-            Err(_) => None,
+        let credential = if state.auth == AuthState::SignedIn {
+            match state.credentials.token_for(purpose, self.time_for(&state)) {
+                Ok(token) => Some(Some(token.access_token.clone())),
+                Err(CredentialError::Expired(_)) => Some(None),
+                Err(_) => None,
+            }
+        } else {
+            None
         };
         let route = self.route(&state, process, manual).ok().map(|route| route.model_route().base_url);
         let platform = credential.zip(route).map(|(credential, base_url)| PlatformModels { base_url, credential });

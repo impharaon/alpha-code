@@ -14,7 +14,7 @@ impl HostCore {
         let Some((epoch, held)) = service.renewal_due() else { return };
         let renew = move || -> Settle<AccountScope> {
             // What came of it is in the account domain, and so is when to try again.
-            service.renew(gateway.as_ref(), epoch, held).ok();
+            service.renew_if_due(gateway.as_ref(), epoch, held).ok();
             Box::new(move |own, _, effects| {
                 own.renewing_epoch.take_if(|active| *active == epoch);
                 effects.look_again(AccountEffect::CredentialsUsed(Some(held)));

@@ -15,6 +15,10 @@ use crate::AuthState;
 /// Retry pauses (in seconds) after an ended-epoch disk wipe fails.
 pub const WIPE_AGAIN_AFTER_SECS: [u64; 6] = [10, 30, 120, 600, 3_600, 3_600];
 
+/// Monotonic identifier of one wallet page request across the lifetime of a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WalletAttemptId(u64);
+
 /// Why a requested wallet page is not currently shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalletIssue<R> {
@@ -37,7 +41,7 @@ pub enum WalletFollow<P> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalletFlow<P, R> {
     owner: AccountId,
-    asked: u32,
+    attempt: WalletAttemptId,
     pub page: P,
     pub epoch: AccountEpoch,
     pub has_page: bool,
@@ -47,34 +51,35 @@ pub struct WalletFlow<P, R> {
 
 impl<P: Copy + Eq, R: Copy + Eq> WalletFlow<P, R> {
     pub fn new(owner: AccountId, epoch: AccountEpoch, page: P) -> Self {
-        Self { owner, asked: 0, page, epoch, has_page: false, needs_sign_in: false, trouble: None }
+        Self::with_attempt(owner, epoch, page, WalletAttemptId(0))
+    }
+
+    fn with_attempt(owner: AccountId, epoch: AccountEpoch, page: P, attempt: WalletAttemptId) -> Self {
+        Self { owner, attempt, page, epoch, has_page: false, needs_sign_in: false, trouble: None }
     }
 
     pub fn owner(&self) -> &AccountId {
         &self.owner
     }
 
-    pub const fn asked(&self) -> u32 {
-        self.asked
+    pub const fn attempt(&self) -> WalletAttemptId {
+        self.attempt
     }
 
     pub const fn has_slot_place(&self) -> bool {
         self.trouble.is_none() || self.has_page
     }
 
-    /// Starts loading `page` under `(owner, epoch)` inside an already-open wallet flow.
-    /// Returns the correlation number `asked` for this request.
-    pub fn begin_next(&mut self, owner: AccountId, epoch: AccountEpoch, page: P) -> u32 {
+    fn advance(&mut self, owner: AccountId, epoch: AccountEpoch, page: P, attempt: WalletAttemptId) {
         if self.owner != owner {
-            *self = Self::new(owner, epoch, page);
-            return 0;
+            *self = Self::with_attempt(owner, epoch, page, attempt);
+            return;
         }
-        self.asked = self.asked.saturating_add(1);
+        self.attempt = attempt;
         self.page = page;
         self.epoch = epoch;
         self.trouble = None;
         self.needs_sign_in = false;
-        self.asked
     }
 
     /// Records a failure directly reported against the open wallet window. Returns whether the view changed.
@@ -87,9 +92,9 @@ impl<P: Copy + Eq, R: Copy + Eq> WalletFlow<P, R> {
         changed
     }
 
-    /// Records a failure for request `asked`; stale requests are ignored. Returns whether the view changed.
-    pub fn refuse(&mut self, asked: u32, issue: WalletIssue<R>) -> bool {
-        if self.asked != asked {
+    /// Records a failure for `attempt`; stale attempts are ignored. Returns whether the view changed.
+    pub fn refuse(&mut self, attempt: WalletAttemptId, issue: WalletIssue<R>) -> bool {
+        if self.attempt != attempt {
             return false;
         }
         self.tell(issue)
@@ -129,6 +134,97 @@ impl<P: Copy + Eq, R: Copy + Eq> WalletFlow<P, R> {
             AuthState::SignedIn if self.needs_sign_in => WalletFollow::Reopen(self.page),
             _ => WalletFollow::Close,
         }
+    }
+}
+
+/// Open wallet entry pairing window `W`, domain `WalletFlow`, and window shell metadata `M`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletEntry<W, P, R, M> {
+    pub window: W,
+    pub flow: WalletFlow<P, R>,
+    pub meta: M,
+}
+
+/// Host-lifetime wallet controller keeping a monotonic `WalletAttemptId` across close/reopen cycles
+/// so late failures or lost-job receipts from a closed window `W1` never pollute a new window `W2`.
+#[derive(Clone, Debug)]
+pub struct WalletDesk<W, P, R, M> {
+    next_attempt: u64,
+    open: Option<WalletEntry<W, P, R, M>>,
+}
+
+impl<W, P, R, M> Default for WalletDesk<W, P, R, M> {
+    fn default() -> Self {
+        Self { next_attempt: 0, open: None }
+    }
+}
+
+impl<W: Copy + Eq, P: Copy + Eq, R: Copy + Eq, M> WalletDesk<W, P, R, M> {
+    pub fn window(&self) -> Option<W> {
+        self.open.as_ref().map(|entry| entry.window)
+    }
+
+    pub fn is_window(&self, window: W) -> bool {
+        self.window() == Some(window)
+    }
+
+    pub fn open_entry(&self) -> Option<&WalletEntry<W, P, R, M>> {
+        self.open.as_ref()
+    }
+
+    pub fn in_window_mut(&mut self, window: W) -> Option<&mut WalletEntry<W, P, R, M>> {
+        self.open.as_mut().filter(|entry| entry.window == window)
+    }
+
+    pub fn take_open(&mut self) -> Option<WalletEntry<W, P, R, M>> {
+        self.open.take()
+    }
+
+    pub fn put_open(&mut self, entry: WalletEntry<W, P, R, M>) {
+        self.open = Some(entry);
+    }
+
+    /// Begins a wallet page request, reusing the open window when present or minting a new one,
+    /// and assigning a fresh monotonic [`WalletAttemptId`].
+    pub fn begin_open(
+        &mut self,
+        owner: AccountId,
+        epoch: AccountEpoch,
+        page: P,
+        meta: M,
+        mint_window: impl FnOnce() -> W,
+    ) -> (W, WalletAttemptId) {
+        self.next_attempt = self.next_attempt.saturating_add(1);
+        let attempt = WalletAttemptId(self.next_attempt);
+        match self.open.as_mut() {
+            Some(entry) => {
+                entry.flow.advance(owner, epoch, page, attempt);
+                entry.meta = meta;
+                (entry.window, attempt)
+            }
+            None => {
+                let window = mint_window();
+                let flow = WalletFlow::with_attempt(owner, epoch, page, attempt);
+                self.open = Some(WalletEntry { window, flow, meta });
+                (window, attempt)
+            }
+        }
+    }
+
+    /// Records a failure only if both `window` and `attempt` still match the active request.
+    pub fn refuse(
+        &mut self,
+        window: W,
+        attempt: WalletAttemptId,
+        issue: WalletIssue<R>,
+        on_changed: impl FnOnce(&mut M),
+    ) -> bool {
+        let Some(entry) = self.in_window_mut(window) else { return false };
+        let changed = entry.flow.refuse(attempt, issue);
+        if changed {
+            on_changed(&mut entry.meta);
+        }
+        changed
     }
 }
 
@@ -239,21 +335,33 @@ mod tests {
             "switching to another account must close the previous account's waiting wallet window"
         );
 
-        // 2. Ada's wallet enters ReauthRequired, then Ada herself re-authenticates: her requested page resumes.
-        let mut same = WalletFlow::<Page, &'static str>::new(ada.clone(), AccountEpoch::new(1), Page::Plans);
+        // 2. Ada's wallet enters ReauthRequired, then Ada herself re-authenticates: her requested page resumes,
+        // and closing W1 while an attempt is in flight never lets W1's failure pollute a newly opened W2.
+        let mut desk = WalletDesk::<u32, Page, &'static str, bool>::default();
+        let (w1, a1) = desk.begin_open(ada.clone(), AccountEpoch::new(1), Page::Plans, false, || 10);
+        assert_eq!(w1, 10);
+        let mut entry = desk.take_open().unwrap();
         assert_eq!(
-            same.follow_account(AccountEpoch::new(2), Some(&ada), AuthState::ReauthRequired),
+            entry.flow.follow_account(AccountEpoch::new(2), Some(&ada), AuthState::ReauthRequired),
             WalletFollow::StayForReauth
         );
         assert_eq!(
-            same.follow_account(AccountEpoch::new(3), Some(&ada), AuthState::SignedIn),
+            entry.flow.follow_account(AccountEpoch::new(3), Some(&ada), AuthState::SignedIn),
             WalletFollow::Reopen(Page::Plans)
         );
-        let next_asked = same.begin_next(ada.clone(), AccountEpoch::new(3), Page::Plans);
-        assert_eq!(next_asked, 1);
-        assert!(!same.refuse(0, WalletIssue::Failed("stale")), "older asked correlation is ignored");
-        assert!(same.refuse(1, WalletIssue::Failed("unreachable")));
-        assert_eq!(same.trouble, Some(WalletIssue::Failed("unreachable")));
+        desk.put_open(entry);
+        let (_, a2) = desk.begin_open(ada.clone(), AccountEpoch::new(3), Page::Plans, false, || 99);
+        assert!(!desk.refuse(w1, a1, WalletIssue::Failed("stale"), |m| *m = true));
+
+        // Close W1 while a2 is in flight, open new window W2 (TopUp): W1's late error (even if window ID collided or differed) is rejected!
+        let _ = desk.take_open();
+        let (w2, a3) = desk.begin_open(ada, AccountEpoch::new(3), Page::TopUp, false, || 20);
+        assert_ne!(a2, a3);
+        assert!(!desk.refuse(w1, a2, WalletIssue::Failed("w1-error"), |m| *m = true));
+        assert!(!desk.refuse(w2, a2, WalletIssue::Failed("stale-attempt"), |m| *m = true));
+        assert_eq!(desk.open_entry().unwrap().flow.trouble, None);
+        assert!(desk.refuse(w2, a3, WalletIssue::Failed("unreachable"), |m| *m = true));
+        assert_eq!(desk.open_entry().unwrap().flow.trouble, Some(WalletIssue::Failed("unreachable")));
     }
 
     #[test]

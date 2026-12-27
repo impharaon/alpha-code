@@ -65,7 +65,7 @@ pub(super) struct AccountScope {
     wipe: EpochWipePlan,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     /// The window of the website's pages about the account, while it is open.
-    wallet: Option<wallet::WalletWindow>,
+    wallet: wallet::AccountWalletDesk,
     egress: Option<Arc<EngineEgress>>,
 }
 
@@ -131,7 +131,7 @@ impl AccountScope {
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipePlan::default(),
             wallet_page: parts.wallet_page,
-            wallet: None,
+            wallet: wallet::AccountWalletDesk::default(),
             egress: parts.egress,
         }
     }
@@ -218,7 +218,7 @@ impl AccountScope {
                     secrets.fill(&mut nonce_bytes).map_err(|_| HostError::RandomSource)?;
                     SignInChange::Start { edition, verifier_bytes, nonce_bytes, lifetime_ms: PKCE_LIFETIME_MS }
                 }
-                AccountChange::Cancel => SignInChange::Cancel,
+                AccountChange::Cancel(attempt) => SignInChange::ClearCancelled(attempt),
                 AccountChange::SignOut(shown) => SignInChange::SignOut(shown),
                 AccountChange::Callback(callback) => SignInChange::Callback(callback),
             };
@@ -276,7 +276,7 @@ impl AccountScope {
 /// A change of the sign-in.
 enum AccountChange {
     Start(Edition),
-    Cancel,
+    Cancel(u64),
     /// Signs out the account of this epoch; another one is left alone.
     SignOut(AccountEpoch),
     Callback(PkceCallback),
@@ -664,7 +664,12 @@ impl DesktopHost {
             let account = core.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
             let epoch = account.service.current_epoch();
             match action {
-                AccountAction::CancelSignIn => AccountChange::Cancel,
+                AccountAction::CancelSignIn => {
+                    // Revoke the active sign-in attempt at once on this thread so an in-flight exchange on the lane cannot commit.
+                    let revoked = account.service.revoke_pending_sign_in();
+                    core.kernel.redraw();
+                    AccountChange::Cancel(revoked)
+                }
                 AccountAction::SignIn(edition) => AccountChange::Start(account_binding::edition_of(edition)),
                 // A press of a window drawn for an earlier account is dropped.
                 AccountAction::SignOut { epoch: shown }
@@ -835,6 +840,8 @@ mod tests {
     struct Website {
         nonce: Mutex<String>,
         next: Mutex<String>,
+        exchanges: Mutex<usize>,
+        exchange_held: Mutex<Option<mpsc::Receiver<()>>>,
         /// The refresh credentials a wallet session was asked for with.
         wallets: Mutex<Vec<String>>,
         refuses: Mutex<Option<GatewayError>>,
@@ -849,6 +856,10 @@ mod tests {
         }
 
         fn exchange(&self, _: &PkceExchange) -> Result<SignInGrant, GatewayError> {
+            *self.exchanges.lock().unwrap() += 1;
+            if let Some(held) = self.exchange_held.lock().unwrap().take() {
+                held.recv().unwrap();
+            }
             let name = self.next.lock().unwrap().clone();
             let issued_at = UtcTimestamp::from_epoch_millis(0);
             let expires_at = UtcTimestamp::from_epoch_millis(i64::MAX / 2);
@@ -1286,5 +1297,87 @@ mod tests {
                 "restarted process must recover pre-recorded orphan and delete it once (signed_out_first={signs_out_first})"
             );
         }
+    }
+
+    #[test]
+    fn cancelling_in_desktop_host_while_callback_exchange_is_in_flight_prevents_sign_in() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        let win2 = desktop.host.open_window(Surface::Account).window();
+        "ada".clone_into(&mut desktop.website.next.lock().unwrap());
+        desktop.act(AccountAction::SignIn(AccountEditionChoice::default()));
+        let nonce = desktop.website.nonce.lock().unwrap().clone();
+
+        let (release, held) = mpsc::channel();
+        *desktop.website.exchange_held.lock().unwrap() = Some(held);
+        desktop.host.ingest_deep_link(&format!("codepuppy://auth/callback?state={nonce}&code=granted")).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while *desktop.website.exchanges.lock().unwrap() == 0 {
+            assert!(Instant::now() < deadline);
+            desktop.host.poll_background();
+            std::thread::yield_now();
+        }
+
+        // Another window cancels while the token exchange is blocked on the Account lane.
+        desktop.host.account_action(win2, AccountAction::CancelSignIn).unwrap();
+        release.send(()).unwrap();
+        desktop.settle();
+        let snap = desktop.host.account_snapshot().unwrap();
+        assert_eq!((snap.auth_state, snap.account), (AuthState::SignedOut, None));
+    }
+
+    #[test]
+    fn a_closed_wallet_windows_late_failure_never_pollutes_a_newly_opened_wallet_window() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        desktop.sign_in("a");
+        let epoch = desktop.epoch();
+
+        // W1 opens TopUp; its session exchange is held and configured to fail.
+        let (release_w1, held_w1) = mpsc::channel();
+        *desktop.website.held.lock().unwrap() = Some(held_w1);
+        *desktop.website.refuses.lock().unwrap() = Some(GatewayError::Unreachable);
+        desktop.host.account_action(desktop.window, AccountAction::OpenWeb { page: WebPage::TopUp, epoch }).unwrap();
+        let w1 = desktop.host.wallet_window().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while desktop.website.wallets.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            desktop.host.poll_background();
+            std::thread::yield_now();
+        }
+
+        // User closes W1 and immediately opens W2 (Plans) whose session succeeds once W1 releases the Cloud lane.
+        desktop.host.close_wallet_window(w1);
+        let (release_w2, held_w2) = mpsc::channel();
+        desktop.host.account_action(desktop.window, AccountAction::OpenWeb { page: WebPage::Plans, epoch }).unwrap();
+        let w2 = desktop.host.wallet_window().unwrap();
+        assert_ne!(w1, w2);
+
+        // W1 finishes with Unreachable, then W2 runs with no refusal.
+        release_w1.send(()).unwrap();
+        while desktop.website.wallets.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline);
+            if *desktop.website.refuses.lock().unwrap() == Some(GatewayError::Unreachable)
+                && desktop.website.wallets.lock().unwrap().len() == 1
+            {
+                // Hold W2 briefly until we clear `refuses` right after W1's return!
+                let mut h = desktop.website.held.lock().unwrap();
+                if h.is_none() {
+                    *h = Some(held_w2);
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+        // Pump W1's failed receipt onto the host BEFORE W2 finishes: W2 must stay clean (no account.unreachable)!
+        *desktop.website.refuses.lock().unwrap() = None;
+        release_w2.send(()).ok();
+        desktop.settle();
+        let w2_page = desktop.wallet_says().unwrap();
+        assert_eq!(
+            w2_page.contains("account.unreachable"),
+            false,
+            "W1's failure receipt must never pollute W2: {w2_page}"
+        );
     }
 }

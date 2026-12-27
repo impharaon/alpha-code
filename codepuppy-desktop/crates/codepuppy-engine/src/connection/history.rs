@@ -155,25 +155,6 @@ pub(super) fn read_messages_of(
     message_page(connection, request.query("type", kind).query("limit", limit), cursor)
 }
 
-/// What `look` finds first in the messages of the type `kind` that `session` has, newest first.
-pub(super) fn find_message<T>(
-    connection: &EngineConnectionHandle,
-    session: &SessionId,
-    kind: &str,
-    mut look: impl FnMut(&Value) -> Option<T>,
-) -> Result<Option<T>, EngineReadError> {
-    let mut cursor = None;
-    for _ in 0..MAX_PAGES {
-        let (page, next) = read_messages_of(connection, session, kind, FEW, cursor.as_deref())?;
-        let found = page.iter().find_map(&mut look);
-        if found.is_some() || next.is_none() {
-            return Ok(found);
-        }
-        cursor = next;
-    }
-    Err(EngineReadError::Malformed)
-}
-
 /// The page of `request` for messages, newest first, that begins at `cursor`.
 fn message_page(
     connection: &EngineConnectionHandle,
@@ -335,7 +316,10 @@ fn running_jobs(session: &SessionId) -> EngineRequest {
         .query("descendants", "true")
 }
 
-fn read_all_messages(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Vec<Value>, EngineReadError> {
+pub(super) fn read_all_messages(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<Value>, EngineReadError> {
     let mut messages = Vec::new();
     let mut cursor = None;
     for _ in 0..MAX_PAGES {

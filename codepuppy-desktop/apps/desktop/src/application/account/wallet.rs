@@ -235,7 +235,7 @@ impl DesktopHost {
         if core.account.wallet_in(window).is_some() {
             core.account.close_wallet_page();
             let _ = core.account.wallet.take_open();
-            core.account.reads.note_wallet_activity();
+            core.account.reads.note_wallet_closed();
             core.look_at_account();
         }
     }

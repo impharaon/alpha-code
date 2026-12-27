@@ -414,14 +414,21 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
     until(&mut rt, "the new balance", |rt| says(rt, "¥900.00"));
     press(&mut rt, ACCOUNT_KEY);
 
-    // Where one pays: the next look is a new question, however soon it is.
+    // Where one pays: a pre-return read while the wallet is open reads the old balance, yet returning to the
+    // main window after external payment still triggers a fresh read within 30s, and a second focus stays quiet.
     go(&mut rt, Surface::Account);
     let before = asked();
     press(&mut rt, "account/top-up");
-    back(&mut rt);
+    until(&mut rt, "the wallet session", |rt| host_of(rt).pending_background_jobs() == 0);
+    press(&mut rt, ACCOUNT_KEY);
     has_asked(&mut rt, before + 1);
+    press(&mut rt, ACCOUNT_KEY);
+    world.platform.state().wallets.insert("acct_a".into(), 120_000);
     back(&mut rt);
-    has_asked(&mut rt, before + 1);
+    has_asked(&mut rt, before + 2);
+    until(&mut rt, "the paid balance", |rt| says(rt, "¥1,200.00"));
+    back(&mut rt);
+    has_asked(&mut rt, before + 2);
 
     // A turn costs something.
     go(&mut rt, Surface::Conversation);

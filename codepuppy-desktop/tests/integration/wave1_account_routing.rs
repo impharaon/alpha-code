@@ -1320,29 +1320,33 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
 
     // Switching from an already-persisted account A to account B while the key store is locked keeps B in memory
     // for this run and ends A on disk so unlocking and restarting never brings A back.
-    struct Lockable(AtomicBool);
-    impl CredentialSealer for Lockable {
+    let switch_root = TempRoot::new("w1-unsealed-switch", BuildChannel::Dev);
+    let locked_flag = Arc::new(AtomicBool::new(true));
+    struct SharedLockable(Arc<AtomicBool>);
+    impl CredentialSealer for SharedLockable {
         fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
             if !self.0.load(Ordering::SeqCst) {
                 return Err(SealError::Unavailable);
             }
-            Ok(plaintext.iter().map(|b| !b).collect())
+            ReversibleSealer.seal(plaintext)
         }
         fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
             if !self.0.load(Ordering::SeqCst) {
                 return Err(SealError::Unavailable);
             }
-            Ok(sealed.iter().map(|b| !b).collect())
+            ReversibleSealer.open(sealed)
         }
     }
-    let switch_root = TempRoot::new("w1-unsealed-switch", BuildChannel::Dev);
-    let sealer = Arc::new(Lockable(AtomicBool::new(true)));
+    let shared: Arc<dyn CredentialSealer> = Arc::new(SharedLockable(Arc::clone(&locked_flag)));
     let switch_comp =
-        compose_with_sealer(&switch_root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer.clone()).unwrap();
+        compose_with_sealer(&switch_root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, Arc::clone(&shared))
+            .unwrap()
+            .with_package_sealer(shared);
+    write_engine_models(&switch_comp, &[(PLATFORM, "fable")]);
     let switch_web = Arc::new(Website::default());
     let mut rt = signed_in(&switch_comp, &switch_web, false);
     assert!(switch_comp.layout.path(LayoutKey::Auth).exists());
-    sealer.0.store(false, Ordering::SeqCst);
+    locked_flag.store(false, Ordering::SeqCst);
     switch_web.browser.will_grant(grant("b", Edition::Cn, None));
     let epoch = host_of(&rt).account_snapshot().unwrap().epoch;
     host_of(&rt).account_action(rt.state.window(), feature_account::FeatureAction::Reauthenticate { epoch }).unwrap();
@@ -1356,7 +1360,7 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
         Some(String::from("acct_b"))
     );
     drop(rt);
-    sealer.0.store(true, Ordering::SeqCst);
+    locked_flag.store(true, Ordering::SeqCst);
     let restarted = connected(&switch_comp, &switch_web, StartOrder::BeforeFirstFrame, false);
     let snap = restarted.account_snapshot().unwrap();
     assert_eq!((snap.auth_state, snap.account), (AuthState::SignedOut, None));

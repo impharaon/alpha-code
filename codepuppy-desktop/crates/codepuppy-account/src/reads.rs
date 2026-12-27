@@ -92,6 +92,17 @@ impl<T, C> Reading<T, C> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopUpMark {
+    Clear,
+    /// Wallet opened or loaded a page; user has not yet returned to a main window and read the balance.
+    Open,
+    /// User returned to a main window (or closed the wallet), waiting for a post-return balance read to succeed.
+    ReadingAfterReturn {
+        started_after_return: bool,
+    },
+}
+
 /// What the account service said to the account of one epoch.
 #[derive(Clone, Debug)]
 pub struct AccountReads<L, C> {
@@ -100,8 +111,8 @@ pub struct AccountReads<L, C> {
     pub ledger: Reading<L, C>,
     /// When the overview was asked for that is there.
     asked_at: Option<MonotonicInstant>,
-    /// A wallet page was opened, loaded or closed since the last dispatched look.
-    may_have_paid: bool,
+    /// Top-up refresh state across wallet open/load and returning to the main window.
+    top_up: TopUpMark,
     /// Number of credit-status reads currently in flight for this epoch.
     status_in_flight: usize,
 }
@@ -118,7 +129,7 @@ impl<L, C> AccountReads<L, C> {
         overview: Reading::EMPTY,
         ledger: Reading::EMPTY,
         asked_at: None,
-        may_have_paid: false,
+        top_up: TopUpMark::Clear,
         status_in_flight: 0,
     };
 
@@ -141,26 +152,38 @@ impl<L, C> AccountReads<L, C> {
         if shown_epoch == Some(self.epoch) { self } else { &Self::EMPTY }
     }
 
-    /// Notes that a payment surface opened, navigated, or closed: the next look must re-read.
+    /// Notes that a payment surface opened or loaded a page: preserved across pre-return reads until the user
+    /// comes back to the main window and a balance read succeeds.
     pub fn note_wallet_activity(&mut self) {
-        self.may_have_paid = true;
+        self.top_up = TopUpMark::Open;
+    }
+
+    /// Notes that the wallet window closed and an immediate post-close balance read is starting.
+    pub fn note_wallet_closed(&mut self) {
+        self.top_up = TopUpMark::ReadingAfterReturn { started_after_return: false };
     }
 
     /// Whether focusing an application window at `now` should refresh status and overview.
     pub fn take_focus_refresh(&mut self, now: MonotonicInstant) -> bool {
         let is_fresh = |asked: MonotonicInstant| now.saturating_elapsed_since(asked) <= FRESH_FOR_NS;
-        std::mem::take(&mut self.may_have_paid) || !self.asked_at.is_some_and(is_fresh)
+        if self.top_up != TopUpMark::Clear {
+            self.top_up = TopUpMark::ReadingAfterReturn { started_after_return: false };
+            return true;
+        }
+        !self.asked_at.is_some_and(is_fresh)
     }
 
     pub fn begin_status(&mut self, epoch: AccountEpoch) {
         self.reset_to(epoch);
-        self.may_have_paid = false;
         self.status_in_flight = self.status_in_flight.saturating_add(1);
     }
 
-    /// Status could not be dispatched (e.g. cloud lane busy/offline): invalidate freshness so focus retries.
+    /// Status could not be dispatched (e.g. cloud lane busy/offline): invalidate freshness and keep top-up armed.
     pub fn note_status_unasked(&mut self) {
         self.asked_at = None;
+        if matches!(self.top_up, TopUpMark::ReadingAfterReturn { .. }) {
+            self.top_up = TopUpMark::Open;
+        }
     }
 
     pub fn end_status(&mut self, epoch: AccountEpoch, succeeded: bool) {
@@ -170,6 +193,9 @@ impl<L, C> AccountReads<L, C> {
         self.status_in_flight = self.status_in_flight.saturating_sub(1);
         if !succeeded {
             self.asked_at = None;
+            if matches!(self.top_up, TopUpMark::ReadingAfterReturn { .. }) {
+                self.top_up = TopUpMark::Open;
+            }
         }
     }
 
@@ -182,6 +208,9 @@ impl<L, C> AccountReads<L, C> {
         let first = self.overview.begin();
         if first {
             self.asked_at = Some(now);
+            if let TopUpMark::ReadingAfterReturn { started_after_return } = &mut self.top_up {
+                *started_after_return = true;
+            }
         }
         first
     }
@@ -203,13 +232,21 @@ impl<L, C> AccountReads<L, C> {
         let is_said = answer.is_ok();
         if !is_said {
             self.asked_at = None;
+            if matches!(self.top_up, TopUpMark::ReadingAfterReturn { .. }) {
+                self.top_up = TopUpMark::Open;
+            }
         }
         if self.overview.end(answer) {
             OverviewFollowUp::ReadOverviewAgain
-        } else if is_said && !self.ledger.is_due && page_visible {
-            OverviewFollowUp::ReadLedger
         } else {
-            OverviewFollowUp::None
+            if is_said && self.top_up == (TopUpMark::ReadingAfterReturn { started_after_return: true }) {
+                self.top_up = TopUpMark::Clear;
+            }
+            if is_said && !self.ledger.is_due && page_visible {
+                OverviewFollowUp::ReadLedger
+            } else {
+                OverviewFollowUp::None
+            }
         }
     }
 
@@ -253,32 +290,45 @@ mod tests {
         assert_eq!(reads.settle_overview(e1, Ok(overview_said(100)), false), OverviewFollowUp::None);
         assert!(!reads.take_focus_refresh(ns(5)), "fresh within 30s without wallet activity");
 
-        // Opening Top-Up arms one immediate focus refresh; once it succeeds without further wallet activity,
-        // a second focus within 30s stays quiet.
+        // Opening Top-Up arms a top-up mark; the wallet's initial page load reads old balance BEFORE the user
+        // returns to the main window — that pre-return read must NOT consume the top-up mark!
         reads.note_wallet_activity();
-        assert!(reads.take_focus_refresh(ns(7)));
+        reads.begin_status(e1);
+        assert!(reads.begin_overview(e1, ns(2)));
+        reads.end_status(e1, true);
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(100)), false), OverviewFollowUp::None);
+        assert_eq!(
+            reads.take_focus_refresh(ns(7)),
+            true,
+            "wallet initial-load read before returning to the main window must not consume the top-up mark"
+        );
         reads.begin_status(e1);
         assert!(reads.begin_overview(e1, ns(7)));
         reads.end_status(e1, true);
-        assert_eq!(reads.settle_overview(e1, Ok(overview_said(100)), false), OverviewFollowUp::None);
-        assert!(!reads.take_focus_refresh(ns(8)), "quiet after the post-open look settled");
+        assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
+        assert_eq!(
+            reads.take_focus_refresh(ns(8)),
+            false,
+            "quiet once balance was read after returning to main window"
+        );
 
-        // Wallet closes after payment at t = 10s, but status dispatch is rejected (cloud lane busy/offline):
-        // next focus within 30s must retry instead of trusting asked_at from overview alone.
-        reads.note_wallet_activity();
-        assert!(reads.begin_overview(e1, ns(10)));
+        // Without any wallet activity (top-up mark clear), a stale refresh where overview succeeds but status
+        // could not be dispatched must clear asked_at so the next focus retries status too.
+        assert!(reads.take_focus_refresh(ns(40)));
+        assert!(reads.begin_overview(e1, ns(40)));
         reads.note_status_unasked();
         assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-        assert!(
-            reads.take_focus_refresh(ns(12)),
-            "unasked status at wallet end must force a retry on next window focus within 30s"
+        assert_eq!(
+            reads.take_focus_refresh(ns(41)),
+            true,
+            "unasked status without top-up mark must invalidate asked_at so next focus retries"
         );
         reads.begin_status(e1);
-        assert!(reads.begin_overview(e1, ns(12)));
+        assert!(reads.begin_overview(e1, ns(41)));
         reads.end_status(e1, true);
         assert_eq!(reads.settle_overview(e1, Ok(overview_said(5_100)), false), OverviewFollowUp::None);
-        assert!(!reads.take_focus_refresh(ns(25)));
-        assert!(reads.take_focus_refresh(ns(43)), "stale after 30s");
+        assert!(!reads.take_focus_refresh(ns(50)));
+        assert!(reads.take_focus_refresh(ns(72)), "stale after 30s");
 
         // Overlapping status reads stay in-flight until the last one settles, and a failed status invalidates freshness.
         reads.begin_status(e1);

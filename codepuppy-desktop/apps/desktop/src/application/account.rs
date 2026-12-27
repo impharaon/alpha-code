@@ -230,13 +230,10 @@ impl AccountScope {
                     secrets.fill(&mut nonce_bytes).map_err(|_| HostError::RandomSource)?;
                     SignInChange::Start { edition, verifier_bytes, nonce_bytes, lifetime_ms: PKCE_LIFETIME_MS }
                 }
-                AccountChange::Cancel(attempt) => SignInChange::ClearCancelled(attempt),
-                AccountChange::SignOut(shown) => SignInChange::SignOut(shown),
-                AccountChange::Callback(callback) => SignInChange::Callback(callback),
+                AccountChange::Step(step) => step,
             };
             match service.change_sign_in(gateway.as_ref(), step) {
-                Ok(SignInOutcome::Started { .. }) => Ok(AccountDone::Started),
-                Ok(SignInOutcome::Cancelled) => Ok(AccountDone::Cancelled),
+                Ok(SignInOutcome::Started { .. } | SignInOutcome::Cancelled) => Ok(AccountDone::Pending),
                 Ok(SignInOutcome::SignedOut { left }) => Ok(AccountDone::SignedOut { left }),
                 Ok(SignInOutcome::SignedIn { persisted, .. }) => {
                     Ok(AccountDone::SignedIn { not_kept: persisted.err() })
@@ -285,29 +282,17 @@ impl AccountScope {
     }
 }
 
-/// A change of the sign-in.
 enum AccountChange {
     Start(Edition),
-    Cancel(u64),
-    /// Signs out the account of this epoch; another one is left alone.
-    SignOut(AccountEpoch),
-    Callback(PkceCallback),
+    Step(SignInChange),
 }
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored {
-        unreadable: Vec<LayoutKey>,
-    },
-    Started,
-    Cancelled,
-    /// What of the sign-in could not be removed is still stored.
-    SignedOut {
-        left: Option<SignInLeft>,
-    },
-    SignedIn {
-        not_kept: Option<MutationFailure<StorageFailure>>,
-    },
+    Restored { unreadable: Vec<LayoutKey> },
+    Pending,
+    SignedOut { left: Option<SignInLeft> },
+    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
 }
 
 impl HostCore {
@@ -393,7 +378,7 @@ impl HostCore {
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
         let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
-            Ok(AccountDone::Started | AccountDone::Cancelled) => return Ok(None),
+            Ok(AccountDone::Pending) => return Ok(None),
             Ok(AccountDone::Restored { unreadable }) => {
                 account.unreadable = unreadable;
                 // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
@@ -675,10 +660,9 @@ impl DesktopHost {
             let epoch = account.service.current_epoch();
             match action {
                 AccountAction::CancelSignIn => {
-                    // Revoke the active sign-in attempt at once on this thread so an in-flight exchange on the lane cannot commit.
                     let revoked = account.service.revoke_pending_sign_in();
                     core.kernel.redraw();
-                    AccountChange::Cancel(revoked)
+                    AccountChange::Step(SignInChange::ClearCancelled(revoked))
                 }
                 AccountAction::SignIn(edition) => AccountChange::Start(account_binding::edition_of(edition)),
                 // A press of a window drawn for an earlier account is dropped.
@@ -700,7 +684,7 @@ impl DesktopHost {
                     return Ok(());
                 }
                 AccountAction::OpenWeb { page, .. } => return core.open_web(window, page),
-                AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
+                AccountAction::SignOut { epoch: shown } => AccountChange::Step(SignInChange::SignOut(shown)),
                 AccountAction::Reauthenticate { .. } => AccountChange::Start(account.service.chosen_edition()),
             }
         };
@@ -731,7 +715,7 @@ impl DesktopHost {
         let DeepLinkRoute::AuthCallback { state, code } = route else {
             return Err(HostError::DeepLink(DeepLinkError::UnknownRoute));
         };
-        let callback = AccountChange::Callback(PkceCallback { state_nonce: state, code });
+        let callback = AccountChange::Step(SignInChange::Callback(PkceCallback { state_nonce: state, code }));
         Ok(self.change_account(None, callback)?.unwrap_or(LinkOutcome::SigningIn))
     }
 }
@@ -1436,5 +1420,92 @@ mod tests {
         }
         let wallet_node = format!("{:?}", desktop.host.wallet_page(wallet_win).unwrap());
         assert_eq!(wallet_node.contains("account.unreachable"), false, "wallet must not show A's trouble under B");
+    }
+
+    #[test]
+    fn initial_wallet_load_read_does_not_consume_top_up_focus_refresh_on_return_to_main_window() {
+        use codepuppy_platform::web_surface::{SurfaceBounds, ViewContainer};
+        use codepuppy_ui::NativeSlots;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LoadedOnceWalletPage(AtomicBool);
+        impl WalletPagePort for LoadedOnceWalletPage {
+            fn await_wallet_page(&self, _: WindowId) {}
+            fn is_awaited_in(&self, _: WindowId) -> bool {
+                true
+            }
+            fn open_wallet_page(&self, _: WindowId) -> Result<(), GatewayError> {
+                Ok(())
+            }
+            fn draw_in(&self, _: WindowId, _: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
+                self.0.swap(false, Ordering::SeqCst)
+            }
+            fn close_wallet_page(&self, _: WindowId) {}
+        }
+
+        struct SummaryCloud(AtomicUsize);
+        impl CloudTransportPort for SummaryCloud {
+            fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+                let body = match request.route() {
+                    CloudRoute::AccountOverview => {
+                        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "balanceFen": n * 10_000,
+                            "walletUsedFen": 0,
+                            "plan": { "id": "none", "status": "none" },
+                            "usage": { "todayTokens": 0, "weekTokens": 0, "tasksThisMonth": 0 },
+                            "usageSeries": [],
+                        })
+                    }
+                    CloudRoute::AccountStatus => serde_json::json!({
+                        "schema_version": 1,
+                        "account": {
+                            "suspended": false,
+                            "plan": { "status": "none", "tier": "free" },
+                            "wallet": { "balance_fen": 10_000, "available_fen": 10_000 },
+                            "admission": { "ok": true },
+                        },
+                    }),
+                    CloudRoute::Schedules => serde_json::json!({ "schedules": [] }),
+                    CloudRoute::FiredJobs => serde_json::json!({ "jobs": [] }),
+                    _ => return Err(MutationFailure::definite(CloudFailure::NotFound)),
+                };
+                Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+            }
+            fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+                Some(Redacted::new(format!("{route:?} of {}", epoch.get())))
+            }
+            fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
+                ReconcileFinding::NotReceived
+            }
+        }
+
+        let root = Root::new();
+        let cloud = Arc::new(SummaryCloud(AtomicUsize::new(0)));
+        let desktop = Desktop::with(&root, Some(cloud.clone()));
+        desktop.host.core.borrow_mut().account.wallet_page =
+            Some(Arc::new(LoadedOnceWalletPage(AtomicBool::new(true))));
+        desktop.sign_in("a");
+        let after_sign_in = cloud.0.load(Ordering::SeqCst);
+        assert!(after_sign_in >= 1);
+
+        // Open Top-Up and let `draw_wallet` report `is_loaded = true`, triggering the pre-payment initial-load read.
+        desktop.open_wallet();
+        let wallet_win = desktop.host.wallet_window().unwrap();
+        desktop.host.draw_wallet(wallet_win, &NativeSlots::default());
+        desktop.settle();
+        let after_wallet_load = cloud.0.load(Ordering::SeqCst);
+        assert_eq!(after_wallet_load, after_sign_in + 1, "initial wallet load triggered pre-payment read");
+
+        // External payment completes without closing wallet; user returns focus to main window within 30s.
+        desktop.host.window_focused(desktop.window);
+        desktop.settle();
+        assert_eq!(cloud.0.load(Ordering::SeqCst), after_wallet_load + 1, "focus return must re-read paid balance");
+
+        // Immediate second focus without new wallet load stays quiet.
+        desktop.host.window_focused(desktop.window);
+        desktop.settle();
+        assert_eq!(cloud.0.load(Ordering::SeqCst), after_wallet_load + 1);
     }
 }

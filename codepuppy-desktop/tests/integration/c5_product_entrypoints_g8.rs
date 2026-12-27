@@ -141,10 +141,13 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     let (answer, dispatched) = channel();
     host.cloud_submit(None, dispatch(), move |outcome| answer.send(outcome).unwrap());
     let answers = host.sidecar_answers();
+    let generation = world.engine.next_generation();
     let searched = thread::scope(|scope| {
         let answers = &answers;
         let searches = [r#"{"query":"q1"}"#, r#"{"query":"q2"}"#, r#"{"query":"q3"}"#].map(|query| {
-            scope.spawn(move || cloud_tool(answers, epoch_a, "ses_a", CloudCallTool::CloudWebSearch, query))
+            scope.spawn(move || {
+                cloud_tool_on(answers, generation, epoch_a, "ses_a", CloudCallTool::CloudWebSearch, query)
+            })
         });
         together.wait_entered(4);
         together.open();

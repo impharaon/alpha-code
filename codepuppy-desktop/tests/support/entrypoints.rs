@@ -1655,6 +1655,10 @@ impl Engine {
     pub fn start_count(&self) -> usize {
         self.state().starts.len()
     }
+
+    pub fn next_generation(&self) -> EngineGeneration {
+        EngineGeneration::new(self.start_count() as u64 + 1)
+    }
 }
 
 /// What a running engine says by itself.
@@ -2236,6 +2240,18 @@ pub fn cloud_tool(
     tool: CloudCallTool,
     input: &str,
 ) -> CloudCallReply {
+    cloud_tool_on(answers, EngineGeneration::new(1), epoch, session, tool, input)
+}
+
+/// A cloud tool the engine `generation` of the account `epoch` calls in `session`, answered by the host.
+pub fn cloud_tool_on(
+    answers: &SidecarAnswers,
+    generation: EngineGeneration,
+    epoch: AccountEpoch,
+    session: &str,
+    tool: CloudCallTool,
+    input: &str,
+) -> CloudCallReply {
     let id = || String::from("id");
     let call = CloudCallContext {
         directory: id(),
@@ -2245,7 +2261,7 @@ pub fn cloud_tool(
         message_id: id(),
     };
     let input = JsonDocument::from_json_text(input).unwrap();
-    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch: epoch, fence: None };
+    let engine = AskingEngine { generation, account_epoch: epoch, fence: None };
     match answers.answer(&engine, &SidecarInbound::CloudCall(CloudCallRequest { call, tool, input })) {
         Some(HostReply::CloudCall(reply)) => reply,
         other => panic!("{other:?}"),

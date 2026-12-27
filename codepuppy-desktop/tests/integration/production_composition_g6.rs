@@ -1880,8 +1880,8 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
     assert_eq!(processes_of(&entry), 0);
 }
 
-/// A cloud dispatch the engine of the current account asks the host for.
-fn dispatch_for(host: &DesktopHost) -> (AskingEngine, SidecarInbound) {
+/// A cloud dispatch an engine of the current account (after any already-started one) asks the host for.
+fn dispatch_for(host: &DesktopHost, outside: &Outside) -> (AskingEngine, SidecarInbound) {
     let id = || String::from("id");
     let call = CloudCallContext {
         directory: id(),
@@ -1892,7 +1892,8 @@ fn dispatch_for(host: &DesktopHost) -> (AskingEngine, SidecarInbound) {
     };
     let input = JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap();
     let account_epoch = host.account_snapshot().unwrap().epoch;
-    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
+    let generation = EngineGeneration::new(outside.engine.starts.lock().unwrap().len() as u64 + 1);
+    let engine = AskingEngine { generation, account_epoch, fence: None };
     (engine, SidecarInbound::CloudCall(CloudCallRequest { call, tool: CloudCallTool::CloudDispatch, input }))
 }
 
@@ -1915,7 +1916,7 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
         let ask = |answers: SidecarAnswers, (engine, asked)| scope.spawn(move || answers.answer(&engine, &asked));
         let cloud = outside.http.hold();
         outside.http.answer(202, &json!({ "schema_version": 1, "job_id": "job_1", "status": "queued" }));
-        let late = ask(host.sidecar_answers(), dispatch_for(&host));
+        let late = ask(host.sidecar_answers(), dispatch_for(&host, &outside));
         cloud.wait_entered(1);
         assert!(recorded(), "a dispatch is recorded before it leaves");
 
@@ -1936,7 +1937,7 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
             std::thread::sleep(Duration::from_millis(5));
         }
         // Whoever asks now is not served: its engine ends with the clear.
-        let (engine, asked) = dispatch_for(&host);
+        let (engine, asked) = dispatch_for(&host, &outside);
         assert!(host.sidecar_answers().answer(&engine, &asked).is_none());
         assert_eq!(cloud.entered(), 1, "and nothing left for it");
 
@@ -1950,7 +1951,7 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
     assert_eq!(host.cloud_snapshot().map(|runs| runs.pending.len()), Some(0));
 
     // The host answers again, for the account that signs in next.
-    let (engine, asked) = dispatch_for(&host);
+    let (engine, asked) = dispatch_for(&host, &outside);
     assert!(matches!(host.sidecar_answers().answer(&engine, &asked), Some(HostReply::CloudCall(_))));
 }
 
@@ -2736,6 +2737,7 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
     let account = host.account_service().unwrap();
     let provider = |id: &str| ProviderId::new(id).unwrap();
     let key = |key: &str| Redacted::new(key.to_owned());
+    host.edit_custom_providers(CustomProviderEdit::Add(endpoint("relay", "https://relay.example.com/v1"))).unwrap();
     account.apply(AccountCommand::SetByokKey { provider: provider("deepseek"), api_key: key("sk-direct") }).unwrap();
     let service = ServiceAt { provider: provider("relay"), address: "https://relay.example.com/v1".to_owned() };
     account.apply(AccountCommand::SetServiceKey { service, api_key: key("sk-relay") }).unwrap();

@@ -19,13 +19,13 @@ use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, ChangeSide, CommentId, CommentedLine, PromptSubmissionSnapshot,
+    AmbiguousSendCause, ChangeSide, CommentId, CommentedLine, DefiniteSendError, PromptSubmissionSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
-use crate::on_its_way::{Repeated, Unclear, since, without};
+use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::{
     AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
@@ -195,17 +195,19 @@ impl From<PersistedClaim> for Claim {
 pub(crate) struct PersistedRepeated {
     pub(crate) message: MessageId,
     pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_cleared: bool,
 }
 
 impl From<&Repeated> for PersistedRepeated {
     fn from(r: &Repeated) -> Self {
-        Self { message: r.message.clone(), text: r.text.clone() }
+        Self { message: r.message.clone(), text: r.text.clone(), is_cleared: r.is_cleared }
     }
 }
 
 impl From<PersistedRepeated> for Repeated {
     fn from(r: PersistedRepeated) -> Self {
-        Self { message: r.message, text: r.text }
+        Self { message: r.message, text: r.text, is_cleared: r.is_cleared }
     }
 }
 
@@ -218,6 +220,9 @@ pub(crate) struct PersistedUnclear {
     comments: PersistedClaim,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     repeats: Vec<MessageId>,
+    /// The engine did not take it, which is known then: it is the message it was all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<DefiniteSendError>,
 }
 
 impl From<&Unclear> for PersistedUnclear {
@@ -228,6 +233,7 @@ impl From<&Unclear> for PersistedUnclear {
             draft: u.draft.clone(),
             comments: PersistedClaim::from(&u.comments),
             repeats: u.repeats.clone(),
+            refused: None,
         }
     }
 }
@@ -347,7 +353,7 @@ pub(crate) struct Written {
     /// The messages that came back into it, with their words at the beginning of its text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) back: Vec<PersistedRepeated>,
-    /// Those of them nobody knows the outcome of, as they went out.
+    /// Those of them that went out, as they did: nobody knows the outcome, or the engine refused them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unclear: Vec<PersistedUnclear>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,12 +381,12 @@ impl Written {
         self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
     }
 
-    /// Whether `now` tells the engine what this does. In which tier it goes out is no part of that, and a file whose
-    /// digest is known by now is no other one.
+    /// Whether `now` tells the engine what this does. In which tier it goes out is no part of that, on which model only the
+    /// press says ([`SessionService::sent_before`]), and a file whose digest is known by now is no other one.
     fn tells_the_same(&self, now: &Self) -> bool {
         let told = |of: &Self| {
-            let Draft { text, attachments, agent, model, variant, mentions, .. } = of.draft.clone();
-            (mention_parts(&text, &mentions), text, attachments, agent, model, variant, of.comments.clone())
+            let Draft { text, attachments, agent, mentions, .. } = of.draft.clone();
+            (mention_parts(&text, &mentions), text, attachments, agent, of.comments.clone())
         };
         let digest = |of: &Self, file: &AttachmentRef| of.draft.revisions.get(&file.url).copied();
         let mut files = now.draft.attachments.iter();
@@ -402,8 +408,10 @@ impl Written {
         let repeated: BTreeSet<MessageId> = gone.flat_map(|sent| sent.repeats.iter().cloned()).collect();
         let is_gone = |id: &MessageId| is_gone(id) || repeated.contains(id);
         let back: Vec<Repeated> = self.back.iter().cloned().map(Repeated::from).collect();
+        let there = there_in(&self.draft.text, &back);
         self.draft.text = without(&self.draft.text, &back, is_gone);
-        for sent in self.unclear.iter().filter(|sent| is_gone(&sent.submission.message_id)) {
+        let is_taken = |id: &MessageId| is_gone(id) && there.contains(id);
+        for sent in self.unclear.iter().filter(|sent| is_taken(&sent.submission.message_id)) {
             let (had, revisions) = (&sent.draft, &self.draft.revisions);
             self.draft.attachments.retain(|file| {
                 !had.attachments.contains(file)
@@ -832,7 +840,8 @@ impl Snapshot {
         let is_open = |(id, of): &(&MessageId, &CommandSent)| !self.is_admitted(id) && !self.is_gone(&of.chat);
         self.unsent.commands = commands.iter().filter(is_open).map(|(id, of)| (id.clone(), of.clone())).collect();
         self.commands = commands;
-        let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
+        let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear);
+        let unclear = unclear.filter(|sent| sent.refused.is_none()).map(|sent| &sent.submission);
         let unknown = self.unsent.outgoing.values().map(|rec| &rec.submission).chain(unclear);
         let chats: BTreeSet<_> = unknown.filter_map(|sent| sent.session_id.as_ref()).collect();
         let says_nothing = |last: &LastPress| goes_on.contains_key(&last.message);
@@ -928,11 +937,15 @@ impl Snapshot {
         }
     }
 
-    /// Those of the messages that came `back` nobody knows the outcome of.
+    /// Those of the messages that came `back` that went out before.
     fn unclear_of(&self, back: &[Repeated]) -> Vec<PersistedUnclear> {
         let sent = back.iter().filter_map(|repeated| self.submissions.get(&repeated.message));
-        let unclear = sent.filter(|sent| sent.is_unknown());
+        let unclear = sent.filter(|sent| !sent.is_on_its_way());
         let unclear = unclear.map(|sent| PersistedUnclear {
+            refused: match sent.state {
+                SubmissionState::Rejected { error } if !sent.is_unknown() => Some(error),
+                _ => None,
+            },
             pressed: sent.pressed,
             submission: sent.submission.clone(),
             draft: sent.confirmed.clone(),
@@ -980,15 +993,14 @@ impl SessionService {
     }
 
     /// The user changed the draft of `key`: it is what the disk is to have, with everything in it. Once nothing is
-    /// left of what was there, nothing is of the model either that a message brought along.
+    /// left of what was there, nothing is of the messages it was made of, nor of the model one brought along.
     pub(crate) fn keep_draft(&mut self, key: &DraftKey) {
         let had = self.typed.composers.get(key).is_some_and(|composer| composer.was.has_content());
         let Snapshot { drafts, comments, .. } = &mut self.snapshot;
-        if had
-            && let Some(draft) = drafts.get_mut(key)
-            && !has_content(draft, comments.get(key).map(Vec::as_slice).unwrap_or_default())
-        {
-            (draft.model, draft.variant) = (None, None);
+        let comments = comments.get(key).map(Vec::as_slice).unwrap_or_default();
+        if had && !drafts.get(key).map_or(!comments.is_empty(), |draft| has_content(draft, comments)) {
+            self.back.remove(key);
+            drafts.entry(key.clone()).and_modify(|draft| (draft.model, draft.variant) = (None, None));
             drafts.retain(|_, draft| *draft != Draft::default());
         }
         let back = self.back_in(key);
@@ -1213,8 +1225,8 @@ impl SessionService {
     ) -> DraftId {
         // Also when an engine that is gone said that it has it.
         self.snapshot.admitted.values_mut().for_each(|messages| messages.retain(|message| message != &sent.message_id));
-        let own = repeats.iter().try_fold(draft.text.as_str(), |rest, before| since(rest, &before.text));
-        let own = Repeated { message: sent.message_id.clone(), text: own.unwrap_or(&draft.text).to_owned() };
+        let own = repeats.iter().fold(draft.text.as_str(), |rest, before| before.since(rest).unwrap_or(rest));
+        let own = Repeated::new(sent.message_id.clone(), own.to_owned());
         let back: Vec<Repeated> = repeats.into_iter().chain([own]).collect();
         // A message does not say who pays. The composer does, unless another model was picked since.
         let model = (sent.model.clone(), &sent.variant);
@@ -1264,12 +1276,18 @@ impl SessionService {
             self.closed.insert(key.window);
         };
         let mut numbers = Vec::new();
-        let (mut unknown, mut not_begun) = (Vec::new(), Vec::new());
+        let (mut unknown, mut refused, mut not_begun) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
             kept.is_left |= kept.waits.is_some();
             numbers.extend(kept.written.comments.iter().map(|comment| comment.id.0));
-            unknown.extend(kept.written.unclear.iter().map(|sent| (kept.key.clone(), Unclear::from(sent.clone()))));
+            for sent in &kept.written.unclear {
+                let (key, before) = (kept.key.clone(), Unclear::from(sent.clone()));
+                match sent.refused {
+                    Some(error) => refused.push((key, before, error)),
+                    None => unknown.push((key, before)),
+                }
+            }
             self.snapshot.unsent.drafts.insert(id, kept);
         }
         for (id, persisted) in outgoing {
@@ -1310,6 +1328,9 @@ impl SessionService {
         }
         self.comments_written = numbers.into_iter().fold(self.comments_written, u64::max);
         unknown.into_iter().for_each(|(key, sent)| self.is_unknown_still(key, sent));
+        for (key, sent, error) in refused {
+            self.went_out(key, sent, SubmissionState::Rejected { error });
+        }
         for id in not_begun {
             if self.snapshot.outgoing[&id].place.is_here() {
                 self.finish_outgoing_return_to_draft(&id);
@@ -1322,26 +1343,37 @@ impl SessionService {
 
     /// Nobody knew in an earlier run what became of `sent`, which went out from the composer of `key`.
     pub(crate) fn is_unknown_still(&mut self, key: DraftKey, sent: Unclear) {
+        let (cause, id) = (AmbiguousSendCause::DurabilityUnconfirmed, sent.submission.message_id.clone());
+        if self.went_out(key.clone(), sent, SubmissionState::Unconfirmed { cause }) {
+            self.snapshot.latest.insert(key, id);
+        }
+    }
+
+    /// `sent` went out from the composer of `key` in an earlier run and ended as `state` says. Whether that is new.
+    fn went_out(&mut self, key: DraftKey, sent: Unclear, state: SubmissionState) -> bool {
         let id = sent.submission.message_id.clone();
         if self.snapshot.submissions.contains_key(&id) || self.snapshot.is_admitted(&id) {
-            return;
+            return false;
         }
         let rec = self.snapshot.outgoing.get(&id);
         // The words of those it repeats are in the draft it is in.
-        let repeated = |message: &MessageId| Repeated { message: message.clone(), text: String::new() };
+        let repeated = |message: &MessageId| Repeated::new(message.clone(), String::new());
         let (repeats, unclear) = rec.map_or_else(
             || (sent.repeats.iter().map(repeated).collect(), Vec::new()),
             |rec| (rec.repeats.clone(), rec.unclear.clone()),
         );
-        let (ends_edit, cause) = (rec.is_some_and(|rec| rec.ends_edit), AmbiguousSendCause::DurabilityUnconfirmed);
+        let ends_edit = rec.is_some_and(|rec| rec.ends_edit);
         let record = SubmissionRecord {
-            key: key.clone(),
+            key,
             seq: self.handed_over_at(&id, sent.pressed),
             pressed: sent.pressed,
             submission: sent.submission,
             confirmed: sent.draft,
-            state: SubmissionState::Unconfirmed { cause },
-            unconfirmed: Some(cause),
+            state,
+            unconfirmed: match state {
+                SubmissionState::Unconfirmed { cause } => Some(cause),
+                _ => None,
+            },
             sent_before: None,
             sent_before_seq: None,
             comments: sent.comments,
@@ -1350,8 +1382,7 @@ impl SessionService {
             ends_edit,
             is_stopped: false,
         };
-        self.snapshot.latest.insert(key, id.clone());
-        self.snapshot.submissions.insert(id, record);
+        self.snapshot.submissions.insert(id, record).is_none()
     }
 
     /// Every draft of a new chat of `before` goes on here by its identity: in its composer, or for the next new chat once

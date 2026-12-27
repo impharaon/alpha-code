@@ -1692,7 +1692,7 @@ fn what_came_back_is_the_same_message_until_it_is_changed() {
     fn in_tier(sessions: &mut SessionService, chat: &DraftKey, tier: PermissionTier) {
         sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
     }
-    let rows: [(&str, bool, Does); 8] = [
+    let rows: [(&str, bool, Does); 9] = [
         ("nothing", true, |_, _| {}),
         ("a tier, and the one before", true, |sessions, chat| {
             in_tier(sessions, chat, PermissionTier::ReadOnly);
@@ -1715,10 +1715,12 @@ fn what_came_back_is_the_same_message_until_it_is_changed() {
             picks(sessions, chat, None);
             picks(sessions, chat, Some("reviewer"));
         }),
-        ("another model, and the one before", false, |sessions, chat| {
+        // Which one it goes out on counts, and that is known at the press.
+        ("another model, and the one before", true, |sessions, chat| {
             runs_on(sessions, chat, "v5");
             runs_on(sessions, chat, "v4");
         }),
+        ("another model", false, |sessions, chat| runs_on(sessions, chat, "v5")),
         ("a line that is taken away again", false, |sessions, chat| {
             for text in ["甲\n\n乙", "甲"] {
                 sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();

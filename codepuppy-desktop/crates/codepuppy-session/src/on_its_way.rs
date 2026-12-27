@@ -13,6 +13,8 @@
 //! those: no late answer takes them away. A draft that goes out with words of a message nobody knows the outcome of
 //! is a new one, so the engine is asked for that message first and gets only what it does not have.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::TimestampedIdMint;
@@ -36,6 +38,19 @@ const BETWEEN: &str = "\n\n";
 pub(crate) struct Repeated {
     pub(crate) message: MessageId,
     pub(crate) text: String,
+    /// The user emptied the text it was in: the same words typed again are none of it.
+    pub(crate) is_cleared: bool,
+}
+
+impl Repeated {
+    pub(crate) const fn new(message: MessageId, text: String) -> Self {
+        Self { message, text, is_cleared: false }
+    }
+
+    /// What was written behind its words in `text`, if that begins with them as they were.
+    pub(crate) fn since<'a>(&self, text: &'a str) -> Option<&'a str> {
+        if self.is_cleared { None } else { since(text, &self.text) }
+    }
 }
 
 /// A message whose words another one repeats and of which nobody knows whether it arrived.
@@ -82,11 +97,18 @@ pub(crate) fn since<'a>(text: &'a str, before: &str) -> Option<&'a str> {
     }
 }
 
-/// `text`, which begins with what `repeats` says, without the words of the messages `gone` names.
+/// Those of `repeats` whose words `text` begins with as they were. Any other was changed since.
+pub(crate) fn there_in(mut text: &str, repeats: &[Repeated]) -> BTreeSet<MessageId> {
+    let is_there = |repeated: &&Repeated| repeated.since(text).map(|behind| text = behind).is_some();
+    repeats.iter().filter(is_there).map(|repeated| repeated.message.clone()).collect()
+}
+
+/// `text`, which begins with what `repeats` says, without the words of the messages `gone` names. What was changed of
+/// them is none of those.
 pub(crate) fn without(text: &str, repeats: &[Repeated], gone: impl Fn(&MessageId) -> bool) -> String {
     let (mut rest, mut left) = (text, String::new());
     for repeated in repeats {
-        let Some(behind) = since(rest, &repeated.text) else { break };
+        let Some(behind) = repeated.since(rest) else { continue };
         rest = behind;
         if !gone(&repeated.message) {
             left = joined(&left, &repeated.text);
@@ -103,15 +125,18 @@ impl PreparedPrompt {
         left.confirmed.text = without(&self.confirmed.text, &self.repeats, is_gone);
         left.repeats.retain(|repeated| !is_gone(&repeated.message));
         left.unclear.retain(|earlier| !is_gone(&earlier.submission.message_id));
+        // One that was changed since is another message, and that goes out whole.
+        let there = there_in(&self.confirmed.text, &self.repeats);
+        let arrived = || arrived.iter().filter(|earlier| there.contains(&earlier.submission.message_id));
         let went = |url: &str| {
-            arrived.iter().any(|earlier| {
+            arrived().any(|earlier| {
                 earlier.draft.attachments.iter().any(|file| file.url == url)
                     && crate::prompt::same_revision(earlier.draft.revisions.get(url), self.confirmed.revisions.get(url))
             })
         };
         left.confirmed.attachments.retain(|file| !went(&file.url));
         left.confirmed.prune_revisions();
-        for earlier in arrived {
+        for earlier in arrived() {
             left.comments = left.comments.without(&earlier.comments);
         }
         // Each file is followed by its transcript. The text mentions where it says so by now.
@@ -332,7 +357,11 @@ impl SessionService {
         let message = self.snapshot.drafts.get(key)?.made_of.as_ref()?;
         let sent = self.snapshot.submissions.get(message).filter(|sent| self.snapshot.came_back(sent))?;
         let is_there = key.session.is_none() || key.session == sent.submission.session_id;
-        let is_it = is_there && sent.submission.directory == *directory && sent.comments.part() == comments.part();
+        let runs_on = |of: &Draft| (of.model.clone(), of.variant.clone());
+        let is_it = is_there
+            && sent.submission.directory == *directory
+            && sent.comments.part() == comments.part()
+            && runs_on(&sent.confirmed) == runs_on(&self.snapshot.drafts[key]);
         (is_it && sent.comments.is_sure).then_some(sent)
     }
 
@@ -485,20 +514,15 @@ impl SessionService {
         to
     }
 
-    /// The draft of `key` says `text` now. Nothing of what came back is in one that was emptied, whatever is written there
-    /// after that.
-    pub(crate) fn text_changed(&mut self, key: &DraftKey, text: &str) {
-        if let Some(back) = self.back.get_mut(key).filter(|_| text.is_empty()) {
-            back.retain(|repeated| repeated.text.trim().is_empty());
-        }
+    /// The user emptied the text of the draft of `key`. Of what came back into it only the files are left.
+    pub(crate) fn text_is_cleared(&mut self, key: &DraftKey) {
+        let back = self.back.get_mut(key).into_iter().flatten();
+        back.filter(|repeated| !repeated.text.trim().is_empty()).for_each(|repeated| repeated.is_cleared = true);
     }
 
-    /// The messages that came back into the draft of `key` and are there as they were. One the user changed is so again
-    /// once that is undone.
+    /// The messages that came back into the draft of `key`, which is made of them whatever was changed in it since.
     pub(crate) fn back_in(&self, key: &DraftKey) -> Vec<Repeated> {
-        let mut rest = self.snapshot.drafts.get(key).map_or("", |draft| draft.text.as_str());
-        let is_there = |repeated: &&Repeated| since(rest, &repeated.text).map(|behind| rest = behind).is_some();
-        self.back.get(key).into_iter().flatten().filter(is_there).cloned().collect()
+        self.back.get(key).cloned().unwrap_or_default()
     }
 
     /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]).

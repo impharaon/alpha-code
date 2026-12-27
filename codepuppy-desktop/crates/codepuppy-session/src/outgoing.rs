@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::comments::Claim;
 use crate::composer::{ENGINE_AGENT, SentCommand};
 use crate::dock::InboxEvent;
-use crate::on_its_way::{Repeated, Unclear, without};
+use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::prompt::{PromptOrigin, agent_of_tier};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
 use crate::{
@@ -1564,7 +1564,7 @@ impl SessionService {
         for key in keys_to_clean {
             let back = self.back_in(&key);
             let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
-            let is_back = back.iter().any(|repeated| is_gone(&repeated.message));
+            let is_back = there_in(&draft.text, &back).iter().any(is_gone);
             if is_back {
                 draft.text = without(&draft.text, &back, is_gone);
                 if let Some(rec) = rec {

@@ -918,6 +918,14 @@ impl SessionService {
             is_stopped,
             comments,
         };
+        // One that was refused is over with the message that was made of it.
+        for repeated in &record.repeats {
+            let submissions = &mut self.snapshot.submissions;
+            let is_over = |sent: &SubmissionRecord| matches!(sent.state, SubmissionState::Rejected { .. });
+            if submissions.get(&repeated.message).is_some_and(|sent| is_over(sent) && !sent.is_unknown()) {
+                submissions.remove(&repeated.message);
+            }
+        }
         self.snapshot.submissions.insert(message_id, record);
     }
 
@@ -1079,8 +1087,8 @@ impl SessionService {
         if is_closed {
             self.snapshot.latest.retain(|key, latest| *key != landed_key || *latest != message_id);
         }
-        // One before it that nobody heard of can arrive still.
-        if (is_closed || !is_last) && !is_unknown {
+        // One before it that nobody heard of can arrive still, and a draft that is this message goes out as it.
+        if (is_closed || !is_last) && !is_unknown && !self.snapshot.is_in_a_draft(&message_id) {
             self.snapshot.submissions.remove(&message_id);
             self.release_unused_latest(&message_id);
         }
@@ -1675,8 +1683,9 @@ impl SessionService {
         }
         // A file that comes or goes says nothing about what another window typed in this chat.
         if is_typed {
-            let text = self.snapshot.drafts.get(&key).map(|draft| draft.text.clone()).unwrap_or_default();
-            self.text_changed(&key, &text);
+            if self.snapshot.drafts.get(&key).is_none_or(|draft| draft.text.is_empty()) {
+                self.text_is_cleared(&key);
+            }
             self.typed.typed(&key);
         }
         self.keep_draft(&key);

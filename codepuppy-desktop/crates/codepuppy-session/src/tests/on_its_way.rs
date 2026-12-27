@@ -834,8 +834,8 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert_eq!(sent.submission.tier, Some(PermissionTier::FullUnsandboxed));
         assert_eq!(sent.submission.model, Some(on("large").model.engine_ref()));
         assert_eq!(sessions.snapshot().on_its_way(&key).len(), 1);
-        // With the id it may be known by, or as a message nobody has.
-        assert_eq!(again == first, receipt == nobody_knows);
+        // Whatever became of it, it is the message it was, by which the copies of its files are found.
+        assert_eq!(again, first);
     }
 }
 
@@ -1021,4 +1021,97 @@ fn a_message_from_beside_the_composer_takes_its_agent_along() {
     assert_eq!(goes(&mut sessions, went()).as_deref(), Some("reviewer"));
     assert_eq!(sessions.works_as(&chat), ENGINE_AGENT);
     assert_eq!(goes(&mut sessions, went()).as_deref(), Some(ENGINE_AGENT), "and says so to the engine");
+}
+
+/// A draft comes from the message that came back into it, however its words are changed since: that is asked for before
+/// they go out, once for each press, and is carried out no second time. As long as something is there of it that holds,
+/// also in the next run. What was changed goes out whole.
+#[test]
+fn a_changed_message_asks_for_the_one_it_was_made_of() {
+    let chat = key(1, Some("ses_1"));
+    let rows = [
+        ("a sign behind it", "one!"),
+        ("a word before it", "well, one"),
+        ("other words", "two"),
+        ("nothing, and other words behind the file", ""),
+        ("a paragraph behind it", "one\n\ntwo"),
+    ];
+    let mut seen = Vec::new();
+    for (what, text) in rows {
+        for is_next_run in [false, true] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+            let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+            says(&mut sessions, &chat, "one");
+            attach(&mut sessions, &chat, "a");
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+            let first = engine.sent_ids().remove(0);
+            says(&mut sessions, &chat, text);
+            if text.is_empty() {
+                says(&mut sessions, &chat, "three");
+            }
+            if is_next_run {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            engine.probed.lock().unwrap().clear();
+            engine.set_probe(ReconcileOutcome::Accepted);
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+            let asked: Vec<_> = engine.probed.lock().unwrap().iter().map(|(_, id)| id == &first).collect();
+            let sent = engine.sent.lock().unwrap().iter().skip(1).map(|sent| sent.text.clone()).collect::<Vec<_>>();
+            seen.push((what, is_next_run, asked, sent));
+        }
+    }
+    let goes = |text| match text {
+        "" => "three",
+        "one\n\ntwo" => "two",
+        text => text,
+    };
+    let expected = rows.iter().flat_map(|(what, text)| {
+        [false, true].map(|is_next_run| (*what, is_next_run, vec![true], vec![goes(text).to_owned()]))
+    });
+    assert_eq!(seen, expected.collect::<Vec<_>>());
+}
+
+/// The engine refused a message that came back while something else was written: it is the message it was, whole, when it
+/// goes out from beside that, or in the next run. Its id is what the copies of its files are found by.
+#[test]
+fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
+    let chat = key(1, Some("ses_1"));
+    let mut seen = Vec::new();
+    for is_beside in [true, false] {
+        for is_next_run in [false, true] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+            says(&mut sessions, &chat, "one");
+            attach(&mut sessions, &chat, "a");
+            let sent = press(&mut sessions, &chat, &ids);
+            let submission = sent.submission().clone();
+            sessions.begin_prompt_submission(sent);
+            if is_beside {
+                says(&mut sessions, &chat, "something else");
+            }
+            let refused = PromptReceipt::from(definite(DefiniteSendError::SelectionFailed));
+            sessions.settle_prompt_submission(&submission.message_id, refused).unwrap();
+            if is_next_run {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            if is_beside {
+                let item = sessions.snapshot().waiting_in(&chat).remove(0);
+                sessions.lift(&chat, &item, None).unwrap();
+            }
+            let again = press(&mut sessions, &chat, &ids);
+            let is_it = again.submission().message_id == submission.message_id;
+            seen.push((is_beside, is_next_run, is_it, again.is_unclear, again.submission().parts == submission.parts));
+        }
+    }
+    let ways = [(true, false), (true, true), (false, false), (false, true)];
+    assert_eq!(seen, ways.map(|(is_beside, is_next_run)| (is_beside, is_next_run, true, false, true)));
 }

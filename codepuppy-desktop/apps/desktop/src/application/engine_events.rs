@@ -3307,14 +3307,14 @@ mod tests {
         let gen1 = host.core.borrow().server.generation();
         assert_eq!(engine.submitted_on.lock().unwrap().len(), 1);
         assert_eq!(engine.submitted_on.lock().unwrap()[0].0, gen1);
-        host.session_live_event(
-            session("ses_1"),
-            LiveEvent {
-                generation: gen1,
-                seq: EventSeq::new(2),
-                event: TimelineEvent::ExecutionStarted { turn_id: None },
-            },
-        );
+        // An engine says which message a turn is of: until then that one could still wait in its queue.
+        let message_id = engine.submitted_on.lock().unwrap()[0].1.message_id.clone();
+        for (seq, event) in [
+            (2, TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None }),
+            (3, TimelineEvent::ExecutionStarted { turn_id: None }),
+        ] {
+            host.session_live_event(session("ses_1"), LiveEvent { generation: gen1, seq: EventSeq::new(seq), event });
+        }
 
         // Open Settings -> Tools and revoke the last folder rule while Turn 1 still runs on gen1.
         let settings_win = host.open_window(Surface::Settings).window();
@@ -3355,7 +3355,7 @@ mod tests {
         // 3. Turn 1 finishes -> gen1 retires -> gen2 starts -> Turn 2 is sent to gen2 (NOT gen1).
         host.session_live_event(
             session("ses_1"),
-            LiveEvent { generation: gen1, seq: EventSeq::new(3), event: TimelineEvent::ExecutionIdle },
+            LiveEvent { generation: gen1, seq: EventSeq::new(4), event: TimelineEvent::ExecutionIdle },
         );
         host.core.borrow().server.engine().unwrap().turn_ended_in(&session("ses_1"), gen1);
         settle(&host);

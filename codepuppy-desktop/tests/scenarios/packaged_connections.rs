@@ -398,6 +398,7 @@ fn a_connection_that_stands_ends_with_the_permission_of_its_site() {
     press(&mut page, "settings/tab-tools");
     let site = codepuppy_ui::list_item_key(SITES, 0);
     until(&mut page, "the site", |rt| element(rt, &site).is_some());
+    scroll_to(&mut page, &site);
     press(&mut page, &site);
     let late = services.late.lock().unwrap().pop().unwrap();
     (&late).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nserved").ok();

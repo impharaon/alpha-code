@@ -2317,6 +2317,7 @@ pub fn tier(rt: &Runtime<WindowShell>) -> Option<PermissionTier> {
 
 /// Picks `chosen` at the composer. The next message goes out in it.
 pub fn choose_tier(rt: &mut Runtime<WindowShell>, chosen: PermissionTier) {
+    let was = tier(rt);
     // A narrow composer, or one in larger letters, has the tiers in the menu of what there is no room for: they
     // stand there under a line of their own.
     let more = "conversation/more";
@@ -2325,7 +2326,7 @@ pub fn choose_tier(rt: &mut Runtime<WindowShell>, chosen: PermissionTier) {
     let row = if is_narrow { menu_item_key(more, at + 1) } else { format!("{TIERS}#{at}") };
     press(rt, if is_narrow { more } else { TIER_BUTTON });
     press(rt, &row);
-    if chosen == PermissionTier::FullUnsandboxed {
+    if chosen == PermissionTier::FullUnsandboxed && was != Some(PermissionTier::FullUnsandboxed) {
         press(rt, &format!("{TIER_ASK}:confirm"));
     }
     assert_eq!(tier(rt), Some(chosen));

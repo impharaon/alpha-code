@@ -148,8 +148,9 @@ fn an_answer_after_the_rule_was_taken_back_allows_nothing() {
                 .position(|content| matches!(&content.words, ChoiceLabel::Text(words) if words.contains(late)))
         };
         second.wait("the rule", |rt| rule(rt).is_some());
-        let at = rule(&second.rt).unwrap();
-        press(&mut second.rt, &list_item_key(ALLOWED, at));
+        let remove = list_item_key(ALLOWED, rule(&second.rt).unwrap());
+        scroll_to(&mut second.rt, &remove);
+        press(&mut second.rt, &remove);
         second.wait("the end of the rule", |rt| rule(rt).is_none());
         go(&mut second.rt, Surface::Conversation);
     });
@@ -171,9 +172,11 @@ fn an_answer_to_the_engine_that_is_gone_allows_nothing() {
 fn an_answer_after_the_time_was_up_allows_nothing() {
     let seen = "两个窗口都没人回答，等到卡片自己到期（五分钟），发出新请求后才在第一个窗口的旧卡片上按“始终允许”。";
     too_late("an_answer_after_the_time_was_up_allows_nothing", "timeout", seen, |second, _| {
-        let host = second.chat.host.clone();
-        let time_is_up = |_: &_| host.pending_approvals().is_empty();
-        assert!(comes(&mut second.rt, Duration::from_secs(330), time_is_up), "the card waits for ever");
+        let (host, chat) = (second.chat.host.clone(), Rc::clone(&second.chat));
+        let time_is_up = |rt: &_| {
+            host.pending_approvals().is_empty() && chat.is_idle() && element(rt, "conversation/send").is_some()
+        };
+        assert!(comes(&mut second.rt, Duration::from_secs(335), time_is_up), "the card waits for ever");
     });
 }
 

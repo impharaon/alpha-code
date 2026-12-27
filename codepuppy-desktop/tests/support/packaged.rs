@@ -305,10 +305,11 @@ impl<'a> Run<'a> {
 
     /// The first message of a chat, which the model answers without a tool.
     pub fn greets(&mut self) {
-        self.bench.machine.gateway.says_next("good morning");
+        let said = format!("good morning {}", self.bench.machine.gateway.turns().len());
+        self.bench.machine.gateway.says_next(&said);
         self.types("hello", "conversation/send");
         let chat = Rc::clone(&self.chat);
-        self.wait("the greeting", |rt| shows(rt, "good morning") && chat.is_idle());
+        self.wait("the greeting", |rt| shows(rt, &said) && chat.is_idle());
     }
 
     /// Has the model do `steps` and waits until it said that it is done.

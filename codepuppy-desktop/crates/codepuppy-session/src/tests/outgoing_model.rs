@@ -1890,9 +1890,14 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     let mut later_is_there = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack];
     later_is_there.extend([EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump, TakenIn]);
     later_is_there.extend([SendLost, Enqueued]);
+    // Nor is one that was with an engine the host replaced, whatever became of those since.
+    let mut later_is_there_too = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack, EngineRetired];
+    later_is_there_too.extend([EngineStarts, EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump]);
+    later_is_there_too.extend([TakenIn, SendLost, Enqueued]);
     let ways = [
         (World { troubles: 4, ..outlived }, is_asked_for),
         (unheard.clone(), later_is_there),
+        (unheard.clone(), later_is_there_too),
         (unheard.clone(), removed_is_queued),
         (unheard.clone(), first_is_let_go.to_vec()),
         (unheard.clone(), both_come_back),
@@ -1912,5 +1917,5 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         }
         Ok::<_, String>(())
     });
-    assert_eq!(wrong, [const { Ok(()) }; 7]);
+    assert_eq!(wrong, [const { Ok(()) }; 8]);
 }

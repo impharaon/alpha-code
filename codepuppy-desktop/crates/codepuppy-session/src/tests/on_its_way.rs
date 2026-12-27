@@ -792,3 +792,53 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert_eq!(again == first, receipt == nobody_knows);
     }
 }
+
+/// A message is set aside that was sent in the widest tier, and the next one went out in a narrower one. The first goes
+/// out in its own, and what is written after the two stays in the one the composer showed.
+#[test]
+fn a_message_from_beside_the_composer_widens_nothing_that_comes_after_it() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let chooses = |sessions: &mut SessionService, tier| {
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+    };
+    let sends = |sessions: &mut SessionService, receipt: PromptReceipt| {
+        let sent = press(sessions, &chat, &ids);
+        let (message, tier) = (sent.submission().message_id.clone(), sent.submission().tier);
+        sessions.begin_prompt_submission(sent);
+        types(sessions, &chat, "next");
+        sessions.settle_prompt_submission(&message, receipt).unwrap();
+        tier
+    };
+    let went = || PromptReceipt::from(PromptAdmission::Admitted);
+    chooses(&mut sessions, PermissionTier::FullUnsandboxed);
+    types(&mut sessions, &chat, "said");
+    sends(&mut sessions, definite(DefiniteSendError::Conflict).into());
+    chooses(&mut sessions, PermissionTier::ReadOnly);
+    assert_eq!(sends(&mut sessions, went()), Some(PermissionTier::ReadOnly));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+
+    let item = sessions.snapshot().waiting_in(&chat)[0].clone();
+    let lifted = sessions.lift(&chat, &item, None).unwrap();
+    let sent = press(&mut sessions, &chat, &ids);
+    sessions.lower(lifted);
+    assert_eq!(sent.submission().tier, Some(PermissionTier::FullUnsandboxed));
+    sessions.begin_prompt_submission(sent);
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+    assert_eq!(sends(&mut sessions, went()), Some(PermissionTier::ReadOnly));
+}
+
+/// What was set aside in a new chat is seen in every other one once the window it was written in is closed.
+#[test]
+fn what_is_set_aside_in_a_new_chat_outlives_its_window() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let (chat, other) = (key(1, None), key(2, None));
+    sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+    types(&mut sessions, &chat, "said");
+    let sent = press(&mut sessions, &chat, &ids);
+    types(&mut sessions, &chat, "next");
+    sessions.give_back(sent);
+    let said = [(String::from("said"), Vec::new())];
+    assert_eq!((beside(&sessions, &chat).as_slice(), beside(&sessions, &other).as_slice()), (&said[..], &[][..]));
+    sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
+    assert_eq!((shown(&sessions, &other).as_str(), beside(&sessions, &other)), ("", said.to_vec()));
+}

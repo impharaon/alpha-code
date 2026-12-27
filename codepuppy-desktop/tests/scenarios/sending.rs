@@ -650,8 +650,8 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
 }
 
 /// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
-/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is in
-/// the window it was sent from, once what was typed there since is gone.
+/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is seen
+/// beside what was typed since, and in the composer when the chat is shown again with nothing there.
 #[test]
 fn what_is_composed_as_send_is_pressed_is_the_next_message() {
     let root = TempRoot::new("send-composed", BuildChannel::Dev);

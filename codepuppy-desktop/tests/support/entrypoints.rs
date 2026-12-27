@@ -932,6 +932,8 @@ pub struct EngineState {
     pub prompts: Vec<(String, String, String)>,
     /// The bodies of the prompts, as they came.
     pub posted: Vec<Value>,
+    /// The agent and the model the chat of each of them was on then.
+    pub ran_on: Vec<[Value; 2]>,
     /// The bodies of the commands, as they came.
     pub commanded: Vec<Value>,
     /// What every folder has, by where it is asked for: `command`, `skill`, `agent`, `mcp/resource` and
@@ -986,6 +988,8 @@ pub struct EngineState {
     pub lose_next_answer: bool,
     /// The next message is refused: it is nowhere.
     pub refuses_next_message: bool,
+    /// It does not say which messages it has, nor that one came.
+    pub tells_nothing: bool,
     /// The folders it says it has open.
     pub folders: Vec<CanonicalDirectory>,
     /// Its connectors by name, with the state each is in.
@@ -1067,7 +1071,8 @@ impl EngineState {
         if let Some(chat) = self.chats.get(session) {
             event["location"] = chat.location.clone();
         }
-        self.streams.retain(|stream| stream.send(event.to_string()).is_ok());
+        let tells = !(self.tells_nothing && kind.starts_with("session.inbox."));
+        self.streams.retain(|stream| !tells || stream.send(event.to_string()).is_ok());
     }
 
     /// The prompt `item` becomes a message, and its turn runs until the test ends it.
@@ -1430,6 +1435,7 @@ impl Engine {
                 let (message, text) = (asked.body["id"].as_str().unwrap(), asked.body["text"].as_str().unwrap());
                 state.prompts.push((id.to_owned(), message.to_owned(), text.to_owned()));
                 state.posted.push(asked.body.clone());
+                state.ran_on.push([chat.agent.clone(), chat.model.clone()]);
                 let mut payload = json!({ "text": text });
                 for field in ["metadata", "files", "agents", "skills"] {
                     if !asked.body[field].is_null() {
@@ -1467,6 +1473,7 @@ impl Engine {
                 }
                 done()
             }
+            ("GET", ["inbox"] | ["message", _]) if state.tells_nothing => refused(500, "UnknownError"),
             ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
             ("PATCH", ["inbox", _]) if std::mem::take(&mut state.keeps_next_queued) => refused(500, "UnknownError"),
             ("PATCH", ["inbox", item]) => {

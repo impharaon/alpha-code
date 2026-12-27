@@ -102,7 +102,9 @@ pub enum Fact {
     LetGo(EngineGeneration),
     /// It ended without being asked to.
     Ended(EngineGeneration),
-    /// None came up when one was to [come by itself](Next::BringBack).
+    /// One is being asked for to [come by itself](Next::BringBack).
+    BringingBack,
+    /// Asking for one to [come by itself](Next::BringBack) came back without a running engine.
     NotBroughtBack,
     /// A chat ran on the one that is gone, so another one has to run though nobody asks for it. One that ended without
     /// being asked to is always missed.
@@ -210,6 +212,8 @@ impl Engine {
 pub struct Life {
     /// The one that was started last, whatever became of it.
     engine: Option<Engine>,
+    /// One is being asked for to [come by itself](Next::BringBack), before its start has begun.
+    bringing_back: bool,
     is_missed: bool,
     is_asleep: bool,
     restarts: Restarts,
@@ -222,6 +226,7 @@ impl Life {
             Fact::Starts(generation) => {
                 if self.engine.as_ref().is_none_or(|last| last.generation < generation) {
                     self.engine = Some(Engine::starts(generation));
+                    self.bringing_back = false;
                 }
             }
             Fact::Started(generation) => {
@@ -267,10 +272,26 @@ impl Life {
             }
             Fact::LetGo(generation) => self.ends(generation, End::Planned, now),
             Fact::Ended(generation) => self.ends(generation, End::Broke, now),
-            Fact::NotBroughtBack => self.restarts.lost(now),
+            Fact::BringingBack => {
+                if !self.engine.as_ref().is_some_and(Engine::is_there) {
+                    self.bringing_back = true;
+                }
+            }
+            Fact::NotBroughtBack => {
+                if std::mem::take(&mut self.bringing_back) {
+                    self.restarts.lost(now);
+                } else if let Some(starting) =
+                    self.engine.as_ref().filter(|engine| engine.stage == Stage::Starts).map(|engine| engine.generation)
+                {
+                    self.ends(starting, End::NotStarted, now);
+                }
+            }
             // The next one may be on its way already, and come to nothing.
             Fact::Missed => self.is_missed |= !self.engine.as_ref().is_some_and(|engine| engine.stage == Stage::Runs),
-            Fact::NotMissed => self.is_missed = false,
+            Fact::NotMissed => {
+                self.is_missed = false;
+                self.bringing_back = false;
+            }
             Fact::Slept => self.is_asleep = true,
             Fact::Woke => self.wakes(now),
         }
@@ -282,12 +303,9 @@ impl Life {
             Some(_) if self.stands(now) => Next::Now,
             Some(engine) => engine.next(need),
             // Whoever needs one gets one, whatever became of those before it.
-            None if need != Need::Nobody => Next::UntilUsed,
-            None => match self.restarts.left(now) {
-                None => Next::GiveUp,
-                Some(left) if self.is_missed => Next::BringBack(left),
-                Some(_) => Next::UntilUsed,
-            },
+            None if need != Need::Nobody || !self.is_missed => Next::UntilUsed,
+            None if self.bringing_back => Next::Keep,
+            None => self.restarts.left(now).map_or(Next::GiveUp, Next::BringBack),
         }
     }
 
@@ -311,9 +329,13 @@ impl Life {
     fn ends(&mut self, generation: EngineGeneration, end: End, now: MonotonicInstant) {
         let Some(engine) = self.present(generation) else { return };
         engine.stage = Stage::Ended(end);
-        if matches!(end, End::Broke | End::Silent) {
-            self.is_missed = true;
-            self.restarts.lost(now);
+        match end {
+            End::Broke | End::Silent => {
+                self.is_missed = true;
+                self.restarts.lost(now);
+            }
+            End::NotStarted => self.restarts.lost(now),
+            End::Planned => self.restarts.planned(now),
         }
     }
 
@@ -348,6 +370,13 @@ impl Restarts {
         self.since = Some(now);
     }
 
+    /// The host ended the engine itself.
+    fn planned(&mut self, now: MonotonicInstant) {
+        if self.since.take().is_some_and(|since| has_passed(since, STEADY, now)) {
+            self.losses = 0;
+        }
+    }
+
     /// The engine ended by itself, or did not start.
     fn lost(&mut self, now: MonotonicInstant) {
         if self.since.take().is_some_and(|since| has_passed(since, STEADY, now)) {
@@ -375,8 +404,8 @@ fn has_passed(from: MonotonicInstant, pause: Duration, now: MonotonicInstant) ->
 mod tests {
     use super::Aspect::{Account, Files, Folders, Packages, Projects};
     use super::Fact::{
-        Behind, Ended, Hangs, Heard, LetGo, Looked, Missed, NotBroughtBack, NotMissed, NotStarted, Replaced, Slept,
-        Started, Starts, Waits, Woke,
+        Behind, BringingBack, Ended, Hangs, Heard, LetGo, Looked, Missed, NotBroughtBack, NotMissed, NotStarted,
+        Replaced, Slept, Started, Starts, Waits, Woke,
     };
     use super::Need::{InTheFence, Look, Nobody, Turn};
     use super::Next::{BringBack, GiveUp, Keep, Now, UntilUsed, WhenIdle};
@@ -532,12 +561,18 @@ mod tests {
             now += pause;
             assert_eq!(life.next(Nobody, at(now - 1)), AFTER_A_SECOND);
             assert_eq!(life.next(Nobody, at(now)), AT_ONCE);
-            // Every other one comes up and breaks, the rest do not come up at all.
+            // Refusal without a start, death during start (by one or both paths, before or after poll), and crash.
             let next = nth(losses + 1);
-            life.take(Starts(next), at(now));
-            assert_eq!(life.next(Nobody, at(now)), Keep, "one starts already");
-            let ends = if losses % 2 == 0 { [Started(next), Ended(next)] } else { [NotStarted(next), NotBroughtBack] };
-            ends.into_iter().for_each(|fact| life.take(fact, at(now)));
+            life.take(BringingBack, at(now));
+            assert_eq!(life.next(Nobody, at(now)), Keep, "one is asked for already");
+            let attempt: &[Fact] = match losses {
+                1 => &[NotBroughtBack],
+                2 => &[Starts(next), NotStarted(next), NotBroughtBack],
+                3 => &[Starts(next), Ended(next), NotStarted(next), NotBroughtBack],
+                4 => &[Starts(next), Started(next), Ended(next), NotBroughtBack],
+                _ => &[Starts(next), NotBroughtBack, LetGo(next)],
+            };
+            attempt.iter().cloned().for_each(|fact| life.take(fact, at(now)));
         }
         assert_eq!(life.next(Nobody, at(9_999)), GiveUp);
 
@@ -554,7 +589,7 @@ mod tests {
     #[test]
     fn a_chat_that_lost_its_engine_gets_another_until_one_runs() {
         let table = [
-            ("the next one does not come up", vec![NotStarted(TWO)], AT_ONCE),
+            ("the next one does not come up", vec![NotStarted(TWO)], AFTER_A_SECOND),
             ("nobody waits for it any more", vec![LetGo(TWO)], AT_ONCE),
             ("it runs", vec![Started(TWO), LetGo(TWO)], UntilUsed),
             ("it runs and breaks", vec![Started(TWO), Ended(TWO)], AFTER_A_SECOND),

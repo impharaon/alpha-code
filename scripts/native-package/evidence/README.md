@@ -6,6 +6,8 @@ G12 通过只证明采集与误判反例成立。项目要求来自原生升级�
 
 应从受控运行器取得 RUN，保留原始观察，在候选摘要或版本、平台、运行号、要求标识下独占写入。每项列出实际与预期值、断言是否执行和状态。遇到跳过、失败或异常，收集器保存能取得的诊断并返回非零。复验换运行号并关联原证据。摘要不包含凭据或本机路径。`governance acceptance validate --requirements "$REQ" --target "$TARGET" --receipt "$BUNDLE" --requirement "$ID"` 只检查指定范围，不能据此宣称其他入口通过。正式结论还需要独立验收人核对来源、真实入口、完整覆盖和反例。
 
-候选包批量运行按 runs/运行号 分离，保留每次 journey 的独立报告。最后一次只有在整批步骤成功时才可用于既有记录输出。程序输出的检测成功不自动变成产品验收。仅编译、缺屏幕或测试设备时沿用项目待证规则，分别记录各平台。
+候选包批量运行按 runs/运行号 分离，保留每次 journey 的独立日志和已产出的报告。失败中止时以该次日志和失败状态为准，尚未启动的步骤按零秒记录。最后一次只有在整批步骤成功时才可用于既有记录输出。程序输出的检测成功不自动变成产品验收。仅编译、缺屏幕或测试设备时沿用项目待证规则，分别记录各平台。
 
 G12 可在干净的本机检出中执行 `bun scripts/native-architecture/g12.ts --requirements FILE --target TARGET --out DIR`。核对当前平台和 HEAD 后，只记录实际运行过的静态反例，目录应在仓库外。用 `governance acceptance validate --requirements FILE --target TARGET --requirement AC-15.g12 --receipt BUNDLE --github` 核对该项。省略单项筛选时其余适用要求仍会显示缺证。
+
+对旧权限回执运行 `bun scripts/native-package/evidence/diagnose.ts --permissions FILE`，逐项统计之外单列整次运行异常。对单次测试程序的原始输出用 `--log LOG --tests EXPECTED_JSON --exit CODE`，从独立计划提供预期测试名数组及进程实际退出码。仅供诊断，缺项或无效时返回非零；即使执行无异常，也须另查身份、子分支和实际断言。

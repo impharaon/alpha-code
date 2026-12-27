@@ -144,6 +144,21 @@ interface Step {
   log: string
 }
 
+export function elapsed(log: string, now: number) {
+  const began = log.match(/^began (\d+)$/m)?.[1]
+  return began ? Math.round(now / 1000 - Number(began)) : undefined
+}
+
+export function selectedBuilds(names: string[]) {
+  if (!names.length || new Set(names).size !== names.length || names.some(b => !Object.hasOwn(BUILDS,b)))
+    throw new Error("empty, repeated or unknown build")
+  return names as BuildId[]
+}
+
+export function journeyFolder(evidence: string, ordinal: number) {
+  return join(evidence, `journey-${ordinal}`)
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -158,8 +173,7 @@ async function main() {
   if (!Number.isInteger(journeys) || journeys < 1) throw new Error("--journeys is a whole number from 1")
   // The numbers of the build that is shipped are a part of what is kept.
   const measured = (build: BuildId) => values.benchmarks || (values.records && build === SHIPPED)
-  const builds = (values.build ?? Object.keys(BUILDS)) as BuildId[]
-  if (new Set(builds).size !== builds.length || !builds.length || builds.some(b => !Object.hasOwn(BUILDS,b))) throw new Error("empty, repeated or unknown build")
+  const builds = selectedBuilds(values.build ?? Object.keys(BUILDS))
   const runId = randomUUID()
   const archive = join(out, "runs", runId)
   mkdirSync(archive, {recursive:true})
@@ -179,10 +193,11 @@ async function main() {
       // The time spent waiting for the slot is none of the step's, so the log begins with when its turn came.
       const command = ["/bin/sh", "-c", `echo "began $(date +%s)"; exec "$@"`, "sh", ...asked]
       const child = Bun.spawn([...(slot ? ["lockf", "-k", resolve(slot)] : []), ...command], { cwd: repository, stdin: "ignore", stdout: file, stderr: file })
-      const held = (await child.exited) === 0
+      const exit = await child.exited
       closeSync(file)
-      const began = Number(readFileSync(log, "utf8").match(/^began (\d+)$/m)?.[1])
-      steps.push({ build, step: name, held, seconds: Math.round(Date.now() / 1000 - began), log })
+      const seconds = elapsed(readFileSync(log,"utf8"), Date.now())
+      const held = exit === 0 && seconds !== undefined
+      steps.push({ build, step: name, held, seconds: seconds ?? 0, log })
       console.error(`${build} ${name}: ${held ? "holds" : `FAILED, ${log}`}`)
       return held
     }
@@ -200,7 +215,7 @@ async function main() {
     }
     const numbers = measured(build) && (await step("benchmarks", "run-benchmarks.ts", "--bundle", bundle, "--evidence", evidence)) ? ["--benchmarks", join(evidence, REPORT_FILE)] : []
     for (let journey = 1; journey <= journeys; journey++) {
-      const folder = join(evidence, `journey-${journey}`)
+      const folder = journeyFolder(evidence, journey)
       if (await step(`journey-${journey}`, "verify-t22-t25.ts", "--bundle", bundle, "--evidence", folder, ...numbers)) {
         const file = join(folder, JOURNEY_FILE)
         const fact = JSON.parse(readFileSync(file, "utf8"))

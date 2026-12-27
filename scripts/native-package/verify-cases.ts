@@ -149,6 +149,12 @@ async function runBun(reports: string, file: string, names: string[]): Promise<R
   return { became, ...runs, byDesign: byDesign.map((one) => ({ ...one, cases: one.cases.filter((name) => saidByBun(said, name) === "FAILED") })) }
 }
 
+export function selectCases(all: string[], only?: string[]) {
+  const cited = all.filter(test => !only || only.some(part => test.slice(0, test.indexOf("::")).includes(part)))
+  if (!cited.length) throw new Error("empty case selection")
+  return cited
+}
+
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, evidence: { type: "string" }, only: { type: "string", multiple: true } } })
   if (!values.only === !(values.bundle && values.evidence)) throw new Error("--bundle and --evidence name the candidate and where to keep what is found; --only runs some files and keeps nothing")
@@ -157,8 +163,7 @@ async function main() {
   if (foreign.length > 0) throw new Error(foreign.join("\n"))
 
   const began = Date.now()
-  const cited = citedCases().filter((test) => !values.only || values.only.some((part) => test.slice(0, test.indexOf("::")).includes(part)))
-  if (!cited.length) throw new Error("empty case selection")
+  const cited = selectCases(citedCases(),values.only)
   const files = Map.groupBy(cited, (test) => test.slice(0, test.indexOf("::")))
   const metadata = JSON.parse((await ask(["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1", "--manifest-path", "codepuppy-desktop/Cargo.toml"])).out) as Metadata
   const cases: Record<string, string> = {}

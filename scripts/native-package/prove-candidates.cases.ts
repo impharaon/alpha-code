@@ -2,7 +2,7 @@
 // `scripts/native-architecture/gates.fast.test.ts` runs this.
 import { expect, test } from "bun:test"
 import { T24_MANIFEST, citedCases } from "../native-architecture/verify-t24-parity"
-import { candidatesTable, filled, numbersTables } from "./prove-candidates"
+import { elapsed, selectedBuilds, journeyFolder, candidatesTable, filled, numbersTables } from "./prove-candidates"
 import { criteriaText, decisionsOf, decisionsText, parityText } from "./readiness"
 
 const candidate = (build: string) => ({ build, bundleBytes: 240_937_712, desktopBytes: 49_350_528, files: 56, zipBytes: 81_555_955, dmgBytes: 81_058_528 })
@@ -81,4 +81,12 @@ test("a page counts the list and the criteria itself", () => {
   ]).split("\n")
   expect(criteria[0]).toStartWith("「满足」只指 macOS：满足 1 项（AC-01），部分 0 项，未通过 1 项（AC-02）。")
   expect(criteria.slice(-2)).toEqual(["| AC-01 | 满足 | ⑥ | — |", "| AC-02 | 未通过 | ② | one；two |"])
+})
+
+test("an absent start marker cannot produce a duration, or erase a failed summary", () => {
+  expect(elapsed("lock failed", 5000)).toBeUndefined()
+  expect(elapsed("began 1", 5000)).toBe(4)
+  for (const invalid of [[],["unknown"],["native267","native267"]]) expect(()=>selectedBuilds(invalid)).toThrow()
+  expect(selectedBuilds(["native267"])).toEqual(["native267"])
+  expect(journeyFolder("same",1)).not.toBe(journeyFolder("same",2))
 })

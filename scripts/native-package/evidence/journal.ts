@@ -70,7 +70,7 @@ export function record(root: string, project: string, row: Requirement, target: 
   mkdirSync(suite)
   const artifact = "observations.json"
   const artifactSha256 = put(join(suite, artifact), run)
-  const observations = run.observations.map(obs => ({ ...obs, artifact, artifactSha256 }))
+  const observations = (Array.isArray(run.observations) ? run.observations : []).map(obs => ({ ...obs, artifact, artifactSha256 }))
   const evidence = { ...run, schemaVersion: 1, project, requirementDigest: hash(canonical(row)), observations }
   const bundle = join(suite, "receipt.json")
   const sha256 = put(bundle, { schemaVersion: 1, project, stage: "diagnostic", evidence: [evidence] })

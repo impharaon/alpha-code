@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(store.read(), UnsentTexts::default());
         assert!(!root.0.exists(), "reading makes nothing");
         let texts = UnsentTexts::decode(
-            br#"{"v":2,"newChat":{"text":"a new idea"},"chats":{"ses_1":{"text":"half a thought"}}}"#,
+            br#"{"v":3,"newChat":{"text":"a new idea"},"chats":{"ses_1":{"text":"half a thought"}}}"#,
         );
         store.commit(&texts).unwrap();
         assert_eq!(store.path(), root.0.join("state").join("drafts.json"));

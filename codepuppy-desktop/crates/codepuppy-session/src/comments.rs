@@ -19,7 +19,7 @@ use crate::{DraftKey, SessionService, Snapshot, slash_call};
 pub struct ReviewComment {
     pub id: CommentId,
     /// Which of its texts this is.
-    revision: u32,
+    pub(crate) revision: u32,
     pub line: CommentedLine,
     pub note: String,
 }
@@ -52,11 +52,11 @@ pub(crate) struct RestoredComment {
 /// The comments a message takes along, each as it was then.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Claim {
-    taken: Vec<ReviewComment>,
+    pub(crate) taken: Vec<ReviewComment>,
     /// Whether they really go with it: what looks like a call is only known once the engine was asked.
     pub(crate) is_sure: bool,
     /// Those about lines of an older turn.
-    outdated: BTreeSet<CommentId>,
+    pub(crate) outdated: BTreeSet<CommentId>,
 }
 
 impl Claim {

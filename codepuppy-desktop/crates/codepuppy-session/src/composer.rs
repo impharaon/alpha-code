@@ -508,7 +508,7 @@ pub struct SlashCall<'a> {
 
 /// A command that goes to its chat. The engine takes no id for one and says nothing of the message it makes, so
 /// what one did is seen by what its chat has now and did not have before it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentCommand {
     pub name: String,
     /// The messages its chat had, those that waited included, by their ids.

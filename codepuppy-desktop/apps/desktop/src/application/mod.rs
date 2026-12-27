@@ -35,8 +35,8 @@ use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSourc
 use codepuppy_preview::NativeBounds;
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
-    PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
-    Snapshot as SessionSnapshot, SubmitOutcome, TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
+    PrefetchKey, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline, Snapshot as SessionSnapshot,
+    TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{

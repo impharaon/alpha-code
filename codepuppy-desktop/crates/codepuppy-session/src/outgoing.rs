@@ -1,0 +1,1570 @@
+//! One record per outgoing message from the user's press until the message has ended (I-41, T15).
+//!
+//! Replaces the split tracking across `waiting`, `kept_queued`, `queued_moves`, `stays_in_old_fence`
+//! and `fence_handover.rs`. Every message fixed at the press lives here under its [`MessageId`] until:
+//! 1. It is seen as a user message of the chat (`Delivered`),
+//! 2. It is wholly back in a draft on disk (`ReturnToDraft`), or
+//! 3. It was dropped by the user (`OutgoingWish::Drop`) and no engine holds it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId,
+};
+use codepuppy_contracts::models::{EngineModelRef, PreflightBlockReason, ReasoningVariantId, SendBlockReason};
+use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::session::{
+    CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::comments::Claim;
+use crate::composer::SentCommand;
+use crate::dock::InboxEvent;
+use crate::on_its_way::{Repeated, Unclear, without};
+use crate::prompt::PromptOrigin;
+use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
+use crate::{Command, ControlFailure, DomainError, Draft, DraftKey, StartedChat, SubmissionRecord, SubmissionState};
+
+/// Maximum backoff between retries of a failed step (30 seconds).
+pub const MAX_BACKOFF_MS: u64 = 30_000;
+
+/// Whether starting an engine now could resolve `reason`.
+pub const fn an_engine_may_help(reason: SendBlockReason) -> bool {
+    matches!(
+        reason,
+        SendBlockReason::Preflight(PreflightBlockReason::NotReady | PreflightBlockReason::ByokNotRegistered)
+            | SendBlockReason::NoModel
+    )
+}
+
+/// Whether `submission` may invoke a slash command.
+pub fn may_call(submission: &PromptSubmissionSnapshot) -> bool {
+    crate::slash_call(&submission.text).is_some()
+}
+
+/// The words `submission` carries (its text, or failing that its trailing text part).
+pub fn submission_words(submission: &PromptSubmissionSnapshot) -> &str {
+    if !submission.text.trim().is_empty() {
+        return &submission.text;
+    }
+    submission
+        .parts
+        .iter()
+        .rev()
+        .find_map(|p| if let PromptPartSnapshotV1::Text { text } = p { Some(text.as_str()) } else { None })
+        .unwrap_or_default()
+}
+
+/// Exponential backoff in milliseconds for `failures` consecutive step failures, capped at 30 s.
+pub const fn backoff_ms(failures: u32) -> u64 {
+    match failures {
+        0 => 0,
+        1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        4 => 4_000,
+        5 => 8_000,
+        6 => 16_000,
+        _ => MAX_BACKOFF_MS,
+    }
+}
+
+/// Read-only probe outcome for a message on an engine, distinguishing an item still lying in the
+/// inbox from one already delivered into the chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedProbe {
+    /// Neither in the inbox nor in the session's messages.
+    Absent,
+    /// Still lying in the engine's inbox.
+    StillQueued,
+    /// Already delivered as a user message of the session.
+    Delivered,
+    /// Engine could not answer: transient failure, retry after backoff or reconnect.
+    StillUnknown,
+}
+
+/// Sub-step while a message is leaving an engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeavingStep {
+    Withdraw,
+    Ask,
+}
+
+/// Fence-clearing state of an [`OutgoingPlace::Unknown`] record whose words sit in the draft.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnknownFence {
+    #[default]
+    Untouched,
+    /// `Withdraw` completed on `engine`; next step probes read-only (`Ask`) to confirm it left the inbox.
+    AskingAfterWithdraw,
+    /// Confirmed absent from a revoked `engine`'s inbox while keeping its words in the draft.
+    Cleared,
+}
+
+/// Where an outgoing message stands from press until it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum OutgoingPlace {
+    /// Waits here (for an engine, its model, a command before it, or disk commit before leaving).
+    /// `prior_engine` names an older engine from an unconfirmed attempt that may still hold it.
+    Here {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_engine: Option<EngineGeneration>,
+    },
+    /// Handed over to `engine`, no answer yet.
+    Going { engine: EngineGeneration },
+    /// Admitted into `engine`'s inbox.
+    There { engine: EngineGeneration },
+    /// Leaving `engine`: withdrawing from its inbox or asking read-only by id.
+    Leaving { engine: EngineGeneration, step: LeavingStep },
+    /// Its words are in a draft again; nobody knows whether it arrived on `engine`.
+    Unknown {
+        engine: EngineGeneration,
+        #[serde(default)]
+        fence: UnknownFence,
+    },
+}
+
+impl OutgoingPlace {
+    pub const fn is_here(&self) -> bool {
+        matches!(self, Self::Here { .. })
+    }
+
+    pub const fn engine(&self) -> Option<EngineGeneration> {
+        match *self {
+            Self::Here { prior_engine } => prior_engine,
+            Self::Going { engine }
+            | Self::There { engine }
+            | Self::Leaving { engine, .. }
+            | Self::Unknown { engine, .. } => Some(engine),
+        }
+    }
+}
+
+/// What the user asked to happen to an outgoing message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutgoingWish {
+    #[default]
+    None,
+    /// Delete the queued message: withdraw if any engine holds it, never hand over again.
+    Drop,
+    /// Stop the waiting message: withdraw if needed and put back in its draft, never hand over again.
+    BackToDraft,
+    /// Send now: end what an outdated engine does and send first (steering) on the valid engine.
+    Now,
+}
+
+/// The single step currently at work on an [`OutgoingRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ActiveStep {
+    Save { for_engine: Option<EngineGeneration> },
+    Send { engine: EngineGeneration },
+    Withdraw { engine: EngineGeneration },
+    Ask { engine: EngineGeneration },
+}
+
+/// Status of the active interactive engine generation known to the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveEngine {
+    pub generation: EngineGeneration,
+    pub fence_taken_back: bool,
+}
+
+/// Presence of a specific engine generation referenced by an [`OutgoingRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnginePresence {
+    /// Currently running, with whether a folder was taken back from its fence.
+    Running { fence_taken_back: bool },
+    /// Cleanly dormant for want of use (no crash, fence not taken back); persisted inbox holds queued items.
+    Dormant,
+    /// Stopped after crash, retirement, or replacement by a newer generation.
+    Gone,
+}
+
+impl EnginePresence {
+    pub fn classify(
+        running: Option<LiveEngine>,
+        retiring_fences: &BTreeSet<EngineGeneration>,
+        server_gen: EngineGeneration,
+        has_lazy: bool,
+        stays_down: bool,
+        has_direct_prompts: bool,
+        g: EngineGeneration,
+    ) -> Self {
+        match (has_lazy, running) {
+            (true, Some(cur)) if cur.generation == g => Self::Running { fence_taken_back: cur.fence_taken_back },
+            (true, cur)
+                if retiring_fences.contains(&g)
+                    || cur.is_some_and(|c| c.generation > g)
+                    || server_gen > g
+                    || stays_down =>
+            {
+                Self::Gone
+            }
+            (true, _) => Self::Dormant,
+            (false, _) if has_direct_prompts && g == server_gen => Self::Running { fence_taken_back: false },
+            (false, _) => Self::Gone,
+        }
+    }
+}
+
+/// Preflight decision for an outgoing message preparing its model and engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrepareDecision {
+    DecideModel(Option<EngineModelRef>, Option<ReasoningVariantId>),
+    Proceed,
+    Wait,
+    Refuse(SendBlockReason),
+}
+
+/// Completed background step result for `Withdraw` or `Ask`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Withdrawn { id: MessageId, engine: EngineGeneration, result: Result<(), ControlFailure> },
+    Asked { id: MessageId, engine: EngineGeneration, probe: QueuedProbe, fence_revoked: bool },
+}
+
+impl StepOutcome {
+    pub const fn lost_withdraw(id: MessageId, engine: EngineGeneration) -> Self {
+        Self::Withdrawn { id, engine, result: Err(ControlFailure::Unconfirmed) }
+    }
+
+    pub const fn lost_ask(id: MessageId, engine: EngineGeneration) -> Self {
+        Self::Asked { id, engine, probe: QueuedProbe::StillUnknown, fence_revoked: false }
+    }
+}
+
+/// Domain effects produced when settling a wire send attempt (`end_outgoing_send`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedOutgoingSend {
+    pub call_stopped: Option<SessionId>,
+    pub read_again: Option<SessionId>,
+    pub admitted: bool,
+    pub command_unread: Option<DraftKey>,
+    pub refused_file: Option<(DraftKey, RefusedFile)>,
+    pub refused_prompt: Option<(DraftKey, DefiniteSendError)>,
+    pub unconfirmed: bool,
+    pub pump: bool,
+}
+
+/// One step emitted by the pure driver [`plan_outgoing_steps`] for the host to carry out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutgoingStep {
+    /// Finish a `Drop` wish locally because no live engine holds the message.
+    DropLocal { id: MessageId },
+    /// Finish a `BackToDraft` wish or `Here` restart locally by returning the message to its draft.
+    ReturnToDraft { id: MessageId },
+    /// Reset a record whose target engine vanished or lost its fence before wire send back to `Here`.
+    ResetToHere { id: MessageId },
+    /// Resolve model / start or retire an engine for a message waiting here or needing a read-only probe.
+    PrepareEngine { id: MessageId },
+    /// Commit `UnsentTexts` to disk (`for_engine = Some(gen)` before leaving for `gen`).
+    Save { id: MessageId, for_engine: Option<EngineGeneration> },
+    /// Hand the message over to `engine`.
+    Send { id: MessageId, engine: EngineGeneration },
+    /// Withdraw `item` from `session` on `engine` (`CancelQueued`).
+    Withdraw { id: MessageId, engine: EngineGeneration, session: SessionId, item: InboxItemId },
+    /// Probe `id` in `session` read-only on `engine` (`probe_queued`).
+    Ask { id: MessageId, engine: EngineGeneration, session: SessionId },
+}
+
+/// World facts observed by [`plan_outgoing_steps`] on one pump.
+pub struct OutgoingWorld<'a> {
+    pub now_ms: u64,
+    pub current_engine: Option<LiveEngine>,
+    pub retiring_fences: &'a BTreeSet<EngineGeneration>,
+    pub engine_of: &'a dyn Fn(EngineGeneration) -> EnginePresence,
+    pub blocked_by_call: &'a dyn Fn(&MessageId, &OutgoingRecord) -> bool,
+}
+
+impl OutgoingWorld<'_> {
+    fn is_running(&self, g: EngineGeneration) -> bool {
+        matches!((self.engine_of)(g), EnginePresence::Running { .. })
+    }
+
+    fn is_revoked(&self, g: EngineGeneration) -> bool {
+        self.retiring_fences.contains(&g)
+            || matches!((self.engine_of)(g), EnginePresence::Running { fence_taken_back: true })
+    }
+
+    fn next_valid_engine(&self, old: EngineGeneration) -> Option<EngineGeneration> {
+        self.current_engine.filter(|c| c.generation != old && !c.fence_taken_back).map(|c| c.generation)
+    }
+}
+
+/// Retry backoff deadline on an [`OutgoingRecord`], distinguishing queue-full refusal (woken as soon as
+/// any background lane drains) from transport/disk/probe backoff (woken on reconnect, disk recovery, or timer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RetryWait {
+    At(u64),
+    UntilQueue(u64),
+}
+
+impl RetryWait {
+    pub const fn due_ms(self) -> u64 {
+        match self {
+            Self::At(ms) | Self::UntilQueue(ms) => ms,
+        }
+    }
+}
+
+/// One record per outgoing message, keyed by [`MessageId`] in [`crate::Snapshot::outgoing`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingRecord {
+    pub key: DraftKey,
+    pub submission: PromptSubmissionSnapshot,
+    pub confirmed: Draft,
+    pub(crate) comments: Claim,
+    pub place: OutgoingPlace,
+    pub wish: OutgoingWish,
+    pub(crate) starts_chat: bool,
+    pub(crate) command: Option<SentCommand>,
+    pub(crate) ends_edit: bool,
+    pub(crate) repeats: Vec<Repeated>,
+    pub(crate) unclear: Vec<Unclear>,
+    pub(crate) is_unclear: bool,
+    pub(crate) model_decided: bool,
+    pub(crate) from_restart: bool,
+    pub(crate) saved_for: Option<EngineGeneration>,
+    pub(crate) disk_dirty: bool,
+    pub(crate) active_step: Option<ActiveStep>,
+    pub(crate) failures: u32,
+    pub(crate) retry_at_ms: Option<RetryWait>,
+}
+
+impl OutgoingRecord {
+    pub(crate) fn from_prepared(prepared: &PreparedPrompt) -> Self {
+        let model_decided = prepared.submission.model.is_some();
+        Self {
+            key: prepared.key.clone(),
+            submission: prepared.submission.clone(),
+            confirmed: prepared.confirmed.clone(),
+            comments: prepared.comments.clone(),
+            place: OutgoingPlace::Here { prior_engine: None },
+            wish: OutgoingWish::None,
+            starts_chat: prepared.starts_chat,
+            command: prepared.command.clone(),
+            ends_edit: prepared.ends_edit,
+            repeats: prepared.repeats.clone(),
+            unclear: prepared.unclear.clone(),
+            is_unclear: prepared.is_unclear,
+            model_decided,
+            from_restart: false,
+            saved_for: None,
+            disk_dirty: true,
+            active_step: None,
+            failures: 0,
+            retry_at_ms: None,
+        }
+    }
+
+    pub fn to_prepared(&self) -> PreparedPrompt {
+        let mut submission = self.submission.clone();
+        if self.wish == OutgoingWish::Now {
+            submission.delivery = PromptDelivery::Steer;
+        }
+        PreparedPrompt {
+            key: self.key.clone(),
+            submission,
+            confirmed: self.confirmed.clone(),
+            starts_chat: self.starts_chat,
+            command: self.command.clone(),
+            ends_edit: self.ends_edit,
+            comments: self.comments.clone(),
+            repeats: self.repeats.clone(),
+            unclear: self.unclear.clone(),
+            is_unclear: self.is_unclear,
+        }
+    }
+
+    pub fn decide_model(&mut self, model: Option<EngineModelRef>, variant: Option<ReasoningVariantId>) {
+        (self.confirmed.model, self.confirmed.variant) = (model.clone(), variant.clone());
+        (self.submission.model, self.submission.variant) = (model, variant);
+        self.model_decided = true;
+        self.disk_dirty = true;
+        self.saved_for = None;
+    }
+
+    pub fn follow(&mut self, started: &StartedChat) {
+        if self.key == started.slot && self.submission.session_id.as_ref() == Some(&started.session) {
+            self.key.session = Some(started.session.clone());
+            self.disk_dirty = true;
+        }
+    }
+
+    /// Whether this message's words currently sit in the composer / parked draft (`Unknown`).
+    pub const fn is_in_draft(&self) -> bool {
+        matches!(self.place, OutgoingPlace::Unknown { .. })
+    }
+
+    /// Place encoded to disk: when a pre-send `Save { for_engine: Some(engine) }` commits (or an older
+    /// engine from a previous attempt may still hold it), the disk records `Going { engine }` so a crash
+    /// probes `engine` read-only first (Rule 1 & 2).
+    pub(crate) fn persisted_place(&self) -> OutgoingPlace {
+        match (self.place, self.active_step, self.saved_for) {
+            (OutgoingPlace::Here { .. }, Some(ActiveStep::Save { for_engine: Some(engine) }), _) => {
+                OutgoingPlace::Going { engine }
+            }
+            (OutgoingPlace::Here { prior_engine }, _, saved) => match saved.or(prior_engine) {
+                Some(engine) => OutgoingPlace::Going { engine },
+                None => OutgoingPlace::Here { prior_engine: None },
+            },
+            (place, _, _) => place,
+        }
+    }
+
+    pub(crate) fn note_failure(&mut self, now_ms: u64) {
+        self.active_step = None;
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at_ms = Some(RetryWait::At(now_ms.saturating_add(backoff_ms(self.failures))));
+    }
+
+    pub(crate) fn note_queue_refused(&mut self, now_ms: u64) {
+        self.active_step = None;
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at_ms = Some(RetryWait::UntilQueue(now_ms.saturating_add(backoff_ms(self.failures))));
+    }
+
+    pub(crate) fn clear_backoff(&mut self) {
+        self.failures = 0;
+        self.retry_at_ms = None;
+    }
+
+    pub const fn is_backing_off(&self) -> bool {
+        self.retry_at_ms.is_some()
+    }
+
+    pub const fn is_model_decided(&self) -> bool {
+        self.model_decided
+    }
+
+    pub const fn is_from_restart(&self) -> bool {
+        self.from_restart
+    }
+
+    /// Whether this record belongs to the chat of `key`: by session when bound, else by exact window draft key.
+    pub fn belongs_to_chat(&self, key: &DraftKey) -> bool {
+        match (&key.session, &self.submission.session_id, &self.key.session) {
+            (Some(target), Some(sub_ses), _) if target == sub_ses => true,
+            (Some(target), _, Some(key_ses)) if target == key_ses => true,
+            _ => &self.key == key,
+        }
+    }
+
+    pub fn evaluate_send_check(
+        &self,
+        ready: Option<(Option<EngineModelRef>, Option<ReasoningVariantId>)>,
+        blocked: Option<SendBlockReason>,
+        nothing: bool,
+        is_answered: bool,
+        has_lazy: bool,
+    ) -> PrepareDecision {
+        if let Some((model, variant)) = ready {
+            return if self.model_decided && self.submission.model == model && self.submission.variant == variant {
+                PrepareDecision::Proceed
+            } else {
+                PrepareDecision::DecideModel(model, variant)
+            };
+        }
+        let silent =
+            nothing || blocked.is_none() || blocked == Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
+        if self.model_decided && silent {
+            return PrepareDecision::Proceed;
+        }
+        let Some(reason) = blocked.filter(|_| !nothing) else {
+            return PrepareDecision::Wait;
+        };
+        if self.model_decided || is_answered || !has_lazy || !an_engine_may_help(reason) {
+            PrepareDecision::Refuse(reason)
+        } else {
+            PrepareDecision::Proceed
+        }
+    }
+
+    fn session_and_item(&self, id: &MessageId) -> Option<(SessionId, InboxItemId)> {
+        Some((self.submission.session_id.clone()?, InboxItemId::new(id.as_str()).ok()?))
+    }
+}
+
+fn finish_without_session(id: &MessageId, wish: OutgoingWish) -> OutgoingStep {
+    match wish {
+        OutgoingWish::Drop => OutgoingStep::DropLocal { id: id.clone() },
+        OutgoingWish::None | OutgoingWish::BackToDraft | OutgoingWish::Now => {
+            OutgoingStep::ReturnToDraft { id: id.clone() }
+        }
+    }
+}
+
+/// Pure driver: computes at most one next step per record from [`OutgoingWorld`].
+pub fn plan_outgoing_steps(
+    records: &BTreeMap<MessageId, OutgoingRecord>,
+    world: &OutgoingWorld<'_>,
+) -> Vec<OutgoingStep> {
+    let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
+    ordered.sort_by_key(|(id, rec)| (rec.wish != OutgoingWish::Now, *id));
+    ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, world)).collect()
+}
+
+fn plan_one_record(id: &MessageId, rec: &OutgoingRecord, world: &OutgoingWorld<'_>) -> Option<OutgoingStep> {
+    if rec.active_step.is_some() || rec.retry_at_ms.is_some_and(|w| world.now_ms < w.due_ms()) {
+        return None;
+    }
+    if rec.from_restart {
+        let Some(engine) = rec.place.engine() else {
+            return Some(finish_without_session(id, rec.wish));
+        };
+        let target = world.is_running(engine).then_some(engine).or_else(|| world.current_engine.map(|e| e.generation));
+        return Some(match (target, rec.submission.session_id.clone()) {
+            (Some(ask_gen), Some(session)) => OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session },
+            (Some(_), None) => finish_without_session(id, rec.wish),
+            (None, _) => OutgoingStep::PrepareEngine { id: id.clone() },
+        });
+    }
+    match rec.place {
+        OutgoingPlace::Here { prior_engine } => plan_here(id, rec, prior_engine, world),
+        OutgoingPlace::Going { engine } => plan_going(id, rec, engine, world),
+        OutgoingPlace::There { engine } => plan_there(id, rec, engine, world),
+        OutgoingPlace::Leaving { engine, step } => plan_leaving(id, rec, engine, step, world),
+        OutgoingPlace::Unknown { engine, fence } => plan_unknown(id, rec, engine, fence, world),
+    }
+}
+
+fn plan_here(
+    id: &MessageId,
+    rec: &OutgoingRecord,
+    prior_engine: Option<EngineGeneration>,
+    world: &OutgoingWorld<'_>,
+) -> Option<OutgoingStep> {
+    if let Some(old) = prior_engine {
+        let leaves_old = matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft)
+            || world.current_engine.is_none_or(|cur| cur.generation != old);
+        if world.is_running(old)
+            && leaves_old
+            && let Some((session, item)) = rec.session_and_item(id)
+        {
+            return Some(OutgoingStep::Withdraw { id: id.clone(), engine: old, session, item });
+        }
+        if !world.is_running(old)
+            && rec.wish == OutgoingWish::Drop
+            && let (Some(cur), Some(session)) =
+                (world.current_engine.filter(|c| c.generation != old), rec.submission.session_id.clone())
+        {
+            return Some(OutgoingStep::Ask { id: id.clone(), engine: cur.generation, session });
+        }
+    }
+    match rec.wish {
+        OutgoingWish::Drop => Some(OutgoingStep::DropLocal { id: id.clone() }),
+        OutgoingWish::BackToDraft => Some(OutgoingStep::ReturnToDraft { id: id.clone() }),
+        OutgoingWish::None | OutgoingWish::Now => {
+            if (world.blocked_by_call)(id, rec) {
+                return None;
+            }
+            if !rec.model_decided {
+                return Some(OutgoingStep::PrepareEngine { id: id.clone() });
+            }
+            match world.current_engine {
+                Some(eng) if !eng.fence_taken_back => {
+                    if rec.saved_for != Some(eng.generation) {
+                        Some(OutgoingStep::Save { id: id.clone(), for_engine: Some(eng.generation) })
+                    } else {
+                        Some(OutgoingStep::Send { id: id.clone(), engine: eng.generation })
+                    }
+                }
+                _ => Some(OutgoingStep::PrepareEngine { id: id.clone() }),
+            }
+        }
+    }
+}
+
+fn plan_going(
+    id: &MessageId,
+    rec: &OutgoingRecord,
+    engine: EngineGeneration,
+    world: &OutgoingWorld<'_>,
+) -> Option<OutgoingStep> {
+    match rec.wish {
+        OutgoingWish::Drop => Some(OutgoingStep::DropLocal { id: id.clone() }),
+        OutgoingWish::BackToDraft => Some(OutgoingStep::ReturnToDraft { id: id.clone() }),
+        OutgoingWish::None | OutgoingWish::Now => {
+            if !world.is_running(engine) || world.is_revoked(engine) {
+                Some(OutgoingStep::ResetToHere { id: id.clone() })
+            } else if rec.saved_for != Some(engine) {
+                Some(OutgoingStep::Save { id: id.clone(), for_engine: Some(engine) })
+            } else {
+                Some(OutgoingStep::Send { id: id.clone(), engine })
+            }
+        }
+    }
+}
+
+fn plan_there(
+    id: &MessageId,
+    rec: &OutgoingRecord,
+    engine: EngineGeneration,
+    world: &OutgoingWorld<'_>,
+) -> Option<OutgoingStep> {
+    let revoked = world.is_revoked(engine);
+    let must_leave = matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft) || revoked;
+    match (world.engine_of)(engine) {
+        EnginePresence::Running { .. } => {
+            if must_leave {
+                rec.session_and_item(id).map(|(session, item)| OutgoingStep::Withdraw {
+                    id: id.clone(),
+                    engine,
+                    session,
+                    item,
+                })
+            } else {
+                rec.disk_dirty.then(|| OutgoingStep::Save { id: id.clone(), for_engine: Some(engine) })
+            }
+        }
+        EnginePresence::Dormant => {
+            if must_leave || rec.wish == OutgoingWish::Now {
+                Some(OutgoingStep::PrepareEngine { id: id.clone() })
+            } else {
+                rec.disk_dirty.then(|| OutgoingStep::Save { id: id.clone(), for_engine: Some(engine) })
+            }
+        }
+        EnginePresence::Gone => {
+            let next_gen = world.next_valid_engine(engine);
+            match rec.wish {
+                OutgoingWish::Drop => match (next_gen, rec.submission.session_id.clone()) {
+                    (Some(ask_gen), Some(session)) => {
+                        Some(OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session })
+                    }
+                    _ => Some(OutgoingStep::DropLocal { id: id.clone() }),
+                },
+                OutgoingWish::BackToDraft => {
+                    if !revoked && let (Some(ask_gen), Some(session)) = (next_gen, rec.submission.session_id.clone()) {
+                        Some(OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session })
+                    } else {
+                        Some(OutgoingStep::ReturnToDraft { id: id.clone() })
+                    }
+                }
+                OutgoingWish::None | OutgoingWish::Now => {
+                    if revoked || rec.submission.session_id.is_none() {
+                        Some(OutgoingStep::ResetToHere { id: id.clone() })
+                    } else if let (Some(ask_gen), Some(session)) = (next_gen, rec.submission.session_id.clone()) {
+                        Some(OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session })
+                    } else {
+                        Some(OutgoingStep::PrepareEngine { id: id.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn plan_leaving(
+    id: &MessageId,
+    rec: &OutgoingRecord,
+    engine: EngineGeneration,
+    step: LeavingStep,
+    world: &OutgoingWorld<'_>,
+) -> Option<OutgoingStep> {
+    if world.is_running(engine) {
+        return match step {
+            LeavingStep::Withdraw => rec.session_and_item(id).map(|(session, item)| OutgoingStep::Withdraw {
+                id: id.clone(),
+                engine,
+                session,
+                item,
+            }),
+            LeavingStep::Ask => {
+                rec.submission.session_id.clone().map(|session| OutgoingStep::Ask { id: id.clone(), engine, session })
+            }
+        };
+    }
+    match rec.wish {
+        OutgoingWish::Drop => {
+            if let (Some(cur), Some(session)) =
+                (world.current_engine.filter(|c| c.generation != engine), rec.submission.session_id.clone())
+            {
+                Some(OutgoingStep::Ask { id: id.clone(), engine: cur.generation, session })
+            } else {
+                Some(OutgoingStep::DropLocal { id: id.clone() })
+            }
+        }
+        OutgoingWish::BackToDraft => Some(OutgoingStep::ReturnToDraft { id: id.clone() }),
+        OutgoingWish::None | OutgoingWish::Now => Some(OutgoingStep::ResetToHere { id: id.clone() }),
+    }
+}
+
+fn plan_unknown(
+    id: &MessageId,
+    rec: &OutgoingRecord,
+    engine: EngineGeneration,
+    fence: UnknownFence,
+    world: &OutgoingWorld<'_>,
+) -> Option<OutgoingStep> {
+    let ask_or_withdraw = || match fence {
+        UnknownFence::AskingAfterWithdraw => {
+            rec.submission.session_id.clone().map(|session| OutgoingStep::Ask { id: id.clone(), engine, session })
+        }
+        UnknownFence::Untouched => rec.session_and_item(id).map(|(session, item)| OutgoingStep::Withdraw {
+            id: id.clone(),
+            engine,
+            session,
+            item,
+        }),
+        UnknownFence::Cleared => None,
+    };
+    match rec.wish {
+        OutgoingWish::Drop => {
+            if world.is_running(engine) && fence != UnknownFence::Cleared {
+                ask_or_withdraw()
+            } else {
+                Some(OutgoingStep::DropLocal { id: id.clone() })
+            }
+        }
+        OutgoingWish::BackToDraft => {
+            if world.is_running(engine) && fence != UnknownFence::Cleared {
+                ask_or_withdraw()
+            } else {
+                Some(OutgoingStep::ReturnToDraft { id: id.clone() })
+            }
+        }
+        OutgoingWish::None | OutgoingWish::Now => {
+            if world.is_running(engine) && world.is_revoked(engine) && fence != UnknownFence::Cleared {
+                ask_or_withdraw()
+            } else {
+                rec.disk_dirty.then(|| OutgoingStep::Save { id: id.clone(), for_engine: Some(engine) })
+            }
+        }
+    }
+}
+
+impl SessionService {
+    /// Updates `OutgoingRecord`s when a new chat slot becomes a session.
+    pub fn follow_started_outgoing(&mut self, started: &StartedChat) {
+        let mut changed = false;
+        for rec in self.snapshot.outgoing.values_mut() {
+            let before = rec.key.clone();
+            rec.follow(started);
+            changed |= rec.key != before;
+        }
+        if changed {
+            self.snapshot.sync_outgoing_to_unsent();
+        }
+    }
+
+    /// Records whether the model of `id` was already resolved at press time.
+    pub fn set_outgoing_model_decided(&mut self, id: &MessageId, decided: bool) {
+        if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+            rec.model_decided = decided;
+            rec.disk_dirty = true;
+            self.snapshot.sync_outgoing_to_unsent();
+        }
+    }
+
+    /// Assigns the resolved `(model, variant)` to `id` in `Snapshot::outgoing`.
+    pub fn decide_outgoing_model(
+        &mut self,
+        id: &MessageId,
+        model: Option<EngineModelRef>,
+        variant: Option<ReasoningVariantId>,
+    ) {
+        if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+            rec.decide_model(model, variant);
+            self.snapshot.sync_outgoing_to_unsent();
+        }
+    }
+
+    /// Wakes every outgoing record waiting on retry backoff (called when connection or disk is back).
+    pub fn wake_outgoing_backoff(&mut self) {
+        self.wake_outgoing_backoff_if(false);
+    }
+
+    /// Wakes outgoing retry backoff; when `queue_only` is true, wakes only records held back by a full queue.
+    pub fn wake_outgoing_backoff_if(&mut self, queue_only: bool) {
+        for record in self.snapshot.outgoing.values_mut() {
+            if !queue_only || matches!(record.retry_at_ms, Some(RetryWait::UntilQueue(_))) {
+                record.retry_at_ms = None;
+            }
+        }
+    }
+
+    /// Records the user's wish (`Drop`, `BackToDraft`, `Now`) on `id`. Returns `true` if `id` is tracked.
+    pub fn set_outgoing_wish(&mut self, id: &MessageId, wish: OutgoingWish) -> bool {
+        let mut purge_copy = None;
+        {
+            let Some(record) = self.snapshot.outgoing.get_mut(id) else { return false };
+            record.wish = wish;
+            record.retry_at_ms = None;
+            record.disk_dirty = true;
+            if wish == OutgoingWish::Drop {
+                let was_in_draft = record.is_in_draft();
+                let copy = record.clone();
+                if let OutgoingPlace::Unknown { engine, fence } = record.place {
+                    let step = match fence {
+                        UnknownFence::AskingAfterWithdraw => LeavingStep::Ask,
+                        UnknownFence::Untouched | UnknownFence::Cleared => LeavingStep::Withdraw,
+                    };
+                    record.place = OutgoingPlace::Leaving { engine, step };
+                }
+                purge_copy = Some((was_in_draft, copy));
+            }
+        }
+        if let Some((was_in_draft, rec_copy)) = purge_copy {
+            if was_in_draft {
+                self.purge_draft_copies_of(id, &rec_copy);
+            } else {
+                let key = &rec_copy.key;
+                if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
+                    let back = self.back.get(&owner).map(Vec::as_slice).unwrap_or_default();
+                    self.snapshot.keep_unsent_with_back(&owner, back, &mut self.typed);
+                } else {
+                    self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == id);
+                }
+            }
+        }
+        self.snapshot.sync_outgoing_to_unsent();
+        true
+    }
+
+    /// Marks which engine generations currently have a folder taken back from their fence, so
+    /// [`crate::Snapshot::stays_in_old_fence`] reflects untracked or failed-withdraw items accurately.
+    pub fn note_retiring_fence(&mut self, generation: EngineGeneration, fence_taken_back: bool) {
+        if fence_taken_back {
+            self.snapshot.retiring_fences.insert(generation);
+        } else {
+            self.snapshot.retiring_fences.remove(&generation);
+        }
+    }
+
+    /// Marks `step` as started on its record (if any), updating `place` where beginning the step moves it.
+    pub fn begin_outgoing_step(&mut self, step: &OutgoingStep) {
+        match step {
+            OutgoingStep::Save { id, for_engine } => {
+                let mut strip_rec = None;
+                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    let was_here = rec.persisted_place().is_here();
+                    rec.active_step = Some(ActiveStep::Save { for_engine: *for_engine });
+                    if was_here && !rec.persisted_place().is_here() && !rec.is_in_draft() {
+                        strip_rec = Some(rec.clone());
+                    }
+                }
+                if let Some(rec_copy) = strip_rec {
+                    let key = &rec_copy.key;
+                    if self.typed.of(key).is_some() && self.typed.is_current(key) {
+                        self.snapshot.keep_unsent(key, &mut self.typed);
+                    } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
+                        self.snapshot.keep_unsent(&owner, &mut self.typed);
+                    } else {
+                        self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == id);
+                    }
+                }
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            OutgoingStep::Send { id, engine } => {
+                let prepared = self.snapshot.outgoing.get(id).map(OutgoingRecord::to_prepared);
+                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    rec.place = OutgoingPlace::Going { engine: *engine };
+                    rec.active_step = Some(ActiveStep::Send { engine: *engine });
+                }
+                if let Some(prepared) = prepared {
+                    self.begin_prompt_submission(prepared);
+                }
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            OutgoingStep::Withdraw { id, engine, .. } => {
+                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    if !rec.is_in_draft() || rec.wish == OutgoingWish::Drop {
+                        rec.place = OutgoingPlace::Leaving { engine: *engine, step: LeavingStep::Withdraw };
+                    }
+                    rec.active_step = Some(ActiveStep::Withdraw { engine: *engine });
+                    rec.disk_dirty = true;
+                }
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            OutgoingStep::Ask { id, engine, .. } => {
+                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    if !rec.is_in_draft() || rec.wish == OutgoingWish::Drop {
+                        rec.place = OutgoingPlace::Leaving { engine: *engine, step: LeavingStep::Ask };
+                    }
+                    rec.active_step = Some(ActiveStep::Ask { engine: *engine });
+                }
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            OutgoingStep::DropLocal { id } => {
+                self.finish_outgoing_drop(id);
+            }
+            OutgoingStep::ReturnToDraft { id } => {
+                self.finish_outgoing_return_to_draft(id);
+            }
+            OutgoingStep::ResetToHere { id } => {
+                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    if matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Leaving { .. }) {
+                        rec.is_unclear = true;
+                    }
+                    rec.place = OutgoingPlace::Here { prior_engine: None };
+                    rec.active_step = None;
+                    rec.saved_for = None;
+                    rec.clear_backoff();
+                    rec.disk_dirty = true;
+                }
+                self.snapshot.submissions.remove(id);
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            OutgoingStep::PrepareEngine { .. } => {}
+        }
+    }
+
+    /// A queued background job (`Save`, `Send`, `Withdraw`, `Ask`) was refused by a full lane or cancelled
+    /// before running: ends ONLY that step and schedules backoff retry (woken immediately when lane drains).
+    pub fn outgoing_step_not_begun(&mut self, id: &MessageId, now_ms: u64) {
+        let send_engine = self.snapshot.outgoing.get(id).and_then(|rec| match rec.active_step {
+            Some(ActiveStep::Send { engine }) => Some(engine),
+            _ => None,
+        });
+        if send_engine.is_some()
+            && let Some(sub) = self.snapshot.submissions.get_mut(id)
+        {
+            if let Some(cause) = sub.unconfirmed {
+                if let Some(prev) = sub.sent_before.take() {
+                    sub.submission = prev;
+                }
+                sub.state = SubmissionState::Unconfirmed { cause };
+            } else {
+                self.snapshot.submissions.remove(id);
+            }
+        }
+        if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+            if let Some(engine) = send_engine {
+                rec.place = OutgoingPlace::Here { prior_engine: rec.is_unclear.then_some(engine) };
+            }
+            rec.note_queue_refused(now_ms);
+        }
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// Settles a `Save` step (`saved == true` when `UnsentTextsFileStore::commit` succeeded).
+    pub fn settle_outgoing_save(
+        &mut self,
+        id: &MessageId,
+        for_engine: Option<EngineGeneration>,
+        saved: bool,
+        now_ms: u64,
+    ) {
+        let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
+        if matches!(rec.active_step, Some(ActiveStep::Save { .. })) {
+            rec.active_step = None;
+        }
+        if saved {
+            if let Some(eng) = for_engine {
+                rec.saved_for = Some(eng);
+            }
+            rec.disk_dirty = false;
+            rec.clear_backoff();
+        } else {
+            rec.disk_dirty = true;
+            rec.note_failure(now_ms);
+        }
+    }
+
+    /// Settles a `Withdraw` (`CancelQueued`) step on `engine`. Always transitions to `Ask` so the read-only
+    /// probe determines whether the message is truly absent, still queued, or already delivered (Rule 3 & 4).
+    pub fn settle_outgoing_withdraw(
+        &mut self,
+        id: &MessageId,
+        engine: EngineGeneration,
+        _result: Result<(), ControlFailure>,
+    ) {
+        let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
+        if rec.active_step != Some(ActiveStep::Withdraw { engine }) {
+            return;
+        }
+        rec.active_step = None;
+        if matches!(rec.place, OutgoingPlace::Unknown { engine: e, .. } if e == engine)
+            && rec.wish != OutgoingWish::Drop
+        {
+            rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::AskingAfterWithdraw };
+        } else if rec.place.engine() == Some(engine) {
+            rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Ask };
+        }
+        rec.disk_dirty = true;
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// Settles a read-only `Ask` (`probe_queued`) step on `engine`.
+    pub fn settle_outgoing_ask(
+        &mut self,
+        id: &MessageId,
+        engine: EngineGeneration,
+        outcome: QueuedProbe,
+        engine_fence_taken_back: bool,
+        now_ms: u64,
+    ) {
+        let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
+        if matches!(rec.active_step, Some(ActiveStep::Ask { engine: e }) if e == engine) {
+            rec.active_step = None;
+        }
+        match outcome {
+            QueuedProbe::StillUnknown => {
+                rec.note_failure(now_ms);
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            QueuedProbe::Delivered => {
+                rec.clear_backoff();
+                self.settle_outgoing_delivered(id);
+            }
+            QueuedProbe::StillQueued => {
+                let was_restart = rec.from_restart;
+                let was_there_on_gone =
+                    !was_restart && matches!(rec.place, OutgoingPlace::There { engine: old } if old != engine);
+                rec.from_restart = false;
+                if (was_restart || was_there_on_gone)
+                    && !engine_fence_taken_back
+                    && matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
+                {
+                    rec.clear_backoff();
+                    let mut rec_copy = rec.clone();
+                    rec_copy.place = OutgoingPlace::There { engine };
+                    rec_copy.disk_dirty = true;
+                    let sub_rec = self.make_admitted_submission_record(&rec_copy);
+                    self.record_admitted(&sub_rec);
+                    self.purge_draft_copies_of(id, &rec_copy);
+                    self.snapshot.outgoing.insert(id.clone(), rec_copy);
+                    self.snapshot.submissions.remove(id);
+                } else {
+                    if rec.is_in_draft() && rec.wish != OutgoingWish::Drop {
+                        rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched };
+                    } else {
+                        rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw };
+                    }
+                    rec.note_failure(now_ms);
+                    rec.disk_dirty = true;
+                }
+                self.snapshot.sync_outgoing_to_unsent();
+            }
+            QueuedProbe::Absent => {
+                rec.clear_backoff();
+                if let Some(session) = rec.submission.session_id.clone() {
+                    if let Some(ids) = self.snapshot.admitted.get_mut(&session) {
+                        ids.retain(|admitted| admitted != id);
+                    }
+                    if let Ok(item) = InboxItemId::new(id.as_str())
+                        && let Some(timeline) = self.snapshot.timelines.get_mut(&session)
+                    {
+                        timeline.dock_mut().apply(InboxEvent::Cancelled { id: item });
+                    }
+                }
+                let (wish, from_restart, already_in_draft) = (rec.wish, rec.from_restart, rec.is_in_draft());
+                match wish {
+                    OutgoingWish::Drop => self.finish_outgoing_drop(id),
+                    OutgoingWish::BackToDraft => self.finish_outgoing_return_to_draft(id),
+                    OutgoingWish::None | OutgoingWish::Now => {
+                        if from_restart {
+                            self.finish_outgoing_return_to_draft(id);
+                        } else if already_in_draft {
+                            if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                                rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::Cleared };
+                                rec.disk_dirty = true;
+                            }
+                            self.snapshot.sync_outgoing_to_unsent();
+                        } else {
+                            if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                                rec.place = OutgoingPlace::Here { prior_engine: None };
+                                rec.saved_for = None;
+                                rec.disk_dirty = true;
+                            }
+                            self.snapshot.submissions.remove(id);
+                            self.snapshot.sync_outgoing_to_unsent();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and any draft.
+    pub(crate) fn finish_outgoing_drop(&mut self, id: &MessageId) {
+        if let Some(rec) = self.snapshot.outgoing.remove(id) {
+            self.purge_draft_copies_of(id, &rec);
+            if rec.key.session.is_none()
+                && let Some(session) = &rec.submission.session_id
+                && !self.snapshot.is_admitted(id)
+            {
+                self.snapshot.chat_not_begun(session);
+            }
+        }
+        self.snapshot.submissions.remove(id);
+        self.release_unused_latest(id);
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// Completes returning `id` to its draft (open window or `closed_chat_drafts`, plus `unsent` on disk)
+    /// and removes `id` from `outgoing`. If `id` had already been sent toward an engine (e.g. restored after
+    /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord` so resending reuses `id`.
+    pub fn finish_outgoing_return_to_draft(&mut self, id: &MessageId) {
+        let mut keep_id_for_retry = None;
+        if let Some(rec) = self.snapshot.outgoing.remove(id) {
+            let landed_key = if !rec.is_in_draft() { self.put_back(rec.to_prepared()) } else { rec.key.clone() };
+            if rec.place.engine().is_some() && rec.wish != OutgoingWish::BackToDraft {
+                keep_id_for_retry = Some((landed_key, rec));
+            } else if rec.key.session.is_none()
+                && let Some(session) = &rec.submission.session_id
+                && !self.snapshot.is_admitted(id)
+            {
+                self.snapshot.chat_not_begun(session);
+            }
+        }
+        if let Some((landed_key, rec)) = keep_id_for_retry {
+            let mut sub = self.make_admitted_submission_record(&rec);
+            sub.key = landed_key.clone();
+            sub.state = SubmissionState::Unconfirmed {
+                cause: codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed,
+            };
+            sub.unconfirmed = Some(codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed);
+            self.snapshot.latest.insert(landed_key, id.clone());
+            self.snapshot.submissions.insert(id.clone(), sub);
+        } else {
+            self.snapshot.submissions.remove(id);
+            self.release_unused_latest(id);
+        }
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    fn release_unused_latest(&mut self, id: &MessageId) {
+        self.snapshot.latest.retain(|_, latest| latest != id || self.snapshot.submissions.contains_key(id));
+    }
+
+    fn make_admitted_submission_record(&self, rec: &OutgoingRecord) -> SubmissionRecord {
+        SubmissionRecord {
+            key: rec.key.clone(),
+            submission: rec.submission.clone(),
+            confirmed: rec.confirmed.clone(),
+            state: SubmissionState::Sending,
+            unconfirmed: None,
+            seq: self.snapshot.tier_seq.saturating_add(1),
+            sent_before: None,
+            sent_before_seq: None,
+            prior_unconfirmed_tier: None,
+            command: rec.command.clone(),
+            repeats: rec.repeats.clone(),
+            unclear: rec.unclear.clone(),
+            ends_edit: rec.ends_edit,
+            is_stopped: false,
+            comments: rec.comments.clone(),
+        }
+    }
+
+    /// Settles `id` as delivered (seen as a user message of the chat): updates admission projection,
+    /// purges any open draft, parked `closed_chat_drafts`, and `unsent` copies by id, and ends `outgoing`.
+    pub(crate) fn settle_outgoing_delivered(&mut self, id: &MessageId) {
+        if let Some(mut sub) = self.snapshot.submissions.remove(id) {
+            if let Some(previous) = sub.sent_before.take() {
+                sub.submission = previous;
+                if let Some(previous_seq) = sub.sent_before_seq.take() {
+                    sub.seq = previous_seq;
+                }
+            }
+            self.record_admitted(&sub);
+        } else if let Some(rec) = self.snapshot.outgoing.get(id).cloned()
+            && !self.snapshot.is_admitted(id)
+        {
+            let sub = self.make_admitted_submission_record(&rec);
+            self.record_admitted(&sub);
+        }
+        let removed = self.snapshot.outgoing.remove(id);
+        self.purge_draft_copies_by_id(id, removed.as_ref());
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// ONE function that removes an arrived message (and any earlier messages it repeated) by id from:
+    /// 1. Every open window draft (`drafts`, `back`, `comments`),
+    /// 2. Any parked windowless draft (`closed_chat_drafts`), and
+    /// 3. The persisted unsent texts (`unsent`).
+    pub(crate) fn purge_draft_copies_of(&mut self, message: &MessageId, rec: &OutgoingRecord) {
+        self.purge_draft_copies_by_id(message, Some(rec));
+    }
+
+    pub(crate) fn purge_draft_copies_by_id(&mut self, message: &MessageId, rec: Option<&OutgoingRecord>) {
+        let is_gone =
+            |id: &MessageId| id == message || rec.is_some_and(|r| r.repeats.iter().any(|rep| &rep.message == id));
+
+        // 1. Open window drafts (`drafts`, `back`, `comments`).
+        let mut keys_to_clean: BTreeSet<DraftKey> = self
+            .back
+            .iter()
+            .filter(|(_, back)| back.iter().any(|r| is_gone(&r.message)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if let Some(rec) = rec {
+            keys_to_clean.insert(rec.key.clone());
+        }
+
+        for key in keys_to_clean {
+            let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
+            let back = self.back.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let is_back = back.iter().any(|repeated| is_gone(&repeated.message));
+            if is_back {
+                draft.text = without(&draft.text, back, is_gone);
+                if let Some(rec) = rec {
+                    draft.attachments.retain(|file| {
+                        !rec.confirmed.attachments.contains(file)
+                            || !crate::prompt::same_revision(
+                                rec.confirmed.revisions.get(&file.url),
+                                draft.revisions.get(&file.url),
+                            )
+                    });
+                    draft.prune_revisions();
+                    if (&draft.model, &draft.variant) == (&rec.confirmed.model, &rec.confirmed.variant) {
+                        (draft.model, draft.variant) = (None, None);
+                    }
+                    if rec.comments.is_sure && !rec.comments.is_empty() {
+                        self.snapshot.without_comments_of(&key, &rec.comments);
+                    }
+                } else if draft.text.is_empty() {
+                    draft.attachments.clear();
+                    draft.revisions.clear();
+                    (draft.model, draft.variant, draft.agent) = (None, None, None);
+                    self.snapshot.clear_comments(&key);
+                }
+            }
+            if let Some(rec) = rec
+                && key == rec.key
+            {
+                draft.agent = draft.agent.filter(|agent| Some(agent) != rec.confirmed.agent.as_ref());
+            }
+            if !draft.is_blank() {
+                self.snapshot.drafts.insert(key.clone(), draft);
+            }
+            if let Some(back) = self.back.get_mut(&key) {
+                back.retain(|repeated| !is_back || !is_gone(&repeated.message));
+            }
+            if is_back {
+                let remaining = self.back.get(&key).cloned().unwrap_or_default();
+                self.snapshot.keep_unsent_with_back(&key, &remaining, &mut self.typed);
+            }
+            self.release_attachments(&key);
+        }
+
+        // 2. Parked windowless draft (`closed_chat_drafts`).
+        let slots: Vec<Option<SessionId>> = self
+            .snapshot
+            .closed_chat_drafts
+            .iter()
+            .filter(|(_, parked)| {
+                parked.back.iter().any(|r| is_gone(&r.message))
+                    || parked.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id))
+            })
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for slot in slots {
+            let mut remove_slot = false;
+            if let Some(parked) = self.snapshot.closed_chat_drafts.get_mut(&slot) {
+                parked.draft.text = without(&parked.draft.text, &parked.back, is_gone);
+                parked.back.retain(|repeated| !is_gone(&repeated.message));
+                if parked.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id)) {
+                    parked.returned_submission = None;
+                }
+                if let Some(rec) = rec {
+                    parked.draft.attachments.retain(|file| {
+                        !rec.confirmed.attachments.contains(file)
+                            || !crate::prompt::same_revision(
+                                rec.confirmed.revisions.get(&file.url),
+                                parked.draft.revisions.get(&file.url),
+                            )
+                    });
+                    parked.draft.prune_revisions();
+                    if (&parked.draft.model, &parked.draft.variant) == (&rec.confirmed.model, &rec.confirmed.variant) {
+                        (parked.draft.model, parked.draft.variant) = (None, None);
+                    }
+                    if parked.draft.agent == rec.confirmed.agent {
+                        parked.draft.agent = None;
+                    }
+                    if rec.comments.is_sure {
+                        parked.comments.retain(|c| !rec.comments.taken().iter().any(|taken| taken.is_same_revision(c)));
+                    }
+                    if parked.back.is_empty() && parked.tier == rec.submission.tier {
+                        parked.tier = None;
+                    }
+                } else if parked.draft.text.is_empty() && parked.back.is_empty() {
+                    parked.draft = Draft::default();
+                    parked.comments.clear();
+                    parked.tier = None;
+                }
+                remove_slot = parked.draft.is_blank() && parked.comments.is_empty() && parked.back.is_empty();
+            }
+            if remove_slot {
+                self.snapshot.closed_chat_drafts.remove(&slot);
+            }
+            let has_open_typed = self.typed.last_typed(|k| k.session == slot).is_some();
+            if has_open_typed {
+                // Open window already synced `unsent`.
+            } else if let Some(parked) = self.snapshot.closed_chat_drafts.get(&slot) {
+                self.snapshot.unsent.keep_parked(slot, parked);
+            } else {
+                self.snapshot.unsent.remove_chat(&slot);
+            }
+        }
+
+        // 3. Synchronize or purge `unsent.chats` entries.
+        if let Some(rec) = rec {
+            for slot in [rec.key.session.clone(), rec.submission.session_id.clone()] {
+                if let Some(open_key) = self.typed.last_typed(|k| k.session == slot).cloned() {
+                    let back = self.back.get(&open_key).map(Vec::as_slice).unwrap_or_default();
+                    self.snapshot.keep_unsent_with_back(&open_key, back, &mut self.typed);
+                } else if !self.snapshot.closed_chat_drafts.contains_key(&slot) {
+                    self.snapshot.unsent.strip_record(slot.as_ref(), rec, is_gone);
+                }
+            }
+        } else {
+            self.snapshot.unsent.strip_by_id(is_gone);
+        }
+    }
+
+    /// Engine SSE reported `InboxEvent::Enqueued` for `item` on `generation`.
+    pub(crate) fn on_outgoing_inbox_enqueued(&mut self, generation: EngineGeneration, item: &InboxItemId) {
+        let Ok(id) = MessageId::new(item.as_str()) else { return };
+        let should_admit = self.snapshot.outgoing.get(&id).is_some_and(|rec| {
+            matches!(
+                rec.place,
+                OutgoingPlace::Going { engine } | OutgoingPlace::Unknown { engine, .. } if engine == generation
+            ) || (rec.from_restart && matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Going { .. }))
+        });
+        if should_admit {
+            if self.snapshot.submissions.contains_key(&id) {
+                let _ = self.settle_prompt_submission(&id, PromptReceipt::from(PromptAdmission::Admitted));
+            }
+            let rec_for_purge = self.snapshot.outgoing.get(&id).filter(|r| r.is_in_draft()).cloned();
+            if let Some(rec_copy) = rec_for_purge {
+                self.purge_draft_copies_of(&id, &rec_copy);
+            }
+            if let Some(rec) = self.snapshot.outgoing.get_mut(&id) {
+                rec.place = OutgoingPlace::There { engine: generation };
+                if matches!(rec.active_step, Some(ActiveStep::Send { engine }) if engine == generation) {
+                    rec.active_step = None;
+                }
+                rec.from_restart = false;
+                rec.disk_dirty = true;
+                rec.clear_backoff();
+            }
+            self.snapshot.sync_outgoing_to_unsent();
+        }
+    }
+
+    /// Whether `id` still awaits the outcome of a `Send` step targeting `engine` (false if SSE
+    /// `InboxEnqueued` already moved `id` past `Going { engine }`, or if `id` already ended).
+    pub fn outgoing_awaits_send_from(&self, id: &MessageId, engine: Option<EngineGeneration>) -> bool {
+        let Some(engine) = engine else { return true };
+        match self.snapshot.outgoing.get(id) {
+            Some(rec) => {
+                rec.active_step == Some(ActiveStep::Send { engine }) || rec.place == OutgoingPlace::Going { engine }
+            }
+            None => self.snapshot.submissions.contains_key(id),
+        }
+    }
+
+    /// Synchronizes `OutgoingRecord` when `settle_prompt_submission` finishes a `Send` attempt.
+    pub(crate) fn sync_outgoing_after_send_settled(&mut self, id: &MessageId, outcome: &SubmitOutcome) {
+        let engine = self
+            .snapshot
+            .outgoing
+            .get(id)
+            .and_then(|rec| rec.place.engine())
+            .unwrap_or_else(|| EngineGeneration::new(1));
+
+        match outcome {
+            SubmitOutcome::Admitted { session_id, .. } => {
+                let already_delivered = session_id
+                    .as_ref()
+                    .and_then(|ses| self.snapshot.timeline(ses))
+                    .is_some_and(|t| t.message(id).is_some());
+                let mut release_key = None;
+                if already_delivered {
+                    release_key = self.snapshot.outgoing.remove(id).map(|rec| rec.key);
+                } else if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    if matches!(rec.active_step, Some(ActiveStep::Send { .. })) {
+                        rec.active_step = None;
+                    }
+                    if !matches!(rec.place, OutgoingPlace::Leaving { .. }) {
+                        rec.place = OutgoingPlace::There { engine };
+                    }
+                    if let Some(ses) = session_id
+                        && rec.key.session.is_none()
+                    {
+                        rec.key.session = Some(ses.clone());
+                    }
+                    rec.from_restart = false;
+                    rec.clear_backoff();
+                    rec.disk_dirty = true;
+                    release_key = Some(rec.key.clone());
+                }
+                if let Some(key) = release_key {
+                    self.release_attachments(&key);
+                    self.let_go(&key);
+                }
+            }
+            SubmitOutcome::Rejected { .. } => {
+                if let Some(rec) = self.snapshot.outgoing.remove(id)
+                    && rec.wish == OutgoingWish::Drop
+                {
+                    self.purge_draft_copies_of(id, &rec);
+                }
+            }
+            SubmitOutcome::Unconfirmed { .. } => {
+                let mut drop_copy = None;
+                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
+                    if matches!(rec.active_step, Some(ActiveStep::Send { .. })) {
+                        rec.active_step = None;
+                    }
+                    rec.is_unclear = true;
+                    rec.clear_backoff();
+                    rec.disk_dirty = true;
+                    if rec.wish == OutgoingWish::Drop {
+                        rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw };
+                        drop_copy = Some(rec.clone());
+                    } else {
+                        rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched };
+                    }
+                }
+                if let Some(rec_copy) = drop_copy {
+                    self.purge_draft_copies_of(id, &rec_copy);
+                }
+            }
+        }
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// Leaves any unsent `Here` outgoing records or unanswered chat in `slot`, returning the session id if bound.
+    pub fn leave_here_or_unanswered(&mut self, slot: &DraftKey) -> Option<SessionId> {
+        let ids: Vec<_> = self
+            .snapshot
+            .outgoing
+            .iter()
+            .filter(|(_, r)| r.place.is_here() && &r.key == slot)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let unsent = ids.iter().filter_map(|id| self.leave_unsent_outgoing(id)).last();
+        self.leave_unanswered_chat(slot).or(unsent)
+    }
+
+    /// Returns all `Here` outgoing records matching `of` back to their draft.
+    pub fn take_back_here_matching(&mut self, of: impl Fn(&DraftKey) -> bool) -> Vec<(MessageId, WindowId)> {
+        let ids: Vec<_> = self
+            .snapshot
+            .outgoing
+            .iter()
+            .filter(|(_, r)| r.place.is_here() && of(&r.key))
+            .map(|(id, r)| (id.clone(), r.key.window))
+            .collect();
+        for (id, _) in &ids {
+            self.finish_outgoing_return_to_draft(id);
+        }
+        ids
+    }
+
+    /// Prepares a new outgoing submission with resolved draft model, comments, and `model_decided`.
+    pub fn prepare_outgoing_submission(
+        &mut self,
+        key: &DraftKey,
+        choice: (Option<EngineModelRef>, Option<ReasoningVariantId>, bool),
+        directory: CanonicalDirectory,
+        delivery: PromptDelivery,
+        ids: &dyn IdMintPort,
+        outdated: &[CommentedLine],
+    ) -> Result<MessageId, DomainError> {
+        let (model, variant, is_decided) = choice;
+        self.apply(Command::SetDraftModel { key: key.clone(), model, variant })?;
+        let prepared = self.prepare_with_comments(
+            key,
+            directory,
+            PromptOrigin::for_followup(delivery),
+            ids,
+            &|line: &CommentedLine| outdated.contains(line),
+        )?;
+        let id = prepared.submission().message_id.clone();
+        self.set_outgoing_model_decided(&id, is_decided);
+        Ok(id)
+    }
+
+    /// Settles a completed `Withdraw` or `Ask` step outcome.
+    pub fn settle_step_outcome(&mut self, outcome: StepOutcome, now_ms: u64) {
+        match outcome {
+            StepOutcome::Withdrawn { id, engine, result } => {
+                self.settle_outgoing_withdraw(&id, engine, result);
+            }
+            StepOutcome::Asked { id, engine, probe, fence_revoked } => {
+                let revoked = fence_revoked || self.snapshot.is_fence_retiring(engine);
+                self.settle_outgoing_ask(&id, engine, probe, revoked, now_ms);
+            }
+        }
+    }
+
+    /// Settles a completed wire send attempt and returns the domain effects for the host to raise.
+    pub fn end_outgoing_send(
+        &mut self,
+        id: &MessageId,
+        sent_engine: Option<EngineGeneration>,
+        receipt: PromptReceipt,
+        is_current: bool,
+        now_ms: u64,
+    ) -> EndedOutgoingSend {
+        if !self.outgoing_awaits_send_from(id, sent_engine) {
+            return EndedOutgoingSend::default();
+        }
+        if matches!(receipt.held_back, Some(HeldBack::DiskWriteFailed)) {
+            self.outgoing_step_not_begun(id, now_ms);
+            return EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };
+        }
+        let sub_rec = self.snapshot.submissions.get(id);
+        let sent_in = sub_rec.map(|r| r.key.clone());
+        let called = sub_rec.filter(|r| may_call(&r.submission)).and_then(|r| r.submission.session_id.clone());
+        if self.settle_stopped(id, &receipt) {
+            return EndedOutgoingSend { call_stopped: called, ..EndedOutgoingSend::default() };
+        }
+        if let Some(why) = receipt.held_back {
+            self.prompt_not_sent(id);
+            let mut out = EndedOutgoingSend::default();
+            if let Some(key) = sent_in {
+                match why {
+                    HeldBack::CommandUnread => out.command_unread = Some(key),
+                    HeldBack::File(f) => out.refused_file = Some((key, f)),
+                    HeldBack::DiskWriteFailed => {}
+                }
+            }
+            return out;
+        }
+        let receipt = if is_current || receipt.definitely_refused() {
+            receipt
+        } else {
+            PromptReceipt { command: receipt.command, ..PromptReceipt::unanswered() }
+        };
+        let Ok(outcome) = self.settle_prompt_submission(id, receipt) else {
+            return EndedOutgoingSend::default();
+        };
+        let mut out = EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };
+        if matches!(outcome, SubmitOutcome::Rejected { .. } | SubmitOutcome::Unconfirmed { .. }) {
+            out.read_again = called;
+        }
+        match outcome {
+            SubmitOutcome::Admitted { .. } => out.admitted = true,
+            SubmitOutcome::Rejected { error, .. } => {
+                if let Some(key) = sent_in.filter(|_| !self.snapshot.submissions.contains_key(id)) {
+                    out.refused_prompt = Some((key, error));
+                }
+            }
+            SubmitOutcome::Unconfirmed { .. } => out.unconfirmed = true,
+        }
+        out
+    }
+}
+
+impl crate::Snapshot {
+    pub fn here_ids(&self) -> Vec<(MessageId, bool)> {
+        self.outgoing.iter().filter(|(_, r)| r.place.is_here()).map(|(id, r)| (id.clone(), r.from_restart)).collect()
+    }
+
+    pub fn unconfirmed_in_window(&self, window: WindowId) -> impl Iterator<Item = (&SessionId, &MessageId)> {
+        self.submissions.values().filter_map(move |r| {
+            (r.key.window == window && matches!(r.state, SubmissionState::Unconfirmed { .. }))
+                .then_some((r.submission.session_id.as_ref()?, &r.submission.message_id))
+        })
+    }
+}

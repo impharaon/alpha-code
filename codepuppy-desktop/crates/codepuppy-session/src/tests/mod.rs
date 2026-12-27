@@ -13,6 +13,7 @@ mod identity;
 mod media_prefetch;
 mod model;
 mod on_its_way;
+mod outgoing_model;
 mod prompt;
 mod record;
 mod recovery;

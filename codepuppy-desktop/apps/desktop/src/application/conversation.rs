@@ -15,8 +15,7 @@ use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
     CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal,
-    MAX_ATTACHMENT_BYTES, QueuedMoveEvent, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts,
-    classify_attachment,
+    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
 use feature_account::AccountRead;
@@ -25,7 +24,7 @@ use self::composer::ComposerList;
 use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
-use self::sending::WaitingSend;
+use self::sending::HostSend;
 use self::unsent::KeptTexts;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
@@ -51,8 +50,8 @@ pub(super) struct ConversationScope {
     trusted: Option<TrustedBindingSet>,
     /// What the engine was asked about running turns, with what it answered.
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
-    /// The messages that wait for an engine or for what is not known yet, in the order they were sent.
-    waiting: Vec<WaitingSend>,
+    /// Per-message host startup/model state for active [`codepuppy_session::OutgoingRecord`]s.
+    host_sends: BTreeMap<MessageId, HostSend>,
     /// What each folder has for a message to name, as the engine said last.
     offers: BTreeMap<CanonicalDirectory, FolderOffers>,
     usages: ChatUsages,
@@ -178,8 +177,8 @@ pub(super) enum ConversationEffect {
     AttachedAgain(SessionId),
     /// More happened in a chat while the engine said how full it is.
     UsageDue(SessionId),
-    /// A step of withdrawing/probing a queued message off a retiring engine fence completed.
-    QueuedHandover(QueuedMoveEvent),
+    /// An outgoing step finished on a background lane; pump the pure outgoing driver again.
+    PumpOutgoing,
 }
 
 /// A file that was attached and is being read.
@@ -213,14 +212,18 @@ impl ConversationScope {
         self.session.snapshot()
     }
 
-    /// Whether a message waits for the engine to start.
-    pub(super) fn is_starting(&self) -> bool {
-        self.waiting.iter().any(WaitingSend::waits_for_engine)
+    pub(super) fn wake_outgoing_backoff(&mut self, queue_only: bool) {
+        self.session.wake_outgoing_backoff_if(queue_only);
     }
 
-    /// How many messages wait, for whatever it is.
+    /// Whether a message waits for the engine to start.
+    pub(super) fn is_starting(&self) -> bool {
+        self.host_sends.values().any(HostSend::waits_for_engine)
+    }
+
+    /// How many messages wait here to leave for an engine.
     pub(super) fn waiting(&self) -> usize {
-        self.waiting.len()
+        self.session.snapshot().outgoing.values().filter(|rec| rec.place.is_here() && !rec.is_backing_off()).count()
     }
 
     /// Why the last send of the chat `key` went nowhere.
@@ -270,10 +273,6 @@ impl ConversationScope {
     /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
     /// was.
     pub(super) fn cleared(&mut self, written_since: bool) -> LeftChats {
-        let waiting = std::mem::take(&mut self.waiting).into_iter();
-        let (stay, go): (Vec<_>, Vec<_>) = waiting.partition(|send| written_since && send.key().session.is_none());
-        self.waiting = stay;
-        go.into_iter().for_each(|send| self.session.give_back(send.prepared));
         let usages = self.usages.forget();
         let unsent = self.unsent.clone();
         let unsent_by_session = std::mem::take(&mut self.unsent_by_session);
@@ -303,9 +302,8 @@ impl ConversationScope {
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
         }
-        for send in &self.waiting {
-            self.session.waits_here(&send.prepared, &mut before);
-        }
+        self.session.transfer_outgoing_across_clear(&mut before, written_since);
+        self.host_sends.retain(|id, _| self.session.snapshot().outgoing.contains_key(id));
         LeftChats { session: before, usages, unsent, unsent_by_session }
     }
 
@@ -555,7 +553,7 @@ impl HostCore {
             }
             ConversationEffect::AttachedAgain(session) => self.read_clips_again(&session),
             ConversationEffect::UsageDue(session) => self.usage_due(&session),
-            ConversationEffect::QueuedHandover(event) => self.advance_retiring_fence(event),
+            ConversationEffect::PumpOutgoing => self.follow_waiting_sends(),
         }
         Ok(())
     }
@@ -641,8 +639,12 @@ impl HostCore {
 
     /// The stream of the engine broke or came back. Returns the sessions that wait for their history now.
     pub(super) fn stream_moved(&mut self, change: codepuppy_session::Command) -> Vec<SessionId> {
+        let reconnected = matches!(change, codepuppy_session::Command::StreamReconnected { .. });
         // Neither change can fail.
         self.conversation.session.apply(change).ok();
+        if reconnected {
+            self.conversation.session.wake_outgoing_backoff();
+        }
         self.drain_checkpoint_notices();
         self.kernel.redraw();
         let timelines = &self.conversation.snapshot().timelines;
@@ -1234,10 +1236,11 @@ impl HostCore {
     pub(super) fn waiting_send(&self, window: WindowId) -> Option<bool> {
         let key = self.draft_key(window)?;
         self.conversation
-            .waiting
-            .iter()
-            .find(|send| send.key() == &key || key.session.is_some() && send.key().session == key.session)
-            .map(WaitingSend::waits_for_command)
+            .snapshot()
+            .outgoing
+            .values()
+            .find(|rec| rec.place.is_here() && rec.belongs_to_chat(&key))
+            .map(|rec| self.record_has_to_follow(&rec.submission))
     }
 
     /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`
@@ -1705,6 +1708,7 @@ impl DesktopHost {
         core.advance_engine_generation(generation);
         core.kernel.redraw();
         core.conversation.session.apply(codepuppy_session::Command::StreamReconnected { generation }).ok();
+        core.conversation.session.wake_outgoing_backoff();
         core.drain_checkpoint_notices();
     }
 

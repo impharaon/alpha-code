@@ -1600,8 +1600,6 @@ mod tests {
         assert_eq!(connection.join().unwrap(), denied(EgressDenyReason::Unregistered));
     }
 
-    /// The disk fails as a site is taken back. That counts at once, and the next try sees to the disk although nothing
-    /// is left to take back here: else the site was allowed again at the next start.
     /// What let a chat's connections pass, `revision` changes after the engine began.
     fn passes_for(chat: &str, revision: u64) -> EgressPassBasis {
         let directory = CanonicalDirectory::new("/work").unwrap();
@@ -1636,6 +1634,8 @@ mod tests {
         assert_eq!(egress.desk.documents.egress_passes(), Ok(vec![ought(1), ought(2)]));
     }
 
+    /// The disk fails as a site is taken back. That counts at once, and the next try sees to the disk although nothing
+    /// is left to take back here: else the site was allowed again at the next start.
     #[test]
     fn a_site_that_the_disk_did_not_let_go_of_is_taken_off_it_by_the_next_try() {
         let egress = Egress::new();

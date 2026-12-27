@@ -244,6 +244,37 @@ fn no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so() {
     run.quits();
 }
 
+/// A damaged document turns every tool off. The reset moves it away and keeps it, and what was allowed for good goes
+/// with it: the engine goes by what holds without a choice, and the user is asked again.
+#[test]
+fn a_damaged_document_is_put_aside_with_what_was_allowed_for_good() {
+    const COMMAND: &str = "echo written > one.txt";
+    let machine = machine("tool-rules-damaged");
+    let mut run = Run::start(&machine);
+    run.chooses(READ, "Ask", Message::SettingsToolsStateAsk);
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    assert_eq!(run.runs("first", COMMAND, &["allow-always"]).0, [COMMAND]);
+    assert_eq!(run.runs("again", COMMAND, &[]).0, [""; 0]);
+
+    let document = documents(&machine).pop().unwrap();
+    write(&document, b"{");
+    press(&mut run.tools, "settings/tab-general");
+    press(&mut run.tools, "settings/tab-tools");
+    until_within(&mut run.tools, ENGINE_PATIENCE, "the damage", |rt| element(rt, "settings/tools-reset").is_some());
+    let (asked, told) = run.runs("off", COMMAND, &[]);
+    assert!(asked.is_empty() && !told.is_empty(), "{told}");
+
+    press(&mut run.tools, "settings/tools-reset");
+    until_within(&mut run.tools, ENGINE_PATIENCE, "the reset", |rt| {
+        element(rt, "settings/tools-damaged").is_none() && shown(rt, READ) == is(Message::SettingsToolsStateEnabled)
+    });
+    assert_eq!(chosen(&machine), []);
+    let beside = std::fs::read_dir(document.parent().unwrap()).unwrap().map(|entry| entry.unwrap().path());
+    assert_eq!(beside.map(|file| std::fs::read(file).unwrap()).collect::<Vec<_>>(), [b"{"], "it is kept");
+    assert_eq!(run.runs("asked", COMMAND, &["allow-once"]).0, [COMMAND]);
+    run.quits();
+}
+
 /// The tier of a chat decides whether its connections are asked about (EP-09): in the automatic one nobody is
 /// asked, and the page says where they went. Where the user is asked, a site they allow for good is on the page,
 /// and is asked about again as soon as it is taken back there (EP-05).

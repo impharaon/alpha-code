@@ -39,7 +39,6 @@ use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, SavedAt};
-use codepuppy_permissions::tool_policy::EVERYWHERE;
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::components::close_key;
 use codepuppy_ui::host::{Env, Runtime};
@@ -457,26 +456,29 @@ fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
 }
 
 /// A damaged document of the tools is put aside after what was allowed for good in the same place has gone. As long as
-/// one of the two could not be written the page says that this was not saved, and the next press does the rest.
+/// one of the two could not be written the page says that this was not saved, and the next press does the rest. What
+/// was allowed for every place stays.
 #[test]
 fn a_reset_of_the_tools_that_ended_half_way_says_so_and_the_next_press_ends_it() {
     let mut world = World::new("reasons-reset");
     let [is_damaged, is_closed] = [true, false].map(|is_so| Arc::new(AtomicBool::new(is_so)));
     let (damaged, closed, engine) = (is_damaged.clone(), is_closed.clone(), world.engine.state.clone());
     let said = |status, answer| entrypoints::Reply::Json(status, answer);
+    // The engine has a project for every folder, also where there is no repository.
+    let project = codepuppy_engine::project_of(&world.directory()).unwrap().as_str().to_owned();
     // The extension of the engine moves the document away, unless its folder is closed.
     let answer = move |asked: &Asked| match asked.line.strip_prefix("POST /api/rpc/codepuppy.tool-policy/") {
         None => Engine::answer(&mut engine.lock().unwrap(), asked),
         Some("reset") if closed.load(Ordering::SeqCst) => said(400, json!({ "type": "write-failed" })),
         Some("reset") => {
             damaged.store(false, Ordering::SeqCst);
-            said(200, json!({ "output": { "workspace": EVERYWHERE } }))
+            said(200, json!({ "output": { "workspace": project } }))
         }
         Some(_) => {
             let damage = json!({ "status": "quarantined", "reason": "no JSON" });
             let user = if damaged.load(Ordering::SeqCst) { damage } else { json!({ "status": "absent" }) };
             let rules = json!({
-                "version": 1, "partition": { "account": "anonymous", "workspace": EVERYWHERE }, "user": user,
+                "version": 1, "partition": { "account": "anonymous", "workspace": project }, "user": user,
                 "managed": { "status": "ok" }, "classRecords": [], "services": [],
                 "invalid": { "count": 0, "entries": [] },
             });
@@ -484,30 +486,36 @@ fn a_reset_of_the_tools_that_ended_half_way_says_so_and_the_next_press_ends_it()
         }
     };
     Arc::get_mut(&mut world.engine).unwrap().url = serve(answer);
-    let user = partition_of(&ApprovalScope::User, None).unwrap();
-    world.root.compose().policy.save_rules(&[user], &[allowed_command("ls")]).unwrap();
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
+    let project_id = host.workspaces_snapshot().open[0].project.clone();
+    let here = ApprovalScope::Project { workspace_key: project_id.as_str().to_owned(), project_id };
+    let policy = world.root.compose().policy;
+    for (scope, commands) in [(ApprovalScope::User, &["date"][..]), (here, &["ls", "pwd"])] {
+        let rules: Vec<_> = commands.iter().copied().map(allowed_command).collect();
+        policy.save_rules(&[partition_of(&scope, None).unwrap()], &rules).unwrap();
+    }
     press(&mut rt, "settings/tab-tools");
-    let is_listed = |rt: &Runtime<WindowShell>| node(rt, &list_item_key(ALLOWED, 0)).is_some();
-    until(&mut rt, "the damage", |rt| is_listed(rt) && node(rt, "settings/tools-reset").is_some());
+    let is_listed = |rt: &Runtime<WindowShell>, at| node(rt, &list_item_key(ALLOWED, at)).is_some();
+    let listed = |rt: &Runtime<WindowShell>| (0..).take_while(|at| is_listed(rt, *at)).count();
+    until(&mut rt, "the damage", |rt| listed(rt) == 3 && node(rt, "settings/tools-reset").is_some());
 
-    // What the page says then, and whether the document and the rule are still there.
+    // What the page says then, whether the document is still there, and how many rules it lists.
     let mut comes_of = |key: &str| {
         press(&mut rt, key);
         until(&mut rt, "the end of it", |rt| host_of(rt).pending_background_jobs() == 0);
-        (says(&rt, "settings/tools-reset-failed"), is_damaged.load(Ordering::SeqCst), is_listed(&rt))
+        (says(&rt, "settings/tools-reset-failed"), is_damaged.load(Ordering::SeqCst), listed(&rt))
     };
     let not_saved = Some(Message::SettingsToolsNotSaved.key());
     let rules = stored(&world, LayoutKey::PolicyCapabilityRules);
     allow(rules.parent().unwrap(), 0o500);
     let said = comes_of("settings/tools-reset");
     allow(rules.parent().unwrap(), 0o700);
-    assert_eq!(said, (not_saved, true, true), "the rule holds, so the document stays too");
+    assert_eq!(said, (not_saved, true, 3), "the rules hold, so the document stays too");
     is_closed.store(true, Ordering::SeqCst);
-    assert_eq!(comes_of("settings/tools-reset-retry"), (not_saved, true, false));
+    assert_eq!(comes_of("settings/tools-reset-retry"), (not_saved, true, 1));
     is_closed.store(false, Ordering::SeqCst);
-    assert_eq!(comes_of("settings/tools-reset-retry"), (None, false, false));
+    assert_eq!(comes_of("settings/tools-reset-retry"), (None, false, 1));
     assert_eq!(says(&rt, "settings/tools-damaged"), None);
 }
 

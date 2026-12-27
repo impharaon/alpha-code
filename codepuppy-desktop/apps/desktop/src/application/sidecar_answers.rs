@@ -30,7 +30,7 @@ use codepuppy_engine::sidecar_wire::{
     JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
     ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
-use codepuppy_engine::{HostReply, SidecarInbound};
+use codepuppy_engine::{HostReply, ReplyWritten, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
@@ -504,13 +504,13 @@ impl SidecarAnswers {
     ) -> Option<HostReply> {
         let (reply, handover) = self.answer_admitted_pipe(admitted, engine, request_id, asked);
         if let Some(id) = handover {
-            self.note_cloud_handed_over(admitted, &id);
+            self.cloud.note_handed_over(&id);
         }
         reply
     }
 
     /// [`Self::answer_admitted_request`] for a real sidecar pipe caller, returning any paid cloud
-    /// request id whose removal from `PendingRuns` must wait until `SidecarReply::send` succeeds.
+    /// request id whose removal from `PendingRuns` must wait until `SidecarReply::hand_over` succeeds.
     pub fn answer_admitted_pipe(
         &self,
         admitted: &AdmittedAnswer,
@@ -525,8 +525,8 @@ impl SidecarAnswers {
         (self.answer_admitted_non_cloud(admitted, engine, asked), None)
     }
 
-    /// Marks a paid synchronous cloud answer as handed over once the engine pipe accepted the reply.
-    pub fn note_cloud_handed_over(&self, admitted: &AdmittedAnswer, request_id: &RequestId) {
+    /// The engine has the paid cloud answer to `request_id`: the reply with it is `written` into its pipe.
+    pub fn note_cloud_handed_over(&self, admitted: &AdmittedAnswer, request_id: &RequestId, _written: ReplyWritten) {
         if admitted.is_current() {
             admitted.answering(|| self.cloud.note_handed_over(request_id));
         }

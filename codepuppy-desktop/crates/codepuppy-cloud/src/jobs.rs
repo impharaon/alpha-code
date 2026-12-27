@@ -31,7 +31,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
-use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure};
+use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
 use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
 use crate::outcome::CloudCallFailure;
 use crate::tasks::TaskOrder;
@@ -671,6 +671,13 @@ impl Ledger {
     }
 }
 
+/// Whether the paid answer `body` of `tool` is one: every tool answers with a JSON document. Whether that of an image
+/// can be used, its delivery finds out and keeps ([`CloudJobService::deliver_generated_image`]).
+fn is_readable(tool: FirstPartyCloudTool, body: &[u8]) -> bool {
+    tool == FirstPartyCloudTool::ImageGenerate
+        || serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(body)).is_ok()
+}
+
 /// What every handle of one ledger shares.
 struct Shared {
     ledger: Mutex<Ledger>,
@@ -1036,7 +1043,7 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
         open_place: impl FnOnce() -> Result<P, ImageSaveFailure>,
         write_file: impl FnOnce(P, &ArtifactRef, &[u8]) -> Result<(std::path::PathBuf, String), ImageSaveFailure>,
-    ) -> Result<String, CloudCallFailure> {
+    ) -> Result<SavedImage, CloudCallFailure> {
         let Some(_claim) = claim.or_else(|| self.try_claim_delivery(request_id)) else {
             return Err(CloudCallFailure::unknown(
                 "delivery-busy",
@@ -1178,7 +1185,8 @@ impl CloudJobService {
                     }
                 }
                 self.persist_best_effort(ctx.storage);
-                Ok(image.saved_document(&full_path, &bytes))
+                let document = image.saved_document(&full_path, &bytes);
+                Ok(SavedImage { request_id: request_id.clone(), document })
             }
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
@@ -2551,7 +2559,11 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
             Ok(CloudAnswer::Body(body)) => {
-                if await_handover && self.run(&request_id).is_some() {
+                let paid = self.run(&request_id);
+                if paid.as_ref().is_some_and(|run| !is_readable(run.tool, &body)) {
+                    return self.result_lost(request_id, ctx);
+                }
+                if await_handover && paid.is_some() {
                     self.set_state(&request_id, PendingState::Answered { body: body.clone() }, ctx.storage)?;
                 } else {
                     {
@@ -2611,11 +2623,7 @@ impl CloudJobService {
                 self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
-            ReconcileFinding::Received { job: None } => {
-                self.ledger().move_to_lost_results(&request_id)?;
-                self.persist_best_effort(ctx.storage);
-                Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
-            }
+            ReconcileFinding::Received { job: None } => self.result_lost(request_id, ctx),
             ReconcileFinding::NotReceived => {
                 // Proven never received by the server: does not count as a paid attempt (I-46).
                 self.set_attempts(&request_id, 0);
@@ -2627,6 +2635,14 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Unconfirmed { request_id, cause })
             }
         }
+    }
+
+    /// The cloud ran `request_id` and was paid for it, and nobody has its answer: that is kept, so the same call never
+    /// pays for it again.
+    fn result_lost(&self, request_id: RequestId, ctx: &CloudContext<'_>) -> Result<DispatchOutcome, DomainError> {
+        self.ledger().move_to_lost_results(&request_id)?;
+        self.persist_best_effort(ctx.storage);
+        Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
     }
 
     fn set_state(

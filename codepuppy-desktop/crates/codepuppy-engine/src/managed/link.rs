@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::client::wire::lock;
 use crate::multiplexer::{
-    DiagnosticRing, InboundControl, MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome,
+    DiagnosticRing, InboundControl, MultiplexerLimits, MuxError, MuxEvent, PipeMultiplexer, RequestOutcome,
 };
 use crate::sidecar_wire::{
     CredentialsReply, CredentialsSnapshot, EngineRuntime, FatalStartupError, FenceRevision, HostNotice, HostReply,
@@ -84,15 +84,40 @@ impl SidecarReply {
     /// Refused when the answer is of another kind than the request, or the engine that asked is
     /// gone.
     pub fn send(self, reply: &HostReply) -> Result<(), WireError> {
+        self.queue(reply, None)
+    }
+
+    /// [`Self::send`] for an answer whose sender has to know that the engine has it: returns once all of it is in the
+    /// pipe. Refused also when the engine goes before that, or takes nothing more.
+    ///
+    /// Waits for the engine, so never on the thread that reads what it sends.
+    pub fn hand_over(self, reply: &HostReply) -> Result<ReplyWritten, WireError> {
+        let (written, receipt) = mpsc::channel();
+        self.queue(reply, Some(written))?;
+        // The writer drops what it could not write, and everything behind it.
+        receipt.recv().map(ReplyWritten).map_err(|_| WireError::Mux(MuxError::Retired))
+    }
+
+    fn queue(self, reply: &HostReply, written: Option<Sender<()>>) -> Result<(), WireError> {
         if let HostReply::Credentials(CredentialsReply::Current(credentials)) = reply {
             self.shared.keep_out(credentials.secrets());
         }
         let mut state = self.shared.state();
         let State { mux, ledger, .. } = &mut *state;
         let frame = send_reply(mux, ledger, self.ticket, reply)?;
-        state.queue(&frame);
+        state.queue_for(&frame, written);
         Ok(())
     }
+}
+
+/// The proof that an answer went into the pipe of the engine, which only [`SidecarReply::hand_over`] gives.
+#[derive(Debug)]
+pub struct ReplyWritten(());
+
+/// One frame on its way into the pipe, and whoever waits until it is in there.
+struct Outgoing {
+    bytes: Vec<u8>,
+    written: Option<Sender<()>>,
 }
 
 /// A request of the host that the engine has not answered yet.
@@ -252,7 +277,7 @@ struct State {
     /// What the engine said to each revision someone waits for.
     revisions: HashMap<(Revised, u64), Option<RevisionDelivery>>,
     /// `None` once nothing more may be written; the engine then reads the end of its input.
-    writer: Option<Sender<Vec<u8>>>,
+    writer: Option<Sender<Outgoing>>,
     calls: Option<Sender<Arrival>>,
     started: Startup,
     /// Outcomes of the host's requests, for as long as someone waits for them.
@@ -268,9 +293,14 @@ struct State {
 
 impl State {
     fn queue(&self, frame: &PipeFrame) {
+        self.queue_for(frame, None);
+    }
+
+    /// Whoever waits for `written` hears of a frame that does not go out by the end of that channel.
+    fn queue_for(&self, frame: &PipeFrame, written: Option<Sender<()>>) {
         // Every frame the multiplexer makes is encodable; a closed queue means the engine is gone.
         if let (Some(writer), Ok(bytes)) = (&self.writer, frame.encode()) {
-            let _ = writer.send(bytes);
+            let _ = writer.send(Outgoing { bytes, written });
         }
     }
 }
@@ -536,7 +566,7 @@ impl Link {
         mux.begin_generation(generation)?;
         let mut ledger = InboundRequestLedger::new();
         ledger.begin_generation(generation);
-        let (writer, frames) = mpsc::channel::<Vec<u8>>();
+        let (writer, frames) = mpsc::channel::<Outgoing>();
         let (calls, received) = mpsc::channel();
         let shared = Arc::new(Shared {
             generation,
@@ -565,9 +595,13 @@ impl Link {
         let Pipes { mut stdin, stdout, stderr } = pipes;
         let (reader, output) = (Arc::clone(&link.shared), Arc::clone(&link.shared));
         let pumping = spawn("engine-pipe-write", move || {
-            for bytes in frames {
+            for Outgoing { bytes, written } in frames {
                 if stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_err() {
                     return;
+                }
+                if let Some(written) = written {
+                    // Whoever gave up waiting needs no receipt.
+                    let _ = written.send(());
                 }
             }
         })

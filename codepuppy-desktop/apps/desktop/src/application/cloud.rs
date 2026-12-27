@@ -720,17 +720,26 @@ impl CloudHost {
         let hearer = if by.frame.is_some() { Hearer::Engine } else { Hearer::Caller };
         let called = desk.run(|jobs, planner, ctx| jobs.call(&call, hearer, planner, ctx));
         let looked_up = desk.line.looks_up_requests();
+        let mut saved = None;
         let (news, reply, owed) = match (place, called) {
             (_, Err(error)) => (None, sidecar_reply(tool, Err(HostError::Cloud(error)), looked_up), None),
             (
                 Some(place),
                 Ok(CallAnswer { outcome: DispatchOutcome::Answered { request_id, body }, claim, owed, .. }),
-            ) => (None, image_reply(&desk, &request_id, &body, false, claim, || Ok(place)), owed),
+            ) => {
+                let delivered = deliver_image(&desk, &request_id, &body, false, claim, || Ok(place));
+                let reply = delivered.as_ref().map_or_else(
+                    |failure| cloud_failure_reply(failure.clone()),
+                    |image| document_reply(image.document().as_bytes(), &request_id),
+                );
+                saved = delivered.ok();
+                (None, reply, owed)
+            }
             (_, Ok(CallAnswer { outcome, news, owed, .. })) => {
                 (news, sidecar_reply(tool, Ok(outcome), looked_up), owed)
             }
         };
-        let handover = desk.jobs.told(owed, &desk.ctx());
+        let handover = desk.jobs.told(owed, saved.as_ref(), &desk.ctx());
         EngineCloudCall { news, reply, credentials_moved: desk.credentials_moved(), handover }
     }
 
@@ -1550,42 +1559,36 @@ fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
 
 /// Reads the image the cloud generated and puts it where it belongs; `codepuppy-cloud` owns
 /// verification, epoch fencing, `busy` exclusivity and delivery retry accounting (I-46).
-fn image_reply(
+fn deliver_image(
     desk: &CloudDesk,
     id: &RequestId,
     body: &[u8],
     retire: bool,
     claim: Option<codepuppy_cloud::DeliveryClaim>,
     open: impl FnOnce() -> Result<ImagePlace, OutputRefusal>,
-) -> CloudCallReply {
+) -> Result<codepuppy_cloud::SavedImage, CloudCallFailure> {
     let save = |p: ImagePlace, art: &ArtifactRef, b: &[u8]| {
         p.write(&GeneratedImage::default_relative_path(art), b).map_err(save_failure)
     };
-    let res = desk.jobs.deliver_generated_image(
-        id,
-        desk.line.epoch,
-        body,
-        retire,
-        claim,
-        &desk.ctx(),
-        || open().map_err(save_failure),
-        save,
-    );
-    match res {
-        Ok(saved) => JsonDocument::from_json_text(&saved).map_or_else(
-            |_| cloud_failure_reply(CloudCallFailure::unusable_image_answer(id)),
-            CloudCallReply::succeeded,
-        ),
-        Err(classified) => cloud_failure_reply(classified),
-    }
+    let open = || open().map_err(save_failure);
+    desk.jobs.deliver_generated_image(id, desk.line.epoch, body, retire, claim, &desk.ctx(), open, save)
 }
 
 pub(super) fn fetch_due_image(desk: &CloudDesk, run: &codepuppy_cloud::PendingRun) {
     if let (codepuppy_cloud::PendingState::Answered { body }, Some(order)) = (&run.state, &run.order) {
-        let _ = image_reply(desk, &run.request_id, body, true, None, || {
+        let _ = deliver_image(desk, &run.request_id, body, true, None, || {
             ImagePlace::find(order.folder.as_str(), run.save_to.as_deref())
         });
     }
+}
+
+/// The document the cloud answered `request_id` with. One that was paid for can be read: the domain keeps any other as
+/// a lost result.
+fn document_reply(body: &[u8], request_id: &RequestId) -> CloudCallReply {
+    JsonDocument::from_json_text(&String::from_utf8_lossy(body)).map_or_else(
+        |_| cloud_failure_reply(CloudCallFailure::unreadable_answer(request_id)),
+        CloudCallReply::succeeded,
+    )
 }
 
 /// The reply to an engine's call, delegating outcome certainty and failure classification to `codepuppy-cloud`.
@@ -1595,12 +1598,7 @@ fn sidecar_reply(
     looked_up: bool,
 ) -> CloudCallReply {
     match outcome {
-        Ok(DispatchOutcome::Answered { request_id, body }) => {
-            JsonDocument::from_json_text(&String::from_utf8_lossy(&body)).map_or_else(
-                |_| cloud_failure_reply(CloudCallFailure::unreadable_answer(tool, &request_id)),
-                CloudCallReply::succeeded,
-            )
-        }
+        Ok(DispatchOutcome::Answered { request_id, body }) => document_reply(&body, &request_id),
         Ok(DispatchOutcome::Accepted { job, .. }) => accepted(&job),
         Ok(other) => {
             CloudCallFailure::from_dispatch(tool, &other, looked_up).map_or_else(mismatched, cloud_failure_reply)
@@ -3538,6 +3536,10 @@ pub(super) mod tests {
             "2xx unreadable billable body must report done/paid result lost, not contract mismatch: {}",
             reply.message
         );
+        // The same tool call again is told the same, and pays for no second search.
+        let again = failure(called(&connected, &project.0, CloudCallTool::CloudWebSearch, r#"{"query":"test"}"#));
+        assert_eq!((again.certainty, again.request_id), (reply.certainty, reply.request_id));
+        assert_eq!((cloud.bodies(SEARCH).len(), effects.load(Ordering::SeqCst)), (1, 1));
     }
 
     #[test]

@@ -226,28 +226,11 @@ impl CloudCallFailure {
         Self::not_run("cancelled", String::from("the cloud call was cancelled before it was sent"))
     }
 
-    /// A billable synchronous call answered 2xx, but its response body could not be decoded.
-    pub fn unreadable_answer(tool: FirstPartyCloudTool, id: &RequestId) -> Self {
-        if tool.is_billable() {
-            Self {
-                certainty: CallCertainty::RanResultLost,
-                code: String::from("contract-incompatible"),
-                status: None,
-                message: String::from("the cloud ran and charged this call, but its answer could not be read"),
-                retryable: false,
-                request_id: Some(id.clone()),
-                next: CloudCallNext::None,
-            }
-        } else {
-            Self {
-                certainty: CallCertainty::NotRun,
-                code: String::from("contract-incompatible"),
-                status: None,
-                message: String::from("the cloud answer does not match its contract"),
-                retryable: false,
-                request_id: Some(id.clone()),
-                next: CloudCallNext::None,
-            }
+    /// A free call was answered with a document that cannot be read. One that was paid for is a lost result.
+    pub fn unreadable_answer(id: &RequestId) -> Self {
+        Self {
+            request_id: Some(id.clone()),
+            ..Self::not_run("contract-incompatible", String::from("the cloud answer does not match its contract"))
         }
     }
 
@@ -405,10 +388,8 @@ mod tests {
             (CallCertainty::OutcomeUnknown, "account-changed", CloudCallNext::CodepuppyAccess, false)
         );
 
-        let unreadable_paid = CloudCallFailure::unreadable_answer(FirstPartyCloudTool::WebSearch, &req());
-        assert_eq!((unreadable_paid.certainty, unreadable_paid.retryable), (CallCertainty::RanResultLost, false));
-        let unreadable_free = CloudCallFailure::unreadable_answer(FirstPartyCloudTool::AccountStatus, &req());
-        assert_eq!(unreadable_free.certainty, CallCertainty::NotRun);
+        let unreadable_free = CloudCallFailure::unreadable_answer(&req());
+        assert_eq!((unreadable_free.certainty, unreadable_free.request_id), (CallCertainty::NotRun, Some(req())));
 
         let paid_switched = CloudCallFailure::unsaved_image_account_changed("art_99", &req());
         assert_eq!(

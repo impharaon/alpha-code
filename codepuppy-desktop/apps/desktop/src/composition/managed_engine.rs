@@ -878,18 +878,18 @@ impl Question {
         self.send_cloud(known, None);
     }
 
+    /// [`Self::send`] of an answer that may be paid for: `handover` is the request whose answer it is. That one stays on
+    /// record until the engine has it, and also when the engine ended meanwhile.
     fn send_cloud(self, known: Option<HostReply>, handover: Option<codepuppy_contracts::entities::RequestId>) {
-        if let Some(answer) = known.or_else(|| not_served(&self.message)) {
-            let engine_alive = self.engine.as_ref().is_some_and(|engine| !engine.is_gone());
-            let answers = self.answers;
-            // An engine that ended meanwhile needs no answer, and a paid cloud answer stays in the ledger.
-            if engine_alive
-                && self.reply.send(&answer).is_ok()
-                && self.engine.as_ref().is_some_and(|engine| !engine.is_gone())
-                && let (Some((answers, admitted)), Some(id)) = (answers, handover)
-            {
-                answers.note_cloud_handed_over(&admitted, &id);
+        let Some(answer) = known.or_else(|| not_served(&self.message)) else { return };
+        let Some(engine) = self.engine.filter(|engine| !engine.is_gone()) else { return };
+        match (self.answers, handover) {
+            (Some((answers, admitted)), Some(paid)) => {
+                if let (Ok(written), false) = (self.reply.hand_over(&answer), engine.is_gone()) {
+                    answers.note_cloud_handed_over(&admitted, &paid, written);
+                }
             }
+            _ => drop(self.reply.send(&answer)),
         }
     }
 }

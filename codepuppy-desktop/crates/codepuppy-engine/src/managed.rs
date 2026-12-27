@@ -47,8 +47,8 @@ mod tool_policy;
 
 pub use self::environment::{OutsideVariables, outside_variables};
 pub use self::link::{
-    EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, RevisionDelivery, SidecarCall,
-    SidecarReply, StreamEnded, UnattendedDelivery,
+    EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, ReplyWritten, RevisionDelivery,
+    SidecarCall, SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
 pub use self::tool_policy::write_tool_policy;

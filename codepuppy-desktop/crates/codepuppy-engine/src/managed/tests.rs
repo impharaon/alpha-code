@@ -945,6 +945,40 @@ fn a_new_generation_starts_after_the_old_one_is_gone_and_refuses_what_the_old_on
     assert_eq!(new.process.state(), RuntimeState::Ready);
 }
 
+/// What the engine was told is what is in its pipe. An answer that waits to be written, and never is, was told to nobody.
+#[test]
+fn an_answer_is_handed_over_once_it_is_in_the_pipe_and_not_before() {
+    let bench = Bench::new("hand-over");
+    let entry = bench.entry(&format!(
+        "import {{ closeSync }} from 'node:fs'\n\
+         await import({:?})\n\
+         process.parentPort.on('message', ({{ data }}) => {{\n\
+           if (data.type !== 'write-probe') return\n\
+           process.parentPort.postMessage({{ type: 'codepuppy.cloud.access.get', id: data.id }})\n\
+           if (!data.directory.endsWith('/deaf')) return\n\
+           process.stdin.destroy()\n\
+           closeSync(0)\n\
+           console.log('deaf')\n\
+         }})",
+        format!("file://{}", fixture("protocol-engine.mjs").display())
+    ));
+    let started = bench.supervisor.start(&ManagedEngineSpec { entry, ..bench.spec() }).unwrap();
+    bench.host.holds.store(true, Ordering::SeqCst);
+    let access = HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::Ready, host: None });
+    let asked_in = |directory: &str| {
+        let probe = json!({ "directory": directory, "targetPath": directory });
+        started.process.request(kind::WRITE_PROBE, kind::WRITE_PROBE_RESULT, &probe).unwrap();
+        eventually("the engine asks", || !lock(&bench.host.held).is_empty());
+        lock(&bench.host.held).pop().unwrap()
+    };
+    asked_in("/work/hears").hand_over(&access).unwrap();
+    let to_the_deaf = asked_in("/work/deaf");
+    eventually("it takes nothing more", || started.process.output().iter().any(|line| line == "deaf"));
+    assert_eq!(started.process.state(), RuntimeState::Ready, "it runs on, and could still ask");
+    let handed = to_the_deaf.hand_over(&access);
+    assert!(matches!(handed, Err(WireError::Mux(MuxError::Retired))), "{handed:?}");
+}
+
 #[test]
 fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     let bench = Bench::new("crash");

@@ -8,6 +8,7 @@ use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, EngineGeneration, 
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::activity::JobStatus;
+use crate::artifact::SavedImage;
 use crate::jobs::{CloudContext, CloudJobService, DeliveryClaim, DispatchOutcome};
 use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool};
 use crate::{CancelSignal, DomainError};
@@ -157,7 +158,7 @@ pub struct CallAnswer {
 }
 
 /// A paid answer that is not with the user yet. It stays on record until [`CloudJobService::told`] or
-/// [`CloudJobService::note_handed_over`] says that it is.
+/// [`CloudJobService::note_handed_over`] says that it is. One nobody can read is none ([`crate::LostResult`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwedAnswer {
     request_id: RequestId,
@@ -222,11 +223,17 @@ impl CloudJobService {
     /// The reply to a call is on its way with the answer it was `owed`. Returns the request whose answer is with the
     /// user only once the pipe of the engine took that reply; whoever waits for no pipe has it now.
     ///
-    /// A caller that stopped waiting has nothing, and a file that is not saved is with nobody: both stay on record.
-    pub fn told(&self, owed: Option<OwedAnswer>, ctx: &CloudContext<'_>) -> Option<RequestId> {
+    /// A caller that stopped waiting has nothing, and words are no file: that is with the user only where this very
+    /// call `saved` it. What was saved for an earlier one may be gone. All of that stays on record.
+    pub fn told(
+        &self,
+        owed: Option<OwedAnswer>,
+        saved: Option<&SavedImage>,
+        ctx: &CloudContext<'_>,
+    ) -> Option<RequestId> {
         let OwedAnswer { request_id, hearer, is_file } = owed?;
-        let is_saved = || self.run(&request_id).is_some_and(|run| run.saved_file.is_some());
-        if ctx.transport.is_cancelled() || (is_file && !is_saved()) {
+        let is_there = !is_file || saved.is_some_and(|saved| saved.request_id == request_id);
+        if ctx.transport.is_cancelled() || !is_there {
             return None;
         }
         match hearer {

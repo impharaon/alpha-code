@@ -533,13 +533,13 @@ mod tests {
     fn a_data_clear_forgets_what_the_sign_in_announced_once_and_a_credentials_clear_does_not() {
         let at = Instant::now();
         let (done, _) = carry_out(pass(ClearLevel::Data, at), at, |_| None);
-        let of =
-            |step| done.iter().enumerate().filter(|(_, done)| **done == step).map(|(at, _)| at).collect::<Vec<_>>();
-        let ([account], [forgets], [files]) = (&of(ForgetAccount)[..], &of(ForgetDiscovery)[..], &of(RemoveFiles)[..])
-        else {
-            panic!("each happens once: {done:?}")
-        };
-        assert!(account < forgets && forgets < files, "{done:?}");
+        let of = |step| done.iter().filter(|done| **done == step).count();
+        assert_eq!([of(ForgetAccount), of(ForgetDiscovery), of(RemoveFiles)], [1; 3], "each happens once: {done:?}");
+        let place = |step| done.iter().position(|done| *done == step);
+        assert!(
+            place(ForgetAccount) < place(ForgetDiscovery) && place(ForgetDiscovery) < place(RemoveFiles),
+            "{done:?}"
+        );
         let (done, _) = carry_out(pass(ClearLevel::Credentials, at), at, |_| None);
         assert!(!done.contains(&ForgetDiscovery), "{done:?}");
     }

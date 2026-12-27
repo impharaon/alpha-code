@@ -244,7 +244,8 @@ fn a_loss_that_is_heard_of_while_the_thread_still_removes_holds_nobody_up() {
         });
         let heard = told.recv_timeout(Duration::from_secs(5));
         drop(removes);
-        let (effects, phase) = heard.expect("it waited for the thread");
+        assert!(heard.is_ok(), "it waited for the thread");
+        let (effects, phase) = heard.unwrap();
         assert!(effects == 0 && matches!(phase, ClearPhase::Wiping { .. }), "{phase:?}");
     });
 }

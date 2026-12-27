@@ -44,9 +44,9 @@ pub(crate) struct Lifted {
 }
 
 impl Lifted {
-    /// The drafts of the user that are out of the way.
-    pub(crate) fn holds(&self) -> impl Iterator<Item = &Draft> {
-        self.draft.iter().chain(self.before_edit.iter().map(|aside| &aside.draft))
+    /// What the user has in the composer, and the edit there.
+    pub(crate) const fn holds(&self) -> (Option<&Draft>, Option<&unsent::Aside>) {
+        (self.draft.as_ref(), self.before_edit.as_ref())
     }
 }
 

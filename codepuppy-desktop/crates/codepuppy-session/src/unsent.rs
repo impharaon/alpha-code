@@ -33,19 +33,20 @@ use crate::{
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
-/// What was in the composer as the user began to edit a message.
+/// A message the user edits in a composer, and what that had before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Aside {
     /// The message that is edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) of: Option<MessageId>,
-    pub(crate) draft: Draft,
-    /// Review comments that were over the composer before the edit began.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) comments: Vec<ReviewComment>,
+    /// The draft that was in the composer. It is one all the same: whatever is heard of its messages, or done with it in
+    /// another window, happens to it, and what was sent or taken away since does not come back. `None` when the
+    /// composer was empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) before: Option<DraftId>,
     /// What the message said and took along, as it came there.
     pub(crate) edited: Draft,
     /// Review comments restored from the edited message onto the composer.
@@ -61,6 +62,11 @@ const fn of_an_earlier_run() -> bool {
 }
 
 impl Aside {
+    /// The numbers of this run are higher than `last`, the last one of the run before.
+    fn goes_on_from(&mut self, last: u64) {
+        self.before.iter_mut().for_each(|DraftId(id)| *id += last);
+    }
+
     /// `now` is as the edit began: nobody wrote, attached, or changed comments.
     pub(crate) fn is_untouched(&self, now: &Draft, now_comments: &[ReviewComment]) -> bool {
         (&now.text, &now.attachments) == (&self.edited.text, &self.edited.attachments)
@@ -330,9 +336,9 @@ pub(crate) struct DraftId(u64);
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Written {
     #[serde(flatten)]
-    draft: Draft,
+    pub(crate) draft: Draft,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    comments: Vec<ReviewComment>,
+    pub(crate) comments: Vec<ReviewComment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tier: Option<PermissionTier>,
     /// The model that was picked for it, and with that who pays.
@@ -340,7 +346,7 @@ pub(crate) struct Written {
     pick: Option<ModelPick>,
     /// The messages that came back into it, with their words at the beginning of its text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    back: Vec<PersistedRepeated>,
+    pub(crate) back: Vec<PersistedRepeated>,
     /// Those of them nobody knows the outcome of, as they went out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unclear: Vec<PersistedUnclear>,
@@ -435,6 +441,9 @@ struct KeptDraft {
     /// Its window was closed. What the open ones had comes back before it.
     #[serde(default)]
     is_left: bool,
+    /// No window has it: it made room for a message that is edited, and is there again with the end of that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_beneath: bool,
     #[serde(flatten)]
     written: Written,
 }
@@ -557,6 +566,17 @@ impl UnsentTexts {
     }
 
     /// `window` is closed, and what was set aside there is in none that is open.
+    /// What was in the composer before the edit `aside`, as far as it is there still.
+    pub(crate) fn before(&self, aside: &Aside) -> Option<&Written> {
+        self.drafts.get(&aside.before?).map(|kept| &kept.written)
+    }
+
+    /// The composer that had the draft `id` before a message was edited there.
+    fn edited_over(&self, id: DraftId) -> Option<&DraftKey> {
+        let is_edited = |kept: &&KeptDraft| kept.written.before_edit.as_ref().is_some_and(|of| of.before == Some(id));
+        self.drafts.values().find(is_edited).map(|kept| &kept.key)
+    }
+
     pub(crate) fn leaves_beside(&mut self, window: WindowId) {
         let beside = self.drafts.values_mut().filter(|kept| kept.waits.is_some() && kept.key.window == window);
         beside.for_each(|kept| kept.is_left = true);
@@ -654,10 +674,13 @@ impl TypedTexts {
         for composer in self.composers.values_mut() {
             composer.typed += last;
             composer.id = composer.id.map(|DraftId(id)| DraftId(id + last));
+            composer.was.before_edit.iter_mut().for_each(|aside| aside.goes_on_from(last));
         }
         let drafts = std::mem::take(&mut kept.drafts).into_iter();
-        let later = |(DraftId(id), draft): (DraftId, KeptDraft)| {
-            (DraftId(id + last), KeptDraft { typed: draft.typed + last, ..draft })
+        let later = |(DraftId(id), mut draft): (DraftId, KeptDraft)| {
+            draft.typed += last;
+            draft.written.before_edit.iter_mut().for_each(|aside| aside.goes_on_from(last));
+            (DraftId(id + last), draft)
         };
         kept.drafts = drafts.map(later).collect();
     }
@@ -693,8 +716,8 @@ impl TypedTexts {
         composer.id = Some(id);
         composer.revision += 1;
         let Composer { revision, typed, .. } = *composer;
-        let (key, waits, is_left) = (key.clone(), None, false);
-        kept.drafts.insert(id, KeptDraft { revision, key, typed, after, waits, is_left, written: now });
+        let (key, waits, is_left, is_beneath) = (key.clone(), None, false, false);
+        kept.drafts.insert(id, KeptDraft { revision, key, typed, after, waits, is_left, is_beneath, written: now });
     }
 
     /// The other composers that show the draft of `key`.
@@ -704,16 +727,33 @@ impl TypedTexts {
         others.map(|(of, _)| of.clone()).collect()
     }
 
-    /// [`Self::keep`] when the user changed the draft of `key`. One that another window shows as well stays there as it
-    /// is, and this window has one of its own from then on: two contents are two drafts.
+    /// The composer of `key` is empty, and what it had a draft of its own that only another window shows still.
+    fn makes_room(&mut self, key: &DraftKey, kept: &mut UnsentTexts) -> Option<DraftId> {
+        let others = self.shown_too(key, kept);
+        let composer = self.composers.get_mut(key)?;
+        let shown = kept.shown_in(composer);
+        (composer.id, composer.was) = (None, Written::default());
+        if let Some(draft) = shown.and_then(|id| kept.drafts.get_mut(&id)) {
+            draft.is_beneath = others.is_empty();
+            draft.key.clone_from(others.last().unwrap_or(key));
+        }
+        shown
+    }
+
+    /// [`Self::keep`] when the user changed the draft of `key`. One that another window shows as well, or had before a
+    /// message was edited there, stays there as it is, and this window has one of its own from then on: two contents
+    /// are two drafts.
     fn keep_as_changed(&mut self, key: &DraftKey, now: Written, after: Option<Press>, kept: &mut UnsentTexts) {
         let others = self.shown_too(key, kept);
         let is_same = |composer: &Composer| composer.was.is_but_for_its_model(&now);
         if let Some(composer) = self.composers.get_mut(key).filter(|composer| !is_same(composer))
-            && let Some(other) = others.last()
-            && let Some(draft) = composer.id.take().and_then(|id| kept.drafts.get_mut(&id))
+            && let Some(id) = composer.id
+            && let Some(other) = others.last().or_else(|| kept.edited_over(id)).cloned()
         {
-            draft.key.clone_from(other);
+            composer.id = None;
+            if let Some(draft) = kept.drafts.get_mut(&id) {
+                (draft.key, draft.is_beneath) = (other, others.is_empty());
+            }
         }
         self.keep(key, now, after, kept);
     }
@@ -876,7 +916,7 @@ impl Snapshot {
         let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
         let mentions = mentioned_in(&draft.text, &draft.mentions).into_iter().map(|(_, mention)| mention.clone());
         draft.mentions = mentions.collect();
-        let aside = self.aside.get(key).filter(|aside| has_content(&aside.draft, &aside.comments));
+        let aside = self.aside.get(key).filter(|aside| self.unsent.before(aside).is_some());
         Written {
             draft,
             comments: self.comments_of(key).to_vec(),
@@ -1035,7 +1075,12 @@ impl SessionService {
             let is_near = kept.key.workspace == key.workspace;
             (!kept.is_left, is_near, kept.typed, **id)
         };
-        let left = left.into_iter().filter(|(_, kept)| kept.waits.is_none() && !begins(&kept.key)).max_by_key(newest);
+        let is_free = |(id, kept): &(&DraftId, &KeptDraft)| {
+            // One that made room for an edit comes with that.
+            let is_of_edit = || kept.is_beneath && self.snapshot.unsent.edited_over(**id).is_some();
+            kept.waits.is_none() && !begins(&kept.key) && !is_of_edit()
+        };
+        let left = left.into_iter().filter(is_free).max_by_key(newest);
         let open = open.into_iter().filter(|_| key.session.is_some());
         left.or_else(|| open.max_by_key(newest)).map(|(id, _)| *id)
     }
@@ -1045,7 +1090,7 @@ impl SessionService {
     /// sent.
     pub(crate) fn take(&mut self, id: DraftId, to: &DraftKey) {
         let Some(kept) = self.snapshot.unsent.drafts.get(&id).cloned() else { return };
-        let KeptDraft { revision, key: from, typed, after, waits, written, .. } = kept;
+        let KeptDraft { revision, key: from, typed, after, waits, is_beneath, written, .. } = kept;
         let is_as_sent = waits.is_some();
         if is_as_sent {
             // It comes alone.
@@ -1057,7 +1102,7 @@ impl SessionService {
             self.empties(&from);
         }
         if let Some(kept) = self.snapshot.unsent.drafts.get_mut(&id) {
-            (kept.key, kept.waits, kept.is_left) = (to.clone(), None, false);
+            (kept.key, kept.waits, kept.is_left, kept.is_beneath) = (to.clone(), None, false, false);
         }
         let mut now = written.clone();
         let Draft { agent, model, variant, .. } = self.snapshot.drafts.get(to).cloned().unwrap_or_default();
@@ -1065,7 +1110,9 @@ impl SessionService {
         if model.is_some() {
             (now.draft.model, now.draft.variant) = (model, variant);
         }
-        let is_chosen = !is_as_sent || self.snapshot.last_pressed(to) <= after;
+        // What was chosen in one that made room for an edit was so before that was sent, too.
+        let is_newest = !is_as_sent && !is_beneath;
+        let is_chosen = is_newest || self.snapshot.last_pressed(to) <= after;
         now.tier = self.snapshot.chosen_tiers.get(to).copied().or(now.tier.filter(|_| is_chosen));
         now.pick = self.snapshot.picked_models.get(to).cloned().or(now.pick.filter(|_| is_chosen));
         if let Some(aside) = now.before_edit.take() {
@@ -1078,6 +1125,39 @@ impl SessionService {
         let composer = Composer { id: Some(id), revision, typed, was: written };
         self.typed.becomes(to, composer, &mut self.snapshot.unsent);
         self.keep_draft(to);
+    }
+
+    /// What is in the composer of `key` makes room there for a message that is edited: it is a draft all the same.
+    pub(crate) fn makes_room_for_edit(&mut self, key: &DraftKey) -> Option<DraftId> {
+        self.keep_draft(key);
+        let back = self.back.remove(key).unwrap_or_default();
+        let written = self.snapshot.written(key, &back);
+        let shown = self.typed.makes_room(key, &mut self.snapshot.unsent);
+        if !written.has_content() {
+            return None;
+        }
+        // One that another window changed since is none this one shows.
+        let id = shown.unwrap_or_else(|| {
+            self.typed.last += 1;
+            let (after, typed) = (self.snapshot.last_pressed(key), self.typed.last);
+            let key = key.clone();
+            let kept =
+                KeptDraft { revision: 1, key, typed, after, waits: None, is_left: false, is_beneath: true, written };
+            self.snapshot.unsent.drafts.insert(DraftId(typed), kept);
+            DraftId(typed)
+        });
+        Some(id)
+    }
+
+    /// The composer of `key`, where something was written since the edit began, has the words of the draft `id` in front
+    /// of that. It is none of its own any more, unless another window has it. Returns what is in it.
+    pub(crate) fn joins(&mut self, id: DraftId) -> Option<Written> {
+        let is_shown = |composer: &Composer| self.snapshot.unsent.shown_in(composer) == Some(id);
+        let mut edits = self.snapshot.aside.values();
+        if self.typed.composers.values().any(is_shown) || edits.any(|aside| aside.before == Some(id)) {
+            return self.snapshot.unsent.drafts.get(&id).map(|kept| kept.written.clone());
+        }
+        self.snapshot.unsent.drafts.remove(&id).map(|kept| kept.written)
     }
 
     /// The messages `of` names that were sent from the composer of `from` are of that of `to` now.
@@ -1112,9 +1192,11 @@ impl SessionService {
         let Some(id) = composer.and_then(|composer| self.snapshot.unsent.shown_in(composer)) else { return };
         let has_it = |of: &DraftKey| self.snapshot.unsent.shown_in(&self.typed.composers[of]) == Some(id);
         let other = self.typed.last_typed(|of| is_open(of) && has_it(of)).cloned();
+        let is_edited_over = self.snapshot.unsent.edited_over(id).is_some();
         let drafts = &mut self.snapshot.unsent.drafts;
         match (other, drafts.get_mut(&id)) {
             (Some(other), Some(kept)) => kept.key = other,
+            (None, Some(kept)) if is_edited_over => kept.is_beneath = true,
             (None, Some(kept)) => kept.is_left = true,
             _ => {}
         }
@@ -1149,7 +1231,7 @@ impl SessionService {
         self.typed.last += 1;
         let (id, after, waits) = (DraftId(self.typed.last), Some(pressed), Some(sent.message_id.clone()));
         let (key, is_left) = (to.clone(), self.closed.contains(&to.window));
-        let kept = KeptDraft { revision: 1, key, typed: 0, after, waits, is_left, written };
+        let kept = KeptDraft { revision: 1, key, typed: 0, after, waits, is_left, is_beneath: false, written };
         self.snapshot.unsent.drafts.insert(id, kept);
         id
     }
@@ -1173,6 +1255,7 @@ impl SessionService {
         }
         let last = drafts.iter().map(|(id, kept)| id.0.max(kept.typed)).max().unwrap_or_default();
         self.typed.go_on_from(last, &mut self.snapshot.unsent);
+        self.snapshot.aside.values_mut().for_each(|aside| aside.goes_on_from(last));
         // The windows of that run are closed, and none of this one is one of them.
         let mut windows: BTreeMap<WindowId, WindowId> = BTreeMap::new();
         let mut closed = |key: &mut DraftKey| {
@@ -1185,8 +1268,7 @@ impl SessionService {
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
             kept.is_left |= kept.waits.is_some();
-            let before = kept.written.before_edit.iter().flat_map(|aside| &aside.comments);
-            numbers.extend(kept.written.comments.iter().chain(before).map(|comment| comment.id.0));
+            numbers.extend(kept.written.comments.iter().map(|comment| comment.id.0));
             unknown.extend(kept.written.unclear.iter().map(|sent| (kept.key.clone(), Unclear::from(sent.clone()))));
             self.snapshot.unsent.drafts.insert(id, kept);
         }
@@ -1296,12 +1378,25 @@ impl SessionService {
         self.composing.retain(|key| key.session.is_none());
     }
 
-    /// Goes on with the drafts of `since` that none of its composers has, which `typed` are.
-    pub(crate) fn drafts_join(&mut self, since: &UnsentTexts, typed: &TypedTexts) {
+    /// Goes on with the drafts of `since` that none of its composers has, which `typed` are, and with its edits `aside`.
+    pub(crate) fn drafts_join(
+        &mut self,
+        since: &UnsentTexts,
+        typed: &TypedTexts,
+        aside: impl IntoIterator<Item = (DraftKey, Aside)>,
+    ) {
         let is_shown = |id: DraftId| typed.composers.values().any(|composer| since.shown_in(composer) == Some(id));
-        for (_, kept) in since.drafts.iter().filter(|(id, _)| !is_shown(**id)) {
-            self.typed.last += 1;
-            self.snapshot.unsent.drafts.insert(DraftId(self.typed.last), kept.clone());
+        let joins = |id: &DraftId| !is_shown(*id) || since.edited_over(*id).is_some();
+        let joined: Vec<_> = since.drafts.iter().filter(|(id, _)| joins(id)).collect();
+        let first = self.typed.last + 1;
+        self.typed.last += joined.len() as u64;
+        let now = |id: DraftId| (first..).zip(&joined).find(|(_, (was, _))| **was == id).map(|(now, _)| DraftId(now));
+        let goes_on = |aside: Aside| Aside { before: aside.before.and_then(now), ..aside };
+        for (id, kept) in &joined {
+            let mut kept = (*kept).clone();
+            kept.written.before_edit = kept.written.before_edit.map(goes_on);
+            self.snapshot.unsent.drafts.extend(now(**id).map(|id| (id, kept)));
         }
+        self.snapshot.aside.extend(aside.into_iter().map(|(key, aside)| (key, goes_on(aside))));
     }
 }

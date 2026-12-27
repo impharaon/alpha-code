@@ -518,13 +518,13 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         b"[]",
         b"{\"v\":4,\"drafts\":",
         b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
-        b"{\"v\":6,\"drafts\":{}}",
+        b"{\"v\":7,\"drafts\":{}}",
         b"{\"v\":4,\"drafts\":{\"1\":{\"text\":\"x\"}}}",
     ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read = UnsentTexts::decode(
-        br#"{"v":6,"pressed":3,"drafts":{
+        br#"{"v":7,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     );
@@ -763,11 +763,13 @@ impl Desk {
 
     /// What was in the composer of `window` as the edit there began.
     fn put_by(&self, window: u64) -> Option<Said> {
-        let aside = self.sessions.snapshot().aside.get(&key(*self.open.get(&window)?, self.chat))?;
+        let snapshot = self.sessions.snapshot();
+        let before = snapshot.unsent.before(snapshot.aside.get(&key(*self.open.get(&window)?, self.chat))?);
+        let before = before.cloned().unwrap_or_default();
         Some(Said {
-            text: aside.draft.text.clone(),
-            files: aside.draft.attachments.iter().map(|file| file.url.clone()).collect(),
-            notes: aside.comments.iter().map(|comment| comment.note.clone()).collect(),
+            text: before.draft.text,
+            files: before.draft.attachments.into_iter().map(|file| file.url).collect(),
+            notes: before.comments.into_iter().map(|comment| comment.note).collect(),
             ..Said::default()
         })
     }
@@ -815,17 +817,33 @@ impl Desk {
         said
     }
 
+    /// Whether one draft alone says `said` on the disk.
+    fn is_kept_once(&self, said: &Said) -> bool {
+        let kept: Value = serde_json::from_slice(&self.sessions.snapshot().unsent.encode()).unwrap();
+        let count = |of: &Value| of.as_array().map_or(0, Vec::len);
+        let is_it = |draft: &&Value| {
+            draft["text"].as_str().unwrap_or_default() == said.text
+                && (count(&draft["attachments"]), count(&draft["comments"])) == (said.files.len(), said.notes.len())
+        };
+        kept["drafts"].as_object().into_iter().flatten().map(|(_, draft)| draft).filter(is_it).count() == 1
+    }
+
     /// The drafts no open window shows, as the disk has them.
     fn left(&self) -> Vec<Said> {
         let kept: Value = serde_json::from_slice(&self.sessions.snapshot().unsent.encode()).unwrap();
-        let drafts = kept["drafts"].as_object().into_iter().flatten().map(|(_, draft)| draft);
+        let all = || kept["drafts"].as_object().into_iter().flatten();
+        let edited_over = |id: &String| all().find(|(_, draft)| draft["beforeEdit"]["before"].to_string() == *id);
         let is_open = |draft: &&Value| self.open.values().any(|window| draft["key"]["window"] == json!(window));
         let list = |of: &Value, name: &str| -> Vec<String> {
             of.as_array().into_iter().flatten().map(|of| said(&of[name])).collect()
         };
         let chosen = |of: &Value| (!of.is_null()).then(|| said(of));
-        let is_left = |draft: &&Value| !draft["waits"].is_null() || draft["isLeft"] == json!(true) || !is_open(draft);
-        let left = drafts.filter(is_left).flat_map(|draft| {
+        let is_left = |(id, draft): &(&String, &Value)| {
+            // One that made room for an edit is where that is.
+            let draft = edited_over(id).filter(|_| draft["isBeneath"] == json!(true)).map_or(*draft, |(_, edit)| edit);
+            !draft["waits"].is_null() || draft["isLeft"] == json!(true) || !is_open(&draft)
+        };
+        let left = all().filter(is_left).map(|(_, draft)| {
             let back = list(&draft["back"], "message");
             // What came back was sent with its tier. What is chosen for a message after it counts instead.
             let is_last = |id: &String| {
@@ -834,16 +852,19 @@ impl Desk {
                 since.into_iter().all(|sent| !snapshot.outgoing.contains_key(sent) && !snapshot.is_admitted(sent))
             };
             let is_chosen = draft["waits"].is_null() || back.last().is_none_or(is_last);
-            let before = &draft["beforeEdit"];
-            let before = (!before.is_null()).then(|| Said {
-                text: said(&before["draft"]["text"]),
-                files: list(&before["draft"]["attachments"], "url"),
-                notes: list(&before["comments"], "note"),
-                ..Said::default()
-            });
+            // What goes on being chosen is what is chosen in the edit.
+            if draft["isBeneath"] == json!(true) {
+                return Said {
+                    text: said(&draft["text"]),
+                    files: list(&draft["attachments"], "url"),
+                    notes: list(&draft["comments"], "note"),
+                    ..Said::default()
+                };
+            }
             // Once the chat is at its end again, the words of the edited message are there.
-            let is_over = before.is_some() && self.talk == Some(Talk::Said) && draft["text"] == json!(SAID);
-            let now = Said {
+            let is_over =
+                !draft["beforeEdit"].is_null() && self.talk == Some(Talk::Said) && draft["text"] == json!(SAID);
+            Said {
                 text: if is_over { String::new() } else { said(&draft["text"]) },
                 files: list(&draft["attachments"], "url"),
                 notes: list(&draft["comments"], "note"),
@@ -851,8 +872,7 @@ impl Desk {
                 tier: chosen(&draft["tier"]).filter(|_| is_chosen),
                 model: chosen(&draft["pick"]).filter(|_| is_chosen),
                 back,
-            };
-            [now].into_iter().chain(before)
+            }
         });
         left.collect()
     }
@@ -863,7 +883,12 @@ impl Desk {
         let mut drafts: Vec<Said> = once(is_same).map(|window| self.draft(window)).collect();
         drafts.append(&mut self.left());
         let is_same = self.is_shared && self.put_by(1) == self.put_by(2);
-        drafts.extend(once(is_same).filter_map(|window| self.put_by(window)));
+        // One window can have the draft another one had before the edit there.
+        let is_one = |said: &Said| {
+            self.is_kept_once(said) && self.open.keys().any(|of| self.draft(*of).content() == said.content())
+        };
+        let before = once(is_same).filter_map(|window| self.put_by(window)).filter(|said| !is_one(said));
+        drafts.extend(before.collect::<Vec<_>>());
         drafts.retain(|said| *said != Said::default());
         drafts.sort();
         // The same is chosen in both for whatever is written next, and nothing is: that is no more than once.
@@ -906,7 +931,7 @@ impl Desk {
             act,
             Act::HandOver | Act::Admit | Act::Refuse | Act::NobodyKnows | Act::TakeBack | Act::Stop | Act::Ask(_)
         );
-        if is_heard || matches!(act, Act::Restart | Act::RestartEarlier | Act::Open(_)) {
+        if is_heard || matches!(act, Act::Restart | Act::RestartEarlier | Act::Open(_) | Act::UndoEdit(_)) {
             // Nobody went on with anything.
         } else if changed.len() == 1 {
             // The other one goes on showing what it did, which is a draft of its own from then on.
@@ -1024,15 +1049,18 @@ impl Desk {
                 return true;
             }
             Act::UndoEdit(_) if self.talk == Some(Talk::Back) => {
-                // In each window that shows the edit it ends for itself.
                 let is_edit = self.open.keys().any(|window| self.put_by(*window).is_some());
                 if self.sessions.undo_edit(&key).is_none() {
                     return false;
                 }
                 self.talk = Some(Talk::Said);
-                self.is_shared &= !is_edit;
                 self.sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
                 self.reads();
+                // What they had before is one draft still, unless something was written since.
+                if is_edit {
+                    let is_one = |shown: Said| shown == self.draft(2) && self.is_kept_once(&shown);
+                    self.is_shared = self.open.len() == 2 && is_one(self.draft(1));
+                }
                 return true;
             }
             Act::Close(_) => {

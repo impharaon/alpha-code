@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -126,6 +127,80 @@ fn edits(sessions: &mut SessionService, key: &DraftKey, seq: u64, edited: &str) 
 
 fn types(sessions: &mut SessionService, key: &DraftKey, text: &str) {
     sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+}
+
+/// What was in the composer before the edit is there again once that is taken back, but for what was sent since, from
+/// whatever window and in whatever run anybody heard of that.
+#[test]
+fn an_undone_edit_brings_back_nothing_that_was_sent_since() {
+    /// With the window that is not the one of the edit, and the message that came back.
+    type Does = fn(&mut SessionService, &DraftKey, &MessageId, &SequentialIdMint);
+    const ONE: &str = "第二个问题";
+    fn arrives(sessions: &mut SessionService, _: &DraftKey, sent: &MessageId, _: &SequentialIdMint) {
+        sessions.settle_reconcile_probe(sent, ReconcileOutcome::Accepted).unwrap();
+    }
+    fn is_not_there(sessions: &mut SessionService, _: &DraftKey, sent: &MessageId, _: &SequentialIdMint) {
+        sessions.finish_outgoing_return_to_draft(sent);
+    }
+    fn is_pressed_there(sessions: &mut SessionService, there: &DraftKey, _: &MessageId, ids: &SequentialIdMint) {
+        let sent = sessions.prepare_prompt_submission(there, dir(), PromptOrigin::Composer, ids).unwrap();
+        sessions.begin_prompt_submission(sent);
+    }
+    fn is_emptied_there(sessions: &mut SessionService, there: &DraftKey, _: &MessageId, _: &SequentialIdMint) {
+        types(sessions, there, "");
+    }
+    let rows: [(&str, bool, &str, Does, &str); 8] = [
+        ("nothing", true, "", |_, _, _, _| {}, ONE),
+        ("it arrived", true, "", arrives, ""),
+        ("it arrived, and more was behind it", true, "\n\nmore", arrives, "more"),
+        ("it is known not to be there", true, "", is_not_there, ONE),
+        ("it went out from another window", true, "", is_pressed_there, ""),
+        ("it went out from there with more behind it", true, "\n\nmore", is_pressed_there, ""),
+        ("what never went out went out from there", false, "", is_pressed_there, ""),
+        ("it was only emptied there", false, "", is_emptied_there, ONE),
+    ];
+    let (chat, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let mut seen = Vec::new();
+    for (what, is_sent, more, happens, _) in rows {
+        for is_next_run in [false, true] {
+            let ids = SequentialIdMint::default();
+            let mut sessions = begin(None);
+            sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+            types(&mut sessions, &chat, ONE);
+            let mut sent = mid("msg_none");
+            if is_sent {
+                let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+                sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+                sent = engine.sent_ids()[0].clone();
+                types(&mut sessions, &chat, &format!("{ONE}{more}"));
+            }
+            sessions.apply(Command::ChatShown { key: there.clone() }).unwrap();
+            assert_eq!(draft(&sessions, &there).0, format!("{ONE}{more}"), "{what}: both windows have it");
+            edits(&mut sessions, &chat, 11, "msg_3");
+            if is_next_run {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = begin(Some("msg_3"));
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                for key in [&there, &chat] {
+                    sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
+                }
+            }
+            // The next run decides which window shows which of the two.
+            let has_edit = |key: &DraftKey| sessions.snapshot().aside.contains_key(key);
+            let (edited, other) = if has_edit(&chat) { (&chat, &there) } else { (&there, &chat) };
+            assert!(has_edit(edited), "{what}: the edit is there in the next run");
+            happens(&mut sessions, other, &sent, &ids);
+            assert!(sessions.undo_edit(&chat).is_some());
+            answered(&mut sessions, Ok(()));
+            let is_beside = sessions.snapshot().set_aside(&chat).len();
+            seen.push((what, is_next_run, draft(&sessions, edited).0, is_beside));
+        }
+    }
+    let expected = rows
+        .iter()
+        .flat_map(|(what, _, _, _, left)| [false, true].map(|is_next_run| (*what, is_next_run, (*left).to_owned(), 0)));
+    assert_eq!(seen, expected.collect::<Vec<_>>());
 }
 
 /// What was in the composer waits while an old message is edited in its place.

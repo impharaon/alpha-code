@@ -46,7 +46,7 @@ use crate::timeline::{
 };
 use crate::tool_display::TrustedBindingSet;
 use crate::unsent::beside::Lifted;
-use crate::unsent::{Aside, ShownChats, TypedTexts};
+use crate::unsent::{Aside, ShownChats, TypedTexts, Written};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
     DraftKey, HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort,
@@ -1400,20 +1400,16 @@ impl SessionService {
         if (&now.text, &now.attachments) != (&before.text, &before.attachments) || now_comments != before_comments {
             return;
         }
-        let (draft, comments) = match self.snapshot.aside.remove(&key) {
-            Some(aside) if aside.is_untouched(&now, &now_comments) => (aside.draft, aside.comments),
-            // What was made of the last message that was edited is unsent as well.
-            Some(Aside { draft: Draft { text, attachments, mentions, revisions, .. }, mut comments, .. }) => {
-                let mut both = now;
-                both.put_before(&text, attachments, mentions, revisions);
-                for comment in now_comments {
-                    if !comments.iter().any(|kept| kept.id == comment.id) {
-                        comments.push(comment);
-                    }
+        let before = match self.snapshot.aside.remove(&key) {
+            Some(aside) if aside.is_untouched(&now, &now_comments) => aside.before,
+            edit => {
+                // What was made of the last message that was edited is unsent as well.
+                if let Some(edit) = edit {
+                    self.snapshot.aside.insert(key.clone(), edit);
+                    self.end_edit(&key);
                 }
-                (both, comments)
+                self.makes_room_for_edit(&key)
             }
-            None => (now, now_comments),
         };
         self.snapshot.clear_comments(&key);
         for crate::comments::RestoredComment { line, note } in edited_comments {
@@ -1421,10 +1417,9 @@ impl SessionService {
         }
         let placed_comments = self.snapshot.comments_of(&key).to_vec();
         let Draft { text, attachments, mentions, revisions, .. } = edited.clone();
-        self.snapshot.aside.insert(
-            key.clone(),
-            Aside { of, draft, comments, edited, edited_comments: placed_comments, is_undone: false },
-        );
+        self.snapshot
+            .aside
+            .insert(key.clone(), Aside { of, before, edited, edited_comments: placed_comments, is_undone: false });
         // It is none of those that came back, also where it says what one of them did.
         self.back.remove(&key);
         self.edit_draft(key.clone(), |draft| {
@@ -1597,14 +1592,13 @@ impl SessionService {
 
     /// Puts what was in the composer of `key` before the edit there again, before what was written since.
     fn end_edit(&mut self, key: &DraftKey) {
-        let Some(Aside { draft, comments, .. }) = self.snapshot.aside.remove(key) else { return };
-        let Draft { text, attachments, agent, model, variant, mentions, revisions, made_of } = draft;
-        // Where nothing was written since it is the message again that came back.
-        let is_known = |message: &MessageId| self.is_empty(key) && self.snapshot.submissions.contains_key(message);
-        let made_of = made_of.filter(is_known);
-        if let Some(message) = made_of.clone() {
-            self.back.insert(key.clone(), vec![Repeated { message, text: text.clone() }]);
+        let Some(aside) = self.snapshot.aside.remove(key) else { return };
+        let before = aside.before.filter(|_| self.snapshot.unsent.before(&aside).is_some());
+        if let Some(id) = before.filter(|_| self.is_empty(key)) {
+            self.take(id, key);
+            return self.release_attachments(key);
         }
+        let Written { draft, comments, back, .. } = before.and_then(|id| self.joins(id)).unwrap_or_default();
         if !comments.is_empty() {
             self.snapshot.change_comments(key, |now| {
                 let is_there = |old: &&crate::ReviewComment| now.iter().any(|comment| comment.id == old.id);
@@ -1612,12 +1606,10 @@ impl SessionService {
                 now.splice(..0, back);
             });
         }
-        self.edit_draft(key.clone(), |now| {
-            now.put_before(&text, attachments, mentions, revisions);
-            if made_of.is_some() && now.agent == agent {
-                (now.model, now.variant, now.made_of) = (model, variant, made_of);
-            }
-        });
+        self.back.entry(key.clone()).or_default().splice(..0, back.into_iter().map(Repeated::from));
+        self.back.retain(|_, back| !back.is_empty());
+        let Draft { text, attachments, mentions, revisions, .. } = draft;
+        self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions, revisions));
     }
 
     /// The user took an edit back and nobody heard what became of it: the chat `session` says it. One that is at its end
@@ -1640,7 +1632,6 @@ impl SessionService {
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
         since.presses_go_on_from(self.snapshot.unsent.pressed_last());
         self.snapshot.unsent.goes_on_from(since.unsent.pressed_last());
-        self.snapshot.aside.extend(since.aside);
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
         }
@@ -1674,7 +1665,7 @@ impl SessionService {
         self.snapshot.viewports.extend(since.viewports);
         self.snapshot.chats_used_since(since.chats);
         self.started.extend(started);
-        self.drafts_join(&since.unsent, &typed);
+        self.drafts_join(&since.unsent, &typed, since.aside);
         self.composing = composing;
         closed.into_iter().for_each(|window| self.window_closed(window));
         self.composers(|_| true).iter().for_each(|key| self.keep_draft(key));
@@ -1758,15 +1749,19 @@ impl SessionService {
     /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in one put aside, nor in a
     /// message that did not arrive yet.
     pub(crate) fn release_attachments(&mut self, key: &DraftKey) {
+        let lifted = self.lifted.as_ref().filter(|lifted| lifted.key == *key).map(Lifted::holds);
+        let (held, held_edit) = lifted.unwrap_or_default();
+        let edits = self.snapshot.aside.get(key).into_iter().chain(held_edit);
+        let before = edits.filter_map(|aside| self.snapshot.unsent.before(aside)).map(|before| &before.draft);
         let kept: BTreeSet<String> = self
             .snapshot
             .drafts
             .get(key)
             .into_iter()
-            .chain(self.snapshot.aside.get(key).map(|aside| &aside.draft))
+            .chain(held)
+            .chain(before)
             .chain(self.snapshot.sent_from(key))
             .chain(self.snapshot.unsent.waiting_for(key))
-            .chain(self.lifted.iter().filter(|lifted| lifted.key == *key).flat_map(Lifted::holds))
             .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
             .collect();
         let cancelled = self.snapshot.media.release(key, &kept);

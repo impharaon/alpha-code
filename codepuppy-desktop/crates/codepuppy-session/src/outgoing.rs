@@ -24,7 +24,10 @@ use crate::dock::InboxEvent;
 use crate::on_its_way::{Repeated, Unclear, without};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
-use crate::{Command, ControlFailure, DomainError, Draft, DraftKey, StartedChat, SubmissionRecord, SubmissionState};
+use crate::{
+    Command, ControlFailure, DomainError, Draft, DraftKey, Press, Snapshot, StartedChat, SubmissionRecord,
+    SubmissionState,
+};
 
 /// Maximum backoff between retries of a failed step (30 seconds).
 pub const MAX_BACKOFF_MS: u64 = 30_000;
@@ -320,6 +323,8 @@ impl RetryWait {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutgoingRecord {
     pub key: DraftKey,
+    /// The press it is of ([`PreparedPrompt`]).
+    pub(crate) pressed: Press,
     pub submission: PromptSubmissionSnapshot,
     pub confirmed: Draft,
     pub(crate) comments: Claim,
@@ -345,6 +350,7 @@ impl OutgoingRecord {
         let model_decided = prepared.submission.model.is_some();
         Self {
             key: prepared.key.clone(),
+            pressed: prepared.pressed.clone(),
             submission: prepared.submission.clone(),
             confirmed: prepared.confirmed.clone(),
             comments: prepared.comments.clone(),
@@ -373,6 +379,7 @@ impl OutgoingRecord {
         }
         PreparedPrompt {
             key: self.key.clone(),
+            pressed: self.pressed.clone(),
             submission,
             confirmed: self.confirmed.clone(),
             starts_chat: self.starts_chat,
@@ -1270,11 +1277,12 @@ impl SessionService {
     fn make_admitted_submission_record(&self, rec: &OutgoingRecord) -> SubmissionRecord {
         SubmissionRecord {
             key: rec.key.clone(),
+            pressed: rec.pressed.clone(),
             submission: rec.submission.clone(),
             confirmed: rec.confirmed.clone(),
             state: SubmissionState::Sending,
             unconfirmed: None,
-            seq: self.handed_over_at(&rec.submission.message_id),
+            seq: self.handed_over_at(&rec.submission.message_id, &rec.pressed),
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,

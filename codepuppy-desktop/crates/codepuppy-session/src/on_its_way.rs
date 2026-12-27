@@ -18,7 +18,7 @@ use crate::composer::{Looked, SentCommand, mention_parts};
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 use crate::{
-    Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
+    Draft, DraftKey, Press, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
     SubmissionState, slash_call, tier_of_submission,
 };
 
@@ -46,6 +46,8 @@ pub(crate) struct Repeated {
 /// A message whose words another one repeats and of which nobody knows whether it arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unclear {
+    /// The press it went out with last.
+    pub(crate) pressed: Press,
     pub(crate) submission: PromptSubmissionSnapshot,
     pub(crate) command: Option<SentCommand>,
     pub(crate) draft: Draft,
@@ -312,6 +314,7 @@ impl SessionService {
         let unclear = |repeated: &Repeated| {
             let sent = self.snapshot.submissions.get(&repeated.message)?;
             matches!(sent.state, SubmissionState::Unconfirmed { .. }).then(|| Unclear {
+                pressed: sent.pressed.clone(),
                 submission: sent.submission.clone(),
                 command: sent.command.clone(),
                 draft: sent.confirmed.clone(),
@@ -327,7 +330,6 @@ impl SessionService {
     /// message. The agent chosen for it is chosen for the chat until the engine has it with the message.
     pub(crate) fn take_for_sending(&mut self, prepared: &PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, comments, .. } = prepared;
-        self.pressed(&submission.message_id);
         let previous = self.snapshot.outgoing.get(&submission.message_id);
         let prior_engine = previous.and_then(|previous| previous.place.engine());
         let left = previous.map(|previous| previous.key.clone()).filter(|left| left != key);
@@ -441,7 +443,8 @@ impl SessionService {
             self.snapshot.media.rebind(key, &to);
         }
         if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {
-            let draft = self.is_a_draft_again((&prepared.submission, key), (confirmed, comments, repeats), &to);
+            let sent = (&prepared.submission, &prepared.pressed, key);
+            let draft = self.is_a_draft_again(sent, (confirmed, comments, repeats), &to);
             // An edit that was sent comes back while it is one still.
             let is_free = self.is_empty(&to) && (prepared.ends_edit || self.free_composer(&to).is_some());
             if is_free && !self.closed.contains(&to.window) {

@@ -224,7 +224,7 @@ impl HostCore {
             is_told: matches!(state.parts.extensions().shown(), Shown::Offer { .. }),
             include_standalone: shows_standalone(state),
         };
-        binding::page_views(&input, &I18nCatalog::new(self.kernel.locale), |job| self.cloud.is_stop_asked(job))
+        binding::page_views(&input, &I18nCatalog::new(self.kernel.locale), |job| self.cloud.follower.is_stop_asked(job))
     }
 
     /// The form that has the field at `index` of the page, with that field.
@@ -340,32 +340,8 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks the platform about the kinds of work whose forms are shown, and fetches any due paid
-    /// generated images at zero extra cost. Returns whether it asked.
+    /// Asks the platform about the kinds of work whose forms are shown. Returns whether it asked.
     pub(super) fn ask_admissions(&mut self) -> bool {
-        let mut moved = false;
-        if !self.cloud.fetching_image
-            && let (Some(jobs), Some(account)) = (self.cloud.host.read(), self.cloud_account())
-            && let Some(due) = jobs.due_images(&account, self.cloud.host.clock.monotonic()).into_iter().next()
-            && let Ok(desk) = self.cloud_desk()
-        {
-            let job = cloud_job(
-                None,
-                desk,
-                move |desk| fetch_due_image(desk, &due),
-                |own: &mut Own<'_, CloudScope>, effects, ()| {
-                    own.fetching_image = false;
-                    effects.look_again(CloudEffect::FollowTasks);
-                    None
-                },
-            )
-            .for_its_account()
-            .within(&[Scope::Account]);
-            if self.submit(job.lost_untold().if_lost(|own, _, _| own.fetching_image = false)).is_ok() {
-                self.cloud.fetching_image = true;
-                moved = true;
-            }
-        }
         let (epoch, now) = (self.account.epoch(), self.cloud.host.clock.monotonic());
         self.cloud.admissions.retain_epoch(epoch);
         let is_ready = self.task_gate() == CloudTaskGate::Ready;
@@ -383,7 +359,7 @@ impl HostCore {
             self.cloud.admissions.note_window_shown(epoch, now, &before, &shown);
         }
         let due = self.cloud.admissions.due(|k| self.windows.values().any(|s| s.parts.cloud().shown.contains(k)));
-        due.into_iter().fold(moved, |any, kind| self.ask_admission(kind, epoch) | any)
+        due.into_iter().fold(false, |any, kind| self.ask_admission(kind, epoch) | any)
     }
 
     fn ask_admission(&mut self, kind: String, epoch: AccountEpoch) -> bool {

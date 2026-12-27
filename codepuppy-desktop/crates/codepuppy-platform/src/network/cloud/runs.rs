@@ -555,6 +555,10 @@ impl RunFolderPort for RunFolder {
         closed.map(|()| Some(path))
     }
 
+    fn keep_status(&mut self, said: &Value, may_publish: PublishCheck<'_>) -> FolderStep {
+        self.write_status("status.json", said, may_publish)
+    }
+
     fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
         if !may_publish() {
             return FolderStep::Frozen;

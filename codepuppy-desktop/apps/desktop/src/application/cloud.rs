@@ -17,7 +17,7 @@ use codepuppy_cloud::{
     CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
     DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, EngineCall, FirstPartyCloudTool,
     GeneratedImage, Hearer, ImageSaveFailure, JobNews, JobStatus, ModerationRefresh, ModerationVerdict,
-    ReconcileFinding, RenewTarget, SendObservation, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
+    ReconcileFinding, RenewTarget, SendObservation, TaskFollower, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
     VideoStanding, VideoTranscript, caller_of,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
@@ -40,7 +40,6 @@ use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
 use feature_conversation::InlineApprovalView;
 
-use self::runs::Followed;
 use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
 use super::use_cases::UseCase;
 use super::*;
@@ -965,8 +964,8 @@ pub(super) struct CloudScope {
     answering: Arc<AnswerGate>,
     /// What the platform says before a task is sent, by the kind of work.
     admissions: AdmissionCache,
-    followed: Followed,
-    fetching_image: bool,
+    /// When its tasks are looked after, and what of that is on its way.
+    follower: TaskFollower,
 }
 
 /// What the cloud does for others, and for its own receipts.
@@ -1010,8 +1009,7 @@ impl CloudScope {
             answered: Arc::default(),
             answering,
             admissions: AdmissionCache::default(),
-            followed: Followed::default(),
-            fetching_image: false,
+            follower: TaskFollower::default(),
         }
     }
 
@@ -1062,8 +1060,7 @@ impl HostCore {
 
     /// How many runs wait until their own account signs in again.
     pub(super) fn cloud_waiting(&self) -> usize {
-        let (Some(jobs), account) = (self.cloud.host.read(), self.cloud_account()) else { return 0 };
-        jobs.runs().iter().filter(|run| Some(&run.account) != account.as_ref()).count()
+        self.cloud.host.read().map_or(0, |jobs| jobs.waiting_for_others(self.cloud_account().as_ref()))
     }
 
     /// The account is the one of `epoch` now. What is on record of the cloud stays; it is each account's own.
@@ -2866,7 +2863,7 @@ pub(super) mod tests {
         reached.store(true, Ordering::SeqCst);
         let host = connected_with(&cloud, files, clock());
         let runs = host.0.read().unwrap().runs();
-        runs::look(&host.0.desk(host.1).unwrap(), &runs);
+        host.0.desk(host.1).unwrap().run(|jobs, planner, ctx| Ok(jobs.look(&runs, planner, ctx))).unwrap();
         assert_eq!(host.0.read().unwrap().runs(), Vec::new());
         assert_eq!((cloud.bodies(CANCEL_CLIP).len(), cloud.bodies(DISPATCH).len()), (2, 1));
     }

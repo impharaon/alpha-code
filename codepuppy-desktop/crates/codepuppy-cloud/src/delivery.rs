@@ -13,10 +13,11 @@ use serde_json::Value;
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 use crate::artifact::ArtifactRef;
-use crate::jobs::{CloudContext, CloudFailure, CloudJobService, LedgerExit, PendingRun};
+use crate::calls::Hearer;
+use crate::jobs::{CloudContext, CloudFailure, CloudJobService, DispatchOutcome, LedgerExit, PendingRun};
 use crate::schedules::{About, read};
 use crate::tasks::TaskOrder;
-use crate::tools::{CloudRequestPlanner, CloudRoute, FirstPartyCloudTool};
+use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool};
 use crate::{AccountEpochPort, CloudStoragePorts, DomainError};
 
 /// The pauses after the first attempts that got no answer, and the pause after any later one.
@@ -225,6 +226,8 @@ pub trait RunFolderPort {
         ok: PublishCheck<'_>,
     ) -> FolderStep<String>;
     fn mark_modified(&mut self, id: &str, may_publish: PublishCheck<'_>) -> FolderStep<Option<String>>;
+    /// Keeps what the cloud said of the end of the run beside its files.
+    fn keep_status(&mut self, said: &Value, may_publish: PublishCheck<'_>) -> FolderStep;
     fn close(&mut self, may_publish: PublishCheck<'_>) -> FolderStep;
 }
 
@@ -528,6 +531,18 @@ pub struct RunDelivery {
     pub paths: Vec<String>,
     pub missing: u32,
     pub attempt: Attempt,
+}
+
+impl RunDelivery {
+    /// Whether some of the files may still come: the cloud or this disk did not do its part yet, or the account left.
+    pub const fn awaits(&self) -> bool {
+        matches!(self.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen)
+    }
+
+    /// Whether they wait for this machine.
+    pub const fn is_local_blocked(&self) -> bool {
+        matches!(self.attempt, Attempt::LocalFailed(_))
+    }
 }
 
 /// Saves or preserves `answer.md` under `order` without overwriting user edits or crossing an account change.
@@ -860,6 +875,62 @@ impl CloudJobService {
         let failed = ledger.take_undelivered(job);
         ledger.document.due.extend(failed.as_ref().and_then(DueRun::again));
         ledger.document.due.iter().any(|due| due.job == *job)
+    }
+
+    /// Fetches what the task `due` made for the sign-in `origin_epoch`, saves it in the folder that `open` finds, with
+    /// what the cloud says of its end, and puts on record what became of that. Nothing is asked for before the folder
+    /// is there, and nothing goes on once the account left: its own next sign-in finds the task due.
+    pub fn deliver_due<F: RunFolderPort>(
+        &self,
+        due: &DueRun,
+        origin_epoch: AccountEpoch,
+        open: impl FnOnce() -> Result<F, RunOpenError>,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Attempt {
+        let attempt = self.fetch_due(due, origin_epoch, open, planner, ctx).unwrap_or_else(|stopped| stopped);
+        self.attempted(&due.job, origin_epoch, attempt, ctx.clock.monotonic(), ctx.account, ctx.storage).ok();
+        attempt
+    }
+
+    fn fetch_due<F: RunFolderPort>(
+        &self,
+        due: &DueRun,
+        origin_epoch: AccountEpoch,
+        open: impl FnOnce() -> Result<F, RunOpenError>,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Attempt, Attempt> {
+        let (job, storage) = (&due.job, ctx.storage);
+        let order = DeliveryOrder::Tracked { jobs: self, job, origin_epoch, account: ctx.account, storage };
+        let is_here = || DeliveryOrder::check_epoch(origin_epoch, ctx.account);
+        let stopped = |error: DomainError| Attempt::of_error(&error);
+        order.authorize().map_err(stopped)?;
+        let mut folder = open().map_err(Attempt::of_folder_open)?;
+        is_here().map_err(stopped)?;
+        let status = CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new());
+        let about = CloudToolCall { job: Some(job.clone()), ..status };
+        let said = match self.call(&about, Hearer::Caller, planner, ctx).map_err(stopped)?.outcome {
+            DispatchOutcome::Answered { body, .. } => body,
+            DispatchOutcome::DiscardedStaleEpoch { .. } => return Err(Attempt::Frozen),
+            DispatchOutcome::Refused { failure, .. } => return Err(stopped(DomainError::Refused(failure))),
+            _ => return Err(Attempt::Unanswered),
+        };
+        let (Ok(status), Ok(document)) = (JobStatus::decode(&said), serde_json::from_slice(&said)) else {
+            return Err(Attempt::Failed);
+        };
+        order.note_answer(status.answer());
+        let kept = folder.keep_status(&document, &|| order.authorize().is_ok());
+        if let Some(stop) = Attempt::of_status_write(kept) {
+            return Err(stop);
+        }
+        if due.phase != JobPhase::Completed {
+            return Ok(Attempt::Saved);
+        }
+        is_here().map_err(stopped)?;
+        let listed = self.made(job, planner, ctx).map_err(stopped)?;
+        let read = |file: &ArtifactRef| is_here().and_then(|()| self.read_verified_artifact(file, ctx));
+        Ok(deliver_run_files(&order, &mut folder, status.document().as_deref(), &listed, &read).attempt)
     }
 
     /// Takes in what became of an attempt at the files of `job` for `origin_epoch`.

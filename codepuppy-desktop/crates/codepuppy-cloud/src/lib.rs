@@ -27,6 +27,7 @@ pub mod artifact;
 pub mod calls;
 pub mod delivery;
 pub mod envelope;
+pub mod follow;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
@@ -42,6 +43,7 @@ pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailur
 pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
+pub use follow::{Errand, Heard, TaskFollower};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DeliveryClaim, DispatchOutcome,
     LedgerExit, LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport,

@@ -12,8 +12,8 @@ use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
     Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec,
-    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunFolderPort, TrackedFile, decide_file_delivery,
-    deliver_answer, deliver_file,
+    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunDelivery, RunFolderPort, RunOpenError, TrackedFile,
+    decide_file_delivery, deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
@@ -407,6 +407,8 @@ struct FakeFolder {
     manifest: std::collections::BTreeMap<String, (String, Sha256Digest, u64)>,
     marked_modified: Vec<String>,
     events: Vec<String>,
+    /// The steps for whoever does not hold the folder itself.
+    told: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     fail_occupied_once: bool,
     adopt_override: Option<FolderStep<String>>,
     write_failure: Option<DiskFailure>,
@@ -520,6 +522,7 @@ impl RunFolderPort for FakeFolder {
         if !may_publish() {
             return FolderStep::Frozen;
         }
+        self.told.borrow_mut().push(saved_path.to_owned());
         self.events.push(format!("place:{saved_path}"));
         if let Some(failure) = self.write_failure {
             return FolderStep::Io(LocalIoFailure::Write(failure));
@@ -574,6 +577,14 @@ impl RunFolderPort for FakeFolder {
         }
         self.marked_modified.push(id.to_owned());
         FolderStep::Done(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
+    }
+
+    fn keep_status(&mut self, said: &Value, may_publish: &dyn Fn() -> bool) -> FolderStep {
+        if !may_publish() {
+            return FolderStep::Frozen;
+        }
+        self.told.borrow_mut().push(format!("status {}", said["status"]));
+        FolderStep::Done(())
     }
 
     fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
@@ -1024,6 +1035,9 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
         fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> FolderStep<Option<String>> {
             self.inner.mark_modified(id, may_publish)
         }
+        fn keep_status(&mut self, said: &Value, may_publish: &dyn Fn() -> bool) -> FolderStep {
+            self.inner.keep_status(said, may_publish)
+        }
         fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
             self.inner.close(may_publish)
         }
@@ -1045,4 +1059,74 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
         FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_report-11-report.md")),
         "delivered path turned into directory must accept new plan and progress past >8 collisions"
     );
+}
+
+#[test]
+fn a_due_run_is_fetched_in_order_and_nothing_goes_on_without_its_folder_or_its_account() {
+    let asked = |h: &Harness| h.transport.sent_on(CloudRoute::JobStatus) + h.transport.sent_on(CloudRoute::JobFiles);
+    let said = status("completed", &json!({ "finalAnswer": "done" }));
+    let files = || Ok(CloudAnswer::Body(br#"{"artifacts":[]}"#.to_vec()));
+    let due_of = |service: &CloudJobService, h: &Harness| service.due(&account(1), h.clock.monotonic()).pop();
+
+    // Without its folder nothing is asked for, and the task says what it waits for.
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    let due = due_of(&service, &h).unwrap();
+    let no_folder = || Err::<FakeFolder, _>(RunOpenError::Disk(DiskFailure::PermissionDenied));
+    let blocked = LocalIoFailure::Read(DiskFailure::PermissionDenied);
+    let came = asks(|planner| service.deliver_due(&due, epoch(1), no_folder, planner, &h.ctx()));
+    assert_eq!((came, asked(&h)), (Attempt::LocalFailed(blocked), 0));
+    assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::LocalBlocked(blocked)));
+    assert!(due_of(&service, &h).is_none(), "it is tried again in a moment");
+
+    // What the cloud says of the end is kept first, then the files; then it is off the record.
+    h.clock.advance_millis(1_000);
+    h.transport.answer(Ok(CloudAnswer::Body(said.clone())));
+    h.transport.answer(files());
+    let folder = FakeFolder::default();
+    let steps = std::rc::Rc::clone(&folder.told);
+    let came = asks(|planner| service.deliver_due(&due, epoch(1), || Ok(folder), planner, &h.ctx()));
+    assert_eq!((came, asked(&h)), (Attempt::Saved, 2));
+    assert_eq!(*steps.borrow(), ["status \"completed\"", "artifacts/answer.md"]);
+    assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Saved));
+
+    // One that failed made nothing: what the cloud said is all there is.
+    let h = Harness::new(1);
+    let service = ended(&h, "failed", &Value::Null);
+    let due = due_of(&service, &h).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Body(status("failed", &Value::Null))));
+    let came = asks(|planner| service.deliver_due(&due, epoch(1), || Ok(FakeFolder::default()), planner, &h.ctx()));
+    assert_eq!((came, h.transport.sent_on(CloudRoute::JobFiles)), (Attempt::Saved, 0));
+
+    // The account leaves while its folder is opened, or while the cloud answers: nothing is asked for in the name of
+    // the next one, and its own next sign-in finds the task due as if nobody had tried.
+    for leaves_at_the_folder in [true, false] {
+        let h = Harness::new(1);
+        let service = ended(&h, "completed", &Value::Null);
+        let due = due_of(&service, &h).unwrap();
+        h.transport.answer(Ok(CloudAnswer::Body(said.clone())));
+        let open = || {
+            if leaves_at_the_folder {
+                h.account.switch_to(2);
+            } else {
+                h.transport.switch_account_during_next_send();
+            }
+            Ok(FakeFolder::default())
+        };
+        let came = asks(|planner| service.deliver_due(&due, epoch(1), open, planner, &h.ctx()));
+        assert_eq!((came, asked(&h)), (Attempt::Frozen, usize::from(!leaves_at_the_folder)));
+        assert_eq!(due_of(&service, &h), Some(due));
+    }
+}
+
+#[test]
+fn files_that_may_still_come_are_told_apart_from_those_that_will_not() {
+    let blocked = Attempt::LocalFailed(LocalIoFailure::Write(DiskFailure::NoSpace));
+    let told = |attempt| {
+        let done = RunDelivery { paths: Vec::new(), missing: 0, attempt };
+        (done.awaits(), done.is_local_blocked())
+    };
+    assert_eq!((told(Attempt::Unanswered), told(Attempt::Frozen)), ((true, false), (true, false)));
+    assert_eq!(told(blocked), (true, true));
+    assert_eq!((told(Attempt::Saved), told(Attempt::Failed)), ((false, false), (false, false)));
 }

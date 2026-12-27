@@ -2243,7 +2243,8 @@ impl CloudJobService {
     }
 
     /// `account` wants `job` to end, which is on record before the cloud is told: until that has said what
-    /// became of it, [`Self::unwanted`] has it, also after a restart.
+    /// became of it, [`Self::unwanted`] has it, also after a restart. One that is not on record has ended meanwhile, or
+    /// only the cloud knows it: there is nothing to put down then.
     pub fn want_stop(
         &self,
         job: &CloudJobId,
@@ -2253,7 +2254,7 @@ impl CloudJobService {
         {
             let mut ledger = self.ledger();
             let runs = &mut ledger.document.runs;
-            let run = runs.iter_mut().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
+            let Some(run) = runs.iter_mut().find(|run| run.job() == Some(job)) else { return Ok(()) };
             if run.account != *account {
                 return Err(DomainError::StaleEpoch);
             }
@@ -2394,11 +2395,7 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         if let Some(account) = ctx.account.current().id {
-            match self.want_stop(job, &account, ctx.storage) {
-                // None of the runs here: only the cloud knows it.
-                Ok(()) | Err(DomainError::UnknownJob) => {}
-                Err(error) => return Err(error),
-            }
+            self.want_stop(job, &account, ctx.storage)?;
         }
         let about = |tool| CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(tool, Vec::new()) };
         let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx)?;

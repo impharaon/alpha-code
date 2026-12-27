@@ -668,9 +668,8 @@ pub(super) mod tests {
 
     /// A host over a data root that these tests never write.
     fn host(name: &str) -> DesktopHost {
-        let root = std::env::temp_dir().join(format!("cp-input-{name}"));
-        // What the last run of the case wrote and attached there would be back.
-        std::fs::remove_dir_all(&root).ok();
+        let nonce = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let root = std::env::temp_dir().join(format!("cp-input-{name}-{}", nonce.as_str()));
         host_at(root)
     }
 

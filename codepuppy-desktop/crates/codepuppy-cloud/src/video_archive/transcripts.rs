@@ -41,21 +41,13 @@ pub enum TranscriptNews {
     Failed(String),
 }
 
-/// What is to be done because of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AfterNews {
-    Tell(TranscriptState),
-    /// Nobody waits for what this job makes.
-    Stop(CloudJobId),
-    Nothing,
-}
-
 /// The next step of the transcript kept as `key`: the upload of its video, or the question how far its job is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptWork<K> {
     pub key: K,
     /// Tells it from an earlier one of the same video.
     number: u64,
+    epoch: AccountEpoch,
     pub url: String,
     call: CloudToolCall,
     job: Option<CloudJobId>,
@@ -75,9 +67,13 @@ enum Step {
     /// The user is asked whether the file may be uploaded.
     Asked(CloudToolCall),
     /// The upload the user agreed to, or a question about its job, which was heard of at `heard`.
-    Next { call: CloudToolCall, job: Option<CloudJobId>, heard: Option<MonotonicInstant> },
-    /// That is on its way.
-    Busy,
+    Next { call: CloudToolCall, job: Option<CloudJobId>, heard: Option<MonotonicInstant>, is_under_way: bool },
+}
+
+impl Step {
+    const fn upload(call: CloudToolCall) -> Self {
+        Self::Next { call, job: None, heard: None, is_under_way: false }
+    }
 }
 
 #[derive(Debug)]
@@ -88,16 +84,25 @@ struct Transcript {
     step: Step,
 }
 
+/// A job that was started for a transcript, and what it was asked.
+#[derive(Debug)]
+struct Made {
+    epoch: AccountEpoch,
+    call: CloudToolCall,
+}
+
 /// The transcripts that are not finished, each kept as the `K` of whoever attached its video.
 #[derive(Debug)]
 pub struct Transcripts<K> {
     held: BTreeMap<K, Transcript>,
     begun: u64,
+    /// The jobs that make them. The same video in two projects has one, and so has one that is attached again.
+    jobs: BTreeMap<CloudJobId, Made>,
 }
 
 impl<K> Default for Transcripts<K> {
     fn default() -> Self {
-        Self { held: BTreeMap::new(), begun: 0 }
+        Self { held: BTreeMap::new(), begun: 0, jobs: BTreeMap::new() }
     }
 }
 
@@ -126,7 +131,7 @@ impl<K: Ord + Clone> Transcripts<K> {
             return Some(TranscriptState::of(known));
         }
         let is_agreed = call.video.as_ref().is_some_and(|video| consents.covers(transcript.epoch, &video.digest));
-        transcript.step = if is_agreed { Step::Next { call, job: None, heard: None } } else { Step::Asked(call) };
+        transcript.step = if is_agreed { Step::upload(call) } else { Step::Asked(call) };
         None
     }
 
@@ -142,12 +147,13 @@ impl<K: Ord + Clone> Transcripts<K> {
         if !may_upload {
             return self.end(key, String::from("the video was not to be uploaded"));
         }
-        transcript.step = Step::Next { call: call.clone(), job: None, heard: None };
+        transcript.step = Step::upload(call.clone());
         None
     }
 
     /// `epoch` is who is signed in. The transcripts of whoever was before end with their account.
     pub fn account_is(&mut self, epoch: AccountEpoch) -> Vec<(K, TranscriptState)> {
+        self.jobs.retain(|_, made| made.epoch == epoch);
         let left = self.held.extract_if(.., |_, held| held.epoch != epoch);
         left.map(|(key, _)| (key, TranscriptState::Failed(DomainError::StaleEpoch.to_string()))).collect()
     }
@@ -156,11 +162,11 @@ impl<K: Ord + Clone> Transcripts<K> {
     /// left alone for a while. Each stays due until it has [`Self::begun`].
     pub fn due(&self, now: MonotonicInstant) -> Vec<TranscriptWork<K>> {
         let due = self.held.iter().filter_map(|(key, held)| match &held.step {
-            Step::Next { call, job, heard }
+            Step::Next { call, job, heard, is_under_way: false }
                 if heard.is_none_or(|heard| now.saturating_elapsed_since(heard) >= LOOK_SOON) =>
             {
                 let (key, call, job) = (key.clone(), call.clone(), job.clone());
-                Some(TranscriptWork { key, number: held.number, url: held.url.clone(), call, job })
+                Some(TranscriptWork { key, number: held.number, epoch: held.epoch, url: held.url.clone(), call, job })
             }
             _ => None,
         });
@@ -169,36 +175,64 @@ impl<K: Ord + Clone> Transcripts<K> {
 
     /// `work` is on its way.
     pub fn begun(&mut self, work: &TranscriptWork<K>) {
-        if let Some(transcript) = self.current(work) {
-            transcript.step = Step::Busy;
+        if let Some(Transcript { step: Step::Next { is_under_way, .. }, .. }) = self.current(work) {
+            *is_under_way = true;
         }
     }
 
-    /// `work` came to `news` at `now`. A job that was started for a video that was taken away meanwhile is for nobody;
-    /// for one that is attached again it is taken up by that one's own upload.
-    pub fn heard(&mut self, work: &TranscriptWork<K>, news: TranscriptNews, now: MonotonicInstant) -> AfterNews {
-        let Some(transcript) = self.current(work) else {
-            return match news {
-                TranscriptNews::Started(job) if !self.held.contains_key(&work.key) => AfterNews::Stop(job),
-                _ => AfterNews::Nothing,
-            };
-        };
+    /// `work` came to `news` at `now`. Returns what there is to tell about it, unless its video was taken away
+    /// meanwhile. The job it started then waits for whoever has the same video, or for nobody ([`Self::unwanted`]).
+    pub fn heard(
+        &mut self,
+        work: &TranscriptWork<K>,
+        news: TranscriptNews,
+        now: MonotonicInstant,
+    ) -> Option<TranscriptState> {
+        if let TranscriptNews::Started(job) = &news {
+            self.jobs.insert(job.clone(), Made { epoch: work.epoch, call: work.call.clone() });
+        }
+        let transcript = self.current(work)?;
         let state = match news {
             TranscriptNews::Started(job) | TranscriptNews::Running(job) => {
-                transcript.step = Step::Next { call: work.call.clone(), job: Some(job.clone()), heard: Some(now) };
-                return AfterNews::Tell(TranscriptState::Making(job));
+                let (call, own) = (work.call.clone(), Some(job.clone()));
+                transcript.step = Step::Next { call, job: own, heard: Some(now), is_under_way: false };
+                return Some(TranscriptState::Making(job));
             }
             TranscriptNews::Ready(transcript) => TranscriptState::of(transcript),
             TranscriptNews::Failed(why) => TranscriptState::Failed(why),
         };
         self.held.remove(&work.key);
-        AfterNews::Tell(state)
+        // That is how it ended, and no reason to stop it.
+        work.job.as_ref().map(|job| self.let_go(job));
+        Some(state)
     }
 
-    /// Nobody waits for the transcript `key` any more. Returns the one of its jobs, `job`, that is to stop: only what
-    /// was asked for here.
-    pub fn cancel(&mut self, key: &K, job: Option<CloudJobId>) -> Option<CloudJobId> {
-        self.held.remove(key).and(job)
+    /// Nobody waits for the transcript `key` any more.
+    pub fn cancel(&mut self, key: &K) {
+        self.held.remove(key);
+    }
+
+    /// The jobs that were started here and that nobody waits for any more: they are to stop. Each is named until it was
+    /// [`Self::let_go`].
+    pub fn unwanted(&self) -> Vec<CloudJobId> {
+        self.jobs.keys().filter(|job| !self.is_waited_for(job)).cloned().collect()
+    }
+
+    /// Lets `job` go, unless somebody waits for it by now. Returns whether it is gone.
+    pub fn let_go(&mut self, job: &CloudJobId) -> bool {
+        !self.is_waited_for(job) && self.jobs.remove(job).is_some()
+    }
+
+    /// Whether a video that is attached is the one `job` is about. One that is still read may be.
+    fn is_waited_for(&self, job: &CloudJobId) -> bool {
+        self.jobs.get(job).is_some_and(|made| {
+            let is_asked = |call: &CloudToolCall| (call.video, &call.body) == (made.call.video, &made.call.body);
+            self.held.values().filter(|held| held.epoch == made.epoch).any(|held| match &held.step {
+                Step::Reading => true,
+                Step::Asked(call) | Step::Next { call, job: None, .. } => is_asked(call),
+                Step::Next { job: Some(own), .. } => own == job,
+            })
+        })
     }
 
     fn current(&mut self, work: &TranscriptWork<K>) -> Option<&mut Transcript> {

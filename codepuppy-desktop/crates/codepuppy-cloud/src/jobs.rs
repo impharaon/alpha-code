@@ -2247,6 +2247,27 @@ impl CloudJobService {
         account: &AccountId,
         storage: &dyn CloudStoragePorts,
     ) -> Result<(), DomainError> {
+        self.want_no_more(job, |_| true, account, storage)
+    }
+
+    /// [`Self::want_stop`] of the application alone, which asked for itself. A tool call that asked the same goes on
+    /// waiting, and the job with it.
+    pub fn leave(
+        &self,
+        job: &CloudJobId,
+        account: &AccountId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
+        self.want_no_more(job, |ask| ask.caller.is_none(), account, storage)
+    }
+
+    fn want_no_more(
+        &self,
+        job: &CloudJobId,
+        leaves: impl Fn(&VideoAsk) -> bool,
+        account: &AccountId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
         {
             let mut ledger = self.ledger();
             let runs = &mut ledger.document.runs;
@@ -2256,7 +2277,7 @@ impl CloudJobService {
             }
             let was_unwanted = run.is_unwanted();
             run.stop_wanted = run.asked_by.is_empty();
-            run.asked_by.iter_mut().for_each(|ask| ask.gave_up = true);
+            run.asked_by.iter_mut().filter(|ask| leaves(ask)).for_each(|ask| ask.gave_up = true);
             ledger.kept_on.remove(job);
             if was_unwanted && !ledger.unsaved {
                 return Ok(());

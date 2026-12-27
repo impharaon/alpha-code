@@ -157,15 +157,31 @@ impl HostCore {
 
     /// `job` is to end. That is on record before the cloud is told, and it is told until it has answered.
     pub(super) fn stop_job(&mut self, window: Option<WindowId>, job: CloudJobId) -> Result<(), HostError> {
+        self.record_stop(window, job, false)
+    }
+
+    /// [`Self::stop_job`]; one that makes a transcript ends when nobody has its video attached any more.
+    pub(super) fn record_stop(
+        &mut self,
+        window: Option<WindowId>,
+        job: CloudJobId,
+        is_transcript: bool,
+    ) -> Result<(), HostError> {
         let jobs = self.cloud.host.readable()?;
         let Some(account) = self.cloud_account() else { return Ok(()) };
         if self.cloud.follower.is_stop_asked(&job) {
             return Ok(());
         }
-        let storage = Arc::clone(&self.cloud.host.storage);
+        let cloud = Arc::clone(&self.cloud.host);
         let (asked, lost) = (job.clone(), job.clone());
         let store = move || -> Settle<CloudScope> {
-            let stored = jobs.want_stop(&asked, &account, storage.as_ref());
+            let storage = cloud.storage.as_ref();
+            let stored = match is_transcript {
+                false => jobs.want_stop(&asked, &account, storage),
+                true if cloud.held().transcripts.let_go(&asked) => jobs.leave(&asked, &account, storage),
+                // It was attached again since.
+                true => Ok(()),
+            };
             Box::new(move |own, _, effects| {
                 own.follower.stop_recorded(&asked);
                 effects.look_again(CloudEffect::FollowTasks);

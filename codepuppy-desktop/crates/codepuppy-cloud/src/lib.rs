@@ -62,7 +62,7 @@ pub use tools::{
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
 };
 pub use video_archive::{
-    AfterNews, ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
+    ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
     ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
     LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
     ModerationVerdict, PendingArchive, PendingArchiveState, SourceRange, SpendSource, TranscriptNews, TranscriptState,

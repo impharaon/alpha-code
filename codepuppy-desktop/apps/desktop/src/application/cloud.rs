@@ -14,13 +14,13 @@ use codepuppy_cloud::video_archive::{
     ArchiveAttachment, ArchiveMessage, ArchiveMime, ArchivePass, ArchiveQueue, MAX_CLIP_BYTES, QueuedTurn,
 };
 use codepuppy_cloud::{
-    AccountNow, AdmissionCache, AfterNews, ArtifactRef, CallAnswer, CallCertainty, CallUnderWay, CallsUnderWay,
-    CancelSignal, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext,
-    CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
-    DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, Hearer,
-    ImageSaveFailure, JobNews, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, RenewTarget,
-    SendObservation, TaskFollower, TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent,
-    VideoAction, VideoAnswer, VideoFailure, VideoStanding, VideoTranscript, caller_of,
+    AccountNow, AdmissionCache, ArtifactRef, CallAnswer, CallCertainty, CallUnderWay, CallsUnderWay, CancelSignal,
+    ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure,
+    CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest,
+    DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, Hearer, ImageSaveFailure, JobNews,
+    JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, RenewTarget, SendObservation, TaskFollower,
+    TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
+    VideoStanding, VideoTranscript, caller_of,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
@@ -1175,11 +1175,19 @@ impl HostCore {
     /// `work` came to `news`.
     fn transcript_heard(&mut self, work: &TranscriptWork<PrefetchKey>, news: TranscriptNews) {
         let now = self.cloud.host.clock.monotonic();
-        let after = self.cloud.host.held().transcripts.heard(work, news, now);
-        match after {
-            AfterNews::Tell(state) => self.transcript_told(&work.key, Some(state)),
-            AfterNews::Stop(job) => drop(self.stop_job(None, job)),
-            AfterNews::Nothing => {}
+        let told = self.cloud.host.held().transcripts.heard(work, news, now);
+        if told.is_some() {
+            self.transcript_told(&work.key, told);
+        }
+        self.leave_transcripts();
+    }
+
+    /// Has the jobs end whose videos are attached nowhere any more.
+    fn leave_transcripts(&mut self) {
+        let unwanted = self.cloud.host.held().transcripts.unwanted();
+        for job in unwanted {
+            // One that cannot be told now is with the next look.
+            self.record_stop(None, job, true).ok();
         }
     }
 
@@ -1210,6 +1218,7 @@ impl HostCore {
         for (key, state) in left {
             self.transcript_told(&key, Some(state));
         }
+        self.leave_transcripts();
         for work in due {
             match self.cloud_desk() {
                 Ok(desk) => self.work_on_transcript(desk, work),
@@ -1239,12 +1248,11 @@ impl HostCore {
         }
     }
 
-    /// Ends the transcript `key`, which no draft waits for any more, and the job that makes it.
-    pub(super) fn cancel_transcript(&mut self, key: &PrefetchKey, job: Option<CloudJobId>) {
-        let unwanted = self.cloud.host.held().transcripts.cancel(key, job);
-        if let Some(job) = unwanted {
-            self.stop_job(None, job).ok();
-        }
+    /// Ends the transcript `key`, which no draft of its project waits for any more. The number its chip has says
+    /// nothing about the others who wait for that job.
+    pub(super) fn cancel_transcript(&mut self, key: &PrefetchKey, _: Option<CloudJobId>) {
+        self.cloud.host.held().transcripts.cancel(key);
+        self.leave_transcripts();
     }
 
     /// The question whether a video in the draft of `window` may be uploaded for its transcript, and
@@ -3020,6 +3028,48 @@ pub(super) mod tests {
             let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
             assert_eq!(asked, [DISPATCH, CANCEL_CLIP], "{uploading}");
             assert_eq!(host.core.borrow().cloud.host.read().unwrap().runs(), Vec::new(), "{uploading}");
+        }
+    }
+
+    /// One account has one job for the same video, wherever it is attached.
+    #[test]
+    fn a_video_in_two_projects_keeps_its_job_until_both_have_taken_it_away() {
+        let cloud = Cloud::start(|line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CANCEL_CLIP => (200, clip_job("cancelled", &serde_json::Value::Null)),
+            _ => (200, clip_job("running", &serde_json::Value::Null)),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, _) = application("two-projects", connected);
+        let folder = Folder::new("two-projects");
+        let stopped = || cloud.bodies(CANCEL_CLIP).len();
+        let keys: Vec<(WindowId, PrefetchKey)> = ["one", "two"]
+            .into_iter()
+            .map(|project| {
+                let window = host.open_window(Surface::Conversation).window();
+                let project = folder.0.join(project);
+                write(&project.join("README.md"), b"a project");
+                let path = project.to_str().unwrap().to_owned();
+                host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
+                settle(&host);
+                let key = attach(&host, window, &folder, "a.mp4", CLIP);
+                if card(&host, window).is_some() {
+                    answer(&host, window, ApprovalAnswer::AllowOnce).unwrap();
+                }
+                settle(&host);
+                (window, key)
+            })
+            .collect();
+        assert_ne!(keys[0].1, keys[1].1);
+        assert_eq!(cloud.bodies(DISPATCH).len(), 1);
+        for (at, (window, key)) in keys.iter().enumerate() {
+            assert!(matches!(transcript(&host, key), Some(TranscriptPrefetchState::Transcribing { .. })), "{at}");
+            host.conversation_action(*window, ConversationAction::RemoveAttachment(0)).unwrap();
+            settle(&host);
+            clock.advance_millis(5_000);
+            settle(&host);
+            assert_eq!(stopped(), at, "the last one ends it");
         }
     }
 

@@ -123,12 +123,13 @@ impl CloudJobService {
     pub fn look(&self, runs: &[PendingRun], planner: &CloudRequestPlanner<'_>, ctx: &CloudContext<'_>) -> Heard {
         let (mut heard, mut said) = (Heard::default(), Vec::new());
         let AccountNow { epoch, id } = ctx.account.current();
-        let unwanted = id.map(|account| self.unwanted(&account)).unwrap_or_default();
+        // Asked for each: while the cloud answers for one, somebody may come to wait for another.
+        let is_unwanted = |job| id.as_ref().is_some_and(|account| self.unwanted(account).contains(job));
         for (run, job) in runs.iter().filter_map(|run| Some((run, run.job()?))) {
             if ctx.account.current_epoch() != epoch {
                 break;
             }
-            if unwanted.contains(job) {
+            if is_unwanted(job) {
                 let told = self.stop(job, planner, ctx);
                 heard.stops.push((run.request_id.clone(), told.as_ref().map_or(Stopping::Unknown, Stopping::of)));
                 if let Ok(DispatchOutcome::Answered { body, .. }) = told {

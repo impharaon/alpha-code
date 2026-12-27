@@ -35,7 +35,7 @@ pub use moderation::{
 };
 pub use request::{CutClip, EndedVideo, VideoAction, VideoAsk, VideoFailure, VideoStanding, VideoState};
 pub use spend::{DaySpend, SpendSource, daily_spend, spend_sources};
-pub use transcripts::{AfterNews, TranscriptNews, TranscriptState, TranscriptWork, Transcripts};
+pub use transcripts::{TranscriptNews, TranscriptState, TranscriptWork, Transcripts};
 pub use video::{
     ClipRequest, MAX_CLIP_BYTES, ResumableVideoJob, SourceRange, VideoAnswer, VideoCloudRecovery, VideoPlan,
     VideoSource, VideoTranscript, decode_video_result,

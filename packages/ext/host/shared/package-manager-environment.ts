@@ -29,10 +29,24 @@ export function packageManagerEnvironment(): PackageManagerEnvironment {
 
 /** Tells in which folders more the commands of the engine find programs: installs of earlier runs left them on no PATH of the user. */
 const PROGRAM_FOLDERS = "CODEPUPPY_PROGRAM_FOLDERS"
+/** Where the package managers install for the whole computer when the caller named no folder of its own. */
+const INSTALL_HOMES = new Set([
+  "BUN_INSTALL",
+  "GOBIN",
+  "MISE_DATA_DIR",
+  "PIPX_HOME",
+  "PNPM_HOME",
+  "UV_TOOL_BIN_DIR",
+  "UV_TOOL_DIR",
+  "YARN_GLOBAL_FOLDER",
+])
 
 export function projectPackageManagerEnvironment<T>(source: Readonly<Record<string, T>> | undefined): Record<string, T | string> {
   const { [PROGRAM_FOLDERS]: programs, ...own } = environment
-  const all: Record<string, T | string> = { ...source, ...own }
+  const defaults: Record<string, string> = {}
+  const caches: Record<string, string> = {}
+  for (const [key, value] of Object.entries(own)) (INSTALL_HOMES.has(key) ? defaults : caches)[key] = value
+  const all: Record<string, T | string> = { ...defaults, ...source, ...caches }
   const { PATH: path, PNPM_HOME: pnpm } = all
   if (typeof path !== "string") return all
   // pnpm installs nothing for the whole computer unless the folder of its programs is on the PATH: by its version one of these two.

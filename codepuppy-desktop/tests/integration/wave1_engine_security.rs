@@ -4445,6 +4445,112 @@ mod launch_inputs {
             assert!(!chat.writes_in(&opened), "the user is asked again");
         }
 
+        /// OBS #1 & Cause A: allowing a folder requested through a symlink opens its real directory in a newly
+        /// started engine process across an application restart (proving `managed_engine.rs` startup folder
+        /// loading and writing the final file through the symlink), and if that real directory is later moved
+        /// away and replaced by a symlink to another folder, the next engine grants nothing to the new target.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_folder_opened_for_good_through_a_link_writes_across_a_restart_until_replaced_by_another_link() {
+            use codepuppy_ui::components::ApprovalTarget;
+
+            if !has_sandboxes() {
+                return;
+            }
+            let (root, outside) =
+                (TempRoot::new("a6-link-restart", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+            let folders = Folders::of("a6-link-restart");
+            let (real_dir, other_dir) = (folders.make("real-target"), folders.make("other-target"));
+            let link_path = folders.0.join("via-link");
+            std::os::unix::fs::symlink(real_dir.as_str(), &link_path).unwrap();
+            let link_str = link_path.to_str().unwrap().to_owned();
+
+            let writes_via_link = |chat: &Asking<'_>, link: &str, name: &str, content: &str| -> bool {
+                let heard = std::fs::read_to_string(chat.extension.app.join("heard")).unwrap();
+                let profile = heard
+                    .lines()
+                    .filter_map(|line| {
+                        serde_json::from_str::<Value>(line).unwrap()["profile"].as_str().map(str::to_owned)
+                    })
+                    .next_back()
+                    .unwrap();
+                let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+                command
+                    .args(["-p", &profile, "/bin/sh", "-c", r#"printf '%s' "$BODY" > "$LINK/$NAME""#])
+                    .env("LINK", link)
+                    .env("NAME", name)
+                    .env("BODY", content);
+                command.output().unwrap().status.success()
+            };
+
+            // 1) First process run: request arrives through `via-link`, card shows `real_dir`, `AllowAlways` saves `real_dir/*`.
+            {
+                let bench = Bench::over(TempRoot::borrowed(root.path.clone(), root.channel), true, |_| None);
+                let mut chat = Asking::started(&bench, &outside, outside.config());
+                chat.sends_to_engine(1);
+                assert!(!writes_via_link(&chat, &link_str, "before.txt", "denied"));
+                assert!(!Path::new(real_dir.as_str()).join("before.txt").exists());
+
+                chat.extension.request("GET", "/test/ask", Value::Null);
+                poll_until(&chat.host, "the request", |host| !host.pending_approvals().is_empty());
+                let targets = identified(&link_str).unwrap();
+                let facts = ApprovalFacts {
+                    canonical_tool_id: CanonicalToolId::new("builtin:write").unwrap(),
+                    origin: ToolOrigin::Builtin,
+                    namespace: None,
+                    action: ApprovalAction::Write,
+                    normalized_resources: targets.card_resources(),
+                    binding_evidence_digest: None,
+                    workspace_directory: Some(chat.host.chat(chat.window).unwrap().directory),
+                    target_identity: Some(targets),
+                };
+                let session = chat.host.chat(chat.window).unwrap().session.unwrap();
+                chat.host.approval_asked(ApprovalRequestId::new("per_1").unwrap(), session, facts, "write").unwrap();
+                refresh(&mut chat.rt);
+                let shown = chat
+                    .host
+                    .page(chat.window)
+                    .unwrap()
+                    .component::<ApprovalTarget>("conversation/approval:target")
+                    .and_then(|asked| asked.target.clone());
+                assert_eq!(shown, Some(format!("{}/*", real_dir.as_str())), "card must show canonical real folder");
+                assert!(chat.host.answer_approval(chat.window, ApprovalAnswer::AllowAlways).unwrap().is_some());
+                chat.host.flush_background();
+                let saved = on_disk(&bench);
+                assert!(saved.contains(&format!("{}/*", real_dir.as_str())) && !saved.contains("via-link"), "{saved}");
+                chat.quits();
+            }
+
+            // 2) Second process run on the same data root: new engine starts with `real_dir` in its startup fence
+            // (zero runtime `fence-revision` messages) and writes the final file through `via-link`.
+            {
+                let bench = Bench::over(TempRoot::borrowed(root.path.clone(), root.channel), true, |_| None);
+                let chat = Asking::started(&bench, &outside, outside.config());
+                chat.sends_to_engine(0);
+                assert!(chat.extension.heard("fence-revision").is_empty(), "must come from startup saved folders");
+                assert!(writes_via_link(&chat, &link_str, "after-restart.txt", "through-link-bytes"));
+                assert_eq!(
+                    std::fs::read_to_string(Path::new(real_dir.as_str()).join("after-restart.txt")).unwrap(),
+                    "through-link-bytes"
+                );
+                chat.quits();
+            }
+
+            // 3) Third process run after `real_dir` is moved away and replaced at its path by a symlink to `other_dir`:
+            // `still_opened` refuses the replaced symlink and `other_dir` receives no write grant.
+            std::fs::rename(real_dir.as_str(), format!("{}-moved", real_dir.as_str())).unwrap();
+            std::os::unix::fs::symlink(other_dir.as_str(), real_dir.as_str()).unwrap();
+            {
+                let bench = Bench::over(TempRoot::borrowed(root.path.clone(), root.channel), true, |_| None);
+                let chat = Asking::started(&bench, &outside, outside.config());
+                chat.sends_to_engine(0);
+                assert!(!writes_via_link(&chat, &link_str, "escaped.txt", "nope"));
+                assert!(!chat.writes_in(&other_dir));
+                assert!(!Path::new(other_dir.as_str()).join("escaped.txt").exists());
+                chat.quits();
+            }
+        }
+
         /// Nobody is there to say no to what a run does, so one that comes due works in no folder the user
         /// took back, also while the engine that still has it open is at work.
         #[cfg(target_os = "macos")]

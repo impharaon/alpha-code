@@ -11,12 +11,13 @@
 //! repository, or a folder that was moved. What is taken back in one of them is taken back in all.
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest};
+use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::ApprovalFacts;
 use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, PolicyPartition, PolicySelector,
-    RulesDocumentError, SavedAt, WorkspacePartition,
+    RuleEffect, RulesDocumentError, SHELL_ACTION, SavedAt, WorkspacePartition,
 };
 
 /// The action of an entry that says what else a project is called. No engine asks for it.
@@ -106,6 +107,77 @@ impl RulePartitions {
     }
 }
 
+/// Exact `(partition, grant)` entries newly added to [`CapabilityRulesDocument`] by one save
+/// (excluding grants that were already present before that save), plus the `(partition, action, resource)`
+/// targets that save covered so an independent settlement strips them from earlier unsettled deltas.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddedCapabilityRules {
+    added: Vec<(PolicyPartition, CapabilityGrant)>,
+    targets: Vec<(PolicyPartition, String, String)>,
+}
+
+impl AddedCapabilityRules {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for (partition, grant) in other.added {
+            if !self
+                .added
+                .iter()
+                .any(|(known_part, known_grant)| known_part == &partition && known_grant.key() == grant.key())
+            {
+                self.added.push((partition, grant));
+            }
+        }
+        for target in other.targets {
+            if !self.targets.contains(&target) {
+                self.targets.push(target);
+            }
+        }
+    }
+
+    /// Drops any unsettled addition that another settled decision independently confirmed.
+    pub fn strip_confirmed(&mut self, settled: &Self) {
+        self.added.retain(|(partition, grant)| {
+            !settled.targets.iter().any(|(sp, sa, sr)| sp == partition && sa == &grant.action && sr == &grant.resource)
+        });
+    }
+
+    /// Shell commands in `self` that are still present in `document` as added by this decision,
+    /// paired with their shared-name partition sets so allowed install locations can be removed too.
+    pub fn shell_commands_to_unstage(&self, document: &CapabilityRulesDocument) -> Vec<(Vec<PolicyPartition>, String)> {
+        let mut out: Vec<(Vec<PolicyPartition>, String)> = Vec::new();
+        for (partition, grant) in &self.added {
+            if grant.action == SHELL_ACTION && document.grants_for(partition).contains(grant) {
+                let aliases = document.sharing_a_name(std::slice::from_ref(partition));
+                if !out.iter().any(|(known_parts, cmd)| known_parts == &aliases && cmd == &grant.resource) {
+                    out.push((aliases, grant.resource.clone()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Failure when saving capability rules, carrying any additions that may have landed on disk during
+/// an unconfirmed write so a narrower choice or rejection rolls back only those additions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PersistRulesFailure {
+    Definite(StorageFailure),
+    Unconfirmed { failure: MutationFailure<StorageFailure>, added: AddedCapabilityRules },
+}
+
+impl PersistRulesFailure {
+    pub fn into_mutation_failure(self) -> MutationFailure<StorageFailure> {
+        match self {
+            Self::Definite(error) => MutationFailure::definite(error),
+            Self::Unconfirmed { failure, .. } => failure,
+        }
+    }
+}
+
 /// Where the document keeps what else the project of `own` is called: a workspace beside its own, which no
 /// engine looks anything up in.
 fn names_of(own: &PolicyPartition) -> Option<PolicyPartition> {
@@ -138,6 +210,87 @@ impl CapabilityRulesDocument {
             }
         }
         Ok(())
+    }
+
+    /// Saves `rules` across `partitions` without overwriting grants whose `(action, resource)` was
+    /// already present before this call, returning the exact newly added entries for rollback.
+    pub fn save_added(
+        &mut self,
+        partitions: &[PolicyPartition],
+        rules: &[CapabilityRule],
+    ) -> Result<AddedCapabilityRules, RulesDocumentError> {
+        let mut next = self.clone();
+        let mut added = Vec::new();
+        let mut targets = Vec::new();
+        for rule in rules {
+            let CapabilityRule {
+                selector: PolicySelector::Capability(grant),
+                effect: RuleEffect::Allow,
+                binding_evidence_digest: None,
+            } = rule
+            else {
+                return Err(RulesDocumentError::NotPersistable);
+            };
+            for partition in partitions {
+                let target = (partition.clone(), grant.action.clone(), grant.resource.clone());
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+                let existed = next.grants_for(partition).iter().any(|existing| existing.key() == grant.key());
+                if !existed {
+                    next.upsert(partition, rule.clone())?;
+                    added.push((partition.clone(), grant.clone()));
+                } else {
+                    let mut probe = CapabilityRulesDocument::default();
+                    probe.upsert(partition, rule.clone())?;
+                }
+            }
+            let Some((own, others)) = partitions.split_first() else { continue };
+            let Some(names) = names_of(own) else { continue };
+            for other in others {
+                let named = CapabilityGrant {
+                    action: NAMED.to_owned(),
+                    resource: other.workspace.key().to_owned(),
+                    exact: true,
+                    saved_at: grant.saved_at.clone(),
+                };
+                let existed = next.grants_for(&names).iter().any(|existing| existing.key() == named.key());
+                if !existed {
+                    next.upsert(&names, named.clone().into())?;
+                    added.push((names.clone(), named));
+                }
+            }
+        }
+        *self = next;
+        Ok(AddedCapabilityRules { added, targets })
+    }
+
+    /// Rolls back only the grants in `added` that still stand as written by that decision, preserving
+    /// any grant that existed beforehand or was saved independently afterwards.
+    pub fn rollback_added(&mut self, added: &AddedCapabilityRules) -> bool {
+        let mut changed = false;
+        for (partition, grant) in &added.added {
+            if grant.action == NAMED {
+                continue;
+            }
+            if self.grants_for(partition).contains(grant) {
+                changed |= self.remove(partition, &PolicySelector::Capability(grant.clone()));
+            }
+        }
+        for (names_partition, named_grant) in &added.added {
+            if named_grant.action != NAMED {
+                continue;
+            }
+            let Ok(alias_id) = ProjectId::new(&named_grant.resource) else { continue };
+            let alias = PolicyPartition {
+                account: names_partition.account.clone(),
+                workspace: WorkspacePartition::Project { project_id: alias_id },
+            };
+            if self.grants_for(&alias).is_empty() && self.grants_for(names_partition).contains(named_grant) {
+                changed |= self.remove(names_partition, &PolicySelector::Capability(named_grant.clone()));
+            }
+        }
+        changed
     }
 
     /// What else the project of `own` was called as rules of it were saved.

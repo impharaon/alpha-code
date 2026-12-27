@@ -10,8 +10,9 @@ use std::sync::PoisonError;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_permissions::partitions::{AddedCapabilityRules, PersistRulesFailure};
 use codepuppy_permissions::rules::{
-    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, PolicySelector, SHELL_ACTION,
+    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, SHELL_ACTION,
 };
 
 use crate::domain_stores::{PolicyDocument, PolicyJsonStores};
@@ -47,41 +48,44 @@ impl PolicyJsonStores {
         }
     }
 
-    /// Reads back whether every capability grant in `rules` is currently stored across all `partitions`.
-    /// Returns `None` when the rules document cannot be read.
-    pub fn has_rules_in(&self, partitions: &[PolicyPartition], rules: &[CapabilityRule]) -> Option<bool> {
-        if partitions.is_empty() {
-            return Some(true);
-        }
-        let document = self.rules().ok()?;
-        let present = rules.iter().all(|rule| match &rule.selector {
-            PolicySelector::Capability(grant) => partitions.iter().all(|partition| {
-                document
-                    .grants_for(partition)
-                    .iter()
-                    .any(|kept| (&kept.action, &kept.resource) == (&grant.action, &grant.resource))
-            }),
-            _ => false,
-        });
-        Some(present)
-    }
-
-    /// Takes back every capability grant in `rules` across `partitions` (and their shared project aliases)
-    /// when rolling back an earlier unconfirmed write before rejecting.
-    pub fn rollback_rules_in(
+    /// Saves `rules` across `partitions` without overwriting grants already present beforehand,
+    /// returning the exact newly added entries (even on an unconfirmed write) so a narrower choice
+    /// or rejection rolls back only what this decision added.
+    pub fn save_added_rules(
         &self,
         partitions: &[PolicyPartition],
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        if partitions.is_empty() {
+    ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut document = self.rules().map_err(PersistRulesFailure::Definite)?;
+        let added =
+            document.save_added(partitions, rules).map_err(|_| PersistRulesFailure::Definite(StorageFailure::Other))?;
+        if added.is_empty() {
+            return Ok(added);
+        }
+        match self.commit_rules(&document) {
+            Ok(()) => Ok(added),
+            Err(failure @ MutationFailure::Ambiguous { .. }) => match self.rules() {
+                Ok(kept) if kept == document => Ok(added),
+                _ => Err(PersistRulesFailure::Unconfirmed { failure, added }),
+            },
+            Err(MutationFailure::Definite { error }) => Err(PersistRulesFailure::Definite(error)),
+        }
+    }
+
+    /// Rolls back only the capability grants recorded in `added` from an earlier unsettled write,
+    /// preserving any grant that existed beforehand or was saved independently afterwards.
+    pub fn rollback_added_rules(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
+        if added.is_empty() {
             return Ok(());
         }
-        for rule in rules {
-            if let PolicySelector::Capability(grant) = &rule.selector {
-                self.take_back_rule(partitions, &grant.action, &grant.resource)?;
-            }
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut document = self.rules().map_err(MutationFailure::definite)?;
+        for (partitions, command) in added.shell_commands_to_unstage(&document) {
+            self.write_locations().update(|known| known.take_back_install(&partitions, &command))?;
         }
-        Ok(())
+        let changed = document.rollback_added(added);
+        self.commit_taken_back(&document, changed).map(|_| ())
     }
 
     /// Takes the rule that allows `action` for `resource` back in every one of `partitions`, under every name

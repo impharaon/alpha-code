@@ -71,13 +71,76 @@ pub struct Snapshot {
     pub directory_writes: BTreeSet<ApprovalRequestId>,
     /// Directories that may still be open in the live fence after a failed persistent save or
     /// unconfirmed fence revision whose rollback has not yet been confirmed.
-    pub open_unsettled_fences: BTreeMap<ApprovalRequestId, Vec<codepuppy_contracts::entities::CanonicalDirectory>>,
-    /// Generic persistent policies whose save ended `Ambiguous` without read-back confirmation; a
-    /// subsequent rejection rolls them back on disk before replying.
-    pub unsettled_policies: BTreeMap<ApprovalRequestId, ApprovalScope>,
-    /// Directory-write rules whose save ended `Ambiguous` without read-back confirmation; a
-    /// subsequent rejection rolls them back on disk before replying.
-    pub unsettled_folder_rules: BTreeMap<ApprovalRequestId, (ApprovalScope, Vec<crate::rules::CapabilityRule>)>,
+    pub open_unsettled_fences: BTreeMap<ApprovalRequestId, directory_fence::UnsettledFence>,
+    /// Generic persistent policy additions written by a request before its decision settled; a
+    /// narrower choice or rejection rolls back exactly these additions.
+    pub unsettled_policies: BTreeMap<ApprovalRequestId, PolicyWriteDelta>,
+    /// Directory-write rule additions written by a request before its decision settled; a narrower
+    /// choice or rejection rolls back exactly these additions.
+    pub unsettled_folder_rules: BTreeMap<ApprovalRequestId, (ApprovalScope, partitions::AddedCapabilityRules)>,
+}
+
+/// Persistent policy additions made by one decision attempt before settlement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyWriteDelta {
+    pub scope: Option<ApprovalScope>,
+    pub capability_rules: partitions::AddedCapabilityRules,
+    pub egress_site: Option<egress_documents::EgressGrantRecord>,
+    pub confirmed_site: Option<egress_documents::EgressSite>,
+    pub recorded_key: Option<(ApprovalScope, PermissionFingerprint)>,
+}
+
+impl PolicyWriteDelta {
+    #[must_use]
+    pub fn with_scope(mut self, scope: ApprovalScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    pub fn for_key(scope: ApprovalScope, fingerprint: PermissionFingerprint) -> Self {
+        Self { scope: Some(scope.clone()), recorded_key: Some((scope, fingerprint)), ..Self::default() }
+    }
+
+    pub fn has_additions(&self) -> bool {
+        !self.capability_rules.is_empty() || self.egress_site.is_some() || self.recorded_key.is_some()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if other.scope.is_some() {
+            self.scope = other.scope;
+        }
+        self.capability_rules.merge(other.capability_rules);
+        if self.egress_site.is_none() {
+            self.egress_site = other.egress_site;
+        }
+        if other.confirmed_site.is_some() {
+            self.confirmed_site = other.confirmed_site;
+        }
+        if self.recorded_key.is_none() {
+            self.recorded_key = other.recorded_key;
+        }
+    }
+
+    /// Strips any addition that another settled decision independently confirmed.
+    pub fn strip_confirmed(&mut self, settled: &Self) {
+        self.capability_rules.strip_confirmed(&settled.capability_rules);
+        if settled.confirmed_site.is_some()
+            && self.egress_site.as_ref().map(|r| &r.site) == settled.confirmed_site.as_ref()
+        {
+            self.egress_site = None;
+        }
+        if settled.recorded_key.is_some() && self.recorded_key == settled.recorded_key {
+            self.recorded_key = None;
+        }
+    }
+}
+
+/// Failure when persisting a generic policy, carrying any additions that may have landed on disk
+/// during an unconfirmed write so a narrower choice or rejection rolls back only those additions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PersistPolicyFailure {
+    Definite(StorageFailure),
+    Unconfirmed { failure: MutationFailure<StorageFailure>, delta: Box<PolicyWriteDelta> },
 }
 
 /// What an asked request lets the engine do once approved.
@@ -194,7 +257,7 @@ pub trait Ports: Send + Sync {
         &self,
         scope: &ApprovalScope,
         fingerprint: &PermissionFingerprint,
-    ) -> Result<(), MutationFailure<StorageFailure>>;
+    ) -> Result<PolicyWriteDelta, PersistPolicyFailure>;
     /// The single `once` reply. A persistent scope never reaches the engine as `always`.
     fn reply_once(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Result<(), MutationFailure<DomainError>>;
     fn reply_reject(&self, request: &ApprovalRequestId, fence: &EpochFence)
@@ -205,20 +268,9 @@ pub trait Ports: Send + Sync {
         request: &ApprovalRequestId,
         state: &DecisionState,
     ) -> Result<(), MutationFailure<StorageFailure>>;
-    /// Reads back whether the policy for `(scope, fingerprint)` actually landed on disk after an
-    /// ambiguous write (`Some(true)` = on disk, `Some(false)` = absent, `None` = unconfirmed).
-    fn policy_is_persisted(&self, _scope: &ApprovalScope, _fingerprint: &PermissionFingerprint) -> Option<bool> {
-        None
-    }
-    /// Takes back a policy that may have landed on disk during an earlier unconfirmed write before
-    /// settling a subsequent rejection.
-    fn rollback_persisted_policy(
-        &self,
-        _scope: &ApprovalScope,
-        _fingerprint: &PermissionFingerprint,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        Ok(())
-    }
+    /// Takes back only the policy additions recorded in `delta` from an earlier unsettled write
+    /// before settling a narrower choice or rejection.
+    fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
 /// Scopes that outlive the engine process and therefore go to the policy document first.
@@ -412,13 +464,45 @@ impl PermissionsService {
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
         self.snapshot.open_unsettled_fences.remove(request);
-        self.snapshot.unsettled_policies.remove(request);
-        self.snapshot.unsettled_folder_rules.remove(request);
+        if let Some(settled) = self.snapshot.unsettled_policies.remove(request) {
+            for other in self.snapshot.unsettled_policies.values_mut() {
+                other.strip_confirmed(&settled);
+            }
+        }
+        if let Some((_, settled_folders)) = self.snapshot.unsettled_folder_rules.remove(request) {
+            for (_, other) in self.snapshot.unsettled_folder_rules.values_mut() {
+                other.strip_confirmed(&settled_folders);
+            }
+        }
         self.snapshot.receipts.push(receipt.clone());
         // The reply is confirmed. If this record fails, the durable state stays at "awaiting" and
         // a restart settles it by replaying this same decision.
         ports.record_decision_state(request, &DecisionState::Settled(receipt.clone())).ok();
         Ok(receipt)
+    }
+
+    pub(crate) fn record_unsettled_policy(&mut self, request: &ApprovalRequestId, delta: PolicyWriteDelta) {
+        self.snapshot
+            .unsettled_policies
+            .entry(request.clone())
+            .and_modify(|existing| existing.merge(delta.clone()))
+            .or_insert(delta);
+    }
+
+    pub(crate) fn record_unsettled_folder_rules(
+        &mut self,
+        request: &ApprovalRequestId,
+        scope: ApprovalScope,
+        added: partitions::AddedCapabilityRules,
+    ) {
+        self.snapshot
+            .unsettled_folder_rules
+            .entry(request.clone())
+            .and_modify(|(prev_scope, existing)| {
+                *prev_scope = scope.clone();
+                existing.merge(added.clone());
+            })
+            .or_insert((scope, added));
     }
 
     /// Decides one request: idempotent replay first; a request awaiting reconciliation accepts
@@ -444,25 +528,36 @@ impl PermissionsService {
             Admission::Settled(receipt) => Ok(receipt),
             Admission::Reconciling(candidate) => self.reply_and_settle(request, candidate, true, ports, clock),
             Admission::Fresh(candidate) => {
+                if let Some(previous) = self.snapshot.unsettled_policies.get(request).cloned()
+                    && (!is_persistent(scope) || previous.scope.as_ref() != Some(scope))
+                {
+                    if previous.has_additions() {
+                        ports.rollback_persisted_policy(&previous).map_err(|_| DomainError::SaveFailed)?;
+                    }
+                    self.snapshot.unsettled_policies.remove(request);
+                }
                 if is_persistent(scope) {
                     match ports.persist_policy(scope, fingerprint) {
-                        Ok(()) => {
-                            self.snapshot.unsettled_policies.remove(request);
+                        Ok(delta) => {
+                            self.record_unsettled_policy(request, delta.with_scope(scope.clone()));
                         }
-                        Err(MutationFailure::Ambiguous { .. })
-                            if ports.policy_is_persisted(scope, fingerprint) == Some(true) =>
-                        {
-                            self.snapshot.unsettled_policies.remove(request);
+                        Err(PersistPolicyFailure::Unconfirmed { delta, .. }) => {
+                            self.record_unsettled_policy(request, (*delta).with_scope(scope.clone()));
+                            return Err(DomainError::SaveFailed);
                         }
-                        Err(failure) => {
-                            if matches!(failure, MutationFailure::Ambiguous { .. }) {
-                                self.snapshot.unsettled_policies.insert(request.clone(), scope.clone());
-                            }
+                        Err(PersistPolicyFailure::Definite(_)) => {
                             return Err(DomainError::SaveFailed);
                         }
                     }
                 }
-                self.reply_and_settle(request, candidate, false, ports, clock)
+                let settled = self.reply_and_settle(request, candidate, false, ports, clock);
+                if matches!(settled, Err(DomainError::ReplyRefused))
+                    && let Some(unsettled) = self.snapshot.unsettled_policies.get(request).cloned()
+                    && (!unsettled.has_additions() || ports.rollback_persisted_policy(&unsettled).is_ok())
+                {
+                    self.snapshot.unsettled_policies.remove(request);
+                }
+                settled
             }
         }
     }
@@ -489,8 +584,10 @@ impl PermissionsService {
                 None => return Err(DomainError::UnknownRequest),
             },
         };
-        if !replaying && let Some(scope) = self.snapshot.unsettled_policies.get(request).cloned() {
-            ports.rollback_persisted_policy(&scope, &candidate.fingerprint).map_err(|_| DomainError::SaveFailed)?;
+        if !replaying && let Some(unsettled) = self.snapshot.unsettled_policies.get(request).cloned() {
+            if unsettled.has_additions() {
+                ports.rollback_persisted_policy(&unsettled).map_err(|_| DomainError::SaveFailed)?;
+            }
             self.snapshot.unsettled_policies.remove(request);
         }
         // Write-ahead: the rejection is durable before the reply can reach the engine.

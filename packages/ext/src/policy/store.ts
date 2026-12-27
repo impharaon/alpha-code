@@ -201,10 +201,11 @@ function realFolderRulePath(normalized: string): string {
 }
 
 function folderRuleCovers(rule: CapabilityRule, resource: string): boolean {
-  const rawRule = normalizeFolderRulePath(rule.resource, rule.match !== "exact")
+  // A saved folder rule is a fixed canonical directory identity: never re-resolve `rule.resource` on disk,
+  // or replacing a previously allowed directory with a symlink would transfer its grant to the link target.
+  const ruleFolder = normalizeFolderRulePath(rule.resource, rule.match !== "exact")
   const rawTarget = normalizeFolderRulePath(resource, true)
-  if (!rawRule || !rawTarget) return false
-  const ruleFolder = realFolderRulePath(rawRule)
+  if (!ruleFolder || !rawTarget) return false
   const target = realFolderRulePath(rawTarget)
   const ruleParts = ruleFolder.split("/")
   const targetParts = target.split("/")

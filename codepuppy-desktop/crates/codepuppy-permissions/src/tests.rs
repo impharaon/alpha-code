@@ -50,29 +50,28 @@ impl Ports for Recorder {
     fn persist_policy(
         &self,
         scope: &ApprovalScope,
-        _fingerprint: &PermissionFingerprint,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+        fingerprint: &PermissionFingerprint,
+    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
         self.calls.lock().unwrap().push(format!("persist:{scope:?}"));
+        let delta = PolicyWriteDelta::for_key(scope.clone(), *fingerprint);
         match *self.fault.lock().unwrap() {
-            Fault::PersistDefinite => Err(MutationFailure::definite(StorageFailure::StorageFull)),
-            Fault::PersistAmbiguous | Fault::PersistAmbiguousOnDisk => Err(MutationFailure::Ambiguous {
-                correlation_id: String::from("policy"),
-                cause: AmbiguousCause::DurabilityUnconfirmed,
+            Fault::PersistDefinite => Err(PersistPolicyFailure::Definite(StorageFailure::StorageFull)),
+            Fault::PersistAmbiguousOnDisk => Ok(delta),
+            Fault::PersistAmbiguous => Err(PersistPolicyFailure::Unconfirmed {
+                failure: MutationFailure::Ambiguous {
+                    correlation_id: String::from("policy"),
+                    cause: AmbiguousCause::DurabilityUnconfirmed,
+                },
+                delta: Box::new(delta),
             }),
-            _ => Ok(()),
+            _ => Ok(delta),
         }
     }
 
-    fn policy_is_persisted(&self, _scope: &ApprovalScope, _fingerprint: &PermissionFingerprint) -> Option<bool> {
-        (*self.fault.lock().unwrap() == Fault::PersistAmbiguousOnDisk).then_some(true)
-    }
-
-    fn rollback_persisted_policy(
-        &self,
-        scope: &ApprovalScope,
-        _fingerprint: &PermissionFingerprint,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.calls.lock().unwrap().push(format!("rollback:{scope:?}"));
+    fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+        if let Some((scope, _)) = &delta.recorded_key {
+            self.calls.lock().unwrap().push(format!("rollback:{scope:?}"));
+        }
         Ok(())
     }
 
@@ -269,6 +268,64 @@ fn a_failed_save_never_releases_the_engine_and_a_retry_saves_again_first() {
             String::from("reject:per_1"),
             String::from("cleared:per_1"),
         ]
+    );
+
+    // Audit C-5 & C-6: switching to narrower `Once` after an ambiguous write rolls back first;
+    // a post-persist journal `RecordFailed` keeps the addition tracked so subsequent `Reject` rolls back;
+    // and an independent settlement of the same policy on another request protects it from rollback!
+    let (to_once, clock_c) = (Recorder::with(Fault::PersistAmbiguous), clock());
+    let mut service_c = shown(&to_once, &clock_c);
+    assert_eq!(decide(&mut service_c, &to_once, &clock_c, project(), "dec_c_always"), Err(DomainError::SaveFailed));
+    to_once.heal();
+    let once_rec = decide(&mut service_c, &to_once, &clock_c, ApprovalScope::Once, "dec_c_once").unwrap().unwrap();
+    assert_eq!(once_rec.scope, ApprovalScope::Once);
+    assert_eq!(
+        to_once.calls(),
+        [
+            format!("persist:{:?}", project()),
+            format!("rollback:{:?}", project()),
+            String::from("awaiting:per_1"),
+            String::from("once:per_1"),
+            String::from("settled:per_1"),
+        ]
+    );
+
+    let (journal_fail, clock_d) = (Recorder::with(Fault::RecordFailed), clock());
+    let mut service_d = shown(&journal_fail, &clock_d);
+    service_d
+        .handle(
+            Command::Asked {
+                request: request("per_2"),
+                fingerprint: fingerprint(1),
+                fence: fence(1),
+                kind: RequestKind::Generic,
+            },
+            &journal_fail,
+            &clock_d,
+        )
+        .unwrap();
+    assert_eq!(decide(&mut service_d, &journal_fail, &clock_d, project(), "dec_d1"), Err(DomainError::SaveFailed));
+    journal_fail.heal();
+    // If `per_2` independently settles the same `(project(), fingerprint(1))` before `per_1` rejects,
+    // `per_1` rejecting must NOT roll back what `per_2` independently confirmed!
+    service_d
+        .handle(
+            Command::Decide {
+                request: request("per_2"),
+                decision: decision("dec_d2"),
+                fingerprint: fingerprint(1),
+                scope: project(),
+                fence: fence(1),
+            },
+            &journal_fail,
+            &clock_d,
+        )
+        .unwrap();
+    service_d.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &journal_fail, &clock_d).unwrap();
+    assert!(
+        !journal_fail.calls().iter().any(|c| c.starts_with("rollback:")),
+        "independently settled policy on per_2 must not be rolled back by per_1's rejection: {:?}",
+        journal_fail.calls()
     );
 }
 

@@ -10,8 +10,6 @@
 //! Protected locations ([`crate::protected`]) are refused whatever the scope; a folder that only holds
 //! one may be granted, and the fence keeps what is protected in it closed.
 
-use std::collections::BTreeMap;
-
 use codepuppy_contracts::entities::{
     ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
 };
@@ -20,6 +18,7 @@ use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
+use crate::partitions::{AddedCapabilityRules, PersistRulesFailure};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
 use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
@@ -168,27 +167,17 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         directories: &[CanonicalDirectory],
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>>;
-    /// Saves the folder rules in the partition of a persistent scope, in one write.
+    /// Saves the folder rules in the partition of a persistent scope, in one write, returning the
+    /// exact newly added entries (excluding grants that were already present beforehand).
     fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>>;
+    ) -> Result<AddedCapabilityRules, PersistRulesFailure>;
 
-    /// Reads back whether `rules` for `scope` actually landed on disk after an ambiguous write.
-    fn folder_rules_are_persisted(&self, _scope: &ApprovalScope, _rules: &[CapabilityRule]) -> Option<bool> {
-        None
-    }
-
-    /// Takes back `rules` for `scope` that may have landed on disk during an earlier unconfirmed write
-    /// before settling a subsequent rejection.
-    fn rollback_folder_rules(
-        &self,
-        _scope: &ApprovalScope,
-        _rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        Ok(())
-    }
+    /// Takes back only the folder-rule additions in `added` from an earlier unsettled write before
+    /// settling a narrower choice or rejection.
+    fn rollback_folder_rules(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>>;
 
     /// [`Self::grant_fence_directories`] for one directory.
     fn grant_fence_directory(
@@ -206,6 +195,8 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         rule: &CapabilityRule,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         self.persist_folder_rules(scope, std::slice::from_ref(rule))
+            .map(|_| ())
+            .map_err(PersistRulesFailure::into_mutation_failure)
     }
 }
 
@@ -270,8 +261,7 @@ pub enum OpenFencePlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingFenceOpen {
-    directories: Vec<CanonicalDirectory>,
-    tracked: Vec<CanonicalDirectory>,
+    holds: Vec<(CanonicalDirectory, usize)>,
     minimal: Vec<CanonicalDirectory>,
 }
 
@@ -284,7 +274,7 @@ impl PendingFenceOpen {
 /// What [`OpenedDirectories::plan_close`] asks the live fence carrier to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseFencePlan {
-    /// Nothing tracked changed and no unconfirmed revision stands.
+    /// Remaining holds still require the same confirmed fence; the decremented hold count was committed.
     AlreadyClosed,
     /// Compile and send a narrower fence opening only `minimal`.
     Revise(PendingFenceClose),
@@ -292,8 +282,7 @@ pub enum CloseFencePlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingFenceClose {
-    directories: Vec<CanonicalDirectory>,
-    counts: BTreeMap<CanonicalDirectory, usize>,
+    holds: Vec<(CanonicalDirectory, usize)>,
     minimal: Vec<CanonicalDirectory>,
 }
 
@@ -303,27 +292,56 @@ impl PendingFenceClose {
     }
 }
 
+/// Unsettled live-fence state for one pending directory-write request before its reply settles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsettledFence {
+    /// `grant_fence_directories` succeeded (this request owns one hold on `0` in [`OpenedDirectories`]),
+    /// and either the request has not settled yet or rolling back that hold failed.
+    Held(Vec<CanonicalDirectory>),
+    /// `grant_fence_directories` was unconfirmed (zero confirmed holds, engine fence unconfirmed),
+    /// and rolling back the unconfirmed revision failed.
+    Unconfirmed(Vec<CanonicalDirectory>),
+}
+
+impl UnsettledFence {
+    pub fn directories(&self) -> &[CanonicalDirectory] {
+        match self {
+            Self::Held(directories) | Self::Unconfirmed(directories) => directories,
+        }
+    }
+}
+
 /// Live-fence directory state machine for one running engine generation.
 ///
-/// A directory counts as opened or closed only when the engine confirms [`FenceRevisionOutcome::Applied`].
-/// When closing is [`FenceRevisionOutcome::Refused`] or [`FenceRevisionOutcome::Unconfirmed`], its count
-/// and directory entry remain open so the desk never claims it closed and the next press asks again.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Holds one state per dynamically opened folder (`(directory, hold_count)`, in insertion order) and
+/// the minimal folder list the engine last confirmed (`Some([])` at start, `None` whenever the last
+/// change was unconfirmed). Every opening is paired with one release even when no revision has to be
+/// sent, and while `confirmed` is `None` neither `AlreadyOpen` nor `AlreadyClosed` is returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenedDirectories {
     revision: u64,
-    directories: Vec<CanonicalDirectory>,
-    counts: BTreeMap<CanonicalDirectory, usize>,
-    unconfirmed: bool,
+    holds: Vec<(CanonicalDirectory, usize)>,
+    confirmed: Option<Vec<CanonicalDirectory>>,
+}
+
+impl Default for OpenedDirectories {
+    fn default() -> Self {
+        Self { revision: 0, holds: Vec::new(), confirmed: Some(Vec::new()) }
+    }
 }
 
 impl OpenedDirectories {
-    pub fn directories(&self) -> &[CanonicalDirectory] {
-        &self.directories
+    pub fn directories(&self) -> Vec<CanonicalDirectory> {
+        self.holds.iter().map(|(directory, _)| directory.clone()).collect()
     }
 
-    /// Currently opened directories plus any missing `wanted`, for pre-checking profile compilation.
+    pub fn hold_count(&self, directory: &CanonicalDirectory) -> usize {
+        self.holds.iter().find(|(held, _)| held == directory).map_or(0, |(_, count)| *count)
+    }
+
+    /// Currently held directories plus any missing `wanted`, for pre-checking profile compilation.
     pub fn candidate_open(&self, wanted: &[CanonicalDirectory]) -> Vec<CanonicalDirectory> {
-        let mut check = self.directories.clone();
+        let mut check = self.directories();
         for directory in wanted {
             if !check.contains(directory) {
                 check.push(directory.clone());
@@ -338,11 +356,26 @@ impl OpenedDirectories {
         self.revision
     }
 
-    /// Plans opening `wanted` against `is_open_in_force` and `is_writable`.
+    fn minimal_of(
+        holds: &[(CanonicalDirectory, usize)],
+        is_writable: impl Fn(&CanonicalDirectory) -> bool,
+    ) -> Vec<CanonicalDirectory> {
+        let mut minimal = Vec::new();
+        for (directory, _) in holds {
+            if is_writable(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        minimal
+    }
+
+    /// Plans opening `wanted` against `is_base_open` (already open in the engine's fixed base fence)
+    /// and `is_writable`. Commits hold increments immediately when the engine already confirmed the
+    /// resulting minimal set; otherwise requires a confirmed revision.
     pub fn plan_open(
         &mut self,
         wanted: &[CanonicalDirectory],
-        is_open_in_force: impl Fn(&[CanonicalDirectory]) -> bool,
+        is_base_open: impl Fn(&CanonicalDirectory) -> bool,
         is_writable: impl Fn(&CanonicalDirectory) -> bool,
     ) -> OpenFencePlan {
         let mut unique = Vec::new();
@@ -351,60 +384,43 @@ impl OpenedDirectories {
                 unique.push(directory.clone());
             }
         }
-        if is_open_in_force(&unique) {
-            for directory in unique {
-                if let Some(count) = self.counts.get_mut(&directory) {
-                    *count += 1;
-                }
+        let mut holds = self.holds.clone();
+        for directory in unique {
+            if is_base_open(&directory) {
+                continue;
             }
+            if let Some((_, count)) = holds.iter_mut().find(|(held, _)| held == &directory) {
+                *count += 1;
+            } else {
+                holds.push((directory, 1));
+            }
+        }
+        let minimal = Self::minimal_of(&holds, is_writable);
+        if self.confirmed.as_deref() == Some(minimal.as_slice()) {
+            self.holds = holds;
             return OpenFencePlan::AlreadyOpen;
         }
-        let mut directories = self.directories.clone();
-        let mut tracked = Vec::new();
-        for directory in &unique {
-            if is_open_in_force(std::slice::from_ref(directory)) {
-                if self.counts.contains_key(directory) {
-                    tracked.push(directory.clone());
-                }
-                continue;
-            }
-            if directories.iter().any(|existing| is_writable(existing) && directory_covers(existing, directory)) {
-                continue;
-            }
-            directories.retain(|existing| self.counts.contains_key(existing) || !directory_covers(directory, existing));
-            directories.push(directory.clone());
-            tracked.push(directory.clone());
-        }
-        let mut minimal = Vec::new();
-        for directory in &directories {
-            if is_writable(directory) {
-                push_uncovered_directory(&mut minimal, directory.clone());
-            }
-        }
-        OpenFencePlan::Revise(PendingFenceOpen { directories, tracked, minimal })
+        OpenFencePlan::Revise(PendingFenceOpen { holds, minimal })
     }
 
     /// Applies the engine's answer to a planned fence opening.
     pub fn finish_open(&mut self, pending: PendingFenceOpen, outcome: FenceRevisionOutcome) {
         match outcome {
             FenceRevisionOutcome::Applied => {
-                for directory in pending.tracked {
-                    *self.counts.entry(directory).or_insert(0) += 1;
-                }
-                self.directories = pending.directories;
-                self.unconfirmed = false;
+                self.holds = pending.holds;
+                self.confirmed = Some(pending.minimal);
             }
             FenceRevisionOutcome::Refused => {}
             FenceRevisionOutcome::Unconfirmed => {
-                self.unconfirmed = true;
+                self.confirmed = None;
             }
         }
     }
 
-    /// Plans closing `unwanted` without mutating `directories` or `counts` until the engine confirms
-    /// [`FenceRevisionOutcome::Applied`].
+    /// Plans releasing one hold on each of `unwanted`. Commits hold decrements immediately when the
+    /// engine already confirmed the resulting minimal set; otherwise requires a confirmed revision.
     pub fn plan_close(
-        &self,
+        &mut self,
         unwanted: &[CanonicalDirectory],
         is_writable: impl Fn(&CanonicalDirectory) -> bool,
     ) -> CloseFencePlan {
@@ -414,42 +430,33 @@ impl OpenedDirectories {
                 unique.push(directory.clone());
             }
         }
-        let mut counts = self.counts.clone();
-        let mut directories = self.directories.clone();
-        let mut changed = false;
-        for directory in &unique {
-            if let Some(count) = counts.get_mut(directory) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    counts.remove(directory);
-                    directories.retain(|kept| kept != directory);
-                    changed = true;
+        let mut holds = self.holds.clone();
+        for directory in unique {
+            if let Some(index) = holds.iter().position(|(held, _)| held == &directory) {
+                holds[index].1 -= 1;
+                if holds[index].1 == 0 {
+                    holds.remove(index);
                 }
             }
         }
-        if !changed && !self.unconfirmed {
+        let minimal = Self::minimal_of(&holds, is_writable);
+        if self.confirmed.as_deref() == Some(minimal.as_slice()) {
+            self.holds = holds;
             return CloseFencePlan::AlreadyClosed;
         }
-        let mut minimal = Vec::new();
-        for directory in &directories {
-            if is_writable(directory) {
-                push_uncovered_directory(&mut minimal, directory.clone());
-            }
-        }
-        CloseFencePlan::Revise(PendingFenceClose { directories, counts, minimal })
+        CloseFencePlan::Revise(PendingFenceClose { holds, minimal })
     }
 
     /// Applies the engine's answer to a planned fence narrowing.
     pub fn finish_close(&mut self, pending: PendingFenceClose, outcome: FenceRevisionOutcome) {
         match outcome {
             FenceRevisionOutcome::Applied => {
-                self.directories = pending.directories;
-                self.counts = pending.counts;
-                self.unconfirmed = false;
+                self.holds = pending.holds;
+                self.confirmed = Some(pending.minimal);
             }
             FenceRevisionOutcome::Refused => {}
             FenceRevisionOutcome::Unconfirmed => {
-                self.unconfirmed = true;
+                self.confirmed = None;
             }
         }
     }
@@ -615,6 +622,14 @@ impl PermissionsService {
         shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
         let (candidate, replaying) = candidate;
         if !replaying {
+            if let Some((prev_scope, prev_added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
+                && (!is_persistent(decision.scope) || &prev_scope != decision.scope)
+            {
+                if !prev_added.is_empty() {
+                    directory.rollback_folder_rules(&prev_added).map_err(|_| DomainError::SaveFailed)?;
+                }
+                self.snapshot.unsettled_folder_rules.remove(decision.request);
+            }
             // Write-ahead: the decision is durable before the fence opens or rules are saved.
             if ports
                 .record_decision_state(decision.request, &DecisionState::AwaitingReconciliation(candidate.clone()))
@@ -623,8 +638,15 @@ impl PermissionsService {
                 return Err(DomainError::SaveFailed);
             }
             let directories = shown.directories();
-            match directory.grant_fence_directories(&directories, decision.fence) {
-                Ok(()) => {}
+            let already_held =
+                matches!(self.snapshot.open_unsettled_fences.get(decision.request), Some(UnsettledFence::Held(_)));
+            let to_grant: &[CanonicalDirectory] = if already_held { &[] } else { &directories };
+            match directory.grant_fence_directories(to_grant, decision.fence) {
+                Ok(()) => {
+                    self.snapshot
+                        .open_unsettled_fences
+                        .insert(decision.request.clone(), UnsettledFence::Held(directories.clone()));
+                }
                 Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
                     ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::NoFence);
@@ -642,7 +664,12 @@ impl PermissionsService {
                             ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                         }
                         Err(_) => {
-                            self.snapshot.open_unsettled_fences.insert(decision.request.clone(), directories);
+                            let state = if already_held {
+                                UnsettledFence::Held(directories)
+                            } else {
+                                UnsettledFence::Unconfirmed(directories)
+                            };
+                            self.snapshot.open_unsettled_fences.insert(decision.request.clone(), state);
                         }
                     }
                     return Err(DomainError::FenceGrantUnconfirmed);
@@ -651,39 +678,50 @@ impl PermissionsService {
             if is_persistent(decision.scope) {
                 let saved_at = SavedAt::from_utc(clock.now_utc());
                 let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
-                let saved = match directory.persist_folder_rules(decision.scope, &rules) {
-                    Ok(()) => Ok(()),
-                    Err(MutationFailure::Ambiguous { .. })
-                        if directory.folder_rules_are_persisted(decision.scope, &rules) == Some(true) =>
-                    {
-                        Ok(())
+                match directory.persist_folder_rules(decision.scope, &rules) {
+                    Ok(added) => {
+                        self.record_unsettled_folder_rules(decision.request, decision.scope.clone(), added);
                     }
-                    Err(failure) => Err(failure),
-                };
-                if let Err(failure) = saved {
-                    if matches!(failure, MutationFailure::Ambiguous { .. }) {
-                        self.snapshot
-                            .unsettled_folder_rules
-                            .insert(decision.request.clone(), (decision.scope.clone(), rules));
-                    }
-                    // Close the opened folder in the live fence before clearing the decision record so the
-                    // answer that counts and the fence that stands remain the same.
-                    match directory.revoke_fence_directories(&directories, decision.fence) {
-                        Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
-                            self.snapshot.open_unsettled_fences.remove(decision.request);
-                            ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
+                    Err(failure) => {
+                        if let PersistRulesFailure::Unconfirmed { added, .. } = failure {
+                            self.record_unsettled_folder_rules(decision.request, decision.scope.clone(), added);
                         }
-                        Err(_) => {
-                            self.snapshot.open_unsettled_fences.insert(decision.request.clone(), directories);
+                        // Close the opened folder in the live fence before clearing the decision record so the
+                        // answer that counts and the fence that stands remain the same.
+                        match directory.revoke_fence_directories(&directories, decision.fence) {
+                            Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
+                                self.snapshot.open_unsettled_fences.remove(decision.request);
+                                ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
+                            }
+                            Err(_) => {
+                                self.snapshot
+                                    .open_unsettled_fences
+                                    .insert(decision.request.clone(), UnsettledFence::Held(directories));
+                            }
                         }
+                        return Err(DomainError::SaveFailed);
                     }
-                    return Err(DomainError::SaveFailed);
                 }
+            }
+        }
+        let settled = self.reply_and_settle(decision.request, candidate, true, ports, clock);
+        if matches!(settled, Err(DomainError::ReplyRefused)) {
+            if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
+                && (added.is_empty() || directory.rollback_folder_rules(&added).is_ok())
+            {
                 self.snapshot.unsettled_folder_rules.remove(decision.request);
             }
-            self.snapshot.open_unsettled_fences.remove(decision.request);
+            if let Some(UnsettledFence::Held(opened)) =
+                self.snapshot.open_unsettled_fences.get(decision.request).cloned()
+                && matches!(
+                    directory.revoke_fence_directories(&opened, decision.fence),
+                    Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence })
+                )
+            {
+                self.snapshot.open_unsettled_fences.remove(decision.request);
+            }
         }
-        self.reply_and_settle(decision.request, candidate, true, ports, clock)
+        settled
     }
 
     /// Rejects a directory-write request, closing any unsettled fence directories opened by an earlier
@@ -701,8 +739,8 @@ impl PermissionsService {
         if self.snapshot.awaiting.contains_key(request) {
             return Err(DomainError::DecisionPendingReconciliation);
         }
-        if let Some(opened) = self.snapshot.open_unsettled_fences.get(request).cloned() {
-            match directory.revoke_fence_directories(&opened, fence) {
+        if let Some(unsettled) = self.snapshot.open_unsettled_fences.get(request).cloned() {
+            match directory.revoke_fence_directories(unsettled.directories(), fence) {
                 Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
                     self.snapshot.open_unsettled_fences.remove(request);
                 }
@@ -714,8 +752,10 @@ impl PermissionsService {
                 }
             }
         }
-        if let Some((scope, rules)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
-            directory.rollback_folder_rules(&scope, &rules).map_err(|_| DomainError::SaveFailed)?;
+        if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
+            if !added.is_empty() {
+                directory.rollback_folder_rules(&added).map_err(|_| DomainError::SaveFailed)?;
+            }
             self.snapshot.unsettled_folder_rules.remove(request);
         }
         self.reject(request, fence, ports)

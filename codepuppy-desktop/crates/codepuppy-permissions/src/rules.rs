@@ -334,7 +334,7 @@ pub struct CapabilityGrant {
 impl CapabilityGrant {
     /// What identifies a saved grant (`capabilityRuleKey`): saving the same action and resource
     /// again replaces it.
-    fn key(&self) -> (&str, &str) {
+    pub(crate) fn key(&self) -> (&str, &str) {
         (&self.action, &self.resource)
     }
 

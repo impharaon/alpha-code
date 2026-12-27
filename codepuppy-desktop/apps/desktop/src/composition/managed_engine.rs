@@ -1328,11 +1328,17 @@ impl FenceInputs {
 /// The fence of a running engine, which opens with every folder the user grants while it runs.
 pub(super) struct LiveFence {
     inputs: FenceInputs,
+    /// Writable roots of the base profile (`opened = &[]`), fixed when this engine starts.
+    base_writable: Vec<CanonicalDirectory>,
     /// Held while the engine takes a revision: each holds everything the ones before it opened.
     opened: Mutex<OpenedDirectories>,
 }
 
 impl LiveFence {
+    fn new(inputs: FenceInputs, base_writable: Vec<CanonicalDirectory>) -> Self {
+        Self { inputs, base_writable, opened: Mutex::default() }
+    }
+
     /// The profile a program is started under now.
     pub fn profile(&self) -> Option<String> {
         self.profile_with(&[])
@@ -1340,7 +1346,7 @@ impl LiveFence {
 
     /// The same with `places` open too, for one command. What is protected stays closed in them.
     fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
-        let opened = lock(&self.opened).directories().to_vec();
+        let opened = lock(&self.opened).directories();
         self.inputs.compile_with(&opened, places).map(|(profile, _)| profile)
     }
 
@@ -1387,11 +1393,11 @@ impl LiveFence {
         if !wanted.iter().all(|directory| check_writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        let pending =
-            match opened.plan_open(wanted, |dirs| is_open(dirs, in_force), |dir| check_writes.writable.contains(dir)) {
-                OpenFencePlan::AlreadyOpen => return DirectoryOpened::Opened,
-                OpenFencePlan::Revise(pending) => pending,
-            };
+        let is_base_open = |dir: &CanonicalDirectory| self.base_writable.iter().any(|root| directory_covers(root, dir));
+        let pending = match opened.plan_open(wanted, is_base_open, |dir| check_writes.writable.contains(dir)) {
+            OpenFencePlan::AlreadyOpen => return DirectoryOpened::Opened,
+            OpenFencePlan::Revise(pending) => pending,
+        };
         let Some((profile, writes)) = self.inputs.compile(pending.minimal()) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| writes.writable.iter().any(|root| directory_covers(root, directory))) {
             return DirectoryOpened::Refused;
@@ -1428,7 +1434,8 @@ impl LiveFence {
         revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
     ) -> DirectoryOpened {
         let mut opened = lock(&self.opened);
-        let Some((_, check_writes)) = self.inputs.compile(opened.directories()) else {
+        let current = opened.directories();
+        let Some((_, check_writes)) = self.inputs.compile(&current) else {
             return DirectoryOpened::Refused;
         };
         let pending = match opened.plan_close(unwanted, |dir| check_writes.writable.contains(dir)) {
@@ -1471,7 +1478,8 @@ impl LiveFence {
             workspace,
         };
         let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
-        Self { inputs, opened: Mutex::default() }
+        let base_writable = inputs.compile(&[]).map_or_else(Vec::new, |(_, writes)| writes.writable);
+        Self::new(inputs, base_writable)
     }
 }
 
@@ -1901,18 +1909,23 @@ impl ManagedEngineActivator {
         let taken_back = self.taken_back.load(Ordering::SeqCst);
         // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
         let account = sources.policy_account(start.account_epoch)?;
-        let fence = (host_target() == HostTarget::MacOs).then(|| {
-            let folders = [self.policy.folders_of(&account), self.projects.folders()].concat();
-            let inputs = FenceInputs { layout: self.layout.clone(), folders, prepared: prepared.clone(), proxy_port };
-            Arc::new(LiveFence { inputs, opened: Mutex::default() })
+        let fence = (host_target() == HostTarget::MacOs).then(|| FenceInputs {
+            layout: self.layout.clone(),
+            folders: [self.policy.folders_of(&account), self.projects.folders()].concat(),
+            prepared: prepared.clone(),
+            proxy_port,
         });
         let refused = || StartFailure::clean("engine-fence-refused");
-        let fence_runtime = match fence {
+        let fence_runtime = match &fence {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
         };
-        let compiled = fence.as_ref().map(|fence| fence.inputs.compile(&[]).ok_or_else(refused)).transpose()?;
+        let compiled = fence.as_ref().map(|inputs| inputs.compile(&[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
+        let fence = fence.map(|inputs| {
+            let base_writable = writes.as_ref().map_or_else(Vec::new, |writes| writes.writable.clone());
+            Arc::new(LiveFence::new(inputs, base_writable))
+        });
         // Before anything below is made of the variables of the user. It is held by the fence of the engine and
         // leaves as that does.
         if let Some(shell) = LoginShell::of_the_user(&prepared.home).filter(|_| self.asks_login_shell) {
@@ -2781,7 +2794,8 @@ pub(crate) mod tests {
         };
         let layout = resolve_data_layout(&layout).unwrap();
         let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
-        LiveFence { inputs, opened: Mutex::default() }
+        let base_writable = inputs.compile(&[]).map_or_else(Vec::new, |(_, writes)| writes.writable);
+        LiveFence::new(inputs, base_writable)
     }
 
     /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys
@@ -2955,6 +2969,426 @@ pub(crate) mod tests {
         assert_eq!(lock(&sent).len(), before + 1, "subsequent close after Refused must re-send narrower revision");
         assert!(lock(&sent).last().unwrap().1.is_empty(), "narrowed fence grants no extra directory");
         assert!(!writes(&one), "confirmed close removes folder from in-force WriteFence");
+        sh("rm -r \"$1\"", &root);
+    }
+
+    #[test]
+    fn paired_directory_opens_and_releases_close_fence_after_two_failed_saves_and_retries() {
+        use codepuppy_contracts::entities::{
+            ApprovalRequestId, ApprovalScope, CanonicalToolId, DecisionId, ToolOrigin,
+        };
+        use codepuppy_contracts::ports::ManualClock;
+        use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
+        use codepuppy_contracts::storage::StorageFailure;
+        use codepuppy_permissions::directory_fence::{
+            DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets,
+            DirectoryWriteDecision, FenceGrantFailure,
+        };
+        use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
+        use codepuppy_permissions::rules::CapabilityRule;
+        use codepuppy_permissions::{
+            Command as PermissionsCommand, DecisionState, DomainError, PermissionsService, Ports, RequestKind,
+        };
+        use std::collections::VecDeque;
+
+        struct NoopPorts;
+        impl Ports for NoopPorts {
+            fn persist_policy(
+                &self,
+                _: &ApprovalScope,
+                _: &codepuppy_contracts::entities::PermissionFingerprint,
+            ) -> Result<codepuppy_permissions::PolicyWriteDelta, codepuppy_permissions::PersistPolicyFailure>
+            {
+                Ok(codepuppy_permissions::PolicyWriteDelta::default())
+            }
+            fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
+                Ok(())
+            }
+            fn reply_reject(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
+                Ok(())
+            }
+            fn record_decision_state(
+                &self,
+                _: &ApprovalRequestId,
+                _: &DecisionState,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
+            fn rollback_persisted_policy(
+                &self,
+                _: &codepuppy_permissions::PolicyWriteDelta,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
+        }
+
+        struct LiveFencePorts<'a> {
+            live: &'a LiveFence,
+            in_force: &'a Mutex<Option<WriteFence>>,
+            deliveries: Mutex<VecDeque<RevisionDelivery>>,
+            engine_granted: Mutex<Vec<CanonicalDirectory>>,
+        }
+        impl LiveFencePorts<'_> {
+            fn next_delivery(&self, granted: Vec<CanonicalDirectory>) -> RevisionDelivery {
+                let d = lock(&self.deliveries).pop_front().unwrap_or(RevisionDelivery::Applied);
+                if d != RevisionDelivery::Refused {
+                    *lock(&self.engine_granted) = granted;
+                }
+                d
+            }
+        }
+        impl DirectoryApprovalPorts for LiveFencePorts<'_> {
+            fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
+                Ok(DirectoryStat {
+                    canonical_dir: CanonicalDirectory::new(path).unwrap(),
+                    device_id: 1,
+                    inode_id: 7,
+                    is_there: true,
+                })
+            }
+            fn grant_fence_directories(
+                &self,
+                directories: &[CanonicalDirectory],
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+                match self.live.open(directories, self.in_force, |rev| self.next_delivery(rev.granted)) {
+                    DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
+                    DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+                    DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("open"),
+                        cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+                    }),
+                }
+            }
+            fn revoke_fence_directories(
+                &self,
+                directories: &[CanonicalDirectory],
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+                match self.live.close(directories, self.in_force, |rev| self.next_delivery(rev.granted)) {
+                    DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
+                    DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+                    DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("close"),
+                        cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+                    }),
+                }
+            }
+            fn persist_folder_rules(
+                &self,
+                _: &ApprovalScope,
+                _: &[CapabilityRule],
+            ) -> Result<
+                codepuppy_permissions::partitions::AddedCapabilityRules,
+                codepuppy_permissions::partitions::PersistRulesFailure,
+            > {
+                Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
+            }
+            fn rollback_folder_rules(
+                &self,
+                _: &codepuppy_permissions::partitions::AddedCapabilityRules,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
+        }
+
+        let root = own_executable().unwrap().with_extension("live-fence-b3");
+        let fence = fence_below(&root);
+        let shared = folder(&root, "work/shared");
+        let in_force = Mutex::new(Some(WriteFence::default()));
+        let dir_ports = LiveFencePorts {
+            live: &fence,
+            in_force: &in_force,
+            deliveries: Mutex::new(VecDeque::from([
+                RevisionDelivery::Applied,
+                RevisionDelivery::Refused,
+                RevisionDelivery::Refused,
+            ])),
+            engine_granted: Mutex::new(Vec::new()),
+        };
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let epoch = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        let mut service = PermissionsService::new(epoch.clone());
+        let target = DirectoryTargetIdentity {
+            requested_path: shared.as_str().to_owned(),
+            canonical_dir: shared.clone(),
+            device_id: 1,
+            inode_id: 7,
+            is_there: true,
+            is_protected_subpath: false,
+        };
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin::write").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Write,
+            normalized_resources: vec![format!("{}/*", shared.as_str())],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: DirectoryTargets::new(vec![target]),
+        };
+        let fp = canonical_permission_fingerprint(&facts);
+        let (per_1, per_2) = (ApprovalRequestId::new("per_1").unwrap(), ApprovalRequestId::new("per_2").unwrap());
+        for req in [&per_1, &per_2] {
+            service
+                .handle(
+                    PermissionsCommand::Asked {
+                        request: req.clone(),
+                        fingerprint: fp,
+                        fence: epoch.clone(),
+                        kind: RequestKind::DirectoryWrite,
+                    },
+                    &NoopPorts,
+                    &clock,
+                )
+                .unwrap();
+        }
+        let protected = ProtectedRoots::default();
+        let try_always = |svc: &mut PermissionsService, req: &ApprovalRequestId, dec: &str| {
+            let dec = DecisionId::new(dec).unwrap();
+            let d = DirectoryWriteDecision {
+                request: req,
+                decision: &dec,
+                facts: &facts,
+                scope: &ApprovalScope::User,
+                fence: &epoch,
+            };
+            svc.decide_directory_write(&d, &protected, &NoopPorts, &dir_ports, &clock)
+        };
+
+        // Card 1 opens `shared` (Applied), save fails, close Refused; Card 1 retries Always, save fails, close Refused!
+        assert_eq!(try_always(&mut service, &per_1, "dec_1a"), Err(DomainError::SaveFailed));
+        assert_eq!(try_always(&mut service, &per_1, "dec_1b"), Err(DomainError::SaveFailed));
+        // Card 2 also tries Always on `shared`: already open, save fails, close releases Card 2's hold!
+        assert_eq!(try_always(&mut service, &per_2, "dec_2a"), Err(DomainError::SaveFailed));
+
+        // Now both cards click Deny: once the last holder rejects, the engine MUST receive a narrowing to `[]`!
+        service.reject_directory_write(&per_2, &epoch, &NoopPorts, &dir_ports).unwrap();
+        service.reject_directory_write(&per_1, &epoch, &NoopPorts, &dir_ports).unwrap();
+        assert!(
+            lock(&dir_ports.engine_granted).is_empty(),
+            "paired releases must narrow the engine fence back to empty after all holders reject"
+        );
+        assert!(
+            !lock(&in_force).as_ref().unwrap().writable.contains(&shared),
+            "in_force WriteFence must no longer hold `shared` after both cards rejected"
+        );
+        sh("rm -r \"$1\"", &root);
+    }
+
+    #[test]
+    fn unconfirmed_fence_narrowing_reconfirms_open_when_user_switches_to_allow_once() {
+        use codepuppy_contracts::entities::{
+            ApprovalRequestId, ApprovalScope, CanonicalToolId, DecisionId, ToolOrigin,
+        };
+        use codepuppy_contracts::ports::ManualClock;
+        use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
+        use codepuppy_contracts::storage::StorageFailure;
+        use codepuppy_permissions::directory_fence::{
+            DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets,
+            DirectoryWriteDecision, FenceGrantFailure,
+        };
+        use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
+        use codepuppy_permissions::rules::CapabilityRule;
+        use codepuppy_permissions::{
+            Command as PermissionsCommand, DecisionState, DomainError, PermissionsService, Ports, RequestKind,
+        };
+        use std::collections::VecDeque;
+
+        struct NoopPorts;
+        impl Ports for NoopPorts {
+            fn persist_policy(
+                &self,
+                _: &ApprovalScope,
+                _: &codepuppy_contracts::entities::PermissionFingerprint,
+            ) -> Result<codepuppy_permissions::PolicyWriteDelta, codepuppy_permissions::PersistPolicyFailure>
+            {
+                Ok(codepuppy_permissions::PolicyWriteDelta::default())
+            }
+            fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
+                Ok(())
+            }
+            fn reply_reject(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
+                Ok(())
+            }
+            fn record_decision_state(
+                &self,
+                _: &ApprovalRequestId,
+                _: &DecisionState,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
+            fn rollback_persisted_policy(
+                &self,
+                _: &codepuppy_permissions::PolicyWriteDelta,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
+        }
+
+        struct TimeoutClosePorts<'a> {
+            live: &'a LiveFence,
+            in_force: &'a Mutex<Option<WriteFence>>,
+            deliveries: Mutex<VecDeque<RevisionDelivery>>,
+            engine_granted: Mutex<Vec<CanonicalDirectory>>,
+        }
+        impl DirectoryApprovalPorts for TimeoutClosePorts<'_> {
+            fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
+                Ok(DirectoryStat {
+                    canonical_dir: CanonicalDirectory::new(path).unwrap(),
+                    device_id: 1,
+                    inode_id: 9,
+                    is_there: true,
+                })
+            }
+            fn grant_fence_directories(
+                &self,
+                directories: &[CanonicalDirectory],
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+                match self.live.open(directories, self.in_force, |rev| {
+                    let d = lock(&self.deliveries).pop_front().unwrap_or(RevisionDelivery::Applied);
+                    if d != RevisionDelivery::Refused {
+                        *lock(&self.engine_granted) = rev.granted;
+                    }
+                    d
+                }) {
+                    DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
+                    DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+                    DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("open"),
+                        cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+                    }),
+                }
+            }
+            fn revoke_fence_directories(
+                &self,
+                directories: &[CanonicalDirectory],
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+                match self.live.close(directories, self.in_force, |rev| {
+                    let d = lock(&self.deliveries).pop_front().unwrap_or(RevisionDelivery::Applied);
+                    // Even on `Unanswered`, the engine actually narrowed its profile before the reply timed out!
+                    if d != RevisionDelivery::Refused {
+                        *lock(&self.engine_granted) = rev.granted;
+                    }
+                    d
+                }) {
+                    DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
+                    DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+                    DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("close"),
+                        cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+                    }),
+                }
+            }
+            fn persist_folder_rules(
+                &self,
+                _: &ApprovalScope,
+                _: &[CapabilityRule],
+            ) -> Result<
+                codepuppy_permissions::partitions::AddedCapabilityRules,
+                codepuppy_permissions::partitions::PersistRulesFailure,
+            > {
+                Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
+            }
+            fn rollback_folder_rules(
+                &self,
+                _: &codepuppy_permissions::partitions::AddedCapabilityRules,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
+        }
+
+        let root = own_executable().unwrap().with_extension("live-fence-b4");
+        let fence = fence_below(&root);
+        let reconfirm = folder(&root, "work/reconfirm");
+        let in_force = Mutex::new(Some(WriteFence::default()));
+        let dir_ports = TimeoutClosePorts {
+            live: &fence,
+            in_force: &in_force,
+            deliveries: Mutex::new(VecDeque::from([
+                RevisionDelivery::Applied,
+                RevisionDelivery::Unanswered,
+                RevisionDelivery::Applied,
+            ])),
+            engine_granted: Mutex::new(Vec::new()),
+        };
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let epoch = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        let mut service = PermissionsService::new(epoch.clone());
+        let target = DirectoryTargetIdentity {
+            requested_path: reconfirm.as_str().to_owned(),
+            canonical_dir: reconfirm.clone(),
+            device_id: 1,
+            inode_id: 9,
+            is_there: true,
+            is_protected_subpath: false,
+        };
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin::write").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Write,
+            normalized_resources: vec![format!("{}/*", reconfirm.as_str())],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: DirectoryTargets::new(vec![target]),
+        };
+        let per_1 = ApprovalRequestId::new("per_b4").unwrap();
+        service
+            .handle(
+                PermissionsCommand::Asked {
+                    request: per_1.clone(),
+                    fingerprint: canonical_permission_fingerprint(&facts),
+                    fence: epoch.clone(),
+                    kind: RequestKind::DirectoryWrite,
+                },
+                &NoopPorts,
+                &clock,
+            )
+            .unwrap();
+        let protected = ProtectedRoots::default();
+
+        // 1) Always opens `reconfirm` (Applied), save fails, close actually narrows engine to `[]` but times out (Unanswered)!
+        let d_always = DirectoryWriteDecision {
+            request: &per_1,
+            decision: &DecisionId::new("dec_b4_1").unwrap(),
+            facts: &facts,
+            scope: &ApprovalScope::User,
+            fence: &epoch,
+        };
+        assert_eq!(
+            service.decide_directory_write(&d_always, &protected, &NoopPorts, &dir_ports, &clock),
+            Err(DomainError::SaveFailed)
+        );
+        assert!(lock(&dir_ports.engine_granted).is_empty(), "engine narrowed before reply timeout");
+
+        // 2) User switches to `Once`: must NOT return AlreadyOpen from stale `in_force`; must re-send and confirm `[reconfirm]`!
+        let d_once = DirectoryWriteDecision {
+            request: &per_1,
+            decision: &DecisionId::new("dec_b4_2").unwrap(),
+            facts: &facts,
+            scope: &ApprovalScope::Once,
+            fence: &epoch,
+        };
+        let receipt = service
+            .decide_directory_write(&d_once, &protected, &NoopPorts, &dir_ports, &clock)
+            .expect("Once after unconfirmed narrowing must re-send and settle");
+        assert_eq!(receipt.scope, ApprovalScope::Once);
+        assert_eq!(
+            lock(&dir_ports.engine_granted).as_slice(),
+            std::slice::from_ref(&reconfirm),
+            "engine must receive and confirm `[reconfirm]` again before Once settles"
+        );
         sh("rm -r \"$1\"", &root);
     }
 

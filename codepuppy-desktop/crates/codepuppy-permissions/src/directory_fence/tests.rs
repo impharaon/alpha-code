@@ -114,15 +114,23 @@ impl DirectoryApprovalPorts for World {
         &self,
         _scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    ) -> Result<crate::partitions::AddedCapabilityRules, crate::partitions::PersistRulesFailure> {
         let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
         self.log(format!("folder-rule:{selectors:?}"));
         if matches!(
             *self.fault.lock().unwrap(),
             DirFault::PersistFolder | DirFault::PersistAndRevoke | DirFault::PersistAndRefuseRevoke
         ) {
-            return Err(MutationFailure::definite(StorageFailure::StorageFull));
+            return Err(crate::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull));
         }
+        Ok(crate::partitions::AddedCapabilityRules::default())
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        _added: &crate::partitions::AddedCapabilityRules,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.log(String::from("folder-rollback"));
         Ok(())
     }
 }
@@ -643,6 +651,45 @@ fn opened_directories_only_closes_a_folder_once_the_engine_confirms_applied() {
     opened.finish_close(close, FenceRevisionOutcome::Applied);
     assert!(opened.directories().is_empty());
     assert_eq!(opened.plan_close(std::slice::from_ref(&one), |_| true), CloseFencePlan::AlreadyClosed);
+
+    // Audit B-3: two holders opening the same folder (and subfolder) pair every opening with one release;
+    // releasing the second holder commits 2 -> 1 on `AlreadyClosed`, and releasing the last holder narrows!
+    let within = dir("/outside/one/within");
+    let first = match opened.plan_open(std::slice::from_ref(&one), |_| false, |_| true) {
+        OpenFencePlan::Revise(plan) => plan,
+        other => panic!("expected Revise, got {other:?}"),
+    };
+    opened.finish_open(first, FenceRevisionOutcome::Applied);
+    assert_eq!(opened.hold_count(&one), 1);
+    assert_eq!(opened.plan_open(std::slice::from_ref(&one), |_| false, |_| true), OpenFencePlan::AlreadyOpen);
+    assert_eq!(opened.hold_count(&one), 2);
+    assert_eq!(opened.plan_open(std::slice::from_ref(&within), |_| false, |_| true), OpenFencePlan::AlreadyOpen);
+    assert_eq!(opened.hold_count(&within), 1);
+
+    assert_eq!(opened.plan_close(std::slice::from_ref(&one), |_| true), CloseFencePlan::AlreadyClosed);
+    assert_eq!(opened.hold_count(&one), 1, "AlreadyClosed must commit the decremented hold count");
+    let narrow_to_sub = match opened.plan_close(std::slice::from_ref(&one), |_| true) {
+        CloseFencePlan::Revise(plan) => plan,
+        CloseFencePlan::AlreadyClosed => panic!("releasing last hold on parent must narrow to remaining subfolder"),
+    };
+    assert_eq!(narrow_to_sub.minimal(), std::slice::from_ref(&within));
+    opened.finish_close(narrow_to_sub, FenceRevisionOutcome::Applied);
+    assert_eq!((opened.hold_count(&one), opened.hold_count(&within)), (0, 1));
+
+    // Audit B-4: while the last narrowing is unconfirmed (`confirmed == None`), neither `AlreadyOpen` nor
+    // `AlreadyClosed` may be returned: re-confirming current holds (`plan_open(&[])`) sends `Revise` again!
+    let unconfirmed_close = match opened.plan_close(std::slice::from_ref(&within), |_| true) {
+        CloseFencePlan::Revise(plan) => plan,
+        CloseFencePlan::AlreadyClosed => panic!("expected Revise"),
+    };
+    opened.finish_close(unconfirmed_close, FenceRevisionOutcome::Unconfirmed);
+    let reconfirm = match opened.plan_open(&[], |_| false, |_| true) {
+        OpenFencePlan::Revise(plan) => plan,
+        OpenFencePlan::AlreadyOpen => panic!("unconfirmed state must never answer AlreadyOpen"),
+    };
+    assert_eq!(reconfirm.minimal(), std::slice::from_ref(&within));
+    opened.finish_open(reconfirm, FenceRevisionOutcome::Applied);
+    assert_eq!(opened.hold_count(&within), 1);
 }
 
 #[test]
@@ -688,4 +735,15 @@ fn literal_directory_coverage_matches_whole_path_components_and_collapses_subfol
             (path == "/Users/me/work/out").then(|| dir("/Volumes/Data/private"))
         });
     assert_eq!(resolved_reads, ["/Volumes/Data/private/*", "*"]);
+
+    // Audit A-2: a saved folder is an identity, never re-resolved; if `/outside/one` is later replaced by a
+    // symlink pointing to `/outside/secret`, neither `still_opened` nor `remembers` transfers the grant.
+    let replaced_stat =
+        DirectoryStat { canonical_dir: dir("/outside/secret"), device_id: 1, inode_id: 99, is_there: true };
+    assert_eq!(replaced_stat.still_opened("/outside/one", &ProtectedRoots::default()), None);
+    assert!(!doc.remembers(&part, &write_facts(target("/outside/one/a.txt", "/outside/secret", 1, 99))));
+    let now_resolved = canonical_folder_resources(&[String::from("/outside/one/*")], |path| {
+        (path == "/outside/one").then(|| dir("/outside/secret"))
+    });
+    assert!(!doc.remembers_action(&part, EXTERNAL_DIRECTORY_ACTION, &now_resolved));
 }

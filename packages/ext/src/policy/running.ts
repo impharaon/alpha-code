@@ -1,115 +1,118 @@
 import type { Plugin } from "@opencode/plugin"
 import { parseNetworkActivity, type NetworkActivity } from "../../host/shared/network-egress-wire"
-import type { ExecutionBinding } from "./execution"
+import type { RefusedWriteCall, WriteDecision } from "./display"
 
 export type Location = { readonly directory: string; readonly workspaceID?: string }
-export type RunningCall = { readonly activity: Extract<NetworkActivity, { kind: "tool" }>; readonly location: Location }
+export type RunningCall = {
+  readonly activity: Extract<NetworkActivity, { kind: "tool" }>
+  readonly location: Location
+  /** What it started and is over already: its result may say later that it runs. */
+  readonly ended: Set<string>
+}
 export type RunningCommand = {
   readonly shellID: string
   readonly sessionID: string
   /** The call that started it; the user's own commands have none. */
   readonly callID?: string
-  /** The Location that runs it. Without a known owner all that were open when it began. */
-  locations: readonly Location[]
-  /** In which Location its session was then. `lost`: the session moved before anybody could say. */
-  owner: "known" | "unknown" | "lost"
+  /** The Location that runs it. While nobody said which, all that were open when it began. */
+  readonly locations: readonly Location[]
+  readonly isKnown: boolean
 }
+/** A command in the background, by the call that started it. With its result comes what is said of its installs and what the user decided on the folder it was refused at. */
+export type BackgroundCommand = RefusedWriteCall & { readonly command: unknown; installs?: readonly string[]; decision?: Promise<WriteDecision | "refused" | "not-offered"> }
 
 /** Ends kept against a start or a "still running" that comes after them. A forgotten one costs a question, no more. */
 const ENDS_KEPT = 1_000
 const RUNNING_KEY = Symbol.for("codepuppy.ext.policy.running")
-const isSame = (a: Location | undefined, b: Location) => a?.directory === b.directory && a.workspaceID === b.workspaceID
+/** Answers in its own Location, and is unavailable from the moment the engine gave that one up (OpenCode 2.6.7 `Rpc.close`). */
+const OWN = { id: "codepuppy.running", methods: { isOpen: { input: {}, output: {} } }, events: {} } as const
+const isOf = (command: { sessionID: string; callID?: unknown }, { activity: { ref } }: RunningCall) => ref.sessionID === command.sessionID && ref.callID === command.callID
+
+/** What the engine said until now may still be on its way to us: it is here after this. */
+export const heard = () => new Promise((resolve) => setImmediate(resolve))
 
 /**
- * What runs in this engine process: calls of tools, commands and subagents. Every Location evaluates the extension for itself and hears the
- * events of all, so they tell and ask one registry; `report` gets each change of the commands.
+ * What runs in this engine process: calls of tools and commands, and what wakes a session. Every Location evaluates the extension for itself
+ * and hears the events of all, so they tell and ask one registry; `report` gets each change of the commands.
  */
 export function createRunning(report: (op: "enter" | "leave", command: RunningCommand) => void = () => {}) {
   const calls = new Map<string, RunningCall>()
-  const commands = new Map<string, RunningCommand>()
+  /** What began and whose end nobody heard. */
+  const begun = new Map<string, RunningCommand>()
   const ended = new Set<string>()
-  /** `context.location` of each open Location, one object for as long as it is open, with the context; without while the extension is loaded again. */
+  /** The Location of a command as that one said it, before the command began. */
+  const homes = new Map<string, Location>()
+  /** `context.location` of each Location, one object from its opening to its closing, with the context while the extension is loaded in it. */
   const open = new Map<Location, Plugin.Context | undefined>()
-  /** The openings of one Location, oldest first: a step keeps the old one while a new one is there already. */
-  const openAt = (location: Location | undefined) => [...open.keys()].filter((own) => isSame(location, own))
-  const unowned = () => [...commands.values()].filter((command) => command.owner !== "known")
-  const waitsFor = (sessionID: string) => [...commands.values()].find((command) => command.sessionID === sessionID && command.callID)?.locations[0]
+  /** The engine gave them up, as they said themselves. */
+  const givenUp = new WeakSet<Location>()
+  /** A step keeps its Location until it is done, also one that was given up, and the extension can be loaded again in it meanwhile. */
+  const isClosed = (location: Location) => givenUp.has(location) && !open.get(location) && ![...calls.values()].some((call) => call.location === location)
 
+  /** What a Location runs is over when it closes, and no event says so. */
+  const commands = () => [...begun.values()].filter(({ locations }) => !locations.every(isClosed))
+  /** The one place that finds what began and what is over by a change, whichever it was. */
+  const change = (apply: () => void) => {
+    const before = commands()
+    apply()
+    const after = commands()
+    for (const command of before) if (!after.includes(command)) report("leave", command)
+    for (const command of after) if (!before.includes(command)) report("enter", command)
+  }
   const began = (command: RunningCommand) => {
     const { shellID, sessionID, locations: [location] } = command
-    if (ended.has(shellID) || commands.has(shellID)) return
+    if (ended.has(shellID) || begun.has(shellID) || [...calls.values()].some((call) => call.ended.has(shellID))) return
     if (!parseNetworkActivity({ kind: "shell", session: { generation: 0, directory: location?.directory, sessionID }, shellID })) return
-    commands.set(shellID, command)
-    report("enter", command)
+    homes.delete(shellID)
+    change(() => begun.set(shellID, command))
   }
   const over = (shellID: string) => {
+    if (ended.has(shellID)) return
+    const command = begun.get(shellID)
+    for (const call of calls.values()) if (!command || isOf(command, call)) call.ended.add(shellID)
     ended.add(shellID)
     if (ended.size > ENDS_KEPT) ended.delete(ended.values().next().value!)
-    const command = commands.get(shellID)
-    if (command && commands.delete(shellID)) report("leave", command)
-  }
-  /** The engine clears what a Location runs without an event, and nothing wakes the subagents that wait for it. */
-  const close = (closed: Location) => {
-    open.delete(closed)
-    const isLeft = (location: Location) => !isSame(location, closed) || open.has(location)
-    for (const command of commands.values()) {
-      const left = command.locations.filter(isLeft)
-      if (left.length) command.locations = left
-      else over(command.shellID)
-    }
-    for (const [child, binding] of running.subagents)
-      if (binding.waitsIn && !isLeft(binding.waitsIn) && !(binding.waitsIn = waitsFor(child))) running.subagents.delete(child)
+    homes.delete(shellID)
+    change(() => begun.delete(shellID))
   }
 
   const running = {
     calls,
+    returned: (invocationID: string) => change(() => calls.delete(invocationID)),
     commands,
-    subagents: new Map<string, ExecutionBinding>(),
-    /** Where a command runs that a call of this session started: its end wakes the session. */
-    waitsFor,
+    /** A Location says of a command that it is the one that runs it, before the command begins. */
+    claims(shellID: string, location: Location) { if (open.has(location)) homes.set(shellID, location) },
+    /** What wakes a session (OpenCode 2.6.7), by its id: a job it left running and a message that waits for it. */
+    wakes: new Map<string, string>(),
+    /** By session and shell id. A result stays in its chat, so what is said with it does too. */
+    background: new Map<string, BackgroundCommand>(),
     began,
-    /** The commands of which nobody could say yet in which Location their session is. */
-    unowned,
-    async findOwners() {
-      for (const context of open.values())
-        for (const command of unowned()) {
-          const session = await context?.session.get({ sessionID: command.sessionID as never }).catch(() => undefined)
-          if (!session || command.owner !== "unknown") continue
-          const own = command.locations.find((location) => isSame(location, session.location))
-          if (own) Object.assign(command, { locations: [own], owner: "known" })
-          // Its Location closed since, or the session moved to one opened later before `session.moved` was heard.
-          else command.owner = "lost"
-        }
-    },
+    /** The commands of which nobody said in which Location they run. */
+    unowned: () => commands().filter((command) => !command.isKnown),
     /** Hears what happens for the Location of `context` until it is stopped. */
     watch(context: Plugin.Context) {
       const { location } = context
-      if (open.get(location) === context) return async () => {}
-      for (const [other, loaded] of open) if (!loaded && other !== location && isSame(other, location)) close(other)
-      open.set(location, context)
+      change(() => open.set(location, context))
+      void context.rpc.register(OWN, { isOpen: async () => true })
       const controller = new AbortController()
-      let isClosed = false
       void (async () => {
-        for await (const event of context.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted", "session.moved", "location.shutdown"], signal: controller.signal })) {
-          if (event.type === "location.shutdown") isClosed ||= openAt(event.location)[0] === location
-          else if (event.type === "session.moved") {
-            for (const command of unowned()) if (command.sessionID === event.data.sessionID) command.owner = "lost"
-          } else if (event.type !== "shell.created") over(event.data.id)
+        for await (const event of context.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted"], signal: controller.signal })) {
+          if (event.type !== "shell.created") over(event.data.id)
           else {
             const { id, metadata: { sessionID, callID } } = event.data.info
             if (typeof sessionID !== "string") continue
-            const call = [...calls.values()].find(({ activity: { ref } }) => ref.sessionID === sessionID && ref.callID === callID)
-            const own = call?.location ?? openAt(event.location).at(-1) ?? event.location
-            began({ shellID: id, sessionID, ...(typeof callID === "string" ? { callID } : {}), locations: own ? [own] : [...open.keys()], owner: own ? "known" : "unknown" })
+            const all = [...open.keys()].filter((own) => !isClosed(own))
+            const named = all.filter((own) => event.location?.directory === own.directory && event.location.workspaceID === own.workspaceID)
+            const home = homes.get(id) ?? [...calls.values()].find((call) => isOf({ sessionID, callID }, call))?.location ?? (named.length === 1 ? named[0] : undefined)
+            began({ shellID: id, sessionID, ...(typeof callID === "string" ? { callID } : {}), locations: home ? [home] : all, isKnown: home !== undefined })
           }
         }
       })().catch(() => { if (!controller.signal.aborted) console.warn("policy: the stream of command events ended") })
       return async () => {
-        // The engine announces that it closes a Location before it unloads this; the word may still be on its way.
-        await new Promise((resolve) => setImmediate(resolve))
+        await heard()
         controller.abort()
-        if (isClosed || openAt(location).at(-1) !== location) close(location)
-        else if (open.get(location) === context) open.set(location, undefined)
+        if (!(await context.rpc(OWN).isOpen({}).catch((error) => error?.type !== "rpc.unavailable"))) givenUp.add(location)
+        if (open.get(location) === context) change(() => open.set(location, undefined))
       }
     },
   }

@@ -136,6 +136,7 @@ export function refusedWriteNote(state: WriteDecision | "refused" | undefined): 
 }
 /** What is known of the place a write was refused at: the user opened it after the fact, or nobody but the system can. */
 export type WriteDecision = "approved" | "no-right"
+export type RefusedWriteCall = { sessionID: string; agent?: string; messageID: string; id: string }
 
 // The closed set of error lines that name the refused object (design v6 §4.1, samples AB-P02 / AB-P06). Each captures an
 // absolute path verbatim; a relative path cannot be placed (a `cd` in the command moves its base) and is not taken.

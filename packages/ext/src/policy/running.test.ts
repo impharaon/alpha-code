@@ -1,5 +1,7 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test"
-import { driving, engineProcess } from "./running.harness"
+import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
+import { running } from "./running"
+import { engineProcess, type Opening } from "./running.harness"
 
 type Engine = ReturnType<typeof engineProcess>
 afterEach(() => void setSystemTime())
@@ -26,27 +28,38 @@ async function everyOrder(depth: number, scene: (engine: Engine) => Promise<{ st
   return { orders, wrong }
 }
 
-/** What both scenes share: two Locations that close, a move of the chats, a look-up that fails and a Location that hears late. */
-async function twoLocations(engine: Engine, chats: string[], worksAt: () => string | undefined) {
-  const places = { "/a": await engine.open("/a"), "/b": await engine.open("/b") }
+/**
+ * What both scenes share: two Locations that are opened again, a move of the chats and a Location that hears late. A step at work keeps its
+ * own Location (`worksIn`) while the new one of that folder is open already.
+ */
+async function twoLocations(engine: Engine, chats: string[], worksIn: (there: Opening) => Opening | undefined) {
+  await engine.open("/a")
+  await engine.open("/b")
   const at = () => engine.sessions.get(chats[0]!)!.directory
-  const place = () => places[at() as keyof typeof places]
-  const reload = (directory: keyof typeof places): Step => ({
-    // A step at work keeps its Location open.
-    can: () => engine.late !== directory && worksAt() !== directory,
+  const openAt = (directory: string) => [...engine.openings].filter((opening) => opening.directory === directory)
+  const old = () => [...engine.openings].find((opening) => openAt(opening.directory)[0] === opening && openAt(opening.directory).length > 1)
+  const reload = (directory: string, isNewOneFirst = false): Step => ({
+    can: () => openAt(directory).length < 3,
     run: async () => {
-      await engine.close(places[directory])
-      places[directory] = await engine.open(directory)
+      const opening = openAt(directory).at(-1)
+      const isAtWork = worksIn(openAt(at()).at(-1)!) === opening
+      if (isNewOneFirst) await engine.open(directory)
+      if (isAtWork) engine.evict(opening!)
+      else await engine.close(opening!)
+      if (!isNewOneFirst) await engine.open(directory)
     },
   })
   const steps: Record<string, Step> = {
     "reload /a": reload("/a"),
+    "reload /a, the new one is there first": reload("/a", true),
     "reload /b": reload("/b"),
-    move: { can: () => at() === "/a", run: () => chats.forEach((chat) => engine.move(chat, "/b")) },
-    "look-up": { run: () => (engine.isLookUpBroken = !engine.isLookUpBroken) },
+    "load the extension of /a again": { run: async () => { for (const opening of openAt("/a")) await engine.loadAgain(opening) } },
+    // The chats are elsewhere before anybody hears of it.
+    move: { can: () => at() === "/a", run: () => chats.forEach((chat) => (engine.sessions.get(chat)!.directory = "/b")) },
+    "the move is heard": { can: () => at() === "/b", run: () => chats.forEach((chat) => engine.move(chat, "/b")) },
     late: { run: () => engine.catchUp(engine.late === "/a" ? "/b" : engine.late === "/b" ? undefined : "/a") },
   }
-  return { at, place, steps, hooks: () => engine.hooksAt(at()) }
+  return { at, steps, old, closeOld: () => engine.close(old()!) }
 }
 
 test("two Locations, in every order: a connection passes when, and only when, nothing runs of the chat that asks", async () => {
@@ -54,74 +67,59 @@ test("two Locations, in every order: a connection passes when, and only when, no
     await engine.chat("ses_ask", "/a", "ask")
     await engine.chat("ses_auto", "/c", "allow")
     await engine.open("/c")
-    let call: (ReturnType<typeof engine.call> & { directory: string }) | undefined
-    const { at, place, steps } = await twoLocations(engine, ["ses_ask"], () => call?.directory)
+    let call: ReturnType<typeof engine.call> | undefined
+    const { at, steps, old, closeOld } = await twoLocations(engine, ["ses_ask"], () => call?.home)
     engine.call("/c", "ses_auto", "call_1")
     const once = new Set<string>()
-    /** The user's own command began while the look-up failed; the Location opening its chat was in then. */
-    let unknown: ReturnType<typeof place> | undefined
-    const resolvedIfFound = () => {
-      if (unknown && !engine.isLookUpBroken && unknown === place()) unknown = undefined
-    }
-    const start = (shellID: string, options: { callID?: string; isHeard?: boolean }): Step => ({
-      can: () => !once.has(shellID),
-      run: () => {
-        once.add(shellID)
-        if (!options.callID && engine.isLookUpBroken) unknown = place()
-        if (options.callID) {
-          resolvedIfFound()
-          call = { ...engine.call(at(), "ses_ask", options.callID), directory: at() }
-        }
-        engine.start(shellID, at(), "ses_ask", options)
-      },
+    /** The Locations that were open when a command began of which nobody said where it runs, until its end is heard. */
+    let candidates: Opening[] = []
+    const first = (name: string, run: () => unknown, can = () => true): Step => ({ can: () => !once.has(name) && can(), run: () => { once.add(name); return run() } })
+    const calls = (isHeard: boolean) => first("call", () => {
+      call = engine.call(at(), "ses_ask", "call_1")
+      engine.start("sh_call", call.home, "ses_ask", { callID: "call_1", isHeard, saidBy: isHeard ? "Location" : "event" })
     })
+    const own = (saidBy: "Location" | "nobody", moves = false) => first("own", () => {
+      if (saidBy === "nobody") candidates = [...engine.openings]
+      engine.start("sh_own", at(), "ses_ask", { saidBy })
+      if (moves) engine.sessions.get("ses_ask")!.directory = "/b"
+    }, () => !moves || at() === "/a")
     await engine.settled()
     return {
       steps: {
-        call: start("sh_call", { callID: "call_1" }),
-        "call nobody hears": start("sh_call", { callID: "call_1", isHeard: false }),
-        own: start("sh_own", {}),
+        call: calls(true),
+        "call nobody hears": calls(false),
+        own: own("Location"),
+        "own, nobody says where": own("nobody"),
+        "own, nobody says where, and its chat is elsewhere before anybody looks": own("nobody", true),
         "end of call": { can: () => engine.shells.has("sh_call"), run: () => engine.end("sh_call") },
-        "end of own": {
-          can: () => engine.shells.has("sh_own"),
-          run: () => {
-            unknown = undefined
-            engine.end("sh_own")
-          },
-        },
+        "end of own": { can: () => engine.shells.has("sh_own"), run: () => { candidates = []; engine.end("sh_own") } },
+        "a thousand others end": first("others", () => { for (let other = 0; other < 1_030; other++) engine.publish("shell.exited", { id: `sh_${other}` }) }, () => call !== undefined && !engine.shells.has("sh_call")),
         result: {
           can: () => call !== undefined,
           run: async () => {
-            resolvedIfFound()
-            await call!.done({ status: "running", shellID: "sh_call" })
+            const { home, done } = call!
+            await done({ status: "running", shellID: "sh_call" })
             call = undefined
+            if (old() === home) await closeOld()
           },
         },
         ...steps,
-        "reload /a": {
-          ...steps["reload /a"]!,
-          run: async () => {
-            await steps["reload /a"]!.run()
-            resolvedIfFound()
-          },
-        },
-        "reload /b": {
-          ...steps["reload /b"]!,
-          run: async () => {
-            await steps["reload /b"]!.run()
-            resolvedIfFound()
-          },
-        },
       },
       holds: async () => {
-        const asks = call !== undefined || [...engine.shells.values()].some((shell) => shell.sessionID === "ses_ask")
+        // Nobody can say that this one went with its Location, as long as another one is open that may have it.
+        const isUnowned = candidates.some((opening) => engine.openings.has(opening))
+        const { shells } = engine
+        const said = new Set(running().commands().map((command) => command.shellID))
+        // A call says what it started when it returns.
+        if ([...shells.keys()].some((shellID) => !said.has(shellID) && !(call && shellID === "sh_call"))) return "it does not say what runs"
+        if (isUnowned && !said.has("sh_own")) return "it takes for over what nobody saw end"
+        if ([...said].some((shellID) => !shells.has(shellID) && !(isUnowned && shellID === "sh_own"))) return "it says that something runs that is over"
+        const asks = call !== undefined || said.size > 0
         if (await engine.passes()) return asks ? "nobody is asked" : undefined
-        // Nobody can say that this one went with its Location: its session is not found, or by now in another one.
-        const unowned = unknown !== undefined && (engine.isLookUpBroken || unknown !== place())
         // The next report says all.
         await engine.call("/c", "ses_auto", "call_2").done()
         await engine.settled()
-        if (asks || unowned) return (await engine.passes()) ? "nobody is asked" : undefined
+        if (asks) return (await engine.passes()) ? "nobody is asked" : undefined
         return (await engine.passes()) ? undefined : "it asks for what is over"
       },
     }
@@ -130,90 +128,47 @@ test("two Locations, in every order: a connection passes when, and only when, no
   expect(orders).toBeGreaterThan(10_000)
 }, 120_000)
 
-test("two Locations, in every order: a subagent has the tier of its step as long as it works or waits, and no longer", async () => {
+test("two Locations, in every order: a subagent and the one below it keep the tier of their step as long as anything can wake them, and no longer", async () => {
   const { orders, wrong } = await everyOrder(5, async (engine) => {
     engine.sessions.set("ses_chat", { directory: "/a" })
     engine.sessions.set("ses_child", { directory: "/a", parentID: "ses_chat" })
-    let isAtWork = false
-    const { at, steps, hooks } = await twoLocations(engine, ["ses_chat", "ses_child"], () => (isAtWork ? at() : undefined))
-    const wakes = () => {
-      isAtWork = true
-      engine.publish("session.execution.started", { sessionID: "ses_child" }, { directory: at() })
-    }
-    await hooks().get("execute.progress")!(driving("ses_child", "ses_chat"))
-    wakes()
+    engine.sessions.set("ses_below", { directory: "/a", parentID: "ses_child" })
+    engine.atWork.add("ses_chat")
+    const { steps, old, closeOld } = await twoLocations(engine, [...engine.sessions.keys()], (there) => (engine.atWork.has("ses_child") || engine.atWork.has("ses_below") ? there : undefined))
+    await engine.sends("ses_child", "ses_chat")
     await engine.settled()
-    const runs = (directory?: string) => [...engine.shells].filter(([, shell]) => shell.directory === (directory ?? shell.directory))
-    const ends = (type: string): Step => ({
-      can: () => isAtWork,
-      run: async () => {
-        // It names what its own Location runs for it.
-        const background = runs(at()).map(([shellID]) => ({ kind: "shell", sessionID: "ses_child", shellID, command: "" }))
-        if (type === "succeeded") await hooks().get("experimental.idle")!({ sessionID: "ses_child", background })
-        engine.publish(`session.execution.${type}`, { sessionID: "ses_child" }, { directory: at() })
-        isAtWork = false
-      },
-    })
     let commands = 0
+    const jobOf = (child: string) => [...engine.jobs].find(([id, owner]) => owner === child && engine.shells.has(id))?.[0]
+    const hasWord = (child: string) => [...engine.inbox.values()].includes(child)
+    const isAtWork = (child: string) => () => engine.atWork.has(child)
+    const canWake = (child: string): boolean => engine.atWork.has(child) || jobOf(child) !== undefined || hasWord(child) || (child === "ses_child" && canWake("ses_below"))
+    const of = (child: string, name = ""): Record<string, Step> => ({
+      [`${name}command`]: { can: () => engine.atWork.has(child) && jobOf(child) === undefined, run: () => engine.start(`sh_${++commands}`, engine.sessions.get(child)!.directory, child, { callID: "call_1", isJob: true }) },
+      [`${name}end of command`]: { can: () => jobOf(child) !== undefined, run: () => engine.end(jobOf(child)!) },
+      [`${name}succeeds`]: { can: () => engine.atWork.has(child) && !hasWord(child), run: () => engine.ends(child, "succeeded") },
+      [`${name}fails`]: { can: isAtWork(child), run: () => engine.ends(child, "failed") },
+    })
     return {
       steps: {
-        command: { can: () => isAtWork && commands < 2, run: () => engine.start(`sh_${++commands}`, at(), "ses_child", { callID: `call_${commands}` }) },
-        // Its end wakes the subagent.
-        "end of command": {
-          can: () => runs().length > 0,
-          run: () => {
-            engine.end(runs()[0]![0])
-            if (!isAtWork) wakes()
-          },
-        },
-        succeeds: ends("succeeded"),
-        fails: ends("failed"),
+        ...of("ses_child"),
+        ...of("ses_below", "below: "),
+        "is stopped": { can: isAtWork("ses_child"), run: () => engine.ends("ses_child", "interrupted") },
+        "succeeds while its command ends": { can: () => engine.atWork.has("ses_child") && !hasWord("ses_child") && jobOf("ses_child") !== undefined, run: () => engine.ends("ses_child", "succeeded", () => engine.end(jobOf("ses_child")!)) },
+        "reads what came": { can: () => engine.atWork.has("ses_child") && hasWord("ses_child"), run: () => engine.deliver("ses_child") },
+        "sends one below": { can: () => engine.atWork.has("ses_child") && !engine.atWork.has("ses_below"), run: () => engine.sends("ses_below", "ses_child", "general") },
         ...steps,
+        "the old one closes": { can: () => old() !== undefined, run: closeOld },
       },
       holds: async () => {
-        const isBound = engine.bindings.has("ses_child")
-        return isBound === (isAtWork || runs().length > 0) ? undefined : isBound ? "it is bound to a step that is over" : "it lost its step"
+        const wrong = ["ses_child", "ses_below"].flatMap((child) => {
+          const binding = engine.bindings.get(child)
+          if (!canWake(child)) return binding ? [`${child} is bound to a step that is over`] : []
+          return binding?.tier === UNSANDBOXED_AGENT && binding.root === "ses_chat" ? [] : [`${child} lost its step`]
+        })
+        return wrong.length ? wrong.join(", ") : undefined
       },
     }
   })
   expect(wrong).toEqual([])
-  expect(orders).toBeGreaterThan(1_000)
+  expect(orders).toBeGreaterThan(10_000)
 }, 120_000)
-
-test("a command whose chat moved to a Location opened later before session.moved is heard becomes lost until it or its Locations end", async () => {
-  for (const endBy of ["command", "locations"] as const) {
-    const engine = engineProcess()
-    const a = await engine.open("/a")
-    const other = await engine.open("/other")
-    await engine.chat("ses_ask", "/a", "ask")
-    engine.isLookUpBroken = true
-    engine.start("sh_own", "/a", "ses_ask")
-    await engine.settled()
-
-    // The chat moves to /b (opened after sh_own began), and look-up answers there before session.moved is heard.
-    engine.isLookUpBroken = false
-    engine.sessions.get("ses_ask")!.directory = "/b"
-    await engine.open("/b")
-    await engine.chat("ses_auto", "/b", "allow")
-    engine.call("/b", "ses_auto", "call_1")
-    await engine.settled()
-    engine.publish("session.moved", { sessionID: "ses_ask", location: { directory: "/b" } }, { directory: "/b" })
-    await engine.call("/b", "ses_auto", "call_2").done()
-    await engine.settled()
-
-    expect(await engine.passes()).toBe(false)
-
-    if (endBy === "command") {
-      engine.end("sh_own")
-    } else {
-      await engine.close(a)
-      await engine.call("/b", "ses_auto", "call_3").done()
-      await engine.settled()
-      expect(await engine.passes()).toBe(false)
-      await engine.close(other)
-    }
-    await engine.call("/b", "ses_auto", "call_4").done()
-    await engine.settled()
-    expect(await engine.passes()).toBe(true)
-  }
-})

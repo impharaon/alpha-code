@@ -3556,6 +3556,73 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(lastText(later)).toBe(WRITE_APPROVED_RETRY_NOTE)
   }))
 
+  /** What a request to the model says after the result of a background command that was refused in `folder`. */
+  const readsResult = (sessionID: string, shellID: string, folder: string) => Effect.gen(function* () {
+    const { ShellResult } = yield* Effect.promise(() => import("../../../core/src/shell/result"))
+    const { Message } = yield* Effect.promise(() => import("../../../ai/src/schema/messages"))
+    const result = ShellResult.notification({ shellID, command: "refused", state: "completed", text: `touch: ${folder}/b.txt: Operation not permitted\n\nExit code: 1` })
+    const event: any = yield* (yield* PluginHooks.Service).trigger("session", "context", { sessionID, agent: "build", model: { providerID: "test", id: "test" }, system: [], options: {}, tools: {}, messages: [Message.make({ role: "user", content: result.text })] } as never)
+    return (event.messages[0].content as { text: string }[]).slice(1).map((part) => part.text)
+  })
+  const startsInBackground = (sessionID: string, id: string) =>
+    shellCall(sessionID, { command: "sleep 60", background: true }, id).pipe(Effect.map((exit: any) => exit.value.metadata.shellID as string))
+
+  // The extension is loaded again before the result is read, and once more after the user's word on the folder. The text of the result is of a
+  // command that had said all by then: what one prints after its registration went is withheld and names no folder (ADR-050).
+  it.live("a background command keeps its folder and the user's word on it when the extension is loaded again", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const load = setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
+    const { session } = yield* load
+    const shellID = yield* startsInBackground(session.id, "call_again")
+    yield* load
+    const asking = yield* Effect.forkChild(readsResult(session.id, shellID, "/outside-again"))
+    expect(yield* cards(session.id, "call_again")).toEqual(["call_again"])
+    const [card] = yield* requests(session.id)
+    expect(card).toMatchObject({ action: "external_directory", resources: ["/outside-again/*"] })
+    r6.granted.add("/outside-again")
+    yield* (yield* Permission.Service).reply({ requestID: card!.id as never, reply: "once" })
+    expect(yield* E.Fiber.join(asking)).toEqual([WRITE_APPROVED_RETRY_NOTE])
+
+    yield* load
+    expect(yield* readsResult(session.id, shellID, "/outside-again")).toEqual([WRITE_APPROVED_RETRY_NOTE])
+    expect(yield* requests(session.id)).toEqual([])
+  }))
+
+  // `close` is what the engine does with its open cards when it gives a Location up (location-lifecycle.ts). This host has one Location:
+  // the answer of the next one is a stand-in.
+  it.live("the card of a background command that went with its Location is asked again with the next request", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
+    const permission = yield* Permission.Service
+    const shellID = yield* startsInBackground(session.id, "call_closed")
+    const asking = yield* Effect.forkChild(readsResult(session.id, shellID, "/outside-closed"))
+    expect(yield* cards(session.id, "call_closed")).toEqual(["call_closed"])
+    yield* permission.close
+    expect(yield* E.Fiber.join(asking)).toEqual([WRITE_REFUSED_NOTE])
+
+    const next = spyOn(permission, "assert").mockImplementation(() => Effect.sync(() => void r6.granted.add("/outside-closed")))
+    yield* Effect.addFinalizer(() => Effect.sync(() => next.mockRestore()))
+    expect(yield* readsResult(session.id, shellID, "/outside-closed")).toEqual([WRITE_APPROVED_RETRY_NOTE])
+    expect(next.mock.calls.map(([asked]) => asked)).toMatchObject([{ action: "external_directory", resources: ["/outside-closed/*"] }])
+  }))
+
+  // An old and a new opening of one folder: the event of a start names only the folder.
+  it.live("the Location that runs a command says so itself, also beside another opening of its folder", () => Effect.gen(function* () {
+    const { running } = yield* Effect.promise(() => import("./running"))
+    const watching: (() => Promise<void>)[] = []
+    yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all(watching.map((stop) => stop()))))
+    let own: unknown
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, inside: async (ctx) => {
+      own = ctx.location
+      watching.push(running().watch(ctx), running().watch(Object.create(ctx, { location: { value: { ...ctx.location } } })))
+    } })
+    yield* startsInBackground(session.id, "call_own")
+    const command = () => running().commands().find((command) => command.sessionID === session.id)
+    yield* until(() => command() !== undefined)
+    expect(command()).toMatchObject({ callID: "call_own", isKnown: true })
+    expect(command()!.locations.length === 1 && command()!.locations[0] === own).toBe(true)
+  }))
+
   // Scenes `engineRestart` and `cancel` of the permission matrix: a call that was cut off has no `execute.after`, the engine settles it.
   it.live("an install that was cut off says so to the model until it has looked; nothing else that was cut off does", () => Effect.gen(function* () {
     const { INSTALL_CUT_OFF_NOTE } = yield* Effect.promise(() => import("../context-injection"))

@@ -154,10 +154,10 @@ impl ProviderDialog {
         match intent {
             UiIntent::Command(CLOSE_COMMAND) => Some(ProvidersAction::Close),
             UiIntent::Command(TEST_COMMAND) => {
-                (is_ready && self.test != Some(TestView::Running)).then_some(ProvidersAction::TestTyped)
+                (is_ready && self.test != Some(TestView::Running)).then_some(ProvidersAction::TestTyped(self.form.seen))
             }
             UiIntent::Command(SAVE_COMMAND) => {
-                (is_ready && self.form.saving.is_none()).then_some(ProvidersAction::Save)
+                (is_ready && self.form.saving.is_none()).then_some(ProvidersAction::Save(self.form.seen))
             }
             UiIntent::Command(IMAGES_COMMAND) => Some(ProvidersAction::SetImages(self.form.images != Checked::On)),
             UiIntent::Choose { listbox: PROVIDER_KEY, index } => {

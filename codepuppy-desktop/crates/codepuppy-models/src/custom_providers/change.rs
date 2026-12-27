@@ -16,6 +16,272 @@ pub enum EndpointPart {
     Images,
 }
 
+/// A field of an own-service form, each carrying its own monotonic revision once touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndpointField {
+    Id,
+    Part(EndpointPart),
+    ApiKey,
+}
+
+/// Per-field monotonic touch revisions of an own-service form, kept separate from baseline divergence (`dirty`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndpointRevisions {
+    next: u64,
+    id: u64,
+    name: u64,
+    protocol: u64,
+    base_url: u64,
+    models: u64,
+    images: u64,
+    api_key: u64,
+    dirty: u8,
+}
+
+impl EndpointRevisions {
+    pub const fn new() -> Self {
+        Self { next: 0, id: 0, name: 0, protocol: 0, base_url: 0, models: 0, images: 0, api_key: 0, dirty: 0 }
+    }
+
+    const fn bit(field: EndpointField) -> u8 {
+        match field {
+            EndpointField::Id => 1 << 0,
+            EndpointField::Part(EndpointPart::Name) => 1 << 1,
+            EndpointField::Part(EndpointPart::Protocol) => 1 << 2,
+            EndpointField::Part(EndpointPart::BaseUrl) => 1 << 3,
+            EndpointField::Part(EndpointPart::Models) => 1 << 4,
+            EndpointField::Part(EndpointPart::Images) => 1 << 5,
+            EndpointField::ApiKey => 1 << 6,
+        }
+    }
+
+    /// Updates baseline divergence (`dirty`) for `field` without altering its last input revision.
+    pub fn set_dirty(&mut self, field: EndpointField, differs_from_read: bool) {
+        let bit = Self::bit(field);
+        if differs_from_read {
+            self.dirty |= bit;
+        } else {
+            self.dirty &= !bit;
+        }
+    }
+
+    /// Records a user edit in `field` with a strictly advancing revision (`> 0`), even when edited back
+    /// to the old baseline value, and records whether it currently differs from `read`.
+    pub fn record(&mut self, field: EndpointField, differs_from_read: bool) -> u64 {
+        self.next += 1;
+        let rev = self.next;
+        match field {
+            EndpointField::Id => self.id = rev,
+            EndpointField::Part(EndpointPart::Name) => self.name = rev,
+            EndpointField::Part(EndpointPart::Protocol) => self.protocol = rev,
+            EndpointField::Part(EndpointPart::BaseUrl) => self.base_url = rev,
+            EndpointField::Part(EndpointPart::Models) => self.models = rev,
+            EndpointField::Part(EndpointPart::Images) => self.images = rev,
+            EndpointField::ApiKey => self.api_key = rev,
+        }
+        self.set_dirty(field, differs_from_read);
+        rev
+    }
+
+    /// Records that `field` was touched and returns its new monotonic revision (`> 0`).
+    pub fn touch(&mut self, field: EndpointField) -> u64 {
+        self.record(field, true)
+    }
+
+    /// Monotonic counter of the latest touch in this form (`0` while untouched).
+    pub const fn current(&self) -> u64 {
+        self.next
+    }
+
+    /// Revision of `field` (`0` while nobody touched it).
+    pub const fn revision(&self, field: EndpointField) -> u64 {
+        match field {
+            EndpointField::Id => self.id,
+            EndpointField::Part(EndpointPart::Name) => self.name,
+            EndpointField::Part(EndpointPart::Protocol) => self.protocol,
+            EndpointField::Part(EndpointPart::BaseUrl) => self.base_url,
+            EndpointField::Part(EndpointPart::Models) => self.models,
+            EndpointField::Part(EndpointPart::Images) => self.images,
+            EndpointField::ApiKey => self.api_key,
+        }
+    }
+
+    /// Whether `part` currently diverges from the form's read baseline.
+    pub const fn is_dirty(&self, part: EndpointPart) -> bool {
+        (self.dirty & Self::bit(EndpointField::Part(part))) != 0
+    }
+
+    /// Whether `part` has had no user input since `pressed_rev` (the moment a save was pressed).
+    pub const fn untouched_since(&self, part: EndpointPart, pressed_rev: u64) -> bool {
+        self.revision(EndpointField::Part(part)) <= pressed_rev
+    }
+
+    /// Whether an external update may fill `part`: not diverging from `read`, and without user input
+    /// after an in-flight save (`in_flight_save_at`) of this form.
+    pub const fn can_follow_external(&self, part: EndpointPart, in_flight_save_at: Option<u64>) -> bool {
+        !self.is_dirty(part)
+            && match in_flight_save_at {
+                Some(at) => self.untouched_since(part, at),
+                None => true,
+            }
+    }
+
+    /// Whether `part` has not been touched (`revision == 0`), so external updates may fill it.
+    pub const fn is_untouched(&self, part: EndpointPart) -> bool {
+        self.revision(EndpointField::Part(part)) == 0
+    }
+}
+
+impl CustomProviderEntryV1 {
+    /// Advances parts of a form's read baseline to `now` wherever `allow(part)` holds.
+    pub fn follow_allowed(&mut self, now: &Self, allow: impl Fn(EndpointPart) -> bool) {
+        if allow(EndpointPart::Name) {
+            self.display_name.clone_from(&now.display_name);
+        }
+        if allow(EndpointPart::Protocol) {
+            self.protocol = now.protocol;
+        }
+        if allow(EndpointPart::BaseUrl) {
+            self.base_url.clone_from(&now.base_url);
+        }
+        match (allow(EndpointPart::Models), allow(EndpointPart::Images)) {
+            (true, true) => self.models.clone_from(&now.models),
+            (true, false) => {
+                self.models = now
+                    .models
+                    .iter()
+                    .map(|m| CustomModelEntryV1 {
+                        id: m.id.clone(),
+                        image_input: self.model(&m.id).map_or(m.image_input, |old| old.image_input),
+                    })
+                    .collect();
+            }
+            (false, true) => {
+                for m in &mut self.models {
+                    if let Some(updated) = now.model(&m.id) {
+                        m.image_input = updated.image_input;
+                    }
+                }
+            }
+            (false, false) => {}
+        }
+    }
+
+    /// Advances untouched (`revision == 0`) parts of a form's read baseline to `now`.
+    pub fn follow_untouched(&mut self, now: &Self, revisions: &EndpointRevisions) {
+        self.follow_allowed(now, |part| revisions.is_untouched(part));
+    }
+}
+
+/// Domain draft state of an open own-service form: its read baseline, per-field monotonic
+/// input revisions, in-flight save marker `(seq, pressed_rev)`, and external key-change marker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndpointDraft {
+    read: Option<CustomProviderEntryV1>,
+    revisions: EndpointRevisions,
+    saving_at: Option<(u64, u64)>,
+    key_changed_at: Option<u64>,
+}
+
+impl EndpointDraft {
+    pub const fn over(read: Option<CustomProviderEntryV1>) -> Self {
+        Self { read, revisions: EndpointRevisions::new(), saving_at: None, key_changed_at: None }
+    }
+
+    pub const fn read(&self) -> Option<&CustomProviderEntryV1> {
+        self.read.as_ref()
+    }
+
+    pub fn set_read(&mut self, read: Option<CustomProviderEntryV1>) {
+        self.read = read;
+    }
+
+    pub fn reset_edits(&mut self) {
+        (self.revisions, self.saving_at, self.key_changed_at) = (EndpointRevisions::new(), None, None);
+    }
+
+    pub fn set_dirty(&mut self, field: EndpointField, differs_from_read: bool) {
+        self.revisions.set_dirty(field, differs_from_read);
+    }
+
+    /// Synchronizes all 7 dirty flags (`[Id, Name, BaseUrl, Models, ApiKey, Protocol, Images]`) at once.
+    pub fn sync_dirty_flags(&mut self, flags: [bool; 7]) {
+        const FIELDS: [EndpointField; 7] = [
+            EndpointField::Id,
+            EndpointField::Part(EndpointPart::Name),
+            EndpointField::Part(EndpointPart::BaseUrl),
+            EndpointField::Part(EndpointPart::Models),
+            EndpointField::ApiKey,
+            EndpointField::Part(EndpointPart::Protocol),
+            EndpointField::Part(EndpointPart::Images),
+        ];
+        for (field, differs) in FIELDS.into_iter().zip(flags) {
+            self.revisions.set_dirty(field, differs);
+        }
+    }
+
+    pub fn record(&mut self, field: EndpointField, differs_from_read: bool) {
+        self.revisions.record(field, differs_from_read);
+    }
+
+    pub fn note_key_changed(&mut self) {
+        self.key_changed_at = Some(self.revisions.current());
+    }
+
+    /// Whether the user typed a different address before an external key change arrived.
+    pub fn typed_address_before_key_change(&self, stored_address: &str, typed_address: &str) -> bool {
+        stored_address != typed_address
+            && self.key_changed_at.is_some_and(|at| {
+                let rev = self.revisions.revision(EndpointField::Part(EndpointPart::BaseUrl));
+                rev > 0 && rev <= at
+            })
+    }
+
+    pub fn begin_save(&mut self, seq: u64) -> u64 {
+        let pressed_rev = self.revisions.current();
+        self.saving_at = Some((seq, pressed_rev));
+        pressed_rev
+    }
+
+    pub fn end_save(&mut self, seq: u64) {
+        if self.saving_at.is_some_and(|(s, _)| s == seq) {
+            self.saving_at = None;
+        }
+    }
+
+    /// Advances allowed baseline parts to `now` and returns `[Name, Protocol, BaseUrl, Models, Images]` flags.
+    pub fn follow_external(&mut self, now: &CustomProviderEntryV1) -> Option<[bool; 5]> {
+        let mut read = self.read.clone()?;
+        let in_flight = self.saving_at.map(|(_, at)| at);
+        let revs = self.revisions;
+        let allow = |part| revs.can_follow_external(part, in_flight);
+        read.follow_allowed(now, allow);
+        self.read = Some(read);
+        Some([
+            allow(EndpointPart::Name),
+            allow(EndpointPart::Protocol),
+            allow(EndpointPart::BaseUrl),
+            allow(EndpointPart::Models),
+            allow(EndpointPart::Images),
+        ])
+    }
+
+    /// Updates `read` after our own save committed and returns `[Name, Protocol, BaseUrl, Models, Images]`
+    /// flags for parts untouched since `pressed_rev`.
+    pub fn commit_own_save(&mut self, now: &CustomProviderEntryV1, pressed_rev: u64) -> [bool; 5] {
+        self.read = Some(now.clone());
+        let revs = self.revisions;
+        let allow = |part| revs.untouched_since(part, pressed_rev);
+        [
+            allow(EndpointPart::Name),
+            allow(EndpointPart::Protocol),
+            allow(EndpointPart::BaseUrl),
+            allow(EndpointPart::Models),
+            allow(EndpointPart::Images),
+        ]
+    }
+}
+
 /// An endpoint that was changed in the same parts since the user read it, or is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointClash {

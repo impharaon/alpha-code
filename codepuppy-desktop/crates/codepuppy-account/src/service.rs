@@ -20,7 +20,7 @@ use std::time::Duration;
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, UtcTimestamp};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::StorageFailure;
 
@@ -836,6 +836,28 @@ impl AccountService {
                 keys.keep_services(&kept);
                 Ok(())
             }),
+            Command::StageServiceKey { op, service, fingerprint, api_key, move_from } => {
+                self.change_byok(false, |keys| {
+                    match api_key {
+                        Some(api_key) => keys.stage_service(op, service, fingerprint, api_key)?,
+                        None => {
+                            if let Some(from) = move_from.as_ref() {
+                                keys.stage_moved_service(op, from, service, fingerprint);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            Command::CommitStagedServiceKey { op, replaced } => self.commit_staged_byok(op, replaced.as_ref()),
+            Command::AbortStagedServiceKey { op } => self.change_byok(false, |keys| {
+                keys.abort_staged_service(op);
+                Ok(())
+            }),
+            Command::ReconcileServiceKeys(active) => self.change_byok(false, |keys| {
+                keys.reconcile_services(&active);
+                Ok(())
+            }),
             Command::RecordAccountStatus { expected_epoch, status } => {
                 let mut state = self.state();
                 if state.epoch != expected_epoch {
@@ -850,26 +872,84 @@ impl AccountService {
         }
     }
 
+    /// Whether stored provider and service keys are known in memory.
+    pub fn are_keys_known(&self) -> bool {
+        self.state().byok_known
+    }
+
+    /// Ensures stored provider and service keys have been read into memory.
+    /// Fails with [`DomainError::CredentialStore`] while the key store is locked or unreadable,
+    /// so callers never treat an unread key store as having no key.
+    pub fn ensure_keys_known(&self) -> Result<(), DomainError> {
+        if self.state().byok_known {
+            return Ok(());
+        }
+        let stored = self
+            .stored_keys
+            .get()
+            .map(|read| read(self.ports.as_ref()))
+            .transpose()
+            .map_err(|failure| DomainError::CredentialStore(MutationFailure::definite(failure)))?;
+        let mut state = self.state();
+        if !state.byok_known
+            && let Some(table) = stored
+        {
+            state.take_stored_keys(table);
+            state.byok_known = true;
+        }
+        Ok(())
+    }
+
+    /// Whether stored service keys have pending staged entries or orphan addresses outside `active`.
+    pub fn needs_service_reconcile(&self, active: &BTreeMap<ServiceAt, Sha256Digest>) -> bool {
+        let state = self.state();
+        state.byok_known && (state.byok.has_staged() || state.byok.services().any(|(at, _)| !active.contains_key(at)))
+    }
+
     fn edit_byok(
         &self,
         edit: impl FnOnce(&mut ByokKeyTable) -> Result<(), crate::CredentialError>,
     ) -> Result<Applied, DomainError> {
-        let known = self.state().byok_known;
-        // Read without the lock, which every frame takes. Of several edits that read, the first to get the
-        // lock again brings the stored keys; the others find them there, edited.
-        let stored = self.stored_keys.get().filter(|_| !known).map(|read| read(self.ports.as_ref()));
-        // The table is written as a whole: without the stored ones it would cost every other key.
-        let unread = |failure| DomainError::CredentialStore(MutationFailure::definite(failure));
-        let stored = stored.transpose().map_err(unread)?;
+        self.change_byok(true, edit)
+    }
+
+    fn change_byok(
+        &self,
+        always_store: bool,
+        edit: impl FnOnce(&mut ByokKeyTable) -> Result<(), crate::CredentialError>,
+    ) -> Result<Applied, DomainError> {
+        self.ensure_keys_known()?;
         let mut state = self.state();
-        state.take_stored_keys(stored.unwrap_or_default());
         let mut next = state.byok.clone();
         edit(&mut next)?;
+        if !always_store && next == state.byok {
+            return Ok(self.applied(&state, Ok(())));
+        }
         self.ports.store(CredentialRecord::ByokKeys(&next)).map_err(DomainError::CredentialStore)?;
+        let active_changed = !state.byok.active_eq(&next);
         state.byok = next;
         state.byok_known = true;
-        state.revision = state.revision.next();
+        if active_changed || always_store {
+            state.revision = state.revision.next();
+        }
         Ok(self.applied(&state, Ok(())))
+    }
+
+    fn commit_staged_byok(&self, op: u64, replaced: Option<&ServiceAt>) -> Result<Applied, DomainError> {
+        self.ensure_keys_known()?;
+        let mut state = self.state();
+        let mut next = state.byok.clone();
+        if !next.commit_staged_service(op, replaced) {
+            return Ok(self.applied(&state, Ok(())));
+        }
+        let persisted = self.ports.store(CredentialRecord::ByokKeys(&next));
+        let active_changed = !state.byok.active_eq(&next);
+        state.byok = next;
+        state.byok_known = true;
+        if active_changed {
+            state.revision = state.revision.next();
+        }
+        Ok(self.applied(&state, persisted))
     }
 
     /// Which providers have a key now, for whoever shows or judges that without the keys.

@@ -21,12 +21,12 @@ pub mod sealing;
 pub mod service;
 
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::{MutationFailure, Redacted};
+use codepuppy_contracts::primitives::{MutationFailure, Redacted, Sha256Digest};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 pub use claims::{
@@ -36,7 +36,7 @@ pub use claims::{
 pub use credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
     CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
-    PkceChallengeState, PlatformPurposeScope, ServiceAt, TokenPurpose,
+    PkceChallengeState, PlatformPurposeScope, ServiceAt, StagedServiceKey, TokenPurpose,
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
@@ -126,6 +126,25 @@ pub enum Command {
     },
     /// Forgets the keys of all services but these.
     KeepServiceKeys(BTreeSet<ServiceAt>),
+    /// Stages a new or moved service key on disk under `op` without exposing it before the endpoint document commits.
+    StageServiceKey {
+        op: u64,
+        service: ServiceAt,
+        fingerprint: Sha256Digest,
+        api_key: Option<Redacted<String>>,
+        move_from: Option<ServiceAt>,
+    },
+    /// Promotes operation `op`'s staged service key into active `services`, dropping any superseded `replaced` address.
+    CommitStagedServiceKey {
+        op: u64,
+        replaced: Option<ServiceAt>,
+    },
+    /// Aborts operation `op`'s staged service key without touching active `services`.
+    AbortStagedServiceKey {
+        op: u64,
+    },
+    /// Reconciles staged and active service keys against committed `(ServiceAt -> fingerprint)` entries on disk.
+    ReconcileServiceKeys(BTreeMap<ServiceAt, Sha256Digest>),
     /// Account status fetched under `expected_epoch`; a stale epoch is dropped.
     RecordAccountStatus {
         expected_epoch: AccountEpoch,

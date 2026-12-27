@@ -139,6 +139,13 @@ impl FormProblem {
     }
 }
 
+/// Revision of the address and key shown when the form was drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FormSeen {
+    pub address: u64,
+    pub key: u64,
+}
+
 /// What a window typed into the open form and has not saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomProviderForm {
@@ -160,6 +167,8 @@ pub struct CustomProviderForm {
     pub api_key: Redacted<String>,
     /// The endpoint got another key since the form was opened. That one was not given for an address typed here.
     pub is_behind: bool,
+    /// The revision of address and key shown when this form was drawn.
+    pub seen: FormSeen,
     /// The save that has exactly this text on its way; none once the text changed since.
     pub saving: Option<u64>,
     pub problem: Option<FormProblem>,
@@ -223,6 +232,143 @@ impl CustomProviderForm {
         self.built_in = provider;
         self.api_key = Redacted::default();
         self.changed();
+    }
+
+    /// Whether `field` differs from `baseline` (or is non-empty when `baseline` is absent or `ApiKey`).
+    pub fn differs_from(&self, baseline: Option<&Self>, field: CustomProviderField) -> bool {
+        match (baseline, field) {
+            (_, CustomProviderField::ApiKey) => !self.api_key.expose_secret().is_empty(),
+            (Some(was), _) => self.text(field) != was.text(field),
+            (None, _) => !self.text(field).is_empty(),
+        }
+    }
+
+    /// Dirty flags `[Id, Name, BaseUrl, Models, ApiKey, Protocol, Images]` relative to `baseline`.
+    pub fn dirty_flags(&self, baseline: Option<&Self>) -> [bool; 7] {
+        [
+            self.differs_from(baseline, CustomProviderField::Id),
+            self.differs_from(baseline, CustomProviderField::Name),
+            self.differs_from(baseline, CustomProviderField::BaseUrl),
+            self.differs_from(baseline, CustomProviderField::Model),
+            self.differs_from(baseline, CustomProviderField::ApiKey),
+            baseline.is_none_or(|w| w.protocol != self.protocol),
+            baseline.is_none_or(|w| w.images != self.images),
+        ]
+    }
+
+    /// Merges allowed `[Name, Protocol, BaseUrl, Models, Images]` parts from `is`, bumping `seen.address` on URL change.
+    pub fn apply_parts_from(
+        &mut self,
+        is: Self,
+        [name, protocol, base_url, models, images]: [bool; 5],
+    ) -> (bool, bool) {
+        let mut next = self.clone();
+        if name {
+            next.name = is.name;
+        }
+        if protocol {
+            next.protocol = is.protocol;
+        }
+        if base_url {
+            next.base_url = is.base_url;
+        }
+        if models {
+            next.model = is.model;
+        }
+        if images {
+            next.images = is.images;
+        }
+        if *self == next {
+            return (false, false);
+        }
+        let probe_stale = (&self.base_url, self.protocol, &self.model) != (&next.base_url, next.protocol, &next.model);
+        if self.base_url != next.base_url {
+            next.seen.address += 1;
+        }
+        *self = next;
+        (true, probe_stale)
+    }
+
+    /// Updates form fields after a concurrent clash while preserving typed key, `is_behind` and advancing `seen.address`.
+    pub fn apply_clash(&mut self, clashed: Self) {
+        let mut seen = self.seen;
+        if clashed.base_url != self.base_url {
+            seen.address += 1;
+        }
+        let (api_key, is_behind) = (std::mem::take(&mut self.api_key), self.is_behind);
+        *self = Self { api_key, is_behind, seen, ..clashed };
+    }
+
+    /// Takes what the user typed and returns `Some(differs_from_baseline)` when `field` is editable.
+    pub fn accept_text_edit(
+        &mut self,
+        field: CustomProviderField,
+        text: String,
+        baseline: Option<&Self>,
+    ) -> Option<bool> {
+        if (self.built_in.is_some() && field != CustomProviderField::ApiKey)
+            || (field == CustomProviderField::Id && self.editing.is_some())
+        {
+            return None;
+        }
+        self.set_text(field, text);
+        Some(self.differs_from(baseline, field))
+    }
+
+    /// Marks that an external key change arrived for the service edited by this form.
+    pub const fn note_key_behind(&mut self) {
+        self.is_behind = true;
+        self.seen.key += 1;
+    }
+
+    /// Invalidates drawn key revision for a built-in provider and returns `true` when dialog test state is stale.
+    pub fn forget_provider_test(&mut self, provider: &ProviderId) -> bool {
+        if self.built_in.as_ref() == Some(provider) {
+            self.seen.key += 1;
+            true
+        } else {
+            self.editing.as_ref() == Some(provider) && self.api_key.expose_secret().trim().is_empty()
+        }
+    }
+
+    /// Settles a failed custom-form save (`seq`), applying any clash and returning `true` when an auto-generated id collided.
+    pub fn fail_custom_save(
+        &mut self,
+        seq: u64,
+        problem: FormProblem,
+        clashed: Option<Self>,
+        is_duplicate_id: bool,
+        has_read: bool,
+        provider: &ProviderId,
+    ) -> bool {
+        let mut retry_auto_id = false;
+        if self.is_saving(None, seq) {
+            if let Some(clashed) = clashed {
+                self.apply_clash(clashed);
+            }
+            retry_auto_id = self.id.trim().is_empty() && is_duplicate_id;
+            self.saving = None;
+            self.problem = self.problem.take().or(Some(problem));
+        }
+        if !has_read && self.editing.as_ref() == Some(provider) {
+            self.editing = None;
+        }
+        retry_auto_id
+    }
+
+    /// Settles an in-flight built-in key save on `open`, closing on success or recording `problem` on failure.
+    pub fn finish_key_save(
+        open: Option<Self>,
+        provider: &ProviderId,
+        save: Option<u64>,
+        problem: Option<FormProblem>,
+    ) -> Option<Self> {
+        match open {
+            Some(f) if save.is_some_and(|seq| f.is_saving(Some(provider), seq)) => {
+                problem.map(|p| Self { saving: None, problem: Some(p), ..f })
+            }
+            other => other,
+        }
     }
 
     /// What has to be filled in before anything can be done with the form.

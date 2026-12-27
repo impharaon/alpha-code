@@ -39,12 +39,16 @@ pub use catalog_wire::{
 };
 pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
-    CustomProviderProtocol, CustomProvidersV1, EndpointClash, EndpointPart, EngineProjectionTrigger, classify_base_url,
-    is_reserved_provider_id,
+    CustomProviderProtocol, CustomProvidersV1, EndpointClash, EndpointDraft, EndpointField, EndpointPart,
+    EndpointRevisions, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
 };
 pub use payer::{Payer, suggestion_counts};
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
-pub use refresh::{ListFailure, ListRefresh};
+pub use refresh::{
+    CustomListState, CustomSaveOutcome, EndpointsReadTicket, Event, FetchFailure, ListFailure, ListRefresh, Outcome,
+    PendingServiceSave, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, ServiceKeySettlement,
+    StoredCatalogTicket, StoredModelsTicket,
+};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
     check_selected_model, is_byok_engine_id, keyed_byok_providers, missing_byok_key, model_choices, model_source,
@@ -148,6 +152,26 @@ pub struct ChatChoice {
     /// The saved model of new chats as it was when this was asked. Without one the published one counts
     /// ([`Command::PreferenceChanged`]).
     pub saved: Option<SavedDefault>,
+}
+
+impl ChatChoice {
+    /// Builds [`ChatChoice`] from a chat's explicit pick, session binding and saved default.
+    pub fn for_chat(
+        pick: Option<(&ModelKey, Option<&ReasoningVariantId>)>,
+        bound: Option<(&EngineModelRef, Option<&ReasoningVariantId>)>,
+        has_session: bool,
+        saved: SavedDefault,
+    ) -> Self {
+        Self {
+            explicit: pick.map(|(m, _)| m.clone()),
+            variant: pick.map_or_else(|| bound.and_then(|(_, v)| v.cloned()), |(_, v)| v.cloned()),
+            session: match bound {
+                Some((m, _)) => Some(SessionBinding::Model(m.clone())),
+                None => has_session.then_some(SessionBinding::Unknown),
+            },
+            saved: Some(saved),
+        }
+    }
 }
 
 /// The user's new-chat default model in one revision of the settings; `None` while none is set.

@@ -13,7 +13,7 @@ pub mod form;
 pub mod picker;
 pub mod providers;
 
-pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem, StoredPart};
+pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem, FormSeen, StoredPart};
 pub use picker::{
     ADD_CUSTOM_PROVIDER_COMMAND, ByokProviderRow, CustomProviderRow, PickerAction, PickerProps, PickerRow,
     RecoveryLink, SEARCH_KEY, SearchEdit, edit_search, matches_query,
@@ -118,6 +118,16 @@ pub enum FeatureAction {
     Picker(PickerAction),
     /// What a control of the page 「模型与服务商」 asks for.
     Providers(providers::ProvidersAction),
+}
+
+/// Whether `action` is a picker form save pressed against a drawn `FormSeen` that no longer matches `current`.
+pub fn is_stale_picker_save(
+    drawn: &ViewProps,
+    current: Option<&CustomProviderForm>,
+    action: Option<&FeatureAction>,
+) -> bool {
+    matches!(action, Some(FeatureAction::Picker(PickerAction::SaveCustomProvider | PickerAction::SaveByokKey)))
+        && drawn.picker.as_ref().and_then(|p| p.form.as_ref()).map(|f| f.seen) != current.map(|f| f.seen)
 }
 
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {

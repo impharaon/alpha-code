@@ -21,7 +21,7 @@ use crate::catalog_wire::{BYOK_ADAPTERS, ProviderProtocol};
 
 mod change;
 
-pub use change::{EndpointClash, EndpointPart};
+pub use change::{EndpointClash, EndpointDraft, EndpointField, EndpointPart, EndpointRevisions};
 
 /// The request protocol a custom endpoint speaks.
 pub type CustomProviderProtocol = ProviderProtocol;
@@ -90,6 +90,26 @@ impl CustomProviderEntryV1 {
         self.models
             .iter()
             .map(|model| EngineModelRef { provider_id: self.provider_id.clone(), model_id: model.id.clone() })
+    }
+
+    /// Canonical digest of this endpoint's connection and model contract (`id`, `protocol`, `base_url`, `models`),
+    /// binding a staged service credential to the exact persisted endpoint configuration.
+    pub fn pair_digest(&self) -> Sha256Digest {
+        let mut hasher = Sha256Hasher::new();
+        let mut field = |bytes: &[u8]| {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        field(DIGEST_DOMAIN);
+        field(self.provider_id.as_str().as_bytes());
+        field(self.protocol.as_str().as_bytes());
+        field(self.base_url.as_bytes());
+        field(&(self.models.len() as u64).to_le_bytes());
+        for model in &self.models {
+            field(model.id.as_str().as_bytes());
+            field(&[u8::from(model.image_input)]);
+        }
+        hasher.finalize()
     }
 }
 

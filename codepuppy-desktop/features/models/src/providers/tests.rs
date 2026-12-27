@@ -335,7 +335,10 @@ fn the_dialog_asks_for_what_a_provider_needs_and_goes_on_only_with_all_of_it() {
     assert_eq!((save(&known), test(&known)), (None, None));
     assert_eq!(known.missing(), Some(Message::ProvidersFillKey));
     let keyed = CustomProviderForm { api_key: Redacted::new(KEY.to_owned()), ..known };
-    assert_eq!((save(&keyed), test(&keyed)), (Some(ProvidersAction::Save), Some(ProvidersAction::TestTyped)));
+    assert_eq!(
+        (save(&keyed), test(&keyed)),
+        (Some(ProvidersAction::Save(keyed.seen)), Some(ProvidersAction::TestTyped(keyed.seen)))
+    );
     assert!(!says(&with_dialog(keyed, None)).contains(KEY), "a key is only ever dots");
 
     let choice = |index| {

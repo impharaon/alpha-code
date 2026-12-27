@@ -661,6 +661,29 @@ fn an_answer_that_comes_too_late_changes_nothing() {
     until(&mut rt, "the answer", |rt| host_of(rt).pending_background_jobs() == 0);
     refresh(&mut rt);
     assert!(says_now(&rt, "••••••••0002") && !says_now(&rt, "HTTP 401"), "the old key was refused, not this one");
+
+    // Two consecutive key changes on an open own-service dialog void the in-flight test of the first replacement key.
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    let mut other = window(&host);
+    edits_gateway(&mut other);
+    edits_gateway(&mut rt);
+    fill(&mut rt, TYPED_KEY, NEW_KEY);
+    saves(&mut rt);
+    refresh(&mut other);
+    let held = Arc::new(StepGate::default());
+    world.platform.state().service_answers = Some(held.clone());
+    press_only(&mut other, TEST_TYPED);
+    until(&mut other, "the dialog question", |_| world.platform.state().service_asked.len() == 3);
+    more(&mut rt, "company-llm", 0);
+    types(&mut rt, TYPED_KEY, "sk-third-0003");
+    press_only(&mut rt, SAVE);
+    until(&mut rt, "the second key save", |rt| element(rt, DIALOG).is_none());
+    held.release(1);
+    world.platform.state().service_answers = None;
+    until(&mut other, "the late dialog answer", |rt| host_of(rt).pending_background_jobs() == 0);
+    refresh(&mut other);
+    assert!(!says_now(&other, "HTTP 401") && !says_now(&other, "Connected"), "superseded key test is void");
     world.nothing_left_this_computer();
 }
 

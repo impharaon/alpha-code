@@ -11,7 +11,7 @@ use codepuppy_engine::{ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::is_persistent;
 use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
 use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
@@ -1228,6 +1228,7 @@ pub(super) mod tests {
     use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::storage::RawReadOutcome;
+    use codepuppy_permissions::fingerprint::ApprovalAction;
     use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, PolicyPartition, SavedAt};
     use codepuppy_storage::PolicyDocument;
     use codepuppy_ui::host::{Mods, Runtime};

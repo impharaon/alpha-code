@@ -1109,9 +1109,9 @@ impl HostCore {
     }
 }
 
-/// Whether the engine of `generation` waits for what it asked: it runs, and was not told to stop.
+/// Whether the engine of `generation` waits for what it asked. One that was told to stop is none that runs any more.
 pub(super) fn takes_answers(engine: &LazyEngine, generation: EngineGeneration) -> bool {
-    engine.running_generation() == Some(generation) && engine.is_running(EnginePurpose::Interactive)
+    engine.running_generation() == Some(generation)
 }
 
 /// The facts of an approval card and its title: the tool as the request itself names it or else as its

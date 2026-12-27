@@ -24,7 +24,7 @@ impl HostCore {
         let lost = move |own: &mut Own<'_, AccountScope>, _: Standing, _: &mut Effects| {
             own.renewing_epoch.take_if(|active| *active == epoch);
         };
-        let renewal = Job::on(LaneName::Renewal, renew).within(&[]).lost_untold().by_itself();
+        let renewal = Job::on(LaneName::Renewal, renew).within(&[]).lost_untold().draws_what_it_says().by_itself();
         if self.submit(renewal.if_lost(lost)).is_ok() {
             self.account.renewing_epoch = Some(epoch);
         }

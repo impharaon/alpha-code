@@ -1406,7 +1406,7 @@ impl HostCore {
                 }
                 nothing::<ExtensionsScope>()
             };
-            if self.submit(Job::on(LaneName::Engine, tell)).is_err() {
+            if self.submit(Job::on(LaneName::Engine, tell).draws_what_it_says()).is_err() {
                 // The next look finds them again.
                 return;
             }
@@ -1430,7 +1430,8 @@ impl HostCore {
                 let end = host.lock().unwrap_or_else(PoisonError::into_inner).end_unreached();
                 end();
                 nothing::<ExtensionsScope>()
-            });
+            })
+            .draws_what_it_says();
             // A full lane is asked again with the next turn.
             self.extensions.leaves_open = self.submit(end).is_err();
         }
@@ -1447,7 +1448,8 @@ impl HostCore {
         let run = Job::on(LaneName::Engine, move || {
             ExtensionsHost::run_in(&host, &folders);
             nothing::<ExtensionsScope>()
-        });
+        })
+        .draws_what_it_says();
         // A full lane is asked again with the next turn.
         if self.submit(run).is_ok() {
             self.connectors_changed();
@@ -1493,7 +1495,8 @@ impl HostCore {
             let tell = Job::on(LaneName::Engine, move || {
                 ExtensionsHost::tell_turned(&host, &told);
                 nothing::<ExtensionsScope>()
-            });
+            })
+            .draws_what_it_says();
             self.submit(tell.if_lost(move |_, _, effects| effects.look_again(ExtensionsEffect::TellAgain(turned))))
                 .is_ok()
         };
@@ -1528,7 +1531,7 @@ impl HostCore {
             }
             nothing::<ExtensionsScope>()
         };
-        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
+        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place().draws_what_it_says()).ok();
     }
 
     /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after

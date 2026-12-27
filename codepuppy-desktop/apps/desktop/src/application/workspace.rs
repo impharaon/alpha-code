@@ -713,7 +713,7 @@ impl HostCore {
                 None
             })
         };
-        if self.submit(Job::on(LaneName::Engine, tell).within(&[Scope::Engine])).is_err() {
+        if self.submit(Job::on(LaneName::Engine, tell).within(&[Scope::Engine]).draws_what_it_says()).is_err() {
             self.workspace.service.views_unknown();
         }
     }
@@ -807,7 +807,7 @@ impl HostCore {
             projects.store(&stored);
             nothing()
         };
-        if self.submit(Job::on(LaneName::Folder, write).by_itself()).is_err() {
+        if self.submit(Job::on(LaneName::Folder, write).draws_what_it_says().by_itself()).is_err() {
             self.workspace.projects.keep_unstored(changes);
         }
     }
@@ -1434,7 +1434,7 @@ impl HostCore {
             engine.folder_entered(&folder);
             nothing()
         };
-        self.submit(Job::on(LaneName::Engine, open).within(&[]).lost_untold()).ok();
+        self.submit(Job::on(LaneName::Engine, open).within(&[]).lost_untold().draws_what_it_says()).ok();
     }
 
     /// The user goes to a chat of the folder `window` is in, which makes it a project of theirs whoever took the
@@ -1449,7 +1449,7 @@ impl HostCore {
                 None
             })
         };
-        self.submit(lookup_job(open)).ok();
+        self.submit(lookup_job(open).draws_what_it_says()).ok();
     }
 
     /// Closes a file of another workspace than `workspace` in `window`: it has no tab in this one.
@@ -5638,5 +5638,215 @@ mod tests {
         open("no_ending");
         assert_eq!(page_state(&host, window), PreviewPaneState::Unsupported);
         assert_eq!(props(&host, window).edit, feature_workspace::FileEdit::No);
+    }
+
+    #[test]
+    fn refusing_viewed_folder_reports_never_makes_a_clean_window_stale() {
+        use std::sync::atomic::AtomicU64;
+
+        use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
+        use codepuppy_contracts::entities::{
+            AccountEpoch, ApprovalRequestId, EngineGeneration, MessageId, SessionId, StagedPromptRef,
+        };
+        use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, UtcTimestamp};
+        use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+        use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+        use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
+        use codepuppy_session::{ControlFailure, EngineControl, HistorySnapshot, ReconcileOutcome};
+
+        use crate::composition::engine::{
+            Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts,
+            EngineSite, EngineStart,
+        };
+        use crate::runtime::resource_registry::DataRootKey;
+        use crate::runtime::{StartFailure, StopReport};
+
+        struct StepClock(AtomicU64);
+
+        impl StepClock {
+            fn new(millis: u64) -> Self {
+                Self(AtomicU64::new(millis))
+            }
+
+            fn advance_ms(&self, delta: u64) {
+                self.0.fetch_add(delta, Ordering::SeqCst);
+            }
+        }
+
+        impl ClockPort for StepClock {
+            fn now_utc(&self) -> UtcTimestamp {
+                UtcTimestamp::from_epoch_millis(self.0.load(Ordering::SeqCst) as i64)
+            }
+
+            fn monotonic(&self) -> MonotonicInstant {
+                MonotonicInstant::from_nanos(self.0.load(Ordering::SeqCst).saturating_mul(1_000_000))
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct RefusingEngine {
+            viewed_calls: Arc<Mutex<Vec<CanonicalDirectory>>>,
+        }
+
+        impl codepuppy_session::PromptTransportPort for RefusingEngine {
+            fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
+                PromptAdmission::Admitted
+            }
+        }
+
+        impl codepuppy_session::PromptReconcilePort for RefusingEngine {
+            fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+                ReconcileOutcome::StillUnknown
+            }
+        }
+
+        impl EngineControlPort for RefusingEngine {
+            fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+                Ok(())
+            }
+        }
+
+        impl ApprovalReplyPort for RefusingEngine {
+            fn reply_once(
+                &self,
+                _: &ApprovalRequestId,
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+                Ok(())
+            }
+
+            fn reply_reject(
+                &self,
+                _: &ApprovalRequestId,
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+                Ok(())
+            }
+        }
+
+        impl RegistrationSource for RefusingEngine {
+            fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+                Err(CatalogError::Unavailable)
+            }
+        }
+
+        impl codepuppy_automation::AutomationEnginePort for RefusingEngine {
+            fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+                Ok(())
+            }
+
+            fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+                Ok(())
+            }
+
+            fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+                Ok(())
+            }
+
+            fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
+                StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
+            }
+        }
+
+        impl EngineLivePort for RefusingEngine {
+            fn next_notification(&self) -> Option<EngineLiveNotification> {
+                None
+            }
+
+            fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+                Err(EngineReadError::SessionNotFound)
+            }
+
+            fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+                Ok(Vec::new())
+            }
+
+            fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
+                self.viewed_calls.lock().unwrap().push(directory.clone());
+                false
+            }
+        }
+
+        impl EngineActivatorPort for RefusingEngine {
+            fn engine_owner(&self) -> ServerOwner {
+                ServerOwner::Managed
+            }
+
+            fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+                let port = Arc::new(self.clone());
+                Ok(EngineRuntimePorts {
+                    instance: EngineInstanceId(1),
+                    generation: start.generation,
+                    prompts: port.clone(),
+                    control: port.clone(),
+                    approvals: port.clone(),
+                    registration: port.clone(),
+                    automation: port.clone(),
+                    live: port,
+                })
+            }
+
+            fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+                StopReport::Released
+            }
+
+            fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+            fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+                false
+            }
+        }
+
+        let data = Arc::new(Folder::new("viewed-retry-data", &[]));
+        let folder = Folder::new("viewed-retry", &[("a.txt", "a\n")]);
+        let clock = Arc::new(StepClock::new(1_020_000));
+        let engine = RefusingEngine::default();
+        let mut lazy_out = None;
+        let host = host_over(&data, Some(&folder), |environment| {
+            environment.clock = clock.clone();
+            let site = EngineSite {
+                channel: BuildChannel::Dev,
+                data_root: DataRootKey::of_path(&data.0.join("root")),
+                account_epoch: AccountEpoch::new(1),
+                generation: EngineGeneration::new(1),
+            };
+            let lazy = Arc::new(LazyEngine::new(
+                Arc::new(engine.clone()),
+                site,
+                clock.clone(),
+                Arc::clone(&environment.ids),
+                Arc::clone(&environment.diagnostics),
+            ));
+            environment.engine_generation = EngineGeneration::new(1);
+            environment.engine = Some(lazy.clone());
+            lazy_out = Some(lazy);
+        });
+        let lazy = lazy_out.expect("engine wired");
+        let window = host.open_window(Surface::Workspace).window();
+        let clean = host.open_window(Surface::Settings).window();
+        let _held = lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test")).unwrap();
+        settle(&host);
+        let draw_both = |host: &DesktopHost| {
+            host.present(window, Env::new(false, 2.0), 1280.0);
+            host.present(clean, Env::new(false, 2.0), 1280.0);
+        };
+        draw_both(&host);
+        settle(&host);
+        draw_both(&host);
+        let calls_before = engine.viewed_calls.lock().unwrap().len();
+        assert!(calls_before >= 1, "initial folder_viewed report must have reached the refusing engine");
+        assert!(!host.is_stale(window) && !host.is_stale(clean), "both windows start clean");
+
+        clock.advance_ms(codepuppy_workspace::VIEW_RETRY_MS);
+        host.poll_background();
+        host.flush_background();
+
+        assert_eq!(
+            engine.viewed_calls.lock().unwrap().len(),
+            calls_before + 1,
+            "one retry of folder_viewed must have been sent after VIEW_RETRY_MS"
+        );
+        assert!(!host.is_stale(clean), "refused report_viewed_folders retry must not mark a clean window stale");
+        assert!(!host.is_stale(window), "refused report_viewed_folders retry must not mark the workspace window stale");
     }
 }

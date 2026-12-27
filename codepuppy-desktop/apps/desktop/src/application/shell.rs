@@ -315,6 +315,7 @@ impl HostCore {
         let write = Job::on(LaneName::Host, write)
             .within(&[])
             .lost_untold()
+            .draws_what_it_says()
             .if_lost(|own, _, _| own.is_writing = false)
             .by_itself();
         if self.submit(write).is_ok() {

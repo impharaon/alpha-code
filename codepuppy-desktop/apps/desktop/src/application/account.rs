@@ -583,7 +583,8 @@ impl HostCore {
                 None
             })
         };
-        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe.note_failed(begun));
+        let wipe =
+            Job::on(LaneName::Account, wipe).draws_what_it_says().if_lost(move |own, _, _| own.wipe.note_failed(begun));
         if self.submit(wipe).is_err() {
             self.account.wipe.requeue();
         }

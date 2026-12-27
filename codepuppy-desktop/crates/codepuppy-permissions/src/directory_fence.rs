@@ -177,9 +177,7 @@ pub trait DirectoryApprovalPorts: Send + Sync {
 
     /// Takes back only the folder-rule additions in `added` from an earlier unsettled write before
     /// settling a narrower choice or rejection.
-    fn rollback_folder_rules(&self, _added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
-        Ok(())
-    }
+    fn rollback_folder_rules(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>>;
 
     /// [`Self::grant_fence_directories`] for one directory.
     fn grant_fence_directory(

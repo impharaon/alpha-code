@@ -1483,6 +1483,14 @@ impl LiveFence {
     }
 }
 
+/// Whether the fence `in_force` has every one of `wanted` open.
+fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) -> bool {
+    let is_open = |fence: &WriteFence| {
+        wanted.iter().all(|directory| fence.writable.iter().any(|root| directory_covers(root, directory)))
+    };
+    lock(in_force).as_ref().is_some_and(is_open)
+}
+
 /// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
 /// providers it takes those it was built with, which are the ones this application comes with.
 #[derive(Serialize)]
@@ -3006,6 +3014,12 @@ pub(crate) mod tests {
             ) -> Result<(), MutationFailure<StorageFailure>> {
                 Ok(())
             }
+            fn rollback_persisted_policy(
+                &self,
+                _: &codepuppy_permissions::PolicyWriteDelta,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
         }
 
         struct LiveFencePorts<'a> {
@@ -3069,6 +3083,12 @@ pub(crate) mod tests {
                 codepuppy_permissions::partitions::PersistRulesFailure,
             > {
                 Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
+            }
+            fn rollback_folder_rules(
+                &self,
+                _: &codepuppy_permissions::partitions::AddedCapabilityRules,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
             }
         }
 
@@ -3202,6 +3222,12 @@ pub(crate) mod tests {
             ) -> Result<(), MutationFailure<StorageFailure>> {
                 Ok(())
             }
+            fn rollback_persisted_policy(
+                &self,
+                _: &codepuppy_permissions::PolicyWriteDelta,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
+            }
         }
 
         struct TimeoutClosePorts<'a> {
@@ -3269,6 +3295,12 @@ pub(crate) mod tests {
                 codepuppy_permissions::partitions::PersistRulesFailure,
             > {
                 Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
+            }
+            fn rollback_folder_rules(
+                &self,
+                _: &codepuppy_permissions::partitions::AddedCapabilityRules,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
             }
         }
 

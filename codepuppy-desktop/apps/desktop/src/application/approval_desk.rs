@@ -44,7 +44,7 @@ use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::{WriteProbeVerdict, WriteScopeVerdict};
 use codepuppy_permissions::network_activity::RunningWork;
-use codepuppy_permissions::partitions::{AddedCapabilityRules, PersistRulesFailure, partitions_of};
+use codepuppy_permissions::partitions::{PersistRulesFailure, partitions_of};
 use codepuppy_permissions::rules::SavedAt;
 use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_permissions::{
@@ -374,7 +374,7 @@ impl ApprovalDesk {
         let fingerprint = canonical_permission_fingerprint(&facts);
         let kind = if facts.target_identity.is_some() { RequestKind::DirectoryWrite } else { RequestKind::Generic };
         let asked = PermissionsCommand::Asked { request: request.clone(), fingerprint, fence: fence.clone(), kind };
-        self.service.handle(asked, &NoPorts, clock)?;
+        self.service.handle(asked, &JournalOnly(None), clock)?;
         self.pending.retain(|pending| pending.request != request);
         self.pending.push(PendingApproval {
             request,
@@ -409,7 +409,7 @@ impl ApprovalDesk {
         for (request, _, _) in &before {
             if !held.iter().any(|connection| &connection.request == request) {
                 // Withdrawing cannot fail and reaches no port.
-                self.service.handle(PermissionsCommand::Withdrawn(request.clone()), &NoPorts, clock).ok();
+                self.service.handle(PermissionsCommand::Withdrawn(request.clone()), &JournalOnly(None), clock).ok();
             }
         }
         self.pending.retain(|pending| {
@@ -423,7 +423,7 @@ impl ApprovalDesk {
             if !self.service.snapshot().pending.contains_key(&connection.request) {
                 let (request, kind) = (connection.request.clone(), RequestKind::Generic);
                 let asked = PermissionsCommand::Asked { request, fingerprint, fence: fence.clone(), kind };
-                if self.service.handle(asked, &NoPorts, clock).is_err() {
+                if self.service.handle(asked, &JournalOnly(None), clock).is_err() {
                     continue;
                 }
             }
@@ -575,7 +575,7 @@ impl ApprovalDesk {
             // Its deadline passed or its client left. Nothing may be remembered for a connection that
             // was refused, so the card goes and the policy stays as it is.
             let withdrawn = PermissionsCommand::Withdrawn(pending.request.clone());
-            self.service.handle(withdrawn, &NoPorts, clock)?;
+            self.service.handle(withdrawn, &JournalOnly(None), clock)?;
             self.pending.retain(|other| other.request != pending.request);
             return Err(ApprovalError::Unknown);
         }
@@ -705,9 +705,10 @@ impl ApprovalDesk {
     /// The account, engine generation or workspace changed: nothing shown before can be decided, and
     /// no unresolved decision of the earlier identity is replayed.
     pub fn fence_advanced(&mut self, fence: EpochFence, clock: &dyn ClockPort) {
-        let ports = JournalOnly { journal: Arc::clone(&self.journal) };
         // Advancing the fence cannot fail.
-        self.service.handle(PermissionsCommand::FenceAdvanced(fence.clone()), &ports, clock).ok();
+        self.service
+            .handle(PermissionsCommand::FenceAdvanced(fence.clone()), &JournalOnly(Some(&self.journal)), clock)
+            .ok();
         self.computer_use.fence_changed(&fence);
         self.journal().fence_advanced(&fence);
         self.pending.clear();
@@ -770,7 +771,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
                     |failure| match failure {
                         MutationFailure::Definite { error } => PersistPolicyFailure::Definite(error),
                         failure @ MutationFailure::Ambiguous { .. } => {
-                            PersistPolicyFailure::Unconfirmed { failure, delta: PolicyWriteDelta::default() }
+                            PersistPolicyFailure::Unconfirmed { failure, delta: Box::default() }
                         }
                     },
                 )?;
@@ -787,7 +788,10 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
                     Err(PersistRulesFailure::Unconfirmed { failure, added }) => {
                         Err(PersistPolicyFailure::Unconfirmed {
                             failure,
-                            delta: PolicyWriteDelta { capability_rules: added, ..PolicyWriteDelta::default() },
+                            delta: Box::new(PolicyWriteDelta {
+                                capability_rules: added,
+                                ..PolicyWriteDelta::default()
+                            }),
                         })
                     }
                 }
@@ -849,41 +853,11 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
     }
 }
 
-/// Ports of a command that reaches neither the policy nor the engine (asking).
-struct NoPorts;
+/// Ports of a command that reaches neither the policy nor the engine (asking, withdrawing, or
+/// clearing awaited decisions in the journal on a fence advance).
+struct JournalOnly<'a>(Option<&'a Mutex<JournalState>>);
 
-impl codepuppy_permissions::Ports for NoPorts {
-    fn persist_policy(
-        &self,
-        _: &ApprovalScope,
-        _: &PermissionFingerprint,
-    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
-        Err(PersistPolicyFailure::Definite(StorageFailure::Other))
-    }
-
-    fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<PermissionsError>> {
-        Err(MutationFailure::definite(PermissionsError::ReplyRefused))
-    }
-
-    fn reply_reject(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<PermissionsError>> {
-        Err(MutationFailure::definite(PermissionsError::ReplyRefused))
-    }
-
-    fn record_decision_state(
-        &self,
-        _: &ApprovalRequestId,
-        _: &DecisionState,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        Err(MutationFailure::definite(StorageFailure::Other))
-    }
-}
-
-/// Fencing out only clears awaited decisions in the journal.
-struct JournalOnly {
-    journal: Arc<Mutex<JournalState>>,
-}
-
-impl codepuppy_permissions::Ports for JournalOnly {
+impl codepuppy_permissions::Ports for JournalOnly<'_> {
     fn persist_policy(
         &self,
         _: &ApprovalScope,
@@ -905,8 +879,15 @@ impl codepuppy_permissions::Ports for JournalOnly {
         request: &ApprovalRequestId,
         state: &DecisionState,
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(journal) = self.0 else {
+            return Err(MutationFailure::definite(StorageFailure::Other));
+        };
+        let mut journal = journal.lock().unwrap_or_else(PoisonError::into_inner);
         journal.record(request, state, None)
+    }
+
+    fn rollback_persisted_policy(&self, _: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+        Err(MutationFailure::definite(StorageFailure::Other))
     }
 }
 
@@ -1233,11 +1214,11 @@ impl EgressDesk {
                 MutationFailure::Definite { error } => PersistPolicyFailure::Definite(error),
                 failure @ MutationFailure::Ambiguous { .. } => PersistPolicyFailure::Unconfirmed {
                     failure,
-                    delta: PolicyWriteDelta {
+                    delta: Box::new(PolicyWriteDelta {
                         egress_site: added,
                         confirmed_site: Some(site),
                         ..PolicyWriteDelta::default()
-                    },
+                    }),
                 },
             });
         }
@@ -1476,12 +1457,9 @@ impl EgressDecisionPort for EgressGate {
         let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
             return denied(EgressDenyReason::Unregistered);
         };
-        let decision =
-            decision_of(lock(&desk.state).policy.judge(self.proxy, proxy_identity(context.fence), &destination));
-        // What is known is looked up in documents, so not under the lock.
-        let is_denied = matches!(decision, EgressDecision::Deny { .. });
-        let known = || desk.known.get().is_some_and(|known| known.knows(&destination));
-        if !is_denied && known() { EgressDecision::Allow } else { decision }
+        // What is known is looked up in documents, so not under the lock; the domain decides precedence.
+        let is_known = desk.known.get().is_some_and(|known| known.knows(&destination));
+        decision_of(lock(&desk.state).policy.judge(self.proxy, proxy_identity(context.fence), &destination, is_known))
     }
 
     fn await_decision(
@@ -1553,6 +1531,7 @@ mod tests {
     use codepuppy_permissions::egress_documents::EgressSessionRef;
     use codepuppy_permissions::egress_notice::EgressWord;
     use codepuppy_permissions::network_activity::WorkKind;
+    use codepuppy_permissions::partitions::AddedCapabilityRules;
     use codepuppy_platform::OsSecretSource;
     use codepuppy_platform::proxy::DirectDialer;
 
@@ -2256,6 +2235,9 @@ mod tests {
                 } else {
                     Ok(AddedCapabilityRules::default())
                 }
+            }
+            fn rollback_folder_rules(&self, _: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
+                Ok(())
             }
         }
 

@@ -62,7 +62,7 @@ impl Ports for Recorder {
                     correlation_id: String::from("policy"),
                     cause: AmbiguousCause::DurabilityUnconfirmed,
                 },
-                delta,
+                delta: Box::new(delta),
             }),
             _ => Ok(delta),
         }

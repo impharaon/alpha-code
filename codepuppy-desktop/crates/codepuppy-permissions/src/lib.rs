@@ -140,7 +140,7 @@ impl PolicyWriteDelta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersistPolicyFailure {
     Definite(StorageFailure),
-    Unconfirmed { failure: MutationFailure<StorageFailure>, delta: PolicyWriteDelta },
+    Unconfirmed { failure: MutationFailure<StorageFailure>, delta: Box<PolicyWriteDelta> },
 }
 
 /// What an asked request lets the engine do once approved.
@@ -270,9 +270,7 @@ pub trait Ports: Send + Sync {
     ) -> Result<(), MutationFailure<StorageFailure>>;
     /// Takes back only the policy additions recorded in `delta` from an earlier unsettled write
     /// before settling a narrower choice or rejection.
-    fn rollback_persisted_policy(&self, _delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
-        Ok(())
-    }
+    fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
 /// Scopes that outlive the engine process and therefore go to the policy document first.
@@ -544,7 +542,7 @@ impl PermissionsService {
                             self.record_unsettled_policy(request, delta.with_scope(scope.clone()));
                         }
                         Err(PersistPolicyFailure::Unconfirmed { delta, .. }) => {
-                            self.record_unsettled_policy(request, delta.with_scope(scope.clone()));
+                            self.record_unsettled_policy(request, (*delta).with_scope(scope.clone()));
                             return Err(DomainError::SaveFailed);
                         }
                         Err(PersistPolicyFailure::Definite(_)) => {

@@ -1851,4 +1851,115 @@ pub(super) mod tests {
         );
         t2.join().unwrap();
     }
+
+    #[test]
+    fn looked_at_rolls_back_only_newly_added_folder_rule_when_unconfirmed_always_is_refused() {
+        use codepuppy_permissions::directory_fence::{DirectoryTargetIdentity, DirectoryTargets};
+        use codepuppy_permissions::rules::AccountPartition;
+        use codepuppy_storage::PolicyJsonStores;
+        use codepuppy_storage::io::WriteHardening;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HideOnSecondSync {
+            hide: AtomicBool,
+        }
+        impl WriteHardening for HideOnSecondSync {
+            fn restrict_to_owner(&self, _: &std::path::Path) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, dir: &std::path::Path) -> std::io::Result<()> {
+                if self.hide.load(Ordering::SeqCst) {
+                    run_tool("/bin/chmod", &["000", &dir.to_string_lossy()], &std::env::temp_dir());
+                    return Err(std::io::ErrorKind::Other.into());
+                }
+                Ok(())
+            }
+        }
+
+        let make = "cd \"$(mktemp -d \"./cp-looked-at.XXXXXX\")\" && mkdir -p project keep extra && pwd -P";
+        let base = run_tool("/bin/sh", &["-c", make], &std::env::temp_dir());
+        let base = std::path::PathBuf::from(base.trim_end());
+        let project = CanonicalDirectory::new(base.join("project").to_str().unwrap()).unwrap();
+        let keep_dir = CanonicalDirectory::new(base.join("keep").to_str().unwrap()).unwrap();
+        let extra_dir = CanonicalDirectory::new(base.join("extra").to_str().unwrap()).unwrap();
+
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(base.join("data")).unwrap() };
+        let mut composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let hardening = Arc::new(HideOnSecondSync { hide: AtomicBool::new(false) });
+        composition.policy = PolicyJsonStores::new(&composition.layout, hardening.clone());
+        let policy_dir = composition.policy.path(PolicyDocument::CapabilityRules).parent().unwrap().to_path_buf();
+
+        let replies = Arc::<Replies>::default();
+        let mut env = HostEnvironment::system(|_| None);
+        env.approvals = Some(Arc::<Replies>::clone(&replies));
+        let config = crate::bootstrap::launch_config(Some(Path::new(project.as_str()))).unwrap();
+        let host = composition.desktop_host(config, env);
+        let session = SessionId::new("ses_looked_at").unwrap();
+        let shell = host.open_window_in(project.clone());
+        let window = shell.window();
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().chat.as_mut().unwrap().session = Some(session.clone());
+        let mut rt = shell.headless((960.0, 800.0), Env::new(false, 1.0));
+        host.flush_background();
+
+        let target_of = |dir: &CanonicalDirectory| {
+            let found = codepuppy_platform::plan_directory(dir.as_str()).unwrap();
+            DirectoryTargetIdentity {
+                requested_path: dir.as_str().to_owned(),
+                canonical_dir: found.canonical_dir,
+                device_id: found.device_id,
+                inode_id: found.inode_id,
+                is_there: found.is_there,
+                is_protected_subpath: false,
+            }
+        };
+
+        // 1) Permanently allow `keep_dir` through HostCore -> ApprovalsEffect::Decide -> LookedAt.
+        let facts1 = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin:write").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Write,
+            normalized_resources: vec![format!("{}/*", keep_dir.as_str())],
+            binding_evidence_digest: None,
+            workspace_directory: Some(project.clone()),
+            target_identity: DirectoryTargets::new(vec![target_of(&keep_dir)]),
+        };
+        host.approval_asked(ApprovalRequestId::new("apr_keep").unwrap(), session.clone(), facts1, "write").unwrap();
+        assert_eq!(card(&mut rt), Some(format!("{}/*", keep_dir.as_str())));
+        host.answer_approval(window, ApprovalAnswer::AllowAlways).unwrap();
+        host.flush_background();
+
+        // 2) Compound folder request `[keep_dir, extra_dir]`: save lands on disk with Ambiguous read-back failure;
+        // subsequent `AllowOnce` through `LookedAt` rolls back `extra_dir` while preserving `keep_dir`!
+        hardening.hide.store(true, Ordering::SeqCst);
+        let facts2 = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin:write").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Write,
+            normalized_resources: vec![format!("{}/*", keep_dir.as_str()), format!("{}/*", extra_dir.as_str())],
+            binding_evidence_digest: None,
+            workspace_directory: Some(project),
+            target_identity: DirectoryTargets::new(vec![target_of(&keep_dir), target_of(&extra_dir)]),
+        };
+        host.approval_asked(ApprovalRequestId::new("apr_both").unwrap(), session, facts2, "write").unwrap();
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(host.answer_approval(window, ApprovalAnswer::AllowAlways).is_err());
+
+        hardening.hide.store(false, Ordering::SeqCst);
+        run_tool("/bin/chmod", &["700", &policy_dir.to_string_lossy()], &std::env::temp_dir());
+        rt.invalidate();
+        rt.frame(0.0);
+        host.answer_approval(window, ApprovalAnswer::AllowOnce).unwrap();
+        host.flush_background();
+
+        let reopened = PolicyJsonStores::new(&composition.layout, Arc::new(crate::composition::PlatformWriteHardening));
+        assert_eq!(
+            reopened.folders_of(&AccountPartition::Anonymous),
+            [keep_dir],
+            "LookedAt::rollback_folder_rules must withdraw `extra_dir` and keep previously allowed `keep_dir`"
+        );
+        run_tool("/bin/rm", &["-rf", &base.to_string_lossy()], &std::env::temp_dir());
+    }
 }

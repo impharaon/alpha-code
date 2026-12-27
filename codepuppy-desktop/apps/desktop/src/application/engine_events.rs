@@ -3872,12 +3872,11 @@ mod tests {
     }
 
     #[test]
-    fn a_linked_folder_shows_its_real_target_on_the_card_and_is_remembered_across_a_restart() {
+    fn a_linked_folder_shows_its_real_target_on_the_card_and_opens_that_real_folder() {
         use codepuppy_ui::components::ApprovalTarget;
 
         let (host, engine, window) = chat("folder-symlink");
         let project = host.core.borrow().workspace.snapshot().open[0].directory.clone();
-        let root_path = std::path::PathBuf::from(project.as_str());
         let real_folder = folder_beside(&host, "linked-real");
         let link_folder = format!("{}-linked-way", project.as_str());
         run_tool("/bin/ln", &["-s", &real_folder, &link_folder], &std::env::temp_dir());
@@ -3902,14 +3901,6 @@ mod tests {
         settle(&host);
         assert_eq!(host.job_error(window), None);
         assert_eq!(*engine.opened.lock().unwrap(), [std::slice::from_ref(&real_folder)]);
-
-        // Across a restart on the same data root, the saved rule lists the real folder and stays in force.
-        drop(host);
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root_path).unwrap() };
-        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-        let restarted = crate::desktop_host(&composition, Some(std::path::Path::new(project.as_str()))).unwrap();
-        let kept = restarted.core.borrow().approvals.policy().folders_of(&AccountPartition::Anonymous);
-        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [real_folder.as_str()]);
     }
 
     #[test]

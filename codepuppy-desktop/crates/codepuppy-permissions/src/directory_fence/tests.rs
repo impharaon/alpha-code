@@ -125,6 +125,14 @@ impl DirectoryApprovalPorts for World {
         }
         Ok(crate::partitions::AddedCapabilityRules::default())
     }
+
+    fn rollback_folder_rules(
+        &self,
+        _added: &crate::partitions::AddedCapabilityRules,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.log(String::from("folder-rollback"));
+        Ok(())
+    }
 }
 
 fn shown_target() -> DirectoryTargetIdentity {

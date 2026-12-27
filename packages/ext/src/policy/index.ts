@@ -11,6 +11,7 @@ import { match } from "../../../core/src/util/wildcard"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
 import { directoryAccessMetadata, type DirectoryAccessTarget } from "../../host/shared/directory-write-approval"
 import { documentPythonEnvironmentFor } from "../../../util/src/codepuppy-document"
+import { Hash } from "../../../util/src/hash"
 // Code Puppy tool policy inside the extension (lane seams I3): everything L4 hangs on the OpenCode 2 plugin Context
 // goes through `registerPolicy`. The extension's `setup` awaits it first and awaits `seal()` last (L3 owns the call
 // sites; `plugin-setup-order.test.ts`).
@@ -27,6 +28,7 @@ import { documentPythonEnvironmentFor } from "../../../util/src/codepuppy-docume
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import { type UnattendedDenial, type UnattendedProfile } from "../../../schema/src/codepuppy-unattended"
 import type { UnattendedState } from "./unattended"
+import { realpathSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -116,7 +118,24 @@ export function policyWorkspace(location: Plugin.Context["location"]): string {
   return workspaceOfProject(String(location.project.id))
 }
 
-
+/**
+ * The names a folder keeps whatever the engine calls its project, which gets another id with its first commit and with a remote and has the
+ * same one in every copy of the repository. What the user says of "this project" is said of the folder it was opened as, so it is kept under
+ * these too. `rules` is the desktop's name of it, which every grant is saved under (`WorkspaceLocation::project_id`, codepuppy-workspace);
+ * `tools` the one the engine gives a folder it knows nothing else of (`directoryID`, core/src/project.ts): such a project has one document.
+ */
+export function folderNames(directory: string): { readonly rules: string; readonly tools: string } {
+  let folder = directory
+  try {
+    folder = realpathSync.native(directory)
+  } catch {
+    // It is gone: nothing runs there, and its name is what it was opened as.
+  }
+  return {
+    rules: `prj_${Hash.sha256(`codepuppy-project\0host\0${folder.replaceAll("\\", "/")}`)}`,
+    tools: Hash.fast(`directory:${folder}`),
+  }
+}
 
 /**
  * `toolPolicy`: who writes the tool policy document (SPEC-engine-config-fence BR-03, DESIGN §4.5). The extension passes the hub bridge's
@@ -148,6 +167,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // #1994: the capability rules main writes; read on each ask, never written here.
   const capabilityRulesFile = layoutPaths(bootstrap.paths.userData).policyCapabilityRules
   const approvalScope = approvalScopeOfWorkspace(policyWorkspace(context.location))
+  const folder = folderNames(context.location.directory)
   const packageLimits = createPackageToolLimitsReader(bootstrap.paths.globalRoot, () => {
     const project = projectDirectoryIdentity(context.location.directory)
     return project.status === "project" ? project.directory : undefined
@@ -156,6 +176,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     baseDir: defaultPolicyBaseDir(dataRoot(env)),
     account: policyAccount,
     workspace: () => policyWorkspace(context.location),
+    folder: () => folder.tools,
     write: toolPolicy,
     packageLimits,
   })
@@ -578,12 +599,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // A line whose install is only told by its commands together (a download, then its script) asks as a whole.
     const installs = tierAllows ? event.resources.filter((resource) => installsHere(resource, addons)) : []
     const asking = installs.length ? installs : event.resources
-    // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
-    // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
+    // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — this
+    // folder's rules, those of the engine's project and the user-global ones. It never turns a deny into allow (managed and
     // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
     // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
     const isSaved = () => {
-      const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope))
+      const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), folder.rules, ...capabilityRuleWorkspaces(approvalScope))
       const isExternalRead = event.action === "external_directory" && directoryAccessMetadata(event.metadata)?.access !== "write"
       const covers = (resource: string) =>
         capabilityRulesAllow(saved, event.action, [resource])

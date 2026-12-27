@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, ServerOwner};
+use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
 use codepuppy_platform::proxy::proxy_variables;
@@ -20,12 +20,12 @@ use codepuppy_platform::{
     user_home,
 };
 use codepuppy_storage::{PolicyJsonStores, ProjectsFileStore};
-use codepuppy_workspace::{DirectoryRequest, IdentityOptions, resolve_location};
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
 use super::free_places::tool_variables;
-use super::local::{FOLDERS_ANSWER, LexicalWorkspaces, data_root_fence};
+use super::local::{FOLDERS_ANSWER, data_root_fence};
+use super::package_commands::workspace_of_chat;
 
 /// What zsh, the system's login shell, writes of its history: the file, the one it replaces it with
 /// and the lock of both (row W8 of `packages/ext/host/main/process-fence-profile.ts`).
@@ -78,22 +78,8 @@ fn terms(
 /// The policy partitions a terminal in `folder` takes granted folders from: user-global grants and
 /// grants for its own project (both desktop and engine project identities), never another project's.
 fn terminal_partitions(account: &AccountPartition, folder: &CanonicalDirectory) -> Vec<PolicyPartition> {
-    let mut partitions = vec![PolicyPartition { account: account.clone(), workspace: WorkspacePartition::UserGlobal }];
-    let request = DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: folder.as_str().to_owned() };
-    if let Ok(location) = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default())
-        && let Ok(project_id) = location.project_id()
-    {
-        partitions
-            .push(PolicyPartition { account: account.clone(), workspace: WorkspacePartition::Project { project_id } });
-    }
-    if let Some(project_id) = codepuppy_engine::project_of(folder) {
-        let engine =
-            PolicyPartition { account: account.clone(), workspace: WorkspacePartition::Project { project_id } };
-        if !partitions.contains(&engine) {
-            partitions.push(engine);
-        }
-    }
-    partitions
+    let workspaces = std::iter::once(WorkspacePartition::UserGlobal).chain(workspace_of_chat(None, folder));
+    workspaces.map(|workspace| PolicyPartition { account: account.clone(), workspace }).collect()
 }
 
 /// The terminals of this data root, each with the folders granted to its own project (and user-global)
@@ -125,14 +111,16 @@ pub(super) mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use codepuppy_contracts::entities::ApprovalScope;
+    use codepuppy_contracts::entities::{ApprovalScope, ServerOwner};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
     use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease};
     use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, folder_rule};
     use codepuppy_permissions::rules::{AccountPartition, SavedAt};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
+    use codepuppy_workspace::{DirectoryRequest, IdentityOptions, resolve_location};
 
     use super::super::PlatformWriteHardening;
+    use super::super::local::LexicalWorkspaces;
     use super::super::local::{LocalDirectoryApprovals, data_root_fence_of};
     use super::*;
 

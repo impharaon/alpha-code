@@ -1,14 +1,14 @@
 //! Where what the user allowed for good counts: for whom, and in which project (EP-11).
 //!
-//! The document is shared with the extension of the engine, which looks a call up under the engine's own
-//! name of the project (`policyWorkspace` of `packages/ext/src/policy/index.ts`). This desktop names
-//! projects its own way. A rule of a project is therefore kept under both names, and counts only while it is
-//! under both. The caller says what the engine calls the project.
+//! A rule of a project is kept under two names of it, and counts under either. This desktop's is that of the folder
+//! it was opened as: under it a rule holds there, whatever the engine calls the project. The engine's, which the
+//! caller says, is another one after the first commit and after a remote was added, and the worktrees and copies of
+//! one repository all have it: under it a rule holds in those too. The extension of the engine reads this document as
+//! well and looks a call up under both (`isSaved` of `packages/ext/src/policy/index.ts`).
 //!
-//! The engine's name can change with the repository, and nobody can tell it while the folder is not there.
-//! The document therefore keeps every name a rule of the project was saved under, and a rule is taken back
-//! under all of them. Two projects of this desktop can have one name with the engine: worktrees of one
-//! repository, or a folder that was moved. What is taken back in one of them is taken back in all.
+//! Nobody can tell the engine's name while the folder is not there. The document therefore keeps every name a
+//! rule of the project was saved under, and a rule is taken back under all of them: what is taken back in one of
+//! the projects that share a name is taken back in all.
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest};
@@ -308,15 +308,15 @@ impl CapabilityRulesDocument {
         every
     }
 
-    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions`: under
-    /// every name of it, or it was taken back under one of them.
+    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions`, under any
+    /// name of it.
     pub fn remembers_in(&self, partitions: &[PolicyPartition], facts: &ApprovalFacts) -> bool {
-        !partitions.is_empty() && partitions.iter().all(|partition| self.remembers(partition, facts))
+        partitions.iter().any(|partition| self.remembers(partition, facts))
     }
 
-    /// Whether every partition in `partitions` covers all `resources` of capability `action`.
+    /// Whether any partition in `partitions` covers all `resources` of capability `action`.
     pub fn remembers_action_in(&self, partitions: &[PolicyPartition], action: &str, resources: &[String]) -> bool {
-        !partitions.is_empty() && partitions.iter().all(|partition| self.remembers_action(partition, action, resources))
+        partitions.iter().any(|partition| self.remembers_action(partition, action, resources))
     }
 
     /// What is allowed in any of `partitions`, whatever else their projects were called, each action and
@@ -429,8 +429,6 @@ mod tests {
             partitions_of(&project("prj_1"), Some(&other), named("engine-1")),
             partitions_of(&project("prj_1"), None, named("engine-1")),
             partitions_of(&project("prj_2"), Some(&one), named("engine-2")),
-            // The same folder under another name of the engine: the user is asked again.
-            partitions_of(&project("prj_1"), Some(&one), named("engine-2")),
             partitions_of(&ApprovalScope::User, Some(&one), named("engine-1")),
             Vec::new(),
         ] {
@@ -443,13 +441,24 @@ mod tests {
         assert_eq!(document, CapabilityRulesDocument::default());
     }
 
+    /// Ruled 2026-12-27: "always in this project" holds for its folder, and does not end when the engine calls the
+    /// project something else, after the first commit or after a remote was added. The user is not asked again.
     #[test]
-    fn a_rule_that_is_gone_under_one_name_counts_no_more() {
-        let mine = partitions_of(&project("prj_1"), None, named("engine-1"));
+    fn a_rule_holds_in_its_folder_whatever_the_engine_calls_the_project_and_is_listed_and_taken_back_there() {
+        let called = |name: Option<&str>| partitions_of(&project("prj_1"), None, name.and_then(named));
         let (facts, rule) = command("ls");
         let mut document = CapabilityRulesDocument::default();
-        document.upsert(&mine[0], rule).unwrap();
-        assert!(!document.remembers_in(&mine, &facts));
+        document.save(&called(Some("its-folder")), &[rule]).unwrap();
+        let after = [Some("first-commit"), Some("remote"), None].map(called);
+        let holds = |document: &CapabilityRulesDocument| {
+            after.each_ref().map(|at| (document.remembers_in(at, &facts), document.grants_in(at).len()))
+        };
+        assert_eq!(holds(&document), [(true, 1); 3]);
+        // A copy with the same remote has the engine's name of it, which the rule was never saved under.
+        let copy = partitions_of(&project("prj_2"), None, named("remote"));
+        assert!(!document.remembers_in(&copy, &facts) && document.grants_in(&copy).is_empty());
+        assert!(document.take_back(&after[1], "shell", "ls"));
+        assert_eq!((holds(&document), document), ([(false, 0); 3], CapabilityRulesDocument::default()));
     }
 
     #[test]
@@ -482,8 +491,7 @@ mod tests {
         assert_eq!(document, CapabilityRulesDocument::default());
     }
 
-    /// A rule counts only while it is under both names. Gone under one, it is not left under the other for a
-    /// project nobody looks at.
+    /// Gone under one name, a rule is not left under the other for a project nobody looks at.
     #[test]
     fn a_rule_is_taken_back_from_every_project_that_shares_a_name_with_the_engine() {
         let called = |project_id: &str, name: &str| partitions_of(&project(project_id), None, named(name));

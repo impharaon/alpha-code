@@ -1271,8 +1271,9 @@ impl DesktopHost {
     }
 }
 
-/// The folder the engine itself reported for the chat of `session`; `None` when the engine has not
-/// listed that chat (so any folder in `chats` came only from opening a window or deep link).
+/// The folder the engine itself reported for the chat of `session`, which is not always the one its project is
+/// listed under; `None` when the engine has not listed that chat (so any folder in `chats` came only from
+/// opening a window or deep link).
 fn engine_chat_folder<'a>(chats: &'a SessionSnapshot, session: &SessionId) -> Option<&'a CanonicalDirectory> {
     if !chats.projects.is_known() {
         return None;
@@ -1283,10 +1284,7 @@ fn engine_chat_folder<'a>(chats: &'a SessionSnapshot, session: &SessionId) -> Op
         .into_iter()
         .flat_map(|project| project.chats)
         .any(|entry| entry.chat.session == *root && entry.updated.is_some());
-    if !listed_by_engine {
-        return None;
-    }
-    chats.place_of_chat(root).map(|(folder, _)| folder).or_else(|| chats.own_chat_folder(root))
+    chats.own_chat_folder(root).filter(|_| listed_by_engine)
 }
 
 /// What tests make of folders that do not answer.

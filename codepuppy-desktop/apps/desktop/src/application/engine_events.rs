@@ -1338,7 +1338,6 @@ mod tests {
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_permissions::rules::AccountPartition;
-    use codepuppy_session::ListedChat;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, TextPart,
         TimelineEvent,
@@ -1346,6 +1345,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
+    use codepuppy_session::{ListedChat, ListedProject};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -3858,6 +3858,47 @@ mod tests {
         let project = host.core.borrow().workspace.snapshot().open[0].directory.clone();
         let make = r#"mkdir -p "$1" && cd "$1" && pwd -P"#;
         shell(make, &format!("{}-{name}", project.as_str()))
+    }
+
+    /// The engine has one project for a repository with its worktrees and copies, and names one folder of it. What a
+    /// chat asks for is of the folder it is in: what was allowed for good in another one does not answer it, and what
+    /// is allowed for good there is kept there.
+    #[test]
+    fn a_request_is_of_the_folder_of_its_chat_and_not_of_the_one_its_project_is_listed_under() {
+        let (host, engine, window) = chat("one-project");
+        let here = host.chat(window).unwrap().directory;
+        let copy = CanonicalDirectory::new(folder_beside(&host, "copy")).unwrap();
+        let other = chat_in(&host, &copy, "ses_2");
+        let listed = |chat: &str, directory: &CanonicalDirectory| ListedChat {
+            session: session(chat),
+            title: None,
+            updated_ms: 1,
+            directory: directory.clone(),
+            project: Some(String::from("repository")),
+        };
+        host.core.borrow_mut().conversation.chats_heard(ChatListing {
+            projects: vec![ListedProject { id: String::from("repository"), folder: Some(here.clone()), name: None }],
+            chats: vec![listed("ses_1", &here), listed("ses_2", &copy)],
+            default_folder: None,
+        });
+        let asks = |from: &str, request: &str| {
+            ask_from(&host, &engine, (from, &here), request, ("shell", &["ls"], serde_json::Value::Null), None);
+            let mut says = engine.says.lock().unwrap();
+            let Some(EngineLiveNotification::ApprovalAsked(asked)) = says.back_mut() else { panic!("it asks") };
+            asked.directory = Err(DirectoryRefusal::Unstated);
+            drop(says);
+            settle(&host);
+        };
+        asks("ses_1", "per_here");
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        asks("ses_2", "per_copy");
+        let from = host.pending_approvals().pop().and_then(|card| card.origin).map(|from| from.directory);
+        assert_eq!((waits(&host), from), (vec![String::from("per_copy")], Some(copy)));
+        host.run_command(other, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        asks("ses_2", "per_again");
+        assert_eq!((answered(&engine).len(), waits(&host)), (3, Vec::new()));
     }
 
     /// Ruled 2026-12-27: the card about a folder outside of the project names what is to be done there, which is what

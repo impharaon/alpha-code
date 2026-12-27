@@ -26,13 +26,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use asking::*;
-use candidate::*;
-use codepuppy_contracts::layout::LayoutKey;
+use candidate::{ENGINE_PATIENCE, Machine};
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::WindowShell;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_ui::components::{SaveStatus, Select, SettingRow, Text};
-use codepuppy_ui::host::{ElementInfo, Key, Mods, Runtime};
+use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, list_item_key};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, SEND};
@@ -77,6 +78,12 @@ fn pick(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
     let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
     let option = option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"));
     press(rt, &option);
+}
+
+/// Has `git` do `step` in `folder`.
+fn git(folder: &Path, step: &[&str]) {
+    let user = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+    assert!(Command::new("git").current_dir(folder).args(user).args(step).status().unwrap().success());
 }
 
 impl Run<'_> {
@@ -176,9 +183,7 @@ fn a_project_says_and_does_what_every_place_has_chosen_until_it_has_a_rule_of_it
     const OWN: &str = "class:builtin";
     let machine = machine("tool-rules-everywhere");
     for step in [&["init", "--quiet"][..], &["commit", "--quiet", "--allow-empty", "-m", "first"]] {
-        let user = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
-        let mut git = Command::new("git");
-        assert!(git.current_dir(machine.world.directory().as_str()).args(user).args(step).status().unwrap().success());
+        git(Path::new(machine.world.directory().as_str()), step);
     }
     let mut run = Run::start(&machine);
     let turns_to = |rt: &mut Runtime<WindowShell>, at: usize| press(rt, &list_item_key("settings/tool-scope", at));
@@ -197,6 +202,82 @@ fn a_project_says_and_does_what_every_place_has_chosen_until_it_has_a_rule_of_it
     run.chooses(OWN, "Ask", Message::SettingsToolsStateAsk);
     assert!(run.writes("two.txt").0 && run.is_there("two.txt"), "the project has a rule of its own now");
     run.quits();
+}
+
+/// "Always in this project" is said of a folder. The engine calls a new repository by its folder, then by its first
+/// commit, then by its remote, which every copy has as well: what the user allowed and switched off there counts until
+/// they take it back there, and in no copy.
+#[test]
+fn what_is_said_of_a_new_repository_outlives_every_name_of_it_and_counts_in_no_copy() {
+    const COMMANDS: [&str; 2] = ["echo allowed-when-it-was-new", "echo allowed-after-a-commit"];
+    const TOOLS: [&str; 2] = [READ, "tool:builtin::glob"];
+    /// How often the user is asked about each of the commands, and which of the tools are switched off.
+    fn counts(run: &mut Run<'_>, now: &str) -> (Vec<usize>, Vec<bool>) {
+        choose_tier(&mut run.chat, PermissionTier::Ask);
+        let mut asks =
+            |(at, command): (usize, &&str)| run.runs(&format!("{now}-{at}"), command, &["allow-once"]).0.len();
+        let asked = COMMANDS.iter().enumerate().map(&mut asks).collect();
+        (asked, TOOLS.iter().map(|tool| shown(&run.tools, tool) == is(Message::SettingsToolsStateDisabled)).collect())
+    }
+    let machine = machine("tool-rules-names");
+    let project = PathBuf::from(machine.world.directory().as_str());
+    let copy = TempRoot::new("tool-rules-copy", BuildChannel::Dev);
+    std::fs::create_dir_all(&copy.path).unwrap();
+    let copy_at = copy.path.canonicalize().unwrap();
+    let allows = |run: &mut Run<'_>, at: usize| {
+        assert_eq!(run.runs(&format!("allows-{at}"), COMMANDS[at], &["allow-always"]).0, [COMMANDS[at]]);
+        run.chooses(TOOLS[at], "Disable", Message::SettingsToolsStateDisabled);
+    };
+
+    git(&project, &["init", "--quiet"]);
+    let mut run = Run::start(&machine);
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    allows(&mut run, 0);
+    run.quits();
+
+    git(&project, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+    let mut run = Run::start(&machine);
+    let mut seen = vec![counts(&mut run, "committed")];
+    allows(&mut run, 1);
+    run.quits();
+
+    git(&copy_at, &["init", "--quiet"]);
+    for folder in [&project, &copy_at] {
+        git(folder, &["remote", "add", "origin", "https://git.example.test/acme/notes.git"]);
+    }
+    let mut run = Run::start(&machine);
+    seen.push(counts(&mut run, "remote"));
+    let mut listed = allowed(&run.tools);
+    let first = listed.iter().position(|rule| *rule == COMMANDS[0]).unwrap();
+    run.takes_back(first);
+    until(&mut run.tools, "the end of the first rule", |rt| !allowed(rt).contains(&COMMANDS[0].to_owned()));
+    seen.push(counts(&mut run, "taken-back"));
+
+    let copy_at = CanonicalDirectory::new(copy_at.to_str().unwrap()).unwrap();
+    let host = run.host.clone();
+    let mut chat = opened(host.open_window_in(copy_at.clone()).headless(VIEWPORT, Env::new(false, 2.0)));
+    go_to_chat_alone(&mut chat);
+    let tools = tools_in(host.open_window_in(copy_at));
+    let mut in_the_copy = Run { machine: &machine, host, chat, tools };
+    seen.push(counts(&mut in_the_copy, "copy"));
+    assert_eq!(allowed(&in_the_copy.tools), [""; 0]);
+    drop(in_the_copy);
+    run.quits();
+
+    listed.sort();
+    let [yes, no] = [true, false];
+    assert_eq!(
+        (listed, seen),
+        (
+            Vec::from([COMMANDS[1].to_owned(), COMMANDS[0].to_owned()]),
+            vec![
+                (vec![0, 1], vec![yes, no]),
+                (vec![0, 0], vec![yes, yes]),
+                (vec![1, 0], vec![yes, yes]),
+                (vec![1, 1], vec![no, no]),
+            ]
+        )
+    );
 }
 
 /// Two windows change two rows of what both read before: both changes are kept, and both windows show them. A

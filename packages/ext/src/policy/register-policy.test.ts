@@ -49,7 +49,7 @@ import {
   Tool,
   WebFetchTool,
 } from "./policy-host.cases"
-import { policyWorkspace, registerPolicy, type PolicyRegistration } from "./index"
+import { folderNames, policyWorkspace, registerPolicy, type PolicyRegistration } from "./index"
 import * as identity from "./identity"
 import * as firstParty from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import { attachDirectoryDisplay } from "./display"
@@ -3707,6 +3707,27 @@ describe("#1994 capability rules answer the engine's ask from main's file", () =
       // The engine database holds no grant: with the file gone, the same request asks again.
       fs.rmSync(rulesFile(), { force: true })
       yield* asksThenReject(session.id, ["src/a.ts"])
+    }),
+  )
+
+  // The engine calls the project of a folder something else after its first commit and after a remote was added.
+  it.live("a rule saved for this folder answers whatever the engine calls its project; one saved for another folder does not", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* Location.Service
+      const seen: string[] = []
+      for (const projectID of [undefined, "first-commit", "remote"]) {
+        const { session } = yield* setup({ rules: [ALLOW_ALL, EDIT_ASKS], projectID })
+        for (const saved of [`${directory}-copy`, directory]) {
+          writeRules(account, folderNames(saved).rules, [{ action: "edit", resource: "src/*" }])
+          const call = yield* Effect.forkChild(ask(session.id, ["src/a.ts"]))
+          const passes = E.Fiber.join(call).pipe(Effect.map((exit) => Exit.isSuccess(exit)))
+          const isPassed = yield* Effect.race(passes, pending.pipe(Effect.map(() => false)))
+          for (const request of yield* (yield* Permission.Service).list()) yield* (yield* Permission.Service).reply({ requestID: request.id, reply: "reject" })
+          seen.push(`${projectID ?? "its folder"}, saved for ${saved === directory ? "it" : "another"}: ${isPassed ? "passes" : "asked"}`)
+        }
+      }
+      expect(seen).toEqual(["its folder", "first-commit", "remote"].flatMap((name) => [`${name}, saved for another: asked`, `${name}, saved for it: passes`]))
+      fs.rmSync(rulesFile(), { force: true })
     }),
   )
 

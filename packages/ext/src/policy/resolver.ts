@@ -252,6 +252,8 @@ export interface ToolPolicyStoreOptions {
   readonly account: () => string
   /** Workspace identity of the plugin's Location (project id, or `user-global` outside git — #1994). */
   readonly workspace: () => string
+  /** The name of the Location's folder, which stays when the engine calls its project something else (`folderNames`). */
+  readonly folder?: () => string
   /** Managed cap reader (production: `readManagedPolicy()`; the system directory cannot be replaced by env). */
   readonly managed?: () => Promise<ManagedPolicyResult>
   /**
@@ -262,6 +264,18 @@ export interface ToolPolicyStoreOptions {
   readonly write?: ToolPolicyWriter
   /** Optional reader of package-declared MCP tool limits from the runtime snapshot. */
   readonly packageLimits?: () => { readonly revision: string; readonly judge: ToolPolicyPackageLayer }
+}
+
+/**
+ * What two documents of one project say: `own` of its folder first, and `shared`, of every copy of the repository, on what that says nothing
+ * of. One nobody can read may hold a deny, so it counts for both.
+ */
+function layered(own: PolicyLoadResult, shared: PolicyLoadResult): PolicyLoadResult {
+  if (own.status === "quarantined" || shared.status === "absent") return own
+  if (shared.status === "quarantined" || own.status === "absent") return shared
+  const key = (record: ToolPolicyRecord) => selectorKey(renamedSelector(record.selector))
+  const said = new Set(own.doc.records.map(key))
+  return { status: "ok", doc: { ...own.doc, records: [...own.doc.records, ...shared.doc.records.filter((record) => !said.has(key(record)))] } }
 }
 
 /** The document writer behind `setRecord` / `removeRecord` / `reset` (DESIGN-engine-config-fence §4.5). */
@@ -311,6 +325,12 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
     account: options.account(),
     workspace: scope === "user" ? USER_GLOBAL_WORKSPACE : options.workspace(),
   })
+  // The documents of a scope, the one that decides first. A change goes to each, so what a copy of the repository begins with is what it was.
+  const partitions = (scope?: ToolPolicyTargetScope): ToolPolicyPartition[] => {
+    const part = partition(scope)
+    const folder = part.workspace === USER_GLOBAL_WORKSPACE ? undefined : options.folder?.()
+    return folder === undefined || folder === part.workspace ? [part] : [{ account: part.account, workspace: folder }, part]
+  }
 
   const reported = new Set<string>()
   const report = (loaded: PolicyLoadResult) => {
@@ -326,7 +346,7 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
   const snapshot = async (scope?: ToolPolicyTargetScope): Promise<ToolPolicySnapshot> => {
     const managed = await managedRead()
     const part = partition(scope)
-    const loaded = loadPolicyDocument(options.baseDir, part)
+    const loaded = partitions(scope).map((item) => loadPolicyDocument(options.baseDir, item)).reduce(layered)
     const pkg = options.packageLimits?.()
     const pkgSuffix = pkg && pkg.revision !== "pkg:absent" ? `+${pkg.revision}` : ""
     report(loaded)
@@ -359,26 +379,31 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
   }
   // One chain per document (documentChain): a whole «read → check → await the write» finishes before the next change to the same file
   // starts, whichever store asked; a failure fails its own caller only and the chain goes on.
-  const mutate = (
+  const mutate = async (
     scope: ToolPolicyTargetScope,
     description: string,
     change: (records: readonly ToolPolicyRecord[]) => readonly ToolPolicyRecord[],
   ) => {
-    const part = partition(scope)
-    return documentChain(policyFilePath(options.baseDir, part), async () => {
+    const parts = partitions(scope)
+    const readable = (part: ToolPolicyPartition) => {
       const loaded = loadPolicyDocument(options.baseDir, part)
       if (loaded.status === "quarantined")
         throw new ToolPolicyWriteError(
           "quarantined",
           `refusing to ${description}: policy document is quarantined (${loaded.reason}); reset to defaults first`,
         )
-      const records = loaded.status === "ok" ? loaded.doc.records : []
-      try {
-        await write.save(part, change(records))
-      } catch (error) {
-        throw new ToolPolicyWriteError("io", error instanceof Error ? error.message : String(error))
-      }
-    })
+      return loaded.status === "ok" ? loaded.doc.records : []
+    }
+    for (const part of parts)
+      await documentChain(policyFilePath(options.baseDir, part), async () => {
+        // None is changed while one of them cannot be.
+        parts.forEach(readable)
+        try {
+          await write.save(part, change(readable(part)))
+        } catch (error) {
+          throw new ToolPolicyWriteError("io", error instanceof Error ? error.message : String(error))
+        }
+      })
   }
 
   return {
@@ -398,9 +423,10 @@ export function createToolPolicyStore(options: ToolPolicyStoreOptions): ToolPoli
         const key = selectorKey(renamedSelector(selector))
         return renamedRecords(records).records.filter((item) => selectorKey(item.selector) !== key)
       }),
-    reset: (scope) => {
-      const part = partition(scope)
-      return documentChain(policyFilePath(options.baseDir, part), () => write.reset(part))
+    reset: async (scope) => {
+      const backups: { backup?: string }[] = []
+      for (const part of partitions(scope)) backups.push(await documentChain(policyFilePath(options.baseDir, part), () => write.reset(part)))
+      return backups.find((item) => item.backup !== undefined) ?? {}
     },
     partitionOf: partition,
   }

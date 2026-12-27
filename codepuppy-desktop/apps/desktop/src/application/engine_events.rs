@@ -272,6 +272,11 @@ impl ServerScope {
         self.stays_down() && self.news.left_open.contains(session) && !self.is_asked_for(session)
     }
 
+    /// No engine said yet what `chat` is at.
+    pub(super) fn leaves_open(&mut self, chat: Option<SessionId>) {
+        self.news.left_open.extend(chat);
+    }
+
     /// Whether the projects and chats are on their way.
     pub(super) fn is_listing_chats(&self) -> bool {
         self.news.chats.is_due(&())

@@ -23,6 +23,7 @@ mod wave2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
@@ -231,6 +232,47 @@ fn an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back() {
     talk.is_named();
     talk.goes_on();
     talk.quits();
+}
+
+/// What waited in the queue as the application ended is asked for in the next run. No engine starts there: it is tried as
+/// often as after a loss and no more. The page says so with a way by hand, and that one press goes on with the message.
+#[test]
+fn what_an_earlier_run_sent_is_looked_for_as_often_as_an_engine_comes_by_itself_and_then_with_a_press() {
+    let mut talk = Talk::begun("lost-before");
+    fill(&mut talk.rt, COMPOSER, "and tell me");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "that it waits there", |rt| node(rt, QUEUE).is_some() && node(rt, HELD).is_none());
+    let Talk { world, host, rt, session } = talk;
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    world.engine.state().broken = true;
+    let host = world.start();
+    let mut rt = window(&host);
+    host.open_chat_session(id_of(&rt), Some(SessionId::new(session.as_str()).unwrap())).unwrap();
+    refresh(&mut rt);
+    assert!(shows(&rt, "and tell me"), "{:?}", drawn(&rt));
+    until(&mut rt, "the end of the tries", |rt| {
+        world.clock.advance_millis(1_000);
+        node(rt, OUT_OF_REACH).is_some()
+    });
+    let failed = world.engine.state().failed_starts;
+    for _ in 0..5 {
+        world.clock.advance_millis(3_600_000);
+        refresh(&mut rt);
+    }
+    assert_eq!(world.engine.state().failed_starts, failed, "nobody tries any more by himself");
+    assert!(failed <= 10 && shows(&rt, "and tell me"), "{failed} {:?}", drawn(&rt));
+
+    world.engine.state().broken = false;
+    press(&mut rt, READ_AGAIN);
+    until(&mut rt, "what became of it", |_| {
+        host.session_snapshot().outgoing.values().all(|sent| !sent.is_from_restart())
+    });
+    until(&mut rt, "the message where it was", |rt| node(rt, QUEUE).is_some());
+    assert_eq!(world.engine.prompts_of("and tell me"), 1);
+    drop(rt);
+    host.shutdown(PATIENCE);
 }
 
 /// The user hears of a turn they do not look at as of one that failed, once, and the notice leads to it.

@@ -559,7 +559,7 @@ impl HostCore {
         }
         if rec.is_from_restart() {
             if self.server.engine().is_some() {
-                self.start_next_engine();
+                self.chat_waits_for_engine(rec.submission.session_id.clone());
             } else if self.server.prompts().is_none() {
                 self.come_back_outgoing(id, None);
             }

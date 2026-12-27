@@ -1151,8 +1151,9 @@ impl HostCore {
         {
             props.held_up_by = Some(Message::AccountUnreachable);
         }
-        if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
-            *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
+        // Also of a chat nothing was read of yet.
+        if session.is_some_and(|session| self.server.is_out_of_reach(session)) {
+            props.execution = feature_conversation::ExecutionView::Disconnected { pending_reconcile: false };
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;

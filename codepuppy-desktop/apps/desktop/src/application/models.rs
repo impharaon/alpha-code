@@ -1049,27 +1049,16 @@ impl HostCore {
             Err(field) => return Err(own.refuse_form(window, field)),
         };
         let service = models_binding::place_of(&typed);
-        let account = self.account.service();
-        let key_to_stage = match models_binding::typed_key(&form) {
-            Some(typed_key) => Some(typed_key),
-            None => match self.models.stored_key(account, window, &form) {
-                Some((old_at, old_key)) if old_at != service => {
-                    let has_cred = self.models.custom_service_state(&old_at.provider).is_some_and(|(_, c)| c);
-                    if has_cred || account.and_then(|a| a.service_key(&old_at)).is_some() {
-                        match old_key {
-                            Some(key) => Some(key),
-                            None if account.is_none() => return Err(HostError::AccountUnavailable),
-                            None => {
-                                return Err(self.own::<ModelsScope>().refuse_form(window, CustomProviderField::ApiKey));
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            },
-        };
+        let typed_key = models_binding::typed_key(&form);
+        let move_from = form
+            .editing
+            .as_ref()
+            .and_then(|id| {
+                self.models
+                    .custom_service_state(id)
+                    .map(|(a, _)| ServiceAt { provider: id.clone(), address: a.to_owned() })
+            })
+            .filter(|old| *old != service);
         let seq = self.kernel.submitted;
         form.editing = Some(service.provider.clone());
         if let Some(open) = self.own::<ModelsScope>().form_mut(window) {
@@ -1077,29 +1066,41 @@ impl HostCore {
             (open.saving, open.problem) = (Some(seq), None);
         }
         let save = FormSave { window, seq, typed, read, service, key: None };
-        let begun = match key_to_stage {
-            Some(key) => self.store_form_key(save.clone(), key),
-            None => {
-                let (cseq, next, write) = self.models.form_write(save.clone());
-                self.submit(write)
-                    .map(|_| {
-                        self.models.custom_error = None;
-                        self.apply_models_event(ModelsEvent::CustomSaveQueued { seq: cseq, next });
-                    })
-                    .map_err(HostError::from)
-            }
+        let begun = if typed_key.is_some() || move_from.is_some() {
+            self.store_form_key(save.clone(), typed_key, move_from)
+        } else {
+            let (cseq, next, write) = self.models.form_write(save.clone());
+            self.submit(write)
+                .map(|_| {
+                    self.models.custom_error = None;
+                    self.apply_models_event(ModelsEvent::CustomSaveQueued { seq: cseq, next });
+                })
+                .map_err(HostError::from)
         };
         begun.or_else(|error| self.custom_form_ended(&save, Err(error)))
     }
 
-    fn store_form_key(&mut self, mut save: FormSave, api_key: Redacted<String>) -> Result<(), HostError> {
+    fn store_form_key(
+        &mut self,
+        mut save: FormSave,
+        typed_key: Option<Redacted<String>>,
+        move_from: Option<ServiceAt>,
+    ) -> Result<(), HostError> {
         let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, seq, service, lost) = (save.window, save.seq, save.service.clone(), Box::new(save.clone()));
         let store = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
-            let (service, before) = (save.service.clone(), account.service_key(&save.service));
-            let stored = account.apply(codepuppy_account::Command::SetServiceKey { service, api_key: api_key.clone() });
-            save.key = stored.is_ok().then_some((api_key, before));
-            let stored = stored.map(|_| ()).map_err(HostError::Account);
+            let stored = account.ensure_keys_known().and_then(|()| {
+                let Some(api_key) = typed_key.or_else(|| move_from.as_ref().and_then(|old| account.service_key(old)))
+                else {
+                    return Ok(());
+                };
+                let (service, before) = (save.service.clone(), account.service_key(&save.service));
+                let res =
+                    account.apply(codepuppy_account::Command::SetServiceKey { service, api_key: api_key.clone() });
+                save.key = res.is_ok().then_some((api_key, before));
+                res.map(|_| ())
+            });
+            let stored = stored.map_err(HostError::Account);
             Box::new(move |_, _, effects| {
                 effects.settle(ModelsEffect::FormKeyed { save: Box::new(save), stored });
                 effects.look_again(ModelsEffect::LooseKeys);
@@ -1201,7 +1202,7 @@ impl HostCore {
             return self.register_when_due();
         };
         let loose = !self.keyed_services().is_subset(&kept);
-        let Some(service) = self.account.service().cloned().filter(|_| loose) else {
+        let Some(service) = self.account.service().cloned().filter(|s| s.are_keys_known() && loose) else {
             return self.register_when_due();
         };
         let window = self.models.registers.or_else(|| self.windows.newest());
@@ -3815,5 +3816,123 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    struct TestLockableSealer {
+        locked: AtomicBool,
+    }
+
+    impl CredentialSealer for TestLockableSealer {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            Ok(plaintext.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+            self.seal(sealed)
+        }
+    }
+
+    fn start_sealer_host(
+        root: &Root,
+        engine: &Arc<Engine>,
+        sealer: Arc<TestLockableSealer>,
+        facts: AccountFacts,
+        order: StartOrder,
+    ) -> DesktopHost {
+        let sealed: Arc<dyn codepuppy_storage::CredentialSealer> = sealer;
+        let composition =
+            compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealed.clone())
+                .unwrap()
+                .with_package_sealer(sealed);
+        composition.desktop_host(config(root, facts, CatalogFacts::default()), environment(root, engine, order))
+    }
+
+    fn raw_disk_service_keys(root: &Root, sealer: &Arc<TestLockableSealer>) -> Vec<(String, String, String)> {
+        let layout = codepuppy_storage::resolve_data_layout(&root.layout()).unwrap();
+        let sealed: Arc<dyn codepuppy_storage::CredentialSealer> = Arc::clone(sealer) as _;
+        let store = codepuppy_storage::CredentialFileStore::new(&layout, Arc::new(PlatformWriteHardening), sealed);
+        store
+            .read_keys()
+            .unwrap()
+            .services()
+            .map(|(at, key)| (at.provider.as_str().to_owned(), at.address.clone(), key.expose_secret().clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a6_repair_a_unread_or_locked_keystore_keeps_address_key_and_draft() {
+        use feature_models::providers::ProvidersAction;
+
+        const OLD_URL: &str = "https://lab.example.com/v1";
+        const NEW_URL: &str = "https://moved.example.com/v1";
+
+        let root = Root::new();
+        let sealer = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        let engine = Engine::over(&root, &[]);
+        let host = start_sealer_host(
+            &root,
+            &engine,
+            Arc::clone(&sealer),
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let mut p1 = Page::open(&host);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+        drop((p1, host));
+
+        // Cold restart while the key store is locked: keys cannot be read at startup.
+        sealer.locked.store(true, Ordering::SeqCst);
+        let engine2 = Engine::over(&root, &[]);
+        let host2 = start_sealer_host(
+            &root,
+            &engine2,
+            Arc::clone(&sealer),
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let lab = ProviderId::new("my-lab").unwrap();
+        let mut p2 = Page::open(&host2);
+        host2.core.borrow_mut().show_providers(p2.window);
+        p2.settle();
+        host2.providers_action(p2.window, ProvidersAction::Edit(lab)).unwrap();
+        p2.draw();
+        host2.core.borrow_mut().type_in_form(p2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        p2.draw();
+        p2.press("models/provider-save");
+
+        let locked_problem = p2.form().and_then(|f| f.problem);
+        let locked_draft_url = p2.form().map(|f| f.base_url);
+        let disk_url_while_locked = root.stored()[0]["baseURL"].as_str().unwrap().to_owned();
+        drop((p2, host2));
+
+        // Unlock and restart: original (OLD_URL, API_KEY) must still be intact.
+        sealer.locked.store(false, Ordering::SeqCst);
+        let engine3 = Engine::over(&root, &[]);
+        let host3 = start_sealer_host(
+            &root,
+            &engine3,
+            Arc::clone(&sealer),
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let mut p3 = Page::open(&host3);
+        p3.settle();
+        let keys_after_unlock = raw_disk_service_keys(&root, &sealer);
+        drop((p3, host3));
+
+        assert_eq!(
+            (disk_url_while_locked.as_str(), locked_draft_url.as_deref(), locked_problem, keys_after_unlock),
+            (
+                OLD_URL,
+                Some(NEW_URL),
+                Some(FormProblem::NotSaved(codepuppy_ui::Message::AppKeychainUnavailable)),
+                vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+            )
+        );
     }
 }

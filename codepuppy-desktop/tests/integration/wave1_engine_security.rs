@@ -2619,14 +2619,19 @@ mod launch_inputs {
 
         let plain = folder("plain");
         let sha1 = "console.log(crypto.createHash('sha1').update(process.argv[1]).digest('hex'))";
-        let hashed = std::process::Command::new(on_path("node"))
-            .args(["-e", sha1, &format!("directory:{}", plain.as_str())])
-            .output()
-            .unwrap();
-        assert_eq!(named(&plain).as_deref(), Some(String::from_utf8(hashed.stdout).unwrap().trim()));
+        // `directoryID` of `packages/core/src/project.ts`.
+        let by_folder = |folder: &str| {
+            let hashed = std::process::Command::new(on_path("node"))
+                .args(["-e", sha1, &format!("directory:{folder}")])
+                .output()
+                .unwrap();
+            Some(String::from_utf8(hashed.stdout).unwrap().trim().to_owned())
+        };
+        assert_eq!(named(&plain), by_folder(plain.as_str()));
         let repository = folder("repository");
         git("repository", &["init", "--quiet"]);
-        assert_eq!(named(&repository), None, "nothing tells this repository from another");
+        let new = by_folder(root.join("repository").to_str().unwrap());
+        assert_eq!(named(&repository), new, "nothing but its folder tells a new one from another");
         git("repository", &["commit", "--quiet", "--allow-empty", "-m", "first"]);
         git("repository", &["commit", "--quiet", "--allow-empty", "-m", "second"]);
         let first = git("repository", &["rev-list", "--max-parents=0", "HEAD"]);

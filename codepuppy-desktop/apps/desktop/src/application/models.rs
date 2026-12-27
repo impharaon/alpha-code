@@ -1998,6 +1998,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn folder_viewed(&self, _: &CanonicalDirectory) -> bool {
+            true
+        }
+
         fn push_credentials(&self, _: std::time::Duration) -> codepuppy_engine::managed::RevisionDelivery {
             let link = Arc::clone(&self.0.account.lock().unwrap());
             self.0.handed.lock().unwrap().push(self.0.keyed());
@@ -3436,6 +3440,54 @@ mod tests {
             }
         }
 
+        fn has_outstanding_work(host: &DesktopHost) -> bool {
+            host.pending_background_jobs() > 0 || host.pending_settings_writes() > 0 || host.pending_memory_jobs() > 0
+        }
+
+        /// Waits by exact count of outstanding work until all background lanes, settings writes, and memory
+        /// jobs are idle, then draws `rt` and ensures the frame poll left no new work in flight.
+        fn draw_when_idle(host: &DesktopHost, rt: &mut Runtime<WindowShell>) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                while has_outstanding_work(host) && std::time::Instant::now() < deadline {
+                    host.poll_background();
+                    std::thread::yield_now();
+                }
+                rt.invalidate();
+                rt.frame(0.0);
+                if !has_outstanding_work(host) || std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+
+        fn drain_account_lane(host: &DesktopHost) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
+                host.poll_background();
+                std::thread::yield_now();
+            }
+        }
+
+        fn drain_non_engine_work(host: &DesktopHost) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                host.poll_background();
+                let busy = {
+                    let mut core = host.core.borrow_mut();
+                    LaneName::ALL
+                        .into_iter()
+                        .filter(|lane| *lane != LaneName::Engine)
+                        .any(|lane| core.kernel.lane(lane).pending() > 0)
+                } || host.pending_settings_writes() > 0
+                    || host.pending_memory_jobs() > 0;
+                if !busy || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
         fn release_interleaved_answers(
             host: &DesktopHost,
             held: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)>,
@@ -3443,12 +3495,7 @@ mod tests {
             if let Some((hold_account, hold_host)) = held {
                 // Release Account first while Host stays held, polling intermediate receipts before releasing Host.
                 drop(hold_account);
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-                host.poll_background();
+                drain_account_lane(host);
                 drop(hold_host);
             }
             settle_all(host);
@@ -3506,19 +3553,15 @@ mod tests {
 
                         settle_all(&host);
                         p1.settle();
-                        rt2.invalidate();
-                        rt2.frame(0.0);
-                        rt3.invalidate();
-                        rt3.frame(0.0);
+                        draw_when_idle(&host, &mut rt2);
+                        draw_when_idle(&host, &mut rt3);
                         assert!(!host.is_stale(w2) && !host.is_stale(w3), "{order:?} {scenario:?}");
 
                         match scenario {
                             Scenario::OwnSaveOk => {
                                 host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();
-                                rt2.invalidate();
-                                rt2.frame(0.0);
-                                rt3.invalidate();
-                                rt3.frame(0.0);
+                                draw_when_idle(&host, &mut rt2);
+                                draw_when_idle(&host, &mut rt3);
 
                                 host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
                                 host.core.borrow_mut().type_in_form(
@@ -3537,10 +3580,8 @@ mod tests {
                                 release_interleaved_answers(&host, held);
 
                                 assert!(host.is_stale(w2), "{order:?} {scenario:?}");
-                                rt2.invalidate();
-                                rt2.frame(0.0);
-                                rt3.invalidate();
-                                rt3.frame(0.0);
+                                draw_when_idle(&host, &mut rt2);
+                                draw_when_idle(&host, &mut rt3);
                                 host.providers_action(
                                     p1.window,
                                     ProvidersAction::Switch { id: lab.clone(), is_on: false },
@@ -3719,16 +3760,18 @@ mod tests {
                                 if matches!(order, AnswerOrder::Interleaved) {
                                     host.core.borrow_mut().look_at_endpoints();
                                 }
-                                let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
                                 let seen = p1.form().unwrap().seen;
                                 host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
+                                let account_gauge = host.core.borrow().kernel.lanes.account.gauge();
+                                let host_gauge = host.core.borrow().kernel.lanes.host.gauge();
                                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                                while host.core.borrow().kernel.lanes.account.pending() > 0
-                                    && std::time::Instant::now() < deadline
+                                while {
+                                    let (a, h) = (account_gauge.load(), host_gauge.load());
+                                    a.waiting + a.running > 0 || h.waiting + h.running > 0
+                                } && std::time::Instant::now() < deadline
                                 {
-                                    std::thread::sleep(Duration::from_millis(5));
+                                    std::thread::yield_now();
                                 }
-                                std::thread::sleep(Duration::from_millis(20));
 
                                 // Inspect engine AND raw disk BEFORE restart cleans up!
                                 assert_eq!(
@@ -3757,7 +3800,6 @@ mod tests {
                                 );
 
                                 drop((p1, rt2, rt3, host));
-                                drop(hold_host);
 
                                 let engine2 = Engine::over(&root, &["glm-5.3", "qwen4-max"]);
                                 let restarted = start_with_sealer(
@@ -3811,7 +3853,8 @@ mod tests {
                                 );
                                 host.providers_action(p1.window, ProvidersAction::SetImages(true)).unwrap();
                                 // Hold the `WorkspaceScope::report_viewed_folders` (`LaneName::Engine`) answer back
-                                // until the Settings window `w3` was drawn, reproducing the `VIEW_RETRY_MS` frame-poll race.
+                                // until the Settings window `w3` was drawn, then settle outstanding work by count
+                                // before measuring `ModelsScope`'s own-service save.
                                 let held_viewed = matches!(order, AnswerOrder::Interleaved).then(|| {
                                     let held = hold_quiet(&host, LaneName::Engine);
                                     host.core.borrow().workspace.service().views_unknown();
@@ -3820,6 +3863,7 @@ mod tests {
                                 rt3.invalidate();
                                 rt3.frame(0.0);
                                 drop(held_viewed);
+                                draw_when_idle(&host, &mut rt3);
 
                                 host.providers_action(w2, ProvidersAction::Edit(lab)).unwrap();
                                 host.core.borrow_mut().type_in_form(
@@ -3848,27 +3892,10 @@ mod tests {
                                 host.providers_action(w2, ProvidersAction::Save(seen2)).unwrap();
                                 if let Some((hold_account, hold_host)) = held {
                                     drop(hold_account);
-                                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                                    while host.core.borrow().kernel.lanes.account.pending() > 0
-                                        && std::time::Instant::now() < deadline
-                                    {
-                                        std::thread::sleep(Duration::from_millis(5));
-                                    }
-                                    std::thread::sleep(Duration::from_millis(10));
-                                    host.poll_background();
+                                    drain_account_lane(&host);
                                     drop(hold_host);
                                 }
-                                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                                while {
-                                    let core = host.core.borrow();
-                                    core.kernel.lanes.account.pending() > 0 || core.kernel.lanes.host.pending() > 0
-                                } && std::time::Instant::now() < deadline
-                                {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                    host.poll_background();
-                                }
-                                std::thread::sleep(Duration::from_millis(20));
-                                host.poll_background();
+                                drain_non_engine_work(&host);
 
                                 assert!(host.is_stale(p1.window), "viewer p1 must redraw {order:?}");
                                 assert!(

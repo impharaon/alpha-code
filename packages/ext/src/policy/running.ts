@@ -24,7 +24,8 @@ export type BackgroundCommand = RefusedWriteCall & { readonly command: unknown; 
 /** Ends kept against a start or a "still running" that comes after them. A forgotten one costs a question, no more. */
 const ENDS_KEPT = 1_000
 const RUNNING_KEY = Symbol.for("codepuppy.ext.policy.running")
-const isSame = (a: Location | undefined, b: Location) => a?.directory === b.directory && a.workspaceID === b.workspaceID
+/** Answers in its own Location, and is unavailable from the moment the engine gave that one up (OpenCode 2.6.7 `Rpc.close`). */
+const OWN = { id: "codepuppy.running", methods: { isOpen: { input: {}, output: {} } }, events: {} } as const
 const isOf = (command: { sessionID: string; callID?: unknown }, { activity: { ref } }: RunningCall) => ref.sessionID === command.sessionID && ref.callID === command.callID
 
 /** What the engine said until now may still be on its way to us: it is here after this. */
@@ -43,7 +44,7 @@ export function createRunning(report: (op: "enter" | "leave", command: RunningCo
   const homes = new Map<string, Location>()
   /** `context.location` of each Location, one object from its opening to its closing, with the context while the extension is loaded in it. */
   const open = new Map<Location, Plugin.Context | undefined>()
-  /** The engine gave them up. */
+  /** The engine gave them up, as they said themselves. */
   const givenUp = new WeakSet<Location>()
   /** A step keeps its Location until it is done, also one that was given up, and the extension can be loaded again in it meanwhile. */
   const isClosed = (location: Location) => givenUp.has(location) && !open.get(location) && ![...calls.values()].some((call) => call.location === location)
@@ -91,32 +92,26 @@ export function createRunning(report: (op: "enter" | "leave", command: RunningCo
     /** Hears what happens for the Location of `context` until it is stopped. */
     watch(context: Plugin.Context) {
       const { location } = context
-      if (open.get(location) === context) return async () => {}
-      change(() => {
-        // The engine opens a folder again only after it gave up the opening before (`packages/core/src/location-services.ts`).
-        if (!open.has(location)) for (const before of open.keys()) if (isSame(before, location)) givenUp.add(before)
-        open.set(location, context)
-      })
+      change(() => open.set(location, context))
+      void context.rpc.register(OWN, { isOpen: async () => true })
       const controller = new AbortController()
       void (async () => {
-        for await (const event of context.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted", "location.shutdown"], signal: controller.signal })) {
-          if (event.type === "location.shutdown") {
-            if (isSame(event.location, location)) givenUp.add(location)
-          } else if (event.type !== "shell.created") over(event.data.id)
+        for await (const event of context.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted"], signal: controller.signal })) {
+          if (event.type !== "shell.created") over(event.data.id)
           else {
             const { id, metadata: { sessionID, callID } } = event.data.info
             if (typeof sessionID !== "string") continue
             const all = [...open.keys()].filter((own) => !isClosed(own))
-            const named = all.filter((own) => isSame(event.location, own))
+            const named = all.filter((own) => event.location?.directory === own.directory && event.location.workspaceID === own.workspaceID)
             const home = homes.get(id) ?? [...calls.values()].find((call) => isOf({ sessionID, callID }, call))?.location ?? (named.length === 1 ? named[0] : undefined)
             began({ shellID: id, sessionID, ...(typeof callID === "string" ? { callID } : {}), locations: home ? [home] : all, isKnown: home !== undefined })
           }
         }
       })().catch(() => { if (!controller.signal.aborted) console.warn("policy: the stream of command events ended") })
       return async () => {
-        // The engine says that it gives a Location up before it unloads this.
         await heard()
         controller.abort()
+        if (!(await context.rpc(OWN).isOpen({}).catch((error) => error?.type !== "rpc.unavailable"))) givenUp.add(location)
         if (open.get(location) === context) change(() => open.set(location, undefined))
       }
     },

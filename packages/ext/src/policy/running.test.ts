@@ -38,17 +38,20 @@ async function twoLocations(engine: Engine, chats: string[], worksIn: (there: Op
   const at = () => engine.sessions.get(chats[0]!)!.directory
   const openAt = (directory: string) => [...engine.openings].filter((opening) => opening.directory === directory)
   const old = () => [...engine.openings].find((opening) => openAt(opening.directory)[0] === opening && openAt(opening.directory).length > 1)
-  const reload = (directory: string): Step => ({
+  const reload = (directory: string, isNewOneFirst = false): Step => ({
     can: () => openAt(directory).length < 3,
     run: async () => {
       const opening = openAt(directory).at(-1)
-      if (worksIn(openAt(at()).at(-1)!) === opening) engine.evict(opening!)
+      const isAtWork = worksIn(openAt(at()).at(-1)!) === opening
+      if (isNewOneFirst) await engine.open(directory)
+      if (isAtWork) engine.evict(opening!)
       else await engine.close(opening!)
-      await engine.open(directory)
+      if (!isNewOneFirst) await engine.open(directory)
     },
   })
   const steps: Record<string, Step> = {
     "reload /a": reload("/a"),
+    "reload /a, the new one is there first": reload("/a", true),
     "reload /b": reload("/b"),
     "load the extension of /a again": { run: async () => { for (const opening of openAt("/a")) await engine.loadAgain(opening) } },
     // The chats are elsewhere before anybody hears of it.

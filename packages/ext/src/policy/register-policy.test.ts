@@ -3614,7 +3614,7 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     let own: unknown
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, inside: async (ctx) => {
       own = ctx.location
-      watching.push(running().watch(ctx), running().watch({ location: { ...ctx.location }, event: { async *subscribe() {} } } as never))
+      watching.push(running().watch(ctx), running().watch(Object.create(ctx, { location: { value: { ...ctx.location } } })))
     } })
     yield* startsInBackground(session.id, "call_own")
     const command = () => running().commands().find((command) => command.sessionID === session.id)

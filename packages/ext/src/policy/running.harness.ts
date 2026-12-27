@@ -227,6 +227,8 @@ export function engineProcess() {
       },
       tool: { hook },
       permission: { hook },
+      // Its own one, which the engine closes when it gives the Location up.
+      rpc: Object.assign(() => ({ isOpen: async () => { if ([...evicted].some((opening) => opening.context === context)) throw { type: "rpc.unavailable" }; return true } }), { register: async () => {} }),
     } as unknown as Plugin.Context
     hooksOf.set(context, hooks)
     return context

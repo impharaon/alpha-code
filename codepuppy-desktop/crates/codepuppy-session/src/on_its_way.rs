@@ -378,22 +378,21 @@ impl SessionService {
         }
     }
 
-    /// Moves `Here` new-chat outgoing records across a data clear when `written_since` is true, returning
-    /// every other `Here` outgoing record in `before` back to its draft.
-    pub fn transfer_outgoing_across_clear(&mut self, before: &mut SessionService, written_since: bool) {
-        let ids: Vec<MessageId> = before.snapshot.outgoing.keys().cloned().collect();
-        for id in ids {
-            let keep = before
-                .snapshot
-                .outgoing
-                .get(&id)
-                .is_some_and(|rec| written_since && rec.key.session.is_none() && rec.place.is_here());
-            if keep {
-                if let Some(rec) = before.snapshot.outgoing.remove(&id) {
-                    self.goes_on_outgoing(id, rec);
-                }
-            } else if before.snapshot.outgoing.get(&id).is_some_and(|rec| rec.place.is_here()) {
+    /// The data root was emptied, and every chat that `before` has went with it. When that is not the first time, what
+    /// was written for new chats is `written_since` then and of none of them: this one goes on with it as it is, on its
+    /// way or not. Every other message that waits in `before` is a draft there again.
+    pub fn goes_on_since_clear(&mut self, before: &mut SessionService, written_since: bool) {
+        if written_since {
+            self.takes_over_new_chats(before);
+        }
+        let is_kept = |rec: &OutgoingRecord| written_since && rec.key.session.is_none();
+        let waits = before.snapshot.outgoing.iter().filter(|(_, rec)| rec.place.is_here());
+        let waits: Vec<_> = waits.map(|(id, rec)| (id.clone(), is_kept(rec))).collect();
+        for (id, is_kept) in waits {
+            if !is_kept {
                 before.finish_outgoing_return_to_draft(&id);
+            } else if let Some(rec) = before.snapshot.outgoing.remove(&id) {
+                self.goes_on_outgoing(id, rec);
             }
         }
         before.snapshot.sync_outgoing_to_unsent();

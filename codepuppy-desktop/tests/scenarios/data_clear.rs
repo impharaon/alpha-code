@@ -522,10 +522,11 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
 
 /// The files are gone and the host has not heard of it when another window goes on: what it typed until the
 /// wipe goes, and what it types from then on is not of the data root that went: it is kept as any text that
-/// was not sent. So it is when something was saved beside, which has the data root emptied once more.
+/// was not sent. So it is when something was saved beside, which has the data root emptied once more, and when its
+/// window was closed meanwhile.
 #[test]
 fn what_is_typed_after_the_data_root_was_emptied_stays() {
-    for saves in [false, true] {
+    for (saves, closes) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = TempRoot::new("clear-typing", BuildChannel::Dev);
         let outside = Outside::new(CountingEngine::managed());
         let (host, window, _rt) = start(&outside, &root, &Arc::default());
@@ -546,17 +547,22 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
             std::thread::yield_now();
         }
         type_in("after the wipe").unwrap();
+        if closes {
+            host.close_window(other);
+        }
         if saves {
             host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
         }
         poll_until(&host, "the clear", is_over);
         host.flush_background();
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
-        assert_eq!(host.draft(other), "after the wipe", "saves: {saves}");
+        if !closes {
+            assert_eq!(host.draft(other), "after the wipe", "saves: {saves}");
+        }
         // Nothing is written again but what the next start finds in the new chat.
         let left = files(&root.path).into_iter().map(|(path, text)| (path, String::from_utf8(text).unwrap()));
         let left: Vec<_> = left.collect();
-        let [(kept, text)] = left.as_slice() else { panic!("{left:?}") };
+        let [(kept, text)] = left.as_slice() else { panic!("saves: {saves}, closes: {closes}: {left:?}") };
         assert!(kept.ends_with("state/drafts.json") && text.contains("after the wipe"), "{left:?}");
         assert!(!text.contains("before the wipe"), "{text}");
     }

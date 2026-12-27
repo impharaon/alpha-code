@@ -1194,6 +1194,27 @@ impl SessionService {
         self.snapshot.submissions.insert(id, record);
     }
 
+    /// Every draft of a new chat of `before` goes on here by its identity: in its composer, or for the next new chat once
+    /// its window is closed. What nobody knew of the messages in one is of an engine whose chats are gone.
+    pub(crate) fn takes_over_new_chats(&mut self, before: &SessionService) {
+        fn of_new<V: Clone>(all: &BTreeMap<DraftKey, V>) -> BTreeMap<DraftKey, V> {
+            all.iter().filter(|(key, _)| key.session.is_none()).map(|(key, of)| (key.clone(), of.clone())).collect()
+        }
+        let had = &before.snapshot;
+        (self.snapshot.drafts, self.snapshot.comments) = (of_new(&had.drafts), of_new(&had.comments));
+        self.snapshot.chosen_tiers = of_new(&had.chosen_tiers);
+        self.snapshot.picked_models = of_new(&had.picked_models);
+        self.back = of_new(&before.back);
+        self.typed = TypedTexts { last: before.typed.last, composers: of_new(&before.typed.composers) };
+        self.typed.composers.values_mut().for_each(|composer| composer.was.unclear.clear());
+        let drafts = had.unsent.drafts.iter().filter(|(_, kept)| kept.key.session.is_none());
+        self.snapshot.unsent.drafts = drafts.map(|(id, kept)| (*id, kept.clone())).collect();
+        self.snapshot.unsent.drafts.values_mut().for_each(|kept| kept.written.unclear.clear());
+        self.shown.shown = before.shown.shown.iter().filter(|key| key.session.is_none()).cloned().collect();
+        (self.closed, self.composing) = (before.closed.clone(), before.composing.clone());
+        self.composing.retain(|key| key.session.is_none());
+    }
+
     /// Goes on with the drafts of `since` that none of its composers has, which `typed` are.
     pub(crate) fn drafts_join(&mut self, since: &UnsentTexts, typed: &TypedTexts) {
         let is_shown = |id: DraftId| typed.composers.values().any(|composer| since.shown_in(composer) == Some(id));

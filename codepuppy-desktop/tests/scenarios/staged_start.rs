@@ -34,7 +34,7 @@ use codepuppy_desktop::{
 };
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
-use codepuppy_platform::PlatformWorkspaceFs;
+use codepuppy_platform::{PlatformWorkspaceFs, TransportFailure};
 use codepuppy_ui::{Command, ThemeChoice};
 use codepuppy_workspace::WorkspaceFsPorts;
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
@@ -487,9 +487,11 @@ fn pending_cloud_runs_are_of_the_account_that_was_restored_and_wait_once_it_leav
     let first = outside.start(&root);
     let (window, rt) = open_drawn(&first, Surface::Account);
     sign_in(&first, &outside, window, SUBJECT);
+    // The request leaves this machine and its answer is lost before the network goes away.
+    outside.http.fail(TransportFailure::ConnectionLost);
     let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
     let outcome = first.cloud_dispatch(&call).unwrap();
-    assert!(matches!(outcome, DispatchOutcome::Unconfirmed { .. }), "the network is gone: {outcome:?}");
+    assert!(matches!(outcome, DispatchOutcome::Unconfirmed { .. }), "the answer was lost: {outcome:?}");
     let sends = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/v1/cloud/jobs")).count();
     let before = sends();
     drop((rt, first));

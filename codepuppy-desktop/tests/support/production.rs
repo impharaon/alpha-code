@@ -504,6 +504,10 @@ impl ScriptedHttp {
         self.answers.lock().unwrap().push_back(Ok(response));
     }
 
+    pub fn fail(&self, failure: TransportFailure) {
+        self.answers.lock().unwrap().push_back(Err(failure));
+    }
+
     pub fn hold(&self) -> Arc<StepGate> {
         let gate = Arc::new(StepGate::default());
         *self.gate.lock().unwrap() = Some(Arc::clone(&gate));

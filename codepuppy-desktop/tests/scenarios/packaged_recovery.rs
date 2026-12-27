@@ -34,10 +34,11 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec};
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, EngineGeneration};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_desktop::{NoticeClicks, Notices, Surface};
+use codepuppy_engine::life::{Fact as LifeFact, Life, Need as LifeNeed, Next as LifeNext};
 use codepuppy_platform::system::notifications::NotificationTarget;
 use entrypoints::*;
 use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP};
@@ -45,6 +46,29 @@ use packaged::*;
 use serde_json::{Value, json};
 use support::*;
 use told::Told;
+
+/// The automatic recovery pauses and count owned by [`Life`], without hardcoding numbers here.
+fn recovery_pauses() -> Vec<Duration> {
+    let mut life = Life::default();
+    let mut now_ns = 0u64;
+    let mut generation = 1u64;
+    let first = EngineGeneration::new(generation);
+    life.take(LifeFact::Starts(first), MonotonicInstant::from_nanos(now_ns));
+    life.take(LifeFact::Started(first), MonotonicInstant::from_nanos(now_ns));
+    life.take(LifeFact::Ended(first), MonotonicInstant::from_nanos(now_ns));
+    let mut pauses = Vec::new();
+    while let LifeNext::BringBack(pause) = life.next(LifeNeed::Nobody, MonotonicInstant::from_nanos(now_ns)) {
+        pauses.push(pause);
+        now_ns += u64::try_from(pause.as_nanos()).unwrap();
+        generation += 1;
+        let next = EngineGeneration::new(generation);
+        life.take(LifeFact::BringingBack, MonotonicInstant::from_nanos(now_ns));
+        life.take(LifeFact::Starts(next), MonotonicInstant::from_nanos(now_ns));
+        life.take(LifeFact::NotStarted(next), MonotonicInstant::from_nanos(now_ns));
+        life.take(LifeFact::NotBroughtBack, MonotonicInstant::from_nanos(now_ns));
+    }
+    pauses
+}
 
 /// Has the model run `calls`, waits until `began` says that they are under way, and ends the engine.
 fn cut_off(run: &mut Run, calls: &[(&str, Value)], waits: Option<&str>, began: &Path) -> u32 {
@@ -99,21 +123,41 @@ fn a_turn_that_is_cut_off_says_so_and_what_waits_goes_out_once() {
 #[test]
 #[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
 fn an_engine_that_does_not_come_back_is_brought_back_by_hand() {
+    let pauses = recovery_pauses();
+    let limit = pauses.len();
+    assert!(limit > 0, "life.rs must allow at least one automatic recovery");
     let bench = Bench::new("gives-up");
     let mut run = Run::start(&bench);
     run.greets();
     let mut ended = 0;
     while node(&run.rt, OUT_OF_REACH).is_none() {
-        assert!(ended < 10, "it starts engines without an end");
+        assert!(ended <= limit, "it started more than {limit} automatic recoveries after the first loss");
+        let killed_at = bench.machine.world.clock.monotonic();
         let gone = run.chat.kills();
         ended += 1;
         let chat = Rc::clone(&run.chat);
         run.wait("the next engine, or that there is none", |rt| {
             bench.time_passes();
-            (chat.pid().is_some_and(|pid| pid != gone) && node(rt, "conversation/syncing").is_none())
-                || node(rt, OUT_OF_REACH).is_some()
+            chat.pid().is_some_and(|pid| pid != gone) || node(rt, OUT_OF_REACH).is_some()
         });
+        if node(&run.rt, OUT_OF_REACH).is_none() {
+            let pause = pauses[ended - 1];
+            let elapsed = Duration::from_nanos(bench.machine.world.clock.monotonic().saturating_elapsed_since(killed_at));
+            assert!(
+                elapsed >= pause,
+                "recovery #{ended} arrived after {elapsed:?}, before life.rs pause {pause:?}"
+            );
+        }
     }
+    assert_eq!(ended, limit + 1, "expected 1 initial loss + {limit} automatic recoveries from life.rs before giving up");
+    // After giving up, advancing past the longest pause must not start another engine automatically.
+    let longest = pauses.last().copied().unwrap_or_default();
+    bench.machine.world.clock.advance_millis(u32::try_from(longest.as_millis()).unwrap() + 1_000);
+    for _ in 0..5 {
+        refresh(&mut run.rt);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(node(&run.rt, OUT_OF_REACH).is_some() && run.chat.pid().is_none(), "it restarted after giving up");
     press(&mut run.rt, READ_AGAIN);
     run.is_back(0);
     run.wait("the chat", |rt| node(rt, OUT_OF_REACH).is_none());

@@ -355,7 +355,8 @@ impl DataTable {
                 .items_center()
                 .child(inner)
         });
-        let line = col().key(item_key(&self.key, index)).role("row").w_full().min_w(0.0).py(6.0).gap(2.0).children(cells);
+        let line =
+            col().key(item_key(&self.key, index)).role("row").w_full().min_w(0.0).py(6.0).gap(2.0).children(cells);
         if self.rows[index].is_group {
             line.fill(palette.subtle_background.color())
         } else {
@@ -395,7 +396,8 @@ impl Part for DataTable {
         let least: f32 = widths.iter().map(|width| width + 2.0 * SIDE).sum();
         let rows_key = format!("{}:rows", self.key);
         let available = draw.memory.width_of(&rows_key);
-        let is_stacked = self.is_set() && (!draw.has_room_for_columns() || (available > 0.0 && least > available + 0.5));
+        let is_stacked =
+            self.is_set() && (!draw.has_room_for_columns() || (available > 0.0 && least > available + 0.5));
 
         let count = self.rows.len();
         let table = if is_stacked {
@@ -452,7 +454,8 @@ impl Part for DataTable {
             (!places[at].is_empty()).then(|| row().items_center().gap(4.0).children(draw.nodes(places[at])))
         };
         let bar = (!places[TITLE].is_empty() || !places[ACTIONS].is_empty()).then(|| {
-            let title = draw.beside_buttons(wrapping_row().min_w(0.0).gap(8.0)).min_w(0.0).children(draw.in_row(places[TITLE]));
+            let title =
+                draw.beside_buttons(wrapping_row().min_w(0.0).gap(8.0)).min_w(0.0).children(draw.in_row(places[TITLE]));
             let bar = wrapping_row().w_full().min_w(0.0).min_h(44.0).gap(8.0).pl(SIDE).pr(8.0).py(6.0);
             bar.border_sides([0.0, 0.0, 1.0, 0.0], faint).child(title).children(buttons(ACTIONS))
         });
@@ -468,7 +471,8 @@ impl Part for DataTable {
                 .children(buttons(FOOTER))
         });
         // The line has a place of its own around the rows.
-        let card = col().key(&*self.key).w_full().min_w(0.0).px(1.0).py(1.0).radius(radius::LG).clip_rounded(radius::LG);
+        let card =
+            col().key(&*self.key).w_full().min_w(0.0).px(1.0).py(1.0).radius(radius::LG).clip_rounded(radius::LG);
         let card = outlined(card.fill(palette.panel_background.color()), palette.border);
         // What scrolls sideways is at least as wide as its place unless it says how wide it is itself.
         let rows = col().key(rows_key.clone()).w_full().min_w(0.0);

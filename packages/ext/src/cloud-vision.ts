@@ -77,7 +77,14 @@ export function cloudVisionAccess(bridge: Pick<HubBridge, "cloudAccess" | "cloud
   return {
     ok: true,
     send: async (body, signal) => {
-      const reply = await bridge.cloudCall({ tool: "cloud_vision", input: body, call, timeoutMs: timeoutMs + BRIDGE_MARGIN_MS, signal })
+      const reply = await bridge.cloudCall({
+        tool: "cloud_vision",
+        input: body,
+        call,
+        timeoutMs: timeoutMs + BRIDGE_MARGIN_MS,
+        signal,
+        awaitReplyAfterCancel: true,
+      })
       if (reply.ok) return { ok: true, output: reply.output }
       if ("failure" in reply)
         return { ok: false, ...(reply.status ? { status: reply.status } : {}), code: reply.failure.code, message: reply.failure.message, failure: reply.failure }
@@ -412,20 +419,23 @@ export class VisionSession {
       flight.waiters += 1
     } else {
       const controller = new AbortController()
-      const promise = run(controller.signal)
+      const created = { promise: undefined as unknown as Promise<VisionOutcome>, controller, waiters: 1 }
+      created.promise = run(controller.signal)
         .then((outcome) => {
           if (outcome.ok) this.transcripts.set(key, outcome.text)
           return outcome
         })
-        .finally(() => this.inflight.delete(inflightKey))
-      flight = { promise, controller, waiters: 1 }
+        .finally(() => {
+          if (this.inflight.get(inflightKey) === created) this.inflight.delete(inflightKey)
+        })
+      flight = created
       this.inflight.set(inflightKey, flight)
     }
     const active = flight
     const recordOutcome = (outcome: VisionOutcome): VisionOutcome => {
-      if (outcome.ok) {
+      if (outcome.ok || !isUncertainVisionOutcome(outcome)) {
         if (unresolvedKey) this.unresolved.delete(unresolvedKey)
-      } else if (unresolvedKey && isUncertainVisionOutcome(outcome)) {
+      } else if (unresolvedKey) {
         this.unresolved.set(unresolvedKey, outcome)
       }
       return outcome
@@ -442,7 +452,10 @@ export class VisionSession {
         if (settled) return
         settled = true
         active.waiters = Math.max(0, active.waiters - 1)
-        if (active.waiters === 0) active.controller.abort()
+        if (active.waiters === 0) {
+          if (this.inflight.get(inflightKey) === active) this.inflight.delete(inflightKey)
+          active.controller.abort()
+        }
         resolve(
           recordOutcome({
             ok: false,

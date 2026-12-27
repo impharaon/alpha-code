@@ -1,20 +1,98 @@
 //! The form of a cloud task: what the ability asks for, what the platform says before the task is sent and
 //! how far it is after that, as [`feature_customization::cloud_task`] draws it.
 
-use codepuppy_cloud::delivery::DiskFailure;
+use std::collections::{BTreeMap, BTreeSet};
+
+use codepuppy_cloud::delivery::{DiskFailure, LocalIoFailure};
 use codepuppy_cloud::{
-    Delivery, JobPhase, Lacks, RunActivity, RunPhase, TaskAdmission, TaskControl, TaskField, TaskForm, Verdict,
+    Admission, AdmissionCache, AdmissionSaid, CloudFailure, Delivery, DispatchOutcome, DomainError as CloudError,
+    EnvelopeRefusal, FirstPartyCloudTool, JobPhase, Lacks, RunActivity, RunPhase, Stopping, TaskAdmission, TaskControl,
+    TaskField, TaskForm, Verdict,
 };
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, grouped};
 use feature_customization::cloud_task::{
     CloudTaskCancel, CloudTaskControl, CloudTaskFailure, CloudTaskField, CloudTaskGate, CloudTaskStep,
     CloudTaskVerdict, CloudTaskView, CloudTaskWay,
 };
 
-use crate::application::cloud::tasks::{Admission, Said, TaskPage, TaskStep, trouble_of};
+use crate::application::cloud::tasks::{ShownTask, TaskKey, TaskPage, TaskStep};
 
 /// Lines of a text that takes several.
 const ROWS: u8 = 6;
+
+pub(crate) fn trouble(words: Message, way: Option<CloudTaskWay>) -> CloudTaskFailure {
+    CloudTaskFailure { words: words.into(), way }
+}
+
+pub(crate) fn unknown_send() -> CloudTaskFailure {
+    trouble(Message::CloudTaskUnknownSend, Some(CloudTaskWay::Retry))
+}
+
+pub(crate) fn no_folder() -> CloudTaskFailure {
+    trouble(Message::CloudTaskNoFolder, None)
+}
+
+/// What a code of the platform means for whoever wants a task (`cloud-failure-copy.ts`).
+pub(crate) fn trouble_of(code: &str) -> Option<CloudTaskFailure> {
+    let (words, way) = match code {
+        "not-authenticated" | "unauthorized" => (Message::CloudTaskSignInFirst, Some(CloudTaskWay::SignIn)),
+        "account_allowance_exhausted" => (Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
+        "account_wallet_insufficient" => (Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
+        "account_suspended" => (Message::CloudTaskSuspended, None),
+        "pipeline_kind_retired" => (Message::CloudTaskRetired, None),
+        "pipeline_input_invalid" | "unknown_pipeline_kind" => (Message::CloudTaskChanged, None),
+        _ => return None,
+    };
+    Some(trouble(words, way))
+}
+
+/// Why the platform did not take a request.
+pub(crate) fn refused(failure: &CloudFailure) -> CloudTaskFailure {
+    let known = match failure {
+        CloudFailure::Unauthorized => trouble_of("unauthorized"),
+        CloudFailure::PaymentRequired { code } | CloudFailure::InvalidRequest { code } => {
+            code.as_deref().and_then(trouble_of)
+        }
+        _ => None,
+    };
+    known.unwrap_or_else(|| trouble(Message::CloudTaskRefused, None))
+}
+
+pub(crate) fn stop_failure(came: &Stopping) -> Option<CloudTaskFailure> {
+    match came {
+        Stopping::Accepted | Stopping::Unknown | Stopping::Refused(CloudFailure::RateLimited) => None,
+        Stopping::Ended => Some(trouble(Message::CloudTaskCancelRejected, None)),
+        Stopping::Refused(failure) => Some(refused(failure)),
+    }
+}
+
+/// What came of a task that was to be sent.
+pub(crate) enum Sent {
+    Taken(RequestId),
+    Failed(CloudTaskFailure),
+    /// Its account has left: nobody is there to be told.
+    Left,
+    Error(CloudError),
+}
+
+pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, catalog: &I18nCatalog) -> Sent {
+    Sent::Failed(match outcome {
+        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken(request_id),
+        Ok(DispatchOutcome::Refused { failure, .. }) => refused(&failure),
+        Ok(DispatchOutcome::NotReceived { .. }) => trouble(Message::CloudTaskUnreachable, None),
+        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Sent::Left,
+        Ok(_) => unknown_send(),
+        Err(CloudError::Envelope(EnvelopeRefusal::TooLarge { .. }) | CloudError::Payload(_)) => {
+            trouble(Message::CloudTaskTooLarge, None)
+        }
+        Err(CloudError::Envelope(EnvelopeRefusal::Secrets { first, .. })) => {
+            let words = catalog.filled(Message::CloudTaskSecrets, &first.field);
+            CloudTaskFailure { words: ChoiceLabel::Text(words), way: None }
+        }
+        Err(error) => return Sent::Error(error),
+    })
+}
 
 /// What a form is drawn from.
 pub(crate) struct Shown<'a> {
@@ -48,9 +126,19 @@ pub(crate) fn kind_name(kind: Option<&str>) -> Message {
     }
 }
 
-/// Whether `run` no longer holds the form from starting another task.
-pub(crate) fn is_over(run: &RunActivity) -> bool {
-    run.allows_next_task()
+pub(crate) fn tool_name(tool: FirstPartyCloudTool, kind: Option<&str>) -> Message {
+    match tool {
+        FirstPartyCloudTool::ImageGenerate => Message::ToolTitleCloudImageGenerate,
+        FirstPartyCloudTool::Vision => Message::ToolTitleCloudVision,
+        FirstPartyCloudTool::WebSearch => Message::ToolTitleCloudWebSearch,
+        FirstPartyCloudTool::WebFetch => Message::ToolTitleCloudWebFetch,
+        FirstPartyCloudTool::Decide => Message::ToolTitleCloudDecide,
+        FirstPartyCloudTool::VideoUnderstand => Message::ToolTitleCloudVideoUnderstand,
+        FirstPartyCloudTool::Dispatch => kind_name(kind),
+        FirstPartyCloudTool::AccountStatus => Message::ToolTitleCloudAccountStatus,
+        FirstPartyCloudTool::Status => Message::ToolTitleCloudStatus,
+        FirstPartyCloudTool::Cancel => Message::ToolTitleCloudCancel,
+    }
 }
 
 /// `fen` in yuan.
@@ -77,8 +165,8 @@ fn said_as(label: &ChoiceLabel, catalog: &I18nCatalog) -> String {
     }
 }
 
-fn field(own: &TaskField, page: &TaskPage) -> CloudTaskField {
-    let typed = page.typed.get(&own.name).cloned();
+fn field(own: &TaskField, values: &BTreeMap<String, String>) -> CloudTaskField {
+    let typed = values.get(&own.name).cloned();
     let control = match &own.control {
         TaskControl::Text { is_long: false, .. } => CloudTaskControl::Line(typed.unwrap_or_default()),
         TaskControl::Text { .. } => CloudTaskControl::Text { value: typed.unwrap_or_default(), rows: ROWS },
@@ -112,14 +200,14 @@ fn account(said: Option<&TaskAdmission>) -> Vec<(Message, Option<ChoiceLabel>)> 
     rows
 }
 
-fn verdict(said: &Said, catalog: &I18nCatalog) -> Option<CloudTaskVerdict> {
+fn verdict(said: &AdmissionSaid, catalog: &I18nCatalog) -> Option<CloudTaskVerdict> {
     let general = || CloudTaskFailure { words: Message::CloudTaskRefused.into(), way: None };
     let refused = |code: &str| trouble_of(code).unwrap_or_else(general);
     Some(match said {
-        Said::Asked | Said::Nothing => return None,
-        Said::SignedOut => CloudTaskVerdict { refused: Some(refused("unauthorized")), hold: None },
-        Said::Refused(code) => CloudTaskVerdict { refused: Some(refused(code)), hold: None },
-        Said::Told(told) => match told.verdict.as_ref()? {
+        AdmissionSaid::Asked | AdmissionSaid::Nothing => return None,
+        AdmissionSaid::SignedOut => CloudTaskVerdict { refused: Some(refused("unauthorized")), hold: None },
+        AdmissionSaid::Refused(code) => CloudTaskVerdict { refused: Some(refused(code)), hold: None },
+        AdmissionSaid::Told(told) => match told.verdict.as_ref()? {
             Verdict::Taken => CloudTaskVerdict { refused: None, hold: hold(told, catalog) },
             Verdict::Refused(code) => {
                 // How much would be set aside says how much is missing.
@@ -130,73 +218,169 @@ fn verdict(said: &Said, catalog: &I18nCatalog) -> Option<CloudTaskVerdict> {
     })
 }
 
+const fn disk_words(failure: LocalIoFailure) -> Message {
+    match failure.disk() {
+        DiskFailure::NoSpace => Message::WorkspaceDiskFull,
+        DiskFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
+        DiskFailure::ParentBlocked => Message::AppDataBlocked,
+        DiskFailure::Other => Message::WorkspaceDiskFailed,
+    }
+}
+
 fn step_of_ended(run: &RunActivity, is_copied: bool) -> CloudTaskStep {
     let has_arrived = run.delivery == Some(Delivery::Saved) || run.answer.is_some() || !run.saved_files.is_empty();
-    let Some(order) = run.order.as_ref().filter(|_| has_arrived) else { return CloudTaskStep::Open };
-    let job = run.job.as_ref().map_or("", |job| job.as_str());
+    if !has_arrived {
+        return CloudTaskStep::Open;
+    }
+    let folder = if run.phase == RunPhase::Answered {
+        match (&run.order, run.saved_files.first()) {
+            (Some(order), Some(first)) => format!("{}/{first}", order.folder.as_str()),
+            _ => String::new(),
+        }
+    } else {
+        let Some(order) = run.order.as_ref() else { return CloudTaskStep::Open };
+        let job = run.job.as_ref().map_or("", |job| job.as_str());
+        format!("{}/.codepuppy/runs/{job}", order.folder.as_str())
+    };
     CloudTaskStep::Done {
-        folder: format!("{}/.codepuppy/runs/{job}", order.folder.as_str()),
+        folder,
         answer: run.answer.clone(),
         files: run.saved_files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_owned()).collect(),
         is_copied,
     }
 }
 
-/// How far the task is, and why it came to nothing.
-fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
+fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (CloudTaskStep, Option<CloudTaskFailure>) {
     let failed = |words: Message| Some(CloudTaskFailure { words: words.into(), way: None });
     let retry = |words: Message| Some(CloudTaskFailure { words: words.into(), way: Some(CloudTaskWay::Retry) });
-    let run = match (&shown.page.step, shown.run) {
-        (TaskStep::Choosing { .. } | TaskStep::Sending, _) => return (CloudTaskStep::Sending, None),
-        (TaskStep::Open | TaskStep::Sent { .. }, Some(run)) => run,
-        (TaskStep::Open | TaskStep::Sent { .. }, None) => return (CloudTaskStep::Open, None),
-    };
-    let cancel = match (run.is_stopping, shown.is_stop_asked) {
+    let cancel = match (run.is_stopping, is_stop_asked) {
         (true, _) => CloudTaskCancel::Stopping,
         (_, true) => CloudTaskCancel::Asked,
         _ => CloudTaskCancel::No,
     };
     let running = |said: Message, cancel| (CloudTaskStep::Running { said, cancel }, None);
-    let ended = || step_of_ended(run, shown.page.is_copied);
+    let ended = || step_of_ended(run, is_copied);
     match (run.phase, run.delivery) {
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Saved)) => (ended(), None),
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::LocalBlocked(failure))) => {
-            let words = match failure.disk() {
-                DiskFailure::NoSpace => Message::WorkspaceDiskFull,
-                DiskFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
-                DiskFailure::ParentBlocked => Message::AppDataBlocked,
-                DiskFailure::Other => Message::WorkspaceDiskFailed,
-            };
-            (ended(), retry(words))
+        (RunPhase::Job(JobPhase::Completed) | RunPhase::Answered, Some(Delivery::Saved)) => (ended(), None),
+        (RunPhase::Job(JobPhase::Completed) | RunPhase::Answered, Some(Delivery::LocalBlocked(failure))) => {
+            (ended(), retry(disk_words(failure)))
         }
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed)) => (ended(), retry(Message::CloudTaskSaveFailed)),
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed))
+        | (RunPhase::Answered, Some(Delivery::Failed | Delivery::Fetching | Delivery::Retrying)) => {
+            (ended(), retry(Message::CloudTaskSaveFailed))
+        }
+        (RunPhase::Answered, None) => (ended(), None),
         (RunPhase::Job(JobPhase::Completed), _) => running(Message::CloudTaskCompleted, CloudTaskCancel::Over),
         (RunPhase::Job(JobPhase::Failed | JobPhase::Cancelled), _) => (
             CloudTaskStep::Open,
             run.failure.as_deref().and_then(trouble_of).or_else(|| failed(Message::CloudTaskRunFailed)),
         ),
         (RunPhase::NotReceived, _) => (CloudTaskStep::Open, failed(Message::CloudTaskUnreachable)),
+        (RunPhase::Unconfirmed, _) => (CloudTaskStep::Open, retry(Message::CloudTaskUnknownSend)),
         (RunPhase::Job(JobPhase::Running | JobPhase::Blocked | JobPhase::Cancelling), _) => {
             running(Message::CloudTaskProgress, cancel)
         }
-        (RunPhase::Accepted | RunPhase::Job(JobPhase::Queued) | RunPhase::Unconfirmed, _) => {
-            running(Message::CloudTaskQueued, cancel)
+        (RunPhase::Accepted | RunPhase::Job(JobPhase::Queued), _) => running(Message::CloudTaskQueued, cancel),
+    }
+}
+
+/// How far the task is, and why it came to nothing.
+fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
+    match (&shown.page.step, shown.run) {
+        (TaskStep::Choosing { .. } | TaskStep::Sending, _) => (CloudTaskStep::Sending, None),
+        (TaskStep::Open | TaskStep::Sent { .. }, Some(run)) => {
+            step_of_run(run, shown.page.is_copied, shown.is_stop_asked)
         }
+        (TaskStep::Open | TaskStep::Sent { .. }, None) => (CloudTaskStep::Open, None),
+    }
+}
+
+pub(crate) struct PageInput<'a> {
+    pub(crate) shown: &'a [ShownTask],
+    pub(crate) pages: &'a BTreeMap<TaskKey, TaskPage>,
+    pub(crate) copied: &'a BTreeSet<RequestId>,
+    pub(crate) runs: &'a [RunActivity],
+    pub(crate) account: Option<&'a AccountId>,
+    pub(crate) epoch: AccountEpoch,
+    pub(crate) gate: CloudTaskGate,
+    pub(crate) admissions: &'a AdmissionCache,
+    pub(crate) is_told: bool,
+    pub(crate) include_standalone: bool,
+}
+
+pub(crate) fn page_views(
+    input: &PageInput<'_>,
+    catalog: &I18nCatalog,
+    is_stop_asked: impl Fn(&CloudJobId) -> bool,
+) -> Vec<CloudTaskView> {
+    let blank = TaskPage::default();
+    let is_named = input.shown.len() != 1;
+    let mut claimed = BTreeSet::new();
+    let mut views: Vec<CloudTaskView> = input
+        .shown
+        .iter()
+        .map(|ShownTask { key, form }| {
+            let page = input.pages.get(key).unwrap_or(&blank);
+            let run = page.run_for_form(form, input.account, input.runs);
+            if let Some(r) = run {
+                claimed.insert(r.request_id.clone());
+            }
+            let is_stop_asked = run.and_then(|r| r.job.as_ref()).is_some_and(&is_stop_asked);
+            view(
+                &Shown {
+                    form,
+                    page,
+                    gate: input.gate,
+                    admission: input.admissions.get(&form.kind, input.epoch),
+                    run,
+                    is_stop_asked,
+                    is_named,
+                    is_told: input.is_told,
+                },
+                catalog,
+            )
+        })
+        .collect();
+    if input.include_standalone {
+        for run in input.runs.iter().filter(|r| r.is_unclaimed_attention(&claimed)) {
+            let stop = run.job.as_ref().is_some_and(&is_stop_asked);
+            views.push(standalone_view(run, input.copied.contains(&run.request_id), stop));
+        }
+    }
+    views
+}
+
+pub(crate) fn standalone_view(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> CloudTaskView {
+    let (step, failure) = step_of_run(run, is_copied, is_stop_asked);
+    CloudTaskView {
+        name: Some(tool_name(run.tool, run.kind.as_deref()).into()),
+        sends: Vec::new(),
+        fields: Vec::new(),
+        gate: CloudTaskGate::Ready,
+        account: Vec::new(),
+        verdict: None,
+        tells_cost: false,
+        waits_for: None,
+        step,
+        failure,
+        can_dismiss: run.may_put_aside(),
+        is_entry_only: true,
     }
 }
 
 pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
     let Shown { form, page, gate, .. } = *shown;
     let (step, came) = step(shown);
+    let values = form.effective_values(&page.typed, shown.run);
     let is_busy = matches!(step, CloudTaskStep::Sending | CloudTaskStep::Running { .. });
     let said = shown.admission.filter(|_| gate == CloudTaskGate::Ready);
     let told = said.and_then(|own| match &own.said {
-        Said::Told(told) => Some(Some(told)),
+        AdmissionSaid::Told(told) => Some(Some(told)),
         _ if is_busy && own.last.is_some() => Some(own.last.as_ref()),
-        Said::Asked => Some(None),
+        AdmissionSaid::Asked => Some(None),
         _ => None,
     });
-    let waits_for = form.lacks(&page.typed).map(|lacks| {
+    let waits_for = form.lacks(&values).map(|lacks| {
         let (words, own) = match lacks {
             Lacks::Empty(own) => (Message::CloudTaskFillFirst, own),
             Lacks::Unfit(own) => (Message::CloudTaskUnfit, own),
@@ -206,13 +390,15 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
     CloudTaskView {
         name: shown.is_named.then(|| kind_name(Some(&form.kind)).into()),
         sends: if shown.is_told { Vec::new() } else { form.sends.clone() },
-        fields: form.fields.iter().map(|own| field(own, page)).collect(),
+        fields: form.fields.iter().map(|own| field(own, &values)).collect(),
         gate,
         account: told.map(account).unwrap_or_default(),
         verdict: said.filter(|_| !page.is_quiet).and_then(|own| verdict(&own.said, catalog)),
-        tells_cost: said.is_none_or(|own| own.said == Said::Nothing),
+        tells_cost: said.is_none_or(|own| own.said == AdmissionSaid::Nothing),
         waits_for,
         step,
         failure: page.failure.clone().or(came),
+        can_dismiss: shown.run.is_some_and(RunActivity::may_put_aside),
+        is_entry_only: false,
     }
 }

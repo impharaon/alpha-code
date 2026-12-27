@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, RequestId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::activity::{RunActivity, RunPhase};
 use crate::tools::{CloudToolCall, FirstPartyCloudTool};
 use crate::{AccountNow, DomainError};
 
@@ -103,6 +104,44 @@ fn count(value: Option<&Value>) -> Option<usize> {
 }
 
 impl TaskForm {
+    /// Parses a non-code-review cloud ability catalog entry matching `only` (`id` + `TaskForm`).
+    pub fn catalog_entry(entry: &Value, only: Option<&str>) -> Option<(String, Self)> {
+        let form = Self::of(entry).filter(|form| form.kind != CODE_REVIEW)?;
+        let id = entry.get("id")?.as_str().filter(|id| only.is_none_or(|only| only == *id))?;
+        Some((id.to_owned(), form))
+    }
+
+    /// Finds the `RunActivity` attached to this form: an explicitly sent request of this window,
+    /// or after a restart the newest attention-needing run of `account` for `self.kind`.
+    pub fn attached_run<'a>(
+        &self,
+        sent: Option<(&RequestId, &AccountId)>,
+        account: Option<&AccountId>,
+        runs: &'a [RunActivity],
+    ) -> Option<&'a RunActivity> {
+        match sent {
+            Some((req, acct)) => runs.iter().find(|r| (&r.request_id, &r.account) == (req, acct)),
+            None => runs.iter().find(|r| account.is_some_and(|a| r.reattaches_to(a, &self.kind))),
+        }
+    }
+
+    /// Merges live `typed` form inputs over any persisted `request_body` of an unconfirmed `run`.
+    pub fn effective_values(
+        &self,
+        typed: &BTreeMap<String, String>,
+        run: Option<&RunActivity>,
+    ) -> BTreeMap<String, String> {
+        let mut values = run
+            .filter(|r| r.phase == RunPhase::Unconfirmed)
+            .and_then(|r| r.request_body.as_deref())
+            .map(|body| self.typed_from_body(body))
+            .unwrap_or_default();
+        for (k, v) in typed {
+            values.insert(k.clone(), v.clone());
+        }
+        values
+    }
+
     /// The form of the `entry` of a package; `None` when it is no cloud ability.
     pub fn of(entry: &Value) -> Option<Self> {
         let behavior = entry.get("behavior").filter(|_| entry.get("kind").and_then(Value::as_str) == Some("cloud"))?;
@@ -204,7 +243,44 @@ impl TaskForm {
     pub fn prepare(&self, values: &BTreeMap<String, String>, current: &AccountNow) -> Option<PreparedTask> {
         let account = current.id.clone()?;
         let task = self.compose(values)?;
-        Some(PreparedTask { task, kind: self.kind.clone(), account, epoch: current.epoch })
+        Some(PreparedTask { task, kind: self.kind.clone(), account, epoch: current.epoch, resend_of: None })
+    }
+
+    /// Restores the field values (`input.<field>`) from a persisted task request body so an
+    /// unconfirmed run reattached after a restart shows what was filled in (I-46).
+    pub fn typed_from_body(&self, body: &[u8]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Ok(parsed) = serde_json::from_slice::<Value>(body) else { return out };
+        let Some(input) = parsed.get("input").and_then(Value::as_object) else { return out };
+        for field in &self.fields {
+            if let Some(val) = input.get(&field.name).and_then(Value::as_str) {
+                out.insert(field.name.clone(), val.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Prepares a re-ask of an existing [`RunPhase::Unconfirmed`] run under its original
+    /// `request_id` and persisted body when the form holds that unconfirmed task (I-46).
+    pub fn prepare_or_reask(
+        &self,
+        values: &BTreeMap<String, String>,
+        unconfirmed: Option<&RunActivity>,
+        current: &AccountNow,
+    ) -> Option<PreparedTask> {
+        if let Some(run) = unconfirmed.filter(|r| r.phase == RunPhase::Unconfirmed)
+            && let Some(body) = &run.request_body
+        {
+            let account = current.id.clone().filter(|a| *a == run.account)?;
+            return Some(PreparedTask {
+                task: body.clone(),
+                kind: self.kind.clone(),
+                account,
+                epoch: current.epoch,
+                resend_of: Some(run.request_id.clone()),
+            });
+        }
+        self.prepare(values, current)
     }
 }
 
@@ -216,6 +292,7 @@ pub struct PreparedTask {
     kind: String,
     account: AccountId,
     epoch: AccountEpoch,
+    resend_of: Option<RequestId>,
 }
 
 impl PreparedTask {
@@ -229,6 +306,10 @@ impl PreparedTask {
 
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    pub const fn resend_of(&self) -> Option<&RequestId> {
+        self.resend_of.as_ref()
     }
 
     /// Verifies that the exact sign-in (`AccountEpoch` and `AccountId`) that started this task is

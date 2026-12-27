@@ -198,7 +198,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if about.is_cloud() {
         children.push(listed_parts(props, about));
         // A form says itself what it sends.
-        let has_forms = props.cloud_tasks.len() >= about.parts.len();
+        let has_forms = props.cloud_tasks.iter().filter(|t| !t.is_entry_only).count() >= about.parts.len();
         children.extend(sent(about.parts.iter()).filter(|_| !has_forms));
         children.extend(cloud_task::forms(&props.cloud_tasks));
         return Some(children);

@@ -2,9 +2,32 @@
 //! what it has, and whether this kind of work is taken now. A hint only; the platform decides again when the
 //! task arrives.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_contracts::ports::MonotonicInstant;
 use serde::Deserialize;
 
 use crate::DomainError;
+use crate::jobs::{CloudFailure, DispatchOutcome};
+
+/// How long an answer about the account counts for a form that comes back.
+const ADMISSION_NANOS: u64 = 30_000_000_000;
+
+/// What the platform said of one kind of work when asked pre-flight.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AdmissionSaid {
+    /// It was asked, or is about to be.
+    #[default]
+    Asked,
+    Told(TaskAdmission),
+    /// It does not know the account.
+    SignedOut,
+    /// It does not take this kind of work, with its code.
+    Refused(String),
+    /// It gave no answer.
+    Nothing,
+}
 
 /// The account and what it may do now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,5 +139,102 @@ impl TaskAdmission {
             verdict,
             hold_fen,
         })
+    }
+
+    /// Classifies the outcome of a pre-flight `AccountStatus` check.
+    pub fn from_outcome(outcome: Result<&DispatchOutcome, &DomainError>) -> AdmissionSaid {
+        match outcome {
+            Ok(DispatchOutcome::Answered { body, .. }) => {
+                Self::decode(body).map_or(AdmissionSaid::Nothing, AdmissionSaid::Told)
+            }
+            Ok(DispatchOutcome::Refused { failure: CloudFailure::Unauthorized, .. }) => AdmissionSaid::SignedOut,
+            Ok(DispatchOutcome::Refused { failure: CloudFailure::InvalidRequest { code: Some(code) }, .. })
+                if matches!(code.as_str(), "pipeline_kind_retired" | "unknown_pipeline_kind") =>
+            {
+                AdmissionSaid::Refused(code.clone())
+            }
+            _ => AdmissionSaid::Nothing,
+        }
+    }
+}
+
+/// Cached pre-flight answer of one kind of work for one account epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    epoch: AccountEpoch,
+    pub said: AdmissionSaid,
+    /// Last full answer for this epoch, kept visible while a task is in flight.
+    pub last: Option<TaskAdmission>,
+    at: MonotonicInstant,
+    is_due: bool,
+    is_asked: bool,
+}
+
+/// Domain cache of pre-flight admissions keyed by task kind for the active account epoch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionCache {
+    entries: BTreeMap<String, Admission>,
+}
+
+impl AdmissionCache {
+    pub fn get(&self, kind: &str, epoch: AccountEpoch) -> Option<&Admission> {
+        self.entries.get(kind).filter(|known| known.epoch == epoch)
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.entries.values_mut().for_each(|known| known.is_due = true);
+    }
+
+    pub fn retain_epoch(&mut self, epoch: AccountEpoch) {
+        self.entries.retain(|_, known| known.epoch == epoch);
+    }
+
+    pub fn note_window_shown(
+        &mut self,
+        epoch: AccountEpoch,
+        now: MonotonicInstant,
+        before: &BTreeSet<String>,
+        shown: &BTreeSet<String>,
+    ) {
+        for kind in shown {
+            let is_new = !before.contains(kind);
+            let known = self.entries.entry(kind.clone()).or_insert_with(|| Admission {
+                epoch,
+                said: AdmissionSaid::Asked,
+                last: None,
+                at: now,
+                is_due: true,
+                is_asked: false,
+            });
+            known.is_due |= is_new && now.saturating_elapsed_since(known.at) > ADMISSION_NANOS;
+        }
+    }
+
+    pub fn due(&self, mut is_shown: impl FnMut(&String) -> bool) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(kind, known)| known.is_due && !known.is_asked && is_shown(kind))
+            .map(|(kind, _)| kind.clone())
+            .collect()
+    }
+
+    pub fn mark_asked(&mut self, kind: &str) {
+        if let Some(known) = self.entries.get_mut(kind) {
+            (known.said, known.is_due, known.is_asked) = (AdmissionSaid::Asked, false, true);
+        }
+    }
+
+    pub fn settle(&mut self, kind: &str, epoch: AccountEpoch, said: AdmissionSaid, at: MonotonicInstant) {
+        let Some(known) = self.entries.get_mut(kind).filter(|known| known.epoch == epoch) else { return };
+        if let AdmissionSaid::Told(admission) = &said {
+            known.last = Some(admission.clone());
+        }
+        (known.said, known.at, known.is_asked) = (said, at, false);
+    }
+
+    pub fn lost(&mut self, kind: &str, epoch: AccountEpoch) {
+        if let Some(known) = self.entries.get_mut(kind).filter(|known| known.epoch == epoch) {
+            (known.said, known.is_asked) = (AdmissionSaid::Nothing, false);
+        }
     }
 }

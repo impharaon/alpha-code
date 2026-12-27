@@ -13,14 +13,14 @@ use serde_json::Value;
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 use crate::artifact::ArtifactRef;
-use crate::jobs::{CloudContext, CloudFailure, CloudJobService, PendingRun};
+use crate::jobs::{CloudContext, CloudFailure, CloudJobService, LedgerExit, PendingRun};
 use crate::schedules::{About, read};
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, FirstPartyCloudTool};
 use crate::{AccountEpochPort, CloudStoragePorts, DomainError};
 
 /// The pauses after the first attempts that got no answer, and the pause after any later one.
-const SOON: [u64; 4] = [1, 2, 4, 8];
+pub(crate) const SOON: [u64; 4] = [1, 2, 4, 8];
 const SELDOM: u64 = 120;
 const SECOND: u64 = 1_000_000_000;
 
@@ -623,6 +623,10 @@ pub struct DueRun {
     /// Latest local disk/permission failure blocking file delivery, kept across restarts for page retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_failure: Option<LocalIoFailure>,
+    /// Terminal artifact/record failure on the last delivery attempt; stays persisted on disk
+    /// (not auto-polled) until the user retries (`hurry`) or puts it aside (I-46).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_failed: bool,
     pub created_at: UtcTimestamp,
     pub ended_at: UtcTimestamp,
     /// Per-file delivery plans and delivered records, persisted before writing bytes to disk (I-45/I-46).
@@ -695,17 +699,21 @@ impl Attempt {
     }
 }
 
-/// The attempts at the files of one job.
+/// The attempts at the files of one job or generated artifact.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tries {
-    count: usize,
-    at: MonotonicInstant,
+    pub(crate) count: usize,
+    pub(crate) at: MonotonicInstant,
 }
 
 impl Tries {
-    fn is_over(self, now: MonotonicInstant) -> bool {
+    pub(crate) fn is_over(self, now: MonotonicInstant) -> bool {
         let pause = SOON.get(self.count.saturating_sub(1)).copied().unwrap_or(SELDOM);
         now.saturating_elapsed_since(self.at) >= pause * SECOND
+    }
+
+    pub(crate) fn next(prev: Option<Self>, now: MonotonicInstant) -> Self {
+        Self { count: prev.map_or(0, |t| t.count) + 1, at: now }
     }
 }
 
@@ -733,6 +741,7 @@ impl DueRun {
             failure: status.failure.clone(),
             answer: status.answer(),
             local_failure: None,
+            delivery_failed: false,
             created_at: run.created_at,
             ended_at: now,
             files: Vec::new(),
@@ -752,6 +761,7 @@ impl DueRun {
             failure: run.failure.clone(),
             answer: run.answer.clone(),
             local_failure: None,
+            delivery_failed: false,
             created_at: run.created_at,
             ended_at: run.ended_at?,
             files: Vec::new(),
@@ -774,6 +784,7 @@ impl DueRun {
             kind: self.kind.clone(),
             created_at: self.created_at,
             order: Some(self.order.clone()),
+            request_body: None,
             failure: self.failure.clone(),
             ended_at: Some(self.ended_at),
             delivery: Some(delivery),
@@ -785,6 +796,9 @@ impl DueRun {
 
     /// How far it is after `tries`.
     pub(crate) fn delivery(&self, tries: &BTreeMap<CloudJobId, Tries>) -> Delivery {
+        if self.delivery_failed {
+            return Delivery::Failed;
+        }
         if let Some(failure) = self.local_failure {
             return Delivery::LocalBlocked(failure);
         }
@@ -811,7 +825,7 @@ impl CloudJobService {
     /// The jobs of `account` that ended and whose files are to be fetched `now`.
     pub fn due(&self, account: &AccountId, now: MonotonicInstant) -> Vec<DueRun> {
         let ledger = self.ledger();
-        let due = ledger.document.due.iter().filter(|due| due.account == *account);
+        let due = ledger.document.due.iter().filter(|due| due.account == *account && !due.delivery_failed);
         due.filter(|due| ledger.tries.get(&due.job).is_none_or(|tries| tries.is_over(now))).cloned().collect()
     }
 
@@ -839,7 +853,10 @@ impl CloudJobService {
     pub fn hurry(&self, job: &CloudJobId) -> bool {
         let mut ledger = self.ledger();
         ledger.tries.remove(job);
-        ledger.document.due.iter_mut().filter(|due| due.job == *job).for_each(|due| due.local_failure = None);
+        ledger.document.due.iter_mut().filter(|due| due.job == *job).for_each(|due| {
+            due.local_failure = None;
+            due.delivery_failed = false;
+        });
         let failed = ledger.take_undelivered(job);
         ledger.document.due.extend(failed.as_ref().and_then(DueRun::again));
         ledger.document.due.iter().any(|due| due.job == *job)
@@ -873,18 +890,29 @@ impl CloudJobService {
                         Attempt::LocalFailed(f) => Some(f),
                         _ => None,
                     };
-                    let changed = ledger.document.due[index].local_failure != local_failure;
-                    ledger.document.due[index].local_failure = local_failure;
-                    let count = ledger.tries.get(job).map_or(0, |t| t.count) + 1;
-                    ledger.tries.insert(job.clone(), Tries { count, at: now });
+                    let due = &mut ledger.document.due[index];
+                    let changed = due.local_failure != local_failure || due.delivery_failed;
+                    due.local_failure = local_failure;
+                    due.delivery_failed = false;
+                    let next = Tries::next(ledger.tries.get(job).copied(), now);
+                    ledger.tries.insert(job.clone(), next);
                     changed
                 }
-                Attempt::Saved | Attempt::Failed => {
+                Attempt::Saved => {
+                    if let Some(due) = ledger.exit_due_at(index, LedgerExit::DeliveredToUser) {
+                        ledger.keep_recent(due.activity(Delivery::Saved));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Attempt::Failed => {
                     ledger.tries.remove(job);
-                    let due = ledger.document.due.remove(index);
-                    let delivery = if attempt == Attempt::Saved { Delivery::Saved } else { Delivery::Failed };
-                    ledger.keep_recent(due.activity(delivery));
-                    true
+                    let due = &mut ledger.document.due[index];
+                    let changed = !due.delivery_failed || due.local_failure.is_some();
+                    due.local_failure = None;
+                    due.delivery_failed = true;
+                    changed
                 }
                 Attempt::Frozen => false,
             }

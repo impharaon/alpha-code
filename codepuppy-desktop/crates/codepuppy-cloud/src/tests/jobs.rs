@@ -482,6 +482,11 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         extra_callers: Vec::new(),
         attempts: 0,
         awaiting_handover: false,
+        request_body: None,
+        save_to: None,
+        saved_file: None,
+        local_failure: None,
+        delivery_failed: false,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
     let document = PendingRunsDocument {

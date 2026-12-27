@@ -1099,3 +1099,116 @@ fn i45_quota_exceeded_from_storage_surfaces_disk_full_on_page_and_recovers_on_re
     assert_eq!(world.platform.count(DISPATCH), 1, "wire POST count must remain 1");
     host.shutdown(PATIENCE);
 }
+
+/// P0 #3 (I-46): a task whose answer was never heard (`PreCommitted` / `Unconfirmed`) comes back on
+/// its page after a restart with what was typed and `"sent, outcome unknown"`, and asking again
+/// sends the SAME idempotency key and SAME body (1 charge, 1 executed job).
+#[test]
+fn i46_p0_3_unheard_task_returns_on_page_after_restart_and_resends_same_key_and_body() {
+    let world = World::new("cloud-task-p0-3-restart");
+    let (host, mut rt) = opened_on(&world);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    fill(&mut rt, QUESTION, "What is new after restart?");
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost, Fate::Lost, Fate::Lost].into());
+    start(&mut rt, START, Some(&folder));
+    assert_eq!((dispatched(&world).len(), world.platform.count(DISPATCH)), (1, 3));
+
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "installed package card", |rt| element(rt, "app/package/all/package:cloud-tasks").is_some());
+    press(&mut rt, "app/package/all/package:cloud-tasks");
+    settled(&mut rt);
+
+    assert!(
+        tells(&rt, Message::CloudTaskUnknownSend),
+        "after restart, unheard task must return on its page as 'sent, outcome unknown': {:?}",
+        page(&rt)
+    );
+    assert_eq!(
+        value(&rt, QUESTION),
+        "What is new after restart?",
+        "persisted input must be restored on the page after restart"
+    );
+    assert!(
+        element(&rt, "cloud-task/0:failure-way").is_some(),
+        "page must offer Retry to ask again under the same idempotency key: {:?}",
+        page(&rt)
+    );
+
+    press(&mut rt, "cloud-task/0:failure-way");
+    settled(&mut rt);
+    assert!(is_running(&rt), "asking again must reattach the accepted running job: {:?}", page(&rt));
+    assert_eq!(
+        (dispatched(&world).len(), world.platform.count(DISPATCH)),
+        (1, 4),
+        "asking again after restart must reuse the SAME key and SAME body (1 executed job)"
+    );
+
+    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+    assert!(tells(&rt, Message::CloudTaskDone), "{:?}", page(&rt));
+    assert_eq!(std::fs::read(folder.join(".codepuppy/runs/job_acct_a_1/artifacts/report.md")).unwrap(), REPORT);
+    host.shutdown(PATIENCE);
+}
+
+/// P0 #8 (I-46): a completed task whose file delivery ended in `Failed` (e.g. 404 artifact) stays in
+/// the list and on disk across restarts with its reason and Retry button until the user puts it aside.
+#[test]
+fn i46_p0_8_failed_delivery_stays_across_restart_with_reason_and_button_until_put_aside() {
+    let world = World::new("cloud-task-p0-8-failed-restart");
+    let (host, mut rt) = opened_on(&world);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    fill(&mut rt, QUESTION, "Failed file delivery across restart");
+    start(&mut rt, START, Some(&folder));
+
+    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT)]);
+    world.platform.state().next.insert(
+        String::from("GET /v1/cloud/artifacts/art_report/content"),
+        vec![Fate::Refused(404, "not_found")].into(),
+    );
+    pass(&world, &mut rt, 3_100);
+    assert!(tells(&rt, Message::CloudTaskSaveFailed), "{:?}", page(&rt));
+
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "installed package card", |rt| element(rt, "app/package/all/package:cloud-tasks").is_some());
+    press(&mut rt, "app/package/all/package:cloud-tasks");
+    settled(&mut rt);
+
+    assert!(
+        tells(&rt, Message::CloudTaskSaveFailed),
+        "after restart, Failed delivery must stay on disk and on page with its reason: {:?}",
+        page(&rt)
+    );
+    assert!(reads(&rt, "Three things."), "arrived answer must stay shown across restart: {:?}", page(&rt));
+    assert!(element(&rt, "cloud-task/0:failure-way").is_some(), "Retry button must stay across restart");
+    assert!(element(&rt, "cloud-task/dismiss#0").is_some(), "put-aside button must be offered");
+
+    press(&mut rt, "cloud-task/dismiss#0");
+    settled(&mut rt);
+    assert!(!tells(&rt, Message::CloudTaskSaveFailed), "putting it aside clears the failed row: {:?}", page(&rt));
+
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "installed package card", |rt| element(rt, "app/package/all/package:cloud-tasks").is_some());
+    press(&mut rt, "app/package/all/package:cloud-tasks");
+    settled(&mut rt);
+    assert!(!tells(&rt, Message::CloudTaskSaveFailed), "put-aside persists on disk across restart: {:?}", page(&rt));
+    assert_eq!(world.platform.count(DISPATCH), 1);
+    host.shutdown(PATIENCE);
+}

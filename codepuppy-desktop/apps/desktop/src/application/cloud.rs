@@ -2093,7 +2093,8 @@ pub(super) mod tests {
     /// An application of somebody signed in as `cloud` knows them, over a data root that nothing here
     /// writes and an engine that keeps what it was sent.
     fn application(name: &str, (cloud, epoch): (CloudHost, AccountEpoch)) -> (DesktopHost, Arc<Engine>) {
-        let folder = std::env::temp_dir().join(format!("cp-cloud-host-{name}"));
+        let nonce = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let folder = std::env::temp_dir().join(format!("cp-cloud-host-{name}-{}", nonce.as_str()));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let EngineModelRef { provider_id, model_id } = model();
@@ -3317,6 +3318,8 @@ pub(super) mod tests {
         host.conversation_action(window, ConversationAction::Send).unwrap();
         {
             let mut core = host.core.borrow_mut();
+            let saved = core.kernel.lane(LaneName::Host).finish();
+            assert!(core.absorb_jobs(saved));
             let ended = core.kernel.lane(LaneName::Prompt).finish();
             assert!(core.absorb_jobs(ended));
         }

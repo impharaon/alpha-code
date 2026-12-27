@@ -5341,7 +5341,6 @@ mod tests {
                 api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
             })
             .unwrap();
-        host.account_changed();
         host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
             provider_id: own_model.provider_id.clone(),
             display_name: String::from("Lab"),
@@ -5355,6 +5354,7 @@ mod tests {
             has_credential: true,
         }))
         .unwrap();
+        host.account_changed();
         rest(&host);
         assert!(host.settings_snapshot().ui.as_ref().is_none_or(|ui| ui.value.models.new_chat.is_empty()));
 
@@ -5465,7 +5465,6 @@ mod tests {
                 api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
             })
             .unwrap();
-        host.account_changed();
         host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
             provider_id: own_model.provider_id.clone(),
             display_name: String::from("Lab"),
@@ -5476,6 +5475,7 @@ mod tests {
             has_credential: true,
         }))
         .unwrap();
+        host.account_changed();
         rest(&host);
         assert_eq!(host.core.borrow().automation_model(), Some(platform_model.clone()));
 
@@ -5978,7 +5978,6 @@ mod tests {
                 api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
             })
             .unwrap();
-        host.account_changed();
         host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
             provider_id: own_model.provider_id.clone(),
             display_name: String::from("Lab"),
@@ -5989,6 +5988,7 @@ mod tests {
             has_credential: true,
         }))
         .unwrap();
+        host.account_changed();
         rest(&host);
 
         type_into(&mut rt, SENTENCE, "每天早上 9 点，整理今日笔记");

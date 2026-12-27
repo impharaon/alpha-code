@@ -379,6 +379,10 @@ impl Written {
         self.draft.prune_revisions();
         self.back.retain(|repeated| !is_gone(&repeated.message));
         self.unclear.retain(|sent| !is_gone(&sent.submission.message_id));
+        if self.back.is_empty() {
+            // The model was that of what is gone.
+            (self.draft.model, self.draft.variant) = (None, None);
+        }
     }
 }
 
@@ -835,8 +839,18 @@ impl SessionService {
         has_come
     }
 
-    /// The user changed the draft of `key`: it is what the disk is to have, with everything in it.
+    /// The user changed the draft of `key`: it is what the disk is to have, with everything in it. Once nothing is
+    /// left of what was there, nothing is of the model either that a message brought along.
     pub(crate) fn keep_draft(&mut self, key: &DraftKey) {
+        let had = self.typed.composers.get(key).is_some_and(|composer| composer.was.has_content());
+        let Snapshot { drafts, comments, .. } = &mut self.snapshot;
+        if had
+            && let Some(draft) = drafts.get_mut(key)
+            && !has_content(draft, comments.get(key).map(Vec::as_slice).unwrap_or_default())
+        {
+            (draft.model, draft.variant) = (None, None);
+            drafts.retain(|_, draft| *draft != Draft::default());
+        }
         let now = self.snapshot.written(key, self.back.get(key).map(Vec::as_slice).unwrap_or_default());
         if self.snapshot.may_keep(key, &now) {
             let after = self.snapshot.last_pressed(key);

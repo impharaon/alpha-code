@@ -296,3 +296,62 @@ fn a_message_that_comes_back_leaves_what_was_written_since_alone() {
         assert_eq!(there(&sessions), (String::from("as pressed"), vec![file("a")]));
     }
 }
+
+/// The model of the next message of `key` when nothing is picked for it.
+fn next_model(sessions: &SessionService, key: &DraftKey) -> Option<String> {
+    sessions.snapshot().next_model(key).map(|(model, _)| model.model_id.as_str().to_owned())
+}
+
+/// A message that came back is paid for by whoever was to pay for it, and nothing else is: once it is out of the
+/// composer, taken away or arrived, the next words go on what the chat goes on with.
+#[test]
+fn a_message_that_came_back_takes_its_model_with_it_and_leaves_none_behind() {
+    let file = |name: &str| AttachmentRef { mime: String::new(), url: format!("file:///{name}"), filename: None };
+    let refused = || PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    let unknown = || PromptReceipt {
+        probed: Some(ReconcileOutcome::StillUnknown),
+        ..PromptReceipt::from(ambiguous(AmbiguousCause::Timeout))
+    };
+    for (receipt, arrives) in [(refused(), false), (unknown(), false), (unknown(), true)] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let (chat, elsewhere) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+        let says = |sessions: &mut SessionService, text: &str| {
+            sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+        };
+        let attaches = |sessions: &mut SessionService, attachments: Vec<AttachmentRef>| {
+            sessions.apply(Command::SetDraftAttachments { key: chat.clone(), attachments }).unwrap();
+        };
+        attaches(&mut sessions, vec![file("a")]);
+        let first = prepare(&mut sessions, &chat, "one", FLASH, None, &ids);
+        let first = begin(&mut sessions, first);
+        sessions.settle_prompt_submission(&first.message_id, receipt).unwrap();
+        let second = prepare(&mut sessions, &elsewhere, "two", PRO, None, &ids);
+        let second = begin(&mut sessions, second);
+        sessions.settle_prompt_submission(&second.message_id, admitted()).unwrap();
+        assert_eq!(next_model(&sessions, &chat).as_deref(), Some(FLASH), "it is still there");
+
+        if arrives {
+            says(&mut sessions, "one\n\nand then");
+            sessions.settle_outgoing_delivered(&first.message_id);
+            assert_eq!(sessions.snapshot().drafts[&chat].text, "and then");
+        } else {
+            says(&mut sessions, "");
+            assert_eq!(next_model(&sessions, &chat).as_deref(), Some(FLASH), "its file is still there");
+            attaches(&mut sessions, Vec::new());
+            says(&mut sessions, "and then");
+        }
+        assert_eq!(next_model(&sessions, &chat).as_deref(), Some(PRO), "arrives: {arrives}");
+    }
+
+    // It was the last one, and still nothing of it is left.
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let chat = key(1, Some("ses_1"));
+    for (text, model, receipt) in [("two", PRO, admitted()), ("one", FLASH, unknown())] {
+        let sent = prepare(&mut sessions, &chat, text, model, None, &ids);
+        let sent = begin(&mut sessions, sent);
+        sessions.settle_prompt_submission(&sent.message_id, receipt).unwrap();
+    }
+    assert_eq!(next_model(&sessions, &chat).as_deref(), Some(FLASH), "it is still there");
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::new() }).unwrap();
+    assert_eq!(next_model(&sessions, &chat).as_deref(), Some(PRO), "it was the last one");
+}

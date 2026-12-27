@@ -640,16 +640,28 @@ impl Snapshot {
 
     /// The model the chat of `key` works with and its variant: that of the prompt on its way, whoever
     /// changed the session meanwhile, else that of the last one its session took. A prompt that was refused
-    /// started nothing. `None` for a new chat, and for a session this host knows no model of.
+    /// started nothing, and one nobody knows the outcome of came back with its own, which goes with it. `None` for a new
+    /// chat, and for a session this host knows no model of.
     pub fn bound_model(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
-        let sent =
-            self.latest_submission(key).filter(|record| !matches!(record.state, SubmissionState::Rejected { .. }));
+        let is_back = |record: &SubmissionRecord| {
+            let has_its_own = self.drafts.get(key).is_some_and(|draft| draft.model.is_some());
+            matches!(record.state, SubmissionState::Unconfirmed { .. }) && has_its_own
+        };
+        let sent = self.latest_submission(key).filter(|record| record.is_on_its_way() || is_back(record));
         if let Some(submission) = sent.map(|record| &record.submission)
             && let Some(model) = &submission.model
         {
             return Some((model, submission.variant.as_ref()));
         }
         self.last_models.get(key.session.as_ref()?).map(|last| (&last.model, last.variant.as_ref()))
+    }
+
+    /// The model the next message of `key` goes on when none is picked for it, and its variant, which is who pays. A
+    /// message that came back into the composer has its own for as long as anything of it is there; whatever else is
+    /// written goes on the one of the chat.
+    pub fn next_model(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
+        let came_back = self.drafts.get(key).and_then(|draft| Some((draft.model.as_ref()?, draft.variant.as_ref())));
+        came_back.or_else(|| self.bound_model(key))
     }
 
     pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {

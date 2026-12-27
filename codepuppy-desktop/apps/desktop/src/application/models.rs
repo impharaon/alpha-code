@@ -793,10 +793,14 @@ impl HostCore {
         }
     }
 
-    /// What the chat of `key` brings to the resolution of its model, with the default `settings` have.
+    /// What the chat of `key` brings to the resolution of its model, with the default `settings` have. A message that
+    /// came back brings the one it was sent with, which is who pays for it.
     pub(super) fn chat_choice(&self, key: &DraftKey, settings: &SettingsSnapshot) -> ChatChoice {
         let session = self.conversation.snapshot();
-        let bound = session.bound_model(key);
+        let sent_with =
+            session.drafts.get(key).filter(|draft| !(draft.text.is_empty() && draft.attachments.is_empty()));
+        let sent_with = sent_with.and_then(|draft| Some((draft.model.as_ref()?, draft.variant.as_ref())));
+        let bound = sent_with.or_else(|| session.bound_model(key));
         let pick = session.picked_models.get(key);
         ChatChoice {
             explicit: pick.map(|pick| pick.model.clone()),

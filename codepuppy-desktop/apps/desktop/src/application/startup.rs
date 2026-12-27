@@ -343,6 +343,15 @@ impl HostCore {
         }
     }
 
+    /// Only an engine can say what became of something in `chat`. Once the start is over one comes by itself as after a
+    /// loss, with the same pauses, and after the last of them with a press on the page.
+    pub(super) fn chat_waits_for_engine(&mut self, chat: Option<SessionId>) {
+        if let (WarmUp::Over, Some(engine)) = (&self.start.warm_up, self.server.engine()) {
+            engine.left_a_chat();
+            self.server.leaves_open(chat);
+        }
+    }
+
     /// The engine that was warmed up is of no use any more, and nobody said yet which chats there are: the
     /// next one is warmed up as the first was.
     pub(super) fn warm_up_again(&mut self) {

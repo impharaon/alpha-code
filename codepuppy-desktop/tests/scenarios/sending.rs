@@ -33,7 +33,7 @@ use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfi
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
-use codepuppy_session::{AttachmentRef, LastModel};
+use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome};
 use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{Message, Node};
 use feature_conversation::{FeatureAction as ConversationAction, HELD, STOP};
@@ -417,6 +417,11 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
 
     // A chat nobody picked a model for goes on with what new chats run on by now.
     run.converse(ConversationAction::EditDraft(String::new()));
+    let kept = root.compose().unsent_texts.path().to_path_buf();
+    poll_until(&run.host, "that it is taken back", |_| {
+        outside.clock.advance_millis(100);
+        std::fs::read_to_string(&kept).is_ok_and(|kept| !kept.contains("kept as it is"))
+    });
     run.ends();
     outside.engine.registers(&[(BYOK, CHAT)]);
     let starts = outside.engine.hold_starts();
@@ -430,6 +435,123 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
     run.has_sent(&outside, &["with the engine that has it", "on the default"]);
     let sent = outside.engine.prompts.submitted().pop().unwrap();
     assert_eq!(sent.model, Some(model_ref(BYOK, CHAT)));
+    run.ends();
+}
+
+/// What could not be written down is not sent: the application may end with it on its way, and nobody would know of
+/// it then. It waits where the user sees it, however often that is tried, and keeps no engine from making room for the
+/// next one. Once it is written down it goes out, once.
+#[test]
+fn a_message_goes_out_only_once_it_is_on_the_disk_and_holds_no_engine_until_then() {
+    let root = TempRoot::new("send-unwritten", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let kept = root.compose().unsent_texts.path().to_path_buf();
+    let starts = outside.engine.hold_starts();
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    // Something else stands where the texts are kept.
+    std::fs::remove_file(&kept).ok();
+    std::fs::create_dir_all(kept.join("in the way")).unwrap();
+    press_send(&run.host, run.window, "once it is written");
+    starts.open();
+    let passes = || {
+        run.host.flush_background();
+        outside.clock.advance_millis(31_000);
+        run.host.poll_background();
+    };
+    (0..4).for_each(|_| passes());
+    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true), "it is written nowhere");
+
+    let before = outside.engine.start_count();
+    outside.engine.take_folder_back();
+    (0..4).for_each(|_| passes());
+    assert_eq!(outside.engine.start_count(), before + 1, "the engine made room for the next one meanwhile");
+    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true));
+
+    std::fs::remove_dir_all(&kept).unwrap();
+    outside.clock.advance_millis(31_000);
+    run.has_sent(&outside, &["once it is written"]);
+    let went_to = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
+    assert_eq!(went_to, outside.engine.starts.lock().unwrap().last().unwrap().generation);
+    run.ends();
+}
+
+/// The application ended while the message was handed over, so the next run asks for it. Somebody else signs in before
+/// the answer: what is heard then says nothing any more, and the message is there to be sent again.
+#[test]
+fn a_message_that_is_looked_for_as_the_account_changes_is_in_its_draft_again() {
+    let root = TempRoot::new("send-asked-other", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let kept = root.compose().unsent_texts.path().to_path_buf();
+    let gate = outside.engine.prompts.hold();
+    let run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    press_send(&run.host, run.window, "what became of it");
+    poll_until(&run.host, "that it is handed over", |_| gate.entered() == 1);
+    let as_it_ended = std::fs::read(&kept).unwrap();
+    gate.open();
+    run.ends();
+    std::fs::write(&kept, as_it_ended).unwrap();
+
+    outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent; 8]);
+    let gate = outside.engine.prompts.hold_probes();
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    poll_until(&run.host, "that it is asked for", |_| gate.entered() > 0);
+    sign_in(&run.host, &outside, run.window, "user-other");
+    gate.open();
+    run.host.flush_background();
+    // It was to begin a chat.
+    run.host.open_chat_session(run.window, None).unwrap();
+    assert_eq!((run.draft().as_str(), run.shows(HELD)), ("what became of it", false));
+    assert_eq!(run.host.session_snapshot().outgoing.len(), 0, "nothing is on its way for ever");
+    run.ends();
+}
+
+/// The model a message was to go out with is who pays for it. It comes back with the message in the next run, which
+/// sends it with that one or, when it is not there any more, with none.
+#[test]
+fn a_message_that_comes_back_in_the_next_run_keeps_its_model() {
+    let root = TempRoot::new("send-model-kept", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    run_with_a_key(&outside, &root);
+    let kept = root.compose().unsent_texts.path().to_path_buf();
+    let ends_before_it_goes = || {
+        let starts = outside.engine.hold_starts();
+        let run = begin_held(&outside, &root, Surface::Conversation);
+        run.pick(REASONER);
+        press_send(&run.host, run.window, "think about it");
+        poll_until(&run.host, "that it is kept", |_| {
+            outside.clock.advance_millis(100);
+            std::fs::read_to_string(&kept).is_ok_and(|kept| kept.contains("think about it"))
+        });
+        assert!(run.shows(HELD));
+        run.ends();
+        starts.open();
+    };
+
+    ends_before_it_goes();
+    outside.engine.registers(&[(BYOK, CHAT)]);
+    let run = begin(&outside, &root, Surface::Conversation);
+    let target = || run.host.window_models(run.window).executable_target;
+    poll_until(&run.host, "the models of the engine", |host| host.pending_background_jobs() == 0);
+    assert_eq!(run.draft(), "think about it");
+    assert_eq!(target(), None, "the engine that runs has no such model");
+    run.host.models_action(run.window, ModelsAction::Send).unwrap();
+    run.stops_waiting();
+    assert_eq!(outside.engine.prompts.submitted(), [], "it goes to no other one");
+    assert_eq!(run.draft(), "think about it");
+    let blocked = run.host.window_models(run.window).send_block.expect("the page says why");
+    assert!(run.tells(Message::send_block(blocked, false)));
+    run.ends();
+
+    outside.engine.registers(&[(BYOK, CHAT), (BYOK, REASONER)]);
+    let run = begin(&outside, &root, Surface::Conversation);
+    assert_eq!(run.draft(), "think about it");
+    run.host.models_action(run.window, ModelsAction::Send).unwrap();
+    run.has_sent(&outside, &["think about it"]);
+    assert_eq!(outside.engine.prompts.submitted()[0].model, Some(model_ref(BYOK, REASONER)));
     run.ends();
 }
 

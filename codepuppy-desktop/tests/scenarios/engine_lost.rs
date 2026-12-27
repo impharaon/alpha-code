@@ -23,6 +23,7 @@ mod wave2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
@@ -33,7 +34,7 @@ use codepuppy_ui::Message;
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, CUT_OFF, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP, elicitation_page};
+use feature_conversation::{COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP, elicitation_page};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
 use serde_json::{Value, json};
@@ -231,6 +232,47 @@ fn an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back() {
     talk.is_named();
     talk.goes_on();
     talk.quits();
+}
+
+/// What waited in the queue as the application ended is asked for in the next run. No engine starts there: it is tried as
+/// often as after a loss and no more. The page says so with a way by hand, and that one press goes on with the message.
+#[test]
+fn what_an_earlier_run_sent_is_looked_for_as_often_as_an_engine_comes_by_itself_and_then_with_a_press() {
+    let mut talk = Talk::begun("lost-before");
+    fill(&mut talk.rt, COMPOSER, "and tell me");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "that it waits there", |rt| node(rt, QUEUE).is_some() && node(rt, HELD).is_none());
+    let Talk { world, host, rt, session } = talk;
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    world.engine.state().broken = true;
+    let host = world.start();
+    let mut rt = window(&host);
+    host.open_chat_session(id_of(&rt), Some(SessionId::new(session.as_str()).unwrap())).unwrap();
+    refresh(&mut rt);
+    assert!(shows(&rt, "and tell me"), "{:?}", drawn(&rt));
+    until(&mut rt, "the end of the tries", |rt| {
+        world.clock.advance_millis(1_000);
+        node(rt, OUT_OF_REACH).is_some()
+    });
+    let failed = world.engine.state().failed_starts;
+    for _ in 0..5 {
+        world.clock.advance_millis(3_600_000);
+        refresh(&mut rt);
+    }
+    assert_eq!(world.engine.state().failed_starts, failed, "nobody tries any more by himself");
+    assert!(failed <= 10 && shows(&rt, "and tell me"), "{failed} {:?}", drawn(&rt));
+
+    world.engine.state().broken = false;
+    press(&mut rt, READ_AGAIN);
+    until(&mut rt, "what became of it", |_| {
+        host.session_snapshot().outgoing.values().all(|sent| !sent.is_from_restart())
+    });
+    until(&mut rt, "the message where it was", |rt| node(rt, QUEUE).is_some());
+    assert_eq!(world.engine.prompts_of("and tell me"), 1);
+    drop(rt);
+    host.shutdown(PATIENCE);
 }
 
 /// The user hears of a turn they do not look at as of one that failed, once, and the notice leads to it.
@@ -446,6 +488,51 @@ fn a_turn_that_ends_as_the_engine_is_started_anew_is_named_also_when_that_start_
     });
     talk.is_named();
     talk.goes_on();
+    talk.quits();
+}
+
+/// A command was at work as the engine ended, and a message waited behind it. Nobody knows what the command left, so
+/// nothing goes out by itself any more: the message is shown until the user goes on, and goes out then, once.
+#[test]
+fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_not_by_itself() {
+    let mut talk = Talk::begun("lost-behind");
+    talk.world.engine.end_turn(&talk.session);
+    until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    {
+        let mut state = talk.world.engine.state();
+        state.has.insert("command", json!([{ "name": "deploy", "template": "Deploy the site:" }]));
+        state.asks_first = Some("per_1");
+    }
+    fill(&mut talk.rt, COMPOSER, "/deploy to staging");
+    press(&mut talk.rt, "conversation/send");
+    until(&mut talk.rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+    empty(&mut talk.rt, COMPOSER);
+    fill(&mut talk.rt, COMPOSER, "and tell me");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "that it waits", |rt| node(rt, HELD).is_some());
+
+    let starts = talk.world.engine.start_count();
+    talk.world.engine.crash();
+    // It comes back by itself after a moment.
+    (0..3).for_each(|_| talk.passes(1_000));
+    until(&mut talk.rt, "the next engine", |_| talk.world.engine.start_count() == starts + 1);
+    talk.waits(60);
+    refresh(&mut talk.rt);
+    assert_eq!(talk.world.engine.prompts_of("and tell me"), 0, "nobody pressed since");
+    assert!(shows(&talk.rt, "and tell me"), "{:?}", drawn(&talk.rt));
+
+    empty(&mut talk.rt, COMPOSER);
+    fill(&mut talk.rt, COMPOSER, "go on");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "both messages", |_| {
+        ["and tell me", "go on"].iter().all(|text| talk.world.engine.prompts_of(text) > 0)
+    });
+    talk.waits(60);
+    refresh(&mut talk.rt);
+    for sent in ["and tell me", "go on"] {
+        assert_eq!(talk.world.engine.prompts_of(sent), 1, "{sent}");
+    }
+    assert_eq!(talk.world.engine.state().commanded.len(), 0, "nor did the command");
     talk.quits();
 }
 

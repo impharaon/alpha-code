@@ -1898,24 +1898,35 @@ fn said(id: &str) -> Value {
 /// that, one that ran is not run again, and none is taken for refused.
 #[test]
 fn a_command_whose_answer_is_lost_is_looked_for_and_runs_once() {
-    use codepuppy_session::send_prepared;
+    use codepuppy_session::{Looked, send_prepared};
 
     let sent = PromptSubmissionSnapshot { text: String::from("/review"), ..submission() };
     let chat = Arc::new(Mutex::new(ChatNow { messages: vec![said("msg_0a")], ..ChatNow::default() }));
     let server = chat_server(&chat);
     let engine = external(&server);
+    // It does not go out before what its chat has is known to whoever sends it, as it is by then.
+    let looks = |kept: Option<Looked<'_>>| match send_prepared(&*engine, &sent, kept).held_back {
+        Some(HeldBack::Command(look)) => look,
+        other => panic!("{other:?}"),
+    };
+    let look = looks(None);
+    assert_eq!(look.messages, ["msg_0a"].map(String::from).into());
+    chat.lock().unwrap().messages.insert(0, said("msg_0aa"));
+    let look = looks(Some(Looked::Kept(&look)));
+    assert_eq!((look.messages.len(), chat.lock().unwrap().ran), (2, 0));
+
     chat.lock().unwrap().leaves = vec![said("msg_0b")];
-    let receipt = send_prepared(&*engine, &sent, None);
+    let receipt = send_prepared(&*engine, &sent, Some(Looked::Kept(&look)));
     assert_eq!((receipt.probed, chat.lock().unwrap().ran), (Some(ReconcileOutcome::Accepted), 1));
     assert!(!receipt.definitely_refused());
 
     // While the engine does not say what is in the chat, sending it again is no second run.
     chat.lock().unwrap().silent = true;
     let earlier = receipt.command.unwrap();
-    let receipt = send_prepared(&*engine, &sent, Some(&earlier));
+    let receipt = send_prepared(&*engine, &sent, Some(Looked::WentOut(&earlier)));
     assert_eq!((receipt.probed, receipt.definitely_refused()), (Some(ReconcileOutcome::StillUnknown), false));
     chat.lock().unwrap().silent = false;
-    let receipt = send_prepared(&*engine, &sent, receipt.command.as_ref());
+    let receipt = send_prepared(&*engine, &sent, receipt.command.as_ref().map(Looked::WentOut));
     assert_eq!((receipt.probed, chat.lock().unwrap().ran), (Some(ReconcileOutcome::Accepted), 1));
 
     // Nothing is sent to a chat of which it is not known what it has.

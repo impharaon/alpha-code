@@ -1457,6 +1457,33 @@ pub(super) mod tests {
         assert_eq!(value(&rt, field), "ni hao");
     }
 
+    /// What did not arrive comes back while the user writes the next message and has letters composed for it: neither
+    /// is broken into, and what the message said is no part of it.
+    #[test]
+    fn what_comes_back_is_not_put_into_what_is_being_written() {
+        use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+        let folder = Folder::new("comes-back");
+        let host = host_at(folder.0.clone());
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        host.open_chat_session(window, session("ses_a")).unwrap();
+        rt.frame(0.0);
+        click(&mut rt, COMPOSER);
+        write(&mut rt, "先发这条");
+        let slot = host.draft_key(window).unwrap();
+        let directory = host.chat(window).unwrap().directory;
+        let sent = host.core.borrow_mut().begin_send(&slot, directory);
+        rt.frame(0.0);
+        write(&mut rt, "在写的");
+        compose(&mut rt, "ni hao");
+        let failure = SendFailure::Definite { error: DefiniteSendError::InvalidRequest };
+        host.core.borrow_mut().end_send(window, &sent, PromptAdmission::Rejected { failure });
+        assert!(!system_ended(&mut rt), "the text is the same one");
+        commit(&mut rt, "你好");
+        let draft = host.draft(window);
+        assert_eq!(draft.rsplit("\n\n").next(), Some("在写的你好"), "{draft}");
+    }
+
     /// What goes on in the same text is not ended, and what the system says of the text before is heard there.
     #[test]
     fn a_composition_ends_only_when_the_keyboard_leaves_its_text() {
@@ -1523,7 +1550,8 @@ pub(super) mod tests {
         let mut astray = Vec::new();
         for (way, put_in) in ways {
             for is_beside in [false, true] {
-                let host = host("put-in");
+                let kept = Folder::new("put-in-host");
+                let host = host_at(kept.0.clone());
                 let (mut rt, mut beside) = (live(&host, Surface::Conversation), live(&host, Surface::Conversation));
                 let (window, other) = (rt.state.window(), beside.state.window());
                 let draft_in = |window, id: &str, text: &str| {

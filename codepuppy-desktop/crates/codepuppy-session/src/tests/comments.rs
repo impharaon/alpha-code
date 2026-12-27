@@ -10,9 +10,9 @@ use codepuppy_contracts::session::{
 };
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
-use crate::composer::{CallKind, SlashCall};
+use crate::composer::{CallKind, Looked, SlashCall};
 use crate::prompt::PromptOrigin;
-use crate::service::{PreparedPrompt, PromptReceipt, SessionService, send_prepared};
+use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, SessionService, send_prepared};
 use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, said};
 
 fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
@@ -272,7 +272,10 @@ fn a_command_goes_without_the_comments() {
             let sent = prepared(&mut sessions, &chat, &ids);
             let (submission, message) = (sent.submission().clone(), sent.submission().message_id.clone());
             sessions.begin_prompt_submission(sent);
-            let receipt = send_prepared(&engine, &submission, None);
+            let mut receipt = send_prepared(&engine, &submission, None);
+            if let Some(HeldBack::Command(look)) = &receipt.held_back {
+                receipt = send_prepared(&engine, &submission, Some(Looked::Kept(look)));
+            }
             assert_eq!(texts(&engine.0.sent.lock().unwrap()[0]).len(), usize::from(goes), "{text}");
             if seen_first {
                 let admission = PromptAdmission::Admitted;

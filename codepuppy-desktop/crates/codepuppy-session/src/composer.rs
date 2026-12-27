@@ -521,6 +521,15 @@ pub struct SentCommand {
     pub helpers: BTreeSet<String>,
 }
 
+/// What is known of the command a message goes out as, before it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Looked<'a> {
+    /// Its chat was looked at and that is written down. It did not go out.
+    Kept(&'a SentCommand),
+    /// It went out, and nobody knows what became of it.
+    WentOut(&'a SentCommand),
+}
+
 /// What `text` would call and what it says to it, when its folder has something of that name.
 pub fn slash_call(text: &str) -> Option<(&str, &str)> {
     let text = text.trim().strip_prefix('/')?;

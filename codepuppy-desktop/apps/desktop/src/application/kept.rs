@@ -16,14 +16,15 @@ pub(super) struct Kept<D> {
     stored: Option<D>,
     /// Nothing is written before it is known what earlier runs kept.
     is_read: bool,
-    is_writing: bool,
+    /// How many writes are on their way.
+    writes: usize,
     /// When the write that went wrong last was asked for.
     failed: Option<MonotonicInstant>,
 }
 
 impl<D> Default for Kept<D> {
     fn default() -> Self {
-        Self { stored: None, is_read: false, is_writing: false, failed: None }
+        Self { stored: None, is_read: false, writes: 0, failed: None }
     }
 }
 
@@ -46,32 +47,32 @@ impl<D> Kept<D> {
     /// Whether a write is to begin at `now`. `is_current` says of the document on the disk that nothing changed since.
     pub(super) fn is_to_write(&self, now: MonotonicInstant, is_current: impl FnOnce(&D) -> bool) -> bool {
         let rests = self.failed.is_some_and(|failed| now.saturating_elapsed_since(failed) < WRITE_AGAIN_NANOS);
-        self.is_read && !self.is_writing && !rests && !self.stored.as_ref().is_some_and(is_current)
+        self.is_read && self.writes == 0 && !rests && !self.stored.as_ref().is_some_and(is_current)
     }
 
     /// A write is on its way.
     pub(super) fn begins(&mut self) {
-        self.is_writing = true;
+        self.writes += 1;
     }
 
     /// The write that was asked for at `begun` ended: the disk has `document`, or `None` when it went wrong.
     pub(super) fn ended(&mut self, begun: MonotonicInstant, document: Option<D>) {
-        self.is_writing = false;
+        self.not_begun();
         self.failed = document.is_none().then_some(begun);
         self.stored = document;
     }
 
     /// The write never began.
-    pub(super) fn not_begun(&mut self) {
-        self.is_writing = false;
+    pub(super) const fn not_begun(&mut self) {
+        self.writes = self.writes.saturating_sub(1);
     }
 
-    /// Whether `current` is confirmed on disk (earlier runs' document was read and matches `current`).
+    /// Whether the disk has `current` and stays with it: no write of another state is on its way.
     pub(super) fn has_stored(&self, current: &D) -> bool
     where
         D: PartialEq,
     {
-        self.is_read && self.stored.as_ref() == Some(current)
+        self.is_read && self.writes == 0 && self.stored.as_ref() == Some(current)
     }
 }
 

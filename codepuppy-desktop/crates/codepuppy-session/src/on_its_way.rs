@@ -16,8 +16,8 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use crate::comments::{Claim, ReviewComment, is_comments};
-use crate::composer::{SentCommand, mention_parts};
-use crate::outgoing::{OutgoingPlace, OutgoingRecord};
+use crate::composer::{Looked, SentCommand, mention_parts};
+use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 use crate::{
     Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
@@ -146,7 +146,7 @@ impl PreparedPrompt {
 pub fn send_what_did_not_arrive(
     ports: &dyn PromptReconcilePort,
     prepared: &PreparedPrompt,
-    send: impl FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt,
+    send: impl FnOnce(&PromptSubmissionSnapshot, Option<Looked<'_>>) -> PromptReceipt,
 ) -> PromptReceipt {
     // A command is looked for as it goes out again ([`crate::service::send_prepared`]).
     if prepared.is_unclear
@@ -165,10 +165,10 @@ pub fn send_what_did_not_arrive(
     let found: Vec<&Unclear> = prepared.unclear.iter().filter(has_arrived).collect();
     let arrived: Vec<MessageId> = found.iter().map(|earlier| earlier.submission.message_id.clone()).collect();
     if found.is_empty() {
-        return send(prepared.submission(), prepared.command());
+        return send(prepared.submission(), prepared.looked());
     }
     match prepared.without(&found) {
-        Some(left) => PromptReceipt { arrived, ..send(left.submission(), left.command()) },
+        Some(left) => PromptReceipt { arrived, ..send(left.submission(), left.looked()) },
         None => PromptReceipt { arrived, ..PromptReceipt::unanswered() },
     }
 }
@@ -208,8 +208,8 @@ pub struct OnItsWay<'a> {
 }
 
 impl Snapshot {
-    /// The messages that left the composer in the chat of `key`, in whatever window, and that the engine did not
-    /// report yet, in the order they were sent. Each carries where it stands ([`OnItsWayPlace`]): in the queue while
+    /// The messages that left the composer in the chat of `key`, in whatever window, and that nothing the engine
+    /// reported shows, in the order they were sent. Each carries where it stands ([`OnItsWayPlace`]): in the queue while
     /// a turn or command runs in the chat, else in the chat.
     pub fn on_its_way(&self, key: &DraftKey) -> Vec<OnItsWay<'_>> {
         let is_here = |of: &DraftKey, session: Option<&SessionId>| {
@@ -233,7 +233,6 @@ impl Snapshot {
             .iter()
             .filter(|(id, rec)| {
                 !rec.is_in_draft()
-                    && !matches!(rec.place, OutgoingPlace::There { .. })
                     && is_here(&rec.key, rec.submission.session_id.as_ref())
                     && !is_the_turn(rec)
                     && !is_reported(id)
@@ -244,7 +243,9 @@ impl Snapshot {
                     .get(message)
                     .and_then(SubmissionRecord::went_out_in)
                     .or_else(|| tier_of_submission(&rec.submission));
-                let waits = rec.place.is_here() || matches!(rec.place, OutgoingPlace::Leaving { .. });
+                // What an earlier run left is asked for first.
+                let waits =
+                    rec.from_restart || rec.place.is_here() || matches!(rec.place, OutgoingPlace::Leaving { .. });
                 OnItsWay {
                     message,
                     said: &rec.confirmed,
@@ -324,17 +325,29 @@ impl SessionService {
         (repeats, unclear)
     }
 
-    /// `prepared` was sent: its draft is that of the next message. The agent chosen for it is chosen for the chat
-    /// until the engine has it with the message.
-    pub(crate) fn leaves(&mut self, prepared: &PreparedPrompt) {
+    /// The user sent `prepared`: all of it is on its way now and nothing of it in the draft, which is that of the next
+    /// message. The agent chosen for it is chosen for the chat until the engine has it with the message.
+    pub(crate) fn take_for_sending(&mut self, prepared: &PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, comments, .. } = prepared;
-        let prior_engine = self.snapshot.outgoing.get(&submission.message_id).and_then(|prev| prev.place.engine());
+        self.pressed(&submission.message_id);
+        let previous = self.snapshot.outgoing.get(&submission.message_id);
+        let prior_engine = previous.and_then(|previous| previous.place.engine());
+        let left = previous.map(|previous| previous.key.clone()).filter(|left| left != key);
         let mut record = OutgoingRecord::from_prepared(prepared);
+        // What is under way for it ends first. A write does not have what goes out now.
+        record.active_step = previous.and_then(|previous| previous.active_step).map(|step| match step {
+            ActiveStep::Save { .. } => ActiveStep::Save { for_engine: None },
+            step => step,
+        });
         if let Some(old) = prior_engine {
             record.place = OutgoingPlace::Here { prior_engine: Some(old) };
             record.is_unclear = true;
         }
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
+        self.goes_on(key);
+        if let Some(left) = left {
+            self.let_go(&left);
+        }
         self.snapshot.drafts.remove(key);
         self.back.remove(key);
         if confirmed.agent.is_some() {
@@ -349,6 +362,16 @@ impl SessionService {
         }
         self.snapshot.keep_unsent(key, &mut self.typed);
         self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// The user goes on in the chat of `key`, and so does what rested there since an engine was lost.
+    pub(crate) fn goes_on(&mut self, key: &DraftKey) {
+        for (id, record) in self.snapshot.outgoing.iter_mut().filter(|(_, record)| record.belongs_to_chat(key)) {
+            self.outlived.remove(id);
+            if record.waits_for_user() {
+                record.retry_at_ms = None;
+            }
+        }
     }
 
     /// Moves `Here` new-chat outgoing records across a data clear when `written_since` is true, returning
@@ -453,7 +476,7 @@ impl SessionService {
                         cause: codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed,
                     },
                     unconfirmed: Some(codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed),
-                    seq: self.next_tier_seq(),
+                    seq: self.handed_over_at(&id),
                     sent_before: None,
                     sent_before_seq: None,
                     prior_unconfirmed_tier: None,

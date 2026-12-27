@@ -52,8 +52,8 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
-    PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
-    send_prepared,
+    Looked, PreparedPrompt, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
+    SentCommand, SlashCall, probe_outgoing, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
@@ -754,10 +754,14 @@ impl EngineHold {
         Self { engine, held: Some(held) }
     }
 
+    pub fn generation(&self) -> Option<EngineGeneration> {
+        self.held.as_ref().map(|held| held.ports().generation)
+    }
+
     /// Sends `submission` once. See [`LazyEngine::send`].
-    pub fn send(mut self, submission: &PromptSubmissionSnapshot, earlier: Option<&SentCommand>) -> PromptReceipt {
+    pub fn send(mut self, submission: &PromptSubmissionSnapshot, looked: Option<Looked<'_>>) -> PromptReceipt {
         // The hold is full until it is sent on or dropped.
-        self.held.take().map_or_else(PromptReceipt::unanswered, |held| self.engine.send(held, submission, earlier))
+        self.held.take().map_or_else(PromptReceipt::unanswered, |held| self.engine.send(held, submission, looked))
     }
 }
 
@@ -1621,19 +1625,13 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
     }
 
-    /// Probes `message` in `session` read-only on the engine of `generation` without starting another engine,
-    /// distinguishing an item still in the inbox from one already delivered.
-    pub(crate) fn probe_on(
-        &self,
-        generation: EngineGeneration,
-        session: &SessionId,
-        message: &MessageId,
-    ) -> QueuedProbe {
+    /// Asks the engine of `generation` for `prepared`, read-only and without starting another one.
+    pub(crate) fn probe_on(&self, generation: EngineGeneration, prepared: &PreparedPrompt) -> QueuedProbe {
         let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.probe"))
         else {
             return QueuedProbe::StillUnknown;
         };
-        self.try_using(held, |engine| engine.prompts.probe_queued(session, message))
+        self.try_using(held, |engine| probe_outgoing(engine.prompts.as_ref(), prepared))
             .unwrap_or(QueuedProbe::StillUnknown)
     }
 
@@ -1647,15 +1645,15 @@ impl LazyEngine {
         self.live_of(generation)?.connection().map(call)
     }
 
-    /// Sends `submission` once on the engine `held` holds, after a look for the command it went out as `earlier`,
-    /// if that has no known outcome. The prompt keeps the engine for its turn,
+    /// Sends `submission` once on the engine `held` holds, by what is known of the command it goes out as
+    /// ([`send_prepared`]). The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
     /// the current one, and the receipt then says that no answer came.
     pub fn send(
         &self,
         held: HeldEngine,
         submission: &PromptSubmissionSnapshot,
-        earlier: Option<&SentCommand>,
+        looked: Option<Looked<'_>>,
     ) -> PromptReceipt {
         self.try_using(held, |engine| {
             self.prepare(engine, Some(&submission.directory));
@@ -1665,7 +1663,7 @@ impl LazyEngine {
             if let Some(session) = &submission.session_id {
                 self.hold_turn(session, engine.generation, Some(message));
             }
-            let receipt = send_prepared(engine.prompts.as_ref(), submission, earlier);
+            let receipt = send_prepared(engine.prompts.as_ref(), submission, looked);
             let known = match (&receipt.admission, receipt.probed) {
                 (PromptAdmission::Admitted, _) => ReconcileOutcome::Accepted,
                 _ if receipt.definitely_refused() => ReconcileOutcome::Absent,

@@ -1,187 +1,161 @@
-//! Exhaustive breadth-first model proof of [`crate::outgoing`] over a multi-engine stand-in (Unit 1, Rule 5).
+//! Every order of events a message can meet, walked to the end over the state machine the application runs
+//! ([`crate::outgoing`]), with a stand-in for the engines, the disk and the windows.
 //!
-//! Walks breadth-first through every order of events (press, answer ok/lost/refused, engine
-//! enqueue/deliver/cancel events, fence taken back once and twice, engine gone, queue full,
-//! disk full and back, window closed and opened, restart = `UnsentTexts::encode/decode`, and
-//! the user's three wishes `Drop`, `BackToDraft`, `Now`), checking all five invariants after
-//! EVERY transition over the pure production state machine with zero test switches in product code.
+//! What happens by itself, or is the next thing the user does, costs nothing and can happen at any time: a press, a
+//! step and its answer, what an engine reports, the disk and the queue that are back. What goes wrong or is changed
+//! costs one of [`TROUBLES`]: an answer that is lost, a write that fails, an engine that ends, a folder that is taken
+//! back, a window that is closed, another account, the end of the application, a wish. A second walk has two messages
+//! of one chat. Neither stops before it saw every state there is, and it fails where it would have to.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::thread;
 
-use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery};
 
 use super::{ambiguous, definite, dir};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::{
-    ActiveStep, EnginePresence, LiveEngine, OutgoingPlace, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe,
-    plan_outgoing_steps,
+    ActiveStep, EnginePresence, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
+    QueuedProbe, plan_outgoing_steps,
 };
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService};
 use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
-use crate::{AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SubmissionState, UnsentTexts};
+use crate::{
+    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SubmissionRecord, SubmissionState, UnsentTexts,
+};
 
-const MAX_GENS: usize = 4;
+/// How much can go wrong or be changed on one way.
+const TROUBLES: u8 = 3;
+/// Every id takes a message that came back for good, which takes one as well.
+const MAX_IDS: u8 = TROUBLES + 1;
+const PDF_URL: &str = "file:///Users/a/project/report.pdf";
+const MSG_TEXT: &str = "check report";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct StandInEngine {
-    started: bool,
-    running: bool,
-    fence_taken_back: bool,
-    in_inbox: bool,
-    delivered: bool,
+/// What every state is built and compared with, made once.
+struct Fixture {
+    /// The ids a message can get, in the order they are made, and what the queue has of each.
+    messages: Vec<(MessageId, QueuedPrompt)>,
+    session_id: SessionId,
+    some_session: Option<SessionId>,
+    workspace_id: WorkspaceId,
+    directory: CanonicalDirectory,
+    model: EngineModelRef,
+    variant: ReasoningVariantId,
+    pdf: AttachmentRef,
+    pdf_digest: Sha256Digest,
+    probe_key_98: DraftKey,
+    probe_key_99: DraftKey,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct RecordDigest {
-    place: OutgoingPlace,
-    wish: OutgoingWish,
-    from_restart: bool,
-    saved_for: Option<EngineGeneration>,
-    disk_dirty: bool,
-    retried: bool,
-    active_step: Option<ActiveStep>,
-    backing_off: bool,
+impl Fixture {
+    fn new() -> Self {
+        let ids = SequentialIdMint::default();
+        let messages = (0..MAX_IDS).map(|_| {
+            let message = ids.mint_message_id().unwrap();
+            let id = InboxItemId::new(message.as_str()).unwrap();
+            (message, QueuedPrompt { id, text: String::from(MSG_TEXT), delivery: PromptDelivery::Queue })
+        });
+        let session_id = SessionId::new("ses_1").unwrap();
+        let workspace_id = WorkspaceId::new("ws_1").unwrap();
+        let mk_key = |w| DraftKey {
+            window: WindowId::new(w),
+            workspace: workspace_id.clone(),
+            session: Some(session_id.clone()),
+        };
+        Self {
+            messages: messages.collect(),
+            probe_key_98: mk_key(98),
+            probe_key_99: mk_key(99),
+            some_session: Some(session_id.clone()),
+            session_id,
+            workspace_id,
+            directory: dir(),
+            model: EngineModelRef {
+                provider_id: ProviderId::new("byok").unwrap(),
+                model_id: ModelId::new("deepseek-chat").unwrap(),
+            },
+            variant: ReasoningVariantId::new("high").unwrap(),
+            pdf: AttachmentRef {
+                mime: String::from("application/pdf"),
+                url: String::from(PDF_URL),
+                filename: Some(String::from("report.pdf")),
+            },
+            pdf_digest: Sha256Digest::hash_bytes(b"%PDF-1.7-v1"),
+        }
+    }
+
+    /// The message with the `number`th id.
+    fn id(&self, number: u8) -> &MessageId {
+        &self.messages[usize::from(number) - 1].0
+    }
+
+    fn number(&self, id: &str) -> u8 {
+        let at = self.messages.iter().position(|(message, _)| message.as_str() == id).unwrap();
+        u8::try_from(at).unwrap() + 1
+    }
+
+    fn key_for(&self, window: u64) -> DraftKey {
+        DraftKey {
+            window: WindowId::new(window),
+            workspace: self.workspace_id.clone(),
+            session: self.some_session.clone(),
+        }
+    }
+
+    fn draft_matches_intact(&self, svc: &SessionService, key: &DraftKey) -> bool {
+        let Some(draft) = svc.snapshot().drafts.get(key) else { return false };
+        draft.text == MSG_TEXT
+            && draft.attachments.len() == 1
+            && draft.attachments[0] == self.pdf
+            && draft.revisions.get(PDF_URL) == Some(&self.pdf_digest)
+            && draft.model.as_ref() == Some(&self.model)
+            && draft.variant.as_ref() == Some(&self.variant)
+            && svc.snapshot().comments_of(key).len() == 1
+            && svc.snapshot().tier(key) == Some(PermissionTier::Ask)
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// What each document says once it was written and read again, so that each is encoded once only. Documents that
+/// [`tell_apart`] does not tell apart are compared.
+type DiskCache = HashMap<u64, Vec<(UnsentTexts, Arc<UnsentTexts>, DiskDigest)>>;
+
+/// What usually differs between two documents.
+fn tell_apart(unsent: &UnsentTexts, fx: &Fixture) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    unsent.of(Some(&fx.session_id)).map(str::len).hash(&mut hasher);
+    for kept in unsent.outgoing.values() {
+        (kept.place, kept.wish, kept.key.window, kept.is_unclear).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct DiskDigest {
     has_intact_draft: bool,
     has_any_text: bool,
     outgoing: Option<(OutgoingPlace, OutgoingWish, bool)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct StateKey {
-    pressed: bool,
-    restarted: bool,
-    drop_wished: bool,
-    window_open: bool,
-    open_window_id: u64,
-    queue_full: bool,
-    job_in_flight: bool,
-    disk_full: bool,
-    active_gen: Option<u8>,
-    max_gen: u8,
-    revocations: u8,
-    engines: [StandInEngine; MAX_GENS],
-    record: Option<RecordDigest>,
-    open_draft_intact: bool,
-    open_draft_any: bool,
-    parked_draft_intact: bool,
-    parked_draft_any: bool,
-    has_unconfirmed_sub: bool,
-    timeline_delivered: bool,
-    timeline_queued: bool,
-    retiring_fences: BTreeSet<u8>,
-    disk: DiskDigest,
-}
-
-#[derive(Clone)]
-struct World {
-    sessions: SessionService,
-    msg_id: MessageId,
-    session_id: SessionId,
-    open_window: u64,
-    window_open: bool,
-    pressed: bool,
-    restarted: bool,
-    drop_wished: bool,
-    queue_full: bool,
-    job_in_flight: bool,
-    disk_full: bool,
-    disk_bytes: Vec<u8>,
-    now_ms: u64,
-    seq: u64,
-    active_gen: Option<u8>,
-    max_gen: u8,
-    revocations: u8,
-    engines: [StandInEngine; MAX_GENS],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Event {
-    Press,
-    Pump,
-    FinishSave,
-    FinishSendAdmitted,
-    FinishSendLostAdmitted,
-    FinishSendLostAbsent,
-    FinishSendRefused,
-    EngineEnqueue(u8),
-    EngineDeliver(u8),
-    EngineCancel(u8),
-    FinishWithdraw { generation: u8, worked: bool, ok: bool },
-    FinishAsk { generation: u8, known: bool },
-    TakeFenceBack,
-    EngineGone(u8),
-    QueueFull,
-    QueueBack,
-    DiskFull,
-    DiskBack,
-    WindowClose,
-    WindowOpen,
-    Restart,
-    Wish(OutgoingWish),
-    AdvanceBackoff,
-    ReconcileUnknown,
-}
-
-impl Event {
-    /// Whether this event represents normal progress / recovery once transient faults stop (used for I5 liveness).
-    fn is_recovery_progress_from(self, world: &World) -> bool {
-        let target_dead = |g: u8| !world.engines[(g - 1) as usize].running;
-        match self {
-            Self::Press
-            | Self::Pump
-            | Self::FinishSave
-            | Self::FinishSendAdmitted
-            | Self::EngineEnqueue(_)
-            | Self::EngineDeliver(_)
-            | Self::EngineCancel(_)
-            | Self::FinishWithdraw { worked: true, ok: true, .. }
-            | Self::FinishAsk { known: true, .. }
-            | Self::QueueBack
-            | Self::DiskBack
-            | Self::WindowOpen
-            | Self::AdvanceBackoff
-            | Self::ReconcileUnknown => true,
-            Self::FinishSendLostAbsent => world
-                .sessions
-                .snapshot()
-                .outgoing
-                .get(&world.msg_id)
-                .and_then(|r| r.active_step)
-                .is_some_and(|s| matches!(s, ActiveStep::Send { engine } if target_dead(engine.get() as u8))),
-            Self::FinishWithdraw { generation, worked: true, ok: false }
-            | Self::FinishAsk { generation, known: false } => target_dead(generation),
-            _ => false,
-        }
-    }
-}
-
-fn model_ref() -> EngineModelRef {
-    EngineModelRef { provider_id: ProviderId::new("byok").unwrap(), model_id: ModelId::new("deepseek-chat").unwrap() }
-}
-
-fn variant_id() -> ReasoningVariantId {
-    ReasoningVariantId::new("high").unwrap()
-}
-
-fn pdf_attachment() -> (AttachmentRef, Sha256Digest) {
-    (
-        AttachmentRef {
-            mime: String::from("application/pdf"),
-            url: String::from("file:///Users/a/project/report.pdf"),
-            filename: Some(String::from("report.pdf")),
-        },
-        Sha256Digest::hash_bytes(b"%PDF-1.7-v1"),
-    )
+/// What of the message is in the draft that is open, or in the one a closed window left. As it was after the last
+/// command that touches a draft.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct DraftFlags {
+    open_intact: bool,
+    open_any: bool,
+    parked_intact: bool,
+    parked_any: bool,
 }
 
 fn sample_comment_line() -> CommentedLine {
@@ -197,1008 +171,1279 @@ fn sample_comment_line() -> CommentedLine {
     }
 }
 
-fn key_for(window: u64, ses: &SessionId) -> DraftKey {
-    DraftKey { window: WindowId::new(window), workspace: WorkspaceId::new("ws_1").unwrap(), session: Some(ses.clone()) }
+fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) -> (Arc<UnsentTexts>, DiskDigest) {
+    let alike = cache.entry(tell_apart(unsent, fx)).or_default();
+    if let Some((_, doc, digest)) = alike.iter().find(|(known, ..)| known == unsent) {
+        return (Arc::clone(doc), *digest);
+    }
+    let decoded = UnsentTexts::decode(&unsent.encode());
+    let outgoing = decoded.outgoing.values().next().map(|p| {
+        let intact = p.confirmed.text == MSG_TEXT
+            && p.confirmed.attachments.len() == 1
+            && p.confirmed.model.as_ref() == Some(&fx.model)
+            && p.submission.tier == Some(PermissionTier::Ask);
+        (p.place, p.wish, intact)
+    });
+    let mut probe_svc = SessionService::new();
+    probe_svc.apply(Command::UnsentRead { texts: decoded.clone() }).unwrap();
+    probe_svc.apply(Command::ChatShown { key: fx.probe_key_99.clone() }).unwrap();
+    let has_intact_draft = fx.draft_matches_intact(&probe_svc, &fx.probe_key_99);
+    let has_any_text = decoded.of(Some(&fx.session_id)).is_some();
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing };
+    let arc = Arc::new(decoded);
+    alike.push((unsent.clone(), Arc::clone(&arc), digest));
+    (arc, digest)
+}
+
+/// A step that began and did not end yet: its answer comes whenever it likes, whatever became of the message.
+#[derive(Clone)]
+struct Job {
+    step: ActiveStep,
+    message: u8,
+    /// It went out as one that was sent before.
+    is_unclear: bool,
+    /// The engine took it in and did not answer yet.
+    arrived: bool,
+    /// Another account is there since.
+    is_stale: bool,
+    /// What a save writes.
+    writes: Option<(Arc<UnsentTexts>, DiskDigest)>,
+}
+
+type JobDigest = (ActiveStep, u8, bool, bool, bool, Option<DiskDigest>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RecordDigest {
+    place: OutgoingPlace,
+    wish: OutgoingWish,
+    from_restart: bool,
+    saved_for: Option<EngineGeneration>,
+    disk_dirty: bool,
+    is_unclear: bool,
+    is_model_decided: bool,
+    retried: bool,
+    active_step: Option<ActiveStep>,
+    waits: u8,
+}
+
+impl RecordDigest {
+    fn of(rec: &OutgoingRecord, now_ms: u64) -> Self {
+        let is_due = rec.retry_at_ms.is_none_or(|wait| now_ms >= wait.due_ms());
+        Self {
+            place: rec.place,
+            wish: rec.wish,
+            from_restart: rec.from_restart,
+            saved_for: rec.saved_for,
+            disk_dirty: rec.disk_dirty,
+            is_unclear: rec.is_unclear,
+            is_model_decided: rec.is_model_decided(),
+            retried: rec.failures > 0,
+            active_step: rec.active_step,
+            waits: if rec.waits_for_user() { 2 } else { u8::from(!is_due) },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SentDigest {
+    is_unconfirmed: bool,
+    was_sent_before: bool,
+}
+
+impl SentDigest {
+    fn of(sent: &SubmissionRecord) -> Self {
+        let is_unconfirmed = matches!(sent.state, SubmissionState::Unconfirmed { .. });
+        Self { is_unconfirmed, was_sent_before: sent.sent_before.is_some() }
+    }
+}
+
+/// Whatever the next events depend on. An id is told apart only from that the message has now.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StateKey {
+    facts: [bool; 13],
+    troubles: u8,
+    engine: u8,
+    queue: u8,
+    delivered: u8,
+    jobs: Vec<JobDigest>,
+    record: Option<RecordDigest>,
+    sent: Option<SentDigest>,
+    drafts: DraftFlags,
+    queued: u8,
+    fences: u8,
+    lost: u8,
+    disk: DiskDigest,
+}
+
+#[derive(Clone)]
+struct World {
+    sessions: SessionService,
+    open_window: u64,
+    window_open: bool,
+    /// The number of the id the message has now; 0 before it was sent.
+    message: u8,
+    minted: u8,
+    drop_wished: bool,
+    queue_full: bool,
+    disk_full: bool,
+    /// The engine had it as another account came: it is the engine's.
+    given_over: bool,
+    /// An engine was lost, another account came or it is another run, and the user did not go on since.
+    rests: bool,
+    troubles: u8,
+    jobs: Vec<Job>,
+    disk_doc: Arc<UnsentTexts>,
+    disk_digest: DiskDigest,
+    drafts: DraftFlags,
+    now_ms: u64,
+    seq: u64,
+    /// The engine that runs or ran last. The next one starts once it is gone, and all share one database.
+    engine: u8,
+    engine_runs: bool,
+    fence_taken_back: bool,
+    /// The number of the id in the queue of the engines, and of the one that was carried out.
+    queue: u8,
+    delivered: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Press,
+    GoesOn,
+    Wish(OutgoingWish),
+    WindowOpen(bool),
+    Pump,
+    BackoffOver,
+    Saved(bool),
+    TakenIn,
+    SendAdmitted,
+    SendLost,
+    SendRefused,
+    Withdrawn { worked: bool, ok: bool },
+    Asked { known: bool },
+    LookedUp,
+    Enqueued,
+    Delivered,
+    Said,
+    Cancelled,
+    EngineStarts,
+    EngineRetired,
+    EngineLost { keeps_queue: bool },
+    FenceTakenBack,
+    QueueFull(bool),
+    DiskFull(bool),
+    OtherAccount,
+    Restart,
+}
+
+/// The history of the chat as the engine of `generation` has it: nothing was said yet.
+fn nothing_said(generation: EngineGeneration, seq: EventSeq) -> crate::timeline::HistorySnapshot {
+    crate::timeline::HistorySnapshot {
+        generation,
+        seq,
+        messages: Vec::new(),
+        execution: crate::timeline::HistoryExecution::Idle,
+        inbox: Vec::new(),
+        checkpoint: None,
+        last_agent: None,
+        last_model: None,
+    }
+}
+
+/// A receipt of a send nobody knows the outcome of.
+fn unknown() -> PromptReceipt {
+    let lost = PromptReceipt::from(ambiguous(AmbiguousCause::Timeout));
+    PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..lost }
+}
+
+fn started(message: &MessageId) -> TimelineEvent {
+    TimelineEvent::MessageStarted { message_id: message.clone(), role: MessageRole::User, turn_id: None }
 }
 
 impl World {
-    fn initial() -> Self {
-        let session_id = SessionId::new("ses_1").unwrap();
+    fn initial(fx: &Fixture, cache: &mut DiskCache) -> Self {
         let mut sessions = SessionService::new();
         let open_window = 1;
-        let key = key_for(open_window, &session_id);
-        let (pdf, digest) = pdf_attachment();
-        sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
-        sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
-        sessions.apply(Command::SelectTier { key: key.clone(), tier: PermissionTier::Ask }).unwrap();
-        sessions
-            .apply(Command::SetDraftModel { key: key.clone(), model: Some(model_ref()), variant: Some(variant_id()) })
-            .unwrap();
-        sessions.apply(Command::EditDraft { key: key.clone(), text: String::from("check report") }).unwrap();
-        sessions.apply(Command::AttachToDraft { key: key.clone(), attachment: pdf, content: Some(digest) }).unwrap();
+        let key = fx.key_for(open_window);
+        let (model, variant) = (Some(fx.model.clone()), Some(fx.variant.clone()));
+        let (attachment, content) = (fx.pdf.clone(), Some(fx.pdf_digest));
+        for command in [
+            Command::UnsentRead { texts: UnsentTexts::default() },
+            Command::ChatShown { key: key.clone() },
+            Command::SelectTier { key: key.clone(), tier: PermissionTier::Ask },
+            Command::SetDraftModel { key: key.clone(), model, variant },
+            Command::EditDraft { key: key.clone(), text: String::from(MSG_TEXT) },
+            Command::AttachToDraft { key: key.clone(), attachment, content },
+        ] {
+            sessions.apply(command).unwrap();
+        }
         sessions.comment(&key, sample_comment_line(), String::from("verify edge case"));
-
-        let mut engines = [StandInEngine::default(); MAX_GENS];
-        engines[0] = StandInEngine { started: true, running: true, ..StandInEngine::default() };
-
-        let disk_bytes = sessions.snapshot().unsent.encode();
-        Self {
+        let (disk_doc, disk_digest) = encode_and_digest(&sessions.snapshot().unsent, fx, cache);
+        let mut world = Self {
             sessions,
-            msg_id: MessageId::new("msg_000000000001").unwrap(),
-            session_id,
             open_window,
             window_open: true,
-            pressed: false,
-            restarted: false,
+            message: 0,
+            minted: 0,
             drop_wished: false,
             queue_full: false,
-            job_in_flight: false,
             disk_full: false,
-            disk_bytes,
+            given_over: false,
+            rests: false,
+            troubles: TROUBLES,
+            jobs: Vec::new(),
+            disk_doc,
+            disk_digest,
+            drafts: DraftFlags::default(),
             now_ms: 0,
             seq: 1,
-            active_gen: Some(1),
-            max_gen: 1,
-            revocations: 0,
-            engines,
-        }
-    }
-
-    fn current_key(&self) -> DraftKey {
-        key_for(self.open_window, &self.session_id)
-    }
-
-    fn open_draft_intact(&self) -> bool {
-        if !self.window_open {
-            return false;
-        }
-        let key = self.current_key();
-        let (pdf, digest) = pdf_attachment();
-        let Some(draft) = self.sessions.snapshot().drafts.get(&key) else { return false };
-        draft.text == "check report"
-            && draft.attachments == [pdf]
-            && draft.revisions.get("file:///Users/a/project/report.pdf") == Some(&digest)
-            && draft.model.as_ref() == Some(&model_ref())
-            && draft.variant.as_ref() == Some(&variant_id())
-            && self.sessions.snapshot().comments_of(&key).len() == 1
-            && self.sessions.snapshot().tier(&key) == Some(PermissionTier::Ask)
-    }
-
-    fn open_draft_any(&self) -> bool {
-        if !self.window_open {
-            return false;
-        }
-        let key = self.current_key();
-        self.sessions.snapshot().drafts.get(&key).is_some_and(|d| !d.is_blank())
-            || !self.sessions.snapshot().comments_of(&key).is_empty()
-    }
-
-    fn windowless_draft_intact(&self) -> bool {
-        if self.window_open {
-            return false;
-        }
-        let mut probe_svc = self.sessions.clone();
-        let probe_key = key_for(98, &self.session_id);
-        probe_svc.apply(Command::ChatShown { key: probe_key.clone() }).unwrap();
-        let (pdf, digest) = pdf_attachment();
-        probe_svc.snapshot().drafts.get(&probe_key).is_some_and(|d| {
-            d.text == "check report"
-                && d.attachments == [pdf]
-                && d.revisions.get("file:///Users/a/project/report.pdf") == Some(&digest)
-                && d.model.as_ref() == Some(&model_ref())
-                && d.variant.as_ref() == Some(&variant_id())
-        }) && probe_svc.snapshot().comments_of(&probe_key).len() == 1
-            && probe_svc.snapshot().tier(&probe_key) == Some(PermissionTier::Ask)
-    }
-
-    fn windowless_draft_any(&self) -> bool {
-        if self.window_open {
-            return false;
-        }
-        if self.sessions.snapshot().closed_chat_drafts.contains_key(&Some(self.session_id.clone())) {
-            return true;
-        }
-        let mut probe_svc = self.sessions.clone();
-        let probe_key = key_for(98, &self.session_id);
-        probe_svc.apply(Command::ChatShown { key: probe_key.clone() }).unwrap();
-        probe_svc.snapshot().drafts.get(&probe_key).is_some_and(|d| !d.is_blank())
-            || !probe_svc.snapshot().comments_of(&probe_key).is_empty()
-    }
-
-    fn timeline_delivered(&self) -> bool {
-        self.sessions.snapshot().timeline(&self.session_id).is_some_and(|t| t.message(&self.msg_id).is_some())
-    }
-
-    fn timeline_queued(&self) -> bool {
-        self.sessions
-            .snapshot()
-            .timeline(&self.session_id)
-            .is_some_and(|t| t.dock().queue().iter().any(|q| q.id.as_str() == self.msg_id.as_str()))
-    }
-
-    fn any_engine_delivered(&self) -> bool {
-        self.engines.iter().any(|e| e.delivered)
-    }
-
-    fn disk_digest(&self) -> DiskDigest {
-        let decoded = UnsentTexts::decode(&self.disk_bytes);
-        let outgoing = decoded.outgoing.get(&self.msg_id).map(|p| {
-            let intact = p.confirmed.text == "check report"
-                && p.confirmed.attachments.len() == 1
-                && p.confirmed.model.as_ref() == Some(&model_ref())
-                && p.submission.tier == Some(PermissionTier::Ask);
-            (p.place, p.wish, intact)
-        });
-        let mut probe_svc = SessionService::new();
-        probe_svc.apply(Command::UnsentRead { texts: decoded.clone() }).unwrap();
-        let probe_key = key_for(99, &self.session_id);
-        probe_svc.apply(Command::ChatShown { key: probe_key.clone() }).unwrap();
-        let (pdf, digest) = pdf_attachment();
-        let has_intact_draft = probe_svc.snapshot().drafts.get(&probe_key).is_some_and(|d| {
-            d.text == "check report"
-                && d.attachments == [pdf]
-                && d.revisions.get("file:///Users/a/project/report.pdf") == Some(&digest)
-                && d.model.as_ref() == Some(&model_ref())
-                && d.variant.as_ref() == Some(&variant_id())
-        }) && probe_svc.snapshot().comments_of(&probe_key).len() == 1
-            && probe_svc.snapshot().tier(&probe_key) == Some(PermissionTier::Ask);
-        let has_any_text = decoded.of(Some(&self.session_id)).is_some();
-        DiskDigest { has_intact_draft, has_any_text, outgoing }
-    }
-
-    fn state_key(&self) -> StateKey {
-        let record = self.sessions.snapshot().outgoing.get(&self.msg_id).map(|r| RecordDigest {
-            place: r.place,
-            wish: r.wish,
-            from_restart: r.from_restart,
-            saved_for: r.saved_for,
-            disk_dirty: r.disk_dirty,
-            retried: r.failures > 0,
-            active_step: r.active_step,
-            backing_off: r.retry_at_ms.is_some_and(|w| self.now_ms < w.due_ms()),
-        });
-        let has_unconfirmed_sub = self
-            .sessions
-            .snapshot()
-            .submissions
-            .get(&self.msg_id)
-            .is_some_and(|s| matches!(s.state, SubmissionState::Unconfirmed { .. }));
-        let retiring_fences = self.sessions.snapshot().retiring_fences.iter().map(|g| g.get() as u8).collect();
-        StateKey {
-            pressed: self.pressed,
-            restarted: self.restarted,
-            drop_wished: self.drop_wished,
-            window_open: self.window_open,
-            open_window_id: self.open_window,
-            queue_full: self.queue_full,
-            job_in_flight: self.job_in_flight,
-            disk_full: self.disk_full,
-            active_gen: self.active_gen,
-            max_gen: self.max_gen,
-            revocations: self.revocations,
-            engines: self.engines,
-            record,
-            open_draft_intact: self.open_draft_intact(),
-            open_draft_any: self.open_draft_any(),
-            parked_draft_intact: self.windowless_draft_intact(),
-            parked_draft_any: self.windowless_draft_any(),
-            has_unconfirmed_sub,
-            timeline_delivered: self.timeline_delivered(),
-            timeline_queued: self.timeline_queued(),
-            retiring_fences,
-            disk: self.disk_digest(),
-        }
-    }
-
-    fn flush_disk_if_able(&mut self) {
-        self.sessions.snapshot.sync_outgoing_to_unsent();
-        if !self.disk_full {
-            self.disk_bytes = self.sessions.snapshot().unsent.encode();
-        }
-    }
-
-    fn live_engine(&self) -> Option<LiveEngine> {
-        let g = self.active_gen?;
-        let slot = self.engines[(g - 1) as usize];
-        slot.running.then(|| LiveEngine {
-            generation: EngineGeneration::new(u64::from(g)),
-            fence_taken_back: slot.fence_taken_back,
-        })
-    }
-
-    fn presence_of(&self, generation: EngineGeneration) -> EnginePresence {
-        let idx = (generation.get() as usize).wrapping_sub(1);
-        let Some(slot) = self.engines.get(idx) else { return EnginePresence::Gone };
-        if slot.running {
-            EnginePresence::Running { fence_taken_back: slot.fence_taken_back }
-        } else {
-            EnginePresence::Gone
-        }
-    }
-
-    fn next_seq(&mut self) -> EventSeq {
-        self.seq += 1;
-        EventSeq::new(self.seq)
-    }
-
-    fn sync_timeline_generation(&mut self, g: u8) {
-        let seq = self.next_seq();
-        let snapshot = crate::timeline::HistorySnapshot {
-            generation: EngineGeneration::new(u64::from(g)),
-            seq,
-            messages: Vec::new(),
-            execution: crate::timeline::HistoryExecution::Idle,
-            inbox: Vec::new(),
-            checkpoint: None,
-            last_agent: None,
-            last_model: None,
+            engine: 1,
+            engine_runs: true,
+            fence_taken_back: false,
+            queue: 0,
+            delivered: 0,
         };
-        let _ = self.sessions.apply(Command::ApplyHistory { session: self.session_id.clone(), snapshot });
+        world.refresh_drafts(fx);
+        world
     }
 
-    fn start_or_advance_engine(&mut self) -> bool {
-        if let Some(cur) = self.active_gen {
-            let slot = self.engines[(cur - 1) as usize];
-            if slot.running && !slot.fence_taken_back {
-                return false;
+    fn record(&self) -> Option<&OutgoingRecord> {
+        self.sessions.snapshot().outgoing.values().next()
+    }
+
+    fn refresh_drafts(&mut self, fx: &Fixture) {
+        let snapshot = self.sessions.snapshot();
+        if self.window_open {
+            let key = fx.key_for(self.open_window);
+            let open_intact = fx.draft_matches_intact(&self.sessions, &key);
+            let open_any = snapshot.drafts.get(&key).is_some_and(|draft| !draft.is_blank())
+                || !snapshot.comments_of(&key).is_empty();
+            self.drafts = DraftFlags { open_intact, open_any, ..DraftFlags::default() };
+            return;
+        }
+        let is_parked = snapshot.closed_chat_drafts.contains_key(&fx.some_session);
+        self.drafts = DraftFlags::default();
+        if is_parked || snapshot.unsent.of(Some(&fx.session_id)).is_some() {
+            let mut opened = self.sessions.clone();
+            opened.apply(Command::ChatShown { key: fx.probe_key_98.clone() }).unwrap();
+            self.drafts.parked_intact = fx.draft_matches_intact(&opened, &fx.probe_key_98);
+            self.drafts.parked_any = is_parked
+                || opened.snapshot().drafts.get(&fx.probe_key_98).is_some_and(|draft| !draft.is_blank())
+                || !opened.snapshot().comments_of(&fx.probe_key_98).is_empty();
+        }
+    }
+
+    /// What is written without a step of the message is written once nothing else is being written.
+    fn flush(&mut self, fx: &Fixture, cache: &mut DiskCache) {
+        self.sessions.snapshot.sync_outgoing_to_unsent();
+        let is_writing = self.jobs.iter().any(|job| job.writes.is_some());
+        if !self.disk_full && !is_writing && self.sessions.snapshot().unsent != *self.disk_doc {
+            (self.disk_doc, self.disk_digest) = encode_and_digest(&self.sessions.snapshot().unsent, fx, cache);
+        }
+        self.refresh_drafts(fx);
+    }
+
+    fn is_said(&self, fx: &Fixture) -> bool {
+        let timeline = self.sessions.snapshot().timeline(&fx.session_id);
+        timeline.is_some_and(|timeline| (1..=self.minted).any(|id| timeline.message(fx.id(id)).is_some()))
+    }
+
+    /// What the queue the page shows has of it.
+    fn queued(&self, fx: &Fixture) -> u8 {
+        let timeline = self.sessions.snapshot().timeline(&fx.session_id);
+        let queued = timeline.and_then(|timeline| timeline.dock().queue().iter().next().map(|item| item.id.as_str()));
+        queued.map_or(0, |id| fx.number(id))
+    }
+
+    /// 1 for the id the message has now, 2 for one it had.
+    fn seen(&self, id: u8) -> u8 {
+        if id == 0 { 0 } else { 1 + u8::from(id != self.message) }
+    }
+
+    fn generation(&self) -> EngineGeneration {
+        EngineGeneration::new(u64::from(self.engine))
+    }
+
+    fn live(&self) -> Option<LiveEngine> {
+        let live = LiveEngine { generation: self.generation(), fence_taken_back: self.fence_taken_back };
+        self.engine_runs.then_some(live)
+    }
+
+    fn presence(&self, generation: EngineGeneration) -> EnginePresence {
+        match self.live().filter(|live| live.generation == generation) {
+            Some(live) => EnginePresence::Running { fence_taken_back: live.fence_taken_back },
+            None => EnginePresence::Gone,
+        }
+    }
+
+    fn hears(&mut self, event: TimelineEvent, fx: &Fixture) {
+        self.seq += 1;
+        let live = LiveEvent { generation: self.generation(), seq: EventSeq::new(self.seq), event };
+        self.sessions.apply_live_event(fx.session_id.clone(), live);
+    }
+
+    fn has(&self, message: u8) -> bool {
+        self.queue == message || self.delivered == message
+    }
+
+    /// The engine takes `message` in. The same id twice is one message.
+    fn takes(&mut self, message: u8) -> Result<(), String> {
+        if !self.has(message) {
+            if self.queue > 0 || self.delivered > 0 {
+                return Err(format!("I1: it is carried out twice: queue={} delivered={}", self.queue, self.delivered));
+            }
+            self.queue = message;
+        }
+        Ok(())
+    }
+
+    fn begins(&mut self, step: &OutgoingStep, fx: &Fixture, cache: &mut DiskCache) -> Result<(), String> {
+        let is_unclear = self.record().is_some_and(|rec| rec.is_unclear);
+        if let OutgoingStep::Send { engine, .. } = step {
+            let is_revoked = self.fence_taken_back || self.sessions.snapshot().retiring_fences.contains(engine);
+            let is_written =
+                matches!(self.disk_digest.outgoing, Some((place, _, true)) if place.engine() == Some(*engine));
+            for (is_wrong, what) in [
+                (self.drop_wished, "I3: it goes out though it was taken away"),
+                (is_revoked, "I4: it goes to an engine that still has a folder that was taken back"),
+                (self.rests, "K: it goes out by itself in another run, for another account or after a loss"),
+                (!is_written, "A: it goes out and the disk does not say so"),
+            ] {
+                if is_wrong {
+                    return Err(format!("{what}: {step:?}, disk={:?}", self.disk_digest));
+                }
             }
         }
-        if let Some((idx, _)) = self
-            .engines
-            .iter()
-            .enumerate()
-            .take(usize::from(self.max_gen))
-            .find(|(_, e)| e.running && !e.fence_taken_back)
-        {
-            let g = (idx + 1) as u8;
-            self.active_gen = Some(g);
-            self.sync_timeline_generation(g);
-            return true;
-        }
-        if usize::from(self.max_gen) < MAX_GENS {
-            self.max_gen += 1;
-            let idx = usize::from(self.max_gen - 1);
-            self.engines[idx] = StandInEngine { started: true, running: true, ..StandInEngine::default() };
-            self.active_gen = Some(self.max_gen);
-            self.sync_timeline_generation(self.max_gen);
-            return true;
-        }
-        false
-    }
-
-    /// Checks whether this world is a valid terminal "ended" state for I5 liveness.
-    fn is_ended(&self) -> bool {
-        if !self.pressed {
-            return true;
-        }
-        if !self.sessions.snapshot().outgoing.is_empty() {
-            return false;
-        }
-        if self.engines.iter().any(|e| e.fence_taken_back && e.in_inbox) {
-            return false;
-        }
-        if self.drop_wished {
-            return !self.engines.iter().any(|e| e.in_inbox) && !self.open_draft_any() && !self.windowless_draft_any();
-        }
-        if self.any_engine_delivered() || self.timeline_delivered() {
-            return !self.open_draft_any() && !self.windowless_draft_any();
-        }
-        let in_draft = if self.window_open { self.open_draft_intact() } else { self.windowless_draft_intact() };
-        in_draft && !self.engines.iter().any(|e| e.in_inbox)
-    }
-
-    /// Checks safety invariants I1..I4 on this world; returns `Err(description)` on the first violation.
-    fn check_safety(&self, action: &str) -> Result<(), String> {
-        let holders = self.engines.iter().filter(|e| e.in_inbox || e.delivered).count();
-        if holders > 1 {
-            return Err(format!("I1 (two engines have it) after {action}: engines={:?}", self.engines));
-        }
-        if !self.pressed {
+        self.sessions.begin_outgoing_step(step);
+        let Some(active) = self.record().and_then(|rec| rec.active_step) else {
+            self.flush(fx, cache);
             return Ok(());
-        }
-        if (self.any_engine_delivered() || self.timeline_delivered())
-            && (self.open_draft_any() || self.windowless_draft_any())
+        };
+        let id = fx.id(self.message);
+        let writes = matches!(active, ActiveStep::Save { .. }).then(|| {
+            self.sessions.snapshot.sync_outgoing_to_unsent();
+            encode_and_digest(&self.sessions.snapshot().unsent, fx, cache)
+        });
+        let is_writing = self.jobs.iter().any(|job| job.writes.is_some());
+        if let (ActiveStep::Save { for_engine }, Some((doc, _))) = (active, &writes)
+            && *doc == self.disk_doc
+            && !is_writing
         {
-            return Err(format!(
-                "I2/F581 (delivered message still present in open or parked draft) after {action}: open={}, parked={}",
-                self.open_draft_any(),
-                self.windowless_draft_any()
-            ));
+            self.sessions.settle_outgoing_save(id, for_engine, true, self.now_ms);
+        } else if self.queue_full {
+            self.sessions.outgoing_step_not_begun(id, self.now_ms);
+        } else {
+            let message = self.message;
+            self.jobs.push(Job { step: active, message, is_unclear, arrived: false, is_stale: false, writes });
         }
-        if !self.drop_wished {
-            let in_outgoing = self.sessions.snapshot().outgoing.contains_key(&self.msg_id);
-            let delivered = self.any_engine_delivered() || self.timeline_delivered();
-            let intact_draft = self.open_draft_intact() || self.windowless_draft_intact();
-            if !in_outgoing && !delivered && !intact_draft {
-                let key = self.current_key();
-                return Err(format!(
-                    "I2 (message is nowhere or lost attachment/comment/model/tier) after {action}: open_any={}, parked_any={}, restarted={}, draft={:?}, comments={}, tier={:?}",
-                    self.open_draft_any(),
-                    self.windowless_draft_any(),
-                    self.restarted,
-                    self.sessions.snapshot().drafts.get(&key),
-                    self.sessions.snapshot().comments_of(&key).len(),
-                    self.sessions.snapshot().tier(&key),
-                ));
+        self.refresh_drafts(fx);
+        Ok(())
+    }
+
+    fn next(&self, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<(Event, bool, Self)>, String> {
+        let mut out = Vec::new();
+        self.the_user(fx, cache, &mut out);
+        self.the_step(fx, cache, &mut out)?;
+        for index in 0..self.jobs.len() {
+            self.the_answer(index, fx, cache, &mut out)?;
+        }
+        self.the_engines(fx, cache, &mut out);
+        self.the_surroundings(fx, cache, &mut out);
+        Ok(out)
+    }
+
+    /// This one with one trouble less, if there is one left.
+    fn troubled(&self) -> Option<Self> {
+        (self.troubles > 0).then(|| Self { troubles: self.troubles - 1, ..self.clone() })
+    }
+
+    fn the_user(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) {
+        let rec = self.record();
+        let key = fx.key_for(self.open_window);
+        let is_there_to_send = self.window_open && self.drafts.open_intact && !self.drop_wished;
+        if is_there_to_send && rec.is_none_or(OutgoingRecord::is_in_draft) {
+            let mut next = self.clone();
+            let ids = SequentialIdMint::default();
+            (0..self.minted).for_each(|_| drop(ids.mint_message_id()));
+            let sent =
+                next.sessions.prepare_prompt_submission(&key, fx.directory.clone(), PromptOrigin::Composer, &ids);
+            next.message = fx.number(sent.unwrap().submission().message_id.as_str());
+            next.minted = next.minted.max(next.message);
+            next.rests = false;
+            next.flush(fx, cache);
+            out.push((Event::Press, true, next));
+        }
+        if rec.is_some_and(OutgoingRecord::waits_for_user) {
+            let mut next = self.clone();
+            next.sessions.goes_on(&key);
+            next.rests = false;
+            out.push((Event::GoesOn, true, next));
+        }
+        let Some(rec) = rec.filter(|rec| self.window_open && rec.wish == OutgoingWish::None) else { return };
+        for wish in [OutgoingWish::Drop, OutgoingWish::BackToDraft, OutgoingWish::Now] {
+            if wish == OutgoingWish::Now && rec.is_in_draft() {
+                continue;
             }
-            let left_for_engine = self.sessions.snapshot().outgoing.get(&self.msg_id).is_some_and(|rec| {
-                matches!(rec.active_step, Some(ActiveStep::Send { .. }))
-                    || matches!(
-                        rec.place,
-                        OutgoingPlace::Going { .. } | OutgoingPlace::There { .. } | OutgoingPlace::Leaving { .. }
-                    )
-            });
-            if left_for_engine && !delivered {
-                let disk = self.disk_digest();
-                let on_disk_intact = disk.outgoing.is_some_and(|(_, _, intact)| intact) || disk.has_intact_draft;
-                if !on_disk_intact {
-                    return Err(format!(
-                        "Rule 1 / I2 (not intact on disk while in flight/queued on engine) after {action}: disk={disk:?}, rec={:?}",
-                        self.sessions.snapshot().outgoing.get(&self.msg_id).map(|r| (r.place, r.active_step))
-                    ));
+            let Some(mut next) = self.troubled() else { return };
+            next.sessions.set_outgoing_wish(fx.id(self.message), wish);
+            next.drop_wished = wish == OutgoingWish::Drop;
+            next.rests &= wish != OutgoingWish::Now;
+            next.flush(fx, cache);
+            out.push((Event::Wish(wish), false, next));
+        }
+        if let OutgoingPlace::Unknown { engine, .. } = rec.place
+            && rec.active_step.is_none()
+        {
+            let mut next = self.clone();
+            if self.presence(engine) != EnginePresence::Gone && self.has(self.message) {
+                next.sessions.settle_reconcile_probe(fx.id(self.message), ReconcileOutcome::Accepted).unwrap();
+            } else {
+                next.sessions.finish_outgoing_return_to_draft(fx.id(self.message));
+            }
+            next.flush(fx, cache);
+            out.push((Event::LookedUp, true, next));
+        }
+    }
+
+    fn the_step(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) -> Result<(), String> {
+        let snapshot = self.sessions.snapshot();
+        let world = OutgoingWorld {
+            now_ms: self.now_ms,
+            current_engine: self.live(),
+            retiring_fences: &snapshot.retiring_fences,
+            engine_of: &|generation| self.presence(generation),
+            blocked_by_call: &|_, _| false,
+        };
+        if let Some(step) = plan_outgoing_steps(&snapshot.outgoing, &world).first()
+            && !matches!(step, OutgoingStep::PrepareEngine { .. })
+        {
+            let mut next = self.clone();
+            next.begins(step, fx, cache)?;
+            out.push((Event::Pump, true, next));
+        }
+        if let Some(due) = self.record().and_then(|rec| rec.retry_at_ms).map(|wait| wait.due_ms())
+            && self.now_ms < due
+            && due < u64::MAX
+        {
+            out.push((Event::BackoffOver, true, Self { now_ms: due, ..self.clone() }));
+        }
+        Ok(())
+    }
+
+    fn the_answer(
+        &self,
+        index: usize,
+        fx: &Fixture,
+        cache: &mut DiskCache,
+        out: &mut Vec<(Event, bool, Self)>,
+    ) -> Result<(), String> {
+        let job = &self.jobs[index];
+        let id = fx.id(job.message);
+        // Whether it costs a trouble, and the world without the job.
+        let mut ends = |event: Event, is_free: bool, end: &mut dyn FnMut(&mut Self)| {
+            let next = if is_free { Some(self.clone()) } else { self.troubled() };
+            let Some(mut next) = next else { return };
+            next.jobs.remove(index);
+            end(&mut next);
+            next.flush(fx, cache);
+            out.push((event, is_free, next));
+        };
+        let runs = |engine: EngineGeneration| self.presence(engine) != EnginePresence::Gone;
+        match job.step {
+            // One is written after the other.
+            ActiveStep::Save { .. } if self.jobs[..index].iter().any(|before| before.writes.is_some()) => {}
+            ActiveStep::Save { for_engine } => {
+                for saved in [true, false].into_iter().filter(|saved| !(*saved && self.disk_full)) {
+                    ends(Event::Saved(saved), saved || self.disk_full, &mut |next| {
+                        if saved {
+                            (next.disk_doc, next.disk_digest) = job.writes.clone().unwrap();
+                        }
+                        next.sessions.settle_outgoing_save(id, for_engine, saved && !job.is_stale, next.now_ms);
+                    });
+                }
+            }
+            ActiveStep::Send { engine } => {
+                let sent = |next: &mut Self, receipt: PromptReceipt| {
+                    next.sessions.end_outgoing_send(id, Some(engine), receipt, !job.is_stale);
+                };
+                ends(Event::SendLost, !runs(engine), &mut |next| sent(next, unknown()));
+                if !runs(engine) {
+                    return Ok(());
+                }
+                let is_found = job.is_unclear && self.has(job.message) && !job.arrived;
+                if job.arrived || is_found {
+                    let found = PromptReceipt {
+                        probed: Some(ReconcileOutcome::Accepted),
+                        found_before_send: true,
+                        ..PromptReceipt::unanswered()
+                    };
+                    let receipt = if is_found { found } else { PromptAdmission::Admitted.into() };
+                    ends(Event::SendAdmitted, true, &mut |next| sent(next, receipt.clone()));
+                    return Ok(());
+                }
+                let refused = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
+                ends(Event::SendRefused, false, &mut |next| sent(next, refused.clone()));
+                let mut next = self.clone();
+                next.takes(job.message)?;
+                next.jobs[index].arrived = true;
+                out.push((Event::TakenIn, true, next));
+            }
+            ActiveStep::Withdraw { engine } => {
+                let is_there = runs(engine) && self.queue == job.message;
+                for (worked, ok) in [(true, true), (true, false), (false, false)] {
+                    if worked && !runs(engine) || !worked && !is_there && runs(engine) {
+                        continue;
+                    }
+                    let is_free = !runs(engine) || worked && ok;
+                    ends(Event::Withdrawn { worked, ok }, is_free, &mut |next| {
+                        if worked && is_there {
+                            next.queue = 0;
+                        }
+                        let said = if ok && !job.is_stale { Ok(()) } else { Err(ControlFailure::Unconfirmed) };
+                        next.sessions.settle_outgoing_withdraw(id, engine, said);
+                    });
+                }
+            }
+            ActiveStep::Ask { engine } => {
+                let can_say = runs(engine) && !job.is_stale;
+                for known in [true, false].into_iter().filter(|known| can_say || !*known) {
+                    let probe = match (known, self.delivered == job.message, self.queue == job.message) {
+                        (false, ..) => QueuedProbe::StillUnknown,
+                        (_, true, _) => QueuedProbe::Delivered,
+                        (_, _, true) => QueuedProbe::StillQueued,
+                        _ => QueuedProbe::Absent,
+                    };
+                    ends(Event::Asked { known }, known || !can_say, &mut |next| {
+                        let is_revoked =
+                            self.fence_taken_back || next.sessions.snapshot().retiring_fences.contains(&engine);
+                        next.sessions.settle_outgoing_ask(id, engine, probe, is_revoked, next.now_ms);
+                    });
                 }
             }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    fn successors(&self) -> Result<Vec<(Event, Self)>, String> {
-        let mut out = Vec::new();
-        let rec = self.sessions.snapshot().outgoing.get(&self.msg_id).cloned();
+    /// No engine runs from now on.
+    fn engine_ends(&mut self) {
+        (self.engine_runs, self.fence_taken_back) = (false, false);
+    }
 
-        // 1. Press (initial press, or user retry from `Unknown` / returned draft when window is open).
-        let can_press = self.window_open
-            && !self.drop_wished
-            && !self.any_engine_delivered()
-            && !self.timeline_delivered()
-            && self.open_draft_intact()
-            && rec.as_ref().is_none_or(|r| r.is_in_draft() && r.active_step.is_none());
-        if can_press {
+    fn the_engines(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) {
+        if !self.engine_runs {
             let mut next = self.clone();
-            let ids = SequentialIdMint::default();
-            let key = next.current_key();
-            let prepared = next.sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
-            assert_eq!(prepared.submission().message_id, next.msg_id, "message identity must stay constant");
-            next.pressed = true;
-            next.flush_disk_if_able();
-            out.push((Event::Press, next));
+            (next.engine, next.engine_runs) = (self.engine + 1, true);
+            next.seq += 1;
+            let snapshot = nothing_said(next.generation(), EventSeq::new(next.seq));
+            next.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
+            next.refresh_drafts(fx);
+            out.push((Event::EngineStarts, true, next));
+            return;
         }
-
-        // 2. Driver pump (`plan_outgoing_steps`).
-        if let Some(ref r) = rec
-            && r.active_step.is_none()
-            && r.retry_at_ms.is_none_or(|w| self.now_ms >= w.due_ms())
-        {
-            let cur = self.live_engine();
-            let retiring = self.sessions.snapshot().retiring_fences.clone();
-            let presence = |g| self.presence_of(g);
-            let blocked = |_: &MessageId, _: &_| false;
-            let world = OutgoingWorld {
-                now_ms: self.now_ms,
-                current_engine: cur,
-                retiring_fences: &retiring,
-                engine_of: &presence,
-                blocked_by_call: &blocked,
-            };
-            let steps = plan_outgoing_steps(&self.sessions.snapshot().outgoing, &world);
-            if let Some(step) = steps.into_iter().next() {
-                let mut next = self.clone();
-                match &step {
-                    OutgoingStep::Send { engine, .. } => {
-                        if next.drop_wished {
-                            return Err(format!("I3 (Send emitted after Drop wish): {step:?}"));
-                        }
-                        let slot = next.engines[(engine.get() as usize) - 1];
-                        if slot.fence_taken_back || next.sessions.snapshot().retiring_fences.contains(engine) {
-                            return Err(format!("I4 (Send emitted to engine with taken-back fence): {step:?}"));
-                        }
-                        next.sessions.begin_outgoing_step(&step);
-                        if next.queue_full {
-                            let id = next.msg_id.clone();
-                            next.sessions.outgoing_step_not_begun(&id, next.now_ms);
-                        } else {
-                            next.job_in_flight = true;
-                        }
-                    }
-                    OutgoingStep::Save { .. } | OutgoingStep::Withdraw { .. } | OutgoingStep::Ask { .. } => {
-                        next.sessions.begin_outgoing_step(&step);
-                        if next.queue_full {
-                            let id = next.msg_id.clone();
-                            next.sessions.outgoing_step_not_begun(&id, next.now_ms);
-                        } else {
-                            next.job_in_flight = true;
-                        }
-                    }
-                    OutgoingStep::PrepareEngine { .. } => {
-                        next.start_or_advance_engine();
-                    }
-                    OutgoingStep::DropLocal { .. }
-                    | OutgoingStep::ReturnToDraft { .. }
-                    | OutgoingStep::ResetToHere { .. } => {
-                        next.sessions.begin_outgoing_step(&step);
-                        next.flush_disk_if_able();
-                    }
-                }
-                if next.state_key() != self.state_key() {
-                    out.push((Event::Pump, next));
-                }
+        let queued = self.queued(fx);
+        let mut says = |event: Event, said: TimelineEvent, (queue, delivered): (u8, u8)| {
+            let mut next = Self { queue, delivered, ..self.clone() };
+            next.hears(said, fx);
+            next.flush(fx, cache);
+            out.push((event, true, next));
+        };
+        if self.queue > 0 {
+            let (id, item) = &fx.messages[usize::from(self.queue) - 1];
+            if self.queue != queued {
+                let said = TimelineEvent::Inbox(InboxEvent::Enqueued { item: item.clone() });
+                says(Event::Enqueued, said, (self.queue, 0));
             }
+            says(Event::Delivered, started(id), (0, self.queue));
+        } else if self.delivered > 0 && !self.is_said(fx) {
+            says(Event::Said, started(fx.id(self.delivered)), (0, self.delivered));
+        } else if queued > 0 && self.delivered == 0 {
+            let id = fx.messages[usize::from(queued) - 1].1.id.clone();
+            says(Event::Cancelled, TimelineEvent::Inbox(InboxEvent::Cancelled { id }), (0, 0));
         }
-
-        // 3. Active step completions (`Save`, `Send`, `Withdraw`, `Ask`).
-        if let Some(ref r) = rec
-            && self.job_in_flight
-        {
-            match r.active_step {
-                Some(ActiveStep::Save { for_engine }) => {
-                    let mut next = self.clone();
-                    next.job_in_flight = false;
-                    let saved = !next.disk_full;
-                    next.sessions.snapshot.sync_outgoing_to_unsent();
-                    if saved {
-                        next.disk_bytes = next.sessions.snapshot().unsent.encode();
-                    }
-                    let id = next.msg_id.clone();
-                    next.sessions.settle_outgoing_save(&id, for_engine, saved, next.now_ms);
-                    next.sessions.snapshot.sync_outgoing_to_unsent();
-                    out.push((Event::FinishSave, next));
-                }
-                Some(ActiveStep::Send { engine }) => {
-                    let g = engine.get() as u8;
-                    let idx = (g - 1) as usize;
-                    let slot = self.engines[idx];
-                    let already_on_engine = r.is_unclear && (slot.in_inbox || slot.delivered);
-
-                    // 3a. Admitted (or found_before_send if already on engine).
-                    if slot.running {
-                        let mut next = self.clone();
-                        next.job_in_flight = false;
-                        if !already_on_engine && !slot.delivered {
-                            next.engines[idx].in_inbox = true;
-                        }
-                        let receipt = if already_on_engine {
-                            PromptReceipt {
-                                probed: Some(ReconcileOutcome::Accepted),
-                                found_before_send: true,
-                                ..PromptReceipt::unanswered()
-                            }
-                        } else {
-                            PromptReceipt::from(PromptAdmission::Admitted)
-                        };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.sessions.snapshot.sync_outgoing_to_unsent();
-                        out.push((Event::FinishSendAdmitted, next));
-                    }
-                    // 3b. Answer lost AFTER engine admitted it into its inbox (`Unconfirmed`).
-                    if slot.running && !already_on_engine && !slot.delivered {
-                        let mut next = self.clone();
-                        next.job_in_flight = false;
-                        next.engines[idx].in_inbox = true;
-                        let receipt = PromptReceipt {
-                            probed: Some(ReconcileOutcome::StillUnknown),
-                            ..PromptReceipt::from(ambiguous(AmbiguousCause::Timeout))
-                        };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.flush_disk_if_able();
-                        out.push((Event::FinishSendLostAdmitted, next));
-                    }
-                    // 3c. Answer lost BEFORE reaching engine (`Unconfirmed`).
-                    if !already_on_engine {
-                        let mut next = self.clone();
-                        next.job_in_flight = false;
-                        let receipt = PromptReceipt {
-                            probed: Some(ReconcileOutcome::StillUnknown),
-                            ..PromptReceipt::from(ambiguous(AmbiguousCause::Transport))
-                        };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.flush_disk_if_able();
-                        out.push((Event::FinishSendLostAbsent, next));
-                    }
-                    // 3d. Definite refusal (`Rejected`).
-                    if !already_on_engine && !slot.in_inbox && !slot.delivered {
-                        let mut next = self.clone();
-                        next.job_in_flight = false;
-                        let receipt = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.flush_disk_if_able();
-                        out.push((Event::FinishSendRefused, next));
-                    }
-                    // 3e. SSE `InboxEnqueued` arrives BEFORE HTTP `Send` returns!
-                    if !already_on_engine && slot.running && !slot.in_inbox && !slot.delivered {
-                        let mut next = self.clone();
-                        next.engines[idx].in_inbox = true;
-                        let item = InboxItemId::new(next.msg_id.as_str()).unwrap();
-                        let seq = next.next_seq();
-                        let ses = next.session_id.clone();
-                        next.sessions.apply_live_event(
-                            ses,
-                            LiveEvent {
-                                generation: engine,
-                                seq,
-                                event: TimelineEvent::Inbox(InboxEvent::Enqueued {
-                                    item: QueuedPrompt {
-                                        id: item,
-                                        text: String::from("check report"),
-                                        delivery: PromptDelivery::Queue,
-                                    },
-                                }),
-                            },
-                        );
-                        next.job_in_flight = next
-                            .sessions
-                            .snapshot()
-                            .outgoing
-                            .get(&next.msg_id)
-                            .is_some_and(|rec| rec.active_step.is_some());
-                        next.sessions.snapshot.sync_outgoing_to_unsent();
-                        out.push((Event::EngineEnqueue(g), next));
-                    }
-                }
-                Some(ActiveStep::Withdraw { engine }) => {
-                    let g = engine.get() as u8;
-                    let idx = (g - 1) as usize;
-                    for (worked, ok) in [(true, true), (true, false), (false, false)] {
-                        if !worked && !self.engines[idx].in_inbox {
-                            continue;
-                        }
-                        let mut next = self.clone();
-                        next.job_in_flight = false;
-                        if worked {
-                            next.engines[idx].in_inbox = false;
-                        }
-                        let res = if ok { Ok(()) } else { Err(ControlFailure::Unconfirmed) };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_outgoing_withdraw(&id, engine, res);
-                        next.sessions.snapshot.sync_outgoing_to_unsent();
-                        out.push((Event::FinishWithdraw { generation: g, worked, ok }, next));
-                    }
-                }
-                Some(ActiveStep::Ask { engine }) => {
-                    let g = engine.get() as u8;
-                    let idx = (g - 1) as usize;
-                    for known in [true, false] {
-                        let mut next = self.clone();
-                        next.job_in_flight = false;
-                        let slot = next.engines[idx];
-                        let probe = if !known || !slot.running {
-                            QueuedProbe::StillUnknown
-                        } else if slot.delivered {
-                            QueuedProbe::Delivered
-                        } else if slot.in_inbox {
-                            QueuedProbe::StillQueued
-                        } else {
-                            QueuedProbe::Absent
-                        };
-                        let revoked =
-                            slot.fence_taken_back || next.sessions.snapshot().retiring_fences.contains(&engine);
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_outgoing_ask(&id, engine, probe, revoked, next.now_ms);
-                        next.flush_disk_if_able();
-                        out.push((Event::FinishAsk { generation: g, known }, next));
-                    }
-                }
-                None => {}
-            }
+        if self.fence_taken_back {
+            let mut next = self.clone();
+            next.engine_ends();
+            out.push((Event::EngineRetired, true, next));
+        } else if let Some(mut next) = self.troubled() {
+            next.fence_taken_back = true;
+            next.sessions.note_retiring_fence(self.generation(), true);
+            out.push((Event::FenceTakenBack, false, next));
         }
-
-        // 4. Engine SSE events (`Enqueued`, `Delivered`, `Cancelled`).
-        for g in 1..=(self.max_gen) {
-            let idx = (g - 1) as usize;
-            let engine = EngineGeneration::new(u64::from(g));
-            if !self.engines[idx].running {
-                continue;
-            }
-            if self.engines[idx].in_inbox && !self.timeline_queued() {
-                let mut next = self.clone();
-                let seq = next.next_seq();
-                let item = InboxItemId::new(next.msg_id.as_str()).unwrap();
-                let ses = next.session_id.clone();
-                next.sessions.apply_live_event(
-                    ses,
-                    LiveEvent {
-                        generation: engine,
-                        seq,
-                        event: TimelineEvent::Inbox(InboxEvent::Enqueued {
-                            item: QueuedPrompt {
-                                id: item,
-                                text: String::from("check report"),
-                                delivery: PromptDelivery::Queue,
-                            },
-                        }),
-                    },
-                );
-                next.sessions.snapshot.sync_outgoing_to_unsent();
-                out.push((Event::EngineEnqueue(g), next));
-            }
-            if self.engines[idx].in_inbox {
-                let mut next = self.clone();
-                next.engines[idx].in_inbox = false;
-                next.engines[idx].delivered = true;
-                let id = next.msg_id.clone();
-                let seq = next.next_seq();
-                let ses = next.session_id.clone();
-                next.sessions.apply_live_event(
-                    ses,
-                    LiveEvent {
-                        generation: engine,
-                        seq,
-                        event: TimelineEvent::MessageStarted { message_id: id, role: MessageRole::User, turn_id: None },
-                    },
-                );
-                next.flush_disk_if_able();
-                out.push((Event::EngineDeliver(g), next));
-            }
-            if !self.engines[idx].in_inbox && self.timeline_queued() {
-                let mut next = self.clone();
-                let seq = next.next_seq();
-                let item = InboxItemId::new(next.msg_id.as_str()).unwrap();
-                let ses = next.session_id.clone();
-                next.sessions.apply_live_event(
-                    ses,
-                    LiveEvent {
-                        generation: engine,
-                        seq,
-                        event: TimelineEvent::Inbox(InboxEvent::Cancelled { id: item }),
-                    },
-                );
-                next.sessions.snapshot.sync_outgoing_to_unsent();
-                out.push((Event::EngineCancel(g), next));
-            }
+        for keeps_queue in [false, true] {
+            let Some(mut next) = self.troubled().filter(|_| !keeps_queue || self.queue > 0) else { continue };
+            next.engine_ends();
+            next.queue = if keeps_queue { self.queue } else { 0 };
+            next.sessions.engine_lost(self.generation());
+            next.rests = next.record().is_some();
+            out.push((Event::EngineLost { keeps_queue }, false, next));
         }
+    }
 
-        // 5. Fence taken back (once and twice!).
-        if self.pressed
-            && self.revocations < 2
-            && let Some(cur) = self.active_gen
-        {
-            let idx = (cur - 1) as usize;
-            if self.engines[idx].running && !self.engines[idx].fence_taken_back {
-                let mut next = self.clone();
-                next.engines[idx].fence_taken_back = true;
-                next.revocations += 1;
-                next.sessions.note_retiring_fence(EngineGeneration::new(u64::from(cur)), true);
-                out.push((Event::TakeFenceBack, next));
-            }
-        }
-
-        // 6. Engine gone (crash or retirement exit).
-        if self.pressed {
-            for g in 1..=(self.max_gen) {
-                let idx = (g - 1) as usize;
-                let can_stop = self.engines[idx].running
-                    && (self.engines[idx].fence_taken_back
-                        || usize::from(self.max_gen) + usize::from(2 - self.revocations) < MAX_GENS);
-                if can_stop {
-                    let mut next = self.clone();
-                    next.engines[idx].running = false;
-                    next.engines[idx].in_inbox = false;
-                    if next.active_gen == Some(g) {
-                        next.active_gen = None;
-                    }
-                    out.push((Event::EngineGone(g), next));
-                }
-            }
-        }
-
-        // 7. Queue full / back, Disk full / back, Window close / open.
-        if self.pressed && rec.is_some() {
-            if !self.queue_full {
-                let mut next = self.clone();
-                next.queue_full = true;
-                out.push((Event::QueueFull, next));
-            } else {
-                let mut next = self.clone();
-                next.queue_full = false;
+    fn the_surroundings(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) {
+        let turned = |is_trouble: bool| if is_trouble { self.troubled() } else { Some(self.clone()) };
+        let has_record = self.record().is_some();
+        if has_record && let Some(mut next) = turned(!self.queue_full) {
+            next.queue_full = !self.queue_full;
+            if self.queue_full {
                 next.sessions.wake_outgoing_backoff_if(true);
-                out.push((Event::QueueBack, next));
             }
-            if !self.disk_full {
-                let mut next = self.clone();
-                next.disk_full = true;
-                out.push((Event::DiskFull, next));
-            } else {
-                let mut next = self.clone();
-                next.disk_full = false;
+            out.push((Event::QueueFull(next.queue_full), self.queue_full, next));
+        }
+        if has_record && let Some(mut next) = turned(!self.disk_full) {
+            next.disk_full = !self.disk_full;
+            if self.disk_full {
                 next.sessions.wake_outgoing_backoff();
-                next.flush_disk_if_able();
-                out.push((Event::DiskBack, next));
+                next.flush(fx, cache);
             }
+            out.push((Event::DiskFull(next.disk_full), self.disk_full, next));
         }
-
-        if self.pressed {
+        if let Some(mut next) = turned(self.window_open) {
+            next.window_open = !self.window_open;
             if self.window_open {
-                let mut next = self.clone();
-                let win = WindowId::new(next.open_window);
-                next.sessions.apply(Command::WindowClosed { window: win }).unwrap();
-                next.window_open = false;
-                next.flush_disk_if_able();
-                out.push((Event::WindowClose, next));
+                next.sessions.apply(Command::WindowClosed { window: WindowId::new(self.open_window) }).unwrap();
             } else {
-                let mut next = self.clone();
                 next.open_window += 1;
-                next.window_open = true;
-                let key = next.current_key();
-                next.sessions.apply(Command::ChatShown { key }).unwrap();
-                next.flush_disk_if_able();
-                out.push((Event::WindowOpen, next));
+                next.sessions.apply(Command::ChatShown { key: fx.key_for(next.open_window) }).unwrap();
             }
+            next.flush(fx, cache);
+            out.push((Event::WindowOpen(next.window_open), !self.window_open, next));
         }
-
-        // 8. Restart = `UnsentTexts::decode(&disk_bytes)` (once per trace).
-        let can_restart = self.pressed
-            && !self.restarted
-            && !self.disk_full
-            && !self.any_engine_delivered()
-            && rec.as_ref().is_none_or(|r| !r.place.is_here() || r.saved_for.is_some() || !self.disk_bytes.is_empty());
-        if can_restart {
-            let mut next = self.clone();
-            let decoded = UnsentTexts::decode(&next.disk_bytes);
-            let mut fresh = SessionService::new();
-            for (i, slot) in next.engines.iter().enumerate() {
-                if slot.fence_taken_back {
-                    fresh.note_retiring_fence(EngineGeneration::new((i + 1) as u64), true);
-                }
-            }
-            fresh.apply(Command::UnsentRead { texts: decoded }).unwrap();
-            next.open_window += 1;
-            if next.window_open {
-                let key = key_for(next.open_window, &next.session_id);
-                fresh.apply(Command::ChatShown { key }).unwrap();
-            }
-            next.sessions = fresh;
-            if let Some(g) = next.active_gen {
-                next.sync_timeline_generation(g);
-            }
-            next.restarted = true;
-            next.queue_full = false;
-            next.job_in_flight = false;
-            out.push((Event::Restart, next));
+        if has_record && let Some(mut next) = self.troubled() {
+            next.sessions.apply(Command::AccountChanged).unwrap();
+            next.jobs.iter_mut().for_each(|job| job.is_stale = true);
+            next.engine_ends();
+            next.refresh_drafts(fx);
+            let is_in_a_draft = next.drafts.open_any || next.drafts.parked_any;
+            next.given_over = next.record().is_none() && !is_in_a_draft && self.has(self.message);
+            next.rests = next.record().is_some();
+            next.flush(fx, cache);
+            out.push((Event::OtherAccount, false, next));
         }
-
-        // 9. User's three wishes (`Drop`, `BackToDraft`, `Now`) when a window is open.
-        if self.window_open
-            && let Some(ref r) = rec
-            && r.wish == OutgoingWish::None
-        {
-            for wish in [OutgoingWish::Drop, OutgoingWish::BackToDraft, OutgoingWish::Now] {
-                if wish == OutgoingWish::Now && r.is_in_draft() {
-                    continue;
-                }
-                let mut next = self.clone();
-                let id = next.msg_id.clone();
-                next.sessions.set_outgoing_wish(&id, wish);
-                if wish == OutgoingWish::Drop {
-                    next.drop_wished = true;
-                }
-                next.flush_disk_if_able();
-                out.push((Event::Wish(wish), next));
-            }
+        let Some(mut next) = self.troubled().filter(|_| !self.disk_full) else { return };
+        let mut sessions = SessionService::new();
+        sessions.apply(Command::UnsentRead { texts: (*self.disk_doc).clone() }).unwrap();
+        next.open_window += 1;
+        if self.window_open {
+            sessions.apply(Command::ChatShown { key: fx.key_for(next.open_window) }).unwrap();
         }
-
-        // 10. Advance backoff timer when sleeping on retry.
-        if let Some(due) = rec.as_ref().and_then(|r| r.retry_at_ms).map(|w| w.due_ms()).filter(|&due| self.now_ms < due)
-        {
-            let mut next = self.clone();
-            next.now_ms = due;
-            out.push((Event::AdvanceBackoff, next));
-        }
-
-        // 11. User manual reconcile on `Unknown { engine, .. }`.
-        if let Some(OutgoingPlace::Unknown { engine, .. }) = rec
-            .as_ref()
-            .filter(|r| {
-                !r.from_restart && r.active_step.is_none() && matches!(r.wish, OutgoingWish::None | OutgoingWish::Now)
-            })
-            .map(|r| r.place)
-        {
-            let idx = (engine.get() as usize) - 1;
-            if self.engines[idx].running {
-                let mut next = self.clone();
-                let outcome = if next.engines[idx].in_inbox || next.engines[idx].delivered {
-                    ReconcileOutcome::Accepted
-                } else {
-                    ReconcileOutcome::Absent
-                };
-                let id = next.msg_id.clone();
-                if outcome == ReconcileOutcome::Accepted {
-                    let _ = next.sessions.settle_reconcile_probe(&id, outcome);
-                    if next.engines[idx].delivered {
-                        next.sessions.settle_outgoing_delivered(&id);
-                    }
-                } else {
-                    next.sessions.finish_outgoing_return_to_draft(&id);
-                }
-                next.flush_disk_if_able();
-                out.push((Event::ReconcileUnknown, next));
-            } else {
-                let mut next = self.clone();
-                let id = next.msg_id.clone();
-                next.sessions.finish_outgoing_return_to_draft(&id);
-                next.flush_disk_if_able();
-                out.push((Event::ReconcileUnknown, next));
-            }
-        }
-
-        Ok(out)
+        // The disk can still have it under the id it had before.
+        next.message = sessions.snapshot().outgoing.keys().next().map_or(next.message, |id| fx.number(id.as_str()));
+        (next.sessions, next.queue_full) = (sessions, false);
+        next.rests = next.record().is_some();
+        // What was wished as the application ended was not written yet: the message is as it was.
+        let is_as_it_was = self.disk_digest.outgoing.is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
+        next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
+        next.jobs.clear();
+        next.engine_ends();
+        next.engine = 0;
+        next.refresh_drafts(fx);
+        out.push((Event::Restart, false, next));
     }
 }
 
-struct BfsOutcome {
-    states_walked: usize,
-    max_depth: usize,
-    failure: Option<String>,
+/// Something that is walked over.
+trait Walked: Clone + Send + Sync {
+    type Event: Copy + Debug + Send;
+    type Key: Clone + Debug + Eq + Hash + Send;
+
+    fn key(&self, fx: &Fixture) -> Self::Key;
+
+    /// What can follow, and whether that is what happens when nothing goes wrong any more.
+    fn follows(&self, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<(Self::Event, bool, Self)>, String>;
+
+    fn check(&self, fx: &Fixture) -> Result<(), String>;
+
+    /// Whether the message is where it stays.
+    fn is_ended(&self, fx: &Fixture) -> bool;
 }
 
-fn recovery_priority(ev: Event) -> Option<u8> {
-    match ev {
-        Event::DiskBack => Some(0),
-        Event::QueueBack => Some(1),
-        Event::AdvanceBackoff => Some(2),
-        Event::FinishSave => Some(3),
-        Event::FinishSendAdmitted => Some(4),
-        Event::FinishWithdraw { worked: true, .. } => Some(5),
-        Event::FinishAsk { .. } => Some(6),
-        Event::FinishSendLostAbsent => Some(7),
-        Event::Pump => Some(8),
-        Event::EngineDeliver(_) => Some(9),
-        Event::EngineCancel(_) => Some(10),
-        Event::ReconcileUnknown => Some(11),
-        Event::WindowOpen => Some(12),
-        _ => None,
+impl Walked for World {
+    type Event = Event;
+    type Key = StateKey;
+
+    fn key(&self, fx: &Fixture) -> StateKey {
+        let snapshot = self.sessions.snapshot();
+        let record = self.record();
+        let sent = snapshot.submissions.values().next_back();
+        let mask = |generations: &BTreeSet<EngineGeneration>| {
+            generations.iter().fold(0, |mask, generation| mask | (1u8 << generation.get()))
+        };
+        let key = fx.key_for(self.open_window);
+        let digest = |job: &Job| {
+            let writes = job.writes.as_ref().map(|(_, digest)| *digest);
+            (job.step, self.seen(job.message), job.is_unclear, job.arrived, job.is_stale, writes)
+        };
+        StateKey {
+            facts: [
+                self.message > 0,
+                self.window_open,
+                self.drop_wished,
+                self.queue_full,
+                self.disk_full,
+                self.engine_runs,
+                self.fence_taken_back,
+                self.is_said(fx),
+                !self.sessions.outlived.is_empty(),
+                self.given_over,
+                self.rests,
+                record.is_some_and(|rec| rec.key.window == key.window),
+                self.sessions.back.get(&key).is_some_and(|back| !back.is_empty()),
+            ],
+            troubles: self.troubles,
+            engine: self.engine,
+            queue: self.seen(self.queue),
+            delivered: self.seen(self.delivered),
+            jobs: self.jobs.iter().map(digest).collect(),
+            record: record.map(|rec| RecordDigest::of(rec, self.now_ms)),
+            sent: sent.map(SentDigest::of),
+            drafts: self.drafts,
+            queued: self.seen(self.queued(fx)),
+            fences: mask(&snapshot.retiring_fences),
+            lost: mask(&self.sessions.lost_engines),
+            disk: self.disk_digest,
+        }
     }
-}
 
-fn reaches_end_under_recovery(start: &World) -> bool {
-    let mut cur = start.clone();
-    let mut visited = BTreeSet::new();
-    for _ in 0..40 {
-        if cur.is_ended() {
+    fn follows(&self, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<(Event, bool, Self)>, String> {
+        self.next(fx, cache)
+    }
+
+    fn check(&self, fx: &Fixture) -> Result<(), String> {
+        let (drafts, has) = (self.drafts, (self.queue, self.delivered));
+        let says = |what: &str| Err(format!("{what}: queue and delivered={has:?} {drafts:?}"));
+        if self.message == 0 {
+            return Ok(());
+        }
+        if self.is_said(fx) && (drafts.open_any || drafts.parked_any) {
+            return says("I2: it arrived and is there to be sent again");
+        }
+        if self.sessions.snapshot().outgoing.len() > 1 {
+            return says("I1: it is on its way twice");
+        }
+        let is_delivered = self.delivered > 0;
+        let Some(rec) = self.record() else {
+            let is_intact = drafts.open_intact || drafts.parked_intact;
+            let is_somewhere = is_delivered || is_intact || self.drop_wished || self.given_over;
+            return if is_somewhere { Ok(()) } else { says("I2: it is nowhere, or not as it was") };
+        };
+        let (key, id) = (fx.key_for(self.open_window), fx.id(self.message));
+        let is_shown = || self.sessions.snapshot().on_its_way(&key).iter().any(|sent| sent.message == id);
+        if !rec.is_in_draft() && !is_delivered && self.queued(fx) != self.message && !is_shown() {
+            return says("B: it counts and is shown nowhere");
+        }
+        let is_on_the_disk =
+            self.disk_digest.outgoing.is_some_and(|(_, _, intact)| intact) || self.disk_digest.has_intact_draft;
+        if !self.drop_wished && !rec.place.is_here() && !is_delivered && !is_on_the_disk {
+            return says("A: it left and the disk does not have it");
+        }
+        Ok(())
+    }
+
+    fn is_ended(&self, _: &Fixture) -> bool {
+        if self.message == 0 {
             return true;
         }
-        if !visited.insert(cur.state_key()) {
+        if self.record().is_some() {
             return false;
         }
-        let Ok(nexts) = cur.successors() else { return false };
-        let best = nexts
-            .into_iter()
-            .filter(|(ev, _)| ev.is_recovery_progress_from(&cur))
-            .filter_map(|(ev, nw)| Some((recovery_priority(ev)?, nw)))
-            .min_by_key(|(prio, _)| *prio);
-        let Some((_, next_world)) = best else { return false };
-        cur = next_world;
+        let is_in_a_draft = self.drafts.open_any || self.drafts.parked_any;
+        if self.given_over || self.delivered > 0 {
+            return !is_in_a_draft;
+        }
+        let is_intact = self.drafts.open_intact || self.drafts.parked_intact;
+        self.queue == 0 && if self.drop_wished { !is_in_a_draft } else { is_intact }
     }
-    cur.is_ended()
 }
 
-fn run_bfs(max_states: usize) -> BfsOutcome {
-    let root = World::initial();
-    if let Err(err) = root.check_safety("initial") {
-        return BfsOutcome { states_walked: 1, max_depth: 0, failure: Some(err) };
+/// What becomes of two messages of one chat, the second pressed whenever the user likes.
+#[derive(Clone)]
+struct Pair {
+    sessions: SessionService,
+    key: DraftKey,
+    pressed: u8,
+    queue_full: bool,
+    troubles: u8,
+    jobs: Vec<(ActiveStep, u8)>,
+    now_ms: u64,
+    seq: u64,
+    engine: u8,
+    engine_runs: bool,
+    queue: Vec<u8>,
+    delivered: BTreeSet<u8>,
+    /// The second one went out before the first, which was still going to.
+    overtook: bool,
+}
+
+const SAID: [&str; 2] = ["first of all", "and then this"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairEvent {
+    Press,
+    GoesOn,
+    Wish(u8, OutgoingWish),
+    Pump,
+    BackoffOver,
+    LookedUp(u8),
+    Saved(u8, bool),
+    TakenIn(u8),
+    SendAdmitted(u8),
+    SendLost(u8),
+    SendRefused(u8),
+    Withdrawn(u8),
+    Asked(u8),
+    Delivered(u8),
+    QueueFull(bool),
+    EngineStarts,
+    EngineLost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PairKey {
+    facts: [bool; 3],
+    pressed: u8,
+    troubles: u8,
+    engine: u8,
+    queue: Vec<u8>,
+    delivered: BTreeSet<u8>,
+    jobs: Vec<(ActiveStep, u8)>,
+    records: [Option<RecordDigest>; 2],
+    sent: [Option<SentDigest>; 2],
+    outlived: [bool; 2],
+    is_in_draft: [bool; 2],
+    lost: usize,
+}
+
+impl Pair {
+    fn initial(fx: &Fixture) -> Self {
+        let mut sessions = SessionService::new();
+        let key = fx.key_for(1);
+        let (model, variant) = (Some(fx.model.clone()), Some(fx.variant.clone()));
+        for command in [
+            Command::UnsentRead { texts: UnsentTexts::default() },
+            Command::ChatShown { key: key.clone() },
+            Command::SetDraftModel { key: key.clone(), model, variant },
+            Command::EditDraft { key: key.clone(), text: String::from(SAID[0]) },
+        ] {
+            sessions.apply(command).unwrap();
+        }
+        let (queue, delivered, jobs) = (Vec::new(), BTreeSet::new(), Vec::new());
+        let (engine, engine_runs, troubles) = (1, true, TROUBLES - 1);
+        let (pressed, queue_full, now_ms, seq, overtook) = (0, false, 0, 1, false);
+        Self {
+            sessions,
+            key,
+            pressed,
+            queue_full,
+            troubles,
+            jobs,
+            now_ms,
+            seq,
+            engine,
+            engine_runs,
+            queue,
+            delivered,
+            overtook,
+        }
     }
 
-    let root_key = root.state_key();
-    let mut index_of: HashMap<StateKey, usize> = HashMap::new();
-    index_of.insert(root_key, 0);
+    fn generation(&self) -> EngineGeneration {
+        EngineGeneration::new(u64::from(self.engine))
+    }
 
-    let mut ended_flags: Vec<bool> = vec![root.is_ended()];
-    let mut reverse_recovery_edges: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut descriptions: Vec<String> = vec![String::from("initial")];
-    let mut worlds: Vec<World> = vec![root.clone()];
-    let mut parents: Vec<Option<(usize, Event)>> = vec![None];
-    let trace_of = |parents: &[Option<(usize, Event)>], mut cur: usize| -> String {
+    fn runs(&self, engine: EngineGeneration) -> bool {
+        self.engine_runs && engine == self.generation()
+    }
+
+    fn typed(&self) -> &str {
+        self.sessions.snapshot().drafts.get(&self.key).map_or("", |draft| draft.text.as_str())
+    }
+
+    fn record(&self, fx: &Fixture, number: u8) -> Option<&OutgoingRecord> {
+        self.sessions.snapshot().outgoing.get(fx.id(number))
+    }
+
+    fn plan(&self) -> Vec<OutgoingStep> {
+        let snapshot = self.sessions.snapshot();
+        let world = OutgoingWorld {
+            now_ms: self.now_ms,
+            current_engine: self
+                .engine_runs
+                .then(|| LiveEngine { generation: self.generation(), fence_taken_back: false }),
+            retiring_fences: &snapshot.retiring_fences,
+            engine_of: &|generation| match self.runs(generation) {
+                true => EnginePresence::Running { fence_taken_back: false },
+                false => EnginePresence::Gone,
+            },
+            blocked_by_call: &|_, _| false,
+        };
+        let mut steps = plan_outgoing_steps(&snapshot.outgoing, &world);
+        // An engine comes by itself here: that step only says which model it is.
+        let is_decided = |id: &MessageId| snapshot.outgoing.get(id).is_some_and(OutgoingRecord::is_model_decided);
+        steps.retain(|step| !matches!(step, OutgoingStep::PrepareEngine { id } if is_decided(id)));
+        steps
+    }
+
+    /// All of `steps` in their order, as the application begins them.
+    fn begins(&mut self, steps: &[OutgoingStep], fx: &Fixture) {
+        for step in steps {
+            if let OutgoingStep::PrepareEngine { id } = step {
+                self.sessions.decide_outgoing_model(id, Some(fx.model.clone()), Some(fx.variant.clone()));
+            }
+            self.sessions.begin_outgoing_step(step);
+            for number in 1..=self.pressed {
+                let is_new = |step: &ActiveStep| !self.jobs.contains(&(*step, number));
+                let Some(active) = self.record(fx, number).and_then(|rec| rec.active_step).filter(is_new) else {
+                    continue;
+                };
+                if self.queue_full {
+                    self.sessions.outgoing_step_not_begun(fx.id(number), self.now_ms);
+                } else {
+                    self.jobs.push((active, number));
+                }
+            }
+        }
+    }
+
+    fn the_answer(&self, index: usize, fx: &Fixture, out: &mut Vec<(PairEvent, bool, Self)>) {
+        let (step, number) = self.jobs[index];
+        let id = fx.id(number);
+        let has_it = self.queue.contains(&number) || self.delivered.contains(&number);
+        let mut ends = |event: PairEvent, is_free: bool, end: &mut dyn FnMut(&mut Self)| {
+            let next = if is_free { Some(self.clone()) } else { self.troubled() };
+            let Some(mut next) = next else { return };
+            next.jobs.remove(index);
+            end(&mut next);
+            out.push((event, is_free, next));
+        };
+        match step {
+            ActiveStep::Save { for_engine } => {
+                for saved in [true, false] {
+                    ends(PairEvent::Saved(number, saved), saved, &mut |next| {
+                        next.sessions.settle_outgoing_save(id, for_engine, saved, next.now_ms);
+                    });
+                }
+            }
+            ActiveStep::Send { engine } => {
+                let sent = |next: &mut Self, receipt: PromptReceipt| {
+                    next.sessions.end_outgoing_send(id, Some(engine), receipt, true);
+                };
+                ends(PairEvent::SendLost(number), !self.runs(engine), &mut |next| sent(next, unknown()));
+                if !self.runs(engine) {
+                    return;
+                }
+                if has_it {
+                    ends(PairEvent::SendAdmitted(number), true, &mut |next| {
+                        sent(next, PromptAdmission::Admitted.into());
+                    });
+                    return;
+                }
+                ends(PairEvent::SendRefused(number), false, &mut |next| {
+                    sent(next, definite(DefiniteSendError::InvalidRequest).into());
+                });
+                let mut next = self.clone();
+                next.queue.push(number);
+                let is_now = self.record(fx, number).is_some_and(|rec| rec.wish == OutgoingWish::Now);
+                let is_going = |rec: &OutgoingRecord| {
+                    matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
+                        && !matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
+                };
+                next.overtook |= number == 2 && !is_now && self.record(fx, 1).is_some_and(is_going);
+                out.push((PairEvent::TakenIn(number), true, next));
+            }
+            ActiveStep::Withdraw { engine } => ends(PairEvent::Withdrawn(number), true, &mut |next| {
+                if self.runs(engine) {
+                    next.queue.retain(|queued| *queued != number);
+                }
+                next.sessions.settle_outgoing_withdraw(id, engine, Ok(()));
+            }),
+            ActiveStep::Ask { engine } => {
+                let probe = match (self.runs(engine), self.queue.contains(&number)) {
+                    (false, _) => QueuedProbe::StillUnknown,
+                    (_, true) => QueuedProbe::StillQueued,
+                    _ if has_it => QueuedProbe::Delivered,
+                    _ => QueuedProbe::Absent,
+                };
+                ends(PairEvent::Asked(number), true, &mut |next| {
+                    next.sessions.settle_outgoing_ask(id, engine, probe, false, next.now_ms);
+                });
+            }
+        }
+    }
+
+    fn troubled(&self) -> Option<Self> {
+        (self.troubles > 0).then(|| Self { troubles: self.troubles - 1, ..self.clone() })
+    }
+}
+
+impl Walked for Pair {
+    type Event = PairEvent;
+    type Key = PairKey;
+
+    fn key(&self, fx: &Fixture) -> PairKey {
+        let snapshot = self.sessions.snapshot();
+        let each = [1, 2].map(|number| fx.id(number));
+        PairKey {
+            facts: [self.engine_runs, self.queue_full, self.overtook],
+            pressed: self.pressed,
+            troubles: self.troubles,
+            engine: self.engine,
+            queue: self.queue.clone(),
+            delivered: self.delivered.clone(),
+            jobs: self.jobs.clone(),
+            records: each.map(|id| snapshot.outgoing.get(id).map(|rec| RecordDigest::of(rec, self.now_ms))),
+            sent: each.map(|id| snapshot.submissions.get(id).map(SentDigest::of)),
+            outlived: each.map(|id| self.sessions.outlived.contains(id)),
+            is_in_draft: SAID.map(|said| self.typed().contains(said)),
+            lost: self.sessions.lost_engines.len(),
+        }
+    }
+
+    fn follows(&self, fx: &Fixture, _: &mut DiskCache) -> Result<Vec<(PairEvent, bool, Self)>, String> {
+        let mut out = Vec::new();
+        if self.pressed < 2 && self.typed() == SAID[usize::from(self.pressed)] {
+            let mut next = self.clone();
+            let ids = SequentialIdMint::default();
+            (0..self.pressed).for_each(|_| drop(ids.mint_message_id()));
+            let (key, folder) = (self.key.clone(), fx.directory.clone());
+            next.sessions.prepare_prompt_submission(&key, folder, PromptOrigin::Composer, &ids).unwrap();
+            next.pressed += 1;
+            if next.pressed == 1 {
+                next.sessions.apply(Command::EditDraft { key, text: String::from(SAID[1]) }).unwrap();
+            }
+            out.push((PairEvent::Press, true, next));
+        }
+        let snapshot = self.sessions.snapshot();
+        if snapshot.outgoing.values().any(OutgoingRecord::waits_for_user) {
+            let mut next = self.clone();
+            next.sessions.goes_on(&self.key);
+            out.push((PairEvent::GoesOn, true, next));
+        }
+        for number in 1..=self.pressed {
+            let Some(rec) = self.record(fx, number) else { continue };
+            for wish in [OutgoingWish::Now, OutgoingWish::BackToDraft] {
+                if let Some(mut next) = self.troubled().filter(|_| rec.wish == OutgoingWish::None && !rec.is_in_draft())
+                {
+                    next.sessions.set_outgoing_wish(fx.id(number), wish);
+                    out.push((PairEvent::Wish(number, wish), false, next));
+                }
+            }
+            if rec.is_in_draft() && rec.active_step.is_none() {
+                let mut next = self.clone();
+                if self.queue.contains(&number) || self.delivered.contains(&number) {
+                    next.sessions.settle_reconcile_probe(fx.id(number), ReconcileOutcome::Accepted).unwrap();
+                } else {
+                    next.sessions.finish_outgoing_return_to_draft(fx.id(number));
+                }
+                out.push((PairEvent::LookedUp(number), true, next));
+            }
+            let due = rec.retry_at_ms.map(|wait| wait.due_ms());
+            if let Some(due) = due.filter(|due| self.now_ms < *due && *due < u64::MAX) {
+                out.push((PairEvent::BackoffOver, true, Self { now_ms: due, ..self.clone() }));
+            }
+        }
+        let steps = self.plan();
+        if !steps.is_empty() {
+            let mut next = self.clone();
+            next.begins(&steps, fx);
+            out.push((PairEvent::Pump, true, next));
+        }
+        (0..self.jobs.len()).for_each(|index| self.the_answer(index, fx, &mut out));
+        let turned = if self.queue_full { Some(self.clone()) } else { self.troubled() };
+        if let Some(mut next) = turned {
+            next.queue_full = !self.queue_full;
+            next.sessions.wake_outgoing_backoff_if(true);
+            out.push((PairEvent::QueueFull(next.queue_full), self.queue_full, next));
+        }
+        let mut next = self.clone();
+        next.seq += 1;
+        if !self.engine_runs {
+            (next.engine, next.engine_runs) = (self.engine + 1, true);
+            let snapshot = nothing_said(next.generation(), EventSeq::new(next.seq));
+            next.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
+            out.push((PairEvent::EngineStarts, true, next));
+            return Ok(out);
+        }
+        if let Some(number) = self.queue.first() {
+            next.queue.remove(0);
+            next.delivered.insert(*number);
+            let live = LiveEvent {
+                generation: self.generation(),
+                seq: EventSeq::new(next.seq),
+                event: started(fx.id(*number)),
+            };
+            next.sessions.apply_live_event(fx.session_id.clone(), live);
+            out.push((PairEvent::Delivered(*number), true, next));
+        }
+        if let Some(mut next) = self.troubled() {
+            next.engine_runs = false;
+            next.sessions.engine_lost(self.generation());
+            out.push((PairEvent::EngineLost, false, next));
+        }
+        Ok(out)
+    }
+
+    fn check(&self, fx: &Fixture) -> Result<(), String> {
+        if self.overtook {
+            return Err(String::from("E: the second went before the first, which was still to go"));
+        }
+        for (number, said) in (1..=self.pressed).zip(SAID) {
+            let is_there = self.queue.contains(&number) || self.delivered.contains(&number);
+            let is_in_the_draft = self.typed().contains(said);
+            if self.record(fx, number).is_none() && !is_there && !is_in_the_draft {
+                return Err(format!("I2: {number} is nowhere"));
+            }
+            if self.delivered.contains(&number) && is_in_the_draft {
+                return Err(format!("I2: {number} arrived and is there to be sent again"));
+            }
+        }
+        // Whoever is not going out by itself holds nobody up.
+        let waits = |rec: &OutgoingRecord| rec.active_step.is_some() || rec.retry_at_ms.is_some();
+        let is_out_of_the_way =
+            |rec: &OutgoingRecord| matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. });
+        let is_free_to_go = self.engine_runs
+            && self.record(fx, 1).is_none_or(is_out_of_the_way)
+            && self.record(fx, 2).is_some_and(|rec| rec.place.is_here() && !waits(rec));
+        let second = fx.id(2);
+        let begins = |step: &OutgoingStep| match step {
+            OutgoingStep::DropLocal { .. } | OutgoingStep::ResetToHere { .. } => false,
+            OutgoingStep::PrepareEngine { id }
+            | OutgoingStep::ReturnToDraft { id }
+            | OutgoingStep::Save { id, .. }
+            | OutgoingStep::Send { id, .. }
+            | OutgoingStep::Withdraw { id, .. }
+            | OutgoingStep::Ask { id, .. } => id == second,
+        };
+        if is_free_to_go && !self.plan().iter().any(begins) {
+            return Err(String::from("E: the second waits for a first that goes nowhere by itself"));
+        }
+        Ok(())
+    }
+
+    fn is_ended(&self, fx: &Fixture) -> bool {
+        let is_somewhere = |(number, said): (u8, &str)| {
+            self.record(fx, number).is_none() && self.delivered.contains(&number) != self.typed().contains(said)
+        };
+        self.queue.is_empty() && (1..=2).zip(SAID).all(is_somewhere)
+    }
+}
+
+/// How many walk at the same time, and how many states they share out at once.
+const WALKERS: usize = 4;
+const SHARE: usize = 1_024;
+/// There are fewer states than this. One more is a walk that does not end.
+const MOST: usize = 600_000;
+
+struct Found<W: Walked> {
+    event: W::Event,
+    is_recovery: bool,
+    is_ended: bool,
+    key: W::Key,
+    world: W,
+    violation: Option<String>,
+}
+
+fn look_around<W: Walked>(world: &W, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<Found<W>>, String> {
+    let found = |(event, is_recovery, world): (W::Event, bool, W)| {
+        let (key, violation) = (world.key(fx), world.check(fx).err());
+        Found { event, is_recovery, is_ended: world.is_ended(fx), key, violation, world }
+    };
+    Ok(world.follows(fx, cache)?.into_iter().map(found).collect())
+}
+
+/// [`look_around`] from each of `batch`, in its order.
+fn look_around_each<W: Walked>(
+    batch: &[(usize, usize, W)],
+    fx: &Fixture,
+    caches: &mut [DiskCache],
+) -> Vec<Result<Vec<Found<W>>, String>> {
+    let share = batch.len().div_ceil(caches.len());
+    thread::scope(|scope| {
+        let walkers: Vec<_> = batch
+            .chunks(share)
+            .zip(caches)
+            .map(|(part, cache)| {
+                scope.spawn(move || part.iter().map(|(.., world)| look_around(world, fx, cache)).collect::<Vec<_>>())
+            })
+            .collect();
+        walkers.into_iter().flat_map(|walker| walker.join().unwrap()).collect()
+    })
+}
+
+/// Walks from `root` over every state there is. How many those are and how far the last one is, or the first way that
+/// leads to something that must not be.
+fn walk<W: Walked>(fx: &Fixture, root: impl FnOnce(&mut DiskCache) -> W) -> Result<(usize, usize), String> {
+    let mut caches = vec![DiskCache::new(); WALKERS];
+    let root = root(&mut caches[0]);
+    root.check(fx)?;
+    let mut known: HashMap<W::Key, usize> = HashMap::from([(root.key(fx), 0)]);
+    let mut can_end = vec![root.is_ended(fx)];
+    let mut led_here_by: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut parents: Vec<Option<(usize, W::Event)>> = vec![None];
+    let way = |parents: &[Option<(usize, W::Event)>], mut to: usize| {
         let mut steps = Vec::new();
-        while let Some((p, ev)) = parents[cur] {
-            steps.push(format!("{ev:?}"));
-            cur = p;
+        while let Some((before, event)) = parents[to] {
+            steps.push(format!("{event:?}"));
+            to = before;
         }
         steps.reverse();
         steps.join(" -> ")
     };
-    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-    queue.push_back((0, 0));
-    let mut max_depth = 0;
-
-    while ended_flags.len() < max_states {
-        let Some((u, depth)) = queue.pop_front() else { break };
-        max_depth = max_depth.max(depth);
-        let world = worlds[u].clone();
-        let nexts = match world.successors() {
-            Ok(list) => list,
-            Err(violation) => {
-                return BfsOutcome {
-                    states_walked: ended_flags.len(),
-                    max_depth,
-                    failure: Some(format!("[{}] {} -> {violation}", trace_of(&parents, u), descriptions[u])),
-                };
-            }
-        };
-        for (ev, next_world) in nexts {
-            let label = format!("{ev:?}");
-            if let Err(violation) = next_world.check_safety(&label) {
-                return BfsOutcome {
-                    states_walked: ended_flags.len(),
-                    max_depth: max_depth.max(depth + 1),
-                    failure: Some(format!("[{}] {} -> {label}: {violation}", trace_of(&parents, u), descriptions[u])),
-                };
-            }
-            let key = next_world.state_key();
-            let v = if let Some(&existing) = index_of.get(&key) {
-                existing
-            } else {
-                let id = ended_flags.len();
-                index_of.insert(key.clone(), id);
-                ended_flags.push(next_world.is_ended());
-                reverse_recovery_edges.push(Vec::new());
-                parents.push(Some((u, ev)));
-                descriptions.push(format!(
-                    "place={:?}, wish={:?}, step={:?}, engines={:?}, win_open={}, q_full={}, d_full={}, restarted={}",
-                    key.record.as_ref().map(|r| r.place),
-                    key.record.as_ref().map(|r| r.wish),
-                    key.record.as_ref().and_then(|r| r.active_step),
-                    key.engines.map(|e| (e.running, e.fence_taken_back, e.in_inbox, e.delivered)),
-                    key.window_open,
-                    key.queue_full,
-                    key.disk_full,
-                    key.restarted,
-                ));
-                worlds.push(next_world);
-                queue.push_back((id, depth + 1));
-                id
-            };
-            if ev.is_recovery_progress_from(&world) {
-                reverse_recovery_edges[v].push(u);
-            }
-        }
-    }
-
-    let mut can_end = ended_flags.clone();
-    let mut rev_q: VecDeque<usize> = can_end.iter().enumerate().filter_map(|(id, &ok)| ok.then_some(id)).collect();
-    while let Some(target) = rev_q.pop_front() {
-        for &pred in &reverse_recovery_edges[target] {
-            if !can_end[pred] {
-                can_end[pred] = true;
-                rev_q.push_back(pred);
-            }
-        }
-    }
-    for id in 0..can_end.len() {
-        if !can_end[id] && reaches_end_under_recovery(&worlds[id]) {
-            can_end[id] = true;
-            let mut rq = VecDeque::from([id]);
-            while let Some(t) = rq.pop_front() {
-                for &pred in &reverse_recovery_edges[t] {
-                    if !can_end[pred] {
-                        can_end[pred] = true;
-                        rq.push_back(pred);
-                    }
+    let (mut depth, mut open) = (0, vec![(0, 0, root)]);
+    while !open.is_empty() {
+        let batch: Vec<_> = open.drain(..open.len().min(SHARE)).collect();
+        for ((from, far, _), found) in batch.iter().zip(look_around_each(&batch, fx, &mut caches)) {
+            let found = found.map_err(|wrong| format!("[{}] {wrong}", way(&parents, *from)))?;
+            for Found { event, is_recovery, is_ended, key, world, violation } in found {
+                if let Some(wrong) = violation {
+                    return Err(format!("[{} -> {event:?}] {wrong} {key:?}", way(&parents, *from)));
+                }
+                let next = can_end.len();
+                let to = *known.entry(key).or_insert(next);
+                if to == next {
+                    can_end.push(is_ended);
+                    led_here_by.push(Vec::new());
+                    parents.push(Some((*from, event)));
+                    open.push((to, far + 1, world));
+                    depth = depth.max(far + 1);
+                }
+                if is_recovery {
+                    led_here_by[to].push(*from);
                 }
             }
         }
+        if can_end.len() > MOST {
+            return Err(format!("it stopped at {} states with {} still to look at", can_end.len(), open.len()));
+        }
     }
-    if let Some((stuck_id, _)) = can_end.iter().enumerate().find(|(_, ok)| !**ok) {
-        return BfsOutcome {
-            states_walked: ended_flags.len(),
-            max_depth,
-            failure: Some(format!(
-                "I5 (state never ends when events come again): [{}] {}",
-                trace_of(&parents, stuck_id),
-                descriptions[stuck_id]
-            )),
-        };
+    let mut ended: Vec<usize> = (0..can_end.len()).filter(|state| can_end[*state]).collect();
+    while let Some(to) = ended.pop() {
+        for from in std::mem::take(&mut led_here_by[to]) {
+            if !std::mem::replace(&mut can_end[from], true) {
+                ended.push(from);
+            }
+        }
     }
-
-    BfsOutcome { states_walked: ended_flags.len(), max_depth, failure: None }
+    match can_end.iter().position(|can_end| !can_end) {
+        Some(stuck) => {
+            let key = known.iter().find(|(_, state)| **state == stuck).map(|(key, _)| format!("{key:?}"));
+            Err(format!("I5: it never ends: [{}] {}", way(&parents, stuck), key.unwrap_or_default()))
+        }
+        None => Ok((can_end.len(), depth)),
+    }
 }
 
 #[test]
-fn bfs_model_proves_all_five_invariants_across_two_engines_restarts_revocations_and_wishes() {
-    let outcome = run_bfs(45_000);
-    eprintln!("[outgoing_model] states_walked={}, max_depth={}", outcome.states_walked, outcome.max_depth);
-    assert_eq!(outcome.failure, None, "BFS model found violation: {:?}", outcome.failure);
-    assert!(outcome.states_walked > 500, "BFS model must walk a rich state space: {}", outcome.states_walked);
+fn whatever_happens_to_a_message_it_is_carried_out_once_or_there_to_be_sent() {
+    let fx = Fixture::new();
+    let seen = walk(&fx, |cache| World::initial(&fx, cache));
+    eprintln!("[outgoing_model] states and depth: {seen:?}");
+    assert!(seen.as_ref().is_ok_and(|(states, _)| *states > 45_000), "{seen:?}");
+}
+
+#[test]
+fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays() {
+    let fx = Fixture::new();
+    let seen = walk(&fx, |_| Pair::initial(&fx));
+    eprintln!("[outgoing_model] states and depth of two: {seen:?}");
+    assert!(seen.is_ok(), "{seen:?}");
 }

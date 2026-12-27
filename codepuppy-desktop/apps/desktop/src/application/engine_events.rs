@@ -18,8 +18,8 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, Outbound
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
-use codepuppy_session::ChatListing;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
+use codepuppy_session::{ChatListing, LiveEngine};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::{ApprovalsView, DeskWork};
@@ -117,6 +117,8 @@ pub(super) struct EngineNews {
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
     /// The sessions an engine that is gone left open: nobody knows what they are at until another one says so.
     left_open: BTreeSet<SessionId>,
+    /// The engine that ended by itself and that nothing here followed yet but the messages that wait.
+    lost: Option<EngineGeneration>,
     /// The pages say that no engine comes any more by itself.
     stays_down: bool,
     /// The list of the projects and chats, and whether the last try to read it failed.
@@ -209,6 +211,23 @@ impl ServerScope {
         self.prompts.as_ref()
     }
 
+    /// The engine that runs now, and whether a folder was taken back that it may still open.
+    pub(super) fn live(&self) -> Option<LiveEngine> {
+        let Some(engine) = &self.engine else {
+            let generation = self.generation;
+            return self.prompts.as_ref().map(|_| LiveEngine { generation, fence_taken_back: false });
+        };
+        let generation = engine.running_generation()?;
+        Some(LiveEngine { generation, fence_taken_back: engine.keeps_out_of_the_fence_of(generation) })
+    }
+
+    /// The engine that ended by itself, once. What else follows from that is [due](HostCore::follow_loss).
+    pub(super) fn take_loss(&mut self) -> Option<EngineGeneration> {
+        let lost = self.engine.as_ref()?.take_loss()?;
+        self.news.lost = Some(lost);
+        Some(lost)
+    }
+
     /// What hears of running turns where no engine starts on demand.
     pub(super) const fn control(&self) -> Option<&Arc<dyn EngineControlPort>> {
         self.control.as_ref()
@@ -251,6 +270,11 @@ impl ServerScope {
     /// for one.
     pub(super) fn is_out_of_reach(&self, session: &SessionId) -> bool {
         self.stays_down() && self.news.left_open.contains(session) && !self.is_asked_for(session)
+    }
+
+    /// No engine said yet what `chat` is at.
+    pub(super) fn leaves_open(&mut self, chat: Option<SessionId>) {
+        self.news.left_open.extend(chat);
     }
 
     /// Whether the projects and chats are on their way.
@@ -449,7 +473,7 @@ impl HostCore {
     /// nothing ran any more is not missed.
     fn follow_loss(&mut self, engine: &Arc<LazyEngine>) {
         // One that ended before it was heard of here is the last one just as well.
-        let is_lost = engine.take_loss().is_some_and(|lost| lost >= self.server.generation);
+        let is_lost = self.server.news.lost.take().is_some_and(|lost| lost >= self.server.generation);
         let is_gone = engine.running_generation().is_none() && self.server.registered.take().is_some();
         let left_a_chat = is_gone && self.conversation.runs_a_turn();
         if left_a_chat {
@@ -3283,14 +3307,14 @@ mod tests {
         let gen1 = host.core.borrow().server.generation();
         assert_eq!(engine.submitted_on.lock().unwrap().len(), 1);
         assert_eq!(engine.submitted_on.lock().unwrap()[0].0, gen1);
-        host.session_live_event(
-            session("ses_1"),
-            LiveEvent {
-                generation: gen1,
-                seq: EventSeq::new(2),
-                event: TimelineEvent::ExecutionStarted { turn_id: None },
-            },
-        );
+        // An engine says which message a turn is of: until then that one could still wait in its queue.
+        let message_id = engine.submitted_on.lock().unwrap()[0].1.message_id.clone();
+        for (seq, event) in [
+            (2, TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None }),
+            (3, TimelineEvent::ExecutionStarted { turn_id: None }),
+        ] {
+            host.session_live_event(session("ses_1"), LiveEvent { generation: gen1, seq: EventSeq::new(seq), event });
+        }
 
         // Open Settings -> Tools and revoke the last folder rule while Turn 1 still runs on gen1.
         let settings_win = host.open_window(Surface::Settings).window();
@@ -3331,7 +3355,7 @@ mod tests {
         // 3. Turn 1 finishes -> gen1 retires -> gen2 starts -> Turn 2 is sent to gen2 (NOT gen1).
         host.session_live_event(
             session("ses_1"),
-            LiveEvent { generation: gen1, seq: EventSeq::new(3), event: TimelineEvent::ExecutionIdle },
+            LiveEvent { generation: gen1, seq: EventSeq::new(4), event: TimelineEvent::ExecutionIdle },
         );
         host.core.borrow().server.engine().unwrap().turn_ended_in(&session("ses_1"), gen1);
         settle(&host);

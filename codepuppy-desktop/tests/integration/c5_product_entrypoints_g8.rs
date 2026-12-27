@@ -1071,6 +1071,9 @@ fn packages_and_their_sign_ins_are_there_again_once_the_data_root_is_back_after_
         pages.removing.release(1);
         ends_clearing(&host);
         assert_eq!(host.job_error(id_of(&rt)), Some(HostError::OperationRefused(Message::AppDataBlocked)));
+        // The texts the user has not sent are kept again once nothing is cleared: that has to be over before the
+        // directory goes.
+        settle_writes(&mut rt);
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::rename(&aside, &root).unwrap();
 

@@ -2,7 +2,7 @@
 //! offer. `codepuppy-engine` implements the port; the composition root injects it. A persistent
 //! decision is saved by this domain first, so the port only ever carries `once` or a rejection.
 
-use codepuppy_contracts::entities::ApprovalRequestId;
+use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, ProjectId};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
 
 use crate::DomainError;
@@ -19,6 +19,53 @@ pub trait ApprovalReplyPort: Send + Sync {
     fn reply_once(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Result<(), MutationFailure<DomainError>>;
     fn reply_reject(&self, request: &ApprovalRequestId, fence: &EpochFence)
     -> Result<(), MutationFailure<DomainError>>;
+}
+
+/// How the user answered a card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    Once,
+    /// Remembered for the project the request came from.
+    Always {
+        project: ProjectId,
+        workspace_key: String,
+    },
+    /// Remembered for the user, in every project.
+    AlwaysEverywhere,
+    /// Computer use, until it is stopped or its hour is over. Kept in memory.
+    Session,
+    /// Not an answer of its own: the user allowed computer use for the session before. It holds only
+    /// while that does.
+    UnderSession,
+    /// Not an answer of its own either: the user allowed this very call for good before.
+    UnderRule,
+    Deny,
+}
+
+impl ApprovalChoice {
+    /// How far the answer reaches; `None` when it refuses. One given before lets this call through and adds nothing.
+    pub fn allows(&self) -> Option<ApprovalScope> {
+        Some(match self {
+            Self::Always { project, workspace_key } => {
+                ApprovalScope::Project { project_id: project.clone(), workspace_key: workspace_key.clone() }
+            }
+            Self::AlwaysEverywhere => ApprovalScope::User,
+            Self::Session => ApprovalScope::Session,
+            Self::Once | Self::UnderSession | Self::UnderRule => ApprovalScope::Once,
+            Self::Deny => return None,
+        })
+    }
+
+    /// "Always" for what `action` asks, where that belongs to no project; `None` where it is remembered for the one
+    /// it came from. The site of a held connection is allowed wherever the user works. The computer is never
+    /// anybody's for good.
+    pub const fn always_for(action: &ApprovalAction) -> Option<Self> {
+        match action {
+            ApprovalAction::NetworkTunnel { .. } => Some(Self::AlwaysEverywhere),
+            ApprovalAction::ComputerUse { .. } => Some(Self::Session),
+            _ => None,
+        }
+    }
 }
 
 /// The identity-axis policy facts carried on `metadata.policy` of a request (`PermissionDialog.tsx`).
@@ -179,6 +226,25 @@ mod tests {
 
     fn saved() -> SavedAt {
         SavedAt::from_utc(UtcTimestamp::from_epoch_millis(0))
+    }
+
+    #[test]
+    fn always_is_for_the_project_except_for_a_site_and_the_computer_and_an_answer_given_before_adds_nothing() {
+        let always = |action: ApprovalAction| ApprovalChoice::always_for(&action).and_then(|choice| choice.allows());
+        let destination = crate::egress_cua::EgressDestination::new("db.example.com", 5432).unwrap();
+        assert_eq!(always(ApprovalAction::NetworkTunnel { destination }), Some(ApprovalScope::User));
+        let computer = ApprovalAction::ComputerUse { class: ComputerUseClass::Act };
+        assert_eq!(always(computer), Some(ApprovalScope::Session));
+        for of_a_project in [ApprovalAction::Write, ApprovalAction::Shell { program: String::from("git") }] {
+            assert_eq!(always(of_a_project), None);
+        }
+        let project = ProjectId::new("prj_1").unwrap();
+        let in_project = ApprovalChoice::Always { project: project.clone(), workspace_key: String::from("ws") };
+        let scope = ApprovalScope::Project { project_id: project, workspace_key: String::from("ws") };
+        assert_eq!((in_project.allows(), ApprovalChoice::Deny.allows()), (Some(scope), None));
+        for this_call in [ApprovalChoice::Once, ApprovalChoice::UnderSession, ApprovalChoice::UnderRule] {
+            assert_eq!(this_call.allows(), Some(ApprovalScope::Once), "{this_call:?}");
+        }
     }
 
     #[test]

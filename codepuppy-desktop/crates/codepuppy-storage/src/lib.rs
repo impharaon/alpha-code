@@ -31,7 +31,7 @@ pub use account_store::{CredentialFileStore, CredentialReadReport};
 pub use app_store::{AppStateFileStore, AppStateWriteError};
 pub use approval_journal::{
     ApprovalDecisionJournalStore, DecisionJournalError, MissingRejectionDecision, PersistedDecisionKind,
-    PersistedDecisionRecord, PersistedDecisionState,
+    PersistedDecisionRecord, PersistedDecisionState, UnresolvedDecisions,
 };
 pub use capability_store::CapabilityConfigFileStore;
 // The key-store need belongs to the account domain; re-exported for the composition root.

@@ -15,7 +15,7 @@
 //! The engine-control need belongs to the session domain and the approval-reply need to the
 //! permissions domain; both are re-exported here for their callers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -58,13 +58,12 @@ use codepuppy_platform::proxy::{
     EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
 };
 use codepuppy_storage::{
-    ApprovalDecisionJournalStore, PersistedDecisionKind, PersistedDecisionRecord, PersistedDecisionState,
-    PolicyDocument, PolicyJsonStores,
+    ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyDocument, PolicyJsonStores, UnresolvedDecisions,
 };
 
 pub use codepuppy_permissions::egress_held::{HELD_CONNECTION_MILLIS, HeldConnection};
 pub use codepuppy_permissions::free_writes::WriteFence;
-pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
+pub use codepuppy_permissions::{ApprovalChoice, ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
@@ -151,27 +150,6 @@ pub struct PresentedApproval {
     pub asker: ApprovalAsker,
 }
 
-/// How the user answered a card.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ApprovalChoice {
-    Once,
-    /// Remembered for the project the request came from.
-    Always {
-        project: ProjectId,
-        workspace_key: String,
-    },
-    /// Remembered for the user, in every project.
-    AlwaysEverywhere,
-    /// Computer use, until it is stopped or its hour is over. Kept in memory.
-    Session,
-    /// Not an answer of its own: the user allowed computer use for the session before. It holds only
-    /// while that does.
-    UnderSession,
-    /// Not an answer of its own either: the user allowed this very call for good before.
-    UnderRule,
-    Deny,
-}
-
 /// The policy partition a remembered decision is saved in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionContext {
@@ -197,94 +175,11 @@ pub struct DecisionStores<'a> {
     pub protected: &'a ProtectedRoots,
 }
 
-/// The decision states of this data root: in memory, and on disk in the approval journal while a
-/// reply is unconfirmed, so an unconfirmed decision keeps its original id across a restart.
-struct JournalState {
-    /// `None` when there is no journal, or the one on disk cannot be read: it is then never
-    /// overwritten and decisions are kept in memory only.
-    store: Option<ApprovalDecisionJournalStore>,
-    unreadable: bool,
-    states: BTreeMap<ApprovalRequestId, DecisionState>,
-    /// Unresolved decisions an earlier run journaled; only the same decision may settle them.
-    restored: BTreeMap<ApprovalRequestId, PersistedDecisionRecord>,
-}
-
-impl JournalState {
-    fn open(store: Option<ApprovalDecisionJournalStore>) -> Self {
-        let Some(store) = store else {
-            return Self { store: None, unreadable: false, states: BTreeMap::new(), restored: BTreeMap::new() };
-        };
-        match store.load() {
-            Ok(decisions) => {
-                let restored = decisions
-                    .into_iter()
-                    .filter(|(_, record)| record.state == PersistedDecisionState::AwaitingReconciliation)
-                    .collect();
-                Self { store: Some(store), unreadable: false, states: BTreeMap::new(), restored }
-            }
-            Err(_) => Self { store: None, unreadable: true, states: BTreeMap::new(), restored: BTreeMap::new() },
-        }
-    }
-
-    fn record(
-        &mut self,
-        request: &ApprovalRequestId,
-        state: &DecisionState,
-        reject_decision: Option<&DecisionId>,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let persisted = PersistedDecisionRecord::from_decision_state(state, reject_decision)
-            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        let result = if let Some(store) = &self.store {
-            match &persisted {
-                Some(record) => store.record(request, record),
-                None => store.clear(request),
-            }
-        } else {
-            Ok(())
-        };
-        match persisted {
-            Some(record) => {
-                if result.is_ok() {
-                    self.restored.insert(request.clone(), record);
-                    self.states.insert(request.clone(), state.clone());
-                }
-            }
-            None => {
-                // Always drop the in-memory unresolved record when clearing/settling so a later
-                // choice (Deny/Once) is never wedged even if the disk clear failed.
-                self.restored.remove(request);
-                self.states.insert(request.clone(), state.clone());
-            }
-        }
-        result
-    }
-
-    /// The unresolved decision an earlier run journaled for `request` under `fence`.
-    fn unresolved(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Option<&PersistedDecisionRecord> {
-        self.restored.get(request).filter(|record| &record.fence == fence)
-    }
-
-    /// Forgets every unresolved decision made under another identity.
-    fn fence_advanced(&mut self, fence: &EpochFence) {
-        let stale: Vec<ApprovalRequestId> = self
-            .restored
-            .iter()
-            .filter(|(_, record)| &record.fence != fence)
-            .map(|(request, _)| request.clone())
-            .collect();
-        for request in stale {
-            // Forgetting an unresolved decision of a gone identity is best effort: a record left on
-            // disk is never replayed under another fence.
-            self.record(&request, &DecisionState::Cleared, None).ok();
-        }
-    }
-}
-
 /// Approval requests waiting for the user and the permissions domain that decides them.
 pub struct ApprovalDesk {
     service: PermissionsService,
     pending: Vec<PendingApproval>,
-    journal: Arc<Mutex<JournalState>>,
+    journal: Arc<Mutex<UnresolvedDecisions>>,
     /// What holds the connections of the egress proxies, once it serves this host.
     egress: Option<Arc<EgressDesk>>,
     computer_use: ComputerUse,
@@ -306,14 +201,13 @@ pub enum ApprovalError {
 }
 
 impl ApprovalDesk {
-    /// A desk under `fence`. The journal's unresolved decisions are read once here; a journal that
-    /// cannot be read is reported ([`Self::journal_unreadable`]) and never overwritten.
+    /// A desk under `fence`. The journal's unresolved decisions are read once here.
     pub fn new(fence: EpochFence, journal: Option<ApprovalDecisionJournalStore>) -> Self {
         Self {
             computer_use: ComputerUse::new(fence.clone()),
             service: PermissionsService::new(fence),
             pending: Vec::new(),
-            journal: Arc::new(Mutex::new(JournalState::open(journal))),
+            journal: Arc::new(Mutex::new(UnresolvedDecisions::open(journal))),
             egress: None,
         }
     }
@@ -336,23 +230,9 @@ impl ApprovalDesk {
         &self.pending
     }
 
-    fn journal(&self) -> std::sync::MutexGuard<'_, JournalState> {
-        self.journal.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The decision state recorded for `request` in this run.
-    pub fn decision_state(&self, request: &ApprovalRequestId) -> Option<DecisionState> {
-        self.journal().states.get(request).cloned()
-    }
-
     /// The unresolved decision journaled for `request`, from this run or an earlier one.
     pub fn journaled(&self, request: &ApprovalRequestId) -> Option<PersistedDecisionRecord> {
-        self.journal().restored.get(request).cloned()
-    }
-
-    /// Whether the journal on disk could not be read at start.
-    pub fn journal_unreadable(&self) -> bool {
-        self.journal().unreadable
+        lock(&self.journal).of(request).cloned()
     }
 
     /// The pending request `request`.
@@ -591,8 +471,13 @@ impl ApprovalDesk {
                 return Err(ApprovalError::RuleGone);
             }
         }
-        let fence = target.fence.clone();
-        let unresolved = self.journal().unresolved(&pending.request, &fence).cloned();
+        if choice == ApprovalChoice::UnderSession && !self.computer_use.session_allowed(&pending.session, clock) {
+            return Err(ComputerUseError::NoGrant.into());
+        }
+        let (fence, allows) = (target.fence.clone(), choice.allows());
+        let earlier = lock(&self.journal).under(&pending.request, &fence);
+        let repeated = self.service.repeats(&pending.request, allows.as_ref(), earlier.as_ref())?;
+        let decision = repeated.map_or_else(|| Self::mint_decision(ids), Ok)?;
         let ports = DeskPorts {
             stores: stores.policy,
             tool_policy,
@@ -605,71 +490,28 @@ impl ApprovalDesk {
             saved_at: SavedAt::from_utc(clock.now_utc()),
             replies: stores.replies.cloned(),
             journal: Arc::clone(&self.journal),
-            decision: None,
+            decision: decision.clone(),
             egress,
         };
-        let snap = self.service.snapshot();
-        let unsettled_in_run = !snap.awaiting.contains_key(&pending.request)
-            && !snap.awaiting_rejections.contains_key(&pending.request)
-            && (snap.open_unsettled_fences.contains_key(&pending.request)
-                || snap.unsettled_folder_rules.contains_key(&pending.request)
-                || snap.unsettled_policies.contains_key(&pending.request));
+        let is_directory = pending.facts.target_identity.is_some();
         let mut granted = None;
-        let result = match choice {
-            ApprovalChoice::Deny => {
-                let reject_decision = match unresolved {
-                    Some(record) if matches!(record.kind, PersistedDecisionKind::Allow { .. }) && !unsettled_in_run => {
-                        return Err(PermissionsError::DecisionPendingReconciliation.into());
-                    }
-                    Some(record) if !unsettled_in_run => record.decision_id,
-                    _ => Self::mint_decision(ids)?,
-                };
-                let ports = DeskPorts { decision: Some(reject_decision), ..ports };
-                if pending.facts.target_identity.is_some() {
-                    self.service
-                        .reject_directory_write(&pending.request, &fence, &ports, stores.directory)
-                        .map(|()| None)
-                } else {
-                    let reject = PermissionsCommand::Reject { request: pending.request.clone(), fence };
-                    self.service.handle(reject, &ports, clock).map(|_| None)
-                }
+        let result = match allows {
+            None if is_directory => self
+                .service
+                .reject_directory_write(&pending.request, &fence, &ports, stores.directory)
+                .map(|()| None),
+            None => {
+                let reject = PermissionsCommand::Reject { request: pending.request.clone(), fence };
+                self.service.handle(reject, &ports, clock)
             }
-            ApprovalChoice::Once
-            | ApprovalChoice::Always { .. }
-            | ApprovalChoice::AlwaysEverywhere
-            | ApprovalChoice::Session
-            | ApprovalChoice::UnderSession
-            | ApprovalChoice::UnderRule => {
-                if choice == ApprovalChoice::UnderSession && !self.computer_use.session_allowed(&pending.session, clock)
-                {
-                    return Err(ComputerUseError::NoGrant.into());
-                }
-                let scope = match choice {
-                    ApprovalChoice::Always { project, workspace_key } => {
-                        ApprovalScope::Project { project_id: project, workspace_key }
-                    }
-                    ApprovalChoice::AlwaysEverywhere => ApprovalScope::User,
-                    ApprovalChoice::Session => ApprovalScope::Session,
-                    _ => ApprovalScope::Once,
-                };
-                let awaiting = self.service.snapshot().awaiting.get(&pending.request).map(|a| a.decision_id.clone());
-                let decision = match (awaiting, unresolved) {
-                    (Some(decision), _) => decision,
-                    (None, Some(record)) => match record.kind {
-                        PersistedDecisionKind::Allow { scope: journaled } if journaled == scope => record.decision_id,
-                        _ if unsettled_in_run => Self::mint_decision(ids)?,
-                        _ => return Err(PermissionsError::DecisionPendingReconciliation.into()),
-                    },
-                    (None, None) => Self::mint_decision(ids)?,
-                };
+            Some(scope) => {
                 if matches!(pending.facts.action, ApprovalAction::ComputerUse { .. }) {
                     // Before the reply: the driver may act as soon as the engine has it.
                     let confirmation =
                         InteractiveConfirmation { request: pending.request.clone(), decision: decision.clone() };
                     granted = self.computer_use.grant(&pending.session, &scope, confirmation, &fence, clock)?;
                 }
-                let ports = DeskPorts { decision: Some(decision.clone()), ..ports };
-                if pending.facts.target_identity.is_some() {
+                if is_directory {
                     let decision = DirectoryWriteDecision {
                         request: &pending.request,
                         decision: &decision,
@@ -711,7 +553,7 @@ impl ApprovalDesk {
             .handle(PermissionsCommand::FenceAdvanced(fence.clone()), &JournalOnly(Some(&self.journal)), clock)
             .ok();
         self.computer_use.fence_changed(&fence);
-        self.journal().fence_advanced(&fence);
+        lock(&self.journal).fence_advanced(&fence);
         self.pending.clear();
     }
 }
@@ -733,9 +575,9 @@ struct DeskPorts<'a> {
     account: Option<AccountId>,
     saved_at: SavedAt,
     replies: Option<Arc<dyn ApprovalReplyPort>>,
-    journal: Arc<Mutex<JournalState>>,
+    journal: Arc<Mutex<UnresolvedDecisions>>,
     /// The id of this decision, which a rejection is journaled under while its reply is unconfirmed.
-    decision: Option<DecisionId>,
+    decision: DecisionId,
     /// Holds the connection this decision is about; the engine is not asked about it.
     egress: Option<Arc<EgressDesk>>,
 }
@@ -807,7 +649,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<PermissionsError>> {
         if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
-            let allowed = self.decision.clone().is_some_and(|decision| egress.allow(request, destination, decision));
+            let allowed = egress.allow(request, destination, self.decision.clone());
             return if allowed { Ok(()) } else { Err(MutationFailure::definite(PermissionsError::UnknownRequest)) };
         }
         match &self.replies {
@@ -837,8 +679,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         request: &ApprovalRequestId,
         state: &DecisionState,
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-        journal.record(request, state, self.decision.as_ref())
+        lock(&self.journal).record(request, state, Some(&self.decision))
     }
 
     fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
@@ -856,7 +697,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
 
 /// Ports of a command that reaches neither the policy nor the engine (asking, withdrawing, or
 /// clearing awaited decisions in the journal on a fence advance).
-struct JournalOnly<'a>(Option<&'a Mutex<JournalState>>);
+struct JournalOnly<'a>(Option<&'a Mutex<UnresolvedDecisions>>);
 
 impl codepuppy_permissions::Ports for JournalOnly<'_> {
     fn persist_policy(

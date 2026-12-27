@@ -39,7 +39,7 @@ pub mod unfence;
 pub mod write_locations;
 
 pub use approval_reply::{
-    ApprovalReplyPort, PolicyBasis, RememberBasis, RememberPlan, can_remember, can_remember_request, remember_plan,
+    ApprovalChoice, ApprovalReplyPort, PolicyBasis, RememberBasis, RememberPlan, can_remember, can_remember_request, remember_plan,
     remembers_all_project_edits,
 };
 pub use public_suffix::is_public_name;
@@ -170,6 +170,14 @@ pub struct AwaitingRejection {
     pub fingerprint: PermissionFingerprint,
     /// The fence the rejection was sent under; a replay sends it under the same one.
     pub fence: EpochFence,
+}
+
+/// A decision that was recorded before its reply and never settled, by this run or an earlier one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedDecision {
+    pub decision_id: DecisionId,
+    /// What it allows; `None` for a rejection.
+    pub allows: Option<ApprovalScope>,
 }
 
 /// The durable state of one request's decision, recorded through [`Ports::record_decision_state`].
@@ -373,14 +381,43 @@ impl PermissionsService {
     /// the call had asked. So the request is over, unless something it saved or opened could not be taken back: a
     /// refusal still does that.
     pub(crate) fn found_nobody(&mut self, request: &ApprovalRequestId) -> DomainError {
-        let is_settled = !self.snapshot.open_unsettled_fences.contains_key(request)
-            && !self.snapshot.unsettled_policies.contains_key(request)
-            && !self.snapshot.unsettled_folder_rules.contains_key(request);
-        if is_settled {
-            self.withdraw(request);
-            return DomainError::UnknownRequest;
+        if self.left_something(request) {
+            return DomainError::ReplyRefused;
         }
-        DomainError::ReplyRefused
+        self.withdraw(request);
+        DomainError::UnknownRequest
+    }
+
+    /// Whether an answer to `request` that did not settle left a folder open or a rule saved.
+    fn left_something(&self, request: &ApprovalRequestId) -> bool {
+        self.snapshot.open_unsettled_fences.contains_key(request)
+            || self.snapshot.unsettled_policies.contains_key(request)
+            || self.snapshot.unsettled_folder_rules.contains_key(request)
+    }
+
+    /// The decision that an answer to `request` repeats, `earlier` being the one that never settled: `None` when it is
+    /// a decision of its own. What may have reached the engine is only ever sent again, under the id it had; any other
+    /// answer waits until it settled. What failed here before the engine was told holds no other answer up.
+    pub fn repeats(
+        &self,
+        request: &ApprovalRequestId,
+        allows: Option<&ApprovalScope>,
+        earlier: Option<&UnresolvedDecision>,
+    ) -> Result<Option<DecisionId>, DomainError> {
+        let awaiting = self.snapshot.awaiting.get(request);
+        if let Some(awaiting) = awaiting.filter(|_| allows.is_some()) {
+            // Whether it is the same answer is seen as it is decided.
+            return Ok(Some(awaiting.decision_id.clone()));
+        }
+        let Some(earlier) = earlier else { return Ok(None) };
+        let was_sent = awaiting.is_some() || self.snapshot.awaiting_rejections.contains_key(request);
+        let failed_here = !was_sent && self.left_something(request);
+        match (allows, &earlier.allows) {
+            (Some(scope), Some(allowed)) if scope == allowed => Ok(Some(earlier.decision_id.clone())),
+            _ if failed_here => Ok(None),
+            (None, None) => Ok(Some(earlier.decision_id.clone())),
+            _ => Err(DomainError::DecisionPendingReconciliation),
+        }
     }
 
     /// True when `decision` already belongs to a different request: a decision id is minted for

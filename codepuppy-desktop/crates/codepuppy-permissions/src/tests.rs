@@ -512,6 +512,51 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
     assert!(!ports.calls().iter().any(|call| call.starts_with("rollback:")), "{:?}", ports.calls());
 }
 
+/// What may have reached the engine is only ever sent again, under the id it had, also after a restart. What failed here
+/// before the engine was told holds no other answer up: the user could not even refuse then.
+#[test]
+fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_until_it_settled() {
+    const PENDING: Result<Option<DecisionId>, DomainError> = Err(DomainError::DecisionPendingReconciliation);
+    let answers = [Some(ApprovalScope::Once), Some(project()), None];
+    let earlier = |allows: &Option<ApprovalScope>| UnresolvedDecision {
+        decision_id: decision("dec_0"),
+        allows: allows.clone(),
+    };
+    let repeats = |service: &PermissionsService, answer: &Option<ApprovalScope>, earlier: Option<UnresolvedDecision>| {
+        service.repeats(&request("per_1"), answer.as_ref(), earlier.as_ref())
+    };
+    let same = || Ok(Some(decision("dec_0")));
+
+    // An earlier run recorded one, or none did.
+    let (ports, clock) = (Recorder::default(), clock());
+    let service = shown(&ports, &clock);
+    for made in &answers {
+        for answer in &answers {
+            let expected = if answer == made { same() } else { PENDING };
+            assert_eq!(repeats(&service, answer, Some(earlier(made))), expected, "{made:?}, then {answer:?}");
+        }
+        assert_eq!(repeats(&service, made, None), Ok(None), "{made:?} is a decision of its own");
+    }
+
+    // The rule was saved, then the disk failed before the engine was told.
+    let ports = Recorder::with(Fault::RecordFailed);
+    let mut service = shown(&ports, &clock);
+    assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_0"), Err(DomainError::SaveFailed));
+    for (answer, expected) in answers.iter().zip([Ok(None), same(), Ok(None)]) {
+        assert_eq!(repeats(&service, answer, Some(earlier(&Some(project())))), expected, "{answer:?}");
+    }
+
+    // The engine may have it. What the user presses now is told so by the decision itself, a refusal at once.
+    let ports = Recorder::with(Fault::ReplyAmbiguous);
+    let mut service = shown(&ports, &clock);
+    assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_0"), Err(DomainError::ReplyUnconfirmed));
+    for (answer, expected) in answers.iter().zip([same(), same(), PENDING]) {
+        assert_eq!(repeats(&service, answer, Some(earlier(&Some(project())))), expected, "{answer:?}");
+    }
+    let once = decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_0");
+    assert_eq!(once, Err(DomainError::DecisionPendingReconciliation));
+}
+
 #[test]
 fn a_withdrawn_request_can_no_longer_be_decided_and_nothing_is_replied() {
     let (ports, clock) = (Recorder::default(), clock());

@@ -190,6 +190,18 @@ fn refuses(world: &World, it_does: bool) {
     assert!(done.status.success(), "{done:?}");
 }
 
+/// `act` goes on while the list the engines read cannot be written, as on a full disk.
+fn without_the_list(world: &World, act: impl FnOnce()) {
+    let list = world.root.compose().runtime_snapshot.path().to_path_buf();
+    let then = list.with_extension("then");
+    std::fs::rename(&list, &then).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    std::fs::write(list.join("held"), "").unwrap();
+    act();
+    std::fs::remove_dir_all(&list).unwrap();
+    std::fs::rename(&then, &list).unwrap();
+}
+
 #[test]
 fn plugin_code_that_does_not_return_ends_its_engine_and_is_held_back_the_second_time() {
     let mut desk = Desk::new("plugin-hangs");
@@ -237,6 +249,45 @@ fn plugin_code_that_never_ends_loading_is_held_back_at_once() {
     assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
     assert_eq!((desk.world.engine.prompts_of(ASKED), desk.ended()), (1, 1));
     desk.quits();
+}
+
+/// The button that lets it load again does so once that is on record, also while the list the engines read cannot be
+/// written: the page, whoever admits a load and the next start go by the same. Nor does it come back that the plugin
+/// broke, where the ledger had not taken that yet.
+#[test]
+fn a_plugin_the_ledger_lets_load_again_may_do_so_everywhere() {
+    let seen = [true, false].map(|is_on_record| {
+        let mut desk = Desk::new(&format!("plugin-again-{is_on_record}"));
+        assert!(matches!(desk.begins(), HostCodeBeginReply::Admitted(_)));
+        if !is_on_record {
+            refuses(&desk.world, true);
+        }
+        desk.hangs_and_is_ended();
+        if !is_on_record {
+            refuses(&desk.world, false);
+        }
+        let stands_at = if is_on_record { "failed" } else { "importing" };
+        assert_eq!((standing(&desk.world).as_str(), desk.is_held_back()), (stands_at, true));
+        let Desk { world, rt, plugin, .. } = &mut desk;
+        go(rt, Surface::Customization);
+        without_the_list(world, || {
+            open_installed(rt, plugin);
+            press(rt, "customization/detail:reset");
+        });
+        go(rt, Surface::Conversation);
+
+        // The list is written with whatever changes next.
+        desk.passes(LOOK);
+        install_plugin_called(&desk.world, &desk.host, "notes");
+        send(&desk.world, &mut desk.rt, NEXT);
+        let is_admitted = matches!(desk.begins(), HostCodeBeginReply::Admitted(_));
+        let now = (desk.is_held_back(), desk.page_names_it(), is_admitted);
+        let desk = desk.starts_again(false);
+        let next_time = desk.is_held_back();
+        desk.quits();
+        (now, next_time)
+    });
+    assert_eq!(seen, [((false, false, true), false); 2]);
 }
 
 /// Another one that had loaded is in the same engine and ends with it. It is not to blame, nor taken for one that went

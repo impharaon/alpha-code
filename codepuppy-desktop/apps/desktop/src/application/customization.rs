@@ -1224,7 +1224,10 @@ impl HostCore {
         let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
         let generation = self.server.generation();
         let open = Job::on(LaneName::Host, move || {
-            put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            // One that was read by then stays open: what it has under way goes on.
+            if host.lock().unwrap_or_else(PoisonError::into_inner).is_unreadable() {
+                put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            }
             let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
                 own.is_read = true;
@@ -2115,6 +2118,7 @@ mod tests {
     use codepuppy_extensions::key::counts_in;
     use codepuppy_extensions::project_extensions::{self, ProjectExtensions};
     use codepuppy_extensions::project_plugin::ProjectPlugin;
+    use codepuppy_extensions::reach::ConnectorService;
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -2524,6 +2528,8 @@ mod tests {
         turned: Mutex<Vec<(String, bool)>>,
         /// The connectors that were on when it was told last, each with the credentials it is given.
         on: Mutex<Vec<(String, Vec<String>)>>,
+        /// The services that are reached without a question, as it was told last.
+        serves: Mutex<Vec<String>>,
         /// What the engine that runs lists of a connector, by its name.
         lists: Mutex<BTreeMap<&'static str, Works>>,
         /// Those it is told to end go on running.
@@ -2641,6 +2647,10 @@ mod tests {
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
             counts_in(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
+        }
+
+        fn serve(&self, on: Vec<ConnectorService>) {
+            *self.serves.lock().unwrap() = on.into_iter().map(|service| service.url).collect();
         }
 
         fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
@@ -2862,17 +2872,37 @@ mod tests {
             activator: Option<Arc<dyn crate::composition::engine::EngineActivatorPort>>,
         ) -> Runtime<WindowShell> {
             let mut rt = self.start_alone_with_engine(project, foreign_env, activator);
+            rt.state.host().connect_customization(self.services()).unwrap();
+            settle(&mut rt);
+            rt
+        }
+
+        fn services(&self) -> CustomizationServices {
             let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Signatures)));
-            let services = CustomizationServices {
+            CustomizationServices {
                 http: Arc::<Web>::clone(&self.web),
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
                 preinstalled: None,
-            };
-            rt.state.host().connect_customization(services).unwrap();
-            settle(&mut rt);
-            rt
+            }
+        }
+
+        /// A start that opens its ledger only after the first frame, before anything of that.
+        fn staged(&self) -> DesktopHost {
+            let mut environment = HostEnvironment::system(|_| None);
+            environment.clock = Arc::<ManualClock>::clone(&self.clock);
+            environment.engine_generation = GENERATION;
+            environment.start = StartOrder::AfterFirstFrame;
+            let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
+            self.compose().desktop_host(config, environment)
+        }
+
+        /// A start as the application makes it: it is connected before it draws, and opens its ledger after that.
+        fn start_staged(&self) -> Runtime<WindowShell> {
+            let host = self.staged();
+            host.connect_customization(self.services()).unwrap();
+            goes_on(&host)
         }
 
         /// An engine runs from now on that has loaded what `rt` has installed.
@@ -2949,6 +2979,15 @@ mod tests {
             let content = PackageDefinition::read(definition).unwrap().content;
             self.compose().layout.path(LayoutKey::Packages).join(content.digest().to_hex())
         }
+    }
+
+    /// The first frame of a [staged start](Desk::staged), and all that comes after it.
+    fn goes_on(host: &DesktopHost) -> Runtime<WindowShell> {
+        let mut rt = host.open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        host.schedule_l2_restore();
+        settle(&mut rt);
+        rt
     }
 
     fn settle(rt: &mut Runtime<WindowShell>) {
@@ -4722,12 +4761,7 @@ mod tests {
         assert!(shown.is_some());
         drop(rt);
 
-        let mut environment = HostEnvironment::system(|_| None);
-        environment.clock = Arc::<ManualClock>::clone(&desk.clock);
-        environment.engine_generation = GENERATION;
-        environment.start = StartOrder::AfterFirstFrame;
-        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
-        let host = desk.compose().desktop_host(config, environment);
+        let host = desk.staged();
         let known = || host.package_state(&offer.key().id, &offer.key().scope);
         assert_eq!(known(), None, "the ledger is still closed");
 
@@ -4737,11 +4771,40 @@ mod tests {
         assert_eq!(items.len(), 1);
 
         // The start itself goes on as if nobody had asked.
-        let mut rt = host.open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
-        rt.frame(0.0);
-        host.schedule_l2_restore();
-        settle(&mut rt);
+        let _rt = goes_on(&host);
         assert_eq!(known(), shown);
+    }
+
+    /// The connector `docs` of a file of another tool: a service that waits for no sign-in.
+    fn docs_plugin() -> ConvertedPlugin {
+        let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example/mcp" } } });
+        convert("/home/me/docs.json", LocalFile::Servers(servers)).unwrap()
+    }
+
+    /// `SPEC-tool-network-egress` AC-02: which services are reached without a question follows what is on, whoever
+    /// changed that. A clear of all data leaves none, and a start has those the ledger says, whether it opens that
+    /// before or after it is connected.
+    #[test]
+    fn what_is_reached_without_a_question_is_what_is_on_after_a_clear_and_after_a_start() {
+        let desk = Desk::new("reached");
+        let serves = || desk.launcher.serves.lock().unwrap().clone();
+        let rt = desk.start();
+        install_for(&rt, LedgerScope::Global, docs_plugin());
+        let docs = vec![String::from("https://docs.example/mcp")];
+        assert_eq!(serves(), docs);
+        drop(rt);
+        let started = [Desk::start, Desk::start_staged].map(|start| {
+            desk.launcher.serves.lock().unwrap().clear();
+            drop(start(&desk));
+            serves()
+        });
+
+        let mut rt = desk.start();
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        assert_eq!(serves(), docs);
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
+        until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
+        assert_eq!((started, serves()), ([docs.clone(), docs], Vec::new()));
     }
 
     // ── what engines ask the user for ───────────────────────────────────────────────────────────
@@ -5736,6 +5799,60 @@ mod tests {
         assert_ne!(kept(), DAMAGED);
     }
 
+    /// An engine that began while nobody could read what is installed has nothing of it. What can be read again comes to
+    /// it like any other change: it loads the packages, another takes its place for their code, and it is told of the
+    /// connectors. A start is no change: no engine is there before it has read the ledger.
+    #[test]
+    fn an_engine_hears_of_what_can_be_read_again_as_of_an_install() {
+        let desk = Desk::new("read-again");
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        // How often it was asked to load the packages, and for other code of one; the connectors it was told of; and
+        // how the page has the package.
+        let told = |rt: &mut Runtime<WindowShell>| {
+            settle(rt);
+            let asked = std::mem::take(&mut *desk.launcher.loads.lock().unwrap()).len();
+            let turned = std::mem::take(&mut *desk.launcher.turned.lock().unwrap());
+            (asked, desk.launcher.code_changes.swap(0, Ordering::SeqCst), turned, state(rt, &key))
+        };
+        let as_installed = || (1, 1, vec![("docs".to_owned(), true)], Some(PackageRuntimeState::PendingReload));
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        install_for(&rt, LedgerScope::Global, superpowers());
+        install_for(&rt, LedgerScope::Global, docs_plugin());
+        assert_eq!(told(&mut rt), as_installed());
+        drop(rt);
+        let mut rt = desk.start_staged();
+        let started = told(&mut rt);
+        assert_eq!((started.0, started.1, started.2), (0, 0, vec![]), "a start tells nobody");
+        drop(rt);
+
+        for way in ["once", "twice", "unwritten"] {
+            let put_back = without_the_ledger(&desk);
+            let mut rt = desk.start_staged();
+            desk.runs_engine(&rt);
+            assert_eq!(told(&mut rt), (0, 0, vec![], None));
+            put_back();
+            let list = (way == "unwritten").then(|| hold_the_list(&desk));
+            press_only(&mut rt, "customization/unread:retry");
+            if way == "twice" {
+                // The list beside the page has a button for it as well.
+                host(&rt).core.borrow_mut().retry_extensions().unwrap();
+            }
+            let read = told(&mut rt);
+            let Some(list) = list else {
+                assert_eq!(read, as_installed(), "{way}");
+                continue;
+            };
+            // The engine would load what was there before, and is asked once the list is written.
+            assert_eq!((read.0, read.1, read.2), (0, 0, vec![("docs".to_owned(), true)]));
+            codepuppy_platform::own_files::remove_folder(&list).unwrap();
+            install_for(&rt, LedgerScope::Global, notes_plugin());
+            let written = told(&mut rt);
+            assert_eq!((written.0, written.1, written.3), (1, 1, Some(PackageRuntimeState::PendingReload)));
+        }
+    }
+
     /// Before anything is kept there is no ledger, and the user decided nothing yet. One that cannot be read does not say
     /// so: they may have answered.
     #[test]
@@ -6019,17 +6136,22 @@ mod tests {
         settle(&mut rt);
         let asked = ["写作 · Docs · 怎样写"];
         assert_eq!(prompt(&rt), asked);
-        // For a while nobody can read what they decided: it is not let through, and they are asked still.
+        // For a while nobody can read what they decided, as a clear closes the ledger: it is not let through, and they
+        // are asked still.
         install_for(&rt, LedgerScope::Global, superpowers());
-        let put_back = without_the_ledger(&desk);
-        host(&rt).core.borrow_mut().retry_extensions().unwrap();
+        {
+            let host = host(&rt);
+            let own = &mut host.core.borrow_mut().extensions;
+            let (closed, list) = (own.source.closed(), own.runtime_snapshot.clone());
+            let look = put_ledger(&own.host, closed, list, GENERATION, desk.clock.as_ref());
+            own.show(look);
+        }
         settle(&mut rt);
         let HostReply::SkillConsent(told) = ask(&rt, read()) else { panic!("another answer") };
         assert_eq!(
             (serde_json::to_value(told).unwrap()["reply"]["ok"].take(), prompt(&rt)),
             (json!(false), asked.map(String::from).to_vec())
         );
-        put_back();
         host(&rt).core.borrow_mut().retry_extensions().unwrap();
         settle(&mut rt);
         assert_eq!(prompt(&rt), asked);

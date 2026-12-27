@@ -467,10 +467,23 @@ impl EngineConnectionHandle {
 
     /// Whether the chat of `submission` has something now that `sent` made. A command makes a message of the
     /// user, a notice that names it, or a chat of a subagent under its own name. The prompts of this application
-    /// are known by the form of their ids.
-    fn made_by(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> Result<bool, EngineReadError> {
-        let Some(session) = &submission.session_id else { return Ok(false) };
-        let made = |entry: &Value| match text(entry, "type") {
+    /// are known by the form of their ids. What is there but can be of another command ([`SentCommand::has_made`])
+    /// says nothing of this one, and not that it did nothing either.
+    fn made_by(
+        &self,
+        submission: &PromptSubmissionSnapshot,
+        sent: &SentCommand,
+    ) -> Result<ReconcileOutcome, EngineReadError> {
+        let Some(session) = &submission.session_id else { return Ok(ReconcileOutcome::Absent) };
+        let mut found = ReconcileOutcome::Absent;
+        let mut look = |entry: &Value, names: bool| {
+            let Some(id) = text(entry, "id").filter(|id| !sent.had(id)) else { return false };
+            let is_its = sent.has_made(id, names);
+            found = if is_its { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown };
+            is_its
+        };
+        let is_notice = |entry: &Value| text(entry, "type") == Some("synthetic");
+        let may_be = |entry: &Value| match text(entry, "type") {
             Some("user") => text(entry, "id").is_some_and(|id| !TimestampedIdMint::is_formed_here(id)),
             Some("synthetic") => {
                 let said_of =
@@ -480,24 +493,27 @@ impl EngineConnectionHandle {
             }
             _ => false,
         };
-        let is_new = |entry: &&Value| text(entry, "id").is_some_and(|id| !sent.messages.contains(id));
-        if read_inbox(self, session)?.iter().filter(is_new).any(made) {
-            return Ok(true);
+        if read_inbox(self, session)?.iter().filter(|entry| may_be(entry)).any(|entry| look(entry, is_notice(entry))) {
+            return Ok(ReconcileOutcome::Accepted);
         }
         for kind in COMMAND_MAKES {
-            if read_since(self, session, kind, &sent.messages)?.iter().any(made) {
-                return Ok(true);
+            let since = read_since(self, session, kind, &sent.messages)?;
+            if since.iter().filter(|entry| may_be(entry)).any(|entry| look(entry, is_notice(entry))) {
+                return Ok(ReconcileOutcome::Accepted);
             }
         }
-        let helpers = read_helpers(self, session)?;
-        let new = |helper: &&Value| text(helper, "id").is_some_and(|id| !sent.helpers.contains(id));
-        let titles: Vec<&str> = helpers.iter().filter(new).filter_map(|helper| text(helper, "title")).collect();
-        if titles.is_empty() {
-            return Ok(false);
+        let mut helpers = read_helpers(self, session)?;
+        helpers.retain(|helper| text(helper, "id").is_some_and(|id| !sent.had(id)) && text(helper, "title").is_some());
+        if !helpers.is_empty() {
+            let folder = self.directories().to_engine(&submission.directory).map_err(|_| EngineReadError::Refused)?;
+            let title = self.command_title(&folder, &sent.name)?;
+            let is_called = |helper: &&Value| {
+                let known = text(helper, "title");
+                title.as_deref() == known || sent.name.rsplit(':').next() == known
+            };
+            helpers.iter().filter(is_called).any(|helper| look(helper, true));
         }
-        let folder = self.directories().to_engine(&submission.directory).map_err(|_| EngineReadError::Refused)?;
-        let title = self.command_title(&folder, &sent.name)?;
-        Ok(titles.iter().any(|known| title.as_deref() == Some(*known) || sent.name.rsplit(':').next() == Some(*known)))
+        Ok(found)
     }
 
     /// Sends `submission` once, as the `call` it is or as it was written.
@@ -621,7 +637,8 @@ impl PromptReconcilePort for EngineConnectionHandle {
             for kind in COMMAND_MAKES {
                 messages.extend(ids(read_since(self, session, kind, &BTreeSet::new())?));
             }
-            Ok(SentCommand { name: name.to_owned(), messages, helpers: ids(read_helpers(self, session)?) })
+            let helpers = ids(read_helpers(self, session)?);
+            Ok(SentCommand { name: name.to_owned(), messages, helpers, ..SentCommand::default() })
         };
         match chat() {
             // It starts with this command.
@@ -636,8 +653,8 @@ impl PromptReconcilePort for EngineConnectionHandle {
     /// so no more.
     fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
         match self.made_by(submission, sent) {
-            Ok(true) => ReconcileOutcome::Accepted,
-            Ok(false) | Err(EngineReadError::SessionNotFound) => ReconcileOutcome::Absent,
+            Ok(found) => found,
+            Err(EngineReadError::SessionNotFound) => ReconcileOutcome::Absent,
             Err(_) => ReconcileOutcome::StillUnknown,
         }
     }

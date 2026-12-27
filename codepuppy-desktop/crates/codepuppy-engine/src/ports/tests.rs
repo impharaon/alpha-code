@@ -1981,6 +1981,75 @@ fn a_command_is_known_by_what_it_left_in_its_chat() {
     }
 }
 
+/// Another window runs a command in a chat where an earlier one was only written down when the application ended. What
+/// that leaves is no sign of the earlier one, whose outcome stays unknown: also after one more restart.
+#[test]
+fn a_command_is_not_known_by_what_another_one_left() {
+    use codepuppy_contracts::entities::WindowId;
+    use codepuppy_contracts::ports::SequentialIdMint;
+    use codepuppy_session::{
+        Command, DraftKey, Looked, OutgoingStep, PreparedPrompt, PromptOrigin, QueuedProbe, SessionService,
+        UnsentTexts, probe_outgoing, send_prepared, send_what_did_not_arrive,
+    };
+
+    for other in ["/my_docs:ask", "/review"] {
+        let chat = Arc::new(Mutex::new(ChatNow { messages: vec![said("msg_0a")], ..ChatNow::default() }));
+        let server = chat_server(&chat);
+        let engine = external(&server);
+        let (ids, on) = (SequentialIdMint::default(), EngineGeneration::new(4));
+        let press = |sessions: &mut SessionService, window: u64, text: &str| {
+            let (window, workspace) = (WindowId::new(window), WorkspaceId::new("ws_1").unwrap());
+            let key = DraftKey { window, workspace, session: submission().session_id };
+            sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+            let folder = submission().directory;
+            let waits = sessions.prepare_prompt_submission(&key, folder, PromptOrigin::Composer, &ids).unwrap();
+            waits.submission().message_id.clone()
+        };
+        let hands_over = |sessions: &mut SessionService, id: &MessageId| {
+            sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+            sessions.settle_outgoing_save(id, Some(on), true, 0);
+            sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+            let waits: PreparedPrompt = sessions.snapshot().outgoing[id].to_prepared();
+            let send =
+                |sent: &PromptSubmissionSnapshot, looked: Option<Looked<'_>>| send_prepared(&*engine, sent, looked);
+            let receipt = send_what_did_not_arrive(&*engine, &waits, send);
+            sessions.end_outgoing_send(id, Some(on), receipt, true);
+        };
+        let restarted = |sessions: &SessionService| {
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+            let mut sessions = SessionService::new();
+            sessions.apply(Command::UnsentRead { texts }).unwrap();
+            sessions
+        };
+        let found = |sessions: &SessionService, id: &MessageId| {
+            probe_outgoing(&*engine, &sessions.snapshot().outgoing[id].to_prepared())
+        };
+
+        // What the chat has is written down, and then the application ends.
+        let mut sessions = SessionService::new();
+        let first = press(&mut sessions, 1, "/review");
+        hands_over(&mut sessions, &first);
+        assert_eq!(chat.lock().unwrap().ran, 0);
+        let mut sessions = restarted(&sessions);
+        assert_eq!(found(&sessions, &first), QueuedProbe::Absent, "{other}: nothing is left yet");
+
+        let second = press(&mut sessions, 2, other);
+        hands_over(&mut sessions, &second);
+        chat.lock().unwrap().leaves = vec![said("msg_0b")];
+        hands_over(&mut sessions, &second);
+        assert_eq!(chat.lock().unwrap().ran, 1);
+        assert!(sessions.snapshot().is_admitted(&second), "it is known by what it left");
+        assert_eq!(found(&sessions, &first), QueuedProbe::StillUnknown, "{other}");
+        assert_eq!(found(&restarted(&sessions), &first), QueuedProbe::StillUnknown, "{other}: after a restart");
+
+        // A notice that names it is of the earlier one, unless the other one has the same name.
+        let notice = json!({ "id": "msg_0c", "type": "synthetic", "metadata": { "source": "review" } });
+        chat.lock().unwrap().messages.insert(0, notice);
+        let is_named = if other == "/review" { QueuedProbe::StillUnknown } else { QueuedProbe::Delivered };
+        assert_eq!(found(&sessions, &first), is_named, "{other}: a notice");
+    }
+}
+
 /// An engine that cannot say what a folder has says something else than that there is nothing of the name: only
 /// then the text is a message.
 #[test]

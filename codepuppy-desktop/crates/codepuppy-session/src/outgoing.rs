@@ -439,6 +439,12 @@ impl OutgoingRecord {
         self.disk_dirty = true;
     }
 
+    /// Whether it is a command of an earlier run that was asked for often enough: an engine that could not be read just
+    /// now was read by then.
+    const fn is_never_known(&self) -> bool {
+        self.from_restart && self.command.is_some() && self.failures >= 2
+    }
+
     pub(crate) fn note_failure(&mut self, now_ms: u64) {
         self.active_step = None;
         self.failures = self.failures.saturating_add(1);
@@ -954,6 +960,7 @@ impl SessionService {
                         strip_rec = Some(rec.clone());
                     }
                 }
+                self.another_command_goes(id);
                 if let Some(rec_copy) = strip_rec {
                     let key = &rec_copy.key;
                     if self.typed.of(key).is_some() && self.typed.is_current(key) {
@@ -1024,6 +1031,31 @@ impl SessionService {
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::PrepareEngine { .. } => {}
+        }
+    }
+
+    /// The command `id` goes to its chat once that is written down. The engine does not say which command a message is
+    /// of, so what comes there from now on proves nothing of a command before it whose outcome nobody knows, and
+    /// nothing of this one while the engine may still be at that.
+    fn another_command_goes(&mut self, id: &MessageId) {
+        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
+        let Some(rec) = outgoing.get_mut(id) else { return };
+        let (Some(command), chat) = (&mut rec.command, rec.submission.session_id.clone()) else { return };
+        let is_before = |of: &PromptSubmissionSnapshot| chat.is_some() && of.session_id == chat && &of.message_id != id;
+        let is_at_it = |sent: &&SubmissionRecord| is_before(&sent.submission) && sent.seq.is_of_this_run();
+        for sent in submissions.values().filter(is_at_it) {
+            let name = sent.command.as_ref().map(|before| before.name.clone());
+            let as_named = name.map(|name| SentCommand { name, ..SentCommand::default() });
+            command.others.extend(as_named.map(|before| (sent.submission.message_id.clone(), before)));
+        }
+        let goes = command.clone();
+        let sent = submissions.values_mut().filter(|sent| is_before(&sent.submission));
+        sent.filter_map(|sent| sent.command.as_mut()).for_each(|before| before.is_followed_by(id, &goes));
+        for rec in outgoing.values_mut() {
+            let unclear = rec.unclear.iter_mut().filter(|sent| is_before(&sent.submission));
+            unclear.filter_map(|sent| sent.command.as_mut()).for_each(|before| before.is_followed_by(id, &goes));
+            let before = rec.command.as_mut().filter(|_| is_before(&rec.submission));
+            before.into_iter().for_each(|before| before.is_followed_by(id, &goes));
         }
     }
 
@@ -1127,6 +1159,11 @@ impl SessionService {
             return self.finish_outgoing_return_to_draft(id);
         }
         match outcome {
+            // It took no id along, so nobody may ever know. The user says what becomes of it then.
+            QueuedProbe::StillUnknown if rec.is_never_known() => match rec.wish {
+                OutgoingWish::Drop => self.finish_outgoing_drop(id),
+                _ => self.finish_outgoing_return_to_draft(id),
+            },
             QueuedProbe::StillUnknown => {
                 rec.note_failure(now_ms);
                 self.snapshot.sync_outgoing_to_unsent();

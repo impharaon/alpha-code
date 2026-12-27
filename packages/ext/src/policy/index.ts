@@ -31,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, backgroundShellEnd, displaySnapshot, groundRefusal, installNotes, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay, type WriteDecision } from "./display"
+import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, backgroundShellEnd, displaySnapshot, groundRefusal, installNotes, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay, type RefusedWriteCall, type WriteDecision } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -301,7 +301,6 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // ── SPEC child-process-write-fence v7 BR-11 (design v6 §4.3, §4.3.1, §4.4): a write refused mid-command ───────────
   // When a shell command's own error names the full path of a refused write, the folder gets BR-08's card after the
   // command (same request shape, same R4 grant on click). This path only proposes; main decides (R6) and grants (R4).
-  type RefusedWriteCall = { sessionID: string; agent?: string; messageID: string; id: string }
   type RefusedWriteCard = { owner: { messageID: string; id: string }; keys: string[]; members: Set<string>; decision: Promise<void> }
   // Pending cards, one entry per session + real directory; a card ends (any outcome) before its entries are dropped.
   const refusedWriteCards = new Map<string, RefusedWriteCard>()
@@ -309,12 +308,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const withdrawnRefusedWrites = new Set<string>()
   // What is known of the folders a call was refused at; read and dropped by execute.after (toolCallKey: ids repeat across sessions).
   const refusedWrites = new Map<string, WriteDecision>()
-  // Background shells (session + shell ID) whose result has not reached a request yet, and the decisions recorded for them.
-  const backgroundShells = new Map<string, RefusedWriteCall & { command: unknown }>()
-  const backgroundDecisions = new Map<string, Promise<void>>()
-  const backgroundOutcomes = new Map<string, WriteDecision | "refused">()
-  // What is said of their installs.
-  const backgroundInstalls = new Map<string, readonly string[]>()
+  // A command in the background outlives this registration: what it was called with and what is said of it go with the command.
+  const registry = running()
   type RefusedWriteRequest = { id: string; sessionID: string; action: string; source?: { type: string; messageID: string; id: string } }
   const withdrawnCard = (request: Omit<RefusedWriteRequest, "id">) => request.action === "external_directory" && request.source?.type === "tool"
     && withdrawnRefusedWrites.has(toolCallKey({ sessionID: request.sessionID, messageID: request.source.messageID, id: request.source.id }))
@@ -421,24 +416,21 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       if (typeof text !== "string") continue
       const [, shellID, state = ""] = /^<background-result kind="shell" id="([^"]+)" state="([^"]*)"/.exec(text) ?? []
       if (!shellID) continue
-      const key = event.sessionID + "\0" + shellID
-      const call = backgroundShells.get(key)
-      if (call && !backgroundDecisions.has(key)) {
-        backgroundShells.delete(key)
-        const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/background-result>$/, "")
-        const end = backgroundShellEnd(state, body)
-        backgroundInstalls.set(key, installNotes(call.command, end, settleInstall({ sessionID: call.sessionID, messageID: call.messageID, callID: call.id }, end)))
-        // The card belongs to the finished command, not to this request: it survives a stopped request (no signal).
-        const decided = approveRefusedWrites(call, body).then(
-          (outcome) => { if (outcome !== "not-offered") backgroundOutcomes.set(key, outcome) },
-          // A refusal is caught here: throwing would fail this model request, and no tool call is running to end.
-          () => { backgroundOutcomes.set(key, "refused") },
-        ).finally(() => backgroundDecisions.delete(key))
-        backgroundDecisions.set(key, decided)
-      }
-      await backgroundDecisions.get(key)
-      const refused = refusedWriteNote(backgroundOutcomes.get(key))
-      const notes = [...(refused ? [refused] : []), ...(backgroundInstalls.get(key) ?? [])]
+      const call = registry.background.get(event.sessionID + "\0" + shellID)
+      if (!call) continue
+      const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/background-result>$/, "")
+      const end = backgroundShellEnd(state, body)
+      call.installs ??= installNotes(call.command, end, settleInstall({ sessionID: call.sessionID, messageID: call.messageID, callID: call.id }, end))
+      // The card belongs to the finished command, not to this request: it survives a stopped request (no signal).
+      call.decision ??= approveRefusedWrites(call, body).catch((error) => {
+        // The engine closed the card with its Location: the user decided nothing, and the next request asks.
+        if (error?._tag === "Permission.CancelledError") call.decision = undefined
+        // A refusal is caught here: throwing would fail this model request, and no tool call is running to end.
+        return "refused"
+      })
+      const decision = await call.decision
+      const refused = refusedWriteNote(decision === "not-offered" ? undefined : decision)
+      const notes = [...(refused ? [refused] : []), ...call.installs]
       if (notes.length) event.messages[index] = new message.constructor({ ...message, content: [...message.content, ...notes.map((note) => ({ type: "text", text: note }))] })
     }
   }
@@ -790,7 +782,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
             const result = await inner(input, ctx) as { output?: { output?: unknown }; metadata?: { status?: unknown; shellID?: unknown } } | undefined
             const call = { sessionID: ctx.sessionID, agent: ctx.agent, messageID: ctx.messageID, id: ctx.id }
             // A background command returns at once; its result is read later (AB5).
-            if (result?.metadata?.status === "running" && typeof result.metadata.shellID === "string") backgroundShells.set(call.sessionID + "\0" + result.metadata.shellID, { ...call, command: (input as { command?: unknown }).command })
+            if (result?.metadata?.status === "running" && typeof result.metadata.shellID === "string") registry.background.set(call.sessionID + "\0" + result.metadata.shellID, { ...call, command: (input as { command?: unknown }).command })
             else if (typeof result?.output?.output === "string") {
               const decided = await approveRefusedWrites(call, result.output.output, ctx.signal)
               if (decided === "not-offered") refusedWrites.delete(toolCallKey(call))

@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { parseNetworkActivity, type NetworkActivity } from "../../host/shared/network-egress-wire"
+import type { RefusedWriteCall, WriteDecision } from "./display"
 
 export type Location = { readonly directory: string; readonly workspaceID?: string }
 export type RunningCall = {
@@ -17,6 +18,8 @@ export type RunningCommand = {
   readonly locations: readonly Location[]
   readonly isKnown: boolean
 }
+/** A command in the background, by the call that started it. With its result comes what is said of its installs and what the user decided on the folder it was refused at. */
+export type BackgroundCommand = RefusedWriteCall & { readonly command: unknown; installs?: readonly string[]; decision?: Promise<WriteDecision | "refused" | "not-offered"> }
 
 /** Ends kept against a start or a "still running" that comes after them. A forgotten one costs a question, no more. */
 const ENDS_KEPT = 1_000
@@ -80,6 +83,8 @@ export function createRunning(report: (op: "enter" | "leave", command: RunningCo
     claims(shellID: string, location: Location) { if (open.has(location)) homes.set(shellID, location) },
     /** What wakes a session (OpenCode 2.6.7), by its id: a job it left running and a message that waits for it. */
     wakes: new Map<string, string>(),
+    /** By session and shell id. A result stays in its chat, so what is said with it does too. */
+    background: new Map<string, BackgroundCommand>(),
     began,
     /** The commands of which nobody said in which Location they run. */
     unowned: () => commands().filter((command) => !command.isKnown),

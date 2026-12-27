@@ -1768,6 +1768,7 @@ impl SessionService {
             .chain(self.snapshot.aside.get(key).map(|aside| &aside.draft))
             .chain(self.snapshot.sent_from(key))
             .chain(self.snapshot.unsent.waiting_for(key))
+            .chain(self.lifted.iter().filter(|lifted| lifted.key == *key).flat_map(Lifted::holds))
             .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
             .collect();
         let cancelled = self.snapshot.media.release(key, &kept);

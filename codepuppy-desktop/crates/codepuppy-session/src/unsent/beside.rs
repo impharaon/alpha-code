@@ -43,6 +43,13 @@ pub(crate) struct Lifted {
     latest: Option<MessageId>,
 }
 
+impl Lifted {
+    /// The drafts of the user that are out of the way.
+    pub(crate) fn holds(&self) -> impl Iterator<Item = &Draft> {
+        self.draft.iter().chain(self.before_edit.iter().map(|aside| &aside.draft))
+    }
+}
+
 impl KeptDraft {
     /// Whether it is set aside in the chat of `key`: every window on a chat shows it, and a new chat those of the new
     /// ones whose window was closed as well.

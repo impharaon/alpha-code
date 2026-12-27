@@ -300,3 +300,56 @@ fn what_was_done_while_the_chats_were_put_aside_is_added_to_them() {
     let cancelled = SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x01), job_id: None });
     assert_eq!(before.take_effects(), [cancelled], "nobody has the clip as it was before");
 }
+
+/// What the user has in the composer while a message that was set aside goes out through it holds its files, and what
+/// was paid for them.
+#[test]
+fn what_is_in_the_composer_keeps_its_transcripts_while_a_message_from_beside_goes_out() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let types = |sessions: &mut SessionService, text: &str| {
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.into() }).unwrap();
+    };
+    let goes = |sessions: &mut SessionService| {
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        sessions.lower();
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        id
+    };
+    types(&mut sessions, "said");
+    let said = goes(&mut sessions);
+    types(&mut sessions, "next");
+    attach(&mut sessions, &chat, audio(), 0x03);
+    attach(&mut sessions, &chat, video(), 0x04);
+    let summary = String::from("what was said there");
+    let ready = TranscriptPrefetchState::Ready { transcript_summary: summary.clone(), segment_count: 1 };
+    let runs = TranscriptPrefetchState::Transcribing { job_id: Some(job()), progress_pct: 40 };
+    for (byte, state) in [(0x03, ready.clone()), (0x04, runs.clone())] {
+        sessions.apply(Command::TranscriptProgress { prefetch: prefetch(byte), state }).unwrap();
+    }
+    sessions.settle_prompt_submission(&said, definite(DefiniteSendError::Conflict).into()).unwrap();
+    sessions.take_effects();
+
+    let item = sessions.snapshot().waiting_in(&chat)[0].clone();
+    sessions.lift(&chat, &item, None).unwrap();
+    let is_there = |sessions: &mut SessionService| {
+        let media = &sessions.snapshot().media;
+        let states = [0x03, 0x04].map(|byte| media.entry(&prefetch(byte)).map(|entry| entry.state.clone()));
+        (sessions.take_effects(), states)
+    };
+    let model = codepuppy_contracts::models::EngineModelRef {
+        provider_id: codepuppy_contracts::models::ProviderId::new("codepuppy").unwrap(),
+        model_id: codepuppy_contracts::models::ModelId::new("small").unwrap(),
+    };
+    sessions.apply(Command::SetDraftModel { key: chat.clone(), model: Some(model), variant: None }).unwrap();
+    let as_it_was = (Vec::new(), [Some(ready), Some(runs)]);
+    assert_eq!(is_there(&mut sessions), as_it_was, "the model of the other one is set");
+    let again = goes(&mut sessions);
+    sessions.settle_prompt_submission(&again, PromptAdmission::Admitted.into()).unwrap();
+    assert_eq!(is_there(&mut sessions), as_it_was, "the other one is there");
+
+    let next = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let parts = &next.submission().parts;
+    let says = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { text, .. } if text.contains(&summary));
+    assert_eq!((parts.len(), parts.iter().filter(says).count()), (3, 1), "{parts:?}");
+}

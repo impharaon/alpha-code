@@ -5,14 +5,17 @@
 //! file. The one for documents reads below the folder of the chat only, so a document is copied there; a clip is
 //! read where it is.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Error, ErrorKind, Result, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_platform::crypto::encode_base64;
-use codepuppy_platform::network::cloud::attachment::attachment_bytes;
+use codepuppy_platform::fs_identity::file_revision;
+use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
 use codepuppy_session::timeline::AttachmentPart;
 use codepuppy_session::{MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,8 @@ const OWN_DIRECTORY: &str = ".codepuppy";
 const MAX_NAME_CHARS: usize = 128;
 /// A record is some hundred bytes; what is larger is none.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// As much of a file is read to see whether it is still the one that was sent; no larger clip gets a transcript either.
+const MAX_COMPARED_BYTES: u64 = 100 * 1024 * 1024;
 
 impl Reader {
     /// The one for a file called `name`: the tools go by the extension.
@@ -104,8 +109,12 @@ pub(crate) fn record_of(path: &Path, folder: &Path, message: &MessageId, index: 
         return Ok(Some(under(CLIP, &record)?));
     }
     let Some(reader) = Reader::of(&name).filter(|_| !path.is_dir()) else { return Ok(None) };
-    let copy = format!("attachments/{}/{}", copy_id(message, index), copy_name(&name, reader));
-    let size = put_copy(path, folder, &copy)?;
+    let copy = copy_of(&name, reader, message, index);
+    let size = match size_of_copy(folder, &copy) {
+        // The one that was made as the message went out first: that is what the user sent.
+        Some(size) => size,
+        None => put_copy(path, folder, &copy)?,
+    };
     let record = DocumentRecord { v: 1, name, mime: reader.mime().to_owned(), size, path: copy, reader };
     Ok(Some(under(DOCUMENT, &record)?))
 }
@@ -115,9 +124,56 @@ fn under(name: &str, record: &impl Serialize) -> Result<Value> {
     Ok(json!({ "uri": format!("data:text/plain;base64,{}", encode_base64(&bytes)), "name": name }))
 }
 
+/// Where the copy of the document `name` is that is attached to `message` as its attachment number `index`, seen from
+/// [`OWN_DIRECTORY`].
+fn copy_of(name: &str, reader: Reader, message: &MessageId, index: usize) -> String {
+    format!("attachments/{}/{}", copy_id(message, index), copy_name(name, reader))
+}
+
+/// How large `copy` is, when `folder` has it. A link in its place, or on the way there, is none.
+fn size_of_copy(folder: &Path, copy: &str) -> Option<u64> {
+    let there = folder.canonicalize().ok()?.join(OWN_DIRECTORY).join(copy);
+    let is_there = there.canonicalize().is_ok_and(|real| real == there);
+    fs::metadata(&there).ok().filter(|copy| is_there && copy.is_file()).map(|copy| copy.len())
+}
+
+/// Whether the part number `index` of `submission` goes out as the copy that is there of it, whatever became of the file
+/// itself.
+pub fn is_copied(submission: &PromptSubmissionSnapshot, index: usize) -> bool {
+    let (folder, message) = (Path::new(submission.directory.as_str()), &submission.message_id);
+    submission.parts.get(index).and_then(attached_at).is_some_and(|path| {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        Reader::of(&name).is_some_and(|reader| size_of_copy(folder, &copy_of(&name, reader, message, index)).is_some())
+    })
+}
+
+/// What the files are that `submission` has attached, each by its address. A larger one than a message takes whole is not
+/// told: what the system says of it changes by itself.
+pub fn revisions_of(submission: &PromptSubmissionSnapshot) -> BTreeMap<String, Sha256Digest> {
+    let files = submission.parts.iter().filter_map(|part| match part {
+        PromptPartSnapshotV1::File { url, .. } => Some((url, attached_at(part)?)),
+        _ => None,
+    });
+    files.filter_map(|(url, path)| Some((url.clone(), revision_at(&path)?))).collect()
+}
+
+/// What the file at `path` is by its content.
+pub fn revision_at(path: &Path) -> Option<Sha256Digest> {
+    let is_read_whole = fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() <= MAX_COMPARED_BYTES);
+    is_read_whole.then(|| file_revision(path, MAX_COMPARED_BYTES).ok())?
+}
+
+/// Where the file is that the user attached as `part` by its path. One the message only mentions has a kind of its own.
+pub(crate) fn attached_at(part: &PromptPartSnapshotV1) -> Option<PathBuf> {
+    match part {
+        PromptPartSnapshotV1::File { mime, url, .. } if mime.is_empty() => attachment_path(url),
+        _ => None,
+    }
+}
+
 /// Copies `file` to `copy` in the own directory of `folder`, and says how large it is. A repository that has a
 /// link in its place gets no copy anywhere else, and one with a link in the place of what is written once has
-/// nothing written behind it.
+/// nothing written behind it. It is there whole or not at all.
 fn put_copy(file: &Path, folder: &Path, copy: &str) -> Result<u64> {
     if fs::metadata(file)?.len() > MAX_ATTACHMENT_BYTES {
         return Err(Error::from(ErrorKind::FileTooLarge));
@@ -138,9 +194,12 @@ fn put_copy(file: &Path, folder: &Path, copy: &str) -> Result<u64> {
     if parent.canonicalize()? != parent {
         return Err(Error::from(ErrorKind::NotADirectory));
     }
-    // Sent again, the copy is there already; one of a file that cannot be written to could not be written over.
-    fs::remove_file(&target).ok();
-    fs::copy(file, &target)
+    let beside = parent.join(".part");
+    // What is left of one that was broken off. That of a file that cannot be written to could not be written over.
+    fs::remove_file(&beside).ok();
+    let size = fs::copy(file, &beside)?;
+    fs::File::open(&beside)?.sync_all()?;
+    fs::rename(&beside, &target).map(|()| size)
 }
 
 /// The name of the directory of a copy, in the form of a UUID: the same for a message that is sent again.
@@ -269,6 +328,44 @@ mod tests {
             assert_eq!(send(name), None, "{name} goes along as it is");
         }
         assert!(record_of(&folder.0.join("gone.pdf"), &work, &message(), 0).is_err());
+    }
+
+    /// The copy is of the message: what becomes of the file after it was made, the message goes out with it again. One that
+    /// was broken off as it was written is none.
+    #[test]
+    fn a_message_that_is_sent_again_takes_the_copy_it_has() {
+        let folder = Folder::new("again");
+        let work = folder.0.join("work");
+        let report = folder.file("report.pdf");
+        let send = |message: &str| {
+            let record = record_of(&report, &work, &MessageId::new(message).unwrap(), 0);
+            let meta = record.map_err(|error| error.kind()).map(|record| read(&record.unwrap()));
+            meta.map(|meta| {
+                let copy = work.join(OWN_DIRECTORY).join(meta["path"].as_str().unwrap());
+                let beside = fs::read_dir(copy.parent().unwrap()).unwrap().count() - 1;
+                (fs::read_to_string(&copy).unwrap(), meta["size"].as_u64().unwrap(), beside)
+            })
+        };
+        let first = send("msg_1");
+        fs::write(&report, "another report").unwrap();
+        let after_a_change = (send("msg_1"), send("msg_2"));
+        fs::remove_file(&report).unwrap();
+        let after_it_is_gone = (send("msg_1"), send("msg_3"));
+        let old = || Ok((String::from("report.pdf"), 10, 0));
+        let new = Ok((String::from("another report"), 14, 0));
+        assert_eq!((first, after_a_change, after_it_is_gone), (old(), (old(), new), (old(), Err(ErrorKind::NotFound))));
+
+        // The copy of a second one was broken off half way.
+        let (report, broken) = (folder.file("plan.pdf"), MessageId::new("msg_4").unwrap());
+        let directory = work.join(OWN_DIRECTORY).join("attachments").join(copy_id(&broken, 0));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(".part"), "pl").unwrap();
+        // As the file it is of, it cannot be written to.
+        let mut permissions = fs::metadata(directory.join(".part")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(directory.join(".part"), permissions).unwrap();
+        let record = read(&record_of(&report, &work, &broken, 0).unwrap().unwrap());
+        assert_eq!((&record["size"], fs::read_dir(&directory).unwrap().count()), (&json!(8), 1));
     }
 
     /// As much as the engine takes of any other file, and as the released client took.

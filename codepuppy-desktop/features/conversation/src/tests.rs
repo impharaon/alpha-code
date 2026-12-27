@@ -914,7 +914,7 @@ fn a_press_in_a_message_means_what_it_was_drawn_for() {
     assert_eq!(presses.map(|press| intent_action(&gone, press)), [None, None, None]);
     let later = ViewProps { goes_back_later: true, ..props.clone() };
     let mut waits = runtime(&later);
-    assert!(shows(&waits, "本轮结束后回退到这条消息"));
+    assert!(shows(&waits, I18nCatalog::new(later.locale).text(Message::ConversationGoesBackLater)));
     let again = press(&mut waits, "conversation/item-msg_1:text:0:edit").unwrap();
     assert_eq!(intent_action(&later, again), Some(FeatureAction::EditMessage(message("msg_1"))));
     let moving = ViewProps { moving: true, ..props };

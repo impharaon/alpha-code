@@ -863,6 +863,7 @@ impl SessionService {
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,
+                files_at_press: BTreeMap::new(),
                 has_begun: false,
                 beside: BTreeSet::new(),
             };
@@ -1397,7 +1398,7 @@ impl SessionService {
 
     /// Swaps the reverted message's content into the composer if the user has not edited the composer since.
     fn apply_revert_to_draft(&mut self, moving: MovingChat) {
-        let MovingChat { key, edited, edited_comments, before_comments, .. } = moving;
+        let MovingChat { key, message: of, edited, edited_comments, before_comments, .. } = moving;
         let Some((edited, before)) = edited else { return };
         let now = self.snapshot.drafts.get(&key).cloned().unwrap_or_default();
         let now_comments = self.snapshot.comments_of(&key).to_vec();
@@ -1425,9 +1426,10 @@ impl SessionService {
         }
         let placed_comments = self.snapshot.comments_of(&key).to_vec();
         let Draft { text, attachments, mentions, revisions, .. } = edited.clone();
-        self.snapshot
-            .aside
-            .insert(key.clone(), Aside { draft, comments, edited, edited_comments: placed_comments, is_undone: false });
+        self.snapshot.aside.insert(
+            key.clone(),
+            Aside { of, draft, comments, edited, edited_comments: placed_comments, is_undone: false },
+        );
         self.edit_draft(key.clone(), |draft| {
             (draft.text, draft.attachments, draft.mentions, draft.revisions) = (text, attachments, mentions, revisions);
         });
@@ -1613,11 +1615,15 @@ impl SessionService {
         self.keep_draft(key);
     }
 
-    /// The user took an edit back and nobody heard what became of it: the chat `session` says it.
+    /// The user took an edit back and nobody heard what became of it: the chat `session` says it. One that is at its end
+    /// without the message went on past the edit, whose words are nowhere but in the composer.
     fn settle_undone(&mut self, session: &SessionId) {
-        let of_session = |(key, aside): (&DraftKey, &Aside)| aside.is_undone && key.session.as_ref() == Some(session);
-        let is_at_end = || self.snapshot.timeline(session).is_some_and(SessionTimeline::is_at_end);
-        if self.snapshot.aside.iter().any(of_session) && is_at_end() {
+        let Some(chat) = self.snapshot.timeline(session).filter(|chat| chat.is_at_end()) else { return };
+        let is_there = |aside: &Aside| aside.of.as_ref().is_none_or(|of| chat.message(of).is_some());
+        let is_over = |(key, aside): (&DraftKey, &Aside)| {
+            aside.is_undone && key.session.as_ref() == Some(session) && is_there(aside)
+        };
+        if self.snapshot.aside.iter().any(is_over) {
             self.edits_undone(session);
         }
     }

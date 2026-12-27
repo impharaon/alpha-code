@@ -35,7 +35,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome};
 use codepuppy_ui::host::{Ime, Runtime};
-use codepuppy_ui::{Message, Node};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_conversation::{FeatureAction as ConversationAction, HELD, STOP};
 use feature_models::FeatureAction as ModelsAction;
@@ -647,6 +647,39 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     });
     assert_eq!(names.collect::<Vec<_>>(), ["before.md"]);
     assert_eq!(run.draft(), "as it was pressed, and more", "what was typed since is still there");
+}
+
+/// What the user edits until the press goes out as it is then. A file that is another one by the time its message goes
+/// out is none the user sent: the message is a draft again and says so, and goes with the file as it is at the next press.
+#[test]
+fn a_file_that_changes_while_its_message_waits_does_not_go_out_for_the_one_that_was_sent() {
+    let root = TempRoot::new("send-changed-file", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (run, gate) = begin_with_slow_models(&outside, &root);
+    poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
+    run.attach(&root.path, "report.md");
+    let write = |words: &str| std::fs::write(root.path.join("report.md"), words).unwrap();
+    write("as it is at the press");
+    press_send(&run.host, run.window, "read this");
+    let is_noted = |host: &DesktopHost| {
+        let snapshot = host.session_snapshot();
+        snapshot.outgoing.values().any(|sent| !sent.files_at_press.is_empty())
+    };
+    poll_until(&run.host, "the file as it is sent", |host| gate.entered() == 1 && is_noted(host));
+    write("something else");
+    gate.open();
+    poll_until(&run.host, "the message as a draft", |_| run.draft() == "read this");
+    let names = draft_attachment_names(&run.host, run.window);
+    let unread = I18nCatalog::new(Locale::EnUs).filled(Message::ConversationFileUnread, "report.md");
+    let tells = || format!("{:?}", run.host.place(run.window, Place::Notices)).contains(&unread);
+    let told = (tells(), names, outside.engine.prompts.submitted().len());
+    assert_eq!(told, (true, vec![String::from("report.md")], 0));
+
+    press_send(&run.host, run.window, "read this");
+    poll_until(&run.host, "the message with its file", |_| outside.engine.prompts.submitted().len() == 1);
+    run.host.flush_background();
+    assert_eq!((outside.engine.prompts.submitted().len(), run.draft().as_str()), (1, ""));
+    run.ends();
 }
 
 /// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
@@ -1645,7 +1678,6 @@ fn relocated_queued_message_still_in_inbox_retries_withdraw_once_then_stays_in_o
     use codepuppy_session::QueuedProbe;
     use codepuppy_session::dock::InboxEvent;
     use codepuppy_session::timeline::TimelineEvent;
-    use codepuppy_ui::{I18nCatalog, Locale};
 
     let root = TempRoot::new("send-still-queued-retry", BuildChannel::Dev);
     let mut setup = RetiringSetup::start(&root, true, false);

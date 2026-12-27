@@ -370,6 +370,8 @@ impl SessionService {
         // Whatever other window had that draft has nothing of it either.
         for same in self.snapshot.keep_unsent(key, &mut self.typed) {
             self.back.remove(&same);
+            // What was there before an edit is there again in the window that sent it.
+            self.snapshot.aside.remove(&same);
             self.release_attachments(&same);
         }
         self.snapshot.sync_outgoing_to_unsent();

@@ -14,6 +14,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{EngineModelRef, PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
@@ -343,6 +344,8 @@ pub struct OutgoingRecord {
     pub(crate) active_step: Option<ActiveStep>,
     pub(crate) failures: u32,
     pub(crate) retry_at_ms: Option<RetryWait>,
+    /// What its files were at the press, by their addresses. One of which nothing is known goes out as it is.
+    pub files_at_press: BTreeMap<String, Sha256Digest>,
     /// The engine began what it calls ([`SessionService::call_begins`]).
     pub(crate) has_begun: bool,
     /// The commands an engine may have been at since this send began: what comes into the chat from then on can be
@@ -373,6 +376,7 @@ impl OutgoingRecord {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
+            files_at_press: BTreeMap::new(),
             has_begun: false,
             beside: BTreeSet::new(),
         }
@@ -868,6 +872,14 @@ impl SessionService {
             changed |= rec.key != before;
         }
         if changed {
+            self.snapshot.sync_outgoing_to_unsent();
+        }
+    }
+
+    /// Records what the files of `id` were as it was sent.
+    pub fn note_files_at_press(&mut self, id: &MessageId, files: BTreeMap<String, Sha256Digest>) {
+        if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(|_| !files.is_empty()) {
+            (rec.files_at_press, rec.disk_dirty) = (files, true);
             self.snapshot.sync_outgoing_to_unsent();
         }
     }

@@ -27,6 +27,7 @@ pub mod storage;
 #[cfg(test)]
 mod test_support;
 
+pub use attached::{is_copied, revision_at, revisions_of};
 pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter};
 pub use client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,

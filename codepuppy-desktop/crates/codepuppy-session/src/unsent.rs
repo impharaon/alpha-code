@@ -39,6 +39,9 @@ const VERSION: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Aside {
+    /// The message that is edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) of: Option<MessageId>,
     pub(crate) draft: Draft,
     /// Review comments that were over the composer before the edit began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -260,6 +263,8 @@ pub(crate) struct PersistedOutgoing {
     pub(crate) is_unclear: bool,
     #[serde(default)]
     pub(crate) model_decided: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) files_at_press: BTreeMap<String, Sha256Digest>,
 }
 
 impl PersistedOutgoing {
@@ -278,6 +283,7 @@ impl PersistedOutgoing {
             unclear: rec.unclear.iter().map(PersistedUnclear::from).collect(),
             is_unclear: rec.is_unclear,
             model_decided: rec.model_decided,
+            files_at_press: rec.files_at_press.clone(),
         }
     }
 
@@ -296,6 +302,7 @@ impl PersistedOutgoing {
             unclear: self.unclear.into_iter().map(Unclear::from).collect(),
             is_unclear: self.is_unclear,
             model_decided: self.model_decided,
+            files_at_press: self.files_at_press,
             from_restart: true,
             saved_for: None,
             disk_dirty: false,

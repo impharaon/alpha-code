@@ -20,7 +20,6 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
-use codepuppy_platform::network::cloud::attachment::attachment_path;
 use codepuppy_session::composer::ENGINE_AGENT;
 use codepuppy_session::prompt::{agent_of_tier, agent_to_select};
 use codepuppy_session::{
@@ -361,10 +360,9 @@ impl EngineConnectionHandle {
         for (index, part) in submission.parts.iter().enumerate() {
             match part {
                 PromptPartSnapshotV1::Text { text } => texts.push(text),
-                PromptPartSnapshotV1::File { mime, url, filename } => {
-                    // A file the user attached by its path has no kind yet. One the message mentions is the
-                    // engine's to read.
-                    if let Some(path) = attachment_path(url).filter(|_| mime.is_empty()) {
+                PromptPartSnapshotV1::File { url, filename, .. } => {
+                    // One the message mentions is the engine's to read.
+                    if let Some(path) = attached::attached_at(part) {
                         let folder = Path::new(submission.directory.as_str());
                         let record = attached::record_of(&path, folder, &submission.message_id, index);
                         if let Some(record) = record.map_err(|_| DefiniteSendError::InvalidRequest)? {

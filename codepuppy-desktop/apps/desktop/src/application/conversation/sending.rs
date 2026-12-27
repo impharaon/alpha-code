@@ -210,8 +210,7 @@ impl HostCore {
             }
             None | Some(Err(_)) => false,
         };
-        let choice = (model, variant, decided);
-        if choice.2
+        if decided
             && self.server.live().is_some_and(|e| !e.fence_taken_back)
             && codepuppy_session::slash_call(&words).is_none()
         {
@@ -219,14 +218,9 @@ impl HostCore {
         }
         self.conversation.unsent_read(&key);
         let outdated = self.outdated_lines(&key);
-        let id = self.conversation.session.prepare_outgoing_submission(
-            &key,
-            choice,
-            dir,
-            how,
-            &*self.kernel.ids,
-            &outdated,
-        )?;
+        let (session, ids) = (&mut self.conversation.session, &*self.kernel.ids);
+        let id = session.prepare_outgoing_submission(&key, (model, variant, decided), dir, how, ids, &outdated)?;
+        self.note_files(&id);
         self.conversation.host_sends.insert(id, HostSend::new(self.account.epoch(), asked));
         Ok(())
     }
@@ -651,7 +645,7 @@ impl HostCore {
         let (prompts, check) = (self.server.prompts().cloned(), self.file_check());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
-            match (check.holds_back(sent.submission()), &prompts) {
+            match (check.holds_back(&rec), &prompts) {
                 (Some(why), _) => PromptReceipt::held_back(why),
                 (None, Some(p)) => codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call),
                 (None, None) => PromptReceipt::unanswered(),

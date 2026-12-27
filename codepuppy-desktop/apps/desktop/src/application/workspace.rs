@@ -553,25 +553,15 @@ impl Own<'_, WorkspaceScope> {
         workspace: WorkspaceId,
         save: FileSave,
         outcome: SaveOutcome,
-        disk_revision: Option<Sha256Digest>,
         effects: &mut Effects,
     ) -> Option<HostError> {
-        let in_view = self.shows(window, Surface::Workspace);
         let key = save.file().clone();
-        if !self.is_open(window) {
-            self.service.settle_closed(window, save, outcome);
-            effects.look_again(WorkspaceEffect::FilesChanged { workspace, changed: ChangedFiles::One(key.path) });
-            return None;
-        }
-        let error = self.typing(window, |work, typed| {
-            let error = work.settle_save_at(save, outcome, disk_revision);
-            if error.is_none() && !work.is_changed(&key) {
-                work.end_edit(&key, typed);
-            }
-            error
-        });
-        if let Some(error) = error.flatten() {
-            let is_said = in_view && self.file_in(window).as_ref() == Some(&key);
+        let error = match self.both(window) {
+            Some((scope, part)) => scope.service.save_ended(window, save, outcome, &mut part.typed),
+            None => self.service.save_ended(window, save, outcome, &mut String::new()),
+        };
+        if let Some(error) = error {
+            let is_said = self.shows(window, Surface::Workspace) && self.file_in(window).as_ref() == Some(&key);
             return (!is_said).then(|| DomainError::from(error).into());
         }
         effects.look_again(WorkspaceEffect::FilesChanged { workspace, changed: ChangedFiles::One(key.path) });
@@ -1865,31 +1855,21 @@ impl HostCore {
         let (of, sent) = (chat.workspace.clone(), save.clone());
         let write = move || -> Settle<WorkspaceScope> {
             let outcome = disk.save(&save, &closes(&protected));
-            let disk_revision = matches!(outcome, SaveOutcome::Saved { .. })
-                .then(|| {
-                    codepuppy_platform::workspace_file_revision(
-                        Path::new(chat.directory.as_str()),
-                        Path::new(&save.file().path),
-                    )
-                })
-                .flatten();
             let found = look.run(&chat.directory);
             Box::new(move |own, _, effects| {
                 let shown = own.show_found(&chat.workspace, found);
-                own.save_settled(window, chat.workspace, save, outcome, disk_revision, effects).or(shown)
+                own.save_settled(window, chat.workspace, save, outcome, effects).or(shown)
             })
         };
         // The worker ended with it: it may have written the file before.
         let write = Job::on(LaneName::Folder, write).asked_in(window).if_lost(move |own, _, effects| {
-            own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, None, effects);
+            own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, effects);
         });
         let unsent = key.clone();
-        let write = write.if_not_begun(move |own, _, _| {
-            own.service.with_work(window, |work| work.save_not_sent(&unsent));
-        });
+        let write = write.if_not_begun(move |own, _, _| own.service.save_not_sent(window, &unsent));
         let submitted = self.submit(write);
         if submitted.is_err() {
-            self.workspace.service.with_work(window, |work| work.save_not_sent(&key));
+            self.workspace.service.save_not_sent(window, &key);
         }
         Ok(submitted?)
     }

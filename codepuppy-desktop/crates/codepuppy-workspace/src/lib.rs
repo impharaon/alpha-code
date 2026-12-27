@@ -383,13 +383,34 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         left.filter(|key| key.directory == *directory).map(|key| key.path.clone()).collect()
     }
 
-    /// `save` of a window that closed meanwhile ended with `outcome`.
-    pub fn settle_closed(&self, window: WindowId, save: FileSave, outcome: SaveOutcome) {
+    /// `save` of `window` ended with `outcome`, and the edit with it unless more was typed meanwhile or the file does
+    /// not hold it: why not, for a window that is still there. `typed` is what its line says.
+    pub fn save_ended(
+        &self,
+        window: WindowId,
+        save: FileSave,
+        outcome: SaveOutcome,
+        typed: &mut String,
+    ) -> Option<FileError> {
+        self.no_save_runs(window, |work| work.end_save(save, outcome, typed)).flatten()
+    }
+
+    /// The save of `key` that was begun in `window` never left it: everything is as before it.
+    pub fn save_not_sent(&self, window: WindowId, key: &DraftKey) {
+        self.no_save_runs(window, |work| work.save_not_sent(key));
+    }
+
+    /// `end` is what became of the save of `window`. Of one that closed meanwhile only text that is in no file stays,
+    /// and nobody is there to be told.
+    fn no_save_runs<R>(&self, window: WindowId, end: impl FnOnce(&mut WindowWork) -> R) -> Option<R> {
         let all = &mut self.work().windows;
-        if let Some(work) = all.get_mut(&window).filter(|work| work.closed) {
-            work.settle_save(save, outcome);
-            keep_unsaved(all, window);
+        let work = all.get_mut(&window)?;
+        let told = end(work);
+        if !work.closed {
+            return Some(told);
         }
+        keep_unsaved(all, window);
+        None
     }
 
     /// What was typed in files and is not in them, in whatever window, for the next run.
@@ -507,7 +528,7 @@ mod work {
     use std::collections::{BTreeMap, BTreeSet};
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-    use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
+    use codepuppy_contracts::primitives::{LeaseId, RevisionToken, Sha256Digest};
 
     use crate::commit::ObjectIdentity;
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
@@ -565,8 +586,8 @@ mod work {
         pub state: SaveState,
         /// Whole-file content digest of the bytes written when `state == SaveState::Saved`.
         pub revision: Option<Sha256Digest>,
-        /// Whole-file disk stamp observed when `state == SaveState::Saved`, for truncated previews.
-        pub disk_revision: Option<Sha256Digest>,
+        /// The stamp the file had while it held what was saved, for previews that read a part of it.
+        pub disk_revision: Option<RevisionToken>,
     }
 
     /// Unsaved file paths under `folder` that are absent from the listed filesystem entries, together with
@@ -748,7 +769,9 @@ mod work {
             if self.save.state == SaveState::Saved && self.save.file.as_ref() == Some(key) {
                 let matches = match shown_revision {
                     Some(FileRevision::Content(digest)) => self.save.revision == Some(digest),
-                    Some(FileRevision::Disk(stamp)) => self.save.disk_revision == Some(stamp),
+                    Some(FileRevision::Disk(stamp)) => {
+                        self.save.disk_revision == Some(RevisionToken::from_digest(stamp))
+                    }
                     None => false,
                 };
                 if matches {
@@ -806,25 +829,30 @@ mod work {
             self.save = SaveRecord { file: Some(key.clone()), state, ..SaveRecord::default() };
         }
 
-        /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
-        pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
-            self.settle_save_at(save, outcome, None)
-        }
-
-        /// Like [`Self::settle_save`], also recording the whole-file `disk_revision` observed after a
-        /// successful save so truncated (>4 MiB) previews still recognize the saved revision.
-        pub fn settle_save_at(
+        /// [`Self::settle_save`], and the edit ends with it unless more was typed meanwhile. The line says `typed`.
+        pub(crate) fn end_save(
             &mut self,
             save: FileSave,
             outcome: SaveOutcome,
-            disk_revision: Option<Sha256Digest>,
+            typed: &mut String,
         ) -> Option<FileError> {
-            let (saved_identity, problem) = match outcome {
-                SaveOutcome::Saved { identity, .. } => (identity, None),
-                SaveOutcome::Conflict { now, identity, .. } => (None, Some(SaveProblem::Conflict { now, identity })),
-                SaveOutcome::Refused(error) => (None, Some(SaveProblem::Refused(error))),
+            let key = save.file.clone();
+            let error = self.settle_save(save, outcome);
+            if error.is_none() && !self.is_changed(&key) {
+                self.end_edit(&key, typed);
+            }
+            error
+        }
+
+        /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
+        pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
+            let not_saved = |problem| (None, None, Some(problem));
+            let (saved_identity, disk_revision, problem) = match outcome {
+                SaveOutcome::Saved { identity, stamp, .. } => (identity, stamp, None),
+                SaveOutcome::Conflict { now, identity, .. } => not_saved(SaveProblem::Conflict { now, identity }),
+                SaveOutcome::Refused(error) => not_saved(SaveProblem::Refused(error)),
                 SaveOutcome::Unconfirmed => {
-                    (None, Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })))
+                    not_saved(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() }))
                 }
             };
             let error = problem.as_ref().map(SaveProblem::error);
@@ -834,7 +862,6 @@ mod work {
                 Some(_) => SaveState::Failed,
             };
             let revision = error.is_none().then(|| Sha256Digest::hash_bytes(&save.bytes));
-            let disk_revision = if error.is_none() { disk_revision } else { None };
             self.save = SaveRecord { file: Some(save.file.clone()), state, revision, disk_revision };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
                 draft.in_flight = None;
@@ -1370,7 +1397,9 @@ mod work {
             let next = work.start_save(&key, false).unwrap();
             let disk_stamp = Sha256Digest::hash_bytes(b"disk-v1");
             let other_stamp = Sha256Digest::hash_bytes(b"disk-v2");
-            assert_eq!(work.settle_save_at(next, SaveOutcome::saved(), Some(disk_stamp)), None);
+            let stamp = Some(RevisionToken::from_digest(disk_stamp));
+            let outcome = SaveOutcome::Saved { identity: None, unproven: Vec::new(), stamp };
+            assert_eq!(work.settle_save(next, outcome), None);
             let saved_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"three\n"));
             let other_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"outside\n"));
             assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
@@ -1663,21 +1692,60 @@ mod tests {
         assert!(!takes_up(5, "a.txt") && service.left_in(&directory).is_empty());
     }
 
+    /// A window that types "b" in a file and saves it, with another file open that nothing was typed in.
+    fn saving(service: &WorkspaceService<Adapter>, window: WindowId) -> (DraftKey, FileSave, String) {
+        let key = |path: &str| DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: path.to_owned() };
+        let (file, mut typed) = (key("a.txt"), String::from("/repo"));
+        let save = service.with_work(window, |work| {
+            work.begin_edit(&key("b.txt"), FileDraft::open(b"a".to_vec()).unwrap(), &mut typed);
+            work.begin_edit(&file, FileDraft::open(b"a".to_vec()).unwrap(), &mut typed);
+            work.type_line("b");
+            work.start_save(&file, false).unwrap()
+        });
+        (file, save, String::from("b"))
+    }
+
     #[test]
-    fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
-        let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
-        for (outcome, is_kept) in [(SaveOutcome::saved(), false), (SaveOutcome::Refused(FileError::Full), true)] {
+    fn an_edit_ends_with_its_save_unless_more_was_typed_or_it_is_not_in_the_file() {
+        let full = SaveOutcome::Refused(FileError::Full);
+        for (outcome, more, error, is_over) in [
+            (SaveOutcome::saved(), None, None, true),
+            (SaveOutcome::saved(), Some("bc"), None, false),
+            (full, None, Some(FileError::Full), false),
+        ] {
             let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
             let window = WindowId::new(1);
-            let mut draft = FileDraft::open(b"a".to_vec()).unwrap();
-            draft.type_line("b");
-            let save = service.with_work(window, |work| {
-                work.drafts.insert(key.clone(), draft);
-                work.start_save(&key, false).unwrap()
-            });
+            let (key, save, mut typed) = saving(&service, window);
+            if let Some(more) = more {
+                typed = more.to_owned();
+                service.with_work(window, |work| work.type_line(more));
+            }
+            let said = typed.clone();
+            assert_eq!(service.save_ended(window, save, outcome, &mut typed), error);
+            assert_eq!(service.with_work(window, |work| work.drafts.contains_key(&key)), !is_over);
+            assert_eq!(typed, if is_over { "/repo" } else { said.as_str() }, "the page has its line back");
+        }
+    }
+
+    #[test]
+    fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
+        for (outcome, is_kept) in [
+            (Some(SaveOutcome::saved()), false),
+            (Some(SaveOutcome::Refused(FileError::Full)), true),
+            // It never left the window.
+            (None, true),
+        ] {
+            let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+            let window = WindowId::new(1);
+            let (key, save, mut typed) = saving(&service, window);
             service.handle(Command::CloseWindow { window }).unwrap();
             assert!(!service.take_up(WindowId::new(2), &key), "nobody knows yet what is in the file");
-            service.settle_closed(window, save, outcome);
+            match outcome {
+                Some(outcome) => assert_eq!(service.save_ended(window, save, outcome, &mut typed), None),
+                None => service.save_not_sent(window, &key),
+            }
+            let left = is_kept.then(|| key.path.clone());
+            assert_eq!(service.left_in(&key.directory), left.into_iter().collect(), "nothing was typed in the other");
             assert_eq!(service.take_up(WindowId::new(2), &key), is_kept);
             assert_eq!(unsaved(&service, 2, &key).is_some(), is_kept);
         }

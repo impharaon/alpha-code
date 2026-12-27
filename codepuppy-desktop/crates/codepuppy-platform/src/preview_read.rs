@@ -8,7 +8,6 @@
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_preview::{
     CancellationToken, MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant, ReadLimit, ReadPart,
 };
@@ -17,14 +16,6 @@ use crate::filesystem::DEFAULT_PREVIEW_CHUNK_BYTES;
 use crate::fs_identity::{
     ContainmentError, canonical_path, open_contained_file, resolve_contained_file, stat_revision,
 };
-
-/// The revision of a whole contained workspace file without reading its bytes ([`stat_revision`]), which a preview of
-/// a part of it carries as well.
-pub fn workspace_file_revision(root: &Path, relative: &Path) -> Option<Sha256Digest> {
-    let contained = resolve_contained_file(root, relative).ok()?;
-    let metadata = std::fs::symlink_metadata(&contained.file).ok()?;
-    stat_revision(&contained.file, &metadata).ok()
-}
 
 /// Reads granted workspace files in chunks, supporting early cancellation and bounded text excerpts.
 #[derive(Clone, Copy, Debug)]

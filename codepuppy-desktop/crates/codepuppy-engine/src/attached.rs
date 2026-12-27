@@ -147,36 +147,38 @@ fn copy_in(submission: &PromptSubmissionSnapshot, path: &Path) -> Option<String>
     Some(copy_of(path, reader, &submission.message_id))
 }
 
-/// Makes the copies of `submission` that are not there yet, each of the file as `at_press` knows it. Returns the
-/// attachment that is another one by now, of which there is no copy then. One that cannot be made is told as it goes out.
-pub fn copy_as_pressed<'a>(
-    submission: &'a PromptSubmissionSnapshot,
+/// Makes the copies of `submission` that are not there yet, each of the file as `at_press` knows it. Returns the name of
+/// the one that is another by now, of which there is no copy then. One that cannot be made is told as it goes out.
+pub fn copy_as_pressed(
+    submission: &PromptSubmissionSnapshot,
     at_press: &BTreeMap<String, Sha256Digest>,
-) -> Option<&'a PromptPartSnapshotV1> {
+) -> Option<String> {
     let folder = Path::new(submission.directory.as_str());
-    submission.parts.iter().find(|part| {
-        let PromptPartSnapshotV1::File { url, .. } = part else { return false };
-        let Some((path, was)) = attached_at(part).zip(at_press.get(url)) else { return false };
-        if is_copied(submission, part) || record_of(&path, folder, &submission.message_id).is_err() {
-            return false;
+    submission.parts.iter().find_map(|part| {
+        let PromptPartSnapshotV1::File { url, filename, .. } = part else { return None };
+        let (path, was) = attached_at(part).zip(at_press.get(url))?;
+        if is_copied(submission, part) || record_of(&path, folder, &submission.message_id).is_err() || is_at(&path, was)
+        {
+            return None;
         }
-        let is_another = !is_at(&path, was);
-        if let Some(copy) = copy_in(submission, &path).filter(|_| is_another) {
+        if let Some(copy) = copy_in(submission, &path) {
             fs::remove_file(folder.join(OWN_DIRECTORY).join(copy)).ok();
         }
-        is_another
+        filename.clone().or_else(|| Some(path.file_name()?.to_string_lossy().into_owned()))
     })
 }
 
 /// What the files are that `submission` has attached, each by its address, as the system says it without a look at what
-/// is in them. A larger one than a message takes whole is not told: what the system says of it changes by itself.
-pub fn versions_of(submission: &PromptSubmissionSnapshot) -> BTreeMap<String, Sha256Digest> {
+/// is in them. A larger one than a message takes whole is not told: what the system says of it changes by itself. `None`
+/// where there is none to tell.
+pub fn versions_of(submission: &PromptSubmissionSnapshot) -> Option<BTreeMap<String, Sha256Digest>> {
     let files = submission.parts.iter().filter_map(|part| match part {
         PromptPartSnapshotV1::File { url, .. } => Some((url, attached_at(part)?)),
         _ => None,
     });
     let files = files.filter(|(_, path)| is_read_whole(path));
-    files.filter_map(|(url, path)| Some((url.clone(), version_at(&path)?))).collect()
+    let files: BTreeMap<_, _> = files.filter_map(|(url, path)| Some((url.clone(), version_at(&path)?))).collect();
+    (!files.is_empty()).then_some(files)
 }
 
 /// The files `at_press` has, each by what is in it as it was then. One that changed since stays as it was told.
@@ -441,7 +443,7 @@ mod tests {
         for is_read in [false, true] {
             let (message, was) = (sent(&format!("msg_{is_read}")), ["a.pdf", "b.pdf"]);
             files.iter().zip(was).for_each(|(file, was)| fs::write(file, was).unwrap());
-            let mut at_press = versions_of(&message);
+            let mut at_press = versions_of(&message).unwrap();
             assert_eq!(at_press.len(), 2);
             if is_read {
                 at_press = read_as_pressed(&at_press);
@@ -449,11 +451,11 @@ mod tests {
                 fs::write(&files[0], "a.pdf").unwrap();
             }
             fs::write(&files[1], "other").unwrap();
-            assert_eq!(copy_as_pressed(&message, &at_press), Some(&message.parts[1]), "{is_read}");
+            assert_eq!(copy_as_pressed(&message, &at_press), Some(String::from("b.pdf")), "{is_read}");
             assert_eq!(copied(&message), [true, false], "{is_read}");
 
             fs::write(&files[1], "b.pdf").unwrap();
-            assert_eq!(copy_as_pressed(&message, &versions_of(&message)), None);
+            assert_eq!(copy_as_pressed(&message, &versions_of(&message).unwrap()), None);
             files.iter().for_each(|file| fs::write(file, "changed since").unwrap());
             assert_eq!(copy_as_pressed(&message, &at_press), None, "{is_read}");
             let mut left = message.clone();
@@ -464,7 +466,7 @@ mod tests {
             assert_eq!(fs::read_to_string(copy).unwrap(), "b.pdf", "{is_read}");
         }
         // What is read once the file is another one says nothing of the one that was sent.
-        let at_press = versions_of(&sent("msg_late"));
+        let at_press = versions_of(&sent("msg_late")).unwrap();
         fs::write(&files[0], "another one").unwrap();
         let read = read_as_pressed(&at_press);
         let is_told = |file: &PathBuf| {

@@ -24,11 +24,8 @@ impl HostCore {
     /// The files of `id`, which was just sent, are what they are now: what is in them is read off the frame, and one that
     /// changes before or since does not go along.
     pub(super) fn note_files(&mut self, id: &MessageId) {
-        let Some(sent) = self.conversation.snapshot().outgoing.get(id) else { return };
-        let (id, at_press) = (id.clone(), versions_of(&sent.submission));
-        if at_press.is_empty() {
-            return;
-        }
+        let (id, sent) = (id.clone(), self.conversation.snapshot().outgoing.get(id));
+        let Some(at_press) = sent.and_then(|sent| versions_of(&sent.submission)) else { return };
         self.conversation.session.note_files_at_press(&id, &BTreeMap::new(), at_press.clone());
         let read = Job::on(LaneName::Folder, move || -> Settle<ConversationScope> {
             let files = read_as_pressed(&at_press);
@@ -68,17 +65,7 @@ impl FileCheck {
     /// Why `rec` does not go out: the first of its files that does not go along, or is another one than at the press. The
     /// copy of one goes along whatever became of the file, and is made of the one that was sent.
     pub(super) fn holds_back(&self, rec: &OutgoingRecord) -> Option<HeldBack> {
-        let refused = self.refuses(rec);
-        refused.or_else(|| {
-            let changed = copy_as_pressed(&rec.submission, &rec.files_at_press)?;
-            let PromptPartSnapshotV1::File { url, filename, .. } = changed else { return None };
-            let name = filename.clone().or_else(|| Some(name_of(&attachment_path(url)?)))?;
-            Some(HeldBack::File(RefusedFile { name, why: FileRefusal::Unread }))
-        })
-    }
-
-    fn refuses(&self, rec: &OutgoingRecord) -> Option<HeldBack> {
-        rec.submission.parts.iter().find_map(|part| {
+        let refused = rec.submission.parts.iter().find_map(|part| {
             let PromptPartSnapshotV1::File { mime, url, filename } = part else { return None };
             // A picture that was pasted is in no file.
             let path = attachment_path(url).filter(|_| !is_copied(&rec.submission, part))?;
@@ -86,8 +73,10 @@ impl FileCheck {
             let is_another = || rec.files_at_press.get(url).is_some_and(|was| !is_at(&path, was));
             let refused = self.look_at(&path, !is_clip(&name, mime)).err();
             let why = refused.or_else(|| is_another().then_some(FileRefusal::Unread))?;
-            Some(HeldBack::File(RefusedFile { name, why }))
-        })
+            Some(RefusedFile { name, why })
+        });
+        let changed = |name| RefusedFile { name, why: FileRefusal::Unread };
+        refused.or_else(|| copy_as_pressed(&rec.submission, &rec.files_at_press).map(changed)).map(HeldBack::File)
     }
 }
 

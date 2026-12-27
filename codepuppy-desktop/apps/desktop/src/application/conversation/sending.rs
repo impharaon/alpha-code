@@ -407,11 +407,8 @@ impl HostCore {
             if !self.conversation.snapshot().outgoing.contains_key(&id) {
                 self.cancel_starting(&id);
             } else {
-                if let Some((l, poll)) = lazy
-                    .as_ref()
-                    .zip(self.conversation.host_sends.get(&id).and_then(|h| h.starting.as_ref()))
-                    .map(|(l, s)| (l, l.poll(s)))
-                {
+                let starting = self.conversation.host_sends.get(&id).and_then(|sent| sent.starting.as_ref());
+                if let Some((l, poll)) = lazy.as_ref().zip(starting).map(|(l, s)| (l, l.poll(s))) {
                     self.settle_engine_poll(&id, poll, l);
                 }
                 if self.conversation.host_sends.get(&id).is_some_and(HostSend::waits_for_engine)

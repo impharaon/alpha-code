@@ -1003,6 +1003,9 @@ impl CloudJobService {
     ) -> Result<Vec<MadeFile>, DomainError> {
         let body = self.ask_free(CloudRoute::JobFiles, About { job: Some(job), ..About::default() }, planner, ctx)?;
         let listed: Value = read(&body)?;
+        if listed.get("job_id").is_some_and(|about| about.as_str() != Some(job.as_str())) {
+            return Err(DomainError::ContractIncompatible);
+        }
         let files = listed.get("artifacts").and_then(Value::as_array).ok_or(DomainError::ContractIncompatible)?;
         let file = |file: &Value| MadeFile {
             name: file.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),

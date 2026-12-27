@@ -671,6 +671,12 @@ fn is_readable(tool: FirstPartyCloudTool, body: &[u8]) -> bool {
         || serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(body)).is_ok()
 }
 
+/// Whether the cloud says in `body` how another job stands than the one `call` asks about: that is no answer to it, and
+/// neither job is changed by it.
+fn is_about_another(call: &CloudToolCall, body: &[u8]) -> bool {
+    call.job.as_ref().is_some_and(|asked| JobStatus::decode(body).is_ok_and(|status| status.job != *asked))
+}
+
 /// What every handle of one ledger shares.
 struct Shared {
     ledger: Mutex<Ledger>,
@@ -1448,7 +1454,13 @@ impl CloudJobService {
                 let final_out = settled
                     .as_ref()
                     .map(|outcome| heard(outcome.clone(), request.request_id(), request.epoch(), ctx))
-                    .map_err(Clone::clone);
+                    .map_err(Clone::clone)
+                    .and_then(|outcome| match &outcome {
+                        DispatchOutcome::Answered { body, .. } if is_about_another(call, body) => {
+                            Err(DomainError::ContractIncompatible)
+                        }
+                        _ => Ok(outcome),
+                    });
                 let dclaim = if keep_delivery_claim && matches!(final_out, Ok(DispatchOutcome::Answered { .. })) {
                     Some(claim.into_delivery_claim())
                 } else {
@@ -2415,27 +2427,28 @@ impl CloudJobService {
             self.want_stop(job, &account, ctx.storage)?;
         }
         let about = |tool| CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(tool, Vec::new()) };
-        let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx)?;
+        let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx);
         let settled = match &stopped {
-            DispatchOutcome::Answered { body, .. } => self.record_status(body, ctx).is_ok(),
-            DispatchOutcome::Unconfirmed { .. } | DispatchOutcome::Refused { failure: CloudFailure::Conflict, .. } => {
-                false
-            }
-            DispatchOutcome::Refused { failure, .. } => {
+            Ok(DispatchOutcome::Answered { body, .. }) => self.record_status(body, ctx).is_ok(),
+            Ok(
+                DispatchOutcome::Unconfirmed { .. } | DispatchOutcome::Refused { failure: CloudFailure::Conflict, .. },
+            )
+            | Err(DomainError::ContractIncompatible) => false,
+            Ok(DispatchOutcome::Refused { failure, .. }) => {
                 self.stop_refused(job, failure, ctx);
                 true
             }
             _ => true,
         };
         if settled {
-            return Ok(stopped);
+            return stopped;
         }
         match self.dispatch(&about(FirstPartyCloudTool::Status), planner, ctx) {
             Ok(DispatchOutcome::Answered { request_id, body }) => {
                 self.record_status(&body, ctx).ok();
                 Ok(DispatchOutcome::Answered { request_id, body })
             }
-            _ => Ok(stopped),
+            _ => stopped,
         }
     }
 

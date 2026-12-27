@@ -1119,6 +1119,34 @@ fn a_due_run_is_fetched_in_order_and_nothing_goes_on_without_its_folder_or_its_a
     }
 }
 
+/// What the cloud says about another task is no answer about this one: nothing of it comes into this one's folder, and
+/// this one stays due.
+#[test]
+fn what_is_said_of_another_task_is_neither_saved_nor_the_end_of_this_one() {
+    let about = |id: &str, body: Vec<u8>| {
+        let mut said: Value = serde_json::from_slice(&body).unwrap();
+        said["job_id"] = json!(id);
+        serde_json::to_vec(&said).unwrap()
+    };
+    let said = || status("completed", &json!({ "finalAnswer": "done" }));
+    let listed = br#"{"artifacts":[{"name":"notes.md","id":"art_1"}]}"#.to_vec();
+    for (status_of, files_of, kept) in
+        [("job_2", "job_2", Vec::new()), ("job_1", "job_2", vec![String::from("status \"completed\"")])]
+    {
+        let h = Harness::new(1);
+        let service = ended(&h, "completed", &Value::Null);
+        let due = service.due(&account(1), h.clock.monotonic()).pop().unwrap();
+        h.transport.answer(Ok(CloudAnswer::Body(about(status_of, said()))));
+        h.transport.answer(Ok(CloudAnswer::Body(about(files_of, listed.clone()))));
+        let folder = FakeFolder::default();
+        let steps = std::rc::Rc::clone(&folder.told);
+        let came = asks(|planner| service.deliver_due(&due, epoch(1), || Ok(folder), planner, &h.ctx()));
+        assert_eq!((came, steps.borrow().clone()), (Attempt::Failed, kept), "{status_of} {files_of}");
+        assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Failed));
+        assert!(service.hurry(&job("job_1")), "it is still there to be fetched");
+    }
+}
+
 #[test]
 fn files_that_may_still_come_are_told_apart_from_those_that_will_not() {
     let blocked = Attempt::LocalFailed(LocalIoFailure::Write(DiskFailure::NoSpace));

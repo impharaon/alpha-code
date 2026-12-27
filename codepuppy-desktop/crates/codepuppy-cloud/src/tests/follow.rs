@@ -11,7 +11,7 @@ use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
-use crate::{AccountEpochPort, Errand, Heard, TaskFollower};
+use crate::{AccountEpochPort, DomainError, Errand, Heard, Hearer, PendingRun, TaskFollower};
 
 fn asks<T>(ask: impl FnOnce(&CloudRequestPlanner<'_>) -> T) -> T {
     let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
@@ -175,4 +175,33 @@ fn a_run_given_up_ends_its_jobs_once_and_other_accounts_keep_theirs() {
     assert_eq!(service.given_up(&account(1), std::slice::from_ref(&second)), std::slice::from_ref(&second));
     let waiting = |who: Option<u64>| service.waiting_for_others(who.map(account).as_ref());
     assert_eq!((waiting(Some(1)), waiting(Some(2)), waiting(None)), (0, 2, 2));
+}
+
+/// Asked about one task the cloud answers about another: neither of the two is changed by that, whoever asked.
+#[test]
+fn an_answer_about_another_task_is_none() {
+    let about = |tool, id: &CloudJobId| CloudToolCall { job: Some(id.clone()), ..CloudToolCall::new(tool, Vec::new()) };
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let (asked, other) = (started(&h, &service, "job_a", true), started(&h, &service, "job_b", true));
+    let runs = service.runs();
+
+    h.transport.answer(status("job_b", "completed"));
+    let status_of = about(FirstPartyCloudTool::Status, &asked);
+    let told = asks(|planner| service.call(&status_of, Hearer::Engine, planner, &h.ctx())).map(|answer| answer.outcome);
+    assert_eq!((told, service.runs()), (Err(DomainError::ContractIncompatible), runs.clone()));
+
+    h.transport.answer(status("job_a", "completed"));
+    h.transport.answer(status("job_b", "running"));
+    let heard = asks(|planner| service.look(&runs[1..], planner, &h.ctx()));
+    assert_eq!((heard.ended, service.runs()), (Vec::new(), runs.clone()));
+    let said = asks(|planner| service.query(&other, planner, &h.ctx())).unwrap();
+    assert_eq!((said.job, said.phase), (other, JobPhase::Running));
+
+    // Nobody knows by that whether the task ends: its own status says it.
+    h.transport.answer(status("job_b", "cancelled"));
+    h.transport.answer(status("job_a", "cancelled"));
+    let stop = about(FirstPartyCloudTool::Cancel, &asked);
+    asks(|planner| service.call(&stop, Hearer::Engine, planner, &h.ctx())).unwrap();
+    assert_eq!(service.runs().iter().filter_map(PendingRun::job).collect::<Vec<_>>(), [&job("job_b")]);
 }

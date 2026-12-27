@@ -6,6 +6,8 @@
 //! them, the set of [`ClearPart`]s not yet confirmed gone across retry passes, and any unshown
 //! [`ClearFailure`] waiting for a settings window.
 
+mod pass;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -16,6 +18,8 @@ use codepuppy_workspace::{
     ClearAbortReason, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator,
     WipeAuthorization,
 };
+
+pub use pass::{ClearPass, PassEnd, PassFact, PassStep};
 
 /// How long a pressed clear waits for writers to stop before giving up with nothing removed, and
 /// again for writers started during a wipe pass.

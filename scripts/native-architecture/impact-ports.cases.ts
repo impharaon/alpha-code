@@ -1,10 +1,13 @@
 // Fast gate cases for `impact.ts --port` (T01/T04, U-38 track 3):
-//   1. Three real-codebase samples: `CredentialSealer`, `Ports::persist_policy`, `Ports::record_decision_state`.
-//   2. Distinguishing real use, journal-only, no use, and test-only wiring, with no double counting across layers.
-//   3. Tri-state separation (`known`, `unknown`, `proven-wrong`) where boxed closures and macros stay `unknown`
-//      with file:line (never "no consumer", never "allowed") and observed calls never grant permission.
-//   4. Five counterexamples: test-only consumer, port nobody calls, second final writer, wrong registration, unknown path.
-//   5. `--compact` output stays valid JSON within 40 lines per port.
+//   1. Three real-codebase samples (`CredentialSealer`, `Ports::persist_policy`, `Ports::record_decision_state`),
+//      with every expected location and mutation found through the Rust syntax tree rather than line text.
+//   2. Distinguishing real use, journal-only, no use, built-not-handed-on, and test-only wiring, with no double counting.
+//   3. Tri-state separation (`known`, `unknown`, `proven-wrong`) where closures, macros, method values, and unlisted writes
+//      stay `unknown` with file:line (never "no consumer", never "allowed") and observed calls never grant permission.
+//   4. Shape counterexamples run on a self-contained workspace mutated via syntax-tree selectors so incidental line breaks,
+//      local renames, or argument reordering in product code cannot break them; plus two explicit proofs on real
+//      `approval_desk.rs` (local rename + line break + arg reorder stays green; removing real writer turns red).
+//   5. `--compact` output stays valid JSON within 40 lines and 6,000 characters per port.
 import { expect, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
@@ -20,9 +23,13 @@ import {
   formatCompactJson,
   type ImpactInputs,
 } from "./impact"
-import { readWorkspaceSources } from "./rules"
+import { findMatchingClose, lexRust, readWorkspaceSources, type RustToken, stripCfgTestTokens } from "./rules"
+import { type Expr, readBody } from "./rust-expr"
+import { findImpls, implHeader, lineOf, parseItems, type RustItem } from "./rust-items"
 
 type Tree = Map<string, string>
+type FnSelector = { file: string; selfType?: string; implTrait?: string; fnName?: string }
+type CallSelector = FnSelector & { callee: string; index?: number }
 
 const repoRoot = join(import.meta.dir, "../..")
 const realWorkspaceRoot = join(repoRoot, architecture.workspace)
@@ -42,32 +49,685 @@ let cachedRealModel: ReturnType<typeof buildWorkspaceModel> | undefined
 const baseRealModel = () => (cachedRealModel ??= buildWorkspaceModel(realTree(), baseInputs, "test-head"))
 const withInputs = (inputs: ImpactInputs) => ({ ...baseRealModel(), inputs })
 
-// An expected place is read from the source by its text, never from the tool: a line that another change moved keeps its
-// case, while a wrong file, a wrong line, a lost text or a second one does not.
-const linesOf = (file: string, text: string) =>
-  (realTree().get(file) ?? "").split("\n").flatMap((line, index) => (line.includes(text) ? [index + 1] : []))
-function placeOf(file: string, text: string): { file: string; line: number } {
-  const lines = linesOf(file, text)
-  if (lines.length !== 1) throw new Error(`impact-ports.cases: ${file} holds this text ${lines.length} times, not once: ${text}`)
-  return { file, line: lines[0]! }
-}
-
 function cloneTree(tree: Tree): Tree {
   return new Map(tree)
-}
-
-function editFile(tree: Tree, file: string, before: string, after: string): Tree {
-  const next = cloneTree(tree)
-  const raw = next.get(file)
-  if (!raw || !raw.includes(before)) throw new Error(`impact-ports.cases: missing target in ${file}: ${before}`)
-  next.set(file, raw.replace(before, after))
-  return next
 }
 
 function appendFile(tree: Tree, file: string, extra: string): Tree {
   const next = cloneTree(tree)
   next.set(file, (next.get(file) ?? "") + "\n" + extra + "\n")
   return next
+}
+
+function parseProdFile(tree: Tree, file: string, keepTests = false) {
+  const raw = tree.get(file)
+  if (raw === undefined) throw new Error(`impact-ports.cases: missing file ${file}`)
+  const lexed = lexRust(raw, file)
+  const tokens = keepTests ? lexed : stripCfgTestTokens(lexed, file)
+  const byOffset = new Map<number, number>()
+  tokens.forEach((tok, idx) => {
+    if (tok.offset !== undefined) byOffset.set(tok.offset, idx)
+  })
+  return { raw, tokens, byOffset }
+}
+
+function traitPlace(tree: Tree, file: string, traitName: string): { file: string; line: number } {
+  const { raw, tokens } = parseProdFile(tree, file)
+  const hits: RustItem[] = []
+  const scan = (from: number, to: number) => {
+    for (const item of parseItems(tokens, file, from, to)) {
+      if (item.kind === "trait" && item.name === traitName) hits.push(item)
+      else if (item.kind === "mod" && item.body) scan(item.body[0] + 1, item.body[1])
+    }
+  }
+  scan(0, tokens.length)
+  if (hits.length !== 1) throw new Error(`impact-ports.cases: expected 1 trait ${traitName} in ${file}, got ${hits.length}`)
+  return { file, line: lineOf(raw, tokens[hits[0]!.head]!.offset!) }
+}
+
+function implPlace(tree: Tree, file: string, traitName: string, selfTypeName: string): { file: string; line: number } {
+  const { raw, tokens } = parseProdFile(tree, file)
+  const hits = findImpls(tokens, file).filter(item => {
+    const h = implHeader(tokens, item)
+    return h.trait?.at(-1) === traitName && h.selfType.at(-1) === selfTypeName
+  })
+  if (hits.length !== 1) throw new Error(`impact-ports.cases: expected 1 impl ${traitName} for ${selfTypeName} in ${file}, got ${hits.length}`)
+  return { file, line: lineOf(raw, tokens[hits[0]!.head]!.offset!) }
+}
+
+function collectFns(tokens: RustToken[], file: string, sel: Omit<FnSelector, "file">): RustItem[] {
+  if (sel.selfType || sel.implTrait) {
+    const out: RustItem[] = []
+    for (const imp of findImpls(tokens, file)) {
+      const h = implHeader(tokens, imp)
+      if (sel.selfType && h.selfType.at(-1) !== sel.selfType) continue
+      if (sel.implTrait && h.trait?.at(-1) !== sel.implTrait) continue
+      for (const item of parseItems(tokens, file, imp.body![0] + 1, imp.body![1])) {
+        if (item.kind === "fn" && (!sel.fnName || item.name === sel.fnName)) out.push(item)
+      }
+    }
+    return out
+  }
+  const out: RustItem[] = []
+  const seen = new Set<number>()
+  const scanRange = (from: number, to: number) => {
+    for (const item of parseItems(tokens, file, from, to)) {
+      if (item.kind === "fn" && (!sel.fnName || item.name === sel.fnName) && !seen.has(item.head)) {
+        seen.add(item.head)
+        out.push(item)
+      } else if (item.kind === "mod" && item.body) scanRange(item.body[0] + 1, item.body[1])
+    }
+  }
+  scanRange(0, tokens.length)
+  for (const imp of findImpls(tokens, file)) {
+    for (const item of parseItems(tokens, file, imp.body![0] + 1, imp.body![1])) {
+      if (item.kind === "fn" && (!sel.fnName || item.name === sel.fnName) && !seen.has(item.head)) {
+        seen.add(item.head)
+        out.push(item)
+      }
+    }
+  }
+  return out
+}
+
+function walkExpr(expr: Expr, visit: (node: Expr) => void): void {
+  visit(expr)
+  switch (expr.kind) {
+    case "block":
+      for (const st of expr.statements) {
+        if (st.kind === "let") {
+          if (st.value) walkExpr(st.value, visit)
+          if (st.otherwise) walkExpr(st.otherwise, visit)
+        } else if (st.kind === "expr") walkExpr(st.value, visit)
+      }
+      if (expr.tail) walkExpr(expr.tail, visit)
+      return
+    case "if":
+      walkExpr(expr.condition, visit)
+      walkExpr(expr.then, visit)
+      if (expr.otherwise) walkExpr(expr.otherwise, visit)
+      return
+    case "match":
+      walkExpr(expr.scrutinee, visit)
+      for (const arm of expr.arms) {
+        if (arm.guard) walkExpr(arm.guard, visit)
+        walkExpr(arm.body, visit)
+      }
+      return
+    case "call":
+      walkExpr(expr.callee, visit)
+      expr.args.forEach(a => walkExpr(a, visit))
+      return
+    case "method":
+      walkExpr(expr.receiver, visit)
+      expr.args.forEach(a => walkExpr(a, visit))
+      return
+    case "struct":
+      expr.fields.forEach(f => walkExpr(f.value, visit))
+      if (expr.base) walkExpr(expr.base, visit)
+      return
+    case "tuple":
+    case "array":
+      expr.items.forEach(i => walkExpr(i, visit))
+      return
+    case "loop":
+      expr.parts.forEach(p => walkExpr(p, visit))
+      walkExpr(expr.body, visit)
+      return
+    case "assign":
+      walkExpr(expr.target, visit)
+      walkExpr(expr.value, visit)
+      return
+    case "return":
+      if (expr.value) walkExpr(expr.value, visit)
+      return
+    case "try":
+    case "lend":
+    case "test":
+      walkExpr(expr.value, visit)
+      return
+    case "field":
+      walkExpr(expr.receiver, visit)
+      return
+    case "closure":
+      walkExpr(expr.body, visit)
+      return
+    case "opaque":
+      expr.parts.forEach(p => walkExpr(p, visit))
+      return
+  }
+}
+
+function exprByteSpan(tokens: RustToken[], byOffset: Map<number, number>, expr: Expr, file: string): [number, number] {
+  const skipAngles = (idx: number) => {
+    if (tokens[idx]?.value !== "<") return idx
+    let depth = 0
+    for (let i = idx; i < tokens.length; i += 1) {
+      if (tokens[i]!.value === "<") depth += 1
+      else if (tokens[i]!.value === ">" && tokens[i - 1]?.value !== "-" && --depth === 0) return i
+    }
+    return idx
+  }
+  const startIdx = (node: Expr): number => {
+    if (node.kind === "method" || node.kind === "field") return startIdx(node.receiver)
+    if (node.kind === "call") return startIdx(node.callee)
+    if (node.kind === "try") return startIdx(node.value)
+    if (node.kind === "assign") return startIdx(node.target)
+    if (node.kind === "opaque" && node.parts.length > 0) {
+      return Math.min(byOffset.get(node.offset)!, ...node.parts.map(startIdx))
+    }
+    const idx = byOffset.get(node.offset)
+    if (idx === undefined) throw new Error(`impact-ports.cases: missing token at offset ${node.offset} in ${file}`)
+    return idx
+  }
+  const endIdx = (node: Expr): number => {
+    if (node.kind === "path") {
+      let i = byOffset.get(node.offset)!
+      if (tokens[i]?.value === "<") {
+        i = skipAngles(i) + 1
+        if (tokens[i]?.value === "::") i += 1
+      }
+      if (tokens[i]?.value === "::") i += 1
+      while (tokens[i + 1]?.value === "::") {
+        i += 2
+        if (tokens[i]?.value === "<") i = skipAngles(i)
+      }
+      return i
+    }
+    if (node.kind === "field") {
+      let i = byOffset.get(node.offset)!
+      while (tokens[i + 1]?.kind === "punct" && /^\d/.test(tokens[i + 1]!.value) && tokens[i + 1]!.offset === tokens[i]!.offset! + 1) i += 1
+      return i
+    }
+    if (node.kind === "method") {
+      let i = byOffset.get(node.offset)!
+      if (tokens[i + 1]?.value === "::" && tokens[i + 2]?.value === "<") i = skipAngles(i + 2)
+      let open = i + 1
+      while (open < tokens.length && tokens[open]!.value !== "(") open += 1
+      return findMatchingClose(tokens, open, "(", ")", file)
+    }
+    if (node.kind === "call") {
+      let open = endIdx(node.callee) + 1
+      while (open < tokens.length && tokens[open]!.value !== "(") open += 1
+      return findMatchingClose(tokens, open, "(", ")", file)
+    }
+    if (node.kind === "struct") {
+      let open = byOffset.get(node.offset)!
+      while (open < tokens.length && tokens[open]!.value !== "{") open += 1
+      return findMatchingClose(tokens, open, "{", "}", file)
+    }
+    if (node.kind === "lend") return endIdx(node.value)
+    return byOffset.get(node.offset)!
+  }
+  const sTok = tokens[startIdx(expr)]!
+  const eTok = tokens[endIdx(expr)]!
+  return [sTok.offset!, eTok.offset! + eTok.text.length]
+}
+
+function findCalls(tree: Tree, sel: CallSelector, keepTests = false) {
+  const { raw, tokens, byOffset } = parseProdFile(tree, sel.file, keepTests)
+  const hits: Array<{ at: { file: string; line: number }; expr: Expr; span: [number, number] }> = []
+  for (const fn of collectFns(tokens, sel.file, sel)) {
+    if (!fn.body) continue
+    const body = readBody(tokens, fn.body[0], fn.body[1])
+    walkExpr(body, node => {
+      const match =
+        (node.kind === "method" && node.name === sel.callee) ||
+        (node.kind === "call" &&
+          node.callee.kind === "path" &&
+          (node.callee.segments.at(-1) === sel.callee || node.callee.segments.join("::") === sel.callee)) ||
+        (node.kind === "struct" && (node.segments.at(-1) === sel.callee || node.segments.join("::") === sel.callee))
+      if (match) {
+        hits.push({
+          at: { file: sel.file, line: lineOf(raw, node.offset) },
+          expr: node,
+          span: exprByteSpan(tokens, byOffset, node, sel.file),
+        })
+      }
+    })
+  }
+  return hits.sort((a, b) => a.expr.offset - b.expr.offset)
+}
+
+function pickCall(tree: Tree, sel: CallSelector, keepTests = false) {
+  const hits = findCalls(tree, sel, keepTests)
+  if (sel.index !== undefined) {
+    const picked = hits[sel.index]
+    if (!picked) throw new Error(`impact-ports.cases: missing call #${sel.index} for ${JSON.stringify(sel)} (found ${hits.length})`)
+    return picked
+  }
+  if (hits.length !== 1) throw new Error(`impact-ports.cases: expected 1 call for ${JSON.stringify(sel)}, got ${hits.length}`)
+  return hits[0]!
+}
+
+const callPlace = (tree: Tree, sel: CallSelector, keepTests = false) => pickCall(tree, sel, keepTests).at
+
+function replaceCall(tree: Tree, sel: CallSelector, replacement: string): Tree {
+  const raw = tree.get(sel.file)!
+  const hit = pickCall(tree, sel)
+  const next = cloneTree(tree)
+  next.set(sel.file, raw.slice(0, hit.span[0]) + replacement + raw.slice(hit.span[1]))
+  return next
+}
+
+/** Renames local bindings inside a function (never touching `.field` or `::segment`) via token offsets. */
+function renameLocalsInFn(tree: Tree, sel: FnSelector, renames: Record<string, string>): Tree {
+  const { raw, tokens } = parseProdFile(tree, sel.file)
+  const fns = collectFns(tokens, sel.file, sel)
+  if (fns.length !== 1) throw new Error(`impact-ports.cases: expected 1 fn for ${JSON.stringify(sel)}, got ${fns.length}`)
+  const fn = fns[0]!
+  const replacements: Array<{ from: number; to: number; text: string }> = []
+  for (let i = fn.head + 2; i < fn.end; i += 1) {
+    const tok = tokens[i]!
+    if (tok.kind !== "ident" || !(tok.value in renames)) continue
+    if (tokens[i - 1]?.value === "." || tokens[i - 1]?.value === "::" || tokens[i + 1]?.value === "::") continue
+    // Skip struct literal field names `Field { name: value }` when preceded by `{` or `,` and followed by `:`.
+    if ((tokens[i - 1]?.value === "{" || tokens[i - 1]?.value === ",") && tokens[i + 1]?.value === ":") {
+      replacements.push({ from: tok.offset!, to: tok.offset! + tok.text.length, text: `${tok.value}: ${renames[tok.value]!}` })
+      continue
+    }
+    replacements.push({ from: tok.offset!, to: tok.offset! + tok.text.length, text: renames[tok.value]! })
+  }
+  let out = raw
+  for (const r of replacements.sort((a, b) => b.from - a.from)) {
+    out = out.slice(0, r.from) + r.text + out.slice(r.to)
+  }
+  const next = cloneTree(tree)
+  next.set(sel.file, out)
+  return next
+}
+
+/** Small self-contained multi-crate workspace mirroring `baseInputs` layers and port registrations for shape counterexamples. */
+function shapeWorkspace(): Tree {
+  return new Map<string, string>([
+    [
+      "Cargo.toml",
+      `[workspace]
+members = [
+  "crates/codepuppy-contracts",
+  "crates/codepuppy-permissions",
+  "crates/codepuppy-storage",
+  "crates/codepuppy-engine",
+  "apps/desktop",
+]
+
+[workspace.dependencies]
+codepuppy-contracts = { path = "crates/codepuppy-contracts" }
+codepuppy-permissions = { path = "crates/codepuppy-permissions" }
+codepuppy-storage = { path = "crates/codepuppy-storage" }
+codepuppy-engine = { path = "crates/codepuppy-engine" }
+`,
+    ],
+    [
+      "crates/codepuppy-contracts/Cargo.toml",
+      `[package]
+name = "codepuppy-contracts"
+version = "0.1.0"
+edition = "2024"
+`,
+    ],
+    [
+      "crates/codepuppy-contracts/src/lib.rs",
+      `pub mod entities {
+    #[derive(Clone)] pub struct ApprovalScope;
+    #[derive(Clone)] pub struct PermissionFingerprint;
+    #[derive(Clone)] pub struct ApprovalRequestId;
+}
+pub mod layout {
+    #[derive(Clone, Copy)]
+    pub enum LayoutKey {
+        PolicyCapabilityRules,
+        EgressSites,
+        FenceDecisions,
+        RuntimeSnapshot,
+        Settings,
+    }
+    pub struct ResolvedDataLayout;
+    impl ResolvedDataLayout {
+        pub fn path(&self, _key: LayoutKey) -> &std::path::Path {
+            std::path::Path::new("")
+        }
+    }
+}
+pub mod primitives {
+    pub enum MutationFailure<E> { Definite(E) }
+    impl<E> MutationFailure<E> {
+        pub fn definite(error: E) -> Self { Self::Definite(error) }
+    }
+}
+pub mod storage {
+    pub enum Confidentiality { OwnerOnly }
+    pub enum StorageFailure { Other }
+    pub trait WriteHardening: Send + Sync {}
+}
+`,
+    ],
+    [
+      "crates/codepuppy-permissions/Cargo.toml",
+      `[package]
+name = "codepuppy-permissions"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+`,
+    ],
+    [
+      "crates/codepuppy-permissions/src/lib.rs",
+      `use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, PermissionFingerprint};
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::StorageFailure;
+
+#[derive(Clone)]
+pub enum DecisionState {
+    Cleared,
+    Settled,
+}
+
+pub trait Ports: Send + Sync {
+    fn persist_policy(&self, scope: &ApprovalScope, fingerprint: &PermissionFingerprint) -> Result<(), StorageFailure>;
+    fn record_decision_state(&self, request: &ApprovalRequestId, state: &DecisionState) -> Result<(), MutationFailure<StorageFailure>>;
+}
+
+pub struct PermissionsService;
+impl PermissionsService {
+    pub fn decide(
+        &self,
+        ports: &dyn Ports,
+        scope: &ApprovalScope,
+        fingerprint: &PermissionFingerprint,
+        request: &ApprovalRequestId,
+        state: &DecisionState,
+    ) -> Result<(), StorageFailure> {
+        let _ = ports.record_decision_state(request, state);
+        match ports.persist_policy(scope, fingerprint) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn advance(&self, ports: &dyn Ports, request: &ApprovalRequestId, state: &DecisionState) {
+        let _ = ports.record_decision_state(request, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct StubPorts;
+    impl Ports for StubPorts {
+        fn persist_policy(&self, _: &ApprovalScope, _: &PermissionFingerprint) -> Result<(), StorageFailure> { Ok(()) }
+        fn record_decision_state(&self, _: &ApprovalRequestId, _: &DecisionState) -> Result<(), MutationFailure<StorageFailure>> { Ok(()) }
+    }
+    #[test]
+    fn exercises_stub() {
+        let svc = PermissionsService;
+        svc.advance(&StubPorts, &ApprovalRequestId, &DecisionState::Cleared);
+    }
+}
+`,
+    ],
+    [
+      "crates/codepuppy-storage/Cargo.toml",
+      `[package]
+name = "codepuppy-storage"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+`,
+    ],
+    [
+      "crates/codepuppy-storage/src/lib.rs",
+      `pub mod domain_stores;
+pub mod io;
+pub mod layout;
+
+pub use domain_stores::{ApprovalDecisionJournalStore, DocumentFile, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores};
+pub use io::write_durable;
+pub use layout::relative_path;
+`,
+    ],
+    [
+      "crates/codepuppy-storage/src/io.rs",
+      `use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure, WriteHardening};
+
+pub fn write_durable(
+    _path: &std::path::Path,
+    _bytes: &[u8],
+    _confidentiality: Confidentiality,
+    _hardening: &dyn WriteHardening,
+) -> Result<(), MutationFailure<StorageFailure>> {
+    Ok(())
+}
+`,
+    ],
+    [
+      "crates/codepuppy-storage/src/layout.rs",
+      `use codepuppy_contracts::layout::LayoutKey;
+
+pub fn relative_path(key: LayoutKey) -> &'static str {
+    match key {
+        LayoutKey::PolicyCapabilityRules => "state/policy/capability-rules.json",
+        LayoutKey::EgressSites => "state/egress/sites.json",
+        LayoutKey::FenceDecisions => "state/fence/decisions.json",
+        LayoutKey::RuntimeSnapshot => "state/extensions/runtime-snapshot.json",
+        LayoutKey::Settings => "settings.json",
+    }
+}
+`,
+    ],
+    [
+      "crates/codepuppy-storage/src/domain_stores.rs",
+      `use std::path::PathBuf;
+use std::sync::Arc;
+use codepuppy_contracts::entities::ApprovalRequestId;
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure, WriteHardening};
+use crate::io::write_durable;
+
+#[derive(Clone, Copy)]
+pub enum PolicyDocument {
+    CapabilityRules,
+    EgressSites,
+}
+
+impl PolicyDocument {
+    pub const fn layout_key(self) -> LayoutKey {
+        match self {
+            PolicyDocument::CapabilityRules => LayoutKey::PolicyCapabilityRules,
+            PolicyDocument::EgressSites => LayoutKey::EgressSites,
+        }
+    }
+}
+
+pub struct DocumentFile {
+    path: PathBuf,
+    hardening: Arc<dyn WriteHardening>,
+}
+
+impl DocumentFile {
+    pub fn new(path: PathBuf, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { path, hardening }
+    }
+
+    pub fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+}
+
+pub struct PolicyJsonStores {
+    capability_rules: DocumentFile,
+    egress_sites: DocumentFile,
+}
+
+impl PolicyJsonStores {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self {
+            capability_rules: DocumentFile::new(layout.path(LayoutKey::PolicyCapabilityRules).to_path_buf(), Arc::clone(&hardening)),
+            egress_sites: DocumentFile::new(layout.path(LayoutKey::EgressSites).to_path_buf(), hardening),
+        }
+    }
+
+    pub fn path(&self, document: PolicyDocument) -> &std::path::Path {
+        &self.file(document).path
+    }
+
+    fn file(&self, document: PolicyDocument) -> &DocumentFile {
+        match document {
+            PolicyDocument::CapabilityRules => &self.capability_rules,
+            PolicyDocument::EgressSites => &self.egress_sites,
+        }
+    }
+
+    pub fn commit(&self, document: PolicyDocument, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file(document).commit(bytes)
+    }
+
+    pub fn save_added_rules(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.commit(PolicyDocument::CapabilityRules, bytes)
+    }
+
+    pub fn save_sites(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.commit(PolicyDocument::EgressSites, bytes)
+    }
+}
+
+pub struct ExtensionRuntimeSnapshotStore {
+    doc: DocumentFile,
+}
+
+impl ExtensionRuntimeSnapshotStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { doc: DocumentFile::new(layout.path(LayoutKey::RuntimeSnapshot).to_path_buf(), hardening) }
+    }
+
+    pub fn save(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.doc.commit(bytes)
+    }
+}
+
+#[derive(Clone)]
+pub struct ApprovalDecisionJournalStore {
+    path: PathBuf,
+    hardening: Arc<dyn WriteHardening>,
+}
+
+impl ApprovalDecisionJournalStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { path: layout.path(LayoutKey::FenceDecisions).to_path_buf(), hardening }
+    }
+
+    pub fn record(&self, _request: &ApprovalRequestId) -> Result<(), MutationFailure<StorageFailure>> {
+        write_durable(&self.path, b"{}", Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+}
+`,
+    ],
+    [
+      "crates/codepuppy-engine/Cargo.toml",
+      `[package]
+name = "codepuppy-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+codepuppy-permissions = { workspace = true }
+`,
+    ],
+    [
+      "crates/codepuppy-engine/src/lib.rs",
+      `pub struct EngineMarker;
+`,
+    ],
+    [
+      "apps/desktop/Cargo.toml",
+      `[package]
+name = "codepuppy-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+codepuppy-permissions = { workspace = true }
+codepuppy-storage = { workspace = true }
+codepuppy-engine = { workspace = true }
+`,
+    ],
+    [
+      "apps/desktop/src/lib.rs",
+      `use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, PermissionFingerprint};
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::{StorageFailure, WriteHardening};
+use codepuppy_permissions::{DecisionState, PermissionsService, Ports};
+use codepuppy_storage::{ApprovalDecisionJournalStore, PolicyDocument, PolicyJsonStores};
+
+pub struct HostWriteHardening;
+impl WriteHardening for HostWriteHardening {}
+
+pub struct DeskPorts<'a> {
+    pub stores: &'a PolicyJsonStores,
+    pub journal: &'a ApprovalDecisionJournalStore,
+    pub save_egress: bool,
+}
+
+impl Ports for DeskPorts<'_> {
+    fn persist_policy(&self, _scope: &ApprovalScope, _fingerprint: &PermissionFingerprint) -> Result<(), StorageFailure> {
+        if self.save_egress {
+            self.stores.save_sites(b"{}").map_err(|_| StorageFailure::Other)
+        } else {
+            self.stores.save_added_rules(b"{}").map_err(|_| StorageFailure::Other)
+        }
+    }
+
+    fn record_decision_state(&self, request: &ApprovalRequestId, _state: &DecisionState) -> Result<(), MutationFailure<StorageFailure>> {
+        self.journal.record(request)
+    }
+}
+
+pub struct JournalOnly<'a>(pub Option<&'a ApprovalDecisionJournalStore>);
+
+impl Ports for JournalOnly<'_> {
+    fn persist_policy(&self, _: &ApprovalScope, _: &PermissionFingerprint) -> Result<(), StorageFailure> {
+        Err(StorageFailure::Other)
+    }
+
+    fn record_decision_state(&self, request: &ApprovalRequestId, _state: &DecisionState) -> Result<(), MutationFailure<StorageFailure>> {
+        let Some(journal) = self.0 else {
+            return Err(MutationFailure::definite(StorageFailure::Other));
+        };
+        journal.record(request)
+    }
+}
+
+pub struct HostDesk {
+    service: PermissionsService,
+    stores: PolicyJsonStores,
+    journal: ApprovalDecisionJournalStore,
+}
+
+impl HostDesk {
+    pub fn decide(&self, scope: &ApprovalScope, fingerprint: &PermissionFingerprint, req: &ApprovalRequestId) -> Result<(), StorageFailure> {
+        let ports = DeskPorts { stores: &self.stores, journal: &self.journal, save_egress: false };
+        self.service.decide(&ports, scope, fingerprint, req, &DecisionState::Settled)
+    }
+
+    pub fn advance(&self, req: &ApprovalRequestId) {
+        self.service.advance(&JournalOnly(Some(&self.journal)), req, &DecisionState::Cleared);
+    }
+
+    pub fn ask_without_journal(&self, req: &ApprovalRequestId) {
+        self.service.advance(&JournalOnly(None), req, &DecisionState::Cleared);
+    }
+}
+`,
+    ],
+  ])
 }
 
 function compactReport(result: ReturnType<typeof analyzePort>) {
@@ -77,13 +737,14 @@ function compactReport(result: ReturnType<typeof analyzePort>) {
 }
 
 test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (account defines, platform implements, storage for account and packages + wallet partition use, connectors do not)", () => {
+  const tree = realTree()
   const impact = analyzePort(baseRealModel(), "codepuppy-account::CredentialSealer")
 
   expect(impact.definition).toMatchObject({
     package: "codepuppy-account",
     kind: "trait",
     definesMember: true,
-    at: placeOf("crates/codepuppy-account/src/sealing.rs", "pub trait CredentialSealer: Send + Sync {"),
+    at: traitPlace(tree, "crates/codepuppy-account/src/sealing.rs", "CredentialSealer"),
     methods: ["seal", "open", "open_many"],
   })
   expect(impact.revision).toEqual({ snapshot: lock.commit, workspace: "test-head" })
@@ -95,14 +756,14 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
       type: "PlatformCredentialSealer",
       role: "provider",
       mode: "real",
-      at: placeOf("crates/codepuppy-platform/src/credentials.rs", "impl CredentialSealer for PlatformCredentialSealer {"),
+      at: implPlace(tree, "crates/codepuppy-platform/src/credentials.rs", "CredentialSealer", "PlatformCredentialSealer"),
     }),
     expect.objectContaining({
       package: "codepuppy-account",
       type: "UnavailableSealer",
       role: "definer",
       mode: "no-op",
-      at: placeOf("crates/codepuppy-account/src/sealing.rs", "impl CredentialSealer for UnavailableSealer {"),
+      at: implPlace(tree, "crates/codepuppy-account/src/sealing.rs", "CredentialSealer", "UnavailableSealer"),
     }),
   ]))
 
@@ -110,40 +771,39 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
   const consumers = impact.consumer.observed.map(item => item.package).sort()
   expect(consumers).toEqual(["codepuppy-platform", "codepuppy-storage"])
   expect(impact.consumer.observed.find(item => item.package === "codepuppy-storage")?.at).toEqual([
-    placeOf("crates/codepuppy-storage/src/account_store.rs", "self.sealer.seal("),
-    placeOf("crates/codepuppy-storage/src/account_store.rs", "self.sealer.open("),
-    placeOf("crates/codepuppy-storage/src/packages_db.rs", "self.sealer.seal("),
-    placeOf("crates/codepuppy-storage/src/packages_db.rs", "sealer.open_many(&"),
+    callPlace(tree, { file: "crates/codepuppy-storage/src/account_store.rs", callee: "seal" }),
+    callPlace(tree, { file: "crates/codepuppy-storage/src/account_store.rs", callee: "open" }),
+    callPlace(tree, { file: "crates/codepuppy-storage/src/packages_db.rs", callee: "seal" }),
+    callPlace(tree, { file: "crates/codepuppy-storage/src/packages_db.rs", callee: "open_many" }),
   ])
   expect(impact.consumer.observed.find(item => item.package === "codepuppy-platform")?.at).toEqual([
-    placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "sealer.open(&sealed)"),
-    placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "self.sealer_for(handle, partition)?.seal("),
+    callPlace(tree, { file: "crates/codepuppy-platform/src/web_surface/partitioned.rs", fnName: "session_cookie", callee: "open" }),
+    callPlace(tree, { file: "crates/codepuppy-platform/src/web_surface/partitioned.rs", fnName: "sealed", callee: "seal" }),
   ])
   expect(consumers).not.toContain("codepuppy-account")
   expect(consumers).not.toContain("codepuppy-extensions")
 
   // Wiring separates real production wiring (built AND handed on), dev/fallback UnavailableSealer, and test-only impls.
-  // The account and the packages each have a sealer of their own, and every partition of the wallet has one.
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "real",
     handedOn: true,
     package: "codepuppy-desktop",
     implType: "PlatformCredentialSealer",
-    at: placeOf("apps/desktop/src/composition/production.rs", "Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))"),
+    at: callPlace(tree, { file: "apps/desktop/src/composition/production.rs", fnName: "credential_sealer", callee: "PlatformCredentialSealer::new" }),
   }))
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "real",
     handedOn: true,
     package: "codepuppy-desktop",
     implType: "PlatformCredentialSealer",
-    at: placeOf("apps/desktop/src/composition/production.rs", "let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))"),
+    at: callPlace(tree, { file: "apps/desktop/src/composition/production.rs", fnName: "package_credential_sealer", callee: "PlatformCredentialSealer::new" }),
   }))
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "real",
     handedOn: true,
     package: "codepuppy-platform",
     implType: "PlatformCredentialSealer",
-    at: placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "PlatformCredentialSealer::new(store, label, Arc::new(OsSecretSource))"),
+    at: callPlace(tree, { file: "crates/codepuppy-platform/src/web_surface/partitioned.rs", callee: "PlatformCredentialSealer::new" }),
   }))
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "dev-or-fallback",
@@ -158,24 +818,23 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
   expect(impact.finalWriters.targets).toContainEqual(expect.objectContaining({
     package: "codepuppy-platform",
     binding: "declared",
-    at: placeOf("crates/codepuppy-platform/src/credentials.rs", "std::fs::hard_link(&staging, &target)"),
+    at: callPlace(tree, { file: "crates/codepuppy-platform/src/credentials.rs", callee: "hard_link" }),
   }))
   expect(JSON.stringify(impact.finalWriters)).not.toContain("in-memory in wallet partition")
   expect(impact.verdict.unknown).toContainEqual(expect.objectContaining({
     kind: "runtime-dispatch",
-    at: placeOf("crates/codepuppy-platform/src/credentials.rs", "self.store.load_or_create_key(&self.label, self.source.as_ref())"),
+    at: callPlace(tree, { file: "crates/codepuppy-platform/src/credentials.rs", callee: "load_or_create_key" }),
   }))
   expect(impact.verdict.unknown).toContainEqual(expect.objectContaining({
     kind: "untracked-io",
-    at: placeOf("crates/codepuppy-platform/src/credentials.rs", "std::fs::hard_link(&staging, &target)"),
+    at: callPlace(tree, { file: "crates/codepuppy-platform/src/credentials.rs", callee: "hard_link" }),
   }))
 
-  // With ddb958e1d445, CredentialSealer declares definedBy=account, consumers=[storage, platform], consumerUses=[account_store, packages_db, web_surface/partitioned].
   expect(impact.allowed.registeredDefiner).toBe("codepuppy-account")
   expect(impact.allowed.registeredConsumers).toEqual(["codepuppy-storage", "codepuppy-platform"])
   expect(impact.verdict.provenWrong).toEqual([])
   expect(impact.verdict.status).toBe("unknown")
-  // Corrupting consumers/consumerUses (e.g. legacy consumer=codepuppy-account or dropping packages_db) immediately turns proven-wrong.
+
   const staleRegInputs: ImpactInputs = {
     ...baseInputs,
     moduleStandards: {
@@ -205,10 +864,8 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
   }
   const missingUse = analyzePort(withInputs(missingUseInputs), "codepuppy-account::CredentialSealer")
   expect(missingUse.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "consumer-use-not-targeted" }))
-  // Unknowns are not doubled into `difference`.
   expect(impact.difference.some(d => d.kind === "path-unknown")).toBe(false)
 
-  // Compact view stays <= 40 lines AND <= 6,000 chars, restores contracts, and full report fails the char cap.
   const compact = compactReport(impact)
   expect(compact.lines.length).toBeLessThanOrEqual(40)
   expect(compact.text.length).toBeLessThanOrEqual(6000)
@@ -216,76 +873,85 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
   expect(formatCompactJson({ cargoMetadata: "verified", ...impact }).length).toBeGreaterThan(6000)
 })
 
-test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (permissions -> DeskPorts -> egress.remember | stores.save_rules)", () => {
+test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (permissions -> DeskPorts -> egress.remember_added | stores.save_added_rules)", () => {
+  const tree = realTree()
   const impact = analyzePort(baseRealModel(), "codepuppy-permissions::Ports::persist_policy")
 
   expect(impact.definition).toMatchObject({
     package: "codepuppy-permissions",
     kind: "trait",
     definesMember: true,
-    at: placeOf("crates/codepuppy-permissions/src/lib.rs", "pub trait Ports: Send + Sync {"),
+    at: traitPlace(tree, "crates/codepuppy-permissions/src/lib.rs", "Ports"),
     methods: ["persist_policy"],
   })
   expect(impact.usage).toBe("real")
   expect(impact.consumer.observed.map(c => c.package)).toEqual(["codepuppy-permissions"])
-  expect(impact.consumer.observed[0]!.at).toEqual([placeOf("crates/codepuppy-permissions/src/lib.rs", "ports.persist_policy(scope, fingerprint)")])
+  expect(impact.consumer.observed[0]!.at).toEqual([
+    callPlace(tree, { file: "crates/codepuppy-permissions/src/lib.rs", callee: "persist_policy" }),
+  ])
 
-  // Three host impls told apart: DeskPorts [real], JournalOnly [journal-only], NoPorts [no-op].
+  // Two host impls (`DeskPorts` [real], `JournalOnly` [journal-only]; `JournalOnly(None)` covers no-op wiring).
   expect(impact.implementers.map(i => `${i.type}:${i.mode}`).sort()).toEqual([
     "DeskPorts:real",
     "JournalOnly:journal-only",
-    "NoPorts:no-op",
   ])
+  expect(new Set(impact.wiring.map(w => w.mode))).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
 
   const desk = impact.delegation.find(d => d.type === "DeskPorts")!
   expect(desk.forMethod).toBe("delegates")
   expect(desk.hops.map(h => h.to)).toEqual(expect.arrayContaining([
-    "codepuppy_desktop::application::approval_desk::EgressDesk::remember",
+    "codepuppy_desktop::application::approval_desk::EgressDesk::remember_added",
     "codepuppy_desktop::application::approval_desk::EgressDesk::save_sites",
-    "codepuppy_storage::domain_stores::PolicyJsonStores::save_rules",
+    "codepuppy_storage::domain_stores::PolicyJsonStores::save_added_rules",
     "codepuppy_storage::domain_stores::PolicyJsonStores::commit_rules",
     "codepuppy_storage::domain_stores::PolicyJsonStores::commit",
   ]))
   expect(desk.guards.map(g => g.outcome).sort()).toEqual(["no-write", "refuses"])
-  expect(impact.delegation.find(d => d.type === "NoPorts")?.forMethod).toBe("refuses")
   expect(impact.delegation.find(d => d.type === "JournalOnly")?.forMethod).toBe("refuses")
 
-  // Two persisted documents read through DocumentFile::commit -> write_durable, plus EngineToolPolicySave::save_tool_policy
-  // (engine RPC via closure at approvals.rs:54) honestly flagged as opaque-delegation unknown.
+  const commitWriteAt = callPlace(tree, {
+    file: "crates/codepuppy-storage/src/domain_stores.rs",
+    selfType: "DocumentFile",
+    fnName: "commit",
+    callee: "write_durable",
+  })
   expect(impact.finalWriters.kind).toBe("unknown")
   expect(impact.finalWriters.compared).toEqual({ file: true, sqlite: "not-compared" })
   expect(impact.finalWriters.conflicts).toEqual([])
-  expect(impact.finalWriters.targets.map(w => ({
-    package: w.package,
-    type: w.type,
-    method: w.method,
-    binding: w.binding,
-    path: w.path,
-    owner: w.owner,
-    at: w.at,
-  })).sort((a, b) => (a.path ?? "").localeCompare(b.path ?? ""))).toEqual([
-    { package: "codepuppy-storage", type: "DocumentFile", method: "commit", binding: "direct", path: "state/egress/sites.json", owner: "codepuppy-permissions", at: placeOf("crates/codepuppy-storage/src/domain_stores.rs", "write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())") },
-    { package: "codepuppy-storage", type: "DocumentFile", method: "commit", binding: "direct", path: "state/policy/capability-rules.json", owner: "codepuppy-permissions", at: placeOf("crates/codepuppy-storage/src/domain_stores.rs", "write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())") },
+  expect(
+    impact.finalWriters.targets
+      .map(w => ({
+        package: w.package,
+        type: w.type,
+        method: w.method,
+        binding: w.binding,
+        path: w.path,
+        owner: w.owner,
+        at: w.at,
+      }))
+      .sort((a, b) => (a.path ?? "").localeCompare(b.path ?? "")),
+  ).toEqual([
+    { package: "codepuppy-storage", type: "DocumentFile", method: "commit", binding: "direct", path: "state/egress/sites.json", owner: "codepuppy-permissions", at: commitWriteAt },
+    { package: "codepuppy-storage", type: "DocumentFile", method: "commit", binding: "direct", path: "state/policy/capability-rules.json", owner: "codepuppy-permissions", at: commitWriteAt },
   ])
-  expect(impact.provider.delegated.map(p => `${p.package}::${p.type}`)).toContain("codepuppy-storage::PolicyJsonStores")
+  expect(impact.provider.delegated.map(p => `${p.package}::${p.type}`)).toEqual(["codepuppy-storage::PolicyJsonStores"])
   expect(impact.verdict.status).toBe("unknown")
-  // Remembering an address also names the open fences and tells the engine that hears: both leave through a port and a
-  // callback the query does not follow, and it says so with their places.
   expect(impact.verdict.unknown).toEqual([
     expect.objectContaining({
       kind: "opaque-delegation",
-      at: placeOf("apps/desktop/src/application/approval_desk.rs", "proxy_identity(proxy.current_fence())"),
+      at: callPlace(tree, { file: "apps/desktop/src/application/approval_desk.rs", selfType: "DeskEgress", fnName: "open_fences", callee: "current_fence" }),
     }),
     expect.objectContaining({
       kind: "boxed-closure",
-      at: placeOf("apps/desktop/src/application/approval_desk.rs", "tell(notice);"),
+      at: callPlace(tree, { file: "apps/desktop/src/application/approval_desk.rs", selfType: "DeskEgress", fnName: "deliver", callee: "tell" }),
     }),
     expect.objectContaining({
       kind: "opaque-delegation",
-      at: placeOf("apps/desktop/src/application/approvals.rs", ".map(|engine| engine.save_tool_rule(demand, directory, of, record))"),
+      at: callPlace(tree, { file: "apps/desktop/src/application/approvals.rs", selfType: "EngineToolPolicySave", fnName: "save_tool_policy", callee: "save_tool_rule" }),
     }),
   ])
   expect(impact.verdict.provenWrong).toEqual([])
+
   const compact = compactReport(impact)
   expect(compact.lines.length).toBeLessThanOrEqual(40)
   expect(compact.text.length).toBeLessThanOrEqual(6000)
@@ -294,21 +960,22 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
 })
 
 test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state truth (host -> JournalState -> ApprovalDecisionJournalStore, no double count)", () => {
+  const tree = realTree()
   const impact = analyzePort(baseRealModel(), "codepuppy-permissions::Ports::record_decision_state")
 
   expect(impact.usage).toBe("real")
   expect(impact.allowed.registeredImplementedBy).toBe("codepuppy-desktop")
   expect(impact.consumer.observed.map(c => c.package)).toEqual(["codepuppy-permissions"])
-  const libCalls = linesOf("crates/codepuppy-permissions/src/lib.rs", ".record_decision_state(")
-  const fenceCalls = linesOf("crates/codepuppy-permissions/src/directory_fence.rs", ".record_decision_state(")
+  const libCalls = findCalls(tree, { file: "crates/codepuppy-permissions/src/lib.rs", callee: "record_decision_state" })
+  const fenceCalls = findCalls(tree, { file: "crates/codepuppy-permissions/src/directory_fence.rs", callee: "record_decision_state" })
   expect(libCalls).toHaveLength(7)
   expect(fenceCalls.length).toBeGreaterThan(0)
   expect(impact.consumer.observed[0]!.at).toEqual([
-    ...fenceCalls.map(line => ({ file: "crates/codepuppy-permissions/src/directory_fence.rs", line })),
-    ...libCalls.map(line => ({ file: "crates/codepuppy-permissions/src/lib.rs", line })),
+    ...fenceCalls.map(hit => hit.at),
+    ...libCalls.map(hit => hit.at),
   ])
 
-  // Real, journal-only, no-op, and test-only wiring are all told apart.
+  // Real, journal-only (`JournalOnly(Some(..))`), no-op (`JournalOnly(None)`), and test-only wiring are all told apart.
   const wiringModes = new Set(impact.wiring.map(w => w.mode))
   expect(wiringModes).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
 
@@ -324,7 +991,7 @@ test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state 
     ]))
     expect(entry.guards.some(g => g.outcome === "in-memory-fallback")).toBe(true)
   }
-  expect(impact.delegation.find(d => d.type === "NoPorts")?.forMethod).toBe("refuses")
+  expect(impact.provider.delegated.map(p => `${p.package}::${p.type}`)).toEqual(["codepuppy-storage::ApprovalDecisionJournalStore"])
 
   // Final writer is deduplicated to ONE storage writer while keeping EVERY source branch (both record -> change AND clear -> change).
   expect(impact.finalWriters.kind).toBe("writes")
@@ -346,6 +1013,7 @@ test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state 
   expect(impact.verdict.status).toBe("known")
   expect(impact.verdict.unknown).toEqual([])
   expect(impact.verdict.provenWrong).toEqual([])
+
   const compact = compactReport(impact)
   expect(compact.lines.length).toBeLessThanOrEqual(40)
   expect(compact.text.length).toBeLessThanOrEqual(6000)
@@ -353,11 +1021,11 @@ test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state 
   expect(formatCompactJson({ cargoMetadata: "verified", ...impact }).length).toBeGreaterThan(6000)
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 1: a consumer that exists only in a test asserts calls+line and separates type-only naming", () => {
+test("impact --port counterexample 1: a consumer that exists only in a test asserts calls+line and separates type-only naming", () => {
+  const base = shapeWorkspace()
   const engineFile = "crates/codepuppy-engine/src/lib.rs"
-  const baseLines = (realTree().get(engineFile) ?? "").split("\n").length
   const withTestOnly = appendFile(
-    realTree(),
+    base,
     engineFile,
     `#[cfg(test)]
 mod port_test_only_consumer {
@@ -367,18 +1035,18 @@ mod port_test_only_consumer {
     }
 }`,
   )
-  const expectedCallLine = baseLines + 5
+  const expectedCallAt = callPlace(withTestOnly, { file: engineFile, fnName: "only_in_test", callee: "persist_policy" }, true)
   const impact = analyzePort(buildWorkspaceModel(withTestOnly, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(impact.consumer.observed.map(c => c.package)).toEqual(["codepuppy-permissions"])
   const engineEntry = impact.consumer.testOnly.find(c => c.package === "codepuppy-engine")
   expect(engineEntry?.kinds).toContain("calls")
-  expect(engineEntry?.at).toContainEqual({ file: engineFile, line: expectedCallLine })
-  expect(impact.testUses).toContainEqual(expect.objectContaining({ file: engineFile, line: expectedCallLine, kind: "calls" }))
+  expect(engineEntry?.at).toContainEqual(expectedCallAt)
+  expect(impact.testUses).toContainEqual(expect.objectContaining({ ...expectedCallAt, kind: "calls" }))
   expect(impact.verdict.provenWrong.some(w => w.kind === "consumer-not-targeted")).toBe(false)
 
   // Control: test code that ONLY names `&dyn Ports` without calling persist_policy must NOT report kind `calls`.
   const typeOnly = appendFile(
-    realTree(),
+    base,
     engineFile,
     `#[cfg(test)]
 mod port_test_type_only {
@@ -391,12 +1059,11 @@ mod port_test_type_only {
   expect(typeOnlyEntry?.kinds).toEqual(["names"])
   expect(typeOnlyEntry?.kinds).not.toContain("calls")
 
-  // Removing the sole production call leaves ONLY test consumers -> must report test-only / no-production-consumer.
-  const noProdCall = editFile(
+  // Removing the sole production call via AST leaves ONLY test consumers -> must report test-only / no-production-consumer.
+  const noProdCall = replaceCall(
     withTestOnly,
-    "crates/codepuppy-permissions/src/lib.rs",
-    "match ports.persist_policy(scope, fingerprint) {",
-    "match Ok(()) {",
+    { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" },
+    "Ok(())",
   )
   const impactNoProd = analyzePort(buildWorkspaceModel(noProdCall, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(impactNoProd.consumer.observed).toEqual([])
@@ -405,9 +1072,9 @@ mod port_test_type_only {
   expect(impactNoProd.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "no-production-consumer" }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 2: a port nobody calls is flagged as no-production-consumer and none", () => {
+test("impact --port counterexample 2: a port nobody calls is flagged as no-production-consumer and none", () => {
   let tree = appendFile(
-    realTree(),
+    shapeWorkspace(),
     "crates/codepuppy-permissions/src/lib.rs",
     `pub trait UnusedAuditPort: Send + Sync {
     fn record_unused(&self) -> Result<(), ()>;
@@ -441,17 +1108,18 @@ impl codepuppy_permissions::UnusedAuditPort for UnusedAuditStore {
   expect(impact.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "no-production-consumer" }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 3: a second final writer or wrong partition is caught as proven-wrong", () => {
+test("impact --port counterexample 3: a second final writer or wrong partition is caught as proven-wrong", () => {
+  const base = shapeWorkspace()
   // (a) A second final writer in codepuppy-storage writing directly to LayoutKey::PolicyCapabilityRules.
   const secondWriterTree = appendFile(
-    realTree(),
-    "crates/codepuppy-storage/src/policy_repository.rs",
+    base,
+    "crates/codepuppy-storage/src/domain_stores.rs",
     `pub struct ShadowPolicyWriter {
     path: std::path::PathBuf,
-    hardening: std::sync::Arc<dyn crate::io::WriteHardening>,
+    hardening: std::sync::Arc<dyn codepuppy_contracts::storage::WriteHardening>,
 }
 impl ShadowPolicyWriter {
-    pub fn new(layout: &codepuppy_contracts::layout::ResolvedDataLayout, hardening: std::sync::Arc<dyn crate::io::WriteHardening>) -> Self {
+    pub fn new(layout: &codepuppy_contracts::layout::ResolvedDataLayout, hardening: std::sync::Arc<dyn codepuppy_contracts::storage::WriteHardening>) -> Self {
         Self { path: layout.path(codepuppy_contracts::layout::LayoutKey::PolicyCapabilityRules).to_path_buf(), hardening }
     }
     pub fn write_shadow(&self, bytes: &[u8]) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_contracts::storage::StorageFailure>> {
@@ -469,22 +1137,21 @@ impl ShadowPolicyWriter {
   ])
   expect(conflict.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "second-final-writer" }))
 
-  // (b) DeskPorts writing to a partition owned by another domain (LayoutKey::Settings -> codepuppy-settings).
-  const wrongPartitionTree = editFile(
-    realTree(),
-    "apps/desktop/src/application/approval_desk.rs",
-    "self.stores.save_rules(&partitions, &rules)",
-    "codepuppy_storage::write_durable(self.stores.path(PolicyDocument::CapabilityRules), b\"{}\", codepuppy_contracts::storage::Confidentiality::OwnerOnly, &crate::composition::PlatformWriteHardening)\n            .and_then(|_| codepuppy_storage::write_durable(&std::path::PathBuf::from(codepuppy_storage::relative_path(codepuppy_contracts::layout::LayoutKey::Settings)), b\"{}\", codepuppy_contracts::storage::Confidentiality::OwnerOnly, &crate::composition::PlatformWriteHardening))",
+  // (b) DeskPorts writing to a partition owned by another domain (LayoutKey::Settings -> codepuppy-settings), located via AST.
+  const wrongPartitionTree = replaceCall(
+    base,
+    { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
+    `codepuppy_storage::write_durable(self.stores.path(PolicyDocument::CapabilityRules), b"{}", codepuppy_contracts::storage::Confidentiality::OwnerOnly, &HostWriteHardening)
+            .and_then(|_| codepuppy_storage::write_durable(&std::path::PathBuf::from(codepuppy_storage::relative_path(codepuppy_contracts::layout::LayoutKey::Settings)), b"{}", codepuppy_contracts::storage::Confidentiality::OwnerOnly, &HostWriteHardening))`,
   )
   const wrongPart = analyzePort(buildWorkspaceModel(wrongPartitionTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(wrongPart.verdict.status).toBe("proven-wrong")
   expect(wrongPart.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "writer-not-owned" }))
 
-  // (c) Second final writer through a 1-step workspace wrapper (`DocumentFile::commit` on `ExtensionRuntimeSnapshotStore`).
-  const wrapperConflictTree = editFile(
-    realTree(),
-    "crates/codepuppy-storage/src/domain_stores.rs",
-    "layout.path(LayoutKey::RuntimeSnapshot)",
+  // (c) Second final writer through a 1-step workspace wrapper (`DocumentFile::commit` on `ExtensionRuntimeSnapshotStore`), mutated via AST.
+  const wrapperConflictTree = replaceCall(
+    base,
+    { file: "crates/codepuppy-storage/src/domain_stores.rs", selfType: "ExtensionRuntimeSnapshotStore", fnName: "new", callee: "path" },
     "layout.path(LayoutKey::PolicyCapabilityRules)",
   )
   const wrapperConflict = analyzePort(buildWorkspaceModel(wrapperConflictTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
@@ -537,7 +1204,7 @@ test.if(hasRealWorkspace)("impact --port counterexample 4: wrong registration is
 
   // (c) An unauthorized caller added in codepuppy-engine never becomes allowed in `allowed.registeredConsumer`.
   const extraCallerTree = appendFile(
-    realTree(),
+    shapeWorkspace(),
     "crates/codepuppy-engine/src/lib.rs",
     `pub fn sneak_persist(ports: &dyn codepuppy_permissions::Ports, scope: &codepuppy_contracts::entities::ApprovalScope, fp: &codepuppy_contracts::entities::PermissionFingerprint) {
     let _ = ports.persist_policy(scope, fp);
@@ -550,13 +1217,13 @@ test.if(hasRealWorkspace)("impact --port counterexample 4: wrong registration is
   expect(extraCaller.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "consumer-not-targeted" }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 5a: boxed closure paths stay unknown with file:line, never no-consumer and never allowed", () => {
-  // (a) Boxed closure on consumer side: replacing the direct call with a Box<dyn Fn(&dyn Ports)> call.
-  const boxedConsumerTree = editFile(
-    realTree(),
-    "crates/codepuppy-permissions/src/lib.rs",
-    "match ports.persist_policy(scope, fingerprint) {",
-    "let dispatch: Box<dyn Fn(&dyn Ports)> = Box::new(|_| {}); dispatch(ports); match Ok(()) {",
+test("impact --port counterexample 5a: boxed closure paths stay unknown with file:line, never no-consumer and never allowed", () => {
+  const base = shapeWorkspace()
+  // (a) Boxed closure on consumer side: replacing the direct call via AST with a Box<dyn Fn(&dyn Ports)> call.
+  const boxedConsumerTree = replaceCall(
+    base,
+    { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" },
+    "{ let dispatch: Box<dyn Fn(&dyn Ports)> = Box::new(|_| {}); dispatch(ports); Ok(()) }",
   )
   const boxedConsumer = analyzePort(buildWorkspaceModel(boxedConsumerTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(boxedConsumer.verdict.status).toBe("unknown")
@@ -566,15 +1233,14 @@ test.if(hasRealWorkspace)("impact --port counterexample 5a: boxed closure paths 
     kind: "boxed-closure",
     scope: "consumer",
     package: "codepuppy-permissions",
-    at: placeOf("crates/codepuppy-permissions/src/lib.rs", "ports.persist_policy(scope, fingerprint)"),
+    at: callPlace(boxedConsumerTree, { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "dispatch" }),
   }))
 
-  // (b) Boxed closure on delegation side inside DeskPorts::persist_policy.
-  const boxedDelegationTree = editFile(
-    realTree(),
-    "apps/desktop/src/application/approval_desk.rs",
-    "self.stores.save_rules(&partitions, &rules)",
-    "{ let writer: Box<dyn Fn()> = Box::new(|| {}); writer(); Ok(()) }",
+  // (b) Boxed closure on delegation side inside DeskPorts::persist_policy, mutated via AST.
+  const boxedDelegationTree = replaceCall(
+    base,
+    { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
+    "{ let writer: Box<dyn Fn()> = Box::new(|| {}); writer(); Ok::<(), MutationFailure<StorageFailure>>(()) }",
   )
   const boxedDelegation = analyzePort(buildWorkspaceModel(boxedDelegationTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(boxedDelegation.verdict.status).toBe("unknown")
@@ -583,12 +1249,12 @@ test.if(hasRealWorkspace)("impact --port counterexample 5a: boxed closure paths 
     kind: "boxed-closure",
     scope: "delegation",
     package: "codepuppy-desktop",
-    at: placeOf("apps/desktop/src/application/approval_desk.rs", "self.stores.save_rules(&partitions, &rules)"),
+    at: callPlace(boxedDelegationTree, { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "writer" }),
   }))
 
   // (c) Boxed closure in an unregistered crate (codepuppy-engine) stays unknown and never becomes allowed.
   const unregisteredUnknownTree = appendFile(
-    realTree(),
+    base,
     "crates/codepuppy-engine/src/lib.rs",
     `pub fn opaque_forward(ports: &dyn codepuppy_permissions::Ports, f: Box<dyn Fn(&dyn codepuppy_permissions::Ports)>) {
     f(ports);
@@ -601,18 +1267,19 @@ test.if(hasRealWorkspace)("impact --port counterexample 5a: boxed closure paths 
     kind: "boxed-closure",
     scope: "consumer",
     package: "codepuppy-engine",
-    at: expect.objectContaining({ file: "crates/codepuppy-engine/src/lib.rs" }),
+    at: callPlace(unregisteredUnknownTree, { file: "crates/codepuppy-engine/src/lib.rs", fnName: "opaque_forward", callee: "f" }),
   }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 5b: macro paths stay unknown with file:line, never no-consumer and never allowed", () => {
-  // (a) Macro on consumer side: replacing direct call with a workspace macro_rules! call.
+test("impact --port counterexample 5b: macro paths stay unknown with file:line, never no-consumer and never allowed", () => {
+  const base = shapeWorkspace()
+  // (a) Macro on consumer side: replacing direct call via AST with a workspace macro_rules! call.
+  const consumerAt = callPlace(base, { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" })
   const macroConsumerTree = appendFile(
-    editFile(
-      realTree(),
-      "crates/codepuppy-permissions/src/lib.rs",
-      "match ports.persist_policy(scope, fingerprint) {",
-      "match invoke_persist!(ports, scope, fingerprint) {",
+    replaceCall(
+      base,
+      { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" },
+      "invoke_persist!(ports, scope, fingerprint)",
     ),
     "crates/codepuppy-permissions/src/lib.rs",
     `macro_rules! invoke_persist {
@@ -627,20 +1294,20 @@ test.if(hasRealWorkspace)("impact --port counterexample 5b: macro paths stay unk
     kind: "macro",
     scope: "consumer",
     package: "codepuppy-permissions",
-    at: placeOf("crates/codepuppy-permissions/src/lib.rs", "ports.persist_policy(scope, fingerprint)"),
+    at: consumerAt,
   }))
 
-  // (b) Macro on delegation side inside DeskPorts::record_decision_state.
+  // (b) Macro on delegation side inside DeskPorts::record_decision_state, mutated via AST.
+  const delegationAt = callPlace(base, { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "record_decision_state", callee: "record" })
   const macroDelegationTree = appendFile(
-    editFile(
-      realTree(),
-      "apps/desktop/src/application/approval_desk.rs",
-      "journal.record(request, state, self.decision.as_ref())",
-      "journal_macro!(journal, request, state)",
+    replaceCall(
+      base,
+      { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "record_decision_state", callee: "record" },
+      "journal_macro!(self.journal, request)",
     ),
-    "apps/desktop/src/application/approval_desk.rs",
+    "apps/desktop/src/lib.rs",
     `macro_rules! journal_macro {
-    ($j:expr, $r:expr, $s:expr) => { $j.record($r, $s, None) };
+    ($j:expr, $r:expr) => { $j.record($r) };
 }`,
   )
   const macroDelegation = analyzePort(buildWorkspaceModel(macroDelegationTree, baseInputs), "codepuppy-permissions::Ports::record_decision_state")
@@ -650,16 +1317,17 @@ test.if(hasRealWorkspace)("impact --port counterexample 5b: macro paths stay unk
     kind: "macro",
     scope: "delegation",
     package: "codepuppy-desktop",
-    at: placeOf("apps/desktop/src/application/approval_desk.rs", "journal.record(request, state, self.decision.as_ref())"),
+    at: delegationAt,
   }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 5c: std/harmless macro (`dbg!`) wrapping a port call stays unknown with file:line", () => {
-  const dbgMacroTree = editFile(
-    realTree(),
-    "crates/codepuppy-permissions/src/lib.rs",
-    "match ports.persist_policy(scope, fingerprint) {",
-    "match dbg!(ports.persist_policy(scope, fingerprint)) {",
+test("impact --port counterexample 5c: std/harmless macro (`dbg!`) wrapping a port call stays unknown with file:line", () => {
+  const base = shapeWorkspace()
+  const consumerAt = callPlace(base, { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" })
+  const dbgMacroTree = replaceCall(
+    base,
+    { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" },
+    "dbg!(ports.persist_policy(scope, fingerprint))",
   )
   const dbgMacro = analyzePort(buildWorkspaceModel(dbgMacroTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(dbgMacro.verdict.status).toBe("unknown")
@@ -668,20 +1336,21 @@ test.if(hasRealWorkspace)("impact --port counterexample 5c: std/harmless macro (
   expect(dbgMacro.verdict.unknown).toContainEqual(expect.objectContaining({
     kind: "macro",
     scope: "consumer",
-    at: placeOf("crates/codepuppy-permissions/src/lib.rs", "ports.persist_policy(scope, fingerprint)"),
+    at: consumerAt,
   }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 6a: boxed and named method values stay unknown with file:line", () => {
-  for (const binding of [
-    "let f = Box::new(<dyn Ports>::persist_policy); match f(ports, scope, fingerprint) {",
-    "let f = Ports::persist_policy; match f(ports, scope, fingerprint) {",
+test("impact --port counterexample 6a: boxed and named method values stay unknown with file:line", () => {
+  const base = shapeWorkspace()
+  const consumerAt = callPlace(base, { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" })
+  for (const expr of [
+    "{ let f = Box::new(<dyn Ports>::persist_policy); f(ports, scope, fingerprint) }",
+    "{ let f = Ports::persist_policy; f(ports, scope, fingerprint) }",
   ]) {
-    const tree = editFile(
-      realTree(),
-      "crates/codepuppy-permissions/src/lib.rs",
-      "match ports.persist_policy(scope, fingerprint) {",
-      binding,
+    const tree = replaceCall(
+      base,
+      { file: "crates/codepuppy-permissions/src/lib.rs", selfType: "PermissionsService", fnName: "decide", callee: "persist_policy" },
+      expr,
     )
     const res = analyzePort(buildWorkspaceModel(tree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
     expect(res.verdict.status).toBe("unknown")
@@ -690,91 +1359,203 @@ test.if(hasRealWorkspace)("impact --port counterexample 6a: boxed and named meth
     expect(res.verdict.unknown).toContainEqual(expect.objectContaining({
       kind: "boxed-closure",
       scope: "consumer",
-      at: placeOf("crates/codepuppy-permissions/src/lib.rs", "ports.persist_policy(scope, fingerprint)"),
+      at: consumerAt,
     }))
   }
 })
 
 test.if(hasRealWorkspace)("impact --port counterexample 6b: unlisted file/external writes (`fs::rename`, `try_send`) stay unknown with file:line", () => {
-  const renameTree = editFile(
-    realTree(),
-    "apps/desktop/src/application/approval_desk.rs",
-    "self.stores.save_rules(&partitions, &rules)",
-    "std::fs::rename(\"rules.tmp\", self.stores.path(PolicyDocument::CapabilityRules)).map_err(|_| MutationFailure::definite(StorageFailure::Other))",
+  const base = shapeWorkspace()
+  const renameTree = replaceCall(
+    base,
+    { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
+    `std::fs::rename("rules.tmp", self.stores.path(PolicyDocument::CapabilityRules))`,
   )
   const renameRes = analyzePort(buildWorkspaceModel(renameTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(renameRes.verdict.status).toBe("unknown")
   expect(renameRes.finalWriters.kind).toBe("unknown")
   expect(renameRes.verdict.unknown).toContainEqual(expect.objectContaining({
     kind: "untracked-io",
-    at: placeOf("apps/desktop/src/application/approval_desk.rs", "self.stores.save_rules(&partitions, &rules)"),
+    at: callPlace(renameTree, { file: "apps/desktop/src/lib.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "rename" }),
   }))
+
   const logPort = analyzePort(baseRealModel(), "codepuppy-platform::LogPort::write")
   expect(logPort.finalWriters.kind).toBe("unknown")
   expect(logPort.verdict.unknown).toContainEqual(expect.objectContaining({
     kind: "opaque-delegation",
-    at: placeOf("crates/codepuppy-platform/src/system/log_files.rs", "if let Err(TrySendError::Full(Order::Line { .. })) = orders.try_send(order)"),
+    at: callPlace(realTree(), { file: "crates/codepuppy-platform/src/system/log_files.rs", selfType: "LogFiles", fnName: "order", callee: "try_send" }),
   }))
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 6c: final writer follows actual DocumentFile::commit body and receiver document", () => {
-  const noopCommit = analyzePort(buildWorkspaceModel(
-    editFile(realTree(), "crates/codepuppy-storage/src/domain_stores.rs", "write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())", "Ok(())"),
-    baseInputs,
-  ), "codepuppy-permissions::Ports::persist_policy")
+test("impact --port counterexample 6c: final writer follows actual DocumentFile::commit body and receiver document", () => {
+  const base = shapeWorkspace()
+  const noopCommit = analyzePort(
+    buildWorkspaceModel(
+      replaceCall(
+        base,
+        { file: "crates/codepuppy-storage/src/domain_stores.rs", selfType: "DocumentFile", fnName: "commit", callee: "write_durable" },
+        "Ok(())",
+      ),
+      baseInputs,
+    ),
+    "codepuppy-permissions::Ports::persist_policy",
+  )
   expect(noopCommit.finalWriters.targets).toEqual([])
-  expect(noopCommit.finalWriters.kind).toBe("unknown")
-  expect(noopCommit.finalWriters.targets).toEqual([])
+  expect(noopCommit.finalWriters.kind).toBe("none")
 
-  const wrongDoc = analyzePort(buildWorkspaceModel(
-    editFile(realTree(), "crates/codepuppy-storage/src/domain_stores.rs", "self.file(document).commit(bytes)", "self.file(PolicyDocument::EgressSites).commit(bytes)"),
-    baseInputs,
-  ), "codepuppy-permissions::Ports::persist_policy")
+  const wrongDoc = analyzePort(
+    buildWorkspaceModel(
+      replaceCall(
+        base,
+        { file: "crates/codepuppy-storage/src/domain_stores.rs", selfType: "PolicyJsonStores", fnName: "commit", callee: "commit" },
+        "self.file(PolicyDocument::EgressSites).commit(bytes)",
+      ),
+      baseInputs,
+    ),
+    "codepuppy-permissions::Ports::persist_policy",
+  )
   expect(wrongDoc.finalWriters.targets.map(t => t.path)).toEqual(["state/egress/sites.json"])
 })
 
-test.if(hasRealWorkspace)("impact --port counterexample 6d: built-not-handed-on and test-only-wired ports never report real use", () => {
-  const notHanded = analyzePort(buildWorkspaceModel(
-    editFile(
-      realTree(),
-      "apps/desktop/src/application/approval_desk.rs",
-      "self.service.handle(PermissionsCommand::FenceAdvanced(fence.clone()), &ports, clock).ok();",
-      "self.service.handle(PermissionsCommand::FenceAdvanced(fence.clone()), &NoPorts, clock).ok();",
-    ),
-    baseInputs,
-  ), "codepuppy-permissions::Ports::record_decision_state")
+test("impact --port counterexample 6d: built-not-handed-on and test-only-wired ports never report real use", () => {
+  const base = shapeWorkspace()
+  // (a) `JournalOnly(Some(..))` constructed in a local binding that is never handed on: reported as `built-not-handed-on`
+  //     and excluded from final-writer `via` chains.
+  const notHandedTree = replaceCall(
+    base,
+    { file: "apps/desktop/src/lib.rs", selfType: "HostDesk", fnName: "advance", callee: "JournalOnly" },
+    "{ let unused = JournalOnly(Some(&self.journal)); JournalOnly(None) }",
+  )
+  const notHanded = analyzePort(buildWorkspaceModel(notHandedTree, baseInputs), "codepuppy-permissions::Ports::record_decision_state")
   expect(notHanded.wiring.some(w => w.mode === "journal-only")).toBe(false)
   expect(notHanded.wiring).toContainEqual(expect.objectContaining({
     mode: "built-not-handed-on",
     handedOn: false,
     implType: "JournalOnly",
-    at: placeOf("apps/desktop/src/application/approval_desk.rs", "let ports = JournalOnly { journal: Arc::clone(&self.journal) };"),
+    at: callPlace(notHandedTree, { file: "apps/desktop/src/lib.rs", selfType: "HostDesk", fnName: "advance", callee: "JournalOnly", index: 0 }),
   }))
   expect(notHanded.finalWriters.targets[0]!.via.some(v => v.startsWith("JournalOnly"))).toBe(false)
 
-  const noAccountSealer = editFile(
-    realTree(),
-    "apps/desktop/src/composition/production.rs",
-    "Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))",
-    "Err(CompositionError::InvalidStorageRoot(std::path::PathBuf::new()))",
+  // (b) Control: with `DeskPorts` constructed and handed on in `HostDesk::decide`, `Ports::persist_policy` has `usage: "real"`.
+  expect(analyzePort(buildWorkspaceModel(base, baseInputs), "codepuppy-permissions::Ports::persist_policy").usage).toBe("real")
+
+  // (c) `DeskPorts` and `JournalOnly(Some(..))` constructed in production but never handed on -> `usage: "built-not-handed-on"`.
+  const deskNotHandedTree = replaceCall(
+    notHandedTree,
+    { file: "apps/desktop/src/lib.rs", selfType: "HostDesk", fnName: "decide", callee: "decide" },
+    "self.service.decide(&JournalOnly(None), scope, fingerprint, req, &DecisionState::Settled)",
   )
-  const noPackageSealer = editFile(
-    noAccountSealer,
-    "apps/desktop/src/composition/production.rs",
-    `let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))
-        .with_purpose("package-secrets");
-    Ok(Arc::new(sealer))`,
-    "Err(CompositionError::InvalidStorageRoot(std::path::PathBuf::new()))",
+  const deskNotHanded = analyzePort(buildWorkspaceModel(deskNotHandedTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
+  expect(deskNotHanded.usage).toBe("built-not-handed-on")
+  expect(deskNotHanded.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "built-not-handed-on" }))
+
+  // (d) No production real/journal construction left while `#[cfg(test)]` `StubPorts` remains -> `wired-in-tests-only`.
+  const noJournalCtorTree = replaceCall(
+    deskNotHandedTree,
+    { file: "apps/desktop/src/lib.rs", selfType: "HostDesk", fnName: "advance", callee: "JournalOnly", index: 0 },
+    "()",
   )
-  const noProdSealer = editFile(
-    noPackageSealer,
-    "crates/codepuppy-platform/src/web_surface/partitioned.rs",
-    `Ok(PlatformCredentialSealer::new(store, label, Arc::new(OsSecretSource)).with_purpose("wallet-session"))`,
-    "Err(SealError::Unavailable)",
+  const testWiredOnlyTree = replaceCall(
+    noJournalCtorTree,
+    { file: "apps/desktop/src/lib.rs", selfType: "HostDesk", fnName: "decide", callee: "DeskPorts" },
+    "()",
   )
-  // One real sealer left is a real use, whichever it is.
-  expect(analyzePort(buildWorkspaceModel(noPackageSealer, baseInputs), "codepuppy-account::CredentialSealer").usage).toBe("real")
-  const testWiredOnly = analyzePort(buildWorkspaceModel(noProdSealer, baseInputs), "codepuppy-account::CredentialSealer")
+  const testWiredOnly = analyzePort(buildWorkspaceModel(testWiredOnlyTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(testWiredOnly.usage).toBe("wired-in-tests-only")
   expect(testWiredOnly.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "wired-in-tests-only" }))
+})
+
+test.if(hasRealWorkspace)("impact --port proof on real approval_desk.rs: local rename + line break + arg reorder stays green; removing real writer turns red", () => {
+  const file = "apps/desktop/src/application/approval_desk.rs"
+
+  // Proof 1: rename locals (`partitions` -> `target_partitions`, `rules` -> `added_rules`, `fence` -> `next_fence`),
+  // break calls across multiple lines, and reorder independent expressions in real `approval_desk.rs` -> ALL GREEN,
+  // and syntax-tree mutations still locate `save_added_rules` without depending on text layout.
+  let reshaped = renameLocalsInFn(
+    realTree(),
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy" },
+    { partitions: "target_partitions", rules: "added_rules" },
+  )
+  reshaped = replaceCall(
+    reshaped,
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
+    `{
+                        let _reordered = (&added_rules, &target_partitions);
+                        self
+                            .stores
+                            .save_added_rules(
+                                &target_partitions,
+                                &added_rules,
+                            )
+                    }`,
+  )
+  reshaped = renameLocalsInFn(
+    reshaped,
+    { file, selfType: "ApprovalDesk", fnName: "fence_advanced" },
+    { fence: "next_fence" },
+  )
+  reshaped = replaceCall(
+    reshaped,
+    { file, selfType: "ApprovalDesk", fnName: "fence_advanced", callee: "JournalOnly" },
+    `JournalOnly(
+                    Some(
+                        &self.journal,
+                    ),
+                )`,
+  )
+
+  const reshapedModel = buildWorkspaceModel(reshaped, baseInputs, "reshaped-head")
+  const persistGreen = analyzePort(reshapedModel, "codepuppy-permissions::Ports::persist_policy")
+  expect(persistGreen.usage).toBe("real")
+  expect(persistGreen.implementers.map(i => `${i.type}:${i.mode}`).sort()).toEqual(["DeskPorts:real", "JournalOnly:journal-only"])
+  expect(persistGreen.finalWriters.targets.map(t => t.path).sort()).toEqual([
+    "state/egress/sites.json",
+    "state/policy/capability-rules.json",
+  ])
+  expect(persistGreen.verdict.provenWrong).toEqual([])
+
+  const journalGreen = analyzePort(reshapedModel, "codepuppy-permissions::Ports::record_decision_state")
+  expect(journalGreen.usage).toBe("real")
+  expect(new Set(journalGreen.wiring.map(w => w.mode))).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
+  expect(journalGreen.finalWriters.targets.map(t => t.path)).toEqual(["state/fence/decisions.json"])
+  expect(journalGreen.verdict.status).toBe("known")
+  expect(journalGreen.verdict.provenWrong).toEqual([])
+
+  // Proof 2: taking the real storage writers out of real `approval_desk.rs` via AST drops every persisted target
+  // and turns the ports RED (`proven-wrong`, `provider-not-observed`).
+  let stripped = replaceCall(
+    reshaped,
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
+    "Ok(Vec::new())",
+  )
+  stripped = replaceCall(
+    stripped,
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "remember_added" },
+    "Err(PersistPolicyFailure::Definite(StorageFailure::Other))",
+  )
+  const halfStrippedPersist = analyzePort(buildWorkspaceModel(stripped, baseInputs, "half-stripped-head"), "codepuppy-permissions::Ports::persist_policy")
+  expect(halfStrippedPersist.finalWriters.targets).toEqual([])
+  expect(halfStrippedPersist.provider.delegated).toEqual([])
+  expect(halfStrippedPersist.verdict.status).toBe("unknown")
+
+  stripped = replaceCall(
+    stripped,
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_tool_policy" },
+    "Ok(())",
+  )
+  stripped = replaceCall(stripped, { file, selfType: "JournalState", fnName: "record", callee: "record" }, "Ok(())")
+  stripped = replaceCall(stripped, { file, selfType: "JournalState", fnName: "record", callee: "clear" }, "Ok(())")
+
+  const strippedModel = buildWorkspaceModel(stripped, baseInputs, "stripped-head")
+  const persistRed = analyzePort(strippedModel, "codepuppy-permissions::Ports::persist_policy")
+  expect(persistRed.finalWriters.kind).toBe("none")
+  expect(persistRed.finalWriters.targets).toEqual([])
+  expect(persistRed.verdict.status).toBe("proven-wrong")
+  expect(persistRed.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "provider-not-observed" }))
+
+  const journalRed = analyzePort(strippedModel, "codepuppy-permissions::Ports::record_decision_state")
+  expect(journalRed.finalWriters.kind).toBe("none")
+  expect(journalRed.finalWriters.targets).toEqual([])
+  expect(journalRed.verdict.status).toBe("proven-wrong")
+  expect(journalRed.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "provider-not-observed" }))
 })

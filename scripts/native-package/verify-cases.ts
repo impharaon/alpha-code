@@ -14,6 +14,7 @@
 // OpenCode are red by design, because a decision of ours takes the place of what they expect: they are named in the record with that
 // decision, and prove none. And a signal that ends `bun` is no result of a case: the file runs once more, the record has both runs, and
 // one that is ended twice does not hold. A Rust test program that a signal ends is our own code, and does not run again.
+import { outcomes } from "./evidence/runner"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { constants, tmpdir } from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
@@ -37,10 +38,7 @@ export function fullName(listed: readonly string[], module: string, name: string
 
 /** What a Rust test program said became of its cases. What a case printed comes after that, and counts for nothing. */
 export function saidByRust(out: string): Map<string, string> {
-  const said = new Map<string, string>()
-  for (const [, name, became] of out.matchAll(/^test (\S+)(?: - should panic)? \.\.\. (ok|ignored|FAILED)\b/gm))
-    if (!said.has(name!)) said.set(name!, became!)
-  return said
+  return outcomes(out)
 }
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }
@@ -56,7 +54,7 @@ const casesIn = (report: string) =>
 /** What the report of `bun test` says became of the cases `name` stands for: those with it in their title, or in that of their group. */
 export function saidByBun(report: string, name: string): string {
   const found = casesIn(report).filter((one) => one.name.includes(name) || one.group.includes(name)).map(({ became }) => became)
-  return ["FAILED", "ok", "skipped"].find((became) => found.includes(became)) ?? NEVER
+  return ["FAILED", "skipped", "ok"].find((became) => found.includes(became)) ?? NEVER
 }
 /**
  * Why a file whose run said `out` does not hold although no signal ended it, but for the cases `byDesign`, which are red. What failed
@@ -132,6 +130,7 @@ async function runBun(reports: string, file: string, names: string[]): Promise<R
   const [folder, below] = [file.split("/").slice(0, 2).join("/"), file.split("/").slice(2).join("/")]
   const report = join(reports, `${file.replaceAll("/", "_")}.xml`)
   const run = async () => {
+    rmSync(report, { force: true })
     // As a path: a name alone finds only what is called `.test.ts`.
     const { out, exit } = await ask(["bash", "scripts/bun-test-floor.sh", "1", folder, `./${below}`], { ...process.env, CODEPUPPY_JUNIT_FILE: report })
     return { out, exit, signal: endedBy(out) }
@@ -150,6 +149,12 @@ async function runBun(reports: string, file: string, names: string[]): Promise<R
   return { became, ...runs, byDesign: byDesign.map((one) => ({ ...one, cases: one.cases.filter((name) => saidByBun(said, name) === "FAILED") })) }
 }
 
+export function selectCases(all: string[], only?: string[]) {
+  const cited = all.filter(test => !only || only.some(part => test.slice(0, test.indexOf("::")).includes(part)))
+  if (!cited.length) throw new Error("empty case selection")
+  return cited
+}
+
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, evidence: { type: "string" }, only: { type: "string", multiple: true } } })
   if (!values.only === !(values.bundle && values.evidence)) throw new Error("--bundle and --evidence name the candidate and where to keep what is found; --only runs some files and keeps nothing")
@@ -158,7 +163,7 @@ async function main() {
   if (foreign.length > 0) throw new Error(foreign.join("\n"))
 
   const began = Date.now()
-  const cited = citedCases().filter((test) => !values.only || values.only.some((part) => test.slice(0, test.indexOf("::")).includes(part)))
+  const cited = selectCases(citedCases(),values.only)
   const files = Map.groupBy(cited, (test) => test.slice(0, test.indexOf("::")))
   const metadata = JSON.parse((await ask(["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1", "--manifest-path", "codepuppy-desktop/Cargo.toml"])).out) as Metadata
   const cases: Record<string, string> = {}

@@ -683,24 +683,44 @@ fn engine_notice(error: &AcquireError) -> SendNotice {
 
 #[cfg(test)]
 impl HostCore {
+    pub(in crate::application) fn begin_send(&mut self, slot: &DraftKey, directory: CanonicalDirectory) -> MessageId {
+        let ids = Arc::clone(&self.kernel.ids);
+        let session = &mut self.conversation.session;
+        let sent = session.prepare_prompt_submission(slot, directory, codepuppy_session::PromptOrigin::Composer, &*ids);
+        let sent = sent.unwrap_or_else(|refused| unreachable!("{refused}"));
+        let message = sent.submission().message_id.clone();
+        session.begin_prompt_submission(sent);
+        message
+    }
+
+    pub(in crate::application) fn end_send(
+        &mut self,
+        window: WindowId,
+        message: &MessageId,
+        admission: codepuppy_contracts::session::PromptAdmission,
+    ) {
+        let (_, done) = self.with_own::<ConversationScope, _>(|own, effects| {
+            let sent_in = SendCtx(Some(window), None);
+            own.prompt_ended(sent_in, message, PromptReceipt::from(admission), Standing::Current, effects);
+        });
+        done.unwrap_or_else(|failed| unreachable!("{failed}"));
+    }
+
+    /// An engine that runs took in what the composer of `slot` says, and has it in the chat by now.
     pub(in crate::application) fn send_and_admit(
         &mut self,
         window: WindowId,
         slot: &DraftKey,
         directory: CanonicalDirectory,
     ) {
-        use codepuppy_session::PromptOrigin;
+        use codepuppy_session::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
 
-        let ids = Arc::clone(&self.kernel.ids);
-        let (_, done) = self.with_own::<ConversationScope, _>(|own, effects| {
-            let sent = own.session.prepare_prompt_submission(slot, directory, PromptOrigin::Composer, &*ids);
-            let sent = sent.unwrap_or_else(|refused| unreachable!("{refused}"));
-            let message = sent.submission().message_id.clone();
-            own.session.begin_prompt_submission(sent);
-            let receipt = PromptReceipt::from(codepuppy_contracts::session::PromptAdmission::Admitted);
-            own.prompt_ended(SendCtx(Some(window), None), &message, receipt, Standing::Current, effects);
-        });
-        done.unwrap_or_else(|failed| unreachable!("{failed}"));
+        let message = self.begin_send(slot, directory);
+        let session = self.conversation.snapshot().submissions[&message].submission.session_id.clone();
+        self.end_send(window, &message, codepuppy_contracts::session::PromptAdmission::Admitted);
+        let event = TimelineEvent::MessageStarted { message_id: message, role: MessageRole::User, turn_id: None };
+        let live = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(1), event };
+        self.conversation.session.apply_live_event(session.unwrap_or_else(|| unreachable!("it has no chat")), live);
     }
 }
 

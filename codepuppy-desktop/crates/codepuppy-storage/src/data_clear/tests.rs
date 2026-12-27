@@ -203,6 +203,28 @@ fn carried_out<R>(mut step: WipeStep<R>, mut other: impl FnMut(PassStep) -> Opti
     StepEnded::Passed { end: step.pass.end(), shown }
 }
 
+/// The application ends while the thread that removes is at it: nobody waits for that one, and nobody says how the
+/// clear ended.
+#[test]
+fn a_loss_that_is_heard_of_while_the_thread_still_removes_holds_nobody_up() {
+    let mut clearing = Clearing::new();
+    let ticket = clearing.press();
+    let effects = clearing.settle(ticket, quiesced([]));
+    let [_, ClearEffect::Wipe(step)] = &effects[..] else { panic!("it is allowed to remove") };
+    let removes = step.held.lock().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let effects = clearing.settle(ticket, StepEnded::Lost(Some(LOST)));
+            tell.send((effects.len(), clearing.clear.phase().clone())).unwrap();
+        });
+        let heard = told.recv_timeout(Duration::from_secs(5));
+        drop(removes);
+        let (effects, phase) = heard.expect("it waited for the thread");
+        assert!(effects == 0 && matches!(phase, ClearPhase::Wiping { .. }), "{phase:?}");
+    });
+}
+
 /// The thread that empties the data root is lost after some steps, and something may still write as the clear goes on
 /// without it.
 #[test]

@@ -11,7 +11,7 @@ mod pass;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::WindowId;
@@ -263,10 +263,17 @@ const fn clear_abort_reason(left: ClearLeftBehind) -> Result<(), ClearAbortReaso
     }
 }
 
-/// Takes the held [`WipeAuthorization`] out of `held` once.
-fn take_held(held: &HeldWipe) -> Option<WipeAuthorization> {
-    held.lock().unwrap_or_else(PoisonError::into_inner).take()
+/// Takes the held [`WipeAuthorization`] out of `held` once. Nobody waits for it: a thread that removes right now
+/// ([`StillRemoving`]) keeps it for as long as that takes.
+fn take_held(held: &HeldWipe) -> Result<Option<WipeAuthorization>, StillRemoving> {
+    match held.try_lock() {
+        Ok(mut held) => Ok(held.take()),
+        Err(TryLockError::Poisoned(held)) => Ok(held.into_inner().take()),
+        Err(TryLockError::WouldBlock) => Err(StillRemoving),
+    }
 }
+
+struct StillRemoving;
 
 /// Typed failure of a clear, kept in [`DataClearState`] until a settings window shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,7 +550,8 @@ impl<R, D, Err> DataClearState<R, D, Err> {
     }
 
     fn finish(&mut self, held: &HeldWipe, done: Result<(), ClearAbortReason>) -> bool {
-        let is_finished = take_held(held).is_some_and(|leave| self.coordinator.finish(leave, done).is_ok());
+        let leave = take_held(held).ok().flatten();
+        let is_finished = leave.is_some_and(|leave| self.coordinator.finish(leave, done).is_ok());
         self.sync_gate_end();
         is_finished
     }
@@ -642,7 +650,8 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         if writers.is_empty() { self.phase_failure() } else { ClearFailure::NotStopped(writers) }
     }
 
-    /// What is left goes at once, whether part of it is gone already or none; the loss is told in any case.
+    /// What is left goes at once, whether part of it is gone already or none; the loss is told in any case. While the
+    /// thread still removes, as it may when the application ends, what comes of the clear stays unconfirmed.
     fn lost(
         &mut self,
         mut active: ActiveClear<R, Err>,
@@ -650,7 +659,11 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         at: Instant,
         effects: &mut Vec<ClearEffect<R, D>>,
     ) {
-        let Some(leave) = take_held(&active.held) else {
+        let Ok(leave) = take_held(&active.held) else {
+            self.active = Some(active);
+            return;
+        };
+        let Some(leave) = leave else {
             self.coordinator.report_failed(active.ticket.generation, ClearSubsystem::EngineSidecars).ok();
             self.sync_gate_end();
             let failure = error.map_or_else(|| self.phase_failure(), ClearFailure::Other);
@@ -680,7 +693,7 @@ impl<R, D, Err> DataClearState<R, D, Err> {
                 self.tell(active.ticket, ClearFailure::ForeignRoot, effects);
             }
             PassEnd::Kept(writers) if !active.has_removed() => {
-                if let Some(leave) = take_held(&active.held) {
+                if let Ok(Some(leave)) = take_held(&active.held) {
                     self.coordinator.stopped(leave, held_up_by(&writers)).ok();
                 }
                 self.sync_gate_end();

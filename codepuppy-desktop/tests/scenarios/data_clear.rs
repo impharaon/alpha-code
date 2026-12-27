@@ -139,6 +139,8 @@ struct WalletPages {
     is_owned: AtomicBool,
     /// The system does not remove them now.
     refuses: AtomicBool,
+    /// It takes them away only once this was told.
+    waits: Mutex<Option<Receiver<()>>>,
 }
 
 impl AccountEpochSink for WalletPages {
@@ -148,6 +150,9 @@ impl AccountEpochSink for WalletPages {
     }
 
     fn wipe_ended_epochs(&self) -> EpochWipeReport {
+        if let Some(told) = self.waits.lock().unwrap().take() {
+            told.recv().ok();
+        }
         let mut stored = self.stored.lock().unwrap();
         if stored.is_empty() || self.is_owned.load(Ordering::SeqCst) {
             return EpochWipeReport::default();
@@ -980,6 +985,7 @@ fn start_with_wallet(outside: &Outside, root: &TempRoot) -> (DesktopHost, Window
         stored: Mutex::new(BTreeSet::from(["wallet-epoch-1-a"])),
         is_owned: true.into(),
         refuses: true.into(),
+        waits: Mutex::default(),
     });
     let mut composed = outside.compose(root, CompositionProfile::Production).unwrap();
     composed.environment.pty = Some(Arc::<Terminals>::default());
@@ -1270,6 +1276,33 @@ fn a_data_clear_names_connector_credentials_that_could_not_be_deleted() {
         matches!(&err, Some(HostError::ClearStayed(left)) if left.connectors),
         "stayed connector keys must set connectors=true: {err:?}"
     );
+}
+
+/// The system takes its time to remove the pages of the wallet when the user quits: the application ends in the time
+/// it has, and what the clear came to is not confirmed.
+#[test]
+fn quitting_while_a_clear_removes_takes_no_longer_than_it_may() {
+    let root = TempRoot::new("clear-quit-late", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt, pages) = start_with_wallet(&outside, &root);
+    let ((tell, told), (ended, has_ended)) = (channel(), channel::<()>());
+    *pages.waits.lock().unwrap() = Some(told);
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
+    poll_until(&host, "the pages of the wallet", |_| pages.waits.lock().unwrap().is_none());
+    // Nobody waits for ever, should the application do.
+    let late = std::thread::spawn(move || {
+        has_ended.recv_timeout(Duration::from_secs(12)).ok();
+        tell.send(()).ok();
+    });
+
+    let (within, since) = (Duration::from_secs(2), Instant::now());
+    let report = host.shutdown(within);
+    let took = since.elapsed();
+    assert!(took < within * 3, "it ended after {took:?}");
+    assert!(report.unconfirmed_work > 0, "{report:?}");
+    assert!(matches!(host.clear_phase(), ClearPhase::Wiping { .. }), "{:?}", host.clear_phase());
+    ended.send(()).unwrap();
+    late.join().unwrap();
 }
 
 /// #6: When the data root directory is moved aside and another directory takes its path, clearing all data

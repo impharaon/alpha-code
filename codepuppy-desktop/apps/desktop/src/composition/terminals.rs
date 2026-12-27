@@ -487,7 +487,7 @@ pub(super) mod tests {
             action: String::from("external_directory"),
             save: vec![format!("{}/*", real_root.as_str())],
             policy: None,
-            directory_write: false,
+            access: None,
         };
         let Some(RememberPlan::CapabilityRules(rules)) =
             remember_plan(&read_facts, Some(&basis), SavedAt::parse("2026-12-25").unwrap())

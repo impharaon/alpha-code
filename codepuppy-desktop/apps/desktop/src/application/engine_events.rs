@@ -16,7 +16,7 @@ use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport, risk_from_metadata};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
-use codepuppy_permissions::{PolicyBasis, RememberBasis};
+use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
 use codepuppy_session::{ChatListing, LiveEngine};
@@ -1154,14 +1154,8 @@ fn remember_basis(asked: &EngineApproval) -> RememberBasis {
         binding_digest: asked.binding_digest().map(str::to_owned),
         directory: asked.policy_directory().map(str::to_owned),
     });
-    let directory_write = asked.action == EXTERNAL_DIRECTORY_ACTION
-        && asked
-            .metadata
-            .get("directoryAccess")
-            .and_then(|access| access.get("access"))
-            .and_then(serde_json::Value::as_str)
-            == Some("write");
-    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy, directory_write }
+    let access = FolderAccess::stated(&asked.action, &asked.metadata);
+    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy, access }
 }
 
 /// Everything below `folder`, as a request names it.
@@ -1174,12 +1168,11 @@ fn whole(folder: &str) -> String {
 /// targets name, or what `opens_alone` says is opened as itself, are exactly what it asks to use. `None` for a request
 /// to read, and for one that names more or less than it asks for.
 fn folders_to_write(asked: &EngineApproval, opens_alone: impl Fn(&str) -> bool) -> Option<Vec<String>> {
-    let access = asked.metadata.get("directoryAccess")?;
-    if asked.action != EXTERNAL_DIRECTORY_ACTION || access.get("access")?.as_str()? != "write" {
+    if FolderAccess::stated(&asked.action, &asked.metadata) != Some(FolderAccess::Write) {
         return None;
     }
     let (mut opened, mut named): (Vec<String>, BTreeSet<String>) = Default::default();
-    for target in access.get("targets")?.as_array()? {
+    for target in asked.metadata.get("directoryAccess")?.get("targets")?.as_array()? {
         let [path, folder] = ["absolute", "directory"].map(|name| target.get(name).and_then(serde_json::Value::as_str));
         let (path, folder) = (path?, folder?);
         let opens = if opens_alone(path) { path } else { folder };
@@ -3865,6 +3858,26 @@ mod tests {
         let project = host.core.borrow().workspace.snapshot().open[0].directory.clone();
         let make = r#"mkdir -p "$1" && cd "$1" && pwd -P"#;
         shell(make, &format!("{}-{name}", project.as_str()))
+    }
+
+    /// Ruled 2026-12-27: the card about a folder outside of the project names what is to be done there, which is what
+    /// "always" keeps. A request that does not say has nothing to name.
+    #[test]
+    fn a_card_about_a_folder_names_what_is_to_be_done_there() {
+        let (host, engine, window) = chat("folder-access");
+        let folder = folder_beside(&host, "named");
+        let (file, whole) = (format!("{folder}/notes.md"), format!("{folder}/*"));
+        let named = ["write", "read", "later"].map(|access| {
+            ask_to_write(&host, &engine, &format!("per_{access}"), access, (&[&whole], &[(&file, &folder)]));
+            let page = host.page(window).unwrap();
+            let named = page.component::<Text>("conversation/approval:scope").map(|named| named.words.clone());
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            named
+        });
+        let words = codepuppy_ui::I18nCatalog::new(Locale::ZhCn);
+        let says = |access| Some(ChoiceLabel::from(words.text(access).to_owned()));
+        assert_eq!(named, [says(Message::ApprovalEditsFiles), says(Message::ApprovalReadsFiles), None]);
     }
 
     /// The request as `approveRefusedWrites` of `packages/ext/src/policy/index.ts` makes it.

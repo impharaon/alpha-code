@@ -68,6 +68,26 @@ impl ApprovalChoice {
     }
 }
 
+/// What a tool is to do in a folder outside of the project. The engine says it of each tool, in one place
+/// (`packages/ext/engine/file-access-transform.ts`); the card names it, and "always" keeps that and no more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderAccess {
+    Read,
+    Write,
+}
+
+impl FolderAccess {
+    /// What the request for `action` states in its `metadata`; `None` where it is about no such folder or does not say.
+    pub fn stated(action: &str, metadata: &serde_json::Value) -> Option<Self> {
+        let access = metadata.get("directoryAccess").filter(|_| action == EXTERNAL_DIRECTORY_ACTION)?;
+        match access.get("access")?.as_str()? {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            _ => None,
+        }
+    }
+}
+
 /// The identity-axis policy facts carried on `metadata.policy` of a request (`PermissionDialog.tsx`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyBasis {
@@ -91,9 +111,9 @@ pub struct RememberBasis {
     pub save: Vec<String>,
     /// Present for identity-axis requests (`metadata.policy` is an object).
     pub policy: Option<PolicyBasis>,
-    /// True when `metadata.directoryAccess.access == "write"`. A write request without verified
-    /// `target_identity` is never saved as a read grant or through `request.save`.
-    pub directory_write: bool,
+    /// What it is to do in the folder it asks for. A write request without verified `target_identity` is never
+    /// saved as a read grant or through `request.save`.
+    pub access: Option<FolderAccess>,
 }
 
 /// The one plan for what "always allow" saves for an approval card.
@@ -143,7 +163,7 @@ pub fn remember_plan(facts: &ApprovalFacts, basis: Option<&RememberBasis>, saved
             return persistable_rules_for_call(facts, saved_at).ok().map(RememberPlan::CapabilityRules);
         }
         if basis.action == EXTERNAL_DIRECTORY_ACTION {
-            if basis.directory_write || basis.save.is_empty() {
+            if basis.access == Some(FolderAccess::Write) || basis.save.is_empty() {
                 return None;
             }
             // Remember only the literal folder(s) the card itself names (`facts.normalized_resources`),
@@ -192,7 +212,7 @@ impl CapabilityRulesDocument {
             && let Some(basis) = basis.filter(|basis| basis.policy.is_none())
         {
             if basis.action == EXTERNAL_DIRECTORY_ACTION {
-                !basis.directory_write
+                basis.access != Some(FolderAccess::Write)
                     && (self.remembers_action_in(
                         partitions,
                         EXTERNAL_DIRECTORY_READ_ACTION,
@@ -275,7 +295,7 @@ mod tests {
                 binding_digest,
                 directory: Some(String::from("/work/repo")),
             }),
-            directory_write: false,
+            access: None,
         };
 
         // Identity-axis: local/remote MCP connector and cloud tool with policy + bindingDigest.
@@ -349,8 +369,7 @@ mod tests {
                 false,
             ),
         ] {
-            let basis =
-                RememberBasis { action: action.to_owned(), save: save.clone(), policy: None, directory_write: false };
+            let basis = RememberBasis { action: action.to_owned(), save: save.clone(), policy: None, access: None };
             let plan = remember_plan(&call_facts, Some(&basis), saved());
             let expected = vec![CapabilityRule::from(CapabilityGrant {
                 action: expected_action.to_owned(),
@@ -359,16 +378,15 @@ mod tests {
                 saved_at: saved(),
             })];
             assert_eq!(plan, Some(RememberPlan::CapabilityRules(expected)), "{action}");
-            let empty_save =
-                RememberBasis { action: action.to_owned(), save: Vec::new(), policy: None, directory_write: false };
+            let empty_save = RememberBasis { action: action.to_owned(), save: Vec::new(), policy: None, access: None };
             assert_eq!(remember_plan(&call_facts, Some(&empty_save), saved()), None, "{action} empty save");
         }
-        // An unverified directory write (`directory_write: true` without `target_identity`) must never save as read.
+        // A directory write without `target_identity` is unverified and must never save as read.
         let unverified_write = RememberBasis {
             action: String::from("external_directory"),
             save: vec![String::from("/outside/*")],
             policy: None,
-            directory_write: true,
+            access: Some(FolderAccess::Write),
         };
         assert_eq!(
             remember_plan(&facts(ApprovalAction::Tool, &["/outside/*"]), Some(&unverified_write), saved()),
@@ -379,13 +397,13 @@ mod tests {
         assert_eq!(
             remember_plan(
                 &shell,
-                Some(&RememberBasis { action: "shell".into(), save: vec![], policy: None, directory_write: false }),
+                Some(&RememberBasis { action: "shell".into(), save: vec![], policy: None, access: None }),
                 saved()
             ),
             None
         );
         let shell_with_save =
-            RememberBasis { action: "shell".into(), save: vec!["ls *".into()], policy: None, directory_write: false };
+            RememberBasis { action: "shell".into(), save: vec!["ls *".into()], policy: None, access: None };
         let Some(RememberPlan::CapabilityRules(rules)) = remember_plan(&shell, Some(&shell_with_save), saved()) else {
             panic!("shell with save is rememberable");
         };
@@ -393,6 +411,18 @@ mod tests {
         assert!(
             matches!(&rules[0].selector, PolicySelector::Capability(grant) if grant.exact && grant.resource == "ls")
         );
+    }
+
+    #[test]
+    fn what_is_to_be_done_in_a_folder_is_what_the_request_for_it_states() {
+        let states = |action: &str, access: &str| {
+            FolderAccess::stated(action, &serde_json::json!({ "directoryAccess": { "access": access, "targets": [] } }))
+        };
+        let folder = EXTERNAL_DIRECTORY_ACTION;
+        assert_eq!(states(folder, "read"), Some(FolderAccess::Read));
+        assert_eq!(states(folder, "write"), Some(FolderAccess::Write));
+        assert_eq!([states(folder, "later"), states("edit", "write")], [None; 2]);
+        assert_eq!(FolderAccess::stated(folder, &serde_json::Value::Null), None);
     }
 
     #[test]
@@ -409,7 +439,7 @@ mod tests {
             action: String::from("external_directory"),
             save: vec![String::from("/outside/*")],
             policy: None,
-            directory_write: false,
+            access: None,
         };
         let Some(RememberPlan::CapabilityRules(rules)) = remember_plan(&read_facts, Some(&basis), saved()) else {
             panic!("external read with save must be rememberable");

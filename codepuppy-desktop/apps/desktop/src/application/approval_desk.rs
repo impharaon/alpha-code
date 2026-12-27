@@ -1916,7 +1916,7 @@ mod tests {
                         binding_digest: dig.map(str::to_owned),
                         directory: Some(String::from("/work/repo")),
                     }),
-                    directory_write: false,
+                    access: None,
                 }),
             );
             desk.pending().last().unwrap().presented()

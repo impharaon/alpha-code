@@ -164,7 +164,7 @@ impl World {
             binding_digest: Some(digest()),
             directory: Some(String::from("/work/repo")),
         });
-        let basis = RememberBasis { action: TOOL.to_owned(), save: Vec::new(), policy, directory_write: false };
+        let basis = RememberBasis { action: TOOL.to_owned(), save: Vec::new(), policy, access: None };
         self.asks(id, facts, Some(basis))
     }
 

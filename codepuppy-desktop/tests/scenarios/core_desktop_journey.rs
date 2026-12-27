@@ -776,7 +776,7 @@ fn custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_varian
 #[test]
 fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_written_back() {
     use codepuppy_models::custom_providers::CustomProviderEdit;
-    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
     let root = TempRoot::new("t22-clear", BuildChannel::Dev);
     let composition = sealed_composition(&root);
     write_engine_models(&composition, &[(PLATFORM, "fable")]);
@@ -807,10 +807,9 @@ fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_writte
     assert_eq!(host.pending_approvals().len(), 1);
     assert!(host.models_snapshot().custom_providers.is_some());
 
-    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
-    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
-    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
-    let done = host.complete_clear(generation).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
+    host.flush_background();
+    let done = host.clear_phase();
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
     host.flush_background();
 

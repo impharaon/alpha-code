@@ -1919,8 +1919,12 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
         cloud.wait_entered(1);
         assert!(recorded(), "a dispatch is recorded before it leaves");
 
-        // A caller that does not wait long enough is told so, and nothing went.
-        assert!(host.begin_clear(ClearLevel::Data, 50).is_err() && recorded());
+        // Whoever does not get the answer in time is told so, and nothing went.
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
+        poll_until(&host, "the end of its patience", |host| {
+            !matches!(host.clear_phase(), ClearPhase::Quiescing { .. })
+        });
+        assert!(host.job_error(window).is_some() && recorded());
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
 
         host.clear_as_asked(window, ClearLevel::Data).unwrap();

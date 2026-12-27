@@ -12,7 +12,7 @@ use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, ClashingPlace, DocumentState, DomainError as SettingsError,
+    CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError,
     SettingsService, ShownTo, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
@@ -106,9 +106,8 @@ pub struct WindowSettings {
 /// `in_effect` on.
 pub fn capability_view(
     stored: &Result<CapabilityDocument, CapabilityEditError>,
-    typed: Option<&String>,
+    draft: Option<&CapabilityDraft>,
     saving: bool,
-    clashes: &[ClashingPlace],
     file: &Path,
     in_effect: InEffect,
 ) -> CapabilityDocumentView {
@@ -121,7 +120,7 @@ pub fn capability_view(
             return CapabilityDocumentView { status, text, counts: None, problem, clashes: Vec::new() };
         }
     };
-    let text = typed.unwrap_or(&stored.text).clone();
+    let text = draft.map_or(stored.text.as_str(), CapabilityDraft::text).to_owned();
     let status = if saving {
         CapabilityDocumentStatus::Saving
     } else if text == stored.text {
@@ -140,11 +139,11 @@ pub fn capability_view(
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
     // Taken back to what is stored, the text meets nothing.
-    let clashes = clashes.iter().filter(|_| status == CapabilityDocumentStatus::Edited).map(|place| ClashView {
-        place: place.name.clone(),
-        stored: place.stored.clone(),
-        typed: place.typed.clone(),
-    });
+    let clashes = draft
+        .map_or(&[][..], CapabilityDraft::clashes)
+        .iter()
+        .filter(|_| status == CapabilityDocumentStatus::Edited)
+        .map(|place| ClashView { place: place.name.clone(), stored: place.stored.clone(), typed: place.typed.clone() });
     CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
 }
 

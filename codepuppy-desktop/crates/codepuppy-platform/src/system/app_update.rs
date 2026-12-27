@@ -30,9 +30,13 @@ use crate::release_manifest::{
     ArtifactArch, ArtifactKind, ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError,
     ReleaseVersion, UpdateExpectation, host_artifact_platform, observe_file, verify_release_manifest,
 };
+pub use course::{
+    AfterHandOver, Found, HandedOver, UpdateCourse, UpdateState, UpdateStep, look_for_newer, put_in_place,
+};
 use fetch::{Cut, fetch};
 use installed_app::InstalledApp;
 
+mod course;
 mod fetch;
 #[cfg(target_os = "macos")]
 mod installed_app;

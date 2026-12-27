@@ -781,6 +781,26 @@ fn l1r_telemetry_credential_no_purpose_exists_that_telemetry_could_be_sent_with(
     assert_eq!(tokens.len(), expected.len(), "no token serves two uses");
 }
 
+/// A clear may be cut short anywhere: the note that the sign-in is over is there before the first slot goes.
+#[test]
+fn a_credentials_clear_notes_the_sign_in_to_be_over_before_it_removes_anything() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let over = StoreEvent::NotedOver(epoch.next());
+    let refused = || Err(MutationFailure::definite(StorageFailure::PermissionDenied));
+    for refuses in [true, false] {
+        let seen = std::cell::RefCell::new(Vec::new());
+        h.service.forget_all_credentials_by(|slot| {
+            seen.borrow_mut().push((slot, h.store.events().last() == Some(&over)));
+            if refuses { refused() } else { Ok(()) }
+        });
+        if refuses {
+            assert_eq!(*seen.borrow(), CredentialSlot::ALL.map(|slot| (slot, true)));
+        }
+        assert_eq!(h.service.sign_in_left(), refuses.then_some(SignInLeft::Noted));
+    }
+}
+
 /// However an account ends, none of its credentials is handed out from that moment on.
 #[test]
 fn l1r_telemetry_credential_no_use_outlives_the_account_it_was_granted_to() {

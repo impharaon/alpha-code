@@ -1187,17 +1187,6 @@ impl HostCore {
         self.windows.redraw(window);
     }
 
-    /// Opens the extensions host over `ledger` in place of the one held (whose ledger closes with
-    /// it) and shows what it holds. The worker is idle whenever this runs: a data clear finished
-    /// every queued job first.
-    pub(super) fn reopen_extensions(&mut self, ledger: crate::composition::PackagesLedger) {
-        let generation = self.server.generation();
-        let snapshot = self.extensions.runtime_snapshot.clone();
-        let look = put_ledger(&self.extensions.host, ledger, snapshot, generation, self.kernel.clock.as_ref());
-        self.extensions.show(look);
-        self.extensions.asked.reset();
-    }
-
     /// Opens the ledger once more that could not be read, behind every change that is queued.
     pub(super) fn retry_extensions(&mut self) -> Result<(), HostError> {
         let scope = &self.extensions;

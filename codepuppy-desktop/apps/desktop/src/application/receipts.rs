@@ -643,7 +643,7 @@ mod tests {
 
         // Credentials clear stops credential renewals, never user text on Host or Folder lanes.
         let cred = host("clearing-credentials");
-        let _gen = cred.begin_clear(ClearLevel::Credentials, 5_000).unwrap();
+        cred.begins_to_clear(cred.open_window(Surface::Settings).window(), ClearLevel::Credentials);
         assert_eq!(cred.core.borrow().may_begin(), Err(NotNow::Clearing(ClearLevel::Credentials)));
         assert_eq!(
             cred.core.borrow_mut().submit(notes.job(LaneName::Renewal, "renew").by_itself()),
@@ -658,7 +658,7 @@ mod tests {
 
         // Data clear stops every by-itself writer into the data root.
         let data = host("clearing-data");
-        let _gen = data.begin_clear(ClearLevel::Data, 5_000).unwrap();
+        data.begins_to_clear(data.open_window(Surface::Settings).window(), ClearLevel::Data);
         assert_eq!(data.core.borrow().may_begin(), Err(NotNow::Clearing(ClearLevel::Data)));
         for lane in [LaneName::Host, LaneName::Folder, LaneName::Renewal] {
             assert_eq!(

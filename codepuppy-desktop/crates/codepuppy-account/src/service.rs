@@ -526,6 +526,13 @@ impl AccountService {
     /// and its slot removed. The login discovery is not a credential and stays. The outcome
     /// reports the first slot that could not be removed.
     pub fn forget_all_credentials(&self) -> Applied {
+        self.forget_all_credentials_by(|slot| self.ports.clear(slot))
+    }
+
+    /// The same where `remove` takes each slot away as [`Ports::clear`] does: a clear of the data root knows
+    /// which file is in it. The stored sign-in is noted to be over before it goes, so it is over in the next run
+    /// wherever the application ends.
+    pub fn forget_all_credentials_by(&self, remove: impl Fn(CredentialSlot) -> Persisted) -> Applied {
         let mut state = self.state();
         state.next_epoch();
         self.settled.notify_all();
@@ -536,10 +543,13 @@ impl AccountService {
         state.byok = ByokKeyTable::default();
         state.byok_known = true;
         state.env_secrets = AllowedEnvSecrets::default();
+        let left = self.ports.note_sign_in_over(state.epoch).map_or(SignInLeft::Unnoted, |()| SignInLeft::Noted);
         let mut persisted = Ok(());
         for slot in CredentialSlot::ALL {
-            let cleared =
-                if slot == CredentialSlot::Auth { self.end_stored(&mut state) } else { self.ports.clear(slot) };
+            let cleared = remove(slot);
+            if slot == CredentialSlot::Auth {
+                state.left = cleared.is_err().then_some(left);
+            }
             if persisted.is_ok() {
                 persisted = cleared;
             }

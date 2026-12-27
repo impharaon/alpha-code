@@ -47,13 +47,13 @@ use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, KeyPlatform};
 use codepuppy_ui::{
     Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
 };
-#[cfg(test)]
-use codepuppy_workspace::DataClearCoordinator;
 use codepuppy_workspace::{
-    AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
-    Command as WorkspaceCommand, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId,
-    MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
+    AppStateCommand, AppStateDocument, ClearError, ClearLevel, ClearPhase, Command as WorkspaceCommand, DeepLinkError,
+    DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot,
+    WorkspaceService,
 };
+#[cfg(test)]
+use codepuppy_workspace::{ClearSubsystem, DataClearCoordinator};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction, TimelineScroll};
@@ -256,6 +256,8 @@ pub enum HostError {
     ClearNotStopped(BTreeSet<ClearWriterKind>),
     #[error("some cleared parts stayed on this computer: {0:?}")]
     ClearStayed(ClearLeftBehind),
+    #[error("{0}; some cleared parts stayed on this computer: {1:?}")]
+    ClearStayedAfter(Box<Self>, ClearLeftBehind),
     #[error("the window has no chat workspace")]
     NoWorkspace,
     #[error(transparent)]
@@ -442,7 +444,7 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
-        let data_clear = ClearScope::start(wiper, engine_database);
+        let data_clear = ClearScope::start(wiper, &engine_database);
         let settings =
             SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(

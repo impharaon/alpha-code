@@ -14,7 +14,7 @@
 //! the host which of the two a window heard last.
 //!
 //! [`CapabilityDesk`] keeps what the windows know of the capability document (`config.jsonc`), which
-//! another writer commits: the text as last read and what each window's edit of it started from.
+//! another writer commits: the text as last read and which texts are on their way to it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,7 +24,7 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, CapabilityEditService, ClashingPlace, DomainError as SettingsError,
+    CapabilityDocument, CapabilityDraft, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
@@ -112,12 +112,8 @@ impl WriterState {
             SettingsEdit::Page(action) => apply(&self.service, shown, action),
             SettingsEdit::NewChatModel(reference) => set_new_chat_model(shown, reference),
         };
-        // Whether and how much memory goes along holds for engines that run already. Both a memory setting
-        // edit and a Reload (external hand-edit) refresh `memory-context/` and report whether engines heard it.
-        let carries = matches!(
-            &job.edit,
-            SettingsEdit::Page(action) if action.sets_memory() || *action == SettingsAction::Reload
-        );
+        // Whether and how much memory goes along holds for engines that run already.
+        let carries = matches!(&job.edit, SettingsEdit::Page(action) if action.sets_memory());
         let can_sync = match &effect {
             SettingsEffect::Committed { .. } => true,
             SettingsEffect::Read => self.service.shared_snapshot().ui.is_some(),
@@ -171,17 +167,12 @@ impl CapabilityDesk {
         self.service.clone()
     }
 
-    /// The document with `typed`, the text of the window it is shown in, which met `clashes` when it was saved.
-    /// What is stored counts from `in_effect` on.
-    pub fn view(
-        &self,
-        typed: Option<&String>,
-        clashes: &[ClashingPlace],
-        in_effect: InEffect,
-    ) -> Option<CapabilityDocumentView> {
-        let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
+    /// The document with what was typed over it in the window it is shown in. What is stored counts from
+    /// `in_effect` on.
+    pub fn view(&self, draft: Option<&CapabilityDraft>, in_effect: InEffect) -> Option<CapabilityDocumentView> {
+        let saving = draft.is_some_and(|draft| self.saving.iter().any(|(_, text)| text == draft.text()));
         let file = self.service.as_ref()?.ports().path();
-        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, clashes, file, in_effect))
+        self.stored.as_ref().map(|stored| capability_view(stored, draft, saving, file, in_effect))
     }
 
     /// Whether what was last read has no effect: the engine goes on with the last one it could use.

@@ -22,7 +22,7 @@ pub use diagnostics::{ProblemView, StartedView};
 pub use general::GeneralToggle;
 pub(crate) use general::{FOLLOWUP_KEY, FONT_SIZE_KEY, LANGUAGE_KEY, OPEN_FILES_WITH_KEY};
 pub use memory::{MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS};
-pub use notifications::AlertKind;
+pub use notifications::{AlertKind, Told};
 pub use runtimes::{ComponentAction, ComponentId, ComponentState, ComponentView, VersionView};
 pub(crate) use shortcuts::listed_commands;
 pub use shortcuts::{ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by};

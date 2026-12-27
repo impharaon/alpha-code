@@ -1846,6 +1846,11 @@ impl ExtensionsHost {
         self.store.manifest_scans()
     }
 
+    /// Whether what is installed is not known: the ledger could not be opened, or a clear closed it.
+    pub(super) const fn is_unreadable(&self) -> bool {
+        self.store.is_unreadable()
+    }
+
     /// The open ledger, or `None` when this data root has none yet.
     fn existing(&self) -> Result<Option<&PackagesDb>, CustomizationError> {
         self.store.existing().map_err(CustomizationError::LedgerUnavailable)
@@ -1921,7 +1926,7 @@ impl ExtensionsHost {
             turned: self.turns.turned().to_vec(),
             builtin: self.committed.builtin.clone(),
             is_not_loaded: self.loads.is_behind(),
-            is_unreadable: self.store.is_unreadable(),
+            is_unreadable: self.is_unreadable(),
             key_store_unavailable: self.committed.secrets.has_waiting(),
             engine: self.present(),
             install_ended_by_account_change: self.install_account.has_ended_notice(),

@@ -989,7 +989,7 @@ export const COMMANDS: Record<string, Binding> = {
         "assert_eq!(host.presented(id_of(&other)).unwrap().font_size, 14);",
       ],
     },
-    seen: ["ClearData", "ClearLevel::Data", "begin_clear"],
+    seen: ["ClearData", "ClearLevel::Data", "clear_as_asked"],
     says: { gap: "清完应用不退出" },
     native: /^data\.clear$/,
     published: /^label:清除数据/,

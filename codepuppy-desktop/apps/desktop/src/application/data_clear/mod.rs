@@ -1,9 +1,8 @@
 //! Clearing what is stored, as one use case backed by [`codepuppy_storage::data_clear::DataClearState`].
 //!
-//! [`DataClearState`] holds the clear's scope, scoped [`ClearGate`], single deadline, stayed-parts
-//! set across retry passes, and unshown failure outcome until a settings window displays it. The
-//! host starts the clear, carries out [`ClearEffect`]s off the frame ([`steps`], [`host`]), and
-//! shows what is left.
+//! [`DataClearState`] says what a clear ends and removes, in which order and what stayed, and keeps the
+//! outcome until a settings window displays it. The host starts the clear, carries out its
+//! [`ClearEffect`]s ([`steps`] off the frame, [`host`] in the windows), and shows what is left.
 
 mod host;
 mod steps;
@@ -11,37 +10,31 @@ mod steps;
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests;
 
-use std::path::PathBuf;
-
 use codepuppy_storage::data_clear::{
-    Around, CLEAR_RECHECK, CLEAR_WITHIN, ClearEffect, ClearFailure, ClearReceipt, ClearTicket, ClearWriterKind,
-    DataClearState, EmptiedOutcome, ForgottenOutcome, QuiesceStep, StepEnded, TERMINALS_WITHIN, WipeStep,
-    clear_abort_reason, went,
+    Around, CLEAR_RECHECK, ClearEffect, ClearFailure, ClearReceipt, ClearTicket, ClearWriterKind, DataClearState,
+    QuiesceStep, StepEnded, WipeStep,
 };
 
-use super::extensions_host::ExtensionsLook;
-use super::sidecar_answers::ShutAnswers;
 use super::use_cases::WindowPart;
 use super::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
-use steps::{ClearedDomains, Running};
+use steps::{Running, Shown};
 
-type DesktopClearState = DataClearState<Running, Box<ClearedDomains>, Box<ExtensionsLook>, HostError>;
-pub(in crate::application) type DesktopClearReceipt = ClearReceipt<Box<ClearedDomains>, Box<ExtensionsLook>, HostError>;
-type DesktopClearEffect = ClearEffect<Running, Box<ClearedDomains>, Box<ExtensionsLook>>;
+type DesktopClearState = DataClearState<Running, Shown, HostError>;
+pub(in crate::application) type DesktopClearReceipt = ClearReceipt<Shown, HostError>;
+type DesktopClearEffect = ClearEffect<Running, Shown>;
 type DesktopClearFailure = ClearFailure<HostError>;
 
 /// The one-click data clear of the data root.
 pub(super) struct ClearScope {
     wiper: DataRootWiper,
-    /// Not there as long as no engine ran on the data root: then there is no sign-in either.
-    engine_database: PathBuf,
     clear: DesktopClearState,
-    answers_shut: Option<ShutAnswers>,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
+    /// A clear closed the ledger of the packages and came to nothing: the data root was not there any more.
+    is_ledger_closed: bool,
     /// Keeps this host's [`codepuppy_storage::ClearGate`] bound to its data root for background writers.
     _gate_reg: crate::composition::local::ClearGateRegistration,
 }
@@ -75,16 +68,18 @@ pub(super) fn failure_to_host(failure: DesktopClearFailure) -> HostError {
         ClearFailure::ForeignRoot => HostError::OperationRefused(codepuppy_ui::Message::AppDataBlocked),
         ClearFailure::NotStopped(writers) => HostError::ClearNotStopped(writers),
         ClearFailure::Stayed(left) => HostError::ClearStayed(left),
+        ClearFailure::StayedAfter(why, left) => HostError::ClearStayedAfter(Box::new(failure_to_host(*why)), left),
         ClearFailure::StoppedAt(reason) => HostError::OperationRefused(clear_error(&reason)),
         ClearFailure::Other(error) => error,
     }
 }
 
 impl ClearScope {
-    pub(super) fn start(wiper: DataRootWiper, engine_database: PathBuf) -> Self {
+    pub(super) fn start(wiper: DataRootWiper, engine_database: &std::path::Path) -> Self {
+        let wiper = wiper.with_engine_database(engine_database);
         let clear = DesktopClearState::new();
         let gate_reg = crate::composition::local::register_clear_gate(wiper.root(), Arc::clone(clear.gate()));
-        Self { wiper, engine_database, clear, answers_shut: None, left: None, _gate_reg: gate_reg }
+        Self { wiper, clear, left: None, is_ledger_closed: false, _gate_reg: gate_reg }
     }
 
     /// The folder a clear empties.
@@ -110,12 +105,6 @@ impl ClearScope {
     /// Takes any unshown clear failure waiting to be displayed on a settings window.
     pub(in crate::application) fn take_unshown_error(&mut self) -> Option<HostError> {
         self.clear.take_unshown().map(failure_to_host)
-    }
-
-    fn answer_again(&mut self) {
-        if !self.clear.is_running() {
-            self.answers_shut = None;
-        }
     }
 }
 

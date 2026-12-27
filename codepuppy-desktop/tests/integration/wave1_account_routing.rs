@@ -1368,6 +1368,50 @@ fn who_signed_out_stays_signed_out_in_later_runs_although_the_stored_sign_in_cou
     assert_eq!(is_in(&host), (AuthState::SignedIn, Some(String::from("acct_a"))));
 }
 
+/// The same with everything cleared: what says that the sign-in is over goes no sooner than the sign-in, so the
+/// application may end wherever the clear is.
+#[cfg(unix)]
+#[test]
+fn who_cleared_everything_is_signed_out_in_later_runs_although_the_stored_sign_in_could_not_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("w1-cleared-out", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let stored = composition.layout.path(LayoutKey::Auth).to_path_buf();
+    let hold = |mode| fs::set_permissions(stored.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+    let is_in = |host: &DesktopHost| {
+        let account = host.account_snapshot().unwrap();
+        (account.auth_state, account.account.map(|account| account.as_str().to_owned()))
+    };
+    let out = (AuthState::SignedOut, None);
+
+    let rt = signed_in(&composition, &Arc::new(Website::default()), false);
+    hold(0o500);
+    host_of(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
+    // The application ends after the files went and before it heard of that.
+    let deadline = std::time::Instant::now() + StepGate::PATIENCE;
+    while !(matches!(host_of(&rt).clear_phase(), ClearPhase::Wiping { .. })
+        && host_of(&rt).runtime_diagnostics().lane_loads()["engine"].unread == 1)
+    {
+        assert!(std::time::Instant::now() < deadline, "{:?}", host_of(&rt).clear_phase());
+        if !matches!(host_of(&rt).clear_phase(), ClearPhase::Wiping { .. }) {
+            host_of(&rt).poll_background();
+        }
+        std::thread::yield_now();
+    }
+    drop(rt);
+    assert!(stored.exists());
+
+    for is_held in [true, false] {
+        hold(if is_held { 0o500 } else { 0o700 });
+        let host = connected(&composition, &Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+        let _rt = runtime(host.open_window(Surface::Account), false);
+        host.poll_background();
+        host.flush_background();
+        assert_eq!(is_in(&host), out, "held: {is_held}");
+        assert_eq!(stored.exists(), is_held);
+    }
+}
+
 // ── the user's own provider keys (EP-06) ────────────────────────────────────────────────────
 
 fn provider(id: &str) -> ProviderId {
@@ -1537,6 +1581,36 @@ fn restarted(root: &TempRoot) -> (Arc<AccountLink>, DesktopHost) {
     let link = Arc::new(AccountLink::default());
     let host = linked(&sealed_composition(root), &link);
     (link, host)
+}
+
+/// The sign-ins an engine keeps behind a link in the data root are not of this application: nobody asks it to forget
+/// them, and the window names them as what stays.
+#[cfg(unix)]
+#[test]
+fn a_clear_of_the_credentials_leaves_the_sign_ins_an_engine_keeps_behind_a_link() {
+    let world = World::new("w1-clear-linked");
+    let host = world.start();
+    let window = host.open_window(Surface::Settings).window();
+    let database = world.engine.state().database.clone();
+    let folder = database.parent().unwrap();
+    let elsewhere = std::path::Path::new(world.directory().as_str()).join("elsewhere");
+    fs::remove_dir_all(folder).ok();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    let theirs = elsewhere.join(database.file_name().unwrap());
+    fs::write(&theirs, b"of somebody else").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
+    world.engine.state().sign_ins.insert(String::from("cred_elsewhere"), String::from("mcp_notes"));
+
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    production::poll_until(&host, "the clear", |host| {
+        matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+    });
+    let connectors = codepuppy_desktop::application::ClearLeftBehind { connectors: true, ..Default::default() };
+    let told = Some(codepuppy_desktop::HostError::ClearStayed(connectors));
+    assert_eq!((host.job_error(window), world.engine.state().sign_ins.len()), (told, 1));
+    assert_eq!(fs::read(&theirs).unwrap(), b"of somebody else");
+    world.nothing_left_this_computer();
 }
 
 /// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would

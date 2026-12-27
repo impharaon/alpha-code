@@ -79,7 +79,7 @@ use feature_conversation::COMPOSER;
 use feature_customization::{OPTIONS_SAVE, option_input};
 use feature_models::PickerAction;
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
-use production::account_of;
+use production::{account_of, poll_until};
 use serde_json::{Value, json};
 use support::*;
 
@@ -1029,6 +1029,60 @@ fn a_new_key_of_an_endpoint_saved_while_the_credentials_go_does_not_come_back() 
     assert_eq!(keyed(), ["my-lab"], "nothing has to be typed again");
     assert_eq!(pages.removing.overstayed(), 0);
     world.nothing_left_this_computer();
+}
+
+fn ends_clearing(host: &DesktopHost) {
+    poll_until(host, "the end of the clear", |host| {
+        matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+    });
+}
+
+/// Another directory takes the place of the data root while everything is cleared, and is gone again after it. Nothing
+/// of what is installed has gone, so it works on in this run, and a clear of the credentials finds the sign-ins.
+#[test]
+fn packages_and_their_sign_ins_are_there_again_once_the_data_root_is_back_after_a_clear() {
+    for clears_at_once in [false, true] {
+        let world = World::new("g8-clear-comes-back");
+        let payload = publish_catalog(&world.platform);
+        let pages = Arc::new(SlowPages::default());
+        let mut composed = world.compose();
+        composed.environment.web_surfaces = Some(pages.clone());
+        let host = composed.desktop_host(world.config(Some(world.directory())));
+        let mut rt = window(&host, Surface::Customization);
+        let signed = pid("package:supabase");
+        host.install_package(&connector_of(&payload, &signed)).unwrap();
+        open_installed(&mut rt, &signed);
+        press(&mut rt, "customization/detail:authorize");
+        let state = |host: &DesktopHost| host.package_state(&signed, &InstallScope::Global);
+        let is_noted = || !world.agreed().ends_with(" []");
+        let before = state(&host);
+        assert!(is_noted() && before.is_some(), "{before:?}");
+
+        pages.is_slow.store(true, SeqCst);
+        host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
+        until(&mut rt, "the removal", |_| pages.removing.entered() == 1);
+        let (root, aside) = (world.root.path.clone(), world.root.path.with_extension("aside"));
+        std::fs::remove_dir_all(&aside).ok();
+        std::fs::rename(&root, &aside).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        pages.removing.release(1);
+        ends_clearing(&host);
+        assert_eq!(host.job_error(id_of(&rt)), Some(HostError::OperationRefused(Message::AppDataBlocked)));
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::rename(&aside, &root).unwrap();
+
+        if clears_at_once {
+            // What the window heard of the first clear is still there: only how this one ended counts.
+            host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+            ends_clearing(&host);
+            let ended = host.clear_phase();
+            assert!(matches!(ended, ClearPhase::Completed { .. }), "{ended:?}");
+            assert!(!is_noted(), "it says that all of them went: {}", world.agreed());
+        } else {
+            until(&mut rt, "what is installed", |rt| state(host_of(rt)) == before);
+        }
+        world.nothing_left_this_computer();
+    }
 }
 
 /// Every file below `folder` with what is in it.

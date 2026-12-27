@@ -251,7 +251,7 @@ END"#;
             return;
         }
         use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-        use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+        use codepuppy_workspace::{ClearLevel, ClearPhase};
 
         let user = User::new();
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(user.home.clone()).unwrap() };
@@ -270,10 +270,8 @@ END"#;
             Some("http://stale.proxy:8080")
         );
 
-        let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
-        host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
-        host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
-        let done = host.complete_clear(generation).unwrap();
+        let window = host.open_window(crate::Surface::Settings).window();
+        let done = host.clear_within(window, ClearLevel::Data, Duration::from_secs(5));
         assert!(matches!(done, ClearPhase::Completed { .. }), "{done:?}");
         assert_eq!(
             codepuppy_platform::user_variable("CP_TEST_STALE_PROXY"),

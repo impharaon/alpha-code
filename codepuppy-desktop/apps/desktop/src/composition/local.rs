@@ -70,8 +70,8 @@ impl PlatformOwnedRootWiper {
 }
 
 impl RootWipePort for PlatformOwnedRootWiper {
-    fn wipe_root(&self, root: &Path) -> RootWipeOutcome {
-        Self::translate(codepuppy_platform::system::wipe::wipe_owned_root(root, self.0.as_ref()))
+    fn wipe_root(&self, root: &Path, keeps: Option<&Path>) -> RootWipeOutcome {
+        Self::translate(codepuppy_platform::system::wipe::wipe_owned_root(root, keeps, self.0.as_ref()))
     }
 
     fn wipe_subpath(&self, root: &Path, relative: &Path) -> RootWipeOutcome {
@@ -79,8 +79,14 @@ impl RootWipePort for PlatformOwnedRootWiper {
     }
 }
 
+/// What the folder at `root` is called wherever it is asked for: one that is not there yet goes by the folder it
+/// will be made in.
 fn normalize_root(root: &Path) -> PathBuf {
-    codepuppy_platform::directory_identity(root).map(|id| id.canonical).unwrap_or_else(|_| root.to_path_buf())
+    match (codepuppy_platform::directory_identity(root), root.parent(), root.file_name()) {
+        (Ok(found), ..) => found.canonical,
+        (Err(_), Some(parent), Some(name)) => normalize_root(parent).join(name),
+        _ => root.to_path_buf(),
+    }
 }
 
 fn clear_gates() -> &'static Mutex<HashMap<PathBuf, Arc<ClearGate>>> {

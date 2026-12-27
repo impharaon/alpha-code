@@ -33,7 +33,7 @@ use codepuppy_ui::Message;
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, CUT_OFF, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP, elicitation_page};
+use feature_conversation::{COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP, elicitation_page};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
 use serde_json::{Value, json};
@@ -446,6 +446,51 @@ fn a_turn_that_ends_as_the_engine_is_started_anew_is_named_also_when_that_start_
     });
     talk.is_named();
     talk.goes_on();
+    talk.quits();
+}
+
+/// A command was at work as the engine ended, and a message waited behind it. Nobody knows what the command left, so
+/// nothing goes out by itself any more: the message is shown until the user goes on, and goes out then, once.
+#[test]
+fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_not_by_itself() {
+    let mut talk = Talk::begun("lost-behind");
+    talk.world.engine.end_turn(&talk.session);
+    until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    {
+        let mut state = talk.world.engine.state();
+        state.has.insert("command", json!([{ "name": "deploy", "template": "Deploy the site:" }]));
+        state.asks_first = Some("per_1");
+    }
+    fill(&mut talk.rt, COMPOSER, "/deploy to staging");
+    press(&mut talk.rt, "conversation/send");
+    until(&mut talk.rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+    empty(&mut talk.rt, COMPOSER);
+    fill(&mut talk.rt, COMPOSER, "and tell me");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "that it waits", |rt| node(rt, HELD).is_some());
+
+    let starts = talk.world.engine.start_count();
+    talk.world.engine.crash();
+    // It comes back by itself after a moment.
+    (0..3).for_each(|_| talk.passes(1_000));
+    until(&mut talk.rt, "the next engine", |_| talk.world.engine.start_count() == starts + 1);
+    talk.waits(60);
+    refresh(&mut talk.rt);
+    assert_eq!(talk.world.engine.prompts_of("and tell me"), 0, "nobody pressed since");
+    assert!(shows(&talk.rt, "and tell me"), "{:?}", drawn(&talk.rt));
+
+    empty(&mut talk.rt, COMPOSER);
+    fill(&mut talk.rt, COMPOSER, "go on");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "both messages", |_| {
+        ["and tell me", "go on"].iter().all(|text| talk.world.engine.prompts_of(text) > 0)
+    });
+    talk.waits(60);
+    refresh(&mut talk.rt);
+    for sent in ["and tell me", "go on"] {
+        assert_eq!(talk.world.engine.prompts_of(sent), 1, "{sent}");
+    }
+    assert_eq!(talk.world.engine.state().commanded.len(), 0, "nor did the command");
     talk.quits();
 }
 

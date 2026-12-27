@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId, WindowId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -323,6 +323,8 @@ pub struct SessionService {
     started: Vec<StartedChat>,
     /// The commands nobody knows the outcome of whose chat has something new.
     lost: BTreeSet<MessageId>,
+    /// The engines that ended by themselves.
+    pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     pub(crate) shown: ShownChats,
     pub(crate) typed: TypedTexts,
     /// The windows that were closed.
@@ -968,11 +970,10 @@ impl SessionService {
     pub fn stop_call(&mut self, session: &SessionId) -> Option<EngineControl> {
         let message = self.snapshot.call_in(session).filter(|call| !call.is_stopped)?.submission.message_id.clone();
         self.snapshot.submissions.get_mut(&message)?.is_stopped = true;
-        if let Some(rec) = self.snapshot.outgoing.get_mut(&message)
-            && !matches!(rec.active_step, Some(ActiveStep::Send { .. }))
-        {
-            // Nothing of it is with the engine: what it calls is being written down.
-            rec.wish = OutgoingWish::BackToDraft;
+        let is_with_engine = |rec: &OutgoingRecord| matches!(rec.active_step, Some(ActiveStep::Send { .. }));
+        if self.snapshot.outgoing.get(&message).is_some_and(|rec| !is_with_engine(rec)) {
+            // What it calls is only being written down.
+            self.set_outgoing_wish(&message, OutgoingWish::BackToDraft);
         }
         Some(EngineControl::StopCommand { session: session.clone(), message })
     }

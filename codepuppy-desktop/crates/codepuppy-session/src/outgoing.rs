@@ -296,18 +296,22 @@ impl OutgoingWorld<'_> {
     }
 }
 
-/// Retry backoff deadline on an [`OutgoingRecord`], distinguishing queue-full refusal (woken as soon as
-/// any background lane drains) from transport/disk/probe backoff (woken on reconnect, disk recovery, or timer).
+/// What the next step of an [`OutgoingRecord`] waits for: queue-full refusal (woken as soon as any background lane
+/// drains), transport/disk/probe backoff (woken on reconnect, disk recovery, or timer), or the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RetryWait {
     At(u64),
     UntilQueue(u64),
+    /// The engine it was to go to, or that worked before it, was lost: it rests until the next message or press of the
+    /// user, and goes out with that.
+    UntilUser,
 }
 
 impl RetryWait {
     pub const fn due_ms(self) -> u64 {
         match self {
             Self::At(ms) | Self::UntilQueue(ms) => ms,
+            Self::UntilUser => u64::MAX,
         }
     }
 }
@@ -426,18 +430,37 @@ impl OutgoingRecord {
     pub(crate) fn note_failure(&mut self, now_ms: u64) {
         self.active_step = None;
         self.failures = self.failures.saturating_add(1);
-        self.retry_at_ms = Some(RetryWait::At(now_ms.saturating_add(backoff_ms(self.failures))));
+        self.waits(Some(RetryWait::At(now_ms.saturating_add(backoff_ms(self.failures)))));
     }
 
     pub(crate) fn note_queue_refused(&mut self, now_ms: u64) {
         self.active_step = None;
         self.failures = self.failures.saturating_add(1);
-        self.retry_at_ms = Some(RetryWait::UntilQueue(now_ms.saturating_add(backoff_ms(self.failures))));
+        self.waits(Some(RetryWait::UntilQueue(now_ms.saturating_add(backoff_ms(self.failures)))));
     }
 
     pub(crate) fn clear_backoff(&mut self) {
         self.failures = 0;
-        self.retry_at_ms = None;
+        self.waits(None);
+    }
+
+    /// What its next step waits for. Only the user ends the wait for the user.
+    fn waits(&mut self, until: Option<RetryWait>) {
+        if !self.waits_for_user() {
+            self.retry_at_ms = until;
+        }
+    }
+
+    /// It does not go out by itself. One that is taken back, or only asked for after a restart, goes nowhere anyway.
+    fn rests(&mut self) {
+        let goes_out = matches!(self.wish, OutgoingWish::None | OutgoingWish::Now) && !self.from_restart;
+        if self.place.is_here() && goes_out {
+            self.retry_at_ms = Some(RetryWait::UntilUser);
+        }
+    }
+
+    pub(crate) fn waits_for_user(&self) -> bool {
+        self.retry_at_ms == Some(RetryWait::UntilUser)
     }
 
     pub const fn is_backing_off(&self) -> bool {
@@ -789,8 +812,25 @@ impl SessionService {
     pub fn wake_outgoing_backoff_if(&mut self, queue_only: bool) {
         for record in self.snapshot.outgoing.values_mut() {
             if !queue_only || matches!(record.retry_at_ms, Some(RetryWait::UntilQueue(_))) {
-                record.retry_at_ms = None;
+                record.waits(None);
             }
+        }
+    }
+
+    /// The engine of `generation` ended by itself. Nobody knows what it was at, so nothing goes out by itself any more:
+    /// what waits here, or would wait here again because of it, rests until the user goes on in its chat. An engine
+    /// the host replaced is no loss.
+    pub fn engine_lost(&mut self, generation: EngineGeneration) {
+        self.lost_engines.insert(generation);
+        self.snapshot.outgoing.values_mut().for_each(OutgoingRecord::rests);
+    }
+
+    /// `id` is here again and not with `engine`. Whether it goes on by itself is up to what became of that one.
+    fn is_here_again(&mut self, id: &MessageId, engine: Option<EngineGeneration>) {
+        if engine.is_some_and(|engine| self.lost_engines.contains(&engine))
+            && let Some(record) = self.snapshot.outgoing.get_mut(id)
+        {
+            record.rests();
         }
     }
 
@@ -907,6 +947,8 @@ impl SessionService {
                 self.finish_outgoing_return_to_draft(id);
             }
             OutgoingStep::ResetToHere { id } => {
+                let was_with = self.snapshot.outgoing.get(id).filter(|rec| !rec.place.is_here());
+                let engine = was_with.and_then(|rec| rec.place.engine());
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     if matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Leaving { .. }) {
                         rec.is_unclear = true;
@@ -917,6 +959,7 @@ impl SessionService {
                     rec.clear_backoff();
                     rec.disk_dirty = true;
                 }
+                self.is_here_again(id, engine);
                 self.snapshot.submissions.remove(id);
                 self.snapshot.sync_outgoing_to_unsent();
             }
@@ -952,6 +995,7 @@ impl SessionService {
             }
             rec.note_queue_refused(now_ms);
         }
+        self.is_here_again(id, send_engine);
         self.snapshot.sync_outgoing_to_unsent();
     }
 
@@ -1089,6 +1133,7 @@ impl SessionService {
                                 rec.saved_for = None;
                                 rec.disk_dirty = true;
                             }
+                            self.is_here_again(id, Some(engine));
                             self.snapshot.submissions.remove(id);
                             self.snapshot.sync_outgoing_to_unsent();
                         }

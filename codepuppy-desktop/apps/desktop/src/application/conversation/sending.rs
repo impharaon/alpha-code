@@ -14,8 +14,8 @@ use codepuppy_session::outgoing::{
     submission_words,
 };
 use codepuppy_session::{
-    EnginePresence, LiveEngine, Looked, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat,
-    SubmissionRecord, plan_outgoing_steps, probe_outgoing,
+    EnginePresence, Looked, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
+    plan_outgoing_steps, probe_outgoing,
 };
 
 use super::*;
@@ -190,7 +190,7 @@ impl HostCore {
             }
         };
         if choice.2
-            && self.live_engine_now().is_some_and(|e| !e.fence_taken_back)
+            && self.server.live().is_some_and(|e| !e.fence_taken_back)
             && codepuppy_session::slash_call(&words).is_none()
         {
             self.kernel.lanes.prompt.has_room()?;
@@ -371,16 +371,12 @@ impl HostCore {
         }
     }
 
-    fn live_engine_now(&self) -> Option<LiveEngine> {
-        if let Some(l) = self.server.engine() {
-            let g = l.running_generation()?;
-            Some(LiveEngine { generation: g, fence_taken_back: l.keeps_out_of_the_fence_of(g) })
-        } else {
-            self.server.prompts().map(|_| LiveEngine { generation: self.server.generation(), fence_taken_back: false })
-        }
-    }
-
+    /// Has every message that is on its way take its next step. A loss of the engine is heard of first: after it
+    /// nothing goes out that the user does not send.
     pub(in crate::application) fn follow_waiting_sends(&mut self) {
+        if let Some(lost) = self.server.take_loss() {
+            self.conversation.session.engine_lost(lost);
+        }
         if self.may_begin().is_err() {
             return;
         }
@@ -401,7 +397,7 @@ impl HostCore {
             return;
         }
         for _ in 0..3 {
-            let (now_ms, cur) = (self.kernel.clock.monotonic().nanos() / 1_000_000, self.live_engine_now());
+            let (now_ms, cur) = (self.kernel.clock.monotonic().nanos() / 1_000_000, self.server.live());
             if let Some(e) = cur.filter(|_| self.server.engine().is_some()) {
                 self.conversation.session.note_retiring_fence(e.generation, e.fence_taken_back);
             }

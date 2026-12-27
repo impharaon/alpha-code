@@ -10,8 +10,7 @@ use codepuppy_contracts::session::{
 };
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
-use crate::composer::Looked;
-use crate::composer::{CallKind, SlashCall};
+use crate::composer::{CallKind, Looked, SlashCall};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, SessionService, send_prepared};
 use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, said};

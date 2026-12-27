@@ -339,6 +339,11 @@ impl SessionService {
             record.is_unclear = true;
         }
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
+        // The user goes on in this chat, and so does what rested there.
+        for rests in self.snapshot.outgoing.values_mut().filter(|rec| rec.waits_for_user() && rec.belongs_to_chat(key))
+        {
+            rests.retry_at_ms = None;
+        }
         self.snapshot.drafts.remove(key);
         self.back.remove(key);
         if confirmed.agent.is_some() {

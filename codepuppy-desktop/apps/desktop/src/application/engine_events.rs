@@ -18,8 +18,8 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, Outbound
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
-use codepuppy_session::ChatListing;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
+use codepuppy_session::{ChatListing, LiveEngine};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::{ApprovalsView, DeskWork};
@@ -117,6 +117,8 @@ pub(super) struct EngineNews {
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
     /// The sessions an engine that is gone left open: nobody knows what they are at until another one says so.
     left_open: BTreeSet<SessionId>,
+    /// The engine that ended by itself and that nothing here followed yet but the messages that wait.
+    lost: Option<EngineGeneration>,
     /// The pages say that no engine comes any more by itself.
     stays_down: bool,
     /// The list of the projects and chats, and whether the last try to read it failed.
@@ -207,6 +209,23 @@ impl ServerScope {
 
     pub(super) const fn prompts(&self) -> Option<&Arc<dyn codepuppy_session::Ports>> {
         self.prompts.as_ref()
+    }
+
+    /// The engine that runs now, and whether a folder was taken back that it may still open.
+    pub(super) fn live(&self) -> Option<LiveEngine> {
+        let Some(engine) = &self.engine else {
+            let generation = self.generation;
+            return self.prompts.as_ref().map(|_| LiveEngine { generation, fence_taken_back: false });
+        };
+        let generation = engine.running_generation()?;
+        Some(LiveEngine { generation, fence_taken_back: engine.keeps_out_of_the_fence_of(generation) })
+    }
+
+    /// The engine that ended by itself, once. What else follows from that is [due](HostCore::follow_loss).
+    pub(super) fn take_loss(&mut self) -> Option<EngineGeneration> {
+        let lost = self.engine.as_ref()?.take_loss()?;
+        self.news.lost = Some(lost);
+        Some(lost)
     }
 
     /// What hears of running turns where no engine starts on demand.
@@ -449,7 +468,7 @@ impl HostCore {
     /// nothing ran any more is not missed.
     fn follow_loss(&mut self, engine: &Arc<LazyEngine>) {
         // One that ended before it was heard of here is the last one just as well.
-        let is_lost = engine.take_loss().is_some_and(|lost| lost >= self.server.generation);
+        let is_lost = self.server.news.lost.take().is_some_and(|lost| lost >= self.server.generation);
         let is_gone = engine.running_generation().is_none() && self.server.registered.take().is_some();
         let left_a_chat = is_gone && self.conversation.runs_a_turn();
         if left_a_chat {

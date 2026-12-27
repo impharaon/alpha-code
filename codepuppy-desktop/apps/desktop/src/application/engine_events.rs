@@ -3635,7 +3635,16 @@ mod tests {
         let (host, engine, window) = chat("request-outlived");
         let here = host.chat(window).unwrap().directory;
         let gone = CanonicalDirectory::new(folder_beside(&host, "slow")).unwrap();
-        let ends = || host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
+        // It is gone, and the host has not heard of it.
+        let ends = || {
+            let engine = Arc::clone(host.core.borrow().server.engine().unwrap());
+            engine.end_running(EngineDemand::user("test"));
+            let is_gone = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(2));
+                engine.running_generation().is_none()
+            });
+            assert!(is_gone, "the engine did not end");
+        };
         let answers = silence(&host, &[&gone]);
         ask_to_write_from(&host, &engine, ("ses_1", &here), "per_late", &gone);
         until(&host, "nobody looks", || looks(&host) == 1);

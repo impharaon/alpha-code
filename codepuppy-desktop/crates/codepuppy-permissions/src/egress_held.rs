@@ -301,13 +301,14 @@ impl EgressState {
     }
 
     /// Adopts `sites` as the remembered site rules in force, withdrawing any removed site and settling
-    /// newly covered open questions.
+    /// newly covered open questions using monotonic time read while holding this state.
     pub fn adopt(
         &mut self,
         sites: EgressSitesDocument,
-        now: MonotonicInstant,
+        clock: &dyn ClockPort,
         open_fences: &[EgressProxyIdentity],
     ) -> Vec<EgressNotice> {
+        let now = clock.monotonic();
         let known = self.sites.iter().flat_map(|known| known.sites());
         let gone = known.filter(|known| !sites.sites().iter().any(|kept| kept.site == known.site));
         let gone: Vec<_> = gone.filter_map(|record| record.site.rule().ok()).collect();
@@ -391,7 +392,8 @@ impl EgressState {
     }
 
     /// Refuses the connections of `request`. Subsequent connections to the destination ask again.
-    pub fn deny(&mut self, request: &ApprovalRequestId, now: MonotonicInstant) {
+    pub fn deny(&mut self, request: &ApprovalRequestId, clock: &dyn ClockPort) {
+        let now = clock.monotonic();
         for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
             if question.allowed.is_none() {
                 question.allowed = Some(false);
@@ -444,8 +446,9 @@ impl EgressState {
         &mut self,
         engine: EngineGeneration,
         basis: Option<EgressPassBasis>,
-        now: MonotonicInstant,
+        clock: &dyn ClockPort,
     ) -> bool {
+        let now = clock.monotonic();
         if Some(engine) < self.vouching {
             return false;
         }
@@ -501,15 +504,18 @@ impl EgressState {
         notices
     }
 
-    /// Enters or joins an open question for `(proxy, fence, destination)`, emitting its initial `Waiting` notice.
+    /// Enters or joins an open question for `(proxy, fence, destination)`, reading the connection's
+    /// monotonic start instant while holding this state and emitting its initial `Waiting` notice.
     pub fn begin_hold(
         &mut self,
         proxy: usize,
         fence: EgressProxyIdentity,
         destination: &EgressDestination,
+        clock: &dyn ClockPort,
         open_fences: &[EgressProxyIdentity],
         mint_request: impl FnOnce() -> Option<ApprovalRequestId>,
-    ) -> Option<(ApprovalRequestId, Vec<EgressNotice>)> {
+    ) -> Option<(ApprovalRequestId, MonotonicInstant, Vec<EgressNotice>)> {
+        let started = clock.monotonic();
         let same = |question: &Question| {
             question.proxy == proxy && question.fence == fence && question.held.destination == *destination
         };
@@ -538,12 +544,13 @@ impl EgressState {
             request
         };
         let notices = self.say(&request, EgressWord::Waiting);
-        Some((request, notices))
+        Some((request, started, notices))
     }
 
-    /// Evaluates one step of a waiting connection at `now` (`started` + 45 s deadline, client `wanted`,
-    /// user answer and current policy). Returns `None` while the connection must keep waiting; when settled,
-    /// leaves the question and returns `(verdict, notices)`.
+    /// Evaluates one step of a waiting connection, reading `clock.monotonic()` while holding this
+    /// state (`started` + 45 s deadline, client `wanted`, user answer and current policy). Returns
+    /// `None` while the connection must keep waiting; when settled, leaves the question and returns
+    /// `(verdict, notices)`.
     #[allow(
         clippy::too_many_arguments,
         reason = "one poll step compares request, proxy identity, destination and time"
@@ -555,15 +562,17 @@ impl EgressState {
         fence: EgressProxyIdentity,
         destination: &EgressDestination,
         started: MonotonicInstant,
-        now: MonotonicInstant,
+        clock: &dyn ClockPort,
         wanted: bool,
         open_fences: &[EgressProxyIdentity],
     ) -> Option<(HeldGateVerdict, Vec<EgressNotice>)> {
+        let now = clock.monotonic();
         let deadline_nanos = HELD_CONNECTION_MILLIS * 1_000_000;
         let question = self.questions.iter().find(|question| &question.held.request == request);
         let expired = now.saturating_elapsed_since(started) >= deadline_nanos;
-        let within_deadline = |at: Option<MonotonicInstant>| {
-            !expired || at.is_some_and(|at| at.saturating_elapsed_since(started) < deadline_nanos)
+        let within_deadline = |at: Option<MonotonicInstant>| match at {
+            Some(at) => at.saturating_elapsed_since(started) < deadline_nanos,
+            None => !expired,
         };
         let has_question = question.is_some();
         let decided_at = question.and_then(|question| question.decided_at);
@@ -699,19 +708,18 @@ mod tests {
             state.judge(0, F1, &api),
             HeldGateVerdict::NeedsApproval { host: String::from("api.example.com"), port: 443 }
         );
-        let started = clock.monotonic();
-        let (r1, _) = state.begin_hold(0, F1, &api, &open, || Some(req("net_1"))).unwrap();
-        let (r2, _) = state.begin_hold(0, F1, &api, &open, || Some(req("net_2"))).unwrap();
+        let (r1, started, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+        let (r2, _, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_2"))).unwrap();
         assert_eq!((r1.as_str(), r2.as_str(), state.waiting_count()), ("net_1", "net_1", 2));
         assert_eq!(state.held_for(true, &open).len(), 1);
         assert!(state.held(&open)[0].idle, "no running work yet => idle flag set");
-        assert_eq!(state.poll_hold(&r1, 0, F1, &api, started, clock.monotonic(), true, &open), None);
+        assert_eq!(state.poll_hold(&r1, 0, F1, &api, started, &clock, true, &open), None);
 
         // Allowing once lets both waiting connections through and survives engine generation F2, not port 80 or stale F1.
         assert_eq!(state.allow(&r1, &api, dec("dec_1"), &clock, &open), (true, Vec::new()));
         for _ in 0..2 {
             assert_eq!(
-                state.poll_hold(&r1, 0, F1, &api, started, clock.monotonic(), true, &open),
+                state.poll_hold(&r1, 0, F1, &api, started, &clock, true, &open),
                 Some((HeldGateVerdict::Approved, Vec::new()))
             );
         }
@@ -726,7 +734,7 @@ mod tests {
         assert!(state.this_run_grants(&[ACCT2]).is_empty());
 
         // Data clear (`clear_this_run`) revokes ThisRun under the same account.
-        let (r3, _) = state.begin_hold(0, ACCT2, &api, &[ACCT2], || Some(req("net_3"))).unwrap();
+        let (r3, _, _) = state.begin_hold(0, ACCT2, &api, &clock, &[ACCT2], || Some(req("net_3"))).unwrap();
         assert!(state.allow(&r3, &api, dec("dec_2"), &clock, &[ACCT2]).0);
         assert_eq!(state.judge(0, ACCT2, &api), HeldGateVerdict::Approved);
         state.clear_this_run();
@@ -742,28 +750,27 @@ mod tests {
         let late = dest("late.example.com", 443);
 
         // 1) Seen card stays open after 45s timeout and after short client disconnect; unseen card leaves.
-        let t0 = clock.monotonic();
-        let (r_unseen, _) =
-            state.begin_hold(0, F1, &dest("unseen.example.com", 443), &open, || Some(req("net_u"))).unwrap();
+        let (r_unseen, t0, _) =
+            state.begin_hold(0, F1, &dest("unseen.example.com", 443), &clock, &open, || Some(req("net_u"))).unwrap();
         assert_eq!(
-            state.poll_hold(&r_unseen, 0, F1, &dest("unseen.example.com", 443), t0, t0, false, &open),
+            state.poll_hold(&r_unseen, 0, F1, &dest("unseen.example.com", 443), t0, &clock, false, &open),
             Some((HeldGateVerdict::DenyUnregistered, Vec::new()))
         );
         assert!(state.held(&open).is_empty(), "unseen card drops once waiter disconnects");
 
-        let (r_seen, _) = state.begin_hold(0, F1, &late, &open, || Some(req("net_s"))).unwrap();
+        let (r_seen, t0, _) = state.begin_hold(0, F1, &late, &clock, &open, || Some(req("net_s"))).unwrap();
         state.held_for(true, &open);
         clock.advance_millis(44_999);
-        assert_eq!(state.poll_hold(&r_seen, 0, F1, &late, t0, clock.monotonic(), true, &open), None);
+        assert_eq!(state.poll_hold(&r_seen, 0, F1, &late, t0, &clock, true, &open), None);
         clock.advance_millis(1);
 
         // Answer arrives AT 45,000ms (after deadline) BEFORE waiting connection polls: old connection MUST time out,
         // while the site/lease counts for the next try!
         let mut sites = EgressSitesDocument::default();
         sites.remember(EgressSite::of(late.host()).unwrap(), SavedAt::from_utc(clock.now_utc()));
-        state.adopt(sites, clock.monotonic(), &open);
+        state.adopt(sites, &clock, &open);
         assert_eq!(
-            state.poll_hold(&r_seen, 0, F1, &late, t0, clock.monotonic(), true, &open),
+            state.poll_hold(&r_seen, 0, F1, &late, t0, &clock, true, &open),
             Some((HeldGateVerdict::DenyTimeout, Vec::new())),
             "late answer at/after 45s deadline must never let expired connection through"
         );
@@ -782,8 +789,7 @@ mod tests {
         assert!(state.set_running(F1.engine_generation, vec![work("w1")], &open).is_empty());
 
         let a = dest("a.example.com", 443);
-        let t0 = clock.monotonic();
-        let (ra, notices) = state.begin_hold(0, F1, &a, &open, || Some(req("net_a"))).unwrap();
+        let (ra, t0, notices) = state.begin_hold(0, F1, &a, &clock, &open, || Some(req("net_a"))).unwrap();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].word, EgressWord::Waiting);
         state.held_for(true, &open);
@@ -794,7 +800,7 @@ mod tests {
 
         // Client disconnects early (`wanted == false`) -> waiterless seen card stays open.
         assert_eq!(
-            state.poll_hold(&ra, 0, F1, &a, t0, t0, false, &open),
+            state.poll_hold(&ra, 0, F1, &a, t0, &clock, false, &open),
             Some((
                 HeldGateVerdict::DenyUnregistered,
                 vec![EgressNotice {
@@ -810,7 +816,7 @@ mod tests {
         // Adopting `example.com` settles waiterless card `a.example.com` and emits Allowed!
         let mut sites = EgressSitesDocument::default();
         sites.remember(EgressSite::of("b.example.com").unwrap(), SavedAt::from_utc(clock.now_utc()));
-        let settled = state.adopt(sites, clock.monotonic(), &open);
+        let settled = state.adopt(sites, &clock, &open);
         assert_eq!(settled.len(), 1);
         assert_eq!((settled[0].request.as_str(), settled[0].word), ("net_a", EgressWord::Allowed));
         assert!(state.held(&open).is_empty());
@@ -831,8 +837,8 @@ mod tests {
             directory: CanonicalDirectory::new("/work").unwrap(),
         };
         let basis = EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 1);
-        assert!(state.set_pass_basis(F1.engine_generation, basis, clock.monotonic()));
-        assert!(!state.set_pass_basis(EngineGeneration::new(0), None, clock.monotonic()), "stale engine ignored");
+        assert!(state.set_pass_basis(F1.engine_generation, basis, &clock));
+        assert!(!state.set_pass_basis(EngineGeneration::new(0), None, &clock), "stale engine ignored");
 
         let pub_dest = dest("cdn.test", 443);
         assert_eq!(state.judge(0, F1, &pub_dest), HeldGateVerdict::AllowPublic);

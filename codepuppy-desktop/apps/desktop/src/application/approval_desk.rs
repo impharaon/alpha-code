@@ -1165,10 +1165,9 @@ impl EgressDesk {
                 EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable)?
             }
         };
-        let now = self.clock.monotonic();
         let mut state = lock(&self.state);
         let open = state.open_fences();
-        let notices = state.policy.adopt(sites.clone(), now, &open);
+        let notices = state.policy.adopt(sites.clone(), self.clock.as_ref(), &open);
         state.deliver(notices);
         Ok(sites)
     }
@@ -1207,11 +1206,10 @@ impl EgressDesk {
         let _writing = lock(&self.writing);
         let mut sites = self.read_sites().map_err(MutationFailure::definite)?;
         sites.forget(site);
-        let now = self.clock.monotonic();
         {
             let mut state = lock(&self.state);
             let open = state.open_fences();
-            let notices = state.policy.adopt(sites.clone(), now, &open);
+            let notices = state.policy.adopt(sites.clone(), self.clock.as_ref(), &open);
             state.deliver(notices);
         }
         self.close_refused();
@@ -1243,11 +1241,10 @@ impl EgressDesk {
                 },
             });
         }
-        let now = self.clock.monotonic();
         {
             let mut state = lock(&self.state);
             let open = state.open_fences();
-            let notices = state.policy.adopt(sites, now, &open);
+            let notices = state.policy.adopt(sites, self.clock.as_ref(), &open);
             state.deliver(notices);
         }
         self.changed.notify_all();
@@ -1260,11 +1257,10 @@ impl EgressDesk {
         if !sites.rollback_added(added) {
             return Ok(());
         }
-        let now = self.clock.monotonic();
         {
             let mut state = lock(&self.state);
             let open = state.open_fences();
-            let notices = state.policy.adopt(sites.clone(), now, &open);
+            let notices = state.policy.adopt(sites.clone(), self.clock.as_ref(), &open);
             state.deliver(notices);
         }
         self.close_refused();
@@ -1283,8 +1279,7 @@ impl EgressDesk {
     }
 
     fn deny(&self, request: &ApprovalRequestId) {
-        let now = self.clock.monotonic();
-        lock(&self.state).policy.deny(request, now);
+        lock(&self.state).policy.deny(request, self.clock.as_ref());
         self.changed.notify_all();
     }
 
@@ -1304,8 +1299,7 @@ impl EgressDesk {
     }
 
     pub fn set_pass_basis(&self, engine: EngineGeneration, basis: Option<EgressPassBasis>) {
-        let now = self.clock.monotonic();
-        if lock(&self.state).policy.set_pass_basis(engine, basis, now) {
+        if lock(&self.state).policy.set_pass_basis(engine, basis, self.clock.as_ref()) {
             self.changed.notify_all();
         }
     }
@@ -1351,27 +1345,25 @@ impl EgressDesk {
         destination: &EgressDestination,
         waiting: &dyn Fn() -> bool,
     ) -> EgressDecision {
-        let started = self.clock.monotonic();
         let id = proxy_identity(fence);
-        let request = {
+        let (request, started) = {
             let mut state = lock(&self.state);
             let open = state.open_fences();
-            let Some((request, notices)) =
-                state.policy.begin_hold(proxy, id, destination, &open, || self.mint_request())
+            let Some((request, started, notices)) =
+                state.policy.begin_hold(proxy, id, destination, self.clock.as_ref(), &open, || self.mint_request())
             else {
                 return denied(EgressDenyReason::ApprovalUnavailable);
             };
             state.deliver(notices);
-            request
+            (request, started)
         };
         loop {
             // Asks the proxy and the socket, so not under the lock.
             let wanted = waiting();
-            let now = self.clock.monotonic();
             let mut state = lock(&self.state);
             let open = state.open_fences();
             if let Some((verdict, notices)) =
-                state.policy.poll_hold(&request, proxy, id, destination, started, now, wanted, &open)
+                state.policy.poll_hold(&request, proxy, id, destination, started, self.clock.as_ref(), wanted, &open)
             {
                 state.deliver(notices);
                 return decision_of(verdict);
@@ -3090,6 +3082,140 @@ mod tests {
             kept,
             [String::from("cargo test")],
             "rolling back unsettled compound command must remove `cargo fmt` and preserve pre-existing `cargo test`"
+        );
+    }
+
+    #[test]
+    fn hold_reads_deadline_clock_under_state_lock_so_paused_waiter_never_admits_late_approval() {
+        use codepuppy_contracts::ports::MonotonicInstant;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct InterleavingClock {
+            inner: Arc<ManualClock>,
+            armed: AtomicBool,
+            saw_locked_read: AtomicBool,
+            on_unlocked_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            state_is_unlocked: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
+        }
+        impl ClockPort for InterleavingClock {
+            fn now_utc(&self) -> UtcTimestamp {
+                self.inner.now_utc()
+            }
+            fn monotonic(&self) -> MonotonicInstant {
+                let before = self.inner.monotonic();
+                if self.armed.load(Ordering::SeqCst) {
+                    let unlocked = lock(&self.state_is_unlocked).as_ref().is_some_and(|check| check());
+                    if unlocked && self.armed.swap(false, Ordering::SeqCst) {
+                        if let Some(fire) = lock(&self.on_unlocked_read).take() {
+                            fire();
+                        }
+                        return before;
+                    }
+                    self.saw_locked_read.store(true, Ordering::SeqCst);
+                }
+                before
+            }
+        }
+
+        let root = TestRoot::new("d8-lock-clock");
+        let manual = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
+        let clock = Arc::new(InterleavingClock {
+            inner: Arc::clone(&manual),
+            armed: AtomicBool::new(false),
+            saw_locked_read: AtomicBool::new(false),
+            on_unlocked_read: Mutex::new(None),
+            state_is_unlocked: Mutex::new(None),
+        });
+        let ids = Arc::new(SequentialIdMint::default());
+        let egress_desk =
+            EgressDesk::new(root.policy.clone(), clock.clone(), ids, Arc::new(DirectDialer::default()), [9; 16]);
+        let weak_for_probe = Arc::downgrade(&egress_desk);
+        *lock(&clock.state_is_unlocked) =
+            Some(Box::new(move || weak_for_probe.upgrade().is_some_and(|d| d.state.try_lock().is_ok())));
+
+        let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
+        egress_desk.listen(&proxy, T1).unwrap();
+        let lease = proxy.mint_engine_lease(T1).unwrap().lease;
+        let target = to("race-45s.example.com", 443);
+
+        let gate = EgressGate { desk: Arc::downgrade(&egress_desk), proxy: 0 };
+        let context = EgressRequestContext { lease, fence: T1 };
+        let ready_for_44999 = Arc::new(AtomicBool::new(false));
+        let ready_clone = Arc::clone(&ready_for_44999);
+        let clock_for_wait = Arc::clone(&clock);
+        let manual_for_wait = Arc::clone(&manual);
+        let egress_for_wait = Arc::clone(&egress_desk);
+
+        let waiter = std::thread::spawn(move || {
+            gate.await_decision(&context, &target, &|| {
+                if ready_clone.swap(false, Ordering::SeqCst) {
+                    let manual_inner = Arc::clone(&manual_for_wait);
+                    let egress_inner = Arc::clone(&egress_for_wait);
+                    let clock_inner = Arc::clone(&clock_for_wait);
+                    let approve_at_45001 = move || {
+                        manual_inner.advance_millis(2);
+                        let mut cards = ApprovalDesk::new(host_fence(), None);
+                        cards.serve_egress(Arc::clone(&egress_inner));
+                        let shown = BTreeSet::from([session("ses_a")]);
+                        cards.follow_held(&shown, &host_fence(), clock_inner.as_ref());
+                        let card = cards.pending()[0].presented();
+                        decide(
+                            &mut cards,
+                            &card,
+                            ApprovalChoice::AlwaysEverywhere,
+                            &egress_inner.documents,
+                            None,
+                            clock_inner.as_ref(),
+                        )
+                        .unwrap();
+                    };
+                    *lock(&clock_for_wait.on_unlocked_read) = Some(Box::new(approve_at_45001));
+                    clock_for_wait.armed.store(true, Ordering::SeqCst);
+                }
+                true
+            })
+        });
+
+        for _ in 0..500 {
+            if lock(&egress_desk.state).policy.waiting_count() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lock(&egress_desk.state).policy.waiting_count(), 1);
+        manual.advance_millis(44_999);
+        ready_for_44999.store(true, Ordering::SeqCst);
+        egress_desk.changed.notify_all();
+
+        for _ in 0..500 {
+            if !ready_for_44999.load(Ordering::SeqCst)
+                && (!clock.armed.load(Ordering::SeqCst) || clock.saw_locked_read.load(Ordering::SeqCst))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            clock.saw_locked_read.load(Ordering::SeqCst),
+            "poll_hold must read monotonic time while holding the EgressDesk state lock"
+        );
+        if clock.armed.swap(false, Ordering::SeqCst)
+            && let Some(fire) = lock(&clock.on_unlocked_read).take()
+        {
+            fire();
+        }
+
+        let target_again = to("race-45s.example.com", 443);
+        assert_eq!(
+            waiter.join().unwrap(),
+            TIMED_OUT,
+            "waiter paused at 44,999ms before acquiring state lock must NOT admit an approval given at 45,001ms"
+        );
+        let gate_next = EgressGate { desk: Arc::downgrade(&egress_desk), proxy: 0 };
+        assert_eq!(
+            gate_next.decide(&EgressRequestContext { lease, fence: T1 }, &target_again),
+            ALLOWED,
+            "late Always at 45,001ms still counts for the next try"
         );
     }
 }

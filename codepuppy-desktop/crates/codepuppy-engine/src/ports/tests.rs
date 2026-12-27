@@ -2009,7 +2009,7 @@ fn a_command_is_not_known_by_what_another_one_left() {
             sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
             sessions.settle_outgoing_save(id, Some(on), true, 0);
             sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
-            let waits: PreparedPrompt = sessions.snapshot().outgoing[id].to_prepared();
+            let waits: PreparedPrompt = sessions.snapshot().prepared(id).unwrap();
             let send =
                 |sent: &PromptSubmissionSnapshot, looked: Option<Looked<'_>>| send_prepared(&*engine, sent, looked);
             let receipt = send_what_did_not_arrive(&*engine, &waits, send);
@@ -2022,7 +2022,7 @@ fn a_command_is_not_known_by_what_another_one_left() {
             sessions
         };
         let found = |sessions: &SessionService, id: &MessageId| {
-            probe_outgoing(&*engine, &sessions.snapshot().outgoing[id].to_prepared())
+            probe_outgoing(&*engine, &sessions.snapshot().prepared(id).unwrap())
         };
 
         // What the chat has is written down, and then the application ends.

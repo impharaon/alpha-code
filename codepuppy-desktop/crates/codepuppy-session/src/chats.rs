@@ -206,7 +206,7 @@ impl Snapshot {
     pub(crate) fn chat_gone(&mut self, session: &SessionId) {
         self.gone.insert(session.clone());
         self.helpers.remove(session);
-        self.commands.retain(|_, (chat, _)| chat != session);
+        self.commands.retain(|_, of| &of.chat != session);
         if self.chats.remove(session).is_some() {
             self.projects.arrange(&self.chats);
         }

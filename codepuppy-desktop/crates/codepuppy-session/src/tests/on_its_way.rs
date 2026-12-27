@@ -224,8 +224,16 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
 
     // The engine answers a command when that is done, and calls its message as it likes.
     let mut sessions = SessionService::new();
-    let command = send(&mut sessions, "/deploy now");
-    sessions.begin_prompt_submission(command);
+    let id = send(&mut sessions, "/deploy now").submission().message_id.clone();
+    let on = EngineGeneration::new(1);
+    let goes = OutgoingStep::Send { id: id.clone(), engine: on };
+    sessions.begin_outgoing_step(&goes);
+    let look = crate::composer::SentCommand { name: "deploy".into(), ..Default::default() };
+    let look = PromptReceipt::held_back(crate::service::HeldBack::Command(look));
+    sessions.end_outgoing_send(&id, Some(on), look, true);
+    sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+    sessions.settle_outgoing_save(&id, Some(on), true, 0);
+    sessions.begin_outgoing_step(&goes);
     assert_eq!(shows(&sessions, &chat), [of("/deploy now", OnItsWayPlace::InChat, false)]);
     let _behind = send(&mut sessions, "behind call");
     assert_eq!(
@@ -314,6 +322,39 @@ fn a_command_is_on_its_way_until_the_engine_took_it_in() {
         };
         heard(&mut sessions, 6, event);
         assert_eq!(shows(&sessions, &chat), [], "{takes_in}: the engine took it in");
+    }
+}
+
+/// A turn that nobody says the message of begins while a command only looks at its chat, or looks at it once more. The
+/// command did not go out, so it stands there on.
+#[test]
+fn a_command_that_was_held_back_has_not_begun() {
+    use crate::composer::SentCommand;
+    use crate::service::HeldBack;
+
+    let on = EngineGeneration::new(1);
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let shows = |sessions: &SessionService| {
+        let sent = sessions.snapshot().on_its_way(&chat).into_iter();
+        sent.map(|sent| sent.said.text.clone()).collect::<Vec<_>>()
+    };
+    types(&mut sessions, &chat, "/review");
+    let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+    let send = OutgoingStep::Send { id: id.clone(), engine: on };
+    let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(on) };
+    for (look, seq) in [("its first look", 1), ("one more look", 3)] {
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&send);
+        let begins = TimelineEvent::ExecutionStarted { turn_id: None };
+        sessions.apply_live_event(session("ses_1"), live(1, seq, begins));
+        let now = SentCommand { name: "review".into(), messages: [look.into()].into(), ..Default::default() };
+        sessions.end_outgoing_send(&id, Some(on), PromptReceipt::held_back(HeldBack::Command(now)), true);
+        sessions.begin_outgoing_step(&save);
+        assert_eq!(shows(&sessions), ["/review"], "{look}: it is written down");
+        sessions.settle_outgoing_save(&id, Some(on), false, 0);
+        assert_eq!(shows(&sessions), ["/review"], "{look}: the disk did not take it");
+        sessions.apply_live_event(session("ses_1"), live(1, seq + 1, TimelineEvent::ExecutionIdle));
     }
 }
 

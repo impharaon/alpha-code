@@ -51,13 +51,7 @@ impl KeptDraft {
             Some(session) => self.key.session.as_ref() == Some(session),
             None => self.key == *key || self.key.session.is_none() && self.is_left,
         };
-        self.waits && is_here
-    }
-
-    /// The message it is.
-    fn message(&self) -> Option<&MessageId> {
-        let own = self.written.back.last().map(|own| &own.message);
-        own.or_else(|| self.after.as_ref().map(|press| &press.id))
+        self.waits.is_some() && is_here
     }
 }
 
@@ -66,7 +60,7 @@ impl Snapshot {
     fn beside(&self, key: &DraftKey) -> Vec<(DraftId, &KeptDraft)> {
         let beside = self.unsent.drafts.iter().filter(|(_, kept)| kept.is_beside(key));
         let mut beside: Vec<_> = beside.map(|(id, kept)| (*id, kept)).collect();
-        beside.sort_by_key(|(id, kept)| (&kept.after, *id));
+        beside.sort_by_key(|(id, kept)| (kept.after, *id));
         beside
     }
 
@@ -75,7 +69,7 @@ impl Snapshot {
         let beside = self.beside(key).into_iter().map(|(_, kept)| kept);
         let of = beside.filter_map(|kept| {
             let (said, comments) = (&kept.written.draft, kept.written.comments.len());
-            Some(SetAside { message: kept.message()?, said, tier: kept.written.tier, comments })
+            Some(SetAside { message: kept.waits.as_ref()?, said, tier: kept.written.tier, comments })
         });
         of.collect()
     }
@@ -95,7 +89,7 @@ impl Snapshot {
     }
 
     fn beside_as(&self, key: &DraftKey, item: &InboxItemId) -> Option<DraftId> {
-        let is_it = |kept: &KeptDraft| kept.message().is_some_and(|message| message.as_str() == item.as_str());
+        let is_it = |kept: &KeptDraft| kept.waits.as_ref().is_some_and(|message| message.as_str() == item.as_str());
         self.beside(key).into_iter().find(|(_, kept)| is_it(kept)).map(|(id, _)| id)
     }
 }

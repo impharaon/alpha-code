@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::ports::{SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{
     DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
@@ -16,7 +16,7 @@ use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::*;
 use crate::outgoing::{EnginePresence, LiveEngine, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 use crate::prompt::PromptOrigin;
-use crate::service::{HeldBack, PromptReceipt, SessionService, SubmitOutcome, probe_outgoing};
+use crate::service::{HeldBack, PromptReceipt, SessionService, SubmitOutcome, probe_outgoing, send_prepared};
 use crate::timeline::{HistoryExecution, MessageRole, TimelineEvent};
 use crate::{
     CallsUnread, Command, DraftKey, EngineControl, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
@@ -421,11 +421,11 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
         let written = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
         sessions.settle_outgoing_save(&id, Some(engine), true, 0);
         assert_eq!(next(&sessions), send);
-        assert_eq!(sessions.snapshot().outgoing[&id].to_prepared().looked(), Some(Looked::Kept(&look)));
+        assert_eq!(sessions.snapshot().prepared(&id).unwrap().looked(), Some(Looked::Kept(&look)));
 
         let mut later = SessionService::new();
         later.apply(Command::UnsentRead { texts: written }).unwrap();
-        let kept = later.snapshot().outgoing[&id].to_prepared();
+        let kept = later.snapshot().prepared(&id).unwrap();
         assert_eq!(kept.command(), Some(&look));
         for (found, asked) in [
             (ReconcileOutcome::Accepted, QueuedProbe::Delivered),
@@ -475,17 +475,138 @@ fn what_comes_while_two_commands_may_run_is_of_neither() {
         ..PromptReceipt::from(ambiguous(AmbiguousCause::Timeout))
     };
     sessions.end_outgoing_send(&first, Some(on), receipt, true);
-    let known = |sessions: &SessionService, id: &MessageId| {
-        let snapshot = sessions.snapshot();
-        let sent = snapshot.outgoing.get(id).and_then(|sent| sent.command.clone());
-        sent.or_else(|| snapshot.submissions[id].command.clone()).unwrap()
-    };
     assert!(known(&sessions, &first).has_made("msg_new", false));
     let second = goes(&mut sessions, "/review");
     for (id, name) in [(&first, "deploy"), (&second, "review")] {
         let command = known(&sessions, id);
         assert_eq!((command.name.as_str(), command.has_made("msg_new", false)), (name, false));
         assert!(command.has_made("msg_new", true), "its own name says it");
+    }
+}
+
+/// Two windows send a command to one chat, and what the first makes comes after the second had looked at it. Nobody takes
+/// that for the second one, which never went out: neither while both are of this run, nor where the first one is of an
+/// earlier run. Only one that was not handed to any engine then makes nothing any more.
+#[test]
+fn what_another_command_makes_is_no_sign_of_one_that_never_went_out() {
+    let (chat, on) = (|window| key(window, Some("ses_1")), EngineGeneration::new(1));
+    let ids = SequentialIdMint::default();
+    let types = |sessions: &mut SessionService, window, text: &str| {
+        sessions.apply(Command::EditDraft { key: chat(window), text: text.to_owned() }).unwrap();
+        let sent = sessions.prepare_prompt_submission(&chat(window), dir(), PromptOrigin::Composer, &ids).unwrap();
+        sent.submission().message_id.clone()
+    };
+    let looks = |sessions: &mut SessionService, id: &MessageId, name: &str| {
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+        sessions.settle_outgoing_save(id, Some(on), true, 0);
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        let command = SentCommand { name: name.to_owned(), messages: ["msg_old".into()].into(), ..Default::default() };
+        sessions.end_outgoing_send(id, Some(on), PromptReceipt::held_back(HeldBack::Command(command)), true);
+    };
+    let is_written = |sessions: &mut SessionService, id: &MessageId| {
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+        sessions.settle_outgoing_save(id, Some(on), true, 0);
+    };
+    let next_run = |sessions: &SessionService| {
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next
+    };
+    let cases = [
+        ("before the second one", false, true, true),
+        ("after the second one is written down", false, true, false),
+        ("in the run before", true, true, true),
+        ("in the run before, or was about to", true, true, false),
+        ("never", true, false, false),
+        ("in the run before, and left nothing", true, false, true),
+    ];
+    for (what, is_of_before, went_out, is_seen_to) in cases {
+        let mut sessions = SessionService::new();
+        let first = types(&mut sessions, 1, "/init");
+        looks(&mut sessions, &first, "init");
+        if went_out || is_seen_to {
+            is_written(&mut sessions, &first);
+        }
+        if is_seen_to {
+            sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine: on });
+        }
+        if is_of_before {
+            sessions = next_run(&sessions);
+            // No engine is asked for one it never got.
+            let is_here = sessions.snapshot().outgoing[&first].place.is_here();
+            assert_eq!(is_here, !(went_out || is_seen_to), "{what}");
+        }
+        let asked = |sessions: &mut SessionService, found: QueuedProbe| {
+            let ask = OutgoingStep::Ask { id: first.clone(), engine: on, session: session("ses_1") };
+            sessions.begin_outgoing_step(&ask);
+            sessions.settle_outgoing_ask(&first, on, found, false, 0);
+        };
+        if is_seen_to && !went_out {
+            asked(&mut sessions, QueuedProbe::Absent);
+        }
+        let second = types(&mut sessions, 2, "/review");
+        looks(&mut sessions, &second, "review");
+        is_written(&mut sessions, &second);
+        for (sessions, when) in [(&sessions, "now"), (&next_run(&sessions), "after a restart")] {
+            let of = |id| known(sessions, id).has_made("msg_init", false);
+            assert_eq!((of(&first), of(&second)), (false, !went_out), "the first one went out {what}: {when}");
+        }
+
+        // It goes out all the same: what its chat has is what it was.
+        let engine = Looking;
+        let sent = sessions.snapshot().prepared(&second).unwrap();
+        let receipt = send_prepared(&engine, sent.submission(), sent.looked());
+        assert_eq!((receipt.held_back, receipt.admission), (None, PromptAdmission::Admitted), "{what}");
+        let others = |command: &SentCommand| command.others.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(receipt.command.as_ref().map(others), Some(others(&known(&sessions, &second))), "{what}");
+        if went_out {
+            continue;
+        }
+
+        // Nobody asks once more what became of one that did nothing: sent again it looks at its chat, and goes.
+        if is_seen_to {
+            (1..=3).for_each(|_| asked(&mut sessions, QueuedProbe::StillUnknown));
+        } else {
+            sessions.finish_outgoing_return_to_draft(&first);
+        }
+        sessions.apply(Command::ChatShown { key: chat(3) }).unwrap();
+        assert_eq!(sessions.snapshot().drafts[&chat(3)].text, "/init");
+        let again = sessions.prepare_prompt_submission(&chat(3), dir(), PromptOrigin::Composer, &ids).unwrap();
+        let before = is_seen_to.then(|| known(&sessions, &first));
+        assert_eq!(again.looked(), before.as_ref().map(Looked::Kept), "{what}");
+    }
+}
+
+/// What the message `id` went out as.
+fn known(sessions: &SessionService, id: &MessageId) -> SentCommand {
+    sessions.snapshot().command_of(id).unwrap().clone()
+}
+
+/// An engine that runs every command, in a chat that has one message.
+struct Looking;
+
+impl PromptTransportPort for Looking {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        panic!("{:?} is a command", submission.text)
+    }
+
+    fn called(&self, _: &CanonicalDirectory, _: &str, _: Option<CallKind>) -> Result<Option<CallKind>, CallsUnread> {
+        Ok(Some(CallKind::Command))
+    }
+
+    fn call(&self, _: &PromptSubmissionSnapshot, _: &SlashCall<'_>) -> PromptAdmission {
+        PromptAdmission::Admitted
+    }
+}
+
+impl PromptReconcilePort for Looking {
+    fn probe_admitted(&self, _: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        panic!("the engine never heard of {message}")
+    }
+
+    fn before_command(&self, _: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        Some(SentCommand { name: name.to_owned(), messages: ["msg_old".into()].into(), ..Default::default() })
     }
 }
 
@@ -588,6 +709,20 @@ fn a_message_is_known_as_the_command_it_was_made_of() {
     {
         assert_eq!(sent_as(&sessions, chat, id), None, "{id} of {chat}");
     }
+
+    // The next one was pressed later, whatever its id says: the clock was turned back.
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/review") }).unwrap();
+    let earlier = TimestampedIdMint::new(0, 1);
+    let next = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &earlier).unwrap();
+    let next = next.submission().message_id.clone();
+    assert!(next < sent);
+    sessions.begin_prompt_submission(sessions.snapshot().prepared(&next).unwrap());
+    let messages = ["msg_old".to_owned(), "msg_run".to_owned()].into();
+    let command = SentCommand { name: String::from("review"), messages, ..Default::default() };
+    let receipt = PromptReceipt { command: Some(command), ..PromptAdmission::Admitted.into() };
+    sessions.settle_prompt_submission(&next, receipt).unwrap();
+    assert_eq!(sent_as(&sessions, "ses_1", "msg_reviews"), Some(next.as_str().to_owned()));
+    assert_eq!(sent_as(&sessions, "ses_1", "msg_run"), Some(sent.as_str().to_owned()));
 }
 
 /// A stopped command that did nothing was not sent, and its text is there to be sent again. What it did before the

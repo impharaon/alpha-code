@@ -21,7 +21,7 @@ use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submis
 use crate::timeline::MessageRole;
 use crate::{
     Draft, DraftKey, Press, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
-    SubmissionState, slash_call, tier_of_submission,
+    SubmissionState, tier_of_submission,
 };
 
 /// What stands between a text that comes back and what was written since.
@@ -40,7 +40,6 @@ pub(crate) struct Unclear {
     /// The press it went out with last.
     pub(crate) pressed: Press,
     pub(crate) submission: PromptSubmissionSnapshot,
-    pub(crate) command: Option<SentCommand>,
     pub(crate) draft: Draft,
     pub(crate) comments: Claim,
     /// The messages it repeats itself.
@@ -151,7 +150,8 @@ pub fn send_what_did_not_arrive(
         };
     }
     let has_arrived = |earlier: &&Unclear| {
-        probe_submission(ports, &earlier.submission, earlier.command.as_ref()) == ReconcileOutcome::Accepted
+        let command = prepared.commands.get(&earlier.submission.message_id);
+        probe_submission(ports, &earlier.submission, command) == ReconcileOutcome::Accepted
     };
     let found: Vec<&Unclear> = prepared.unclear.iter().filter(has_arrived).collect();
     let arrived: Vec<MessageId> = found.iter().map(|earlier| earlier.submission.message_id.clone()).collect();
@@ -218,9 +218,9 @@ impl Snapshot {
         // The engine gives what a command says an id of its own.
         let is_made =
             |command: &SentCommand, id: &str| !self.is_from_here(id) && !command.had(id) && command.has_made(id, false);
-        let has_begun = |rec: &OutgoingRecord| {
+        let has_begun = |id: &MessageId, rec: &OutgoingRecord| {
             let is_sent = matches!(rec.active_step, Some(ActiveStep::Send { .. }));
-            let command = rec.command.as_ref().filter(|_| is_sent && slash_call(&rec.submission.text).is_some());
+            let command = self.command_of(id).filter(|_| is_sent);
             let users = |chat: &SessionTimeline, command| {
                 let mut said = chat.from_the_first().filter(|message| message.role == MessageRole::User);
                 said.any(|message| is_made(command, message.id.as_str()))
@@ -239,10 +239,10 @@ impl Snapshot {
                 !rec.is_in_draft()
                     && is_here(&rec.key, rec.submission.session_id.as_ref())
                     && !is_reported(id)
-                    && !has_begun(rec)
+                    && !has_begun(id, rec)
             })
             .collect();
-        sent.sort_by_key(|(_, rec)| &rec.pressed);
+        sent.sort_by_key(|(_, rec)| rec.pressed);
         let mut messages: Vec<_> = sent
             .into_iter()
             .map(|(message, rec)| {
@@ -310,8 +310,8 @@ impl Snapshot {
     pub(crate) fn begins(&self, key: &DraftKey, directory: &CanonicalDirectory) -> Option<SessionId> {
         self.outgoing
             .values()
-            .rev()
-            .find(|rec| !rec.is_in_draft() && &rec.key == key && &rec.submission.directory == directory)
+            .filter(|rec| !rec.is_in_draft() && &rec.key == key && &rec.submission.directory == directory)
+            .max_by_key(|rec| rec.pressed)
             .and_then(|rec| rec.submission.session_id.clone())
     }
 }
@@ -330,9 +330,8 @@ impl SessionService {
         let unclear = |repeated: &Repeated| {
             let sent = self.snapshot.submissions.get(&repeated.message)?;
             matches!(sent.state, SubmissionState::Unconfirmed { .. }).then(|| Unclear {
-                pressed: sent.pressed.clone(),
+                pressed: sent.pressed,
                 submission: sent.submission.clone(),
-                command: sent.command.clone(),
                 draft: sent.confirmed.clone(),
                 comments: sent.comments.clone(),
                 repeats: sent.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
@@ -357,7 +356,7 @@ impl SessionService {
         });
         if let Some(old) = prior_engine {
             record.place = OutgoingPlace::Here { prior_engine: Some(old) };
-            record.is_unclear = true;
+            record.is_unclear = self.snapshot.may_have_gone(&submission.message_id);
         }
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
         self.goes_on(key);
@@ -462,7 +461,7 @@ impl SessionService {
             self.snapshot.media.rebind(key, &to);
         }
         if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {
-            let sent = (&prepared.submission, &prepared.pressed, key);
+            let sent = (&prepared.submission, prepared.pressed, key);
             let draft = self.is_a_draft_again(sent, (confirmed, comments, repeats), &to);
             // An edit that was sent comes back while it is one still.
             let is_free = self.is_empty(&to) && (prepared.ends_edit || self.free_composer(&to).is_some());

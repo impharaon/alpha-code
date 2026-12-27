@@ -24,15 +24,16 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, ReviewComment};
-use crate::composer::{SentCommand, mentioned_in};
+use crate::composer::mentioned_in;
 use crate::on_its_way::{Repeated, Unclear, since, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::{
-    Draft, DraftKey, LastPress, ModelPick, Press, SessionService, Snapshot, SubmissionRecord, SubmissionState,
+    CommandSent, Draft, DraftKey, LastPress, ModelPick, Press, SessionService, Snapshot, SubmissionRecord,
+    SubmissionState,
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// What was in the composer as the user began to edit a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,8 +205,6 @@ impl From<PersistedRepeated> for Repeated {
 pub(crate) struct PersistedUnclear {
     pressed: Press,
     submission: PromptSubmissionSnapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<SentCommand>,
     draft: Draft,
     comments: PersistedClaim,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,9 +214,8 @@ pub(crate) struct PersistedUnclear {
 impl From<&Unclear> for PersistedUnclear {
     fn from(u: &Unclear) -> Self {
         Self {
-            pressed: u.pressed.clone(),
+            pressed: u.pressed,
             submission: u.submission.clone(),
-            command: u.command.clone(),
             draft: u.draft.clone(),
             comments: PersistedClaim::from(&u.comments),
             repeats: u.repeats.clone(),
@@ -230,7 +228,6 @@ impl From<PersistedUnclear> for Unclear {
         Self {
             pressed: u.pressed,
             submission: u.submission,
-            command: u.command,
             draft: u.draft,
             comments: Claim::from(u.comments),
             repeats: u.repeats,
@@ -253,8 +250,6 @@ pub(crate) struct PersistedOutgoing {
     pub(crate) wish: OutgoingWish,
     #[serde(default)]
     pub(crate) starts_chat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) command: Option<SentCommand>,
     #[serde(default)]
     pub(crate) ends_edit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -271,14 +266,13 @@ impl PersistedOutgoing {
     pub(crate) fn from_record(rec: &OutgoingRecord) -> Self {
         Self {
             key: rec.key.clone(),
-            pressed: rec.pressed.clone(),
+            pressed: rec.pressed,
             submission: rec.submission.clone(),
             confirmed: rec.confirmed.clone(),
             comments: PersistedClaim::from(&rec.comments),
             place: rec.persisted_place(),
             wish: rec.wish,
             starts_chat: rec.starts_chat,
-            command: rec.command.clone(),
             ends_edit: rec.ends_edit,
             repeats: rec.repeats.iter().map(PersistedRepeated::from).collect(),
             unclear: rec.unclear.iter().map(PersistedUnclear::from).collect(),
@@ -297,7 +291,6 @@ impl PersistedOutgoing {
             place: self.place,
             wish: self.wish,
             starts_chat: self.starts_chat,
-            command: self.command,
             ends_edit: self.ends_edit,
             repeats: self.repeats.into_iter().map(Repeated::from).collect(),
             unclear: self.unclear.into_iter().map(Unclear::from).collect(),
@@ -310,6 +303,7 @@ impl PersistedOutgoing {
             failures: 0,
             retry_at_ms: None,
             has_begun: false,
+            beside: BTreeSet::new(),
         }
     }
 }
@@ -411,9 +405,9 @@ struct KeptDraft {
     /// The last message of its chat while a window had it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<Press>,
-    /// It is a message that came back and was in no composer since: what is chosen in it was chosen as that was sent.
-    #[serde(default)]
-    waits: bool,
+    /// The message it is, which came back and was in no composer since: what is chosen in it was chosen as that was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waits: Option<MessageId>,
     /// Its window was closed. What the open ones had comes back before it.
     #[serde(default)]
     is_left: bool,
@@ -424,8 +418,12 @@ struct KeptDraft {
 /// The drafts and the messages on their way, as the disk is to have them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnsentTexts {
+    /// The last press of send. It only goes up, whatever became of the message, and no other fact says which came later.
+    pressed: Press,
     drafts: BTreeMap<DraftId, KeptDraft>,
     pub(crate) outgoing: BTreeMap<MessageId, PersistedOutgoing>,
+    /// Those of all these messages that are commands.
+    commands: BTreeMap<MessageId, CommandSent>,
     /// The last press each chat got the tier of, where nobody knows what became of another one: whatever is heard of
     /// that in the next run, it says which was the later one.
     last: BTreeMap<SessionId, LastPress>,
@@ -436,10 +434,14 @@ pub struct UnsentTexts {
 #[derive(Default, Serialize, Deserialize)]
 struct Document {
     v: u32,
+    #[serde(default)]
+    pressed: Press,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     drafts: BTreeMap<DraftId, KeptDraft>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outgoing: Vec<PersistedOutgoing>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    commands: BTreeMap<MessageId, CommandSent>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last: BTreeMap<SessionId, LastPress>,
 }
@@ -448,10 +450,10 @@ impl UnsentTexts {
     /// What the document `bytes` keeps. One of another version, or that cannot be read, keeps nothing.
     pub fn decode(bytes: &[u8]) -> Self {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { mut drafts, outgoing, last, .. } = read.unwrap_or_default();
+        let Document { pressed, mut drafts, outgoing, commands, last, .. } = read.unwrap_or_default();
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Self { drafts, outgoing, last, deleted: BTreeSet::new() }
+        Self { pressed, drafts, outgoing, commands, last, deleted: BTreeSet::new() }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -460,10 +462,35 @@ impl UnsentTexts {
         let drafts = drafts.map(|(id, kept)| (*id, kept.clone())).collect();
         let outgoing = self.outgoing.values();
         let outgoing = outgoing.filter(|rec| is_there(&rec.key.session) && is_there(&rec.submission.session_id));
-        let mut last = self.last.clone();
+        let (mut last, mut commands) = (self.last.clone(), self.commands.clone());
         last.retain(|chat, _| !self.deleted.contains(chat));
-        let document = Document { v: VERSION, drafts, outgoing: outgoing.cloned().collect(), last };
+        commands.retain(|_, of| !self.deleted.contains(&of.chat));
+        let (pressed, outgoing) = (self.pressed, outgoing.cloned().collect());
+        let document = Document { v: VERSION, pressed, drafts, outgoing, commands, last };
         serde_json::to_vec(&document).unwrap_or_default()
+    }
+
+    /// The user presses send now, which is after every press before it.
+    pub(crate) const fn next_press(&mut self) -> Press {
+        self.pressed.0 += 1;
+        self.pressed
+    }
+
+    pub(crate) const fn pressed_last(&self) -> Press {
+        self.pressed
+    }
+
+    /// The next press is after `last` as well.
+    pub(crate) fn goes_on_from(&mut self, last: Press) {
+        self.pressed = self.pressed.max(last);
+    }
+
+    /// The presses the drafts know, and the last one.
+    pub(crate) fn presses_mut(&mut self) -> impl Iterator<Item = &mut Press> {
+        let of_drafts = self.drafts.values_mut().flat_map(|kept| {
+            kept.after.iter_mut().chain(kept.written.unclear.iter_mut().map(|sent| &mut sent.pressed))
+        });
+        of_drafts.chain([&mut self.pressed])
     }
 
     /// What was typed last in `chat` (`None` = a new one) and is not sent.
@@ -490,12 +517,15 @@ impl UnsentTexts {
 
     /// The messages that came back and wait for the composer of `key`.
     pub(crate) fn waiting_for<'a>(&'a self, key: &'a DraftKey) -> impl Iterator<Item = &'a Draft> {
-        self.drafts.values().filter(move |kept| kept.waits && &kept.key == key).map(|kept| &kept.written.draft)
+        self.drafts
+            .values()
+            .filter(move |kept| kept.waits.is_some() && &kept.key == key)
+            .map(|kept| &kept.written.draft)
     }
 
     /// `window` is closed, and what was set aside there is in none that is open.
     pub(crate) fn leaves_beside(&mut self, window: WindowId) {
-        let beside = self.drafts.values_mut().filter(|kept| kept.waits && kept.key.window == window);
+        let beside = self.drafts.values_mut().filter(|kept| kept.waits.is_some() && kept.key.window == window);
         beside.for_each(|kept| kept.is_left = true);
     }
 
@@ -630,7 +660,7 @@ impl TypedTexts {
         composer.id = Some(id);
         composer.revision += 1;
         let Composer { revision, typed, .. } = *composer;
-        let (key, waits, is_left) = (key.clone(), false, false);
+        let (key, waits, is_left) = (key.clone(), None, false);
         kept.drafts.insert(id, KeptDraft { revision, key, typed, after, waits, is_left, written: now });
     }
 
@@ -708,10 +738,24 @@ impl Snapshot {
             }
             kept.written.lose(|id| self.is_over(id));
             // Where it is in a composer this goes on with the change as its own.
-            kept.revision += u64::from(kept.waits || kept.is_left);
+            kept.revision += u64::from(kept.waits.is_some() || kept.is_left);
             !kept.written.is_choice()
         });
         (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
+        // A command is known for as long as something of it is: it may still make something, or it did.
+        let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
+        let repeated = self.outgoing.values().flat_map(|rec| &rec.unclear);
+        let repeated = repeated.chain(self.submissions.values().flat_map(|sent| &sent.unclear));
+        let unclear = unclear.chain(repeated.map(|sent| &sent.submission));
+        let unclear: BTreeSet<MessageId> = unclear.map(|sent| sent.message_id.clone()).collect();
+        let is_there = |id: &MessageId| {
+            self.outgoing.contains_key(id) || self.submissions.contains_key(id) || unclear.contains(id)
+        };
+        let mut commands = std::mem::take(&mut self.commands);
+        commands.retain(|id, _| is_there(id) || self.is_admitted(id));
+        let is_open = |(id, of): &(&MessageId, &CommandSent)| !self.is_admitted(id) && !self.is_gone(&of.chat);
+        self.unsent.commands = commands.iter().filter(is_open).map(|(id, of)| (id.clone(), of.clone())).collect();
+        self.commands = commands;
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
         let unknown = self.unsent.outgoing.values().map(|rec| &rec.submission).chain(unclear);
         let chats: BTreeSet<_> = unknown.filter_map(|sent| sent.session_id.as_ref()).collect();
@@ -754,9 +798,9 @@ impl Snapshot {
         if was.has_content() && !now.has_content() && !is_over {
             // It was sent, with all that was chosen in it, from every window that had it.
             let same = typed.shown_too(key, &self.unsent);
-            typed.keep(key, now, after.clone(), &mut self.unsent);
+            typed.keep(key, now, after, &mut self.unsent);
             for of in &same {
-                typed.keep(of, Written::default(), after.clone(), &mut self.unsent);
+                typed.keep(of, Written::default(), after, &mut self.unsent);
                 self.shows(of, Written::default());
             }
             return same;
@@ -804,9 +848,8 @@ impl Snapshot {
         let sent = back.iter().filter_map(|repeated| self.submissions.get(&repeated.message));
         let unclear = sent.filter(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }));
         let unclear = unclear.map(|sent| PersistedUnclear {
-            pressed: sent.pressed.clone(),
+            pressed: sent.pressed,
             submission: sent.submission.clone(),
-            command: sent.command.clone(),
             draft: sent.confirmed.clone(),
             comments: PersistedClaim::from(&sent.comments),
             repeats: sent.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
@@ -820,17 +863,17 @@ impl Snapshot {
         let is_here = |rec: &OutgoingRecord| {
             &rec.key == key || session.is_some() && rec.submission.session_id.as_ref() == session
         };
-        let sent = self.outgoing.values().filter(|rec| is_here(rec)).map(|rec| rec.pressed.clone());
+        let sent = self.outgoing.values().filter(|rec| is_here(rec)).map(|rec| rec.pressed);
         let admitted = session.and_then(|session| self.admitted.get(session)).into_iter().flatten();
-        let known = session.and_then(|session| self.last_agents.get(session)).map(|last| &last.message_id);
-        let last = session.and_then(|session| self.last_press.get(session)).map(|last| last.pressed.clone());
-        sent.chain(admitted.chain(known).map(|sent| self.press_of(sent))).chain(last).max()
+        let known = session.and_then(|session| self.last_agents.get(session)).map(|(since, _)| *since);
+        let last = session.and_then(|session| self.last_press.get(session)).map(|last| last.pressed);
+        sent.chain(admitted.map(|sent| self.press_of(sent))).chain(known).chain(last).max()
     }
 
     /// Whether the message `message` came back while something newer was written, or one that repeats it did. It is a
     /// draft of its own then and in no composer.
     pub(crate) fn is_aside(&self, message: &MessageId) -> bool {
-        let mut asides = self.unsent.drafts.values().filter(|kept| kept.waits);
+        let mut asides = self.unsent.drafts.values().filter(|kept| kept.waits.is_some());
         asides.any(|kept| kept.written.back.iter().any(|repeated| &repeated.message == message))
     }
 }
@@ -934,7 +977,7 @@ impl SessionService {
             let is_near = kept.key.workspace == key.workspace;
             (!kept.is_left, is_near, kept.typed, **id)
         };
-        let left = left.into_iter().filter(|(_, kept)| !kept.waits && !begins(&kept.key)).max_by_key(newest);
+        let left = left.into_iter().filter(|(_, kept)| kept.waits.is_none() && !begins(&kept.key)).max_by_key(newest);
         let open = open.into_iter().filter(|_| key.session.is_some());
         left.or_else(|| open.max_by_key(newest)).map(|(id, _)| *id)
     }
@@ -944,7 +987,8 @@ impl SessionService {
     /// sent.
     pub(crate) fn take(&mut self, id: DraftId, to: &DraftKey) {
         let Some(kept) = self.snapshot.unsent.drafts.get(&id).cloned() else { return };
-        let KeptDraft { revision, key: from, typed, after, waits: is_as_sent, written, .. } = kept;
+        let KeptDraft { revision, key: from, typed, after, waits, written, .. } = kept;
+        let is_as_sent = waits.is_some();
         if is_as_sent {
             // It comes alone.
             self.is_sent_from(&from, to, |message| written.back.iter().any(|repeated| &repeated.message == message));
@@ -955,7 +999,7 @@ impl SessionService {
             self.empties(&from);
         }
         if let Some(kept) = self.snapshot.unsent.drafts.get_mut(&id) {
-            (kept.key, kept.waits, kept.is_left) = (to.clone(), false, false);
+            (kept.key, kept.waits, kept.is_left) = (to.clone(), None, false);
         }
         let mut now = written.clone();
         let Draft { agent, model, variant, .. } = self.snapshot.drafts.get(to).cloned().unwrap_or_default();
@@ -1023,7 +1067,7 @@ impl SessionService {
     /// with those of `repeats`.
     pub(crate) fn is_a_draft_again(
         &mut self,
-        (sent, pressed, from): (&PromptSubmissionSnapshot, &Press, &DraftKey),
+        (sent, pressed, from): (&PromptSubmissionSnapshot, Press, &DraftKey),
         (draft, comments, repeats): (Draft, Claim, Vec<Repeated>),
         to: &DraftKey,
     ) -> DraftId {
@@ -1045,8 +1089,8 @@ impl SessionService {
             draft,
         };
         self.typed.last += 1;
-        let (id, after) = (DraftId(self.typed.last), Some(pressed.clone()));
-        let (key, waits, is_left) = (to.clone(), true, self.closed.contains(&to.window));
+        let (id, after, waits) = (DraftId(self.typed.last), Some(pressed), Some(sent.message_id.clone()));
+        let (key, is_left) = (to.clone(), self.closed.contains(&to.window));
         let kept = KeptDraft { revision: 1, key, typed: 0, after, waits, is_left, written };
         self.snapshot.unsent.drafts.insert(id, kept);
         id
@@ -1057,9 +1101,12 @@ impl SessionService {
     /// [`crate::outgoing::plan_outgoing_steps`] says. What was typed in this run already is newer.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { drafts, outgoing, last, .. } = texts;
+        let UnsentTexts { pressed, drafts, outgoing, commands, last, .. } = texts;
+        self.snapshot.presses_go_on_from(pressed);
+        self.snapshot.unsent.goes_on_from(pressed);
+        self.snapshot.commands.extend(commands);
         for (chat, press) in last {
-            self.was_in_tier_since(&chat, press.pressed.clone());
+            self.was_in_tier_since(&chat, press.pressed);
             self.is_pressed_last(&chat, press);
         }
         let last = drafts.iter().map(|(id, kept)| id.0.max(kept.typed)).max().unwrap_or_default();
@@ -1075,7 +1122,7 @@ impl SessionService {
         let (mut unknown, mut not_begun) = (Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
-            kept.is_left |= kept.waits;
+            kept.is_left |= kept.waits.is_some();
             let before = kept.written.before_edit.iter().flat_map(|aside| &aside.comments);
             numbers.extend(kept.written.comments.iter().chain(before).map(|comment| comment.id.0));
             unknown.extend(kept.written.unclear.iter().map(|sent| (kept.key.clone(), Unclear::from(sent.clone()))));
@@ -1087,9 +1134,15 @@ impl SessionService {
             }
             let mut rec = persisted.into_record();
             closed(&mut rec.key);
-            if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop {
+            if !self.snapshot.may_have_gone(&id) && matches!(rec.place, OutgoingPlace::Going { .. }) {
+                // Its chat was looked at and it never went out, so no engine is asked for it: what another command left
+                // there would pass for its own.
+                rec.place = OutgoingPlace::Here { prior_engine: None };
+            }
+            if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop && !rec.is_in_draft() {
                 // No engine said that it has this chat, so no page shows it: until one says what became of the message
-                // it is a draft for the next new chat, and the user can send it.
+                // it is a draft for the next new chat, and the user can send it. One that is there already gave its
+                // draft back, which this document has, unless the user took it away since.
                 if let OutgoingPlace::Going { engine } | OutgoingPlace::Leaving { engine, .. } = rec.place {
                     (rec.place, rec.wish) =
                         (OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched }, OutgoingWish::None);
@@ -1105,9 +1158,8 @@ impl SessionService {
                 (OutgoingPlace::Unknown { .. }, _) => {
                     rec.is_unclear = true;
                     let sent = Unclear {
-                        pressed: rec.pressed.clone(),
+                        pressed: rec.pressed,
                         submission: rec.submission.clone(),
-                        command: rec.command.clone(),
                         draft: rec.confirmed.clone(),
                         comments: rec.comments.clone(),
                         repeats: rec.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
@@ -1141,7 +1193,7 @@ impl SessionService {
         let (ends_edit, cause) = (rec.is_some_and(|rec| rec.ends_edit), AmbiguousSendCause::DurabilityUnconfirmed);
         let record = SubmissionRecord {
             key: key.clone(),
-            seq: self.handed_over_at(&id, &sent.pressed),
+            seq: self.handed_over_at(&id, sent.pressed),
             pressed: sent.pressed,
             submission: sent.submission,
             confirmed: sent.draft,
@@ -1150,7 +1202,6 @@ impl SessionService {
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,
-            command: sent.command,
             comments: sent.comments,
             repeats,
             unclear,
@@ -1168,6 +1219,7 @@ impl SessionService {
             all.iter().filter(|(key, _)| key.session.is_none()).map(|(key, of)| (key.clone(), of.clone())).collect()
         }
         let had = &before.snapshot;
+        self.snapshot.unsent.goes_on_from(had.unsent.pressed);
         (self.snapshot.drafts, self.snapshot.comments) = (of_new(&had.drafts), of_new(&had.comments));
         self.snapshot.chosen_tiers = of_new(&had.chosen_tiers);
         self.snapshot.picked_models = of_new(&had.picked_models);

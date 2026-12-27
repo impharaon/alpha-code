@@ -776,7 +776,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       })
 
       await context.tool.transform((editor) => {
-        wrapForDisplay(editor as never, (callID) => displays.get(callID), network ? (tool, call, execute) => network.run(context.location.directory, tool, call, execute) : undefined)
+        wrapForDisplay(editor as never, (callID) => displays.get(callID), network ? (tool, call, execute) => network.run(context.location.directory, tool, call, execute, context.location) : undefined)
         secrets.wrap(editor, { facts: factsFor, protect: externalRead.protect })
         // v7 BR-11 (AB3): after the command, before its result goes back to the engine; a decline is rethrown as raised.
         editor.update("shell", (draft: { execute: (input: unknown, context: import("@opencode/plugin/promise/tool").ToolContext) => Promise<unknown> }) => {

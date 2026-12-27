@@ -4,7 +4,7 @@ import { CONTEXT_INJECTIONS, networkEgressNote } from "./context-injection"
 const DENIED_NOTE = networkEgressNote("denied", "user-denied")
 const WAITING_NOTE = networkEgressNote("waiting")
 import { activitySession } from "../host/shared/network-egress-wire"
-import { expect, test } from "bun:test"
+import { afterEach, expect, setSystemTime, test } from "bun:test"
 import { createHubBridge, type HubPort } from "./hub-bridge"
 import { createNetworkEgressActivity } from "../host/main/network-egress-activity"
 import type { NetworkOutbound } from "../host/shared/network-egress-wire"
@@ -19,6 +19,9 @@ import { Session } from "../../core/src/session.ts"
 import { TestLLM } from "../../ai/src/testing"
 import { separatelyBundledNetworkEgress } from "./engine-runtime.harness"
 import * as sourceEgress from "./network-egress"
+import { engineProcess } from "./policy/running.harness"
+
+afterEach(() => void setSystemTime())
 
 function connected() {
   const activity = createNetworkEgressActivity()
@@ -341,3 +344,169 @@ packageIt.live("two Locations watching shells: only the Location owning the sess
     { op: "leave", directory: projectDir, shellID: createdShellID },
   ])
 }))
+
+packageIt.live("the engine's own order: a Location that closes takes its commands with it, and one whose extension is loaded again keeps them", () => Effect.gen(function* () {
+  const { mkdtempSync, realpathSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+  const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+  const { join } = yield* Effect.promise(() => import("node:path"))
+  const { LocationServiceMap } = yield* Effect.promise(() => import("../../core/src/location-service-map.ts"))
+  const { Shell } = yield* Effect.promise(() => import("../../core/src/shell.ts"))
+  const project = { directory: realpathSync(mkdtempSync(join(tmpdir(), "cp-egress-close-"))) as never }
+  yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(project.directory, { recursive: true, force: true })))
+
+  const sent: string[] = []
+  const egress = sourceEgress.createNetworkEgress({
+    send: async (build) => {
+      const message = build(1)
+      if (message.type === "codepuppy.network.activity" && message.activity.kind === "shell") sent.push(`${message.op} ${message.activity.shellID}`)
+      return { type: "codepuppy.network.activity.reply", id: 1, seq: message.seq, ok: true }
+    },
+    log: () => {},
+  })
+  egress.receive({ type: "codepuppy.network.attached", generation: 1 })
+  const sdk = yield* SdkPlugins.Service
+  const loaded: string[] = []
+  const load = sdk.register(PluginPromise.fromPromise({
+    id: "network-egress-closing",
+    setup(context) {
+      loaded.push(context.location.directory)
+      return egress.watch(context)
+    },
+  }))
+  const until = (holds: () => boolean) => Effect.repeat(Effect.sleep("5 millis"), { while: () => !holds() }).pipe(Effect.timeout("20 seconds"))
+
+  yield* load
+  const locations = yield* LocationServiceMap.Service
+  const start = (location: { directory: never }) => Effect.gen(function* () {
+    yield* (yield* Plugins.Service).awaitActivation
+    const session = yield* (yield* Session.Service).create({ location, agent: "build" } as never)
+    return (yield* (yield* Shell.Service).create({ command: "sleep 60", cwd: location.directory, shell: "/bin/sh", metadata: { sessionID: session.id } })).id
+  }).pipe(Effect.provide(locations.get(location)))
+  const [kept, closed] = [yield* start({ directory: (yield* Location.Service).directory as never }), yield* start(project)]
+  yield* until(() => sent.length === 2)
+  expect(sent).toEqual([`enter ${kept}`, `enter ${closed}`])
+
+  const before = loaded.length
+  yield* load
+  yield* until(() => loaded.length === before + 2)
+  yield* Effect.promise(() => egress.settled())
+  expect(sent.slice(2)).toEqual([])
+
+  yield* locations.invalidate(project)
+  yield* until(() => sent.length > 2)
+  expect(sent.slice(2)).toEqual([`leave ${closed}`])
+}))
+
+test("a command whose owner nobody can name keeps the question until the next whole report names it", async () => {
+  const engine = engineProcess()
+  await engine.chat("ses_auto", "/a", "allow")
+  await engine.chat("ses_ask", "/b", "ask")
+  await engine.open("/a")
+  await engine.open("/b")
+  const call = engine.call("/a", "ses_auto", "call_1")
+  await engine.settled()
+  expect(await engine.passes()).toBe(true)
+
+  // The start does not say where it runs, and the look-up of its session fails.
+  engine.isLookUpBroken = true
+  engine.start("sh_own", "/b", "ses_ask")
+  await engine.settled()
+  expect(await engine.passes()).toBe(false)
+  const other = engine.call("/a", "ses_auto", "call_2")
+  await engine.settled()
+  expect(await engine.passes()).toBe(false)
+
+  engine.isLookUpBroken = false
+  await other.done()
+  await engine.settled()
+  expect(engine.shellsAtHost()).toEqual(["/b sh_own"])
+  engine.end("sh_own")
+  await engine.settled()
+  expect(await engine.passes()).toBe(true)
+  await call.done()
+})
+
+test("the end of a command whose owner nobody could name ends the question", async () => {
+  const engine = engineProcess()
+  await engine.chat("ses_auto", "/a", "allow")
+  await engine.chat("ses_ask", "/b", "ask")
+  await engine.open("/a")
+  await engine.open("/b")
+  const call = engine.call("/a", "ses_auto", "call_1")
+  engine.isLookUpBroken = true
+  engine.start("sh_own", "/b", "ses_ask")
+  await engine.settled()
+  expect(await engine.passes()).toBe(false)
+  engine.end("sh_own")
+  await engine.settled()
+  expect(await engine.passes()).toBe(true)
+  await call.done()
+})
+
+test("a command that ended before its start was heard is not running for a result that comes late", async () => {
+  const engine = engineProcess()
+  await engine.chat("ses_ask", "/a", "ask")
+  await engine.chat("ses_auto", "/b", "allow")
+  await engine.open("/a")
+  await engine.open("/b")
+  const beside = engine.call("/b", "ses_auto", "call_1")
+  const call = engine.call("/a", "ses_ask", "call_1")
+  engine.start("sh_quick", "/a", "ses_ask", { callID: "call_1", isHeard: false })
+  engine.end("sh_quick")
+  await engine.settled()
+  expect(await engine.passes()).toBe(false)
+  await call.done({ status: "running", shellID: "sh_quick" })
+  await engine.settled()
+  expect(await engine.passes()).toBe(true)
+  await beside.done()
+})
+
+test("a Location takes its own commands with it when it closes, and none when its extension alone is loaded again", async () => {
+  const engine = engineProcess()
+  await engine.chat("ses_ask", "/a", "ask")
+  await engine.chat("ses_auto", "/b", "allow")
+  const a = await engine.open("/a")
+  await engine.open("/b")
+  const calls = [engine.call("/a", "ses_ask", "call_1"), engine.call("/b", "ses_auto", "call_1")]
+  engine.start("sh_a", "/a", "ses_ask", { callID: "call_1" })
+  engine.start("sh_own", "/a", "ses_ask")
+  engine.start("sh_b", "/b", "ses_auto", { callID: "call_1" })
+  await engine.settled()
+  await Promise.all(calls.map((call) => call.done()))
+  await engine.loadAgain(a)
+  await engine.settled()
+  expect(engine.shellsAtHost().toSorted()).toEqual(["/a sh_a", "/a sh_own", "/b sh_b"])
+
+  await engine.close(a)
+  await engine.settled()
+  expect([engine.shellsAtHost(), await engine.passes()]).toEqual([["/b sh_b"], true])
+  await engine.open("/a")
+  await engine.settled()
+  expect([engine.shellsAtHost(), await engine.passes()]).toEqual([["/b sh_b"], true])
+})
+
+for (const isHeardByBoth of [false, true])
+  test(`a Location that is opened again while a step of the old one goes on keeps its commands apart (the old one closes ${isHeardByBoth ? "after" : "before"} that)`, async () => {
+    const engine = engineProcess()
+    await engine.chat("ses_old", "/a", "allow")
+    await engine.chat("ses_new", "/a", "allow")
+    const old = await engine.open("/a")
+    const step = engine.call("/a", "ses_old", "call_1", { location: old.context.location })
+    const shutdown = () => engine.publish("location.shutdown", {}, { directory: "/a" })
+    if (!isHeardByBoth) shutdown()
+    const next = await engine.open("/a")
+    if (isHeardByBoth) shutdown()
+    // The same names in another chat: only the call that runs says which of the two has it.
+    const other = engine.call("/a", "ses_new", "call_1", { location: next.context.location })
+    engine.start("sh_old", "/a", "ses_old", { callID: "call_1" })
+    engine.start("sh_new", "/a", "ses_new", { callID: "call_1" })
+    await engine.settled()
+    await step.done({ status: "running", shellID: "sh_old" })
+    await old.unload()
+    await engine.settled()
+    expect(engine.shellsAtHost()).toEqual(["/a sh_new"])
+    await engine.loadAgain(next)
+    await engine.settled()
+    expect(engine.shellsAtHost()).toEqual(["/a sh_new"])
+    await other.done()
+  })

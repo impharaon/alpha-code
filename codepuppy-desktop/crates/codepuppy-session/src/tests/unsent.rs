@@ -66,6 +66,46 @@ fn a_text_is_there_again_the_first_time_its_chat_is_shown() {
     assert_eq!(kept(&sessions).of(Some(&session("ses_1"))), None, "none has it any more");
 }
 
+/// A new chat begins as the settings say. What was only chosen in one, with nothing written, is of its window and ends
+/// with it: neither the next run nor another window has it. What was chosen for words stays with them, and a chat that
+/// exists keeps what was chosen there.
+#[test]
+fn what_is_only_chosen_in_a_new_chat_ends_with_its_window() {
+    let model = ModelKey {
+        source: ModelSource::Platform,
+        provider_id: ProviderId::new("codepuppy").unwrap(),
+        model_id: ModelId::new("large").unwrap(),
+    };
+    let chosen = |sessions: &SessionService, key: &DraftKey| {
+        let snapshot = sessions.snapshot();
+        (snapshot.chosen_tiers.get(key).copied(), snapshot.picked_models.get(key).is_some())
+    };
+    let (all, nothing) = ((Some(PermissionTier::ReadOnly), true), (None, false));
+    for (chat, text, stays) in [
+        (None, "", nothing),
+        (None, "a new idea", all),
+        // Written and taken away again.
+        (None, "\0", nothing),
+        (Some("ses_1"), "", all),
+    ] {
+        let (mut before, first) = (run_with(UnsentTexts::default()), key(1, chat));
+        shown(&mut before, &first);
+        before.apply(Command::SelectTier { key: first.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+        let pick = ModelPick { model: model.clone(), variant: None };
+        before.apply(Command::PickModel { key: first.clone(), pick }).unwrap();
+        write(&mut before, &first, text);
+        let text = text.trim_matches('\0');
+        write(&mut before, &first, text);
+        before.keep_drafts();
+        assert_eq!(chosen(&before, &first), all, "in its own window it counts");
+
+        let mut next = run_with(kept(&before));
+        assert_eq!((shown(&mut next, &key(7, chat)).as_str(), chosen(&next, &key(7, chat))), (text, stays));
+        before.apply(Command::WindowClosed { window: first.window }).unwrap();
+        assert_eq!((shown(&mut before, &key(8, chat)).as_str(), chosen(&before, &key(8, chat))), (text, stays));
+    }
+}
+
 /// Shown before the texts of the last run were read, a chat has its own once they are; what was typed
 /// meanwhile goes first, and nothing of the last run is lost for the chats that were not shown.
 #[test]

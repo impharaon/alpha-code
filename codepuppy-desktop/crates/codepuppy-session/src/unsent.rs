@@ -360,6 +360,12 @@ impl Written {
         self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
     }
 
+    /// Whether this is a draft in the composer of `key`. A new chat begins as the settings say: what was only chosen in
+    /// one belongs to its window and ends with that.
+    fn is_draft_of(&self, key: &DraftKey) -> bool {
+        !(self.is_blank() || key.session.is_none() && self.is_choice())
+    }
+
     /// Whether `now` is this, whatever model either goes out on and whatever became of the messages in it.
     fn is_but_for_its_model(&self, now: &Self) -> bool {
         let Self { draft: Draft { model, variant, .. }, unclear, .. } = self.clone();
@@ -612,12 +618,12 @@ impl TypedTexts {
             }
             return;
         }
-        let mut shown = kept.shown_in(composer);
-        if now.is_blank() || composer.was.has_content() && !now.has_content() {
+        let (mut shown, is_draft) = (kept.shown_in(composer), now.is_draft_of(key));
+        if !is_draft || composer.was.has_content() && !now.has_content() {
             shown.take().map(|id| kept.drafts.remove(&id));
         }
         composer.was.clone_from(&now);
-        if now.is_blank() {
+        if !is_draft {
             composer.id = None;
             return;
         }
@@ -1119,14 +1125,13 @@ impl SessionService {
             }
             let mut rec = persisted.into_record();
             closed(&mut rec.key);
-            if let (OutgoingPlace::Going { engine } | OutgoingPlace::Leaving { engine, .. }, None) =
-                (rec.place, &rec.key.session)
-                && rec.wish != OutgoingWish::Drop
-            {
+            if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop {
                 // No engine said that it has this chat, so no page shows it: until one says what became of the message
                 // it is a draft for the next new chat, and the user can send it.
-                (rec.place, rec.wish) =
-                    (OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched }, OutgoingWish::None);
+                if let OutgoingPlace::Going { engine } | OutgoingPlace::Leaving { engine, .. } = rec.place {
+                    (rec.place, rec.wish) =
+                        (OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched }, OutgoingWish::None);
+                }
                 not_begun.push(id.clone());
             }
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
@@ -1153,7 +1158,13 @@ impl SessionService {
         }
         self.comments_written = numbers.into_iter().fold(self.comments_written, u64::max);
         unknown.into_iter().for_each(|(key, sent)| self.is_unknown_still(key, sent));
-        not_begun.iter().for_each(|id| self.comes_back(id));
+        for id in not_begun {
+            if self.snapshot.outgoing[&id].place.is_here() {
+                self.finish_outgoing_return_to_draft(&id);
+            } else {
+                self.comes_back(&id);
+            }
+        }
         self.snapshot.sync_outgoing_to_unsent();
     }
 

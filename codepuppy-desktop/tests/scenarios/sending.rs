@@ -426,15 +426,11 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
     run.ends();
     outside.engine.registers(&[(BYOK, CHAT)]);
     let starts = outside.engine.hold_starts();
-    // The first window goes on with the new chat of the run before, and with what was picked there. That of the next
-    // one is new.
-    let first = begin_held(&outside, &root, Surface::Conversation);
-    let runs_on = |host: &DesktopHost, window| host.window_models(window).executable_target;
-    let default = Some(model_key(ModelSource::Byok, BYOK, REASONER));
-    assert_ne!(runs_on(&first.host, first.window), default);
-    let (window, rt) = open_drawn(&first.host, Surface::Conversation);
-    let run = Run { rt, window, host: first.host };
-    assert_eq!(runs_on(&run.host, run.window), default);
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    assert_eq!(
+        run.host.window_models(run.window).executable_target,
+        Some(model_key(ModelSource::Byok, BYOK, REASONER))
+    );
     press_send(&run.host, run.window, "on the default");
     starts.open();
     run.has_sent(&outside, &["with the engine that has it", "on the default"]);

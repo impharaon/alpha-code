@@ -617,8 +617,8 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
     assert!(sessions.snapshot().drafts.is_empty());
 }
 
-/// The application ends while the first message of a chat is on its way, and no engine comes up in the next run: the
-/// engine has no such chat, and no window is on it. The message is where the next new chat is begun, once and whole,
+/// The application ends while the first message of a chat waits or is on its way, and no engine comes up in the next
+/// run: the engine has no such chat, and no window is on it. The message is where the next new chat is begun, once and whole,
 /// beside what was written behind it, and the user can send it. It stays there when he begins another chat. As soon as
 /// an engine says what became of it, that counts.
 #[test]
@@ -626,17 +626,20 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
     use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 
     let on = EngineGeneration::new(1);
-    let found = [None, Some(QueuedProbe::Delivered), Some(QueuedProbe::Absent)];
-    for (found, behind) in found.into_iter().flat_map(|found| [(found, ""), (found, "and then")]) {
+    let went = [None, Some(QueuedProbe::Delivered), Some(QueuedProbe::Absent)].map(|found| (true, found));
+    let all = went.into_iter().chain([(false, None)]);
+    for (went, found, behind) in all.flat_map(|(went, found)| ["", "and then"].map(|behind| (went, found, behind))) {
         let (mut before, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, None));
         before.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
         types(&mut before, &chat, "first of all");
         attach(&mut before, &chat, "a");
         let sent = press(&mut before, &chat, &ids);
         let id = sent.submission().message_id.clone();
-        before.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
-        before.settle_outgoing_save(&id, Some(on), true, 0);
-        before.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        if went {
+            before.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+            before.settle_outgoing_save(&id, Some(on), true, 0);
+            before.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+        }
         types(&mut before, &chat, behind);
         before.keep_drafts();
 
@@ -650,7 +653,8 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
             let snapshot = sessions.snapshot();
             // The chat it began in the first one, with an engine that has it.
             let begun = chat_of(&windows[0], &sent);
-            let seen = windows.iter().chain([&begun]).flat_map(|key| {
+            let begun = Some(&begun).filter(|_| snapshot.is_admitted(&id));
+            let seen = windows.iter().chain(begun).flat_map(|key| {
                 let on_its_way = snapshot.on_its_way(key).into_iter().map(|sent| sent.said.text.clone());
                 let beside = snapshot.unsent.waiting_for(key).map(|said| said.text.clone());
                 [shown(sessions, key)].into_iter().chain(beside).chain(on_its_way).collect::<Vec<_>>()
@@ -658,7 +662,7 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
             seen.filter(|text| !text.is_empty()).collect::<Vec<String>>()
         };
         let both: Vec<_> = [behind, "first of all"].into_iter().filter(|text| !text.is_empty()).collect();
-        assert_eq!(seen(&next), both, "{found:?}");
+        assert_eq!(seen(&next), both, "{went} {found:?}");
         assert_eq!(next.leave_here_or_unanswered(&windows[0]), None);
         assert_eq!(seen(&next), both, "{found:?}: another new chat");
         let engine = found.map(|_| LiveEngine { generation: EngineGeneration::new(2), fence_taken_back: false });
@@ -675,7 +679,7 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
             if behind.is_empty() {
                 assert_eq!(files(&next, &windows[0]), ["file:///a"]);
                 let again = press(&mut next, &windows[0], &ids);
-                assert_eq!((again.submission().message_id.clone(), shown(&next, &windows[0])), (id, String::new()));
+                assert_eq!((again.submission().message_id == id, shown(&next, &windows[0])), (went, String::new()));
             }
             continue;
         };

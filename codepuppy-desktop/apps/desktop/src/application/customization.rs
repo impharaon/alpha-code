@@ -132,7 +132,7 @@ impl Said {
 /// An install that is on its way, and what is told of it once it is done.
 #[derive(Clone)]
 struct Installing {
-    id: PackageId,
+    item: ItemRef,
     said: Said,
 }
 
@@ -554,7 +554,7 @@ impl ExtensionsScope {
         let is_there = self.view.state_of(&item.id, &item.scope).is_some();
         let message = if is_there { Message::CustomizationUpdated } else { Message::CustomizationAdded };
         let name = customization_binding::package_name(&self.view, &item.id, locale);
-        Installing { id: item.id.clone(), said: Said::done(message, name) }
+        Installing { item: item.clone(), said: Said::done(message, name) }
     }
 
     /// Clears waiting install cards of earlier accounts right away and records the account change
@@ -680,7 +680,10 @@ impl ExtensionsScope {
                     let install = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
                         host.install_files(files, clock.now_utc())
                     };
-                    effects.go_on(own.step(press, install, move |own, (), _| own.installed(press, installing)));
+                    effects.go_on(own.step(press, install, move |own, is_there, _| match is_there {
+                        true => own.installed(press, installing),
+                        false => Step::Ends(None),
+                    }));
                     Step::GoesOn
                 })
             })
@@ -814,7 +817,7 @@ impl ExtensionsScope {
         }
         let read = move || {
             let plugin = read_import(&path)?;
-            Ok((imported(&plugin)?, plugin))
+            Ok((imported(&plugin, InstallScope::Global)?, plugin))
         };
         Ok(press.outside(self.outside_lane(LaneName::Folder), read, move |own, (installing, plugin), effects| {
             let open = own.windows().into_iter().collect();
@@ -962,11 +965,11 @@ impl Own<'_, ExtensionsScope> {
 
     /// The install of `press` is done. A window that shows what the catalog has of the package shows what is
     /// installed of it now.
-    fn installed(&mut self, press: Press, Installing { id, said }: Installing) -> Step {
+    fn installed(&mut self, press: Press, Installing { item, said }: Installing) -> Step {
         if let Some(page) = self.window(press.window)
-            && matches!(&page.shown, Shown::Offer { package, .. } if *package == id)
+            && matches!(&page.shown, Shown::Offer { package, .. } if *package == item.id)
         {
-            page.show(Shown::Package(ItemRef { id, scope: InstallScope::Global }));
+            page.show(Shown::Package(item));
         }
         Step::Ends(Some(said))
     }
@@ -1597,7 +1600,7 @@ impl HostCore {
         installing: Installing,
         begin: impl FnOnce(&mut ExtensionsHost) -> Result<InstallStep, CustomizationError> + Send + 'static,
     ) -> Result<(), HostError> {
-        let awaited = Awaited::Package(installing.id.clone());
+        let awaited = Awaited::Package(installing.item.id.clone());
         let install = self.extensions.install_job(press, installing, begin);
         self.begin_press(press, awaited, install)
     }
@@ -1740,11 +1743,11 @@ fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
     Said::of(customization_binding::catalog_summary_notice(summary))
 }
 
-/// The install of a converted plugin, which is called what its author calls it.
-fn imported(plugin: &ConvertedPlugin) -> Result<Installing, CustomizationError> {
+/// The install of a converted plugin in `scope`, which is called what its author calls it.
+fn imported(plugin: &ConvertedPlugin, scope: InstallScope) -> Result<Installing, CustomizationError> {
     let id = plugin.package_id().map_err(CustomizationError::Import)?;
     let said = Said::done(Message::CustomizationAdded, plugin.display_name("", &id));
-    Ok(Installing { id, said })
+    Ok(Installing { item: ItemRef { id, scope }, said })
 }
 
 impl DesktopHost {
@@ -2021,7 +2024,7 @@ impl DesktopHost {
         }
         let open = core.windows.ids().into_iter().collect();
         let scope = core.ledger_scope(window, scope)?;
-        let installing = imported(&plugin)?;
+        let installing = imported(&plugin, scope.install_scope())?;
         let press = core.press_in(window)?;
         let begin = move |host: &mut ExtensionsHost| host.request_import((window, press.account), &open, plugin, scope);
         core.begin_install(press, installing, begin)
@@ -5116,6 +5119,7 @@ mod tests {
             desk.web.stall(None);
             settle(&mut rt);
             assert_eq!(error(&rt), None, "the user removed it: nothing failed");
+            assert_eq!(notice(&rt).as_deref(), Some("已移除『音视频理解』"), "nor was it updated");
             assert_eq!((state(&rt, &key), generation(&desk, &key)), (None, None), "by chat: {by_chat}");
             assert!(!desk.tree(&next.definition).exists(), "nor are its files left");
             if let Some(asking) = asking {
@@ -5135,6 +5139,27 @@ mod tests {
             refresh(&mut rt);
             assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
         }
+    }
+
+    /// The page of what the catalog has becomes the page of what is installed, for the project it was installed for.
+    #[test]
+    fn a_package_installed_for_a_project_from_its_page_is_shown_as_it_is_installed_there() {
+        let desk = Desk::new("shown-for-a-project");
+        let offer = Offer::connector(false);
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let host = host(&rt);
+        let window = rt.state.window();
+        let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
+        let shown = Shown::Offer { package: offer.key().id, part: None };
+        host.customization_action(window, CustomizationAction::Show(shown)).unwrap();
+        host.customization_action(window, CustomizationAction::ConfirmInstall(String::from("install_0001"))).unwrap();
+        settle(&mut rt);
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        let (project_id, ..) = host.core.borrow().chat_project(window).unwrap();
+        let here = ItemRef { id: offer.key().id, scope: InstallScope::Project { project_id } };
+        let shown = host.core.borrow().windows.get(&window).unwrap().parts.extensions().shown().clone();
+        assert_eq!(shown, Shown::Package(here));
     }
 
     #[test]

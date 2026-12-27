@@ -2580,21 +2580,22 @@ impl ExtensionsHost {
 
     /// Installs a package whose files are here, unless what the user agreed to is withdrawn, removed or
     /// there by now: its definition is admitted, and the rows land in one ledger transaction. Whoever waits
-    /// for this very install hears of it once that is committed and published.
-    pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
+    /// for this very install hears of it once that is committed and published. Returns whether the package is
+    /// installed now: not where the user removed it, or somebody else signed in, while its files were on their way.
+    pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         self.observe(at);
         let installed = self.commit_files(&package, at);
         let answer = package.order.answer;
         if installed == Ok(true) {
             answer.installed();
-            return Ok(());
+            return installed;
         }
         // What was unpacked is no package's. Not to have cleared it now is made up for by the next change.
         self.store.sweep_uncommitted(at);
         if let Err(error) = &installed {
             answer.failed(error);
         }
-        installed.map(drop)
+        installed
     }
 
     /// Returns whether the package is installed now.

@@ -1484,6 +1484,29 @@ pub(super) mod tests {
         assert_eq!(draft.rsplit("\n\n").next(), Some("在写的你好"), "{draft}");
     }
 
+    /// The same with nothing written yet: letters that are composed are what the user is writing.
+    #[test]
+    fn what_comes_back_waits_while_the_first_letters_are_composed() {
+        use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+        let folder = Folder::new("comes-back-composing");
+        let host = host_at(folder.0.clone());
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        host.open_chat_session(window, session("ses_a")).unwrap();
+        rt.frame(0.0);
+        click(&mut rt, COMPOSER);
+        write(&mut rt, "先发这条");
+        let slot = host.draft_key(window).unwrap();
+        let directory = host.chat(window).unwrap().directory;
+        let sent = host.core.borrow_mut().begin_send(&slot, directory);
+        rt.frame(0.0);
+        compose(&mut rt, "ni hao");
+        let failure = SendFailure::Definite { error: DefiniteSendError::InvalidRequest };
+        host.core.borrow_mut().end_send(window, &sent, PromptAdmission::Rejected { failure });
+        commit(&mut rt, "你好");
+        assert_eq!(host.draft(window), "你好");
+    }
+
     /// What goes on in the same text is not ended, and what the system says of the text before is heard there.
     #[test]
     fn a_composition_ends_only_when_the_keyboard_leaves_its_text() {

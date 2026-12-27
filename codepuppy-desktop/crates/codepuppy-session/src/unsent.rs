@@ -836,7 +836,9 @@ impl SessionService {
     /// Whether nothing is written in the composer of `key`.
     pub(crate) fn is_empty(&self, key: &DraftKey) -> bool {
         let draft = self.snapshot.drafts.get(key);
-        !draft.is_some_and(|draft| has_content(draft, &[])) && self.snapshot.comments_of(key).is_empty()
+        !self.composing.contains(key)
+            && !draft.is_some_and(|draft| has_content(draft, &[]))
+            && self.snapshot.comments_of(key).is_empty()
     }
 
     /// The composer for what came back into that of `key`, if nothing is written and no message edited there: one of
@@ -964,6 +966,7 @@ impl SessionService {
         self.typed.discarded(key);
         self.shown.discarded(key);
         self.back.remove(key);
+        self.composing.remove(key);
     }
 
     /// The draft of `key`, whose window is closed, stays in the window that has it as well. What was only chosen goes

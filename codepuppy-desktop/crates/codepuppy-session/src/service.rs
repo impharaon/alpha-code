@@ -342,6 +342,8 @@ pub struct SessionService {
     pub(crate) outlived: BTreeSet<MessageId>,
     pub(crate) shown: ShownChats,
     pub(crate) typed: TypedTexts,
+    /// The composers in which an input method composes letters right now.
+    pub(crate) composing: BTreeSet<DraftKey>,
     /// The windows that were closed.
     pub(crate) closed: BTreeSet<WindowId>,
     /// What came back into each draft and was not changed since, in the order it is there.
@@ -362,6 +364,15 @@ impl SessionService {
 
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Whether an input method composes letters in the composer of `key` right now.
+    pub fn set_composing(&mut self, key: &DraftKey, is_composing: bool) {
+        if is_composing {
+            self.composing.insert(key.clone());
+        } else {
+            self.composing.remove(key);
+        }
     }
 
     /// Drains chat keys whose relocating outgoing messages returned to draft on account change.
@@ -1238,6 +1249,9 @@ impl SessionService {
             if let Some(aside) = self.snapshot.aside.remove(from) {
                 self.snapshot.aside.entry(to.clone()).or_insert(aside);
             }
+            if self.composing.remove(from) {
+                self.composing.insert(to.clone());
+            }
         }
         self.keep_draft(from);
         self.keep_draft(to);
@@ -1597,7 +1611,7 @@ impl SessionService {
     /// are behind those it had and its files beside them, with their transcripts under way. What was picked
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, since: SessionService) {
-        let SessionService { snapshot: since, effects, started, closed, typed, .. } = since;
+        let SessionService { snapshot: since, effects, started, closed, typed, composing, .. } = since;
         self.snapshot.aside.extend(since.aside);
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
@@ -1631,6 +1645,7 @@ impl SessionService {
         self.snapshot.chats_used_since(since.chats);
         self.started.extend(started);
         self.drafts_join(&since.unsent, &typed);
+        self.composing = composing;
         closed.into_iter().for_each(|window| self.window_closed(window));
         self.composers(|_| true).iter().for_each(|key| self.keep_draft(key));
         self.keep_drafts();

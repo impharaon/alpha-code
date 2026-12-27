@@ -453,10 +453,17 @@ impl Own<'_, ConversationScope> {
     /// The new chat of `slot` is `session` from now on, with what is said of it and composed in it.
     fn chat_became(&mut self, slot: DraftKey, session: SessionId) {
         let key = DraftKey { session: Some(session.clone()), ..slot.clone() };
-        if let Some(open) = self.window(slot.window).and_then(|part| part.composing.as_mut())
+        let moved = if let Some(open) = self.window(slot.window).and_then(|part| part.composing.as_mut())
             && open.of.as_ref() == Some(&slot)
         {
             open.of = Some(key.clone());
+            true
+        } else {
+            false
+        };
+        if moved {
+            self.session.set_composing(&slot, false);
+            self.session.set_composing(&key, true);
         }
         if let Some(why) = self.unsent.remove(&slot) {
             self.unsent.insert(key, why);
@@ -581,20 +588,34 @@ impl HostCore {
         let now = self.draft_key(window);
         let is_chat = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Conversation);
         let at = if is_chat { feature_conversation::COMPOSER } else { feature_models::DRAFT_KEY };
+        let (mut replaced, mut begun) = (None, None);
         if let Some(part) = self.own::<ConversationScope>().window(window) {
             if part.composing.as_ref().is_none_or(|open| open.text.is_empty()) && !text.is_empty() {
+                replaced = part.composing.take().and_then(|open| open.of);
+                begun.clone_from(&now);
                 part.composing = Some(Composition { of: now, at, ..Composition::default() });
             }
             if let Some(open) = part.composing.as_mut() {
                 open.text = text;
             }
         }
+        if let Some(old) = replaced {
+            self.conversation.session.set_composing(&old, false);
+        }
+        if let Some(key) = begun {
+            self.conversation.session.set_composing(&key, true);
+        }
     }
 
     /// The input method composes for no draft of `window` any more.
     pub(super) fn drop_composition(&mut self, window: WindowId) {
-        if let Some(part) = self.own::<ConversationScope>().window(window) {
-            part.composing = None;
+        let dropped = self
+            .own::<ConversationScope>()
+            .window(window)
+            .and_then(|part| part.composing.take())
+            .and_then(|open| open.of);
+        if let Some(key) = dropped {
+            self.conversation.session.set_composing(&key, false);
         }
     }
 
@@ -613,14 +634,22 @@ impl HostCore {
             !open.text.is_empty() && open.of.as_ref().is_some_and(|of| open.ends || Some(of) != now)
         };
         let left = self.own::<ConversationScope>().window(window)?.composing.take_if(is_left)?;
+        if let Some(key) = &left.of {
+            self.conversation.session.set_composing(key, false);
+        }
         self.windows.redraw(window);
         Some((left.of?, left.text))
     }
 
     /// What the input method had to say of a composition that ended was said.
     fn settle_composition(&mut self, window: WindowId) {
-        if let Some(part) = self.own::<ConversationScope>().window(window) {
-            part.composing.take_if(|open| open.text.is_empty());
+        let ended = self
+            .own::<ConversationScope>()
+            .window(window)
+            .and_then(|part| part.composing.take_if(|open| open.text.is_empty()))
+            .and_then(|open| open.of);
+        if let Some(key) = ended {
+            self.conversation.session.set_composing(&key, false);
         }
     }
 
@@ -1380,9 +1409,13 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.mark(StartupMilestone::InputReady);
         let composed = core.own::<ConversationScope>().window(window).and_then(|part| part.composing.take());
-        if let Some(key) = composed.and_then(|composed| composed.of).or_else(|| core.draft_key(window)) {
+        let composed_of = composed.and_then(|composed| composed.of);
+        if let Some(key) = composed_of.clone().or_else(|| core.draft_key(window)) {
             // A refused edit leaves the draft as it was.
             core.conversation.append_draft(&key, text).ok();
+        }
+        if let Some(key) = composed_of {
+            core.conversation.session.set_composing(&key, false);
         }
     }
 

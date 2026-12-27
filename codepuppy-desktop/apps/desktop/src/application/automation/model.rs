@@ -2,62 +2,41 @@
 //! it says only fills in the page: the user looks at it and makes the automation. The question has a session of
 //! its own that no list shows, and ends with the page or the sentence it was asked for.
 
-use std::time::Duration;
-
-use codepuppy_automation::{Plan, Question, parse_model_schedule};
+use codepuppy_automation::{Question, QuestionFailure};
 use codepuppy_contracts::entities::StagedPromptRef;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 
 use super::automation_host::Answer;
-use super::page::{Asked, with_own};
+use super::page::Asked;
 use super::*;
 
-/// How often a question is looked up.
-const LOOK_EVERY: Duration = Duration::from_secs(1);
-/// How long nobody has to say how it goes before it has failed.
-const SILENT_FOR: Duration = Duration::from_secs(30);
-
-fn is_over(now: MonotonicInstant, since: MonotonicInstant, pause: Duration) -> bool {
-    u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos()
-}
-
 impl Own<'_, AutomationScope> {
-    /// The model said nothing of use for the new automation of `window`.
     fn no_model(&mut self, window: WindowId, why: Message) {
         if let Some(new) = self.window(window).and_then(|part| part.new.as_mut()) {
             new.failure = Some(why.into());
         }
     }
 
-    /// What became of the question `staged` that `window` waits for.
     fn model_answered(&mut self, window: WindowId, staged: &StagedPromptRef, answer: Answer) {
         let now = self.clock.monotonic();
         let Some(new) = self.window(window).and_then(|part| part.new.as_mut()) else { return };
-        let Some(asked) = new.question.as_mut().filter(|asked| asked.staged == *staged) else { return };
-        (asked.is_looked_up, asked.looked) = (false, now);
-        let said = match answer {
-            Answer::Pending => {
-                asked.heard = now;
-                return;
-            }
-            Answer::Unheard if !is_over(now, asked.heard, SILENT_FOR) => return,
-            Answer::Said(text) => parse_model_schedule(&text).ok_or(Message::AutomationModelSaysNothing),
-            Answer::Blocked => Err(Message::AutomationModelBlocked),
-            Answer::Failed | Answer::Unheard => Err(Message::AutomationModelUnavailable),
+        let Some(mut asked) = new.question.take_if(|asked| asked.staged == *staged) else { return };
+        let Some(outcome) = asked.on_answer(&mut new.draft, now, answer) else {
+            new.question = Some(asked);
+            return;
         };
-        new.question = None;
-        match said {
-            Ok(said) => {
-                new.plan = with_own(Plan::of(&said.schedule), &new.plan, &new.chosen);
-                new.model = Some((new.sentence.clone(), said));
-            }
-            Err(why) => new.failure = Some(why.into()),
+        if let Err(err) = outcome {
+            let msg = match err {
+                QuestionFailure::SaysNothing => Message::AutomationModelSaysNothing,
+                QuestionFailure::Blocked => Message::AutomationModelBlocked,
+                QuestionFailure::Unavailable => Message::AutomationModelUnavailable,
+            };
+            new.failure = Some(msg.into());
         }
     }
 }
 
 impl HostCore {
-    /// Has a model read the sentence of the new automation of `window`.
     pub(super) fn ask_model_when(&mut self, window: WindowId) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let Some(new) = state.parts.automation().new.clone() else { return Ok(()) };
@@ -71,13 +50,12 @@ impl HostCore {
         }
         let question = Question::mint_for_schedule(
             self.kernel.ids.as_ref(),
-            new.project.or_else(|| self.chat_folder(window).cloned()),
+            new.project_in(self.chat_folder(window)),
             self.automation_model(),
             &new.sentence,
         )
         .map_err(|_| HostError::RandomSource)?;
-        let staged = question.staged.clone();
-        let sentence = new.sentence;
+        let (staged, sentence) = (question.staged.clone(), new.draft.sentence);
         if !self.begins(window, &Press::Ask)? {
             return Ok(());
         }
@@ -93,7 +71,7 @@ impl HostCore {
                 } else if let Some(new) = own.window(window).and_then(|part| part.new.as_mut())
                     && new.sentence == sentence
                 {
-                    new.question = Some(Asked { staged, looked: now, heard: now, is_looked_up: false });
+                    new.question = Some(Asked::new(staged, now));
                 }
                 None
             }),
@@ -103,23 +81,20 @@ impl HostCore {
         self.has_begun(window, &Press::Ask, begun)
     }
 
-    /// Looks up the questions a window waits for, and ends those nobody waits for any more. Returns whether it
-    /// did.
     pub(super) fn follow_questions(&mut self) -> bool {
         let open = self.automations().questions().to_vec();
         if open.is_empty() {
             return false;
         }
         let now = self.kernel.clock.monotonic();
-        let mut waited = Vec::new();
-        let mut due = Vec::new();
+        let (mut waited, mut due) = (Vec::new(), Vec::new());
         let mut own = self.own::<AutomationScope>();
         for window in own.windows() {
-            let new = own.window(window).and_then(|part| part.new.as_mut());
-            let Some(asked) = new.and_then(|new| new.question.as_mut()) else { continue };
+            let Some(asked) = own.window(window).and_then(|part| part.new.as_mut()?.question.as_mut()) else {
+                continue;
+            };
             waited.push(asked.staged.clone());
-            if !asked.is_looked_up && is_over(now, asked.looked, LOOK_EVERY) {
-                asked.is_looked_up = true;
+            if asked.take_due(now) {
                 due.push((window, asked.staged.clone()));
             }
         }

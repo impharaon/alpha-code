@@ -5,7 +5,8 @@
 use codepuppy_automation::{
     AutomationService, CloudJobState, CloudPass, CloudRun, CronDays, EndedRun, GONE, Hindrance, LinkedCloudJob,
     LocalTime, LocalZone, OpenRun, Plan, Ran, Repeat, RunFailureReason, RunPhase, RunRecord, RunState, RunWaitReason,
-    SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, upcoming, upcoming_in_cloud,
+    SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, run_id_for, upcoming,
+    upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::models::EngineModelRef;
@@ -143,7 +144,7 @@ impl Settings {
         let TaskOptions { notify, max_minutes, model } = service.options(id);
         let mut settings = Self {
             plan: service.task(id).map(|task| Plan::of(&task.schedule)).unwrap_or_default(),
-            in_cloud: service.cloud_place(id).is_some(),
+            in_cloud: service.shown_in_cloud(id),
             project: service.workspace_directory(id).cloned(),
             notify,
             max_minutes,
@@ -305,7 +306,7 @@ pub fn side(shown: &Shown<'_>) -> SideView {
     let (all, in_cloud) = summary.map_or((0, 0), |summary| (summary.tasks.len(), summary.in_cloud));
     let paused = Toggle {
         is_on: summary.is_some_and(|summary| summary.is_paused),
-        is_busy: shown.part.waits_for(&Press::PauseAll),
+        is_busy: shown.part.waits_for(&Press::PauseAll) || summary.is_some_and(|summary| summary.is_pausing),
     };
     SideView {
         list,
@@ -329,6 +330,9 @@ impl Shown<'_> {
 
     /// The dot of an automation in the list and the words under its name.
     fn row_words(&self, task: &TaskSummary) -> (Status, String) {
+        if task.is_removing {
+            return (Status::Running, self.said("正在停止", "Stopping"));
+        }
         match task.standing() {
             TaskStanding::Open(run) => (standing(run.state).status, self.goes_on(run)),
             TaskStanding::Paused => (Status::Idle, self.said("已暂停", "Paused")),
@@ -420,6 +424,15 @@ impl Shown<'_> {
         let task = service.task(id)?;
         let page = self.part.page(id);
         let state = match known.standing() {
+            _ if known.is_removing => match run_id_for(id, self.now) {
+                Ok(run) => TaskState::Running {
+                    run,
+                    status: Status::Running,
+                    words: self.said("正在停止", "Stopping"),
+                    is_stopping: true,
+                },
+                Err(_) => TaskState::Waiting,
+            },
             TaskStanding::Open(run) => TaskState::Running {
                 run: run.run.clone(),
                 status: standing(run.state).status,
@@ -434,31 +447,48 @@ impl Shown<'_> {
             (0, _) => Some(self.said("尚无已结束记录", "None has ended yet")),
             (ended, _) => Some(format!("{} / {ended}", known.counts.succeeded)),
         };
-        let rows = page.into_iter().flat_map(|page| page.rows(self.instant)).map(|(row, edit)| RowState {
-            row,
-            status: match edit.saving {
-                Saving::UnderWay => SaveStatus::Saving,
-                Saving::Done(_) => SaveStatus::Saved,
-                Saving::Failed(_) => SaveStatus::Error,
-            },
-            why: match &edit.saving {
-                Saving::Failed(error) => Some(status::failure_words(error, &I18nCatalog::new(self.locale))),
-                _ => None,
-            },
-        });
+        let mut rows: Vec<RowState> = page
+            .into_iter()
+            .flat_map(|page| page.rows(self.instant))
+            .map(|(row, edit)| RowState {
+                row,
+                status: match edit.saving {
+                    Saving::UnderWay => SaveStatus::Saving,
+                    Saving::Done(_) => SaveStatus::Saved,
+                    Saving::Failed(_) => SaveStatus::Error,
+                },
+                why: match &edit.saving {
+                    Saving::Failed(error) => Some(status::failure_words(error, &I18nCatalog::new(self.locale))),
+                    _ => None,
+                },
+            })
+            .collect();
+        if known.is_bringing_home && !rows.iter().any(|item| item.row == feature_automation::Row::Place) {
+            rows.push(RowState { row: feature_automation::Row::Place, status: SaveStatus::Saving, why: None });
+        }
         let settings =
             Settings::of(service, id, page, self.instant).with_effective_model(service, id, self.model.as_ref());
         let typed = |typed: Option<&String>, saved: &str| typed.cloned().unwrap_or_else(|| saved.to_owned());
+        let next_run = if known.is_removing {
+            self.said("正在停止", "Stopping")
+        } else if known.is_paused {
+            self.said("已暂停", "Paused")
+        } else {
+            self.next_run(known)
+        };
         Some(TaskView {
             id: id.clone(),
             name: task.name.clone(),
             is_in_cloud: known.is_in_cloud,
             state,
             schedule: schedule_label(&task.schedule, self.view.zone(), self.locale),
-            enabled: Toggle { is_on: task.enabled, is_busy: self.part.waits_for(&Press::Enable(id.clone())) },
+            enabled: Toggle {
+                is_on: !known.is_removing && task.enabled,
+                is_busy: known.is_removing || self.part.waits_for(&Press::Enable(id.clone())),
+            },
             is_starting: self.part.waits_for(&Press::Run(id.clone())),
             remark: self.elsewhere(id).or_else(|| self.remark(known)),
-            next_run: if known.is_paused { self.said("已暂停", "Paused") } else { self.next_run(known) },
+            next_run,
             succeeded,
             average: known.average_millis().map(|millis| self.average(millis)),
             tab: page.map(|page| page.tab).unwrap_or_default(),
@@ -467,7 +497,7 @@ impl Shown<'_> {
                 name: typed(page.and_then(|page| page.name.as_ref()), &task.name),
                 prompt: typed(page.and_then(|page| page.prompt.as_ref()), &task.prompt),
             },
-            settings: settings.view(rows.collect(), self.account.is_some(), self.locale),
+            settings: settings.view(rows, self.account.is_some(), self.locale),
         })
     }
 
@@ -535,7 +565,7 @@ impl Shown<'_> {
             words.push_str(&self.said(zh, en).replace("{}", &count.to_string()));
         }
         RunsView {
-            rows: runs.into_iter().take(listed).map(|run| self.run_view(run)).collect(),
+            rows: runs.into_iter().take(listed).map(|run| self.run_view(run, task.is_removing)).collect(),
             counts: (counts.all() > 0).then_some(words),
             is_cut,
         }
@@ -546,7 +576,7 @@ impl Shown<'_> {
         self.part.waits_for(&Press::Stop(id.clone()))
     }
 
-    fn run_view(&self, run: Ran<'_>) -> RunView {
+    fn run_view(&self, run: Ran<'_>, task_is_removing: bool) -> RunView {
         let started = self
             .view
             .zone()
@@ -594,18 +624,26 @@ impl Shown<'_> {
                     fetches: None,
                 }
             }
-            Ran::InCloud(run) => RunView {
-                run: Some(RunRef::InCloud(run.job.clone())),
-                started,
-                standing,
-                time: String::new(),
-                result: self.cloud_result(run),
-                cloud_jobs: Vec::new(),
-                is_running: false,
-                has_result: !run.files.is_empty() || run.answer.as_ref().is_some_and(|answer| answer.text.is_some()),
-                has_chat: false,
-                fetches: run.awaits_files.then(|| self.view.is_looking_at_schedules()),
-            },
+            Ran::InCloud(run) => {
+                let is_stopping = task_is_removing && !run.state.is_terminal();
+                RunView {
+                    run: Some(RunRef::InCloud(run.job.clone())),
+                    started,
+                    standing: if is_stopping {
+                        Standing { word: Message::AutomationStopping, ..standing }
+                    } else {
+                        standing
+                    },
+                    time: String::new(),
+                    result: if is_stopping { self.said("正在停止", "Stopping") } else { self.cloud_result(run) },
+                    cloud_jobs: Vec::new(),
+                    is_running: false,
+                    has_result: !run.files.is_empty()
+                        || run.answer.as_ref().is_some_and(|answer| answer.text.is_some()),
+                    has_chat: false,
+                    fetches: run.awaits_files.then(|| self.view.is_looking_at_schedules()),
+                }
+            }
             Ran::Passed(pass) => RunView {
                 run: None,
                 started,

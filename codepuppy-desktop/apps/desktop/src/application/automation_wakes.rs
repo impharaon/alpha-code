@@ -8,9 +8,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codepuppy_automation::{AutomationTask, Cron, CronLimits, LocalZone, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, LocalZone, WakeSchedule, WakeSlot};
 use codepuppy_contracts::layout::DataRootLayout;
-use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::packaging::application_identifier;
 use codepuppy_platform::system::scheduled_wake::{
@@ -18,21 +17,9 @@ use codepuppy_platform::system::scheduled_wake::{
 };
 use codepuppy_platform::{HostTarget, host_target, user_home};
 
-const MINUTE_MS: i64 = 60_000;
-const HOUR: u32 = 60;
-const DAY: u32 = 24 * HOUR;
-const WEEK: u32 = 7 * DAY;
-
 /// The job with the times of the clock on the wall, and the one that comes again and again.
 const AT_TIMES: &str = "automations";
 const AGAIN: &str = "automations-often";
-
-/// How often the system starts the application for an interval that has no times of the day. A run is late by
-/// no more than that.
-const OFTEN: u32 = 15;
-
-/// How many times one cron expression may name. One with more is started at more of them than it is due.
-const MAX_TIMES: usize = 400;
 
 /// What starts the application, and as which program.
 #[derive(Clone)]
@@ -102,105 +89,12 @@ pub(crate) struct WakePlan {
     every: Option<u32>,
 }
 
-/// Any minute.
-const ANY: WakeTime = WakeTime { month: None, day: None, weekday: None, hour: None, minute: None };
-
 impl WakePlan {
     /// The times `tasks` are due, on the clock of `zone`. One that is switched off, paused or over is not.
     pub(crate) fn of<'a>(tasks: impl Iterator<Item = &'a AutomationTask>, zone: &LocalZone) -> Self {
-        let mut plan = Self::default();
-        for task in tasks.filter(|task| task.next_due.is_some()) {
-            match &task.schedule {
-                ScheduleSpec::Cron { expr } => plan.at.extend(times_of(expr)),
-                ScheduleSpec::Interval { every_minutes } => plan.interval(*every_minutes, task.anchor, zone),
-                ScheduleSpec::OnceAt { at } => {
-                    let time = zone.local(whole_minute(*at));
-                    let (month, day) = (Some(time.month), Some(time.day));
-                    plan.at.insert(WakeTime { month, day, hour: Some(time.hour), minute: Some(time.minute), ..ANY });
-                }
-            }
-        }
-        // Whoever comes every minute needs no other time.
-        if plan.at.remove(&ANY) || plan.every == Some(1) {
-            plan = Self { at: BTreeSet::new(), every: Some(1) };
-        }
-        plan
-    }
-
-    /// Every `every` minutes from `anchor` on. The times are those of the clock now: when it is put forward or
-    /// back the application registers them again, at the latest when it was started an hour off.
-    fn interval(&mut self, every: u32, anchor: UtcTimestamp, zone: &LocalZone) {
-        let every = every.max(1);
-        let first = zone.local(whole_minute(anchor));
-        let of_the_day = u32::from(first.hour) * HOUR + u32::from(first.minute);
-        let part = |value: u32| u8::try_from(value).ok();
-        if every.is_multiple_of(DAY) {
-            let weekday = every.is_multiple_of(WEEK).then(|| from_monday(first.weekday));
-            self.at.insert(WakeTime { weekday, hour: Some(first.hour), minute: Some(first.minute), ..ANY });
-        } else if HOUR.is_multiple_of(every) {
-            let minutes = (of_the_day % every..HOUR).step_by(every as usize);
-            self.at.extend(minutes.map(|minute| WakeTime { minute: part(minute), ..ANY }));
-        } else if DAY.is_multiple_of(every) {
-            let times = (of_the_day % every..DAY).step_by(every as usize);
-            self.at.extend(times.map(|time| WakeTime { hour: part(time / HOUR), minute: part(time % HOUR), ..ANY }));
-        } else {
-            let every = every.min(OFTEN);
-            self.every = Some(self.every.map_or(every, |often| often.min(every)));
-        }
-        if every == 1 {
-            self.every = Some(1);
-        }
-    }
-}
-
-/// The first whole minute that is not before `at`: the system knows no seconds, and started before the time
-/// the application would find nothing due.
-fn whole_minute(at: UtcTimestamp) -> UtcTimestamp {
-    let millis = at.epoch_millis();
-    UtcTimestamp::from_epoch_millis(millis.saturating_add((-millis).rem_euclid(MINUTE_MS)))
-}
-
-/// The day of the week counted from Sunday, counted from Monday.
-const fn from_monday(weekday: u8) -> u8 {
-    (weekday + 6) % 7
-}
-
-/// The times `cron` is due, and more where naming them all would take too many.
-fn times_of(cron: &Cron) -> Vec<WakeTime> {
-    let CronLimits { minutes, hours, days, months, weekdays } = cron.limits();
-    let open = |values: Option<Vec<u8>>| values.map_or_else(|| vec![None], |all| all.into_iter().map(Some).collect());
-    let (minutes, hours, months) = (open(minutes), open(hours), open(months));
-    // A day of the month and one of the week are two ways to be due.
-    let days = days.unwrap_or_default().into_iter().map(|day| (Some(day), None));
-    let weekdays = weekdays.unwrap_or_default().into_iter().map(|weekday| (None, Some(from_monday(weekday))));
-    let mut days: Vec<(Option<u8>, Option<u8>)> = days.chain(weekdays).collect();
-    if days.is_empty() {
-        days.push((None, None));
-    }
-    let every = |months: &[Option<u8>], days: &[(Option<u8>, Option<u8>)], hours: &[Option<u8>]| {
-        let mut times = Vec::new();
-        for month in months {
-            for (day, weekday) in days {
-                for hour in hours {
-                    let at = |minute: &Option<u8>| WakeTime {
-                        month: *month,
-                        day: *day,
-                        weekday: *weekday,
-                        hour: *hour,
-                        minute: *minute,
-                    };
-                    times.extend(minutes.iter().map(at));
-                }
-            }
-        }
-        times
-    };
-    if months.len() * days.len() * hours.len() * minutes.len() <= MAX_TIMES {
-        every(&months, &days, &hours)
-    } else if hours.len() * minutes.len() <= MAX_TIMES {
-        every(&[None], &[(None, None)], &hours)
-    } else {
-        every(&[None], &[(None, None)], &[None])
+        let WakeSchedule { at, every } = WakeSchedule::of(tasks, zone);
+        let to_wake = |WakeSlot { month, day, weekday, hour, minute }| WakeTime { month, day, weekday, hour, minute };
+        Self { at: at.into_iter().map(to_wake).collect(), every }
     }
 }
 
@@ -210,11 +104,24 @@ pub(super) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use codepuppy_automation::{CatchUpPolicy, LocalTime};
+    use codepuppy_automation::{CatchUpPolicy, LocalTime, ScheduleSpec};
     use codepuppy_contracts::entities::AutomationId;
+    use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_platform::system::scheduled_wake::{RegisteredWake, WakeState};
 
     use super::*;
+
+    const MINUTE_MS: i64 = 60_000;
+    const OFTEN: u32 = 15;
+
+    fn whole_minute(at: UtcTimestamp) -> UtcTimestamp {
+        let millis = at.epoch_millis();
+        UtcTimestamp::from_epoch_millis(millis.saturating_add((-millis).rem_euclid(MINUTE_MS)))
+    }
+
+    const fn from_monday(weekday: u8) -> u8 {
+        (weekday + 6) % 7
+    }
 
     /// Monday 2026-12-21, 09:17:33 at UTC+8.
     const MADE: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_797_815_853_000);

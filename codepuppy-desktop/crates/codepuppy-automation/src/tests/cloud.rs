@@ -31,6 +31,7 @@ fn place(id: &str) -> CloudPlace {
         next_due: Some(at(START + 60_000)),
         stopped_by: None,
         was_due: false,
+        wish: None,
     }
 }
 

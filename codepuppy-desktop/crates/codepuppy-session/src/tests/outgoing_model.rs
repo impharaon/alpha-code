@@ -750,7 +750,7 @@ impl World {
                 now_ms: self.now_ms,
                 current_engine: self.live(),
                 engines: &snapshot.engines,
-                may_start,
+                may_start: Some(may_start),
                 blocked_by_call: &|_, _| false,
             };
             plan_outgoing_steps(&snapshot.outgoing, &world)
@@ -1209,7 +1209,7 @@ fn planned(
         now_ms,
         current_engine: engine.map(|generation| LiveEngine { generation, fence_taken_back: false }),
         engines: &snapshot.engines,
-        may_start,
+        may_start: Some(may_start),
         blocked_by_call: &|_, rec| {
             rec.submission.session_id.as_ref().is_some_and(|chat| snapshot.call_in(chat).is_some())
         },

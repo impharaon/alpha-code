@@ -754,7 +754,7 @@ fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
             now_ms: 0,
             current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
             engines: &sessions.snapshot().engines,
-            may_start: true,
+            may_start: Some(true),
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
@@ -933,7 +933,7 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
             now_ms: 0,
             current_engine: engine,
             engines: &next.snapshot().engines,
-            may_start: false,
+            may_start: Some(false),
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
@@ -1440,7 +1440,7 @@ fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
         tells(&mut sessions);
         sessions.note_engines(ONE, None);
         let engines = &sessions.snapshot().engines;
-        let seen = [true, false].map(|may_start| EnginePresence::classify(engines, None, may_start, ONE));
+        let seen = [true, false].map(|may_start| EnginePresence::classify(engines, None, Some(may_start), ONE));
         assert_eq!((engines.is_gone(ONE), seen), (is_gone, [presence, EnginePresence::Gone]), "{what}");
     }
     // What an engine with a folder that was taken back had is asked for at the next one once that answers.
@@ -1456,5 +1456,10 @@ fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
     let engines = &sessions.snapshot().engines;
     let live = Some(LiveEngine { generation: TWO, fence_taken_back: false });
     assert_eq!([ONE, TWO].map(|engine| engines.is_gone(engine)), [true, false]);
-    assert_eq!(EnginePresence::classify(engines, live, true, TWO), EnginePresence::Running { fence_taken_back: false });
+    let running = EnginePresence::Running { fence_taken_back: false };
+    assert_eq!(EnginePresence::classify(engines, live, Some(true), TWO), running);
+    // A host that starts none has one connection, which answers for every engine as long as it is there.
+    let seen = [(live, None), (None, None), (live, Some(true))];
+    let seen = seen.map(|(live, may_start)| EnginePresence::classify(engines, live, may_start, ONE));
+    assert_eq!(seen, [running, EnginePresence::Gone, EnginePresence::Gone]);
 }

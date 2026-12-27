@@ -24,11 +24,9 @@ impl HostCore {
     /// What is in the files of `id`, which was just sent, is read off the frame, as far as nobody knows it. One that
     /// changes before or since does not go along.
     pub(super) fn note_files(&mut self, id: &MessageId) {
-        let (id, sent) = (id.clone(), self.conversation.snapshot().outgoing.get(id));
-        let at_press = sent.map(|sent| sent.confirmed.revisions.clone()).unwrap_or_default();
-        if at_press.values().all(|file| file.read.is_some()) {
-            return;
-        }
+        let sent = self.conversation.snapshot().outgoing.get(id);
+        let (id, sent) = (id.clone(), sent.map(|sent| sent.confirmed.revisions.clone()));
+        let Some(at_press) = sent.filter(|files| files.values().any(|file| file.read.is_none())) else { return };
         let read = Job::on(LaneName::Folder, move || -> Settle<ConversationScope> {
             let files = read_as_pressed(&at_press);
             Box::new(move |own, _, _| {

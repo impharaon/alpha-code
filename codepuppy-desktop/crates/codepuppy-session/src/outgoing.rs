@@ -256,16 +256,19 @@ pub enum EnginePresence {
 }
 
 impl EnginePresence {
-    /// What the engine of `generation` is while `running` runs. `may_start` says whether one starts when it is needed.
+    /// What the engine of `generation` is while `running` runs, in a host that starts them as `may_start` says
+    /// ([`OutgoingWorld::may_start`]).
     pub fn classify(
         engines: &Engines,
         running: Option<LiveEngine>,
-        may_start: bool,
+        may_start: Option<bool>,
         generation: EngineGeneration,
     ) -> Self {
         match running {
-            Some(live) if live.generation == generation => Self::Running { fence_taken_back: live.fence_taken_back },
-            _ if may_start && engines.leaves_its_queue(generation) => Self::Dormant,
+            Some(live) if live.generation == generation || may_start.is_none() => {
+                Self::Running { fence_taken_back: live.fence_taken_back }
+            }
+            _ if may_start == Some(true) && engines.leaves_its_queue(generation) => Self::Dormant,
             _ => Self::Gone,
         }
     }
@@ -336,8 +339,9 @@ pub struct OutgoingWorld<'a> {
     pub now_ms: u64,
     pub current_engine: Option<LiveEngine>,
     pub engines: &'a Engines,
-    /// Whether an engine starts when one is needed.
-    pub may_start: bool,
+    /// Whether an engine starts when one is needed. `None` in a host that starts none: the connection it was given
+    /// answers for every engine there was.
+    pub may_start: Option<bool>,
     pub blocked_by_call: &'a dyn Fn(&MessageId, &OutgoingRecord) -> bool,
 }
 

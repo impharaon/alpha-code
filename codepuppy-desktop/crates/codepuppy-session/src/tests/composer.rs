@@ -380,7 +380,7 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
             now_ms: 0,
             current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
             engines: &sessions.snapshot().engines,
-            may_start: true,
+            may_start: Some(true),
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);

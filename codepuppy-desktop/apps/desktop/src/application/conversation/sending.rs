@@ -432,7 +432,7 @@ impl HostCore {
                     now_ms,
                     current_engine: cur,
                     engines: &snap.engines,
-                    may_start: self.server.engine().is_some_and(|engine| !engine.stays_down()),
+                    may_start: self.server.engine().map(|engine| !engine.stays_down()),
                     blocked_by_call: &blocked,
                 };
                 plan_outgoing_steps(&snap.outgoing, &w)

@@ -1491,6 +1491,7 @@ mod tests {
 
     #[test]
     fn finish_batch_drops_succeeded_and_loading_blocks_take_batch() {
+        let proj = (ProjectId::new("proj").unwrap(), CanonicalDirectory::new("/proj").unwrap());
         let file = mcp_source(
             PlaceId::ClaudeProjectMcp,
             "/proj/.mcp.json",
@@ -1498,26 +1499,44 @@ mod tests {
         );
         let report =
             scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
+
+        // Without an open project, a project-scoped entry reports ProjectClosed.
+        let mut closed_session = ForeignImportSession::default();
+        let closed_scan = closed_session.begin_scan().unwrap();
+        assert!(closed_session.apply_scan(
+            closed_scan,
+            None,
+            ScannedPlaces { report: report.clone(), missing_env: BTreeMap::new() },
+            &[],
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(closed_session.take_batch().unwrap().0.target_scope, Err(ForeignFailure::ProjectClosed));
+
+        // With an open project, WriteFailed on the first item still lets the second commit cleanly.
         let mut session = ForeignImportSession::default();
         let scan = session.begin_scan().unwrap();
         assert!(session.apply_scan(
             scan,
-            None,
+            Some(proj.clone()),
             ScannedPlaces { report, missing_env: BTreeMap::new() },
             &[],
             RemovalTracker::default(),
             false,
         ));
         let (first, runner) = session.take_batch().unwrap();
-        assert_eq!(first.target_scope, Err(ForeignFailure::ProjectClosed));
+        let expected_scope = Ok(ForeignTargetScope::Project { project: proj.0, path: proj.1 });
+        assert_eq!(first.target_scope, expected_scope);
         let ForeignBatchProgress::Continue { next: second, runner } =
             runner.record_step(first.identity.clone(), Err(ForeignFailure::WriteFailed))
         else {
             panic!("expected second item");
         };
+        assert_eq!(second.target_scope, expected_scope);
         let ForeignBatchProgress::Finished(completion) = runner.record_step(second.identity.clone(), Ok(true)) else {
             panic!("expected finished batch");
         };
+        assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
         let settled = session.finish_batch(completion);
         assert!(settled.rescan.is_some() && !settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
@@ -1600,7 +1619,7 @@ mod tests {
             "/home/u/.claude.json",
             r#"{"mcpServers":{"dup":{"command":"npx","args":["-y","@c/dup"]}}}"#,
         );
-        let existing = vec![
+        let base_existing = vec![
             ExistingEntry {
                 kind: ForeignKind::McpServer,
                 name: String::from("dup"),
@@ -1616,12 +1635,46 @@ mod tests {
                 fingerprint: None,
             },
         ];
+        // Pre-scan once to capture settled identities/fingerprints so f2 projects Imported and f3 projects Changed.
+        let initial = scan(&ScanInput {
+            open_project: Some(String::from("/proj")),
+            files: vec![f1.clone(), f2.clone(), f3.clone()],
+            existing: base_existing.clone(),
+        });
+        let f2_entry = initial.entries.iter().find(|e| e.tool == ForeignTool::Codex).unwrap();
+        let f3_entry = initial.entries.iter().find(|e| e.scope == ForeignScope::User).unwrap();
+        let EntryOutcome::Importable(f2_item) = &f2_entry.outcome else { panic!("expected importable f2") };
+        let mut existing = base_existing;
+        existing.push(ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: f2_entry.install_name.clone(),
+            scope: ForeignScope::Project,
+            package_id: f2_entry.identity.package_id(),
+            fingerprint: Some(f2_item.content_fingerprint),
+        });
+        existing.push(ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: f3_entry.install_name.clone(),
+            scope: ForeignScope::User,
+            package_id: f3_entry.identity.package_id(),
+            fingerprint: Some(Sha256Digest::hash_bytes(b"older-fingerprint")),
+        });
+
         let report = scan(&ScanInput {
             open_project: Some(String::from("/proj")),
             files: vec![f1, f2, f3],
             existing: existing.clone(),
         });
-        let proj_entry_id = report.entries.iter().find(|e| e.scope == ForeignScope::Project).unwrap().identity.clone();
+        let proj_entry_id = report
+            .entries
+            .iter()
+            .find(|e| e.tool == ForeignTool::ClaudeCode && e.scope == ForeignScope::Project)
+            .unwrap()
+            .identity
+            .clone();
+        let codex_entry_id = report.entries.iter().find(|e| e.tool == ForeignTool::Codex).unwrap().identity.clone();
+        let user_entry_id = report.entries.iter().find(|e| e.scope == ForeignScope::User).unwrap().identity.clone();
+
         let mut session = ForeignImportSession::default();
         let scan = session.begin_scan().unwrap();
         assert!(session.apply_scan(
@@ -1638,10 +1691,16 @@ mod tests {
         let rows = session.rows();
         assert_eq!(rows.len(), 3);
         let proj_row = rows.iter().find(|r| r.entry.identity == proj_entry_id).unwrap();
+        let codex_row = rows.iter().find(|r| r.entry.identity == codex_entry_id).unwrap();
+        let user_row = rows.iter().find(|r| r.entry.identity == user_entry_id).unwrap();
         assert_eq!(proj_row.state, ForeignRowState::New);
+        assert!(proj_row.selected);
+        assert_eq!(codex_row.state, ForeignRowState::Imported);
+        assert!(!codex_row.selected);
+        assert_eq!(user_row.state, ForeignRowState::Changed);
+        assert!(user_row.selected);
         assert_eq!(proj_row.install_scope, Some(InstallScope::Project { project_id: proj.0 }));
         assert_eq!(proj_row.missing_env, &["API_KEY"]);
-        let user_row = rows.iter().find(|r| r.entry.scope == ForeignScope::User).unwrap();
         assert_eq!(user_row.install_scope, Some(InstallScope::Global));
         assert_eq!(
             proj_row.conflicts.iter().filter(|c| **c == ForeignConflictKind::AlreadyInstalled).count(),
@@ -1651,13 +1710,23 @@ mod tests {
         assert!(proj_row.conflicts.contains(&ForeignConflictKind::OtherSource));
         assert!(proj_row.conflicts.contains(&ForeignConflictKind::UserAndProject));
 
-        let settled = session.finish_batch(ForeignBatchCompletion {
-            outcome: ForeignBatchOutcome::AllSucceeded { imported: 3 },
-            succeeded: BTreeSet::new(),
-            failures: BTreeMap::new(),
-        });
+        // Drive the real batch through take_batch -> record_step -> finish_batch.
+        let (mut current, mut runner) = session.take_batch().expect("two selectable entries start a batch");
+        assert_eq!(session.phase(), ForeignImportPhase::Importing);
+        let completion = loop {
+            match runner.record_step(current.identity, Ok(true)) {
+                ForeignBatchProgress::Continue { next, runner: next_runner } => {
+                    current = *next;
+                    runner = next_runner;
+                }
+                ForeignBatchProgress::Finished(done) => break done,
+            }
+        };
+        assert_eq!(completion.outcome, ForeignBatchOutcome::AllSucceeded { imported: 2 });
+        let settled = session.finish_batch(completion);
         assert!(settled.close_dialog && settled.rescan.is_none());
         assert_eq!(session.phase(), ForeignImportPhase::Ready);
+        assert!(session.selected().is_empty(), "all succeeded entries must leave selection");
     }
 
     #[test]
@@ -1691,6 +1760,19 @@ mod tests {
         assert!(cleared_valid.enabled);
         assert!(!cleared_valid.options.contains_key(FOREIGN_FINGERPRINT_OPTION));
         assert_eq!(cleared_valid.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+
+        // First install of an entry switched off in its source starts disabled.
+        let source_enabled = false;
+        let disabled_first = plan_foreign_install_config(
+            None,
+            source_enabled,
+            &StoredToolFilter::Absent,
+            &[],
+            &SourceToolFilter::default(),
+            fp,
+        )
+        .unwrap();
+        assert_eq!(disabled_first.enabled, source_enabled, "first install of a source-disabled entry starts disabled");
 
         // A damaged stored filter is NOT treated as absent: re-importing without limits clears it,
         // and re-importing with limits replaces it in the same transaction.

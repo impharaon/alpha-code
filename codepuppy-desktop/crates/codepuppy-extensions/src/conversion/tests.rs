@@ -338,7 +338,13 @@ fn shared_corpus_staging_that_differs_from_the_definition_is_refused() {
 fn converted_plugin_extracts_validated_package_id_and_display_name() {
     let plugin = sample("claude:hookify");
     let id = plugin.package_id().unwrap();
-    assert!(!plugin.display_name("", &id).is_empty());
+    assert_eq!(id.as_str(), "claude-code:fixture");
+    assert_eq!(plugin.display_name("", &id), "hookify");
+
+    let mut nameless = plugin.clone();
+    nameless.definition.as_object_mut().unwrap().remove("name");
+    nameless.definition.as_object_mut().unwrap().remove("presentation");
+    assert_eq!(nameless.display_name("", &id), "claude-code:fixture");
 
     let mut invalid = plugin.clone();
     invalid.definition["id"] = json!("");

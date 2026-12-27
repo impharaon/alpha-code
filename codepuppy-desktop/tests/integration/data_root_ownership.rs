@@ -866,6 +866,35 @@ fn a_clear_takes_no_login_of_another_directory_at_the_data_root() {
     }
 }
 
+/// A link in the data root is ours, and what it points to is not: a clear takes the one and leaves the other.
+#[test]
+fn a_clear_takes_a_link_in_the_data_root_and_nothing_it_points_to() {
+    for level in [ClearLevel::Data, ClearLevel::Credentials] {
+        let root = TempRoot::new("ownership-linked", BuildChannel::Dev);
+        let elsewhere = TempRoot::new("ownership-elsewhere", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let host = outside.compose(&root, CompositionProfile::Production).unwrap().desktop_host(outside.config());
+        let (window, _drawn) = open_drawn(&host, Surface::Settings);
+        after_the_warm_up(&host, &outside);
+        let credentials = root.path.join("credentials");
+        std::fs::remove_dir_all(&credentials).ok();
+        std::fs::create_dir_all(elsewhere.path.join("packages")).unwrap();
+        for own in ["auth.json", "byok-keys.json", "packages/TOKEN"] {
+            std::fs::write(elsewhere.path.join(own), b"of somebody else").unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere.path, &credentials).unwrap();
+        let before = written(&elsewhere.path);
+
+        host.clear_as_asked(window, level).unwrap();
+        poll_until(&host, "the clear", |host| {
+            matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+        assert_eq!(written(&elsewhere.path), before, "{level:?}");
+        assert!(credentials.symlink_metadata().is_err(), "{level:?}: the link itself goes");
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{level:?} {:?}", host.job_error(window));
+    }
+}
+
 /// A run without a window that writes or starts an engine does neither on the data root of another process,
 /// however that one is spelled, and tells it by what it ends with. Reading is nobody's business, and
 /// another data root is not affected.

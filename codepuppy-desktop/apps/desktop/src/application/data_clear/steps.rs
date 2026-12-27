@@ -1,7 +1,6 @@
 //! What a clear does off the frame: it ends what runs, and carries out its [`ClearPass`] over the data root.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -146,7 +145,9 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
                 let taken = leave.insert(held.lock().unwrap_or_else(PoisonError::into_inner));
                 PassFact::Went(taken.is_some())
             }
-            PassStep::ForgetAccount => PassFact::Went(root.forget_account()),
+            PassStep::ForgetAccount => PassFact::Went(
+                leave.as_deref().and_then(Option::as_ref).is_some_and(|leave| root.forget_account(leave)),
+            ),
             PassStep::ForgetDiscovery => {
                 root.account.iter().for_each(|account| account.forget_discovery());
                 PassFact::Went(true)
@@ -206,7 +207,6 @@ pub(super) struct ClearedRoot {
     pub(super) wiper: DataRootWiper,
     pub(super) ownership: Option<RootOwnership>,
     pub(super) app_state: AppStateFileStore,
-    pub(super) engine_database: PathBuf,
     pub(super) settings: Arc<DesktopSettings>,
     pub(super) registration: Arc<dyn RegistrationSource>,
     pub(super) custom: codepuppy_storage::CustomProvidersFileStore,
@@ -228,8 +228,8 @@ pub(super) struct ClearedRoot {
 impl ClearedRoot {
     /// `None` when no engine ever kept a sign-in here.
     fn sign_out_of_connectors(&self, engine: Option<&LazyEngine>) -> Option<bool> {
-        if !self.engine_database.exists() {
-            return None;
+        if !self.wiper.holds_engine_database()? {
+            return Some(false);
         }
         let forgotten = engine.and_then(|engine| {
             engine.on_connection(EngineDemand::user("settings.clear"), EngineConnectionHandle::forget_sign_ins)
@@ -237,8 +237,9 @@ impl ClearedRoot {
         Some(matches!(forgotten, Some(Ok(true))))
     }
 
-    fn forget_account(&self) -> bool {
-        self.account.as_ref().is_some_and(|account| account.forget_all_credentials().persisted.is_ok())
+    fn forget_account(&self, authorization: &WipeAuthorization) -> bool {
+        let forget = |slot| self.wiper.wipe_credential(authorization, slot);
+        self.account.as_ref().is_some_and(|account| account.forget_all_credentials_by(forget).persisted.is_ok())
     }
 
     fn forget_keys(&self, authorization: &WipeAuthorization) -> bool {

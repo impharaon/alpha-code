@@ -7,9 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use codepuppy_account::{CredentialSlot, Persisted};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_workspace::{ClearLevel, WipeAuthorization};
 
+use crate::account_store::key_of;
 use crate::io::WriteHardening;
 use crate::layout::relative_path;
 
@@ -26,6 +30,7 @@ pub enum RootWipeOutcome {
 /// handle and deletes entries strictly relative to that opened handle.
 pub trait RootWipePort: Send + Sync {
     fn wipe_root(&self, root: &Path) -> RootWipeOutcome;
+    /// Removes `relative`, a link as itself. What is only reached through one stays, and is named.
     fn wipe_subpath(&self, root: &Path, relative: &Path) -> RootWipeOutcome;
 }
 
@@ -59,8 +64,9 @@ pub enum DataWipeError {
 pub struct DataRootWiper {
     root: PathBuf,
     /// Where the keys of the installed packages are.
-    package_keys: PathBuf,
     package_keys_rel: PathBuf,
+    /// Where the engine keeps what the connectors signed in with.
+    engine_database: Option<PathBuf>,
     hardening: Arc<dyn WriteHardening>,
     wiper: Option<Arc<dyn RootWipePort>>,
 }
@@ -73,9 +79,16 @@ impl std::fmt::Debug for DataRootWiper {
 
 impl DataRootWiper {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        let package_keys = layout.path(LayoutKey::PackageSecrets).to_path_buf();
         let package_keys_rel = PathBuf::from(relative_path(LayoutKey::PackageSecrets));
-        Self { root: layout.root().to_path_buf(), package_keys, package_keys_rel, hardening, wiper: None }
+        let root = layout.root().to_path_buf();
+        Self { root, package_keys_rel, engine_database: None, hardening, wiper: None }
+    }
+
+    /// Names the `database` of the engine, which lies in the data root.
+    #[must_use]
+    pub fn with_engine_database(mut self, database: &Path) -> Self {
+        self.engine_database = database.strip_prefix(&self.root).ok().map(Path::to_path_buf);
+        self
     }
 
     /// Attaches a platform opened-root wiper bound to the claimed data-root ownership.
@@ -94,24 +107,55 @@ impl DataRootWiper {
         bytes_in(&self.root)
     }
 
+    /// Whether the database of the engine is in the data root itself; `None` as long as there is none. One behind a
+    /// link is not of this application, whatever is in it.
+    pub fn holds_engine_database(&self) -> Option<bool> {
+        let database = self.engine_database.as_deref().filter(|database| self.root.join(database).exists())?;
+        Some(!database.ancestors().any(|part| part != Path::new("") && is_link(&self.root.join(part))))
+    }
+
     /// Removes the keys of the installed packages and their connectors, with whatever else is in their folder.
     /// They are credentials, so a clear of either level may do it.
     pub fn wipe_package_keys(&self, _: &WipeAuthorization) -> Result<(), DataWipeError> {
-        let outcome = match &self.wiper {
-            Some(wiper) => wiper.wipe_subpath(&self.root, &self.package_keys_rel),
-            None => fallback_wipe_subpath(&self.root, &self.package_keys_rel),
-        };
+        self.wipe_of_credentials(&self.package_keys_rel)
+    }
+
+    /// Removes the file of the credential `slot`. A clear of either level may do it.
+    pub fn wipe_credential(&self, _: &WipeAuthorization, slot: CredentialSlot) -> Persisted {
+        self.wipe_of_credentials(Path::new(relative_path(key_of(slot)))).map_err(|error| {
+            MutationFailure::definite(match error {
+                DataWipeError::ForeignRoot => StorageFailure::OutsideDataRoot,
+                _ => StorageFailure::Other,
+            })
+        })
+    }
+
+    /// Removes `relative` from the folder of the credentials. Where a link stands in the place of that folder, the
+    /// link goes, and with it whatever it had the data root hold.
+    fn wipe_of_credentials(&self, relative: &Path) -> Result<(), DataWipeError> {
+        let folder = Path::new(relative_path(LayoutKey::Credentials));
+        let mut outcome = self.wipe_subpath(relative);
+        if matches!(&outcome, RootWipeOutcome::Wiped { remaining, .. } if !remaining.is_empty())
+            && is_link(&self.root.join(folder))
+        {
+            outcome = self.wipe_subpath(folder);
+        }
         match outcome {
             RootWipeOutcome::ForeignRoot => Err(DataWipeError::ForeignRoot),
             RootWipeOutcome::Wiped { remaining, .. } if remaining.is_empty() => {
-                if let Some(folder) = self.package_keys.parent() {
-                    let _ = self.hardening.sync_directory(folder);
-                }
+                let _ = self.hardening.sync_directory(&self.root.join(folder));
                 Ok(())
             }
             RootWipeOutcome::Wiped { remaining, .. } => Err(DataWipeError::Incomplete {
                 remaining: remaining.into_iter().map(|rel| self.root.join(rel)).collect(),
             }),
+        }
+    }
+
+    fn wipe_subpath(&self, relative: &Path) -> RootWipeOutcome {
+        match &self.wiper {
+            Some(wiper) => wiper.wipe_subpath(&self.root, relative),
+            None => fallback_wipe_subpath(&self.root, relative),
         }
     }
 
@@ -221,9 +265,16 @@ fn fallback_wipe_root(root: &Path) -> RootWipeOutcome {
     RootWipeOutcome::Wiped { removed, remaining }
 }
 
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_symlink())
+}
+
 fn fallback_wipe_subpath(root: &Path, relative: &Path) -> RootWipeOutcome {
     let mut remaining = Vec::new();
     let full = root.join(relative);
+    if relative.ancestors().skip(1).any(|folder| folder != Path::new("") && is_link(&root.join(folder))) {
+        return RootWipeOutcome::Wiped { removed: 0, remaining: vec![relative.to_path_buf()] };
+    }
     match fs::symlink_metadata(&full) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return RootWipeOutcome::Wiped { removed: 0, remaining: Vec::new() };
@@ -291,5 +342,49 @@ mod tests {
         assert_eq!(fs::read(neighbour.join("keep.txt")).unwrap(), b"keep");
         assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), Ok(0), "an empty root is already clear");
         fs::remove_dir_all(&neighbour).unwrap();
+    }
+
+    /// What a link in the data root points to is not ours: of either level, the clear takes the link.
+    #[cfg(unix)]
+    #[test]
+    fn no_credential_is_removed_through_a_link() {
+        let (root, layout, hardening) = root("wipe-linked");
+        let elsewhere = root.0.with_extension("elsewhere");
+        fs::create_dir_all(elsewhere.join("packages")).unwrap();
+        fs::create_dir_all(&root.0).unwrap();
+        let credentials = root.0.join("credentials");
+        let wiper = DataRootWiper::new(&layout, hardening);
+        let leave = authorize(ClearLevel::Credentials);
+        let own = ["auth.json", "pkce.json", "byok-keys.json", "codepuppy.env", "packages/TOKEN"];
+        own.iter().for_each(|own| fs::write(elsewhere.join(own), own).unwrap());
+        let slots = || CredentialSlot::ALL.into_iter().for_each(|slot| wiper.wipe_credential(&leave, slot).unwrap());
+        for removes in [&slots as &dyn Fn(), &|| wiper.wipe_package_keys(&leave).unwrap()] {
+            std::os::unix::fs::symlink(&elsewhere, &credentials).unwrap();
+            removes();
+            for own in own {
+                assert_eq!(fs::read(elsewhere.join(own)).ok().as_deref(), Some(own.as_bytes()), "{own}");
+            }
+            assert!(!is_link(&credentials), "the link is what goes");
+        }
+
+        // The same names in the data root itself are ours.
+        fs::create_dir_all(credentials.join("packages")).unwrap();
+        own.iter().for_each(|own| fs::write(credentials.join(own), own).unwrap());
+        slots();
+        let left: Vec<_> = fs::read_dir(&credentials).unwrap().map(|left| left.unwrap().file_name()).collect();
+        assert_eq!(left, ["packages"], "each has a file of its own");
+
+        let database = root.0.join("opencode/data/opencode/opencode.db");
+        let wiper = wiper.with_engine_database(&database);
+        assert_eq!(wiper.holds_engine_database(), None);
+        fs::write(elsewhere.join("opencode.db"), b"").unwrap();
+        fs::create_dir_all(root.0.join("opencode/data")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, database.parent().unwrap()).unwrap();
+        assert_eq!(wiper.holds_engine_database(), Some(false));
+        fs::remove_file(database.parent().unwrap()).unwrap();
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        fs::write(&database, b"").unwrap();
+        assert_eq!(wiper.holds_engine_database(), Some(true));
+        fs::remove_dir_all(&elsewhere).unwrap();
     }
 }

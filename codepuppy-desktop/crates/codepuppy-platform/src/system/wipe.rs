@@ -471,8 +471,38 @@ mod imp {
         if ownership.is_some_and(|owner| !owner.is_of(root)) {
             return OpenedRootWipeOutcome::ForeignRoot;
         }
+        // What is only reached through a link is not in this root.
+        let is_link = |part: &Path| fs::symlink_metadata(root.join(part)).is_ok_and(|found| found.is_symlink());
+        if relative.ancestors().skip(1).any(|folder| !folder.as_os_str().is_empty() && is_link(folder)) {
+            return OpenedRootWipeOutcome::Wiped { removed: 0, remaining: vec![relative.to_path_buf()] };
+        }
         let mut remaining = Vec::new();
         let removed = usize::from(remove_tree_relative(root, relative, &mut remaining));
         OpenedRootWipeOutcome::Wiped { removed, remaining }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// From the opened root on no link is followed, on the way as little as at the end.
+    #[test]
+    fn what_is_only_reached_through_a_link_stays_and_is_named() {
+        let root = std::env::temp_dir().join(format!("cp-wipe-linked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (inside, elsewhere) = (root.join("root"), root.join("elsewhere"));
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("auth.json"), b"of somebody else").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, inside.join("credentials")).unwrap();
+        let stays = OpenedRootWipeOutcome::Wiped { removed: 0, remaining: vec!["credentials/auth.json".into()] };
+        assert_eq!(wipe_owned_subpath(&inside, Path::new("credentials/auth.json"), None), stays);
+        let gone = OpenedRootWipeOutcome::Wiped { removed: 1, remaining: Vec::new() };
+        assert_eq!(wipe_owned_subpath(&inside, Path::new("credentials"), None), gone);
+        assert!(fs::symlink_metadata(inside.join("credentials")).is_err());
+        assert_eq!(fs::read(elsewhere.join("auth.json")).unwrap(), b"of somebody else");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

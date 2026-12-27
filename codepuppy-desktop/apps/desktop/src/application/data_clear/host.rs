@@ -245,7 +245,6 @@ impl HostCore {
             wiper,
             ownership,
             app_state: self.workspace.app_state(),
-            engine_database: self.data_clear.engine_database.clone(),
             settings: self.settings.store(),
             registration: Arc::clone(self.models.registration()),
             custom: self.models.endpoint_store().clone(),

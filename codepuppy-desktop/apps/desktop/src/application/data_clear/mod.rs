@@ -10,8 +10,6 @@ mod steps;
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests;
 
-use std::path::PathBuf;
-
 use codepuppy_storage::data_clear::{
     Around, CLEAR_RECHECK, ClearEffect, ClearFailure, ClearReceipt, ClearTicket, ClearWriterKind, DataClearState,
     QuiesceStep, StepEnded, WipeStep,
@@ -32,8 +30,6 @@ type DesktopClearFailure = ClearFailure<HostError>;
 /// The one-click data clear of the data root.
 pub(super) struct ClearScope {
     wiper: DataRootWiper,
-    /// Not there as long as no engine ran on the data root: then there is no sign-in either.
-    engine_database: PathBuf,
     clear: DesktopClearState,
     /// What a clear that was begun without a press ends once it is completed.
     direct: Option<Arc<Running>>,
@@ -78,10 +74,11 @@ pub(super) fn failure_to_host(failure: DesktopClearFailure) -> HostError {
 }
 
 impl ClearScope {
-    pub(super) fn start(wiper: DataRootWiper, engine_database: PathBuf) -> Self {
+    pub(super) fn start(wiper: DataRootWiper, engine_database: &std::path::Path) -> Self {
+        let wiper = wiper.with_engine_database(engine_database);
         let clear = DesktopClearState::new();
         let gate_reg = crate::composition::local::register_clear_gate(wiper.root(), Arc::clone(clear.gate()));
-        Self { wiper, engine_database, clear, direct: None, left: None, _gate_reg: gate_reg }
+        Self { wiper, clear, direct: None, left: None, _gate_reg: gate_reg }
     }
 
     /// The folder a clear empties.

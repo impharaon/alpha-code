@@ -526,6 +526,12 @@ impl AccountService {
     /// and its slot removed. The login discovery is not a credential and stays. The outcome
     /// reports the first slot that could not be removed.
     pub fn forget_all_credentials(&self) -> Applied {
+        self.forget_all_credentials_by(|slot| self.ports.clear(slot))
+    }
+
+    /// The same where `remove` takes each slot away as [`Ports::clear`] does: a clear of the data root knows
+    /// which file is in it.
+    pub fn forget_all_credentials_by(&self, remove: impl Fn(CredentialSlot) -> Persisted) -> Applied {
         let mut state = self.state();
         state.next_epoch();
         self.settled.notify_all();
@@ -539,7 +545,7 @@ impl AccountService {
         let mut persisted = Ok(());
         for slot in CredentialSlot::ALL {
             let cleared =
-                if slot == CredentialSlot::Auth { self.end_stored(&mut state) } else { self.ports.clear(slot) };
+                if slot == CredentialSlot::Auth { self.end_stored(&mut state, &remove) } else { remove(slot) };
             if persisted.is_ok() {
                 persisted = cleared;
             }
@@ -603,14 +609,14 @@ impl AccountService {
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
-        let persisted = self.end_stored(&mut state);
+        let persisted = self.end_stored(&mut state, |slot| self.ports.clear(slot));
         self.applied(&state, persisted)
     }
 
-    /// Removes the stored sign-in, whose epoch has ended: who signed out stays signed out in every later run. One
-    /// that cannot be removed is noted to be over and stays due for [`Self::remove_what_is_left`].
-    fn end_stored(&self, state: &mut State) -> Persisted {
-        let removed = self.ports.clear(CredentialSlot::Auth);
+    /// Has `remove` take the stored sign-in away, whose epoch has ended: who signed out stays signed out in every
+    /// later run. One that cannot be removed is noted to be over and stays due for [`Self::remove_what_is_left`].
+    fn end_stored(&self, state: &mut State, remove: impl Fn(CredentialSlot) -> Persisted) -> Persisted {
+        let removed = remove(CredentialSlot::Auth);
         state.left = removed.is_err().then(|| match self.ports.note_sign_in_over(state.epoch) {
             Ok(()) => SignInLeft::Noted,
             Err(_) => SignInLeft::Unnoted,
@@ -627,7 +633,7 @@ impl AccountService {
     pub fn remove_what_is_left(&self) -> Option<SignInLeft> {
         let mut state = self.state();
         if state.left.is_some() {
-            self.end_stored(&mut state).ok();
+            self.end_stored(&mut state, |slot| self.ports.clear(slot)).ok();
         }
         state.left
     }
@@ -713,7 +719,7 @@ impl AccountService {
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
                 state.next_epoch();
                 state.auth = AuthState::ReauthRequired;
-                let persisted = self.end_stored(&mut state);
+                let persisted = self.end_stored(&mut state, |slot| self.ports.clear(slot));
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::UnusableResponse }) => {

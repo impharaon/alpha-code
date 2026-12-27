@@ -440,7 +440,7 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
-        let data_clear = ClearScope::start(wiper, engine_database);
+        let data_clear = ClearScope::start(wiper, &engine_database);
         let settings =
             SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(

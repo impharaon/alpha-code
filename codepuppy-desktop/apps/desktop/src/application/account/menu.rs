@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
 use codepuppy_ui::I18nCatalog;
-use feature_account::menu::{MenuAccount, MenuAction, MenuProps};
+use feature_account::menu::{MenuAction, MenuProps};
 use feature_account::{AccountViewState, Loaded};
 use feature_settings::FeatureAction as SettingsAction;
 
@@ -42,27 +42,25 @@ impl WindowPart for AccountWindow {
 }
 
 impl HostCore {
-    /// What the picture of `state`'s window and its menu show.
-    pub(in crate::application) fn account_menu(&self, state: &WindowState, settings: &SettingsSnapshot) -> MenuProps {
-        let locale = state.summary.locale;
-        let (snapshot, reads) = self.account.shown(self.start.account_known());
-        let account = match &snapshot {
-            None if self.account.service().is_some() => MenuAccount::Reading,
-            Some(snapshot) if snapshot.summary.is_some() => MenuAccount::SignedIn,
-            _ => MenuAccount::SignedOut,
-        };
-        let said = reads.overview.said.as_ref();
-        MenuProps {
-            is_open: state.parts.account().is_menu_open,
-            account,
-            epoch: self.epoch_shown_in(Some(state)),
-            edition: self.account.edition().unwrap_or_default(),
-            name: snapshot.as_ref().and_then(account_binding::account_name),
-            summary: said.map(|said| account_binding::menu_summary(said, locale)),
-            scheme: state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme)),
-            version: account_binding::version_label(locale),
-            is_copied: state.parts.account().has_copied(),
-        }
+    /// What the picture of `state`'s window and its menu show under one `frame` reading.
+    pub(in crate::application) fn account_menu_from(
+        &self,
+        frame: &AccountFrame,
+        state: &WindowState,
+        settings: &SettingsSnapshot,
+    ) -> MenuProps {
+        let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
+        let part = state.parts.account();
+        account_binding::menu_props(
+            frame.reading.as_ref(),
+            self.start.account_known(),
+            frame.epoch,
+            &self.account.reads,
+            state.summary.locale,
+            scheme,
+            part.is_menu_open,
+            part.has_copied(),
+        )
     }
 
     /// Opens the menu of `window`, or closes it. What the account has is asked for as it opens.
@@ -76,10 +74,19 @@ impl HostCore {
         }
     }
 
-    /// Has the system ask where the bills `window` shows go as a table.
-    pub(super) fn export_bills(&mut self, window: WindowId) {
-        let Some(locale) = self.windows.get(&window).map(|state| state.summary.locale) else { return };
-        let AccountViewState::SignedIn(view) = self.account_props(locale).state else { return };
+    /// Has the system ask where the bills `window` shows for `shown` go as a table.
+    pub(super) fn export_bills(&mut self, window: WindowId, shown: AccountEpoch) {
+        let Some(state) = self.windows.get(&window) else { return };
+        let locale = state.summary.locale;
+        let props = state
+            .pressed(|drawn| drawn.page.as_ref()?.account())
+            .cloned()
+            .unwrap_or_else(|| self.account_props_from(&self.account_frame(), locale));
+        let AccountViewState::SignedIn(view) = props.state else { return };
+        if view.epoch != shown {
+            self.windows.redraw(window);
+            return;
+        }
         let Loaded::Ready(bills) = view.bills else { return };
         let catalog = I18nCatalog::new(locale);
         let name = format!("{}.csv", catalog.text(Message::AccountBills));
@@ -115,13 +122,21 @@ impl DesktopHost {
         let (action, is_open) = {
             let mut core = self.core.borrow_mut();
             let settings = core.settings.shared_snapshot();
-            let props = core.windows.get(&window).map(|state| core.account_menu(state, &settings));
-            let props = props.ok_or(HostError::UnknownWindow)?;
+            let frame = core.account_frame();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            let shown = state.pressed(|drawn| Some(&drawn.account_epoch)).copied().unwrap_or(frame.epoch);
+            let props = MenuProps { epoch: shown, ..core.account_menu_from(&frame, state, &settings) };
+            let is_open = props.is_open;
+            let current = frame.epoch;
             let Some(action) = feature_account::menu::intent_action(&props, intent) else { return Ok(()) };
             if action != MenuAction::Toggle && !action.stays_open() {
                 core.show_account_menu(window, false);
             }
-            (action, props.is_open)
+            if matches!(action, MenuAction::Account(_)) && shown != current {
+                core.windows.redraw(window);
+                return Ok(());
+            }
+            (action, is_open)
         };
         let ask = |ask| {
             self.core.borrow_mut().windows.ask_system(window, ask);

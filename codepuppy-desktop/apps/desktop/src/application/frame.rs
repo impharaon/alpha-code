@@ -13,6 +13,7 @@ impl HostCore {
     /// from. All of it is of that one revision, which whoever asks has read.
     fn places(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Places> {
         let state = self.windows.get(&window)?;
+        let account = self.account_frame();
         let models = self.window_models(window, settings);
         let surface = state.summary.surface;
         // A page that failed is left alone until the user wants it again.
@@ -50,7 +51,10 @@ impl HostCore {
                 Surface::Conversation if !state.misses_chat() => {
                     Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
                 }
-                Surface::Conversation | Surface::Workspace | Surface::Account => None,
+                Surface::Account => {
+                    Some(PresentedPage::Account(Box::new(self.account_props_from(&account, state.summary.locale))))
+                }
+                Surface::Conversation | Surface::Workspace => None,
             })
         });
         if page.as_ref().is_some_and(Option::is_none) {
@@ -62,6 +66,7 @@ impl HostCore {
         let drawing = Drawing {
             window,
             state,
+            account: &account,
             models: &models,
             workspace: workspace.as_ref(),
             page: page.as_ref(),
@@ -86,7 +91,7 @@ impl HostCore {
         if let Some(open) = &state.page_composing {
             nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
         }
-        Some(Places { nodes, workspace, page, sidebar, problems, broken })
+        Some(Places { nodes, workspace, page, sidebar, problems, broken, account_epoch: account.epoch })
     }
 
     /// What the title bar of `window` says, whose state is `state`.
@@ -134,6 +139,7 @@ struct Places {
     problems: Vec<ProblemView>,
     /// The places whose page failed.
     broken: Vec<Place>,
+    account_epoch: AccountEpoch,
 }
 
 impl DesktopHost {
@@ -209,8 +215,6 @@ impl DesktopHost {
         let title = core.windows.get(&window).map(|state| core.title(window, state));
         let is_gone = core.windows.get(&window).is_some_and(shows_no_chat);
         let generation = core.kernel.generation;
-        let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
-        let published_epoch = core.account.epoch();
         let approval =
             core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
@@ -233,7 +237,7 @@ impl DesktopHost {
             false if is_gone => PageRoom::Width,
             false => PageRoom::Column,
         };
-        let account_epoch = account_epoch.unwrap_or(published_epoch);
+        let account_epoch = places.account_epoch;
         state.presented = Some(Arc::new(Presented {
             surface: summary.surface,
             theme,

@@ -80,6 +80,7 @@ pub enum PresentedPage {
     Providers(Box<feature_models::providers::ProvidersProps>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
+    Account(Box<feature_account::ViewProps>),
 }
 
 impl PresentedPage {
@@ -101,6 +102,10 @@ impl PresentedPage {
 
     pub(crate) fn automations(&self) -> Option<&feature_automation::ViewProps> {
         if let Self::Automations(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn account(&self) -> Option<&feature_account::ViewProps> {
+        if let Self::Account(page) = self { Some(page) } else { None }
     }
 }
 

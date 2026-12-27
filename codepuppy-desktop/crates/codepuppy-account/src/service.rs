@@ -110,6 +110,14 @@ pub enum AccountOrigin {
     SignedIn(AccountId),
 }
 
+/// Atomic point-in-time reading of the account state needed to project a frame or judge a press.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountReading {
+    pub snapshot: Snapshot,
+    pub pending_nonce: Option<String>,
+    pub chosen_edition: Edition,
+}
+
 /// A browser sign-in or sign-out step run off the UI frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignInChange {
@@ -484,6 +492,15 @@ impl AccountService {
 
     pub fn snapshot(&self) -> Snapshot {
         self.state().snapshot(self.registry.other_edition())
+    }
+
+    pub fn reading(&self) -> AccountReading {
+        let state = self.state();
+        AccountReading {
+            snapshot: state.snapshot(self.registry.other_edition()),
+            pending_nonce: state.pkce.as_ref().map(|pending| pending.state_nonce.clone()),
+            chosen_edition: state.chosen_edition,
+        }
     }
 
     pub fn is_signed_in(&self) -> bool {

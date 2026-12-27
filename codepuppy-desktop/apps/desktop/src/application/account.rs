@@ -67,6 +67,8 @@ pub(super) struct AccountScope {
     /// The window of the website's pages about the account, while it is open.
     wallet: wallet::AccountWalletDesk,
     egress: Option<Arc<EngineEgress>>,
+    #[cfg(test)]
+    after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
 }
 
 /// What the account domain starts from.
@@ -133,6 +135,8 @@ impl AccountScope {
             wallet_page: parts.wallet_page,
             wallet: wallet::AccountWalletDesk::default(),
             egress: parts.egress,
+            #[cfg(test)]
+            after_read: std::cell::RefCell::default(),
         }
     }
 
@@ -146,11 +150,9 @@ impl AccountScope {
         self.service().map_or(self.published_epoch, |service| service.current_epoch())
     }
 
-    /// Snapshot and epoch-verified readings in one place: anything not read for this snapshot's epoch is loading.
-    pub(super) fn shown(&self, known: bool) -> (Option<AccountSnapshot>, &AccountReads) {
-        let snapshot = self.service().filter(|_| known).map(|service| service.snapshot());
-        let reads = self.reads.shown(snapshot.as_ref().map(|s| s.epoch));
-        (snapshot, reads)
+    #[cfg(test)]
+    pub(super) fn after_each_read(&self, after: impl FnMut() + 'static) {
+        *self.after_read.borrow_mut() = Some(Box::new(after));
     }
 
     /// Whether what was asked under `epoch` is for whoever is signed in now. What was asked before the stored
@@ -280,6 +282,11 @@ impl AccountScope {
             change.wiped.failures.extend(report.failures);
         }
     }
+}
+
+pub(in crate::application) struct AccountFrame {
+    pub(super) epoch: AccountEpoch,
+    pub(super) reading: Option<codepuppy_account::AccountReading>,
 }
 
 enum AccountChange {
@@ -431,20 +438,23 @@ impl HostCore {
             && self.kernel.lanes.cloud.pending() > 0
     }
 
-    /// The account page of `window`.
-    pub(super) fn account_page(&self, window: WindowId) -> feature_account::ViewProps {
-        self.account_props(self.windows.get(&window).map_or(self.kernel.locale, |state| state.summary.locale))
+    /// Atomic point-in-time reading of the account state for one frame or press.
+    pub(in crate::application) fn account_frame(&self) -> AccountFrame {
+        let reading = self.account.service().map(|service| service.reading());
+        #[cfg(test)]
+        if let Some(after) = self.account.after_read.borrow_mut().as_mut() {
+            after();
+        }
+        let epoch = reading.as_ref().map_or(self.account.published_epoch, |r| r.snapshot.epoch);
+        AccountFrame { epoch, reading }
     }
 
-    fn account_props(&self, locale: Locale) -> feature_account::ViewProps {
-        let (sign_in, reads) = self.account.shown(self.start.account_known());
-        let state = if self.account.host.is_some() && sign_in.is_none() {
-            feature_account::AccountViewState::Reading
-        } else {
-            let nonce = sign_in.as_ref().and_then(|_| self.account.service()?.pending_state_nonce());
-            account_binding::state(sign_in.as_ref(), nonce.as_deref(), reads, locale)
-        };
-        feature_account::ViewProps { state, edition: self.account.edition().unwrap_or_default() }
+    pub(in crate::application) fn account_props_from(
+        &self,
+        frame: &AccountFrame,
+        locale: Locale,
+    ) -> feature_account::ViewProps {
+        account_binding::page_props(frame.reading.as_ref(), self.start.account_known(), &self.account.reads, locale)
     }
 
     /// Tells every subscriber about the account domain's current state: the models domain its
@@ -621,33 +631,37 @@ impl DesktopHost {
         core.account.resolve(&settings)
     }
 
-    /// A press on the account page. The press carries the account epoch the window showed, not
-    /// the current one: a window still drawn for an earlier account cannot sign out the account that
-    /// replaced it.
+    /// A press on the account page. The page and its epoch come from one reading; a press on a
+    /// page of an earlier account does nothing and marks the window to be drawn anew.
     pub fn account_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {
-            let core = self.core.borrow();
-            if !core.windows.contains_key(&window) {
-                return Err(HostError::UnknownWindow);
+            let mut guard = self.core.borrow_mut();
+            let core = &mut *guard;
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            let locale = state.summary.locale;
+            let current = core.account.live_epoch();
+            let drawn = state
+                .pressed(|d| Some(d))
+                .map(|d| (d.page.as_ref().and_then(PresentedPage::account).cloned(), d.account_epoch));
+            let (props, shown) = match drawn {
+                Some((Some(props), shown)) => (props, shown),
+                Some((None, shown)) => (core.account_props_from(&core.account_frame(), locale), shown),
+                None => {
+                    let frame = core.account_frame();
+                    (core.account_props_from(&frame, locale), frame.epoch)
+                }
+            };
+            if shown != current {
+                core.windows.redraw(window);
+                return Ok(());
             }
-            let shown = core.shown_epoch(window);
-            feature_account::intent_action(&core.account_page(window), intent).map(|action| match action {
-                AccountAction::SignOut { .. } => AccountAction::SignOut { epoch: shown },
-                AccountAction::Reauthenticate { .. } => AccountAction::Reauthenticate { epoch: shown },
-                AccountAction::Read { what, .. } => AccountAction::Read { what, epoch: shown },
-                AccountAction::ExportBills { .. } => AccountAction::ExportBills { epoch: shown },
-                AccountAction::OpenWeb { page, .. } => AccountAction::OpenWeb { page, epoch: shown },
-                other @ (AccountAction::SignIn(_) | AccountAction::CancelSignIn) => other,
-            })
+            feature_account::intent_action(&props, intent).map(|a| account_binding::stamp_epoch(a, shown))
         };
-        match action {
-            Some(action) => self.account_action(window, action),
-            None => Ok(()),
-        }
+        action.map_or(Ok(()), |action| self.account_action(window, action))
     }
 
     /// Forwards an account page action to the account domain. A press carrying an earlier
-    /// account epoch is dropped: it belongs to an account that is gone.
+    /// account epoch is dropped and the window is drawn anew.
     pub fn account_action(&self, window: WindowId, action: AccountAction) -> Result<(), HostError> {
         let change = {
             let mut guard = self.core.borrow_mut();
@@ -665,7 +679,7 @@ impl DesktopHost {
                     AccountChange::Step(SignInChange::ClearCancelled(revoked))
                 }
                 AccountAction::SignIn(edition) => AccountChange::Start(account_binding::edition_of(edition)),
-                // A press of a window drawn for an earlier account is dropped.
+                // A press of a window drawn for an earlier account is dropped, and the window is drawn anew.
                 AccountAction::SignOut { epoch: shown }
                 | AccountAction::Reauthenticate { epoch: shown }
                 | AccountAction::Read { epoch: shown, .. }
@@ -673,14 +687,15 @@ impl DesktopHost {
                 | AccountAction::OpenWeb { epoch: shown, .. }
                     if shown != epoch =>
                 {
+                    core.windows.redraw(window);
                     return Ok(());
                 }
                 AccountAction::Read { what, .. } => {
                     core.read_account(what);
                     return Ok(());
                 }
-                AccountAction::ExportBills { .. } => {
-                    core.export_bills(window);
+                AccountAction::ExportBills { epoch: shown } => {
+                    core.export_bills(window, shown);
                     return Ok(());
                 }
                 AccountAction::OpenWeb { page, .. } => return core.open_web(window, page),
@@ -1408,10 +1423,13 @@ mod tests {
         // Before `poll_background` / `publish_account` runs, page, menu and wallet must ALREADY show loading for B, never A's ¥88.00 or trouble!
         {
             let core = desktop.host.core.borrow();
-            let AccountViewState::SignedIn(view) = core.account_page(desktop.window).state else { panic!() };
+            let frame = core.account_frame();
+            let AccountViewState::SignedIn(view) = core.account_props_from(&frame, Locale::ZhCn).state else {
+                panic!()
+            };
             assert_eq!(view.overview, Loaded::Loading, "B's page must not show A's ¥88.00 balance");
             let settings = core.settings.shared_snapshot();
-            let menu = core.account_menu(core.windows.get(&desktop.window).unwrap(), &settings);
+            let menu = core.account_menu_from(&frame, core.windows.get(&desktop.window).unwrap(), &settings);
             assert_eq!(menu.summary, None, "B's menu must not show A's summary");
         }
         let wallet_node = format!("{:?}", desktop.host.wallet_page(wallet_win).unwrap());
@@ -1766,6 +1784,85 @@ mod tests {
                 egress.proxy().tunnel_live(tunnel),
             ),
             (true, false, true, true, true, false),
+        );
+    }
+
+    #[test]
+    fn present_draws_account_page_and_epoch_from_one_reading_and_stale_press_only_redraws() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        desktop.sign_in("a");
+        let epoch_a = desktop.epoch();
+        let service = desktop.host.account_service().unwrap();
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let svc = Arc::clone(&service);
+        let grant_b = {
+            let expires_at = UtcTimestamp::from_epoch_millis(i64::MAX / 2);
+            let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
+                .into_iter()
+                .map(|scope| {
+                    let token = Redacted::new(format!("b-{SECRET}-{}", scope.wire()));
+                    (scope, AccessToken::new(token, expires_at).unwrap())
+                })
+                .collect();
+            SignInGrant {
+                identity: AccountIdentity {
+                    account_id: AccountId::new("acct_b").unwrap(),
+                    display_name: String::from("User b"),
+                    masked_phone_or_email: String::from("138****9999"),
+                },
+                edition: Some(codepuppy_account::Edition::Cn),
+                credentials: IssuedCredentials {
+                    issued_at: UtcTimestamp::from_epoch_millis(0),
+                    platform,
+                    archive: None,
+                    refresh_token: Redacted::new(format!("b-{SECRET}-refresh")),
+                },
+                discovery: None,
+            }
+        };
+
+        desktop.host.core.borrow().account.after_each_read(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Background worker commits Account B immediately after `places()` reads Account A.
+                svc.complete_sign_in(epoch_a, grant_b.clone()).unwrap();
+            }
+        });
+        let frame = desktop.host.present(desktop.window, codepuppy_ui::host::Env::new(false, 1.0), 1280.0);
+        desktop.host.core.borrow().account.after_each_read(|| {});
+
+        let crate::application::Frame::Open(open) = frame else { panic!("expected open frame") };
+        let page_text = format!("{:?}", open.places.get(&crate::application::pages::Place::Page));
+        assert!(page_text.contains("account/overview:failed"), "drawn page was Account A: {page_text}");
+        let epoch_b = service.current_epoch();
+        assert!(epoch_b > epoch_a);
+        let presented_epoch = desktop.host.presented(desktop.window).unwrap().account_epoch;
+
+        // Clear dirty flag as a completed frame does, then press TopUp and SignOut on the rendered Account A frame.
+        assert!(!desktop.host.core.borrow().windows.get(&desktop.window).unwrap().is_changed);
+        desktop.host.account_intent(desktop.window, UiIntent::Command(WebPage::TopUp.command())).unwrap();
+        let redraw_after_intent = desktop.host.core.borrow().windows.get(&desktop.window).unwrap().is_changed;
+        desktop.settle();
+        let wallets_opened = desktop.wallets().len();
+
+        desktop.host.run_command(desktop.window, codepuppy_ui::Command::AccountSignOut).unwrap();
+        desktop.settle();
+        let snap = desktop.host.account_snapshot().unwrap();
+        assert_eq!(
+            (
+                reads.load(Ordering::SeqCst),
+                open.account_epoch,
+                presented_epoch,
+                redraw_after_intent,
+                wallets_opened,
+                snap.auth_state,
+                snap.account.map(|id| id.to_string()),
+            ),
+            (1, epoch_a, epoch_a, true, 0, AuthState::SignedIn, Some(String::from("acct_b"))),
         );
     }
 }

@@ -54,7 +54,7 @@ const casesIn = (report: string) =>
 /** What the report of `bun test` says became of the cases `name` stands for: those with it in their title, or in that of their group. */
 export function saidByBun(report: string, name: string): string {
   const found = casesIn(report).filter((one) => one.name.includes(name) || one.group.includes(name)).map(({ became }) => became)
-  return ["FAILED", "ok", "skipped"].find((became) => found.includes(became)) ?? NEVER
+  return ["FAILED", "skipped", "ok"].find((became) => found.includes(became)) ?? NEVER
 }
 /**
  * Why a file whose run said `out` does not hold although no signal ended it, but for the cases `byDesign`, which are red. What failed
@@ -130,6 +130,7 @@ async function runBun(reports: string, file: string, names: string[]): Promise<R
   const [folder, below] = [file.split("/").slice(0, 2).join("/"), file.split("/").slice(2).join("/")]
   const report = join(reports, `${file.replaceAll("/", "_")}.xml`)
   const run = async () => {
+    rmSync(report, { force: true })
     // As a path: a name alone finds only what is called `.test.ts`.
     const { out, exit } = await ask(["bash", "scripts/bun-test-floor.sh", "1", folder, `./${below}`], { ...process.env, CODEPUPPY_JUNIT_FILE: report })
     return { out, exit, signal: endedBy(out) }

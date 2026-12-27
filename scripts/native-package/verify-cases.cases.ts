@@ -77,6 +77,7 @@ test("a TypeScript case became what the report says of all it stands for", () =>
   expect(saidByBun(BUN, "goes wrong")).toBe("FAILED")
   // A group stands for the cases in it, and one of them failed.
   expect(saidByBun(BUN, "a group & more")).toBe("FAILED")
+  expect(saidByBun(BUN.replace('classname="a group &amp; more" time="0.00008"', 'classname="different" time="0.00008"'), "a group & more")).toBe("skipped")
   // The file it is in and what it failed with are no titles, and neither is an empty report.
   for (const [report, name] of [[BUN, "ran under this name"], [BUN, "sample.test"], [BUN, "Expected: 2"], ["", "left out"]] as const) expect(saidByBun(report, name)).toBe("never ran")
 })

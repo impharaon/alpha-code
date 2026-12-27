@@ -324,10 +324,11 @@ impl SessionService {
         (repeats, unclear)
     }
 
-    /// `prepared` was sent: its draft is that of the next message. The agent chosen for it is chosen for the chat
-    /// until the engine has it with the message.
-    pub(crate) fn leaves(&mut self, prepared: &PreparedPrompt) {
+    /// The user sent `prepared`: all of it is on its way now and nothing of it in the draft, which is that of the next
+    /// message. The agent chosen for it is chosen for the chat until the engine has it with the message.
+    pub(crate) fn take_for_sending(&mut self, prepared: &PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, comments, .. } = prepared;
+        self.pressed(&submission.message_id);
         let previous = self.snapshot.outgoing.get(&submission.message_id);
         let prior_engine = previous.and_then(|previous| previous.place.engine());
         // A write that is on its way ends for the message all the same, but it does not have what goes out now.
@@ -462,7 +463,7 @@ impl SessionService {
                         cause: codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed,
                     },
                     unconfirmed: Some(codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed),
-                    seq: self.next_tier_seq(),
+                    seq: self.handed_over_at(&id),
                     sent_before: None,
                     sent_before_seq: None,
                     prior_unconfirmed_tier: None,

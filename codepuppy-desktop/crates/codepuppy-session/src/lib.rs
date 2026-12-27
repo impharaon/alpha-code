@@ -210,6 +210,14 @@ pub struct SubmissionRecord {
 }
 
 impl SubmissionRecord {
+    /// What went out last was not taken: it is again what was sent before that, if anything was.
+    pub(crate) fn forget_last_attempt(&mut self) -> bool {
+        let Some(previous) = self.sent_before.take() else { return false };
+        self.submission = previous;
+        self.seq = self.sent_before_seq.take().unwrap_or(self.seq);
+        true
+    }
+
     pub const fn recovery(&self) -> PromptRecoveryAction {
         match self.state {
             // Like an unknown outcome it is only ever looked up by its message id, never sent again.
@@ -341,6 +349,9 @@ pub struct Snapshot {
     commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
     /// Monotonic counter ordering sends and confirmed tier switches.
     tier_seq: u64,
+    /// The number of the last press whose tier each chat got. With it is that tier where the engine went on to another
+    /// one since, with a message the user had sent before.
+    last_press: BTreeMap<SessionId, (u64, Option<PermissionTier>)>,
     /// Sequence number of the latest confirmed tier on each session (admitted tier-naming prompt, confirmed
     /// `SendNow`, or confirmed `Compact`). Unanswered sends at or before this sequence are superseded.
     confirmed_tier_seq: BTreeMap<SessionId, u64>,
@@ -465,7 +476,8 @@ impl Snapshot {
     /// the chat's last user message. A new chat is [`PermissionTier::Auto`]. `None` for a session whose
     /// last message this host does not know: it goes on as the engine has it until a tier is chosen.
     pub fn tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
+        let last_pressed = || self.last_press.get(key.session.as_ref()?)?.1;
+        self.chosen_tiers.get(key).copied().or_else(last_pressed).or_else(|| self.submitted_tier(key))
     }
 
     /// The narrowest and widest permission tiers the engine may currently be in for the chat of `key`.
@@ -512,7 +524,13 @@ impl Snapshot {
     /// Whether the engine must be told to switch to `want` before starting a turn in `key`. True whenever the
     /// engine is not guaranteed to be in `want` (and only `want`).
     pub(crate) fn needs_tier_switch(&self, key: &DraftKey, want: PermissionTier) -> bool {
+        // What still goes out before it may leave the engine in another one.
+        let goes_before = |rec: &OutgoingRecord| {
+            matches!(rec.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. }) && rec.belongs_to_chat(key)
+        };
+        let is_other = |rec: &OutgoingRecord| tier_of_submission(&rec.submission).is_some_and(|tier| tier != want);
         self.engine_tier_bounds(key) != Some((want, want))
+            || self.outgoing.values().any(|rec| goes_before(rec) && is_other(rec))
     }
 
     /// The widest permission tier the engine may currently be in for the chat of `key`, whatever was chosen for

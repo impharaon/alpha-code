@@ -978,9 +978,7 @@ impl SessionService {
             && let Some(sub) = self.snapshot.submissions.get_mut(id)
         {
             if let Some(cause) = sub.unconfirmed {
-                if let Some(prev) = sub.sent_before.take() {
-                    sub.submission = prev;
-                }
+                sub.forget_last_attempt();
                 sub.state = SubmissionState::Unconfirmed { cause };
             } else {
                 self.snapshot.submissions.remove(id);
@@ -1202,7 +1200,7 @@ impl SessionService {
             confirmed: rec.confirmed.clone(),
             state: SubmissionState::Sending,
             unconfirmed: None,
-            seq: self.snapshot.tier_seq.saturating_add(1),
+            seq: self.handed_over_at(&rec.submission.message_id),
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,
@@ -1219,12 +1217,7 @@ impl SessionService {
     /// purges any open draft, parked `closed_chat_drafts`, and `unsent` copies by id, and ends `outgoing`.
     pub(crate) fn settle_outgoing_delivered(&mut self, id: &MessageId) {
         if let Some(mut sub) = self.snapshot.submissions.remove(id) {
-            if let Some(previous) = sub.sent_before.take() {
-                sub.submission = previous;
-                if let Some(previous_seq) = sub.sent_before_seq.take() {
-                    sub.seq = previous_seq;
-                }
-            }
+            sub.forget_last_attempt();
             self.record_admitted(&sub);
         } else if let Some(rec) = self.snapshot.outgoing.get(id).cloned()
             && !self.snapshot.is_admitted(id)

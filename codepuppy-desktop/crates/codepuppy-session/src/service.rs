@@ -60,6 +60,17 @@ pub enum SubmitOutcome {
     Unconfirmed { message_id: MessageId, cause: AmbiguousSendCause, recovery: PromptRecoveryAction },
 }
 
+/// The number of whatever happened in an earlier run, in the count of presses and hand-overs: nobody knows more of the
+/// order.
+const BEFORE_THIS_RUN: u64 = 1;
+
+/// When the user sent a message last, and when it went to an engine last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Turn {
+    pressed: u64,
+    handed_over: Option<u64>,
+}
+
 /// A submission ready to go out: its content and ids, and the draft it was made from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedPrompt {
@@ -323,6 +334,8 @@ pub struct SessionService {
     started: Vec<StartedChat>,
     /// The commands nobody knows the outcome of whose chat has something new.
     lost: BTreeSet<MessageId>,
+    /// Of what was sent in this run, when the user pressed and when it went to an engine last, counted together.
+    turns: BTreeMap<MessageId, Turn>,
     /// The engines that ended by themselves.
     pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     pub(crate) shown: ShownChats,
@@ -782,7 +795,7 @@ impl SessionService {
             unclear,
             is_unclear,
         };
-        self.leaves(&prepared);
+        self.take_for_sending(&prepared);
         Ok(prepared)
     }
 
@@ -879,6 +892,8 @@ impl SessionService {
             }
         }
         let seq = self.next_tier_seq();
+        let pressed = self.pressed_at(&message_id);
+        self.turns.insert(message_id.clone(), Turn { pressed, handed_over: Some(seq) });
         let (unconfirmed, sent_before, sent_before_seq, prior_unconfirmed_tier) = self
             .snapshot
             .submissions
@@ -927,12 +942,7 @@ impl SessionService {
             return;
         };
         let is_unknown = record.unconfirmed;
-        if let Some(previous) = record.sent_before.take() {
-            record.submission = previous;
-            if let Some(previous_seq) = record.sent_before_seq.take() {
-                record.seq = previous_seq;
-            }
-        }
+        record.forget_last_attempt();
         // Nothing of it is on its way any more, whatever else is known of it.
         record.state = is_unknown.map_or(SubmissionState::Rejected { error: DefiniteSendError::Conflict }, |cause| {
             SubmissionState::Unconfirmed { cause }
@@ -1038,12 +1048,8 @@ impl SessionService {
             _ => {
                 if found_before_send
                     && let Some(record) = self.snapshot.submissions.get_mut(message_id)
-                    && let Some(previous) = record.sent_before.take()
+                    && record.forget_last_attempt()
                 {
-                    record.submission = previous;
-                    if let Some(previous_seq) = record.sent_before_seq.take() {
-                        record.seq = previous_seq;
-                    }
                     record.prior_unconfirmed_tier = None;
                 }
                 return self.settle_admitted(message_id);
@@ -1781,12 +1787,7 @@ impl SessionService {
             return;
         }
         if let Some(mut record) = self.snapshot.submissions.remove(message_id) {
-            if let Some(previous) = record.sent_before.take() {
-                record.submission = previous;
-                if let Some(previous_seq) = record.sent_before_seq.take() {
-                    record.seq = previous_seq;
-                }
-            }
+            record.forget_last_attempt();
             self.record_admitted(&record);
         }
     }
@@ -1859,12 +1860,31 @@ impl SessionService {
     }
 
     pub(crate) fn next_tier_seq(&mut self) -> u64 {
-        self.snapshot.tier_seq = self.snapshot.tier_seq.saturating_add(1);
+        self.snapshot.tier_seq = self.snapshot.tier_seq.max(BEFORE_THIS_RUN).saturating_add(1);
         self.snapshot.tier_seq
     }
 
+    /// The user sends `message` now.
+    pub(crate) fn pressed(&mut self, message: &MessageId) {
+        let Snapshot { outgoing, submissions, .. } = &self.snapshot;
+        self.turns.retain(|sent, _| outgoing.contains_key(sent) || submissions.contains_key(sent));
+        let handed_over = self.turns.get(message).and_then(|turn| turn.handed_over);
+        let pressed = self.next_tier_seq();
+        self.turns.insert(message.clone(), Turn { pressed, handed_over });
+    }
+
+    fn pressed_at(&self, message: &MessageId) -> u64 {
+        self.turns.get(message).map_or(BEFORE_THIS_RUN, |turn| turn.pressed)
+    }
+
+    /// When `message` went to an engine last. Whatever is heard of it later is of then.
+    pub(crate) fn handed_over_at(&self, message: &MessageId) -> u64 {
+        self.turns.get(message).and_then(|turn| turn.handed_over).unwrap_or(BEFORE_THIS_RUN)
+    }
+
     /// The session goes on with the agent an admitted prompt named. Both the monotonic send sequence and message
-    /// ids guard against late admission rolling back a later confirmed prompt, `SendNow`, or `Compact`.
+    /// ids guard against late admission rolling back a later confirmed prompt, `SendNow`, or `Compact`. What the
+    /// user chose last stays that, also where the engine took a message in that was sent before.
     fn record_agent(&mut self, session: &SessionId, submission: &PromptSubmissionSnapshot, seq: u64) {
         let confirmed_seq = self.snapshot.confirmed_tier_seq.get(session).copied().unwrap_or(0);
         let known = self.snapshot.last_agents.get(session);
@@ -1874,9 +1894,15 @@ impl SessionService {
             let message_id = known
                 .map(|last| last.message_id.clone())
                 .map_or_else(|| submission.message_id.clone(), |prev| prev.max(submission.message_id.clone()));
+            let was_in = known.map(|last| PermissionTier::from_agent_name(last.agent.as_deref()));
+            let pressed = self.pressed_at(&submission.message_id);
             let last = LastAgent { message_id, agent: submission.agent.clone() };
             self.snapshot.last_agents.insert(session.clone(), last);
             self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
+            match self.snapshot.last_press.entry(session.clone()).or_default() {
+                (last, kept) if pressed < *last => *kept = kept.or(was_in),
+                last => *last = (pressed, None),
+            }
         }
     }
 
@@ -1896,6 +1922,7 @@ impl SessionService {
         }
         let needed_switch = key.is_none_or(|key| self.snapshot.needs_tier_switch(key, tier));
         self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
+        self.snapshot.last_press.insert(session.clone(), (seq, None));
         if let Some(key) = key
             && self.snapshot.chosen_tiers.get(key) == Some(&tier)
         {

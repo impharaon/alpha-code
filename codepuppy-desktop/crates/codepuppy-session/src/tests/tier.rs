@@ -81,6 +81,56 @@ fn a_prompt_says_which_tier_its_chat_showed() {
     assert_eq!(shown(&engine), Some(PermissionTier::Ask));
 }
 
+/// A message with full access still waits as the user goes on with an automatic one. The engine is in full access by the
+/// time it gets that, so the message has to say what it goes out with.
+#[test]
+fn an_automatic_message_behind_one_with_full_access_names_what_it_runs_with() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    // The engine's own agent runs the chat, and what is automatic names none.
+    let new = key(1, None);
+    assert_eq!(send(&mut sessions, &new, "one", &engine, &ids), None);
+    let started = sessions.take_started_chats().remove(0);
+    let chat = DraftKey { session: Some(started.session), ..new };
+    let named = |sessions: &mut SessionService, text: &str, tier| {
+        choose(sessions, &chat, tier);
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+        let waits = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        waits.submission().agent.clone()
+    };
+    assert_eq!(named(&mut sessions, "two", PermissionTier::FullUnsandboxed).as_deref(), Some(UNSANDBOXED_AGENT));
+    assert_eq!(named(&mut sessions, "three", PermissionTier::Auto).as_deref(), Some("build"));
+}
+
+/// The user pressed for the wider one first. Whatever is heard late of that message, by its answer, by a look-up or by
+/// the event stream, the chat goes on in the tier of the last press.
+#[test]
+fn what_is_heard_late_of_an_earlier_message_does_not_change_the_tier_of_the_last_press() {
+    let settled = |heard: fn(&mut SessionService, &MessageId)| {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let chat = key(1, Some("ses_1"));
+        let press = |sessions: &mut SessionService, text: &str, tier| {
+            choose(sessions, &chat, tier);
+            sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+            sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap()
+        };
+        let wide = press(&mut sessions, "one", PermissionTier::FullUnsandboxed);
+        let narrow = press(&mut sessions, "two", PermissionTier::ReadOnly);
+        let (first, last) = (wide.submission().message_id.clone(), narrow.submission().message_id.clone());
+        sessions.begin_prompt_submission(narrow);
+        sessions.settle_prompt_submission(&last, PromptAdmission::Admitted.into()).unwrap();
+        assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+        heard(&mut sessions, &first);
+        sessions.snapshot().tier(&chat)
+    };
+    let by_its_answer = settled(|sessions, id| {
+        let waits = sessions.snapshot().outgoing[id].to_prepared();
+        sessions.begin_prompt_submission(waits);
+        sessions.settle_prompt_submission(id, PromptAdmission::Admitted.into()).unwrap();
+    });
+    let by_a_look_up = settled(|sessions, id| sessions.settle_outgoing_delivered(id));
+    assert_eq!([by_its_answer, by_a_look_up], [Some(PermissionTier::ReadOnly); 2]);
+}
+
 /// The engine keeps the agent of a chat until a prompt names another one, so going back to automatic
 /// names one.
 #[test]

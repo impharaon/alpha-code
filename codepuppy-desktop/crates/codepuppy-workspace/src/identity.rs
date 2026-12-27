@@ -244,6 +244,7 @@ pub fn resolve_location<P: WorkspaceFsPorts + ?Sized>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -277,11 +278,12 @@ mod tests {
 
     #[test]
     fn a_typed_folder_begins_at_a_root_or_at_the_home_of_the_user() {
-        let home = Path::new("/Users/a");
-        let typed = |path| typed_directory(path, Some(home)).ok();
-        assert_eq!(typed("/work/repo").as_deref(), Some("/work/repo"));
-        assert_eq!(typed("~/repo").as_deref(), Some("/Users/a/repo"));
-        assert_eq!(typed("~").map(|path| path.trim_end_matches('/').to_owned()).as_deref(), Some("/Users/a"));
+        // This folder begins at a root on every system the crate is built on.
+        let home = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let typed = |path| typed_directory(path, Some(home)).ok().map(PathBuf::from);
+        assert_eq!(typed(env!("CARGO_MANIFEST_DIR")), Some(home.to_owned()));
+        assert_eq!(typed("~/repo"), Some(home.join("repo")));
+        assert_eq!(typed("~"), Some(home.to_owned()));
         for nowhere in ["repo", "./repo", "~other/repo", ""] {
             let unnamed = Err(IdentityError::Unresolvable(StorageFailure::NotAFile));
             assert_eq!(typed_directory(nowhere, Some(home)), unnamed, "{nowhere:?}");

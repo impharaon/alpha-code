@@ -141,14 +141,16 @@ impl SessionService {
     /// What the chat of `key` goes on with, where nothing is chosen for the next message: with the tier of a new chat
     /// where nobody knows one, and on `runs_on` where nobody knows a model.
     fn goes_on_in(&self, key: &DraftKey, runs_on: Option<ModelPick>) -> GoesOn {
-        let of_chat = self.snapshot.bound_model(key).map(|(model, variant)| (model.clone(), variant.cloned()));
-        let of_chat = of_chat.or_else(|| runs_on.map(|on| (on.model.engine_ref(), on.variant)));
-        let (model, variant) = of_chat.unzip();
+        let (model, variant) = match (self.snapshot.bound_model(key), runs_on) {
+            (Some((model, variant)), _) => (Some(model.clone()), variant.cloned()),
+            (None, Some(on)) => (Some(on.model.engine_ref()), on.variant),
+            (None, None) => (None, None),
+        };
         GoesOn {
             tier: self.snapshot.tier(key).unwrap_or_default(),
             agent: self.agent_to_name(key, &Draft::default()).unwrap_or_else(|| ENGINE_AGENT.to_owned()),
             model,
-            variant: variant.flatten(),
+            variant,
         }
     }
 

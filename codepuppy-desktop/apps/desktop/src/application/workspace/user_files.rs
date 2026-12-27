@@ -105,11 +105,14 @@ impl UserFolders {
         self.recent = None;
     }
 
-    /// What makes the default folder when `path` is that one. Any other folder is nobody's to make.
+    /// What makes the default folder when `path` leads to that one. Any other folder is nobody's to make.
     pub(super) fn maker(&self, path: &str) -> impl FnOnce() -> Result<(), HostError> + use<> {
-        let default = self.default_folder.as_ref().filter(|default| default.as_str() == path);
-        let default = default.map(|default| PathBuf::from(default.as_str()));
-        move || default.map_or(Ok(()), |default| make_folder(&default).map_err(|_| NOT_CREATED))
+        let (path, default) = (path.to_owned(), self.default_folder.clone());
+        move || {
+            let place = real_place(&path);
+            let default = default.filter(|default| place.is_some() && real_place(default.as_str()) == place);
+            default.map_or(Ok(()), |default| make_folder(Path::new(default.as_str())).map_err(|_| NOT_CREATED))
+        }
     }
 
     /// The folders a window can go on in, as the page names them. The default one is there from the start.
@@ -145,7 +148,7 @@ impl HostCore {
         let (store, default) = (self.workspace.app_state.clone(), self.workspace.folders.default_folder.clone());
         let read = move || -> Settle<WorkspaceScope> {
             let recent = store.read().map(|document| document.state().recent_workspaces).unwrap_or_default();
-            let real = default.and_then(|default| real_place(Path::new(default.as_str())));
+            let real = default.and_then(|default| real_place(default.as_str()));
             Box::new(move |own, _, _| {
                 own.folders.know(recent);
                 own.folders.default_folder = real.or(own.folders.default_folder.take());
@@ -184,7 +187,7 @@ impl HostCore {
         let hand = move || -> Settle<WorkspaceScope> {
             // The page says what is wrong with a file that is not there; whether another program may have it
             // is asked where it is handed over, and editor choice follows the real resolved target name.
-            let done = real_file(&disk, &file).and_then(|real| {
+            let done = disk.real(&file).map_err(|error| DomainError::File(error).into()).and_then(|real| {
                 let to = match to {
                     HandOn::Open { editor: Some(editor) } => {
                         let target_name = real.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
@@ -256,16 +259,16 @@ impl HostCore {
     /// typed in it and did not save.
     pub(super) fn save_copy(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         let (file, disk) = (self.file_in(window, path)?, self.workspace.disk.clone());
-        let is_typed = self.own::<WorkspaceScope>().unsaved(window, &file).is_some();
+        let is_typed = self.workspace.service.with_work(window, |work| work.is_changed(&file));
         let look = move || -> Settle<WorkspaceScope> {
-            let found = if is_typed { Ok(()) } else { real_file(&disk, &file).map(drop) };
+            let found = if is_typed { Ok(()) } else { disk.real(&file).map(drop) };
             Box::new(move |_, _, effects| match found {
                 Ok(()) => {
                     let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();
                     effects.raise(HostEffect::AskSystem { window, ask: SystemAsk::SaveCopy { file, name } });
                     None
                 }
-                Err(error) => Some(error),
+                Err(error) => Some(DomainError::File(error).into()),
             })
         };
         Ok(self.submit(Job::on(LaneName::Folder, look).asked_in(window))?)
@@ -273,7 +276,7 @@ impl HostCore {
 
     /// Puts a copy of `file` where the user wants it, with what `window` shows of it.
     fn copy_to(&mut self, window: WindowId, file: DraftKey, place: CopyPlace) -> Result<(), HostError> {
-        let Some(text) = self.own::<WorkspaceScope>().unsaved(window, &file) else {
+        let Some(text) = self.workspace.service.with_work(window, |work| work.unsaved(&file)) else {
             return self.hand_on(file, window, HandOn::CopyTo(place));
         };
         let store = Arc::clone(&self.workspace.disk.store);
@@ -357,19 +360,8 @@ impl HostCore {
 }
 
 /// Where the workspaces find the folder at `path`, which may still have to be made.
-fn real_place(path: &Path) -> Option<CanonicalDirectory> {
-    let real = |path: &Path| directory_identity(path).ok().map(|real| real.canonical);
-    let real = real(path).or_else(|| Some(real(path.parent()?)?.join(path.file_name()?)))?;
-    CanonicalDirectory::new(real.to_str()?).ok()
-}
-
-/// The real path of `file`, which another program is to get. Something else in its place is as good as gone.
-fn real_file(disk: &FolderDisk, file: &DraftKey) -> Result<PathBuf, HostError> {
-    use codepuppy_workspace::FileFailure;
-    disk.files.real(&file.directory, &file.path).map_err(|failure| {
-        let failure = if failure == FileFailure::NotAFile { FileFailure::Missing } else { failure };
-        DomainError::File(failure.into()).into()
-    })
+fn real_place(path: &str) -> Option<CanonicalDirectory> {
+    CanonicalDirectory::new(codepuppy_platform::planned_path(path)?).ok()
 }
 
 impl DesktopHost {

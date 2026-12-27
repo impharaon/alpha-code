@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod app_state;
+mod chat_reads;
 pub mod commit;
 mod deeplink;
 mod files;
@@ -29,8 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{
-    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, FileRevision, LineChange, ParkedPage, SaveRecord, SaveState,
-    TypedLine, WindowWork, missing_unsaved_entries,
+    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, LineChange, ParkedPage, SaveRecord, SaveState, TypedLine, WindowWork,
+    missing_unsaved_entries,
 };
 
 pub use app_state::{
@@ -38,6 +39,7 @@ pub use app_state::{
     ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
     WipeAuthorization, decode_app_state, encode_app_state,
 };
+pub use chat_reads::{ChatEngine, ChatFound, ChatMark, ChatReads, ReadStep};
 pub use commit::{
     COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX, CommitJournal, CommitKind,
     CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget, FileVersion, HardLinkResult,
@@ -52,11 +54,11 @@ pub use deeplink::{
 pub use files::{
     ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
     FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, is_protected_path,
+    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, is_protected_path, ways_to,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
-    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
+    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, typed_directory, wsl_unc_path,
 };
 pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
 pub use links::{LinkTarget, link_target};
@@ -203,10 +205,12 @@ pub struct CommandOutcome {
     pub closed: Vec<WorkspaceId>,
 }
 
-/// The folder the next start opens again.
+/// Where windows begin: the new ones of this run, and those of the next start.
 #[derive(Debug, Default)]
-struct LastFolder {
-    /// What is still to be stored of it: a folder, or that there is none.
+struct FirstFolder {
+    /// The folder of new windows, and whether it was named in this run. Else it is the one of the last run.
+    now: Option<(CanonicalDirectory, bool)>,
+    /// What is still to be stored of the one the next start opens again: a folder, or that there is none.
     unstored: Option<Option<CanonicalDirectory>>,
     /// Nobody opens the stored one again in this run.
     settled: bool,
@@ -242,7 +246,7 @@ pub struct WorkspaceService<P> {
     /// Monotonic workspace-wide terminal instance counter, never reused.
     terminal_generations: AtomicU64,
     work: Mutex<Work>,
-    last: Mutex<LastFolder>,
+    first: Mutex<FirstFolder>,
 }
 
 impl<P> std::fmt::Debug for WorkspaceService<P> {
@@ -273,8 +277,15 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             terminals,
             terminal_generations: AtomicU64::new(1),
             work,
-            last: Mutex::default(),
+            first: Mutex::default(),
         }
+    }
+
+    /// The start named `folder`, if any: new windows begin there.
+    #[must_use]
+    pub fn starting_in(mut self, folder: Option<CanonicalDirectory>) -> Self {
+        self.first.get_mut().unwrap_or_else(PoisonError::into_inner).now = folder.map(|folder| (folder, true));
+        self
     }
 
     /// Mints a workspace-wide terminal instance number, never used twice.
@@ -319,30 +330,55 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.terminals().get(&lease).map(|terminal| terminal.shown())
     }
 
-    fn last(&self) -> MutexGuard<'_, LastFolder> {
-        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    fn first(&self) -> MutexGuard<'_, FirstFolder> {
+        self.first.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The user went to `folder`, or closed the last one they had open: the next start does as they
-    /// did, and this run opens no earlier folder by itself any more.
-    pub fn last_folder_is(&self, folder: Option<CanonicalDirectory>) {
-        *self.last() = LastFolder { unstored: Some(folder), settled: true };
+    /// Where a new window begins, and whether that was named in this run.
+    pub fn first_folder(&self) -> Option<(CanonicalDirectory, bool)> {
+        self.first().now.clone()
+    }
+
+    /// The user chose `folder`: new windows begin there from now on.
+    pub fn folder_chosen(&self, folder: CanonicalDirectory) {
+        self.first().now = Some((folder, true));
+    }
+
+    /// `folder`, the one of the last run, is open again. New windows begin there as well, unless another one was
+    /// named by now.
+    pub fn folder_restored(&self, folder: &CanonicalDirectory) {
+        self.first().now.get_or_insert_with(|| (folder.clone(), false));
+    }
+
+    /// The user closed `folder` and no window has it any more: neither a new window nor the next start begins there.
+    pub fn folder_closed(&self, folder: &CanonicalDirectory) {
+        let mut first = self.first();
+        first.now.take_if(|(now, _)| now == folder);
+        first.unstored = Some(first.now.as_ref().map(|(now, _)| now.clone()));
+        first.settled = true;
+    }
+
+    /// A window went to `folder`: the next start opens it again, and this run opens no earlier one by itself any more.
+    pub fn last_folder_is(&self, folder: CanonicalDirectory) {
+        let mut first = self.first();
+        (first.unstored, first.settled) = (Some(Some(folder)), true);
     }
 
     /// What is to be stored as the last folder, once for each change.
     pub fn take_unstored_folder(&self) -> Option<Option<CanonicalDirectory>> {
-        self.last().unstored.take()
+        self.first().unstored.take()
     }
 
     /// `folder` could not be handed over to be stored; a later one is not overwritten.
     pub fn keep_unstored_folder(&self, folder: Option<CanonicalDirectory>) {
-        self.last().unstored.get_or_insert(folder);
+        self.first().unstored.get_or_insert(folder);
     }
 
-    /// Whether the stored folder is to be opened again now. True once, and never after a folder was
-    /// opened another way.
+    /// Whether the stored folder is to be opened again now. True once, and never when the start named one or a folder
+    /// was opened another way.
     pub fn start_restoring(&self) -> bool {
-        !std::mem::replace(&mut self.last().settled, true)
+        let mut first = self.first();
+        !std::mem::replace(&mut first.settled, true) && first.now.is_none()
     }
 
     fn work(&self) -> MutexGuard<'_, Work> {
@@ -384,13 +420,34 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         left.filter(|key| key.directory == *directory).map(|key| key.path.clone()).collect()
     }
 
-    /// `save` of a window that closed meanwhile ended with `outcome`.
-    pub fn settle_closed(&self, window: WindowId, save: FileSave, outcome: SaveOutcome) {
+    /// `save` of `window` ended with `outcome`, and the edit with it unless more was typed meanwhile or the file does
+    /// not hold it: why not, for a window that is still there. `typed` is what its line says.
+    pub fn save_ended(
+        &self,
+        window: WindowId,
+        save: FileSave,
+        outcome: SaveOutcome,
+        typed: &mut String,
+    ) -> Option<FileError> {
+        self.no_save_runs(window, |work| work.end_save(save, outcome, typed)).flatten()
+    }
+
+    /// The save of `key` that was begun in `window` never left it: everything is as before it.
+    pub fn save_not_sent(&self, window: WindowId, key: &DraftKey) {
+        self.no_save_runs(window, |work| work.save_not_sent(key));
+    }
+
+    /// `end` is what became of the save of `window`. Of one that closed meanwhile only text that is in no file stays,
+    /// and nobody is there to be told.
+    fn no_save_runs<R>(&self, window: WindowId, end: impl FnOnce(&mut WindowWork) -> R) -> Option<R> {
         let all = &mut self.work().windows;
-        if let Some(work) = all.get_mut(&window).filter(|work| work.closed) {
-            work.settle_save(save, outcome);
-            keep_unsaved(all, window);
+        let work = all.get_mut(&window)?;
+        let told = end(work);
+        if !work.closed {
+            return Some(told);
         }
+        keep_unsaved(all, window);
+        None
     }
 
     /// What was typed in files and is not in them, in whatever window, for the next run.
@@ -431,6 +488,16 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry().looked_at(workspace);
     }
 
+    /// Lets `act` read or raise how much of the files of `workspace` is listed. One listing serves all its windows, so
+    /// each goes on from what is there, whoever asked for it.
+    pub fn with_tree_limits<R>(
+        &self,
+        workspace: &WorkspaceId,
+        act: impl FnOnce(&mut TreeLimits) -> R,
+    ) -> Result<R, DomainError> {
+        self.registry().limits_mut(workspace).map(act)
+    }
+
     /// The folders some window shows whose engine is to be told so at `now_ms`: a folder that is
     /// looked at is never idle. Each is named at once and then every [`VIEW_RENEW_MS`], until its last
     /// window leaves it.
@@ -456,7 +523,12 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             Command::Attach { owner, endpoint, directory, window } => {
                 let request = DirectoryRequest { owner, endpoint, raw: directory };
                 let location = resolve_location(&self.ports, &request, self.options).map_err(DomainError::Identity)?;
-                (Some(self.registry().attach(location, window)?), Released::default())
+                let attached = self.registry().attach(location, window)?;
+                // From now on the folder of the start is the one that its name led to.
+                if let Some((first, _)) = self.first().now.as_mut().filter(|(first, _)| first.as_str() == request.raw) {
+                    first.clone_from(&attached.directory);
+                }
+                (Some(attached), Released::default())
             }
             Command::SwitchActive { workspace, window } => (None, self.registry().switch_active(&workspace, window)?),
             Command::Detach { workspace, window } => {
@@ -508,9 +580,9 @@ mod work {
     use std::collections::{BTreeMap, BTreeSet};
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-    use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
+    use codepuppy_contracts::primitives::{LeaseId, RevisionToken};
 
-    use crate::commit::ObjectIdentity;
+    use crate::commit::{ExpectedTarget, FileVersion, ObjectIdentity, TargetState, compare_target};
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
     use crate::line_diff::changed;
 
@@ -550,24 +622,21 @@ mod work {
         Unconfirmed,
     }
 
-    /// Whole-file revision used to match a save record against a shown preview.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum FileRevision {
-        /// SHA-256 of the whole file's bytes (when the preview read the entire file).
-        Content(Sha256Digest),
-        /// Whole-file filesystem revision stamp (when the preview only read a 4 MiB excerpt).
-        Disk(Sha256Digest),
-    }
-
-    /// What the last save of a window belongs to: one file, its state, and (when saved) the whole-file revision.
+    /// What the last save of a window belongs to: one file, its state, and (when saved) what the file held then.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct SaveRecord {
         pub file: Option<DraftKey>,
         pub state: SaveState,
-        /// Whole-file content digest of the bytes written when `state == SaveState::Saved`.
-        pub revision: Option<Sha256Digest>,
-        /// Whole-file disk stamp observed when `state == SaveState::Saved`, for truncated previews.
-        pub disk_revision: Option<Sha256Digest>,
+        /// What was saved, with the stamp the file had while it held that.
+        pub held: Option<TargetState>,
+    }
+
+    impl SaveRecord {
+        /// Whether `version` of the file is the one that was saved.
+        fn holds(&self, version: FileVersion) -> bool {
+            let version = ExpectedTarget::Present { version, identity: None };
+            self.held.as_ref().is_some_and(|held| compare_target(&version, held).is_match())
+        }
     }
 
     /// Unsaved file paths under `folder` that are absent from the listed filesystem entries, together with
@@ -607,8 +676,6 @@ mod work {
     pub struct ParkedPage {
         /// The folder whose files it listed, by its path; empty for the open one.
         pub folder: String,
-        pub folder_limits: BTreeMap<String, usize>,
-        pub tree_row_limit: usize,
         pub selected_change: Option<String>,
         pub selected_terminal: Option<LeaseId>,
         /// The file its preview was on.
@@ -631,6 +698,74 @@ mod work {
     }
 
     impl WindowWork {
+        /// The window typed `text` in its line. In a file that is in its draft at once: whoever asks for what is not
+        /// saved never has to know what the line says.
+        pub fn type_line(&mut self, text: &str) {
+            if let TypedLine::File(key) = &self.line
+                && let Some(draft) = self.drafts.get_mut(key)
+            {
+                draft.type_line(text);
+            }
+        }
+
+        /// Gives the line, which says `typed`, back to the page.
+        pub fn type_for_page(&mut self, typed: &mut String) {
+            self.type_for(TypedLine::Page, typed);
+        }
+
+        /// Gives the line, which says `typed`, to `line` and has it say what stands there. What was typed for the page
+        /// waits until it has the line back; the path of a folder nobody went to is gone.
+        fn type_for(&mut self, line: TypedLine, typed: &mut String) {
+            if self.line == TypedLine::Page {
+                self.left = std::mem::take(typed);
+            }
+            *typed = match &line {
+                TypedLine::Page => std::mem::take(&mut self.left),
+                TypedLine::Folder => String::new(),
+                TypedLine::File(key) => self.drafts.get(key).map_or("", FileDraft::line).to_owned(),
+            };
+            self.line = line;
+        }
+
+        /// The user asks for another folder: its path is typed next, which goes on if it was asked for before.
+        pub fn ask_for_folder(&mut self, typed: &mut String) {
+            if self.line != TypedLine::Folder {
+                self.type_for(TypedLine::Folder, typed);
+            }
+        }
+
+        /// Lets `change` have the draft of `key`, then types in the line that is selected in it. `false` when the
+        /// window has no such draft; the page has the line back then.
+        pub fn edit(&mut self, key: &DraftKey, typed: &mut String, change: impl FnOnce(&mut FileDraft)) -> bool {
+            let is_edited = self.drafts.get_mut(key).map(change).is_some();
+            self.type_for(if is_edited { TypedLine::File(key.clone()) } else { TypedLine::Page }, typed);
+            is_edited
+        }
+
+        /// `draft` of `key` was opened for the window, which goes on with its own if it has one by now.
+        pub fn begin_edit(&mut self, key: &DraftKey, draft: FileDraft, typed: &mut String) {
+            // The save of another file may still be on its way.
+            self.clear_save_of(key);
+            self.drafts.entry(key.clone()).or_insert(draft);
+            self.edit(key, typed, |_| ());
+        }
+
+        /// Takes the draft of `key` away; its file stays as it is.
+        pub fn end_edit(&mut self, key: &DraftKey, typed: &mut String) {
+            if self.line == TypedLine::File(key.clone()) {
+                self.type_for_page(typed);
+            }
+            self.drafts.remove(key);
+        }
+
+        /// The window shows the file `shown`, or none. The page has the line back once the file it is typed in is not
+        /// shown any more, whatever took it away.
+        pub fn shows(&mut self, shown: Option<&DraftKey>, typed: &mut String) {
+            if matches!(&self.line, TypedLine::File(key) if shown != Some(key)) {
+                self.type_for_page(typed);
+            }
+        }
+
         /// Whether any save is currently in flight in this window.
         pub fn is_saving(&self) -> bool {
             self.save.state == SaveState::Saving
@@ -649,46 +784,28 @@ mod work {
             }
         }
 
-        /// Save status to show for `shown` (whose whole-file revision is `shown_revision` when ready).
-        /// Status belongs strictly to one file and, for `Saved`, strictly to the saved whole-file revision.
-        pub fn save_for(&self, shown: Option<&DraftKey>, shown_revision: Option<FileRevision>) -> SaveState {
+        /// How the last save of `shown` went, for a page that has `read` this version of it. It is saved only while
+        /// that is what was saved: the draft may say the same and the file something else by now.
+        pub fn save_for(&self, shown: Option<&DraftKey>, read: Option<FileVersion>) -> SaveState {
             let Some(key) = shown else { return SaveState::None };
-            if self.is_saving_file(key) {
-                return SaveState::Saving;
-            }
-            if let Some(draft) = self.drafts.get(key) {
-                return match draft.error() {
-                    Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
-                    Some(_) => SaveState::Failed,
-                    None if draft.is_changed() => {
-                        if self.save.file.as_ref() == Some(key) && self.save.state == SaveState::Failed {
-                            SaveState::Failed
-                        } else {
-                            SaveState::None
-                        }
-                    }
-                    None if self.save.file.as_ref() == Some(key) => match self.save.state {
-                        SaveState::Saved if self.save.revision == Some(Sha256Digest::hash_bytes(&draft.bytes())) => {
-                            SaveState::Saved
-                        }
-                        SaveState::Failed => SaveState::Failed,
-                        SaveState::Unconfirmed => SaveState::Unconfirmed,
-                        _ => SaveState::None,
-                    },
-                    None => SaveState::None,
-                };
-            }
-            if self.save.state == SaveState::Saved && self.save.file.as_ref() == Some(key) {
-                let matches = match shown_revision {
-                    Some(FileRevision::Content(digest)) => self.save.revision == Some(digest),
-                    Some(FileRevision::Disk(stamp)) => self.save.disk_revision == Some(stamp),
-                    None => false,
-                };
-                if matches {
-                    return SaveState::Saved;
+            let (draft, is_own) = (self.drafts.get(key), self.save.file.as_ref() == Some(key));
+            let is_as_saved = |draft: &FileDraft| {
+                !draft.is_changed() && self.save.holds(FileVersion::Digest(RevisionToken::of_bytes(&draft.bytes())))
+            };
+            match (self.save.state, draft.and_then(FileDraft::error)) {
+                (SaveState::Saving, _) if is_own => SaveState::Saving,
+                (_, Some(FileError::Unconfirmed)) => SaveState::Unconfirmed,
+                (_, Some(_)) => SaveState::Failed,
+                (SaveState::Saved, None) if is_own => {
+                    let is_there = read.is_some_and(|read| self.save.holds(read)) && draft.is_none_or(is_as_saved);
+                    if is_there { SaveState::Saved } else { SaveState::None }
                 }
+                (SaveState::Failed, None) if is_own && draft.is_some() => SaveState::Failed,
+                (SaveState::Unconfirmed, None) if is_own && draft.is_some_and(|draft| !draft.is_changed()) => {
+                    SaveState::Unconfirmed
+                }
+                _ => SaveState::None,
             }
-            SaveState::None
         }
 
         /// Whether the window still holds something of `key` that is not in the file.
@@ -739,25 +856,34 @@ mod work {
             self.save = SaveRecord { file: Some(key.clone()), state, ..SaveRecord::default() };
         }
 
-        /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
-        pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
-            self.settle_save_at(save, outcome, None)
-        }
-
-        /// Like [`Self::settle_save`], also recording the whole-file `disk_revision` observed after a
-        /// successful save so truncated (>4 MiB) previews still recognize the saved revision.
-        pub fn settle_save_at(
+        /// [`Self::settle_save`], and the edit ends with it unless more was typed meanwhile. The line says `typed`.
+        pub(crate) fn end_save(
             &mut self,
             save: FileSave,
             outcome: SaveOutcome,
-            disk_revision: Option<Sha256Digest>,
+            typed: &mut String,
         ) -> Option<FileError> {
-            let (saved_identity, problem) = match outcome {
-                SaveOutcome::Saved { identity, .. } => (identity, None),
-                SaveOutcome::Conflict { now, identity, .. } => (None, Some(SaveProblem::Conflict { now, identity })),
-                SaveOutcome::Refused(error) => (None, Some(SaveProblem::Refused(error))),
+            let key = save.file.clone();
+            let error = self.settle_save(save, outcome);
+            if error.is_none() && !self.is_changed(&key) {
+                self.end_edit(&key, typed);
+            }
+            error
+        }
+
+        /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
+        pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
+            let not_saved = |problem| (None, None, Some(problem));
+            let (saved_identity, held, problem) = match outcome {
+                SaveOutcome::Saved { identity, stamp, .. } => {
+                    let digest = Some(RevisionToken::of_bytes(&save.bytes));
+                    let held = TargetState::RegularFile { identity, bytes: save.bytes.len() as u64, digest, stamp };
+                    (identity, Some(held), None)
+                }
+                SaveOutcome::Conflict { now, identity, .. } => not_saved(SaveProblem::Conflict { now, identity }),
+                SaveOutcome::Refused(error) => not_saved(SaveProblem::Refused(error)),
                 SaveOutcome::Unconfirmed => {
-                    (None, Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })))
+                    not_saved(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() }))
                 }
             };
             let error = problem.as_ref().map(SaveProblem::error);
@@ -766,9 +892,7 @@ mod work {
                 Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
                 Some(_) => SaveState::Failed,
             };
-            let revision = error.is_none().then(|| Sha256Digest::hash_bytes(&save.bytes));
-            let disk_revision = if error.is_none() { disk_revision } else { None };
-            self.save = SaveRecord { file: Some(save.file.clone()), state, revision, disk_revision };
+            self.save = SaveRecord { file: Some(save.file.clone()), state, held };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
                 draft.in_flight = None;
                 draft.problem = problem;
@@ -1235,6 +1359,54 @@ mod work {
         }
 
         #[test]
+        fn what_is_typed_is_at_once_where_it_was_typed_for() {
+            let (mut work, key) = working("one\ntwo\n", "one");
+            let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
+            let mut typed = String::from("/repo");
+            work.type_line(&typed);
+            assert!(!work.is_changed(&key), "that was for the page");
+            assert!(work.edit(&key, &mut typed, |draft| draft.select(1)));
+            assert_eq!(typed, "two", "the selected line is there to be typed on");
+            work.type_line("2");
+            assert_eq!((work.is_changed(&key), work.unsaved(&key).as_deref()), (true, Some(&b"one\n2\n"[..])));
+            assert!(work.edit(&key, &mut typed, |draft| draft.select(0)));
+            assert_eq!((typed.as_str(), work.unsaved(&key).as_deref()), ("one", Some(&b"one\n2\n"[..])));
+
+            // The page has its line back once another file is shown, and none is written in after that.
+            work.shows(Some(&key), &mut typed);
+            assert_eq!(typed, "one");
+            work.shows(Some(&other), &mut typed);
+            assert_eq!(typed, "/repo");
+            work.type_line("/repo/more");
+            assert_eq!(work.unsaved(&key).as_deref(), Some(&b"one\n2\n"[..]));
+
+            // The path of another folder begins empty and goes on, but not where the page goes on.
+            work.ask_for_folder(&mut typed);
+            assert_eq!(typed, "");
+            typed.push_str("/els");
+            work.ask_for_folder(&mut typed);
+            assert_eq!(typed, "/els");
+            assert!(!work.edit(&other, &mut typed, FileDraft::insert_below), "there is no such draft");
+            assert_eq!((typed.as_str(), &work.line), ("/repo", &TypedLine::Page));
+        }
+
+        #[test]
+        fn a_file_that_was_read_late_takes_nothing_of_what_was_typed_and_its_line_goes_with_the_edit() {
+            let (mut work, key) = working("one\n", "mine");
+            let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
+            let mut typed = String::from("/repo");
+            work.begin_edit(&key, draft("one\n"), &mut typed);
+            assert_eq!((typed.as_str(), work.unsaved(&key).as_deref()), ("mine", Some(&b"mine\n"[..])));
+            work.start_save(&key, false).unwrap();
+            work.begin_edit(&other, draft("two\n"), &mut typed);
+            assert_eq!((typed.as_str(), work.is_saving_file(&key)), ("two", true), "the save is on its way still");
+            work.end_edit(&key, &mut typed);
+            assert_eq!(typed, "two", "that is the line of the other one");
+            work.end_edit(&other, &mut typed);
+            assert_eq!((typed.as_str(), work.drafts.len()), ("/repo", 0));
+        }
+
+        #[test]
         fn what_was_typed_after_a_save_began_is_still_a_change() {
             let (mut work, key) = working("one\n", "two");
             let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
@@ -1252,20 +1424,31 @@ mod work {
             assert_eq!(work.save_for(Some(&key), None), SaveState::None, "newer unsaved text is not saved");
             assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
 
+            // What was typed since is deleted again: the file may hold something else by now.
+            let says = |work: &WindowWork, key, version: &FileVersion| work.save_for(Some(key), Some(version.clone()));
+            let text = |text: &[u8]| FileVersion::Digest(RevisionToken::of_bytes(text));
+            work.drafts.get_mut(&key).unwrap().type_line("two");
+            assert_eq!(says(&work, &key, &text(b"two\n")), SaveState::Saved);
+            assert_eq!(says(&work, &key, &text(b"outside\n")), SaveState::None);
+            work.drafts.get_mut(&key).unwrap().type_line("three");
+
             let next = work.start_save(&key, false).unwrap();
-            let disk_stamp = Sha256Digest::hash_bytes(b"disk-v1");
-            let other_stamp = Sha256Digest::hash_bytes(b"disk-v2");
-            assert_eq!(work.settle_save_at(next, SaveOutcome::saved(), Some(disk_stamp)), None);
-            let saved_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"three\n"));
-            let other_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"outside\n"));
-            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
-            work.drafts.remove(&key);
-            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
-            assert_eq!(work.save_for(Some(&key), Some(other_rev)), SaveState::None);
-            assert_eq!(work.save_for(Some(&other), Some(saved_rev)), SaveState::None);
-            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(disk_stamp))), SaveState::Saved);
-            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(other_stamp))), SaveState::None);
-            assert_eq!(work.save_for(Some(&other), Some(FileRevision::Disk(disk_stamp))), SaveState::None);
+            let stamps = [RevisionToken::of_bytes(b"disk-v1"), RevisionToken::of_bytes(b"disk-v2")];
+            let stamp = Some(stamps[0].clone());
+            let outcome = SaveOutcome::Saved { identity: None, unproven: Vec::new(), stamp };
+            assert_eq!(work.settle_save(next, outcome), None);
+            let [saved_part, other_part] = stamps.map(FileVersion::Stamp);
+            for has_draft in [true, false] {
+                if !has_draft {
+                    work.drafts.remove(&key);
+                }
+                for (saved, outside) in [(&text(b"three\n"), &text(b"outside\n")), (&saved_part, &other_part)] {
+                    assert_eq!(says(&work, &key, saved), SaveState::Saved, "{saved:?} {has_draft}");
+                    assert_eq!(says(&work, &key, outside), SaveState::None, "{outside:?} {has_draft}");
+                    assert_eq!(says(&work, &other, saved), SaveState::None, "{saved:?} {has_draft}");
+                }
+                assert_eq!(work.save_for(Some(&key), None), SaveState::None, "nobody has read what the file holds");
+            }
         }
 
         /// A window that opened `file` and typed `typed` in its first line.
@@ -1404,7 +1587,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Adapter {
+    pub(super) struct Adapter {
         released: Mutex<Vec<LeaseId>>,
         refuse: Option<LeaseId>,
     }
@@ -1548,21 +1731,60 @@ mod tests {
         assert!(!takes_up(5, "a.txt") && service.left_in(&directory).is_empty());
     }
 
+    /// A window that types "b" in a file and saves it, with another file open that nothing was typed in.
+    fn saving(service: &WorkspaceService<Adapter>, window: WindowId) -> (DraftKey, FileSave, String) {
+        let key = |path: &str| DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: path.to_owned() };
+        let (file, mut typed) = (key("a.txt"), String::from("/repo"));
+        let save = service.with_work(window, |work| {
+            work.begin_edit(&key("b.txt"), FileDraft::open(b"a".to_vec()).unwrap(), &mut typed);
+            work.begin_edit(&file, FileDraft::open(b"a".to_vec()).unwrap(), &mut typed);
+            work.type_line("b");
+            work.start_save(&file, false).unwrap()
+        });
+        (file, save, String::from("b"))
+    }
+
     #[test]
-    fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
-        let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
-        for (outcome, is_kept) in [(SaveOutcome::saved(), false), (SaveOutcome::Refused(FileError::Full), true)] {
+    fn an_edit_ends_with_its_save_unless_more_was_typed_or_it_is_not_in_the_file() {
+        let full = SaveOutcome::Refused(FileError::Full);
+        for (outcome, more, error, is_over) in [
+            (SaveOutcome::saved(), None, None, true),
+            (SaveOutcome::saved(), Some("bc"), None, false),
+            (full, None, Some(FileError::Full), false),
+        ] {
             let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
             let window = WindowId::new(1);
-            let mut draft = FileDraft::open(b"a".to_vec()).unwrap();
-            draft.type_line("b");
-            let save = service.with_work(window, |work| {
-                work.drafts.insert(key.clone(), draft);
-                work.start_save(&key, false).unwrap()
-            });
+            let (key, save, mut typed) = saving(&service, window);
+            if let Some(more) = more {
+                typed = more.to_owned();
+                service.with_work(window, |work| work.type_line(more));
+            }
+            let said = typed.clone();
+            assert_eq!(service.save_ended(window, save, outcome, &mut typed), error);
+            assert_eq!(service.with_work(window, |work| work.drafts.contains_key(&key)), !is_over);
+            assert_eq!(typed, if is_over { "/repo" } else { said.as_str() }, "the page has its line back");
+        }
+    }
+
+    #[test]
+    fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
+        for (outcome, is_kept) in [
+            (Some(SaveOutcome::saved()), false),
+            (Some(SaveOutcome::Refused(FileError::Full)), true),
+            // It never left the window.
+            (None, true),
+        ] {
+            let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+            let window = WindowId::new(1);
+            let (key, save, mut typed) = saving(&service, window);
             service.handle(Command::CloseWindow { window }).unwrap();
             assert!(!service.take_up(WindowId::new(2), &key), "nobody knows yet what is in the file");
-            service.settle_closed(window, save, outcome);
+            match outcome {
+                Some(outcome) => assert_eq!(service.save_ended(window, save, outcome, &mut typed), None),
+                None => service.save_not_sent(window, &key),
+            }
+            let left = is_kept.then(|| key.path.clone());
+            assert_eq!(service.left_in(&key.directory), left.into_iter().collect(), "nothing was typed in the other");
             assert_eq!(service.take_up(WindowId::new(2), &key), is_kept);
             assert_eq!(unsaved(&service, 2, &key).is_some(), is_kept);
         }
@@ -1640,24 +1862,81 @@ mod tests {
     }
 
     #[test]
+    fn a_full_tree_grows_with_the_folder_that_asks_for_more() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let id = attach(&service, "/repo", 1);
+        attach(&service, "/repo", 2);
+        let loads_more = |rows| {
+            service.with_tree_limits(&id, |limits| {
+                limits.ask_more(String::from("src"), rows);
+                (limits.folders["src"], limits.rows)
+            })
+        };
+        let next = loads_more(FOLDER_ENTRIES);
+        assert_eq!(next, Ok((2 * FOLDER_ENTRIES, TREE_ROWS)), "the tree has room for the next batch");
+        // Whoever loaded them is gone, and the other window goes on from there, also when it was away.
+        service.handle(Command::CloseWindow { window: WindowId::new(1) }).unwrap();
+        let other = attach(&service, "/other", 2);
+        service.handle(Command::SwitchActive { workspace: other, window: WindowId::new(2) }).unwrap();
+        assert_eq!(attach(&service, "/repo", 2), id);
+        assert_eq!(loads_more(TREE_ROWS), Ok((3 * FOLDER_ENTRIES, 2 * TREE_ROWS)));
+
+        service.handle(Command::CloseWindow { window: WindowId::new(2) }).unwrap();
+        let again = attach(&service, "/repo", 3);
+        assert_eq!(service.with_tree_limits(&again, |limits| limits.clone()), Ok(TreeLimits::default()));
+    }
+
+    #[test]
     fn the_last_folder_is_stored_once_per_change_and_restored_only_before_another_one() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
-        let folder = |path: &str| Some(CanonicalDirectory::new(path).unwrap());
+        let folder = CanonicalDirectory::new("/repo").unwrap();
+        let stored = Some(folder.clone());
         assert_eq!(service.take_unstored_folder(), None);
         assert!(service.start_restoring() && !service.start_restoring());
 
-        service.last_folder_is(folder("/repo"));
-        assert_eq!((service.take_unstored_folder(), service.take_unstored_folder()), (Some(folder("/repo")), None));
+        service.last_folder_is(folder.clone());
+        assert_eq!((service.take_unstored_folder(), service.take_unstored_folder()), (Some(stored.clone()), None));
         // It could not be written yet, and meanwhile the user closed it.
-        service.last_folder_is(None);
-        service.keep_unstored_folder(folder("/repo"));
+        service.folder_closed(&folder);
+        service.keep_unstored_folder(stored);
         assert_eq!(service.take_unstored_folder(), Some(None));
         service.keep_unstored_folder(None);
         assert_eq!(service.take_unstored_folder(), Some(None));
 
         let opened = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
-        opened.last_folder_is(folder("/repo"));
+        opened.last_folder_is(folder);
         assert!(!opened.start_restoring(), "what the user opened is not replaced by an earlier folder");
+    }
+
+    #[test]
+    fn a_new_window_begins_where_the_start_or_the_user_said_and_else_where_the_last_run_was() {
+        let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+        let start = |named| WorkspaceService::new(Adapter::default(), IdentityOptions::default()).starting_in(named);
+        let named = start(Some(folder("/named")));
+        assert_eq!(named.first_folder(), Some((folder("/named"), true)));
+        assert!(!named.start_restoring(), "nobody asked for the one of the last run");
+        // Named through a link it is the folder that the link leads to.
+        let named = start(Some(folder("/link")));
+        attach(&named, "/link", 1);
+        assert_eq!(named.first_folder(), Some((folder("/repo"), true)));
+        named.folder_closed(&folder("/repo"));
+        assert_eq!((named.first_folder(), named.take_unstored_folder()), (None, Some(None)));
+
+        let service = start(None);
+        assert!(service.start_restoring());
+        assert_eq!(service.first_folder(), None);
+        service.folder_restored(&folder("/last"));
+        assert_eq!(service.first_folder(), Some((folder("/last"), false)), "which nobody named in this run");
+        service.folder_chosen(folder("/chosen"));
+        service.folder_restored(&folder("/last"));
+        assert_eq!(service.first_folder(), Some((folder("/chosen"), true)));
+
+        // Another folder is closed, and then that one.
+        service.folder_closed(&folder("/last"));
+        assert_eq!(service.first_folder(), Some((folder("/chosen"), true)));
+        assert_eq!(service.take_unstored_folder(), Some(Some(folder("/chosen"))));
+        service.folder_closed(&folder("/chosen"));
+        assert_eq!((service.first_folder(), service.take_unstored_folder()), (None, Some(None)));
     }
 
     #[test]

@@ -2,10 +2,10 @@
 //! them. A document that passed the check of its tool is marked for as long as it is still that file.
 
 use codepuppy_preview::is_document;
-use codepuppy_workspace::FinishedFile;
+use codepuppy_workspace::{ChatFound, ChatReads, FinishedFile};
 use feature_workspace::{ProducedFileView, ProducedState};
 
-use super::chat_reads::{ChatFound, ChatReader, ChatReads};
+use super::chat_reads::ChatReader;
 use super::*;
 use crate::application::engine_events::Wanted;
 
@@ -42,7 +42,7 @@ impl HostCore {
 
     /// The engine that was started to say what `session` wrote runs, or does not.
     pub(in crate::application) fn files_engine_started(&mut self, session: SessionId, runs: bool) {
-        self.workspace.produced.engine_started(session, runs);
+        self.workspace.produced.engine_started(&session, runs);
     }
 
     /// Checks the documents of `workspace` again of which `changed` names one: it may not be the file its
@@ -52,11 +52,7 @@ impl HostCore {
         let sessions: BTreeSet<SessionId> =
             shares.filter(|chat| chat.workspace == *workspace).filter_map(|chat| chat.session.clone()).collect();
         for session in sessions {
-            if let Some(ChatFound::Is(files)) = self.workspace.produced.of(&session)
-                && files.iter().any(|file| changed(&file.path))
-            {
-                self.workspace.produced.look_again(&session);
-            }
+            self.workspace.produced.look_again(&session, |files| files.iter().any(|file| changed(&file.path)));
         }
     }
 

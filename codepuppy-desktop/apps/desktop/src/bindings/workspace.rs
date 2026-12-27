@@ -9,7 +9,7 @@ use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, FileRevision, GitChange,
+    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, FileVersion, GitChange,
     GitChangeKind, GitError, GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind,
     TypedLine, WindowWork, missing_unsaved_entries,
 };
@@ -406,10 +406,10 @@ pub fn show_work(
     work: &WindowWork,
     left: BTreeSet<String>,
     shown: Option<&DraftKey>,
-    shown_revision: Option<FileRevision>,
+    read: Option<FileVersion>,
 ) {
     props.switching = work.line == TypedLine::Folder;
-    props.auto_save = match work.save_for(shown, shown_revision) {
+    props.auto_save = match work.save_for(shown, read) {
         SaveState::None => AutoSaveStatus::Off,
         SaveState::Saving => AutoSaveStatus::Saving,
         SaveState::Saved => AutoSaveStatus::Saved,

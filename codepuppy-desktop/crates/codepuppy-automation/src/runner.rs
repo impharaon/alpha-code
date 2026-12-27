@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, IdError,
+    AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, CloudScheduleId, IdError,
     PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::models::EngineModelRef;
@@ -145,7 +145,10 @@ impl ScheduleCadence {
         };
         let looks_again = cadence_rested(now, self.followed, SCHEDULE_FOLLOW_EVERY);
         let zone_rested = cadence_rested(now, self.zone_read, ZONE_REFRESH_EVERY);
-        let (cand_id, active_waits) = service.waiting_run_identities(clock.now_utc(), zone, facts);
+        let candidates =
+            service.runnable_candidates(clock.now_utc(), zone, facts.account.as_ref(), facts.account_known);
+        let cand_id = candidates.first().map(|cand| cand.run_id.clone());
+        let active_waits: BTreeSet<AutomationRunId> = candidates.into_iter().map(|cand| cand.run_id).collect();
         self.waits.retain(|id, _| active_waits.contains(id));
         let decision = service.decide_schedule(clock, zone, looks_again, zone_rested, facts)?;
         self.under_way = true;
@@ -325,11 +328,6 @@ impl AutomationTask {
 
     const fn is_on_the_wall(&self) -> bool {
         matches!(self.schedule, ScheduleSpec::Cron { .. })
-    }
-
-    /// When it is due next, from `now` on. One that is switched off or `paused` is not due.
-    fn next_from(&self, now: UtcTimestamp, zone: &LocalZone, paused: bool) -> Option<UtcTimestamp> {
-        (self.enabled && !paused).then(|| self.schedule.next_after(now, self.anchor, zone)).flatten()
     }
 }
 
@@ -655,6 +653,9 @@ pub struct AutomationsDocument {
     /// Manual `run_now` runs started after an open `pause_wish(true)` was recorded: neither held by it nor cancelled when confirmed.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub runs_after_pause_wish: BTreeSet<AutomationRunId>,
+    /// Earliest unpolled `next_due` of each cloud schedule, kept across local disable/pause until `look()` queries `fired_jobs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unasked_cloud_since: BTreeMap<CloudScheduleId, UtcTimestamp>,
 }
 
 impl Default for AutomationsDocument {
@@ -668,6 +669,7 @@ impl Default for AutomationsDocument {
             cloud_runs: Vec::new(),
             pending_cloud_schedules: Vec::new(),
             runs_after_pause_wish: BTreeSet::new(),
+            unasked_cloud_since: BTreeMap::new(),
         }
     }
 }
@@ -1060,7 +1062,7 @@ impl AutomationService {
             return Some(ScheduleDecision::AwaitAccount { for_start: true });
         }
         let (now, monotonic) = (clock.now_utc(), clock.monotonic());
-        if let Some(cand) = self.next_candidate_to_start(now, zone, facts.account.as_ref()) {
+        if let Some(cand) = self.runnable_candidates(now, zone, facts.account.as_ref(), true).into_iter().next() {
             match self.may_start_run(cand.automation, cand.claimant, cand.by_hand, now, monotonic, facts) {
                 StartVerdict::AwaitAccount => return Some(ScheduleDecision::AwaitAccount { for_start: true }),
                 StartVerdict::AwaitBalance => return Some(ScheduleDecision::AwaitBalance),
@@ -1099,63 +1101,29 @@ impl AutomationService {
         })
     }
 
-    fn next_candidate_to_start(
+    /// Single ordered list of runnable waiting runs and due task slots at `now`, read by both
+    /// [`Self::decide_schedule`] and [`ScheduleCadence::begin_turn`].
+    fn runnable_candidates(
         &self,
         now: UtcTimestamp,
         zone: &LocalZone,
         account: Option<&AccountId>,
-    ) -> Option<StartCandidate<'_>> {
-        if let Some(run) = self.next_waiting_to_start(account) {
-            return Some(StartCandidate {
-                run_id: run.run_id.clone(),
-                automation: &run.automation,
-                claimant: Some((&run.account, Some(&run.run_id))),
-                by_hand: run.by_hand,
-            });
-        }
-        if self.is_effectively_paused() {
-            return None;
-        }
-        let mut due: Vec<_> = self
-            .document
-            .tasks
-            .iter()
-            .filter(|entry| entry.task.next_due.is_some() && !self.is_moving_to_cloud(&entry.task.id))
-            .collect();
-        due.sort_by_key(|entry| entry.task.next_due);
-        for entry in due {
-            let task = &entry.task;
-            if let DueAction::Fire(slot) = evaluate(&task.schedule_state(), now, zone).action
-                && !entry.asks_for_no_sandbox()
-                && self.blocking_run_for_slot(&task.id, slot.slot, now).is_none()
-                && self.in_line(&task.id, account).is_none()
-                && let Ok(run_id) = self.next_run_id_for_slot(&task.id, slot.slot, now)
-            {
-                return Some(StartCandidate { run_id, automation: &task.id, claimant: None, by_hand: false });
-            }
-        }
-        None
-    }
-
-    fn waiting_run_identities(
-        &self,
-        now: UtcTimestamp,
-        zone: &LocalZone,
-        facts: &StartFacts,
-    ) -> (Option<AutomationRunId>, BTreeSet<AutomationRunId>) {
-        let mut active = BTreeSet::new();
-        let mut first = None;
+        account_known: bool,
+    ) -> Vec<StartCandidate<'_>> {
+        let mut out = Vec::new();
         for run in &self.document.runs {
             let eligible = run.phase.is_waiting()
                 && !self.is_held_by_open_wish(run)
-                && (!facts.account_known || run.is_of_account(facts.account.as_ref()))
+                && (!account_known || run.is_of_account(account))
                 && (run.by_hand
                     || (!self.is_effectively_paused() && self.task(&run.automation).is_some_and(|task| task.enabled)));
             if eligible {
-                if first.is_none() {
-                    first = Some(run.run_id.clone());
-                }
-                active.insert(run.run_id.clone());
+                out.push(StartCandidate {
+                    run_id: run.run_id.clone(),
+                    automation: &run.automation,
+                    claimant: Some((&run.account, Some(&run.run_id))),
+                    by_hand: run.by_hand,
+                });
             }
         }
         if !self.is_effectively_paused() {
@@ -1170,23 +1138,15 @@ impl AutomationService {
                 let task = &entry.task;
                 if let DueAction::Fire(slot) = evaluate(&task.schedule_state(), now, zone).action
                     && !entry.asks_for_no_sandbox()
-                    && self.blocking_run_for_slot(&task.id, slot.slot, now).is_none()
-                    && (!facts.account_known || self.in_line(&task.id, facts.account.as_ref()).is_none())
+                    && self.blocking_run_for_slot(&task.id, slot.slot, now, zone).is_none()
+                    && (!account_known || self.in_line(&task.id, account).is_none())
                     && let Ok(run_id) = self.next_run_id_for_slot(&task.id, slot.slot, now)
                 {
-                    if first.is_none() {
-                        first = Some(run_id.clone());
-                    }
-                    active.insert(run_id);
+                    out.push(StartCandidate { run_id, automation: &task.id, claimant: None, by_hand: false });
                 }
             }
         }
-        let primary = if facts.account_known {
-            self.next_candidate_to_start(now, zone, facts.account.as_ref()).map(|cand| cand.run_id)
-        } else {
-            first
-        };
-        (primary, active)
+        out
     }
 
     /// Marks any run whose start lies more than [`SETBACK_RELEASE_GRACE_MS`] ahead of `now` as
@@ -1206,16 +1166,24 @@ impl AutomationService {
         self.document.runs.iter().any(|run| !run.from_other_clock && run.is_of_other_clock(now))
     }
 
-    /// An earlier run of `(automation, slot)` on the current clock that blocks running the slot again.
+    /// An earlier local run on the current clock or a cloud-served record (`cloud_runs` / `cloud_passes`,
+    /// checked by `slot`'s own time) that blocks running `(automation, slot)` again.
     fn blocking_run_for_slot(
         &self,
         automation: &AutomationId,
         slot: UtcTimestamp,
         now: UtcTimestamp,
-    ) -> Option<&RunRecord> {
-        self.document.runs.iter().find(|run| {
+        zone: &LocalZone,
+    ) -> Option<(AutomationRunId, RunPhase)> {
+        if let Some(run) = self.document.runs.iter().find(|run| {
             &run.automation == automation && run.slot == slot && !run.is_unstarted() && !run.is_of_other_clock(now)
-        })
+        }) {
+            return Some((run.run_id.clone(), run.phase.clone()));
+        }
+        let entry = self.entry(automation)?;
+        let phase = entry.cloud_served_phase(slot, zone, &self.document.cloud_runs)?;
+        let run_id = run_id_for(automation, slot).ok()?;
+        Some((run_id, phase))
     }
 
     fn unstarted_run_for_slot(
@@ -1323,7 +1291,7 @@ impl AutomationService {
             match decision.action {
                 DueAction::Fire(slot) => {
                     let starts = !entry.asks_for_no_sandbox()
-                        && self.blocking_run_for_slot(&task.id, slot.slot, now).is_none()
+                        && self.blocking_run_for_slot(&task.id, slot.slot, now, zone).is_none()
                         && self.in_line(&task.id, account).is_none();
                     if starts && !is_taken {
                         return DueWork::Start;
@@ -1383,7 +1351,8 @@ impl AutomationService {
         task.schedule.validate()?;
         let (cloud, cloud_passes) = (self.cloud_place(&task.id).cloned(), self.cloud_passes(&task.id).to_vec());
         let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud, cloud_passes };
-        entry.task.next_due = entry.next_from(ctx.clock.now_utc(), ctx.zone, self.is_effectively_paused());
+        entry.task.next_due =
+            entry.next_from(ctx.clock.now_utc(), ctx.zone, self.is_effectively_paused(), &self.document.cloud_runs);
         let before = self.document.clone();
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
             Some(existing) => *existing = entry,
@@ -1407,14 +1376,16 @@ impl AutomationService {
         }
         schedule.as_ref().map_or(Ok(()), ScheduleSpec::validate)?;
         let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
-        let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
+        let cloud_runs = &self.document.cloud_runs;
+        let entry =
+            self.document.tasks.iter_mut().find(|entry| &entry.task.id == id).ok_or(DomainError::UnknownAutomation)?;
         let before = entry.clone();
         let task = &mut entry.task;
         task.name = name.unwrap_or_else(|| std::mem::take(&mut task.name));
         task.prompt = prompt.unwrap_or_else(|| std::mem::take(&mut task.prompt));
         if let Some(schedule) = schedule.filter(|schedule| *schedule != task.schedule) {
             (task.schedule, task.anchor) = (schedule, now);
-            entry.task.next_due = entry.next_from(now, ctx.zone, paused);
+            entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
         }
         entry.workspace_directory = project.or_else(|| entry.workspace_directory.take());
         let options = &mut entry.options;
@@ -1463,9 +1434,12 @@ impl AutomationService {
     ) -> Result<(), DomainError> {
         let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
         let before = self.document.clone();
-        let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
+        self.note_pending_attempt_clock(now);
+        let cloud_runs = &self.document.cloud_runs;
+        let entry =
+            self.document.tasks.iter_mut().find(|entry| &entry.task.id == id).ok_or(DomainError::UnknownAutomation)?;
         entry.task.enabled = enabled;
-        entry.task.next_due = entry.next_from(now, ctx.zone, paused);
+        entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
         if !enabled {
             self.cancel_waiting(now, |automation| automation == id);
         }
@@ -1493,11 +1467,13 @@ impl AutomationService {
         let from_pause_wish = self.document.pause_wish == Some(true);
         let before = self.document.clone();
         let now = ctx.clock.now_utc();
+        self.note_pending_attempt_clock(now);
         let after_wish = std::mem::take(&mut self.document.runs_after_pause_wish);
         self.document.paused = paused;
         self.document.pause_wish = None;
+        let cloud_runs = &self.document.cloud_runs;
         for entry in &mut self.document.tasks {
-            entry.task.next_due = entry.next_from(now, ctx.zone, paused);
+            entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
         }
         if paused {
             for run in &mut self.document.runs {
@@ -1550,11 +1526,12 @@ impl AutomationService {
     pub fn moved_to_zone(&mut self, ctx: &AutomationContext<'_>) {
         let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
         let mut moved = false;
-        for TaskEntry { task, .. } in &mut self.document.tasks {
-            if task.is_on_the_wall() && task.next_due.is_some_and(|due| due > now) {
-                let next_due = task.next_from(now, ctx.zone, paused);
-                moved |= next_due != task.next_due;
-                task.next_due = next_due;
+        let cloud_runs = &self.document.cloud_runs;
+        for entry in &mut self.document.tasks {
+            if entry.task.is_on_the_wall() && entry.task.next_due.is_some_and(|due| due > now) {
+                let next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
+                moved |= next_due != entry.task.next_due;
+                entry.task.next_due = next_due;
             }
         }
         if moved {
@@ -1578,15 +1555,22 @@ impl AutomationService {
             self.set_paused(want, ctx).ok();
         }
         let now = ctx.clock.now_utc();
-        let mut moved = self.release_other_clock_runs(now);
-        for TaskEntry { task, .. } in &mut self.document.tasks {
-            if task.next_due.is_some_and(|due| due > now) {
-                let decision = evaluate(&task.schedule_state(), now, ctx.zone);
-                if decision.next_due != task.next_due {
-                    if matches!(task.schedule, ScheduleSpec::Interval { .. }) && task.anchor > now {
-                        task.anchor = now;
+        let mut moved = self.release_other_clock_runs(now) | self.note_pending_attempt_clock(now);
+        let paused = self.document.paused;
+        let cloud_runs = &self.document.cloud_runs;
+        for entry in &mut self.document.tasks {
+            if let Some(due) = entry.task.next_due.filter(|due| *due > now) {
+                if matches!(entry.task.schedule, ScheduleSpec::Interval { .. }) && entry.task.anchor > now {
+                    let decision = evaluate(&entry.task.schedule_state(), now, ctx.zone);
+                    if decision.next_due != entry.task.next_due {
+                        entry.task.anchor = now;
+                        moved = true;
                     }
-                    task.next_due = decision.next_due;
+                }
+                let next_due =
+                    Some(entry.next_from(now, ctx.zone, paused, cloud_runs).map_or(due, |cand| cand.min(due)));
+                if next_due != entry.task.next_due {
+                    entry.task.next_due = next_due;
                     moved = true;
                 }
             }
@@ -1604,6 +1588,7 @@ impl AutomationService {
         let now = ctx.clock.now_utc();
         let before = self.document.clone();
         self.release_other_clock_runs(now);
+        self.note_pending_attempt_clock(now);
         let mut report = TickReport::default();
         self.start_waiting(&mut report, ctx)?;
         let tasks = self.document.tasks.iter().map(|entry| &entry.task);
@@ -1653,7 +1638,7 @@ impl AutomationService {
             else {
                 continue;
             };
-            if has_one || self.blocking_run_for_slot(&task.id, slot, at).is_some() {
+            if has_one || self.blocking_run_for_slot(&task.id, slot, at, ctx.zone).is_some() {
                 continue;
             }
             let run_id = self.next_run_id_for_slot(&task.id, slot, at)?;
@@ -1714,13 +1699,16 @@ impl AutomationService {
         let facts = ctx.unattended.start_facts();
         let current = facts.account.clone();
         let existing = if by_hand {
-            self.in_line(&slot.automation, current.as_ref()).filter(|run| !self.is_held_by_open_wish(run))
+            self.in_line(&slot.automation, current.as_ref())
+                .filter(|run| !self.is_held_by_open_wish(run))
+                .map(|run| (run.run_id.clone(), run.phase.clone()))
         } else {
-            self.blocking_run_for_slot(&slot.automation, slot.slot, now)
-                .or_else(|| self.in_line(&slot.automation, current.as_ref()))
+            self.blocking_run_for_slot(&slot.automation, slot.slot, now, ctx.zone).or_else(|| {
+                self.in_line(&slot.automation, current.as_ref()).map(|r| (r.run_id.clone(), r.phase.clone()))
+            })
         };
-        if let Some(existing) = existing {
-            return Ok(BeginOutcome::Duplicate { run_id: existing.run_id.clone(), phase: existing.phase.clone() });
+        if let Some((run_id, phase)) = existing {
+            return Ok(BeginOutcome::Duplicate { run_id, phase });
         }
         let run_id = self.next_run_id_for_slot(&slot.automation, slot.slot, now)?;
         let entry = self.entry(&slot.automation).ok_or(DomainError::UnknownAutomation)?;
@@ -2248,7 +2236,7 @@ impl AutomationService {
         if let DueAction::Fire(slot) = &decision.action {
             let facts = ctx.unattended.start_facts();
             let would_claim = self.entry(id).is_some_and(|entry| !entry.asks_for_no_sandbox())
-                && self.blocking_run_for_slot(id, slot.slot, now).is_none()
+                && self.blocking_run_for_slot(id, slot.slot, now, ctx.zone).is_none()
                 && self.in_line(id, facts.account.as_ref()).is_none()
                 && self.next_waiting_to_start(facts.account.as_ref()).is_none();
             if would_claim
@@ -2260,6 +2248,8 @@ impl AutomationService {
                 return Ok(());
             }
         }
+        let next_unserved =
+            self.entry(id).and_then(|e| e.next_from(now, ctx.zone, self.document.paused, &self.document.cloud_runs));
         if let Some(task) = self.task_mut(id) {
             if matches!(task.schedule, ScheduleSpec::Interval { .. })
                 && task.anchor > now
@@ -2267,19 +2257,27 @@ impl AutomationService {
             {
                 task.anchor = now;
             }
-            task.next_due = decision.next_due;
+            task.next_due = next_unserved.or(decision.next_due).filter(|_| next_unserved.is_some());
         }
         match decision.action {
             DueAction::Wait => {}
-            DueAction::Fire(slot) => match self.begin(&slot, ctx) {
-                Ok(outcome) => report.started.push(outcome),
-                Err(error) => {
-                    if let Some(task) = self.task_mut(id) {
-                        task.next_due = previous_due;
+            DueAction::Fire(slot) => {
+                let served_in_cloud = self
+                    .entry(id)
+                    .and_then(|e| e.cloud_served_phase(slot.slot, ctx.zone, &self.document.cloud_runs))
+                    .is_some();
+                if !served_in_cloud {
+                    match self.begin(&slot, ctx) {
+                        Ok(outcome) => report.started.push(outcome),
+                        Err(error) => {
+                            if let Some(task) = self.task_mut(id) {
+                                task.next_due = previous_due;
+                            }
+                            return Err(error);
+                        }
                     }
-                    return Err(error);
                 }
-            },
+            }
             DueAction::SkipMissed { missed } => {
                 report.skipped_missed = report.skipped_missed.saturating_add(missed);
                 // It is too late now for one that could not start, which is the end of it.

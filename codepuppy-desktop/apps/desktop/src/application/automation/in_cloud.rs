@@ -14,8 +14,7 @@ use codepuppy_cloud::schedules::{
     KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
-use codepuppy_contracts::entities::{AutomationId, CloudJobId};
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::entities::{AutomationId, CloudJobId, RequestId};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_platform::network::cloud::runs::RunFolder;
@@ -96,15 +95,19 @@ fn look(desk: &CloudDesk, on_record: &CloudLedgerRecord) -> Said<CloudLookUpdate
         desk.run(|jobs, plan, ctx| Ok(jobs.reconcile_orphan(&orphan, kept, &fired, plan, ctx)))
             .unwrap_or(OrphanProgress::Remaining { schedule: orphan.schedule, jobs: orphan.jobs })
     };
-    let orphans = on_record
-        .active_orphans(|auto, tasks| kept.iter().any(|k| tasks.contains_key(&k.id) && k.is_of(auto)))
-        .into_iter()
-        .map(|o| {
-            let orphan =
-                OrphanSchedule { automation: o.automation.clone(), schedule: o.schedule.clone(), jobs: o.jobs.clone() };
-            (o.automation.clone(), orphan_remaining(reconcile(orphan, &kept)))
-        })
-        .collect();
+    let (adopted_attempts, orphan_entries) =
+        on_record.partition_orphans(|auto, tasks| kept.iter().any(|k| tasks.contains_key(&k.id) && k.is_of(auto)));
+    let mut orphans: Vec<(RequestId, OrphanRemaining)> =
+        adopted_attempts.into_iter().map(|attempt| (attempt, None)).collect();
+    for o in orphan_entries {
+        let orphan =
+            OrphanSchedule { automation: o.automation.clone(), schedule: o.schedule.clone(), jobs: o.jobs.clone() };
+        let progress = reconcile(orphan, &kept);
+        if progress == OrphanProgress::Gone {
+            kept.retain(|k| o.schedule.as_ref() != Some(&k.id) && !k.is_of(&o.automation));
+        }
+        orphans.push((o.attempt.clone(), orphan_remaining(progress)));
+    }
 
     let mut has_deferred_wishes = false;
     let mut removed_wishes = Vec::new();
@@ -211,14 +214,14 @@ fn save_unasked(
 fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAnswer, Option<CloudError>)> {
     let OpenCloudWish { owner, elsewhere, action } = wish;
     match action {
-        OpenCloudWishAction::CreateSchedule { id, spec, on, purpose } => {
+        OpenCloudWishAction::CreateSchedule { attempt, id, spec, on, purpose } => {
             let form = schedule_form(&spec);
             let (reply, err) = match desk.run(|jobs, plan, ctx| Ok(jobs.create_schedule(&id, &form, on, plan, ctx))) {
                 Ok(ScheduleCreation::Made(kept)) => (CloudCreateReply::Made(Box::new(place_of(&kept, &owner))), None),
                 Ok(ScheduleCreation::CertainlyNotMade(err)) => (CloudCreateReply::CertainlyNotMade, Some(err)),
                 Ok(ScheduleCreation::Unclear(err)) | Err(err) => (CloudCreateReply::Unclear, Some(err)),
             };
-            Ok((CloudWishAnswer::Created { account: owner.account, id, purpose, reply }, err))
+            Ok((CloudWishAnswer::Created { attempt, account: owner.account, id, purpose, reply }, err))
         }
         OpenCloudWishAction::ChangeSchedule { id, schedule, spec, edit } => {
             let form = schedule_form(&spec);
@@ -270,26 +273,10 @@ fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAn
     }
 }
 
-fn reconcile_orphan_now(effects: &mut Effects, desk: Arc<CloudDesk>, orphan: CreatedOrphan) {
+fn schedule_immediate_look(own: &Own<'_, AutomationScope>, effects: &mut Effects) {
     let _ = CloudDesk::take_back;
-    if !desk.is_current() {
-        return;
-    }
-    let CreatedOrphan { account, automation, schedule } = orphan;
-    let (saved, since) = (schedule.clone(), UtcTimestamp::from_epoch_millis(0));
-    let target = OrphanSchedule { automation, schedule: Some(schedule), jobs: Vec::new() };
-    let job = Job::on(LaneName::Cloud, move || -> Settle<AutomationScope> {
-        let progress =
-            desk.is_current().then(|| desk.run(|j, p, c| Ok(j.reconcile_orphan_live(&target, since, p, c))).ok());
-        Box::new(move |own, _, effects| {
-            effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
-            let rem = progress.flatten().map_or_else(|| Some((Some(saved), Vec::new())), orphan_remaining);
-            let auto_id = target.automation;
-            save_unasked(own, effects, move |s, c| s.apply_orphan_outcome(&account, &auto_id, rem, c));
-            None
-        })
-    });
-    effects.go_on(job.within(&[]));
+    own.view.look_at_schedules_now();
+    effects.look_again(AutomationEffect::FollowCloudSchedules);
 }
 
 fn release_superseded_wish(
@@ -299,10 +286,8 @@ fn release_superseded_wish(
     orphan: Option<CreatedOrphan>,
 ) {
     own.in_flight_wishes.release(tag);
-    if let Some(CreatedOrphan { account, automation, schedule }) = orphan {
-        save_unasked(own, effects, move |s, c| {
-            s.update_pending_cloud_schedule(&account, &automation, Some(schedule), Vec::new(), c)
-        });
+    if let Some(CreatedOrphan { attempt, schedule, .. }) = orphan {
+        save_unasked(own, effects, move |s, c| s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c));
     }
     if let Some(want) = tag.pause_want {
         save_unasked(own, effects, move |s, c| s.finish_pause_wish(want, false, c));
@@ -381,8 +366,8 @@ fn dispatch_open_wish(
                     }
                     finish_attempt(own, &done_tag);
                     let current_at_end = unwritten_desk.is_current();
-                    if let Some(orphan) = orphan {
-                        reconcile_orphan_now(effects, unwritten_desk, orphan);
+                    if orphan.is_some() && current_at_end {
+                        schedule_immediate_look(own, effects);
                     }
                     if let Some(id) = &done.deleted {
                         own.left_by_all(id);
@@ -404,8 +389,11 @@ fn dispatch_open_wish(
                         says_lost(own, Err(CloudError::StaleEpoch.into()));
                     } else {
                         own.in_flight_wishes.release(&lost_f_tag);
-                        if let Some(orphan) = lost_orphan {
-                            reconcile_orphan_now(effects, lost_desk, orphan);
+                        if let Some(CreatedOrphan { attempt, schedule, .. }) = lost_orphan {
+                            save_unasked(own, effects, move |s, c| {
+                                s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c)
+                            });
+                            schedule_immediate_look(own, effects);
                         }
                     }
                     own.end_press(Some(window), Some(&lost_f_press));

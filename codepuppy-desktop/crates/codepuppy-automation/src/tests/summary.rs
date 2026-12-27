@@ -355,8 +355,13 @@ fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_
     let doc = AutomationsDocument {
         tasks: vec![moving.clone(), home.clone(), removing.clone(), plain.clone()],
         pending_cloud_schedules: vec![PendingCloudSchedule {
+            attempt: codepuppy_contracts::entities::RequestId::new("req_move_1").unwrap(),
             account: acct.clone(),
             automation: automation("moving"),
+            since: at(START),
+            first_slot: None,
+            seen_until: at(START),
+            project: None,
             schedule: None,
             jobs: Vec::new(),
             moving_to_cloud: true,

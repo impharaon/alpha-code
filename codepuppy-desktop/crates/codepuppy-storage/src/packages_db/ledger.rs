@@ -196,6 +196,12 @@ impl PackagesLedgerStore {
         }
     }
 
+    /// How far `document` of the catalog had gone by the ledger, or `None` where it knows of none yet.
+    pub fn mark_of(&self, document: &str) -> Result<Option<u64>, PackagesDbError> {
+        let mark = self.existing()?.map(|db| db.channel_state(document)).transpose()?;
+        Ok(mark.flatten().map(|mark| mark.sequence))
+    }
+
     /// Whether `id` was preinstalled and later uninstalled by the user.
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, LedgerStoreError> {
         let Some(db) = self.existing().map_err(LedgerStoreError::Unavailable)? else { return Ok(false) };
@@ -277,12 +283,11 @@ impl PackagesLedgerStore {
         Some(RecoveredLedger { read, quarantined, left_attempts })
     }
 
-    /// Whether a change is committed that no engine can know of yet: the list they read could not be written.
+    /// Whether something is committed that no engine can know of yet, as the list they read could not be written: for
+    /// a change of this run, or for what it found when it began.
     pub fn owes(&self) -> Result<bool, PackagesDbError> {
-        match &self.ledger {
-            Ledger::Open(db) => Ok(!db.owed()?.is_empty()),
-            Ledger::NotCreated | Ledger::Unavailable(_) => Ok(false),
-        }
+        let Some(db) = self.existing()? else { return Ok(false) };
+        Ok(self.published.is_none() || !db.owed()?.is_empty())
     }
 
     /// Whether the engines read `package` as it is.

@@ -2182,12 +2182,7 @@ impl ExtensionsHost {
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
         let kept = self.roots.as_ref().and_then(|roots| read(&roots.catalog));
-        let ledger = self.store.existing().ok().flatten();
-        // One whose mark cannot be read may have gone any far.
-        let seen = |document: &str| match ledger.as_ref()?.channel_state(document) {
-            Ok(mark) => mark.map(|mark| mark.sequence),
-            Err(_) => Some(u64::MAX),
-        };
+        let seen = |document: &str| self.store.mark_of(document);
         for kept in source.shipped.and_then(kept_catalog::read).into_iter().chain(kept) {
             self.shelf.take_up(&kept, seen, self.last_seen, source.verifier.as_ref());
         }
@@ -2213,7 +2208,8 @@ impl ExtensionsHost {
     }
 
     /// What a refresh asks the published catalog for.
-    pub fn catalog_fetch(&self) -> Result<CatalogFetch, CustomizationError> {
+    pub fn catalog_fetch(&mut self) -> Result<CatalogFetch, CustomizationError> {
+        self.take_up_kept_catalog();
         match (&self.services.catalog, self.shelf.trust()) {
             (Some(source), Some(trust)) => {
                 Ok(CatalogFetch { http: Arc::clone(&self.services.http), source: source.clone(), trust: trust.clone() })

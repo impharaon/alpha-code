@@ -2090,8 +2090,11 @@ fn what_one_change_could_not_publish_the_next_one_does_whatever_it_changes() {
         crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone()),
         Some(layout.path(LayoutKey::Packages).to_path_buf()),
     );
-    store.recover(AT, true, 1).unwrap();
-    assert_eq!(store.owes(), Ok(false));
+    // The list cannot be written as the run begins. No change waits for that, and yet the engines read nothing of it.
+    fs::create_dir_all(list.join("held")).unwrap();
+    let found = store.recover(AT, true, 1).unwrap().read.snapshot;
+    assert_eq!(store.publish(&found, AT).err(), Some(PublishError::SnapshotUnpublished));
+    assert_eq!((store.owes(), owed_by(&store)), (Ok(true), 0));
     let commit = |store: &PackagesLedgerStore, id: &str, manifest: u8| {
         let db = store.existing().unwrap().unwrap();
         let prepared = db.begin(TxOp::Install, AT).unwrap();
@@ -2106,8 +2109,7 @@ fn what_one_change_could_not_publish_the_next_one_does_whatever_it_changes() {
         read.snapshot.packages.iter().find(|package| package.package_id == id).unwrap().clone()
     };
 
-    // The list cannot be written: the change is kept, and nobody hears that the engines have it.
-    fs::create_dir_all(list.join("held")).unwrap();
+    // A change is kept, and nobody hears that the engines have it.
     let (first, staging) = commit(&store, "pkg.first", 10);
     let read = store.read_committed(1).unwrap().unwrap();
     assert_eq!(store.publish(&read.snapshot, AT).err(), Some(PublishError::SnapshotUnpublished));
@@ -2131,7 +2133,7 @@ fn what_one_change_could_not_publish_the_next_one_does_whatever_it_changes() {
     // A package that changed since is not published as it is.
     let db = store.existing().unwrap().unwrap();
     db.save_package_config(&key("pkg.first", &LedgerScope::Global), &config(&[("tone", "1")], &[]), AT).unwrap();
-    assert!(!store.has_published(&package(&store, "pkg.first")));
+    assert_eq!((store.owes(), store.has_published(&package(&store, "pkg.first"))), (Ok(true), false));
     assert!(store.has_published(&package(&store, "pkg.second")));
 }
 

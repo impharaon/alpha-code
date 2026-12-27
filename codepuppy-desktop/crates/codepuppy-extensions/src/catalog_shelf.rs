@@ -64,11 +64,12 @@ impl CatalogShelf {
     }
 
     /// Offers what was `kept` of an earlier refresh. `seen` says how far a document had gone by then: a publication
-    /// that is older or does not hold leaves everything as it is, as the refresh brings another.
-    pub fn take_up(
+    /// that is older or does not hold leaves everything as it is, as the refresh brings another, and so does one of
+    /// which that cannot be read, until it can.
+    pub fn take_up<E>(
         &mut self,
         kept: &KeptCatalog,
-        seen: impl Fn(&str) -> Option<u64>,
+        seen: impl Fn(&str) -> Result<Option<u64>, E>,
         now: UtcTimestamp,
         verifier: &dyn SignatureVerifierPort,
     ) {
@@ -80,9 +81,8 @@ impl CatalogShelf {
             ("snapshot", Some(set.snapshot.sequence)),
             ("channel:stable", Some(set.metadata.sequence)),
         ];
-        let mut documents = documents.into_iter();
-        let is_behind = documents.any(|(document, own)| seen(document).is_some_and(|seen| Some(seen) > own));
-        if !is_behind && self.fill(set).is_ok() {
+        let is_latest = documents.into_iter().all(|(document, own)| seen(document).is_ok_and(|seen| seen <= own));
+        if is_latest && self.fill(set).is_ok() {
             self.trust = Some(trust);
         }
     }

@@ -663,16 +663,19 @@ fn a_kept_catalog_is_offered_unless_a_later_one_was_seen() {
     let mut w = world();
     w.first.payload = listing(&w.first.version, 1);
     let kept = KeptCatalog { publication: w.first.candidate(true), anchor: None };
-    let is_offered = |later: Option<&str>, kept: &KeptCatalog| {
+    let (known, unread) = (|seen| Ok::<Option<u64>, ()>(seen), Err(()));
+    let is_offered = |of_one: Option<(&str, Result<Option<u64>, ()>)>, kept: &KeptCatalog| {
         let mut shelf = CatalogShelf::new(vec![w.a.root()]);
-        let seen = |document: &str| Some(if later == Some(document) { 2 } else { 1 });
+        let seen = |document: &str| of_one.filter(|(one, _)| *one == document).map_or(known(Some(1)), |(_, seen)| seen);
         shelf.take_up(kept, seen, w.clock.now_utc(), &FakeEd25519);
         assert_eq!(shelf.trust().unwrap().committed_trust().is_some(), shelf.has_catalog(), "all of it or nothing");
         shelf.has_catalog()
     };
     assert!(is_offered(None, &kept));
     for document in ["trust", "advisories", "snapshot", "channel:stable"] {
-        assert!(!is_offered(Some(document), &kept), "{document}");
+        // Nobody saw one yet, a later one was seen, or it cannot be read which.
+        let of_one = [known(None), known(Some(2)), unread].map(|seen| is_offered(Some((document, seen)), &kept));
+        assert_eq!(of_one, [true, false, false], "{document}");
     }
     let of_another = KeptCatalog {
         anchor: None,

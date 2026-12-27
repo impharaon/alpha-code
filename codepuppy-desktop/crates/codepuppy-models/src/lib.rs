@@ -47,7 +47,7 @@ pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, select
 pub use refresh::{
     CustomListState, CustomSaveOutcome, EndpointsReadTicket, Event, FetchFailure, ListFailure, ListRefresh, Outcome,
     PendingServiceSave, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, ServiceKeySettlement,
-    StoredCatalogTicket,
+    StoredCatalogTicket, StoredModelsTicket,
 };
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,

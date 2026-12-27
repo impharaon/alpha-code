@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::AccountEpoch;
-use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::models::{ModelKey, ProviderId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1};
-use crate::{CatalogError, EngineModelsSnapshot};
+use crate::{CatalogError, EngineModelsSnapshot, StoredModels};
 
 /// How long a list is good for.
 const EVERY: Duration = Duration::from_secs(30 * 60);
@@ -80,6 +80,16 @@ pub struct RegistrationTicket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EndpointsReadTicket {
     pub revision: u64,
+}
+
+/// Correlation token for restoring stored models (`LiveModels`, `ByokCatalog`, custom endpoints, BYOK keys)
+/// via the engine/account link at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredModelsTicket {
+    pub epoch: AccountEpoch,
+    pub platform_revision: u64,
+    pub provider_seq: u64,
+    pub custom_revision: u64,
 }
 
 /// Why a list fetch failed, and whether another try in a moment may succeed.
@@ -172,8 +182,12 @@ pub enum Event {
         current_seen: u64,
         found: Result<EngineModelsSnapshot, CatalogError>,
     },
-    EngineRegistered(Result<EngineModelsSnapshot, CatalogError>),
+    EngineRegistered {
+        epoch: AccountEpoch,
+        found: Result<EngineModelsSnapshot, CatalogError>,
+    },
     CustomEndpointsRestored {
+        ticket: EndpointsReadTicket,
         switches_off: Option<BTreeSet<ProviderId>>,
         document: Result<Option<CustomProvidersV1>, CustomListState>,
     },
@@ -181,6 +195,11 @@ pub enum Event {
     CustomEndpointsRead {
         ticket: EndpointsReadTicket,
         document: Result<Option<CustomProvidersV1>, CustomListState>,
+    },
+    StoredModelsRead {
+        ticket: StoredModelsTicket,
+        stored: Option<Box<StoredModels>>,
+        last_used: Option<ModelKey>,
     },
     CustomSaveSettled {
         outcome: CustomSaveOutcome,
@@ -375,13 +394,14 @@ mod tests {
         let begun = service.handle(Event::BeginPlatformList { epoch: e1, now: at(1) }).unwrap();
         let p_ticket_e1 = begun.fetch_platform.unwrap();
         let stored_e1 = service.stored_catalog_ticket();
+        let stored_models_e1 = service.stored_models_ticket();
         let reg_e1 = service.begin_registration_lookup(e1, true, true, 0).unwrap();
 
         // Advance to epoch 2 and apply epoch 2's catalog ["qwen4-max"].
         service.apply(Command::AccountChanged(e2)).unwrap();
         service.handle(Event::PlatformCatalogApplied { bytes: catalog_bytes(&["qwen4-max"]) }).unwrap();
 
-        // Late epoch 1 fetch, late epoch 1 stored catalog, and late epoch 1 registration read all change nothing.
+        // Late epoch 1 fetch, late epoch 1 stored catalog, late StoredModelsRead, and late registration read all change nothing.
         let late_fetch = service
             .handle(Event::PlatformCatalogFetched {
                 ticket: p_ticket_e1,
@@ -400,6 +420,15 @@ mod tests {
             })
             .unwrap();
         assert!(!late_stored.changed);
+
+        let late_stored_models = service
+            .handle(Event::StoredModelsRead {
+                ticket: stored_models_e1,
+                stored: Some(Box::new(StoredModels::of_catalogs(Some(&catalog_bytes(&["glm-5.3"])), None))),
+                last_used: None,
+            })
+            .unwrap();
+        assert!(!late_stored_models.changed);
 
         let late_reg = service
             .handle(Event::RegistrationRead {
@@ -432,11 +461,13 @@ mod tests {
                 }),
             })
             .unwrap();
-        let restored =
-            service.handle(Event::CustomEndpointsRestored { switches_off: None, document: Ok(None) }).unwrap();
+        let restore_ticket = service.endpoints_restore_ticket();
+        let restored = service
+            .handle(Event::CustomEndpointsRestored { ticket: restore_ticket, switches_off: None, document: Ok(None) })
+            .unwrap();
         assert!(restored.became_known && service.is_known());
 
-        // A background custom-endpoints read ticket minted before a save is ignored once a save queues.
+        // A background custom-endpoints read ticket minted before a save is ignored once a save begins.
         let read_ticket = service.begin_endpoints_read().unwrap();
         let entry = crate::custom_providers::CustomProviderEntryV1 {
             provider_id: ProviderId::new("lab").unwrap(),
@@ -451,8 +482,13 @@ mod tests {
             has_credential: true,
         };
         let saved_list = CustomProvidersV1::new(vec![entry]).unwrap();
-        service.handle(Event::CustomSaveQueued { seq: 1, next: saved_list.clone() }).unwrap();
-        service.handle(Event::CustomSaveSettled { seq: 1, outcome: CustomSaveOutcome::Saved(saved_list) }).unwrap();
+        let pending = service.begin_service_save(
+            ProviderId::new("lab").unwrap(),
+            String::from("https://lab.example.com/v1"),
+            false,
+            false,
+        );
+        let _ = service.settle_service_save(pending.op, CustomSaveOutcome::Saved(saved_list));
         let stale_read =
             service.handle(Event::CustomEndpointsRead { ticket: read_ticket, document: Ok(None) }).unwrap();
         assert!(!stale_read.changed);

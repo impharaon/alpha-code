@@ -14,7 +14,7 @@ use codepuppy_models::custom_providers::{CustomProviderEntryV1, CustomProviderEr
 use codepuppy_models::{
     ChatChoice, CustomSaveOutcome, EndpointField, EndpointPart, EndpointRevisions, EndpointsReadTicket,
     Event as ModelsEvent, Outcome as ModelsOutcome, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket,
-    SavedDefault, ServiceKeySettlement, SessionBinding, StoredCatalogTicket,
+    SavedDefault, ServiceKeySettlement, SessionBinding, StoredCatalogTicket, StoredModels, StoredModelsTicket,
 };
 use codepuppy_platform::CatalogFetchError;
 use codepuppy_session::ModelPick;
@@ -271,8 +271,9 @@ pub(super) enum ModelsEffect {
     KeysChanged { changed: bool, register: bool },
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
     SwitchStored(Option<BTreeSet<ProviderId>>),
-    Restored { switches_off: Option<BTreeSet<ProviderId>>, custom: StoredCustomProviders },
+    Restored((EndpointsReadTicket, Option<StoredCatalogTicket>), Option<BTreeSet<ProviderId>>, StoredCustomProviders),
     EndpointsRead { ticket: EndpointsReadTicket, custom: StoredCustomProviders },
+    StoredModelsRead { ticket: StoredModelsTicket, stored: Option<Box<StoredModels>>, last_used: Option<ModelKey> },
     RestoreLost,
     RegistrationRead { ticket: RegistrationTicket, found: Registered },
 }
@@ -495,8 +496,8 @@ impl ModelsScope {
         })
     }
 
-    pub(super) fn stored_catalog_job(&self, root: &Path) -> Job<ModelsScope> {
-        let (path, ticket) = (catalog_path(root, LayoutKey::LiveModels), self.stored_catalog_ticket());
+    pub(super) fn stored_catalog_job(&self, root: &Path, ticket: StoredCatalogTicket) -> Job<ModelsScope> {
+        let path = catalog_path(root, LayoutKey::LiveModels);
         models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let (bytes, written_at) = read_stored_catalog(&path);
             Box::new(move |_, _, effects| {
@@ -603,8 +604,9 @@ impl HostCore {
         }
         if outcome.reread_custom {
             self.kernel.diagnostics.frame().note_blocking();
+            let ticket = self.models.endpoints_restore_ticket();
             let document = list_in(&self.models.endpoint_store.read_document(), &self.keyed_services());
-            self.apply_models_event(ModelsEvent::CustomEndpointsRestored { switches_off: None, document });
+            self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off: None, document });
         }
         if let Some(bytes) = outcome.keep_byok_bytes {
             self.keep_catalog_file(LayoutKey::ByokCatalog, bytes, true).ok();
@@ -690,17 +692,22 @@ impl HostCore {
             }
             ModelsEffect::KeyEdited { edit, stored } => return self.provider_key_edited(&edit, stored),
             ModelsEffect::SwitchStored(off) => self.apply_models_event(ModelsEvent::SwitchStored(off)),
-            ModelsEffect::Restored { switches_off, custom } => {
+            ModelsEffect::Restored((ticket, catalog), switches_off, custom) => {
                 let document = list_in(&custom, &self.keyed_services());
-                self.apply_models_event(ModelsEvent::CustomEndpointsRestored { switches_off, document });
+                self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off, document });
                 if self.start.account_known() {
                     self.forget_loose_keys();
                 }
-                self.queue(self.models.stored_catalog_job(self.data_clear.root())).ok();
+                if let Some(cat) = catalog {
+                    self.queue(self.models.stored_catalog_job(self.data_clear.root(), cat)).ok();
+                }
             }
             ModelsEffect::EndpointsRead { ticket, custom } => {
                 let document = list_in(&custom, &self.keyed_services());
                 self.apply_models_event(ModelsEvent::CustomEndpointsRead { ticket, document });
+            }
+            ModelsEffect::StoredModelsRead { ticket, stored, last_used } => {
+                self.apply_models_event(ModelsEvent::StoredModelsRead { ticket, stored, last_used });
             }
             ModelsEffect::RegistrationRead { ticket, found } => {
                 let current_seen = self.server.registrations();
@@ -727,20 +734,26 @@ impl HostCore {
         );
         (self.models.custom_error, self.models.registers) = (None, None);
         self.models.keys = ByokKeyStatus::default();
+        let (ticket, cat) = (self.models.endpoints_restore_ticket(), self.models.stored_catalog_ticket());
         let document = list_in(&custom, &self.keyed_services());
-        self.apply_models_event(ModelsEvent::CustomEndpointsRestored { switches_off: Some(BTreeSet::new()), document });
-        self.queue(self.models.stored_catalog_job(self.data_clear.root())).ok();
-        self.apply_models_event(ModelsEvent::EngineRegistered(engine));
+        self.apply_models_event(ModelsEvent::CustomEndpointsRestored {
+            ticket,
+            switches_off: Some(BTreeSet::new()),
+            document,
+        });
+        self.queue(self.models.stored_catalog_job(self.data_clear.root(), cat)).ok();
+        self.apply_models_event(ModelsEvent::EngineRegistered { epoch, found: engine });
         self.apply_models_event(ModelsEvent::KeepProviderList { now });
         self.models_known();
     }
 
     pub(super) fn read_stored_endpoints(&mut self) -> Result<(), TaskSubmitError> {
+        let (ticket, cat) = (self.models.endpoints_restore_ticket(), self.models.stored_catalog_ticket());
         let (custom, left) = (self.models.endpoint_store.clone(), self.models.app_state.clone());
         let read = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let (custom, switches_off) = (custom.read_document(), switched_off(&left));
             Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::Restored { switches_off, custom });
+                effects.look_again(ModelsEffect::Restored((ticket, Some(cat)), switches_off, custom));
                 None
             })
         });
@@ -782,7 +795,8 @@ impl HostCore {
         if self.server.engine().is_some_and(|engine| engine.registration().is_none()) {
             return;
         }
-        self.apply_models_event(ModelsEvent::EngineRegistered(self.models.registration.snapshot()));
+        let epoch = self.account.epoch();
+        self.apply_models_event(ModelsEvent::EngineRegistered { epoch, found: self.models.registration.snapshot() });
         let registration = Arc::clone(&self.models.registration);
         let keep = models_job(LaneName::Host, move || {
             registration.keep().ok();
@@ -1053,13 +1067,13 @@ impl HostCore {
     }
 
     pub(super) fn repair_endpoints(&mut self, window: WindowId) -> Result<(), HostError> {
-        let store = self.models.endpoint_store.clone();
+        let (ticket, store) = (self.models.endpoints_restore_ticket(), self.models.endpoint_store.clone());
         let repair = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let is_damaged = list_in(&store.read_document(), &BTreeSet::new()) == Err(CustomListState::Damaged);
             let aside = if is_damaged { store.set_aside() } else { Ok(()) };
             let custom = store.read_document();
             Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::Restored { switches_off: None, custom });
+                effects.look_again(ModelsEffect::Restored((ticket, None), None, custom));
                 aside.err().map(|e| HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(e))))
             })
         });
@@ -1376,31 +1390,29 @@ impl HostCore {
     pub(super) fn load_custom_providers(&mut self) {
         let switches_off = switched_off(&self.models.app_state);
         self.kernel.diagnostics.frame().note_blocking();
+        let ep_ticket = self.models.endpoints_restore_ticket();
         let document = list_in(&self.models.endpoint_store.read_document(), &self.keyed_services());
-        self.apply_models_event(ModelsEvent::CustomEndpointsRestored { switches_off, document });
+        self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket: ep_ticket, switches_off, document });
         let ticket = self.models.stored_catalog_ticket();
         let (bytes, written_at) = read_stored_catalog(&catalog_path(self.data_clear.root(), LayoutKey::LiveModels));
         self.apply_models_event(ModelsEvent::StoredPlatformCatalogRead { ticket, bytes, written_at });
         self.sync_provider_keys();
         self.sync_custom_credentials();
-        if let Some(engine) = self.server.engine() {
-            self.models.apply(ModelsCommand::StoredModelsArrived(engine.stored_models())).ok();
+        if let Some(engine) = self.server.engine().cloned() {
+            let ticket = self.models.stored_models_ticket();
+            let stored = Some(Box::new(engine.stored_models()));
+            self.apply_models_event(ModelsEvent::StoredModelsRead { ticket, stored, last_used: None });
         }
     }
 
     pub(super) fn restore_stored_models(&mut self) {
-        let (engine, left) = (self.server.engine().cloned(), self.models.app_state.clone());
+        let (ticket, engine, left) =
+            (self.models.stored_models_ticket(), self.server.engine().cloned(), self.models.app_state.clone());
         let read = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
-            let stored = engine.map(|engine| engine.stored_models());
+            let stored = engine.map(|engine| Box::new(engine.stored_models()));
             let last_used = left.read().ok().and_then(|document| document.state().window.selected_model);
-            Box::new(move |own, _, effects| {
-                if let Some(stored) = stored {
-                    own.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
-                }
-                if let Some(model) = last_used {
-                    own.apply(ModelsCommand::LastUsed(model)).ok();
-                }
-                own.redraw_viewers();
+            Box::new(move |_, _, effects| {
+                effects.look_again(ModelsEffect::StoredModelsRead { ticket, stored, last_used });
                 effects.look_again(ModelsEffect::WantProviders);
                 None
             })
@@ -3086,7 +3098,8 @@ mod tests {
         let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
         {
             let mut core = host.core.borrow_mut();
-            let job = core.models.stored_catalog_job(core.data_clear.root());
+            let cat = core.models.stored_catalog_ticket();
+                                    let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
             core.queue(job).unwrap();
         }
         host.apply_platform_catalog_bytes(&catalog_bytes(&["qwen4-max"])).unwrap();
@@ -3296,7 +3309,8 @@ mod tests {
         let epoch2 = AccountEpoch::new(2);
         {
             let mut core = host.core.borrow_mut();
-            let job = core.models.stored_catalog_job(core.data_clear.root());
+            let cat = core.models.stored_catalog_ticket();
+                                    let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
             core.queue(job).unwrap();
         }
         host.core.borrow_mut().account.set_epoch(epoch2);
@@ -3828,7 +3842,8 @@ mod tests {
                                     .then(|| host.core.borrow_mut().hold_lane(LaneName::Host));
                                 {
                                     let mut core = host.core.borrow_mut();
-                                    let job = core.models.stored_catalog_job(core.data_clear.root());
+                                    let cat = core.models.stored_catalog_ticket();
+                                    let job = core.models.stored_catalog_job(core.data_clear.root(), cat);
                                     core.queue(job).unwrap();
                                 }
                                 let applied = host.account_service().unwrap().sign_out();
@@ -4427,5 +4442,55 @@ mod tests {
         let disk_name = root.stored()[0]["name"].as_str().unwrap().to_owned();
         let draft_name = p1.form().map(|f| f.name);
         assert_eq!((disk_name, draft_name), (format!("{orig_name}2"), Some(orig_name)));
+    }
+
+    #[test]
+    fn a6_repair_e_late_startup_stored_models_via_account_link_respects_epoch_and_order() {
+        let root = Root::new();
+        let sealer = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host =
+            start_probe_host(&root, &engine, sealer, None, account(true, true, true), StartOrder::AfterFirstFrame);
+        let shell = host.open_window(Surface::Models);
+        let mut rt = shell.headless((960.0, 800.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+
+        let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.schedule_l2_restore();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        // Poll absorbs AccountDone::Restored, which queues restore_stored_models (account_link.rs:145) behind hold_host.
+        host.poll_background();
+
+        // Sign out to a new account epoch before the delayed restore_stored_models runs.
+        let applied = host.account_service().unwrap().sign_out();
+        host.account_changed();
+        host.account_facts_arrived(AccountFacts {
+            epoch: applied.snapshot.epoch,
+            logged_in: false,
+            account_usable: false,
+            verified: true,
+        })
+        .unwrap();
+
+        drop(hold_host);
+        host.flush_background();
+        host.poll_background();
+
+        let platform_ids: Vec<String> = host
+            .core
+            .borrow()
+            .models
+            .service
+            .catalog_facts()
+            .catalog
+            .as_ref()
+            .map(|c| c.platform_models.iter().map(|m| m.id.as_str().to_owned()).collect())
+            .unwrap_or_default();
+        assert_eq!(platform_ids, Vec::<String>::new());
     }
 }

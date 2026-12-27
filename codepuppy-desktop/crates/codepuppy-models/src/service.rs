@@ -29,7 +29,7 @@ use crate::custom_providers::{CustomProviderEdit, CustomProviderError, CustomPro
 use crate::refresh::{
     CustomListState, CustomSaveOutcome, EndpointsReadTicket, Event, ListFailure, ListRefresh, Outcome,
     PendingServiceSave, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket, ServiceKeySettlement,
-    StoredCatalogTicket,
+    StoredCatalogTicket, StoredModelsTicket,
 };
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
@@ -397,6 +397,21 @@ impl ModelsService {
         StoredCatalogTicket { epoch: self.snapshot.account_epoch, revision: self.platform_catalog_rev }
     }
 
+    /// Ticket capturing epoch and catalog/endpoint revisions before reading stored models via `AccountLink`.
+    pub const fn stored_models_ticket(&self) -> StoredModelsTicket {
+        StoredModelsTicket {
+            epoch: self.snapshot.account_epoch,
+            platform_revision: self.platform_catalog_rev,
+            provider_seq: self.provider_seq,
+            custom_revision: self.custom_rev,
+        }
+    }
+
+    /// Ticket capturing the current custom endpoint revision before an initial/repair document restore.
+    pub const fn endpoints_restore_ticket(&self) -> EndpointsReadTicket {
+        EndpointsReadTicket { revision: self.custom_rev }
+    }
+
     /// Active platform fetch ticket for `epoch`, minting one if none is currently active for `epoch`.
     pub fn ensure_platform_ticket(&mut self, epoch: AccountEpoch) -> PlatformFetchTicket {
         self.turn_to_account(epoch);
@@ -667,21 +682,30 @@ impl ModelsService {
                 self.is_registration_read = true;
                 out.changed = true;
             }
-            Event::EngineRegistered(found) => {
+            Event::EngineRegistered { epoch, found } => {
+                if epoch != self.snapshot.account_epoch {
+                    return Ok(out);
+                }
                 self.take_registration(found);
                 out.changed = true;
             }
-            Event::CustomEndpointsRestored { switches_off, document } => {
-                if let Some(off) = switches_off {
+            Event::CustomEndpointsRestored { ticket, switches_off, document } => {
+                if self.switching == 0
+                    && let Some(off) = switches_off
+                {
                     self.confirmed_switched_off.clone_from(&off);
                     self.switched_off = off;
                 }
-                self.apply_custom_document(document, &mut out);
-                out.changed = true;
+                if ticket.revision == self.custom_rev && self.pending_saves.is_empty() && self.pending_edits == 0 {
+                    self.apply_custom_document(document, &mut out);
+                    out.changed = true;
+                }
             }
             Event::CustomRestoreLost => {
-                self.custom_list = CustomListState::Unreadable;
-                out.changed = true;
+                if matches!(self.custom_list, CustomListState::NotRead) {
+                    self.custom_list = CustomListState::Unreadable;
+                    out.changed = true;
+                }
             }
             Event::CustomEndpointsRead { ticket, document } => {
                 if ticket.revision != self.custom_rev || !self.pending_saves.is_empty() || self.pending_edits > 0 {
@@ -690,6 +714,42 @@ impl ModelsService {
                 let before = self.known_endpoints();
                 self.apply_custom_document(document, &mut out);
                 out.changed = self.known_endpoints() != before;
+            }
+            Event::StoredModelsRead { ticket, stored, last_used } => {
+                let before = self.snapshot.clone();
+                if let Some(stored) = stored {
+                    let stored = *stored;
+                    let known = self.catalog.catalog.as_ref();
+                    let platform_known = known.is_some_and(|c| !c.platform_models.is_empty());
+                    let byok_known = known.is_some_and(|c| !c.byok_providers.is_empty());
+                    if ticket.epoch == self.snapshot.account_epoch
+                        && ticket.platform_revision == self.platform_catalog_rev
+                        && let Some(platform) = stored.platform.filter(|_| !platform_known)
+                    {
+                        self.take_catalog(self.catalog.with_platform(&platform));
+                    }
+                    if ticket.provider_seq == self.provider_seq
+                        && let Some(byok) = stored.byok.filter(|_| !byok_known || self.catalog.byok_list.is_some())
+                    {
+                        self.take_byok_catalog(byok);
+                    }
+                    if ticket.custom_revision == self.custom_rev
+                        && matches!(self.custom_list, CustomListState::NotRead)
+                        && self.pending_saves.is_empty()
+                        && self.pending_edits == 0
+                        && self.custom.is_none()
+                    {
+                        self.custom = stored.custom;
+                    }
+                    if ticket.epoch == self.snapshot.account_epoch && self.configured_byok.is_none() {
+                        self.configured_byok = stored.configured_byok;
+                    }
+                }
+                if self.last_used.is_none() && last_used.is_some() {
+                    self.last_used = last_used;
+                }
+                self.recompute();
+                out.changed = self.snapshot != before;
             }
             Event::CustomSaveSettled { outcome } => {
                 self.pending_edits = self.pending_edits.saturating_sub(1);

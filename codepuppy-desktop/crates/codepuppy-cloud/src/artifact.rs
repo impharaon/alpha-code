@@ -174,7 +174,7 @@ impl ImageSaveFailure {
         use crate::delivery::DiskFailure;
         let disk = match kind {
             std::io::ErrorKind::PermissionDenied => DiskFailure::PermissionDenied,
-            std::io::ErrorKind::StorageFull => DiskFailure::NoSpace,
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => DiskFailure::NoSpace,
             _ => DiskFailure::Other,
         };
         Self { code: "disk", why: why.into(), local: Some(LocalIoFailure::Write(disk)) }

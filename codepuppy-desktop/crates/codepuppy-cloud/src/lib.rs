@@ -41,8 +41,9 @@ pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailur
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DispatchOutcome, LedgerExit,
-    LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport, SettledRun,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DeliveryClaim, DispatchOutcome,
+    LedgerExit, LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport,
+    SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;

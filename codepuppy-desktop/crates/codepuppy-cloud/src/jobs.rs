@@ -702,12 +702,36 @@ fn heard(
 /// One request id a caller is working on; released when the caller is done, however it ends.
 struct Claim<'a> {
     service: &'a CloudJobService,
-    request_id: RequestId,
+    request_id: Option<RequestId>,
+}
+
+impl Claim<'_> {
+    fn into_delivery_claim(mut self) -> DeliveryClaim {
+        DeliveryClaim { service: self.service.clone(), request_id: self.request_id.take() }
+    }
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.service.ledger().busy.remove(&self.request_id);
+        if let Some(id) = self.request_id.take() {
+            self.service.ledger().busy.remove(&id);
+        }
+    }
+}
+
+/// Exclusive delivery claim on a ledgered request id; held across the whole image fetch and
+/// disk write and released automatically on drop, also when the caller unwinds in a panic.
+#[derive(Debug)]
+pub struct DeliveryClaim {
+    service: CloudJobService,
+    request_id: Option<RequestId>,
+}
+
+impl Drop for DeliveryClaim {
+    fn drop(&mut self) {
+        if let Some(id) = self.request_id.take() {
+            self.service.ledger().busy.remove(&id);
+        }
     }
 }
 
@@ -950,9 +974,13 @@ impl CloudJobService {
     }
 
     /// Clears retry backoff and failure flags on a paid unsaved generated image so the user's
-    /// press on Retry fetches it immediately at zero cost (I-46).
+    /// press on Retry fetches it immediately at zero cost (I-46). Returns `false` while a
+    /// delivery for `request_id` is already in flight (`busy`).
     pub fn hurry_request(&self, request_id: &RequestId) -> bool {
         let mut ledger = self.ledger();
+        if ledger.busy.contains(request_id) {
+            return false;
+        }
         ledger.image_tries.remove(request_id);
         let Some(idx) = ledger.position(request_id) else { return false };
         let run = &mut ledger.document.runs[idx];
@@ -967,20 +995,38 @@ impl CloudJobService {
         true
     }
 
-    /// Fetches, verifies, and writes the bytes of a paid generated image, recording its saved path
-    /// or retryable/terminal delivery attempt on the ledgered `PendingRun` (I-46).
-    /// When `retire_when_saved` is true (background / Retry-button re-fetch), saving the file on
-    /// disk retires the run from `PendingRunsDocument` via [`LedgerExit::DeliveredToUser`] while
-    /// keeping its `Delivery::Saved` row in `recent` for the open window.
-    pub fn deliver_generated_image(
+    /// Claims `request_id` for exclusive delivery, returning `None` if a delivery is already active.
+    pub fn try_claim_delivery(&self, request_id: &RequestId) -> Option<DeliveryClaim> {
+        self.ledger()
+            .busy
+            .insert(request_id.clone())
+            .then(|| DeliveryClaim { service: self.clone(), request_id: Some(request_id.clone()) })
+    }
+
+    /// Opens the destination folder/place first (sending nothing to the cloud if the folder is
+    /// missing or the path leaves the project), then fetches, verifies, and writes the bytes of a
+    /// paid generated image under an exclusive `busy` [`DeliveryClaim`] held for the whole delivery
+    /// (including panic unwinds), recording local retry backoff (`Tries`) or terminal failure on
+    /// the ledgered `PendingRun` (I-46).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_generated_image<P>(
         &self,
         request_id: &RequestId,
         origin_epoch: AccountEpoch,
         body: &[u8],
         retire_when_saved: bool,
+        claim: Option<DeliveryClaim>,
         ctx: &CloudContext<'_>,
-        write_file: impl FnOnce(&ArtifactRef, &[u8]) -> Result<(std::path::PathBuf, String), ImageSaveFailure>,
+        open_place: impl FnOnce() -> Result<P, ImageSaveFailure>,
+        write_file: impl FnOnce(P, &ArtifactRef, &[u8]) -> Result<(std::path::PathBuf, String), ImageSaveFailure>,
     ) -> Result<String, CloudCallFailure> {
+        let Some(_claim) = claim.or_else(|| self.try_claim_delivery(request_id)) else {
+            return Err(CloudCallFailure::unknown(
+                "delivery-busy",
+                String::from("the image is already being saved"),
+                Some(request_id),
+            ));
+        };
         let record_attempt = |attempt: Attempt| {
             let current = ctx.account.current();
             if attempt == Attempt::Frozen || current.epoch != origin_epoch {
@@ -1035,6 +1081,21 @@ impl CloudJobService {
                 request_id,
             ));
         }
+        if ctx.account.current_epoch() != origin_epoch {
+            return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+        }
+        let place = match open_place() {
+            Ok(place) => place,
+            Err(save_err) => {
+                record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
+                return Err(CloudCallFailure::unsaved_image(
+                    save_err.code,
+                    &save_err.why,
+                    image.artifact.id(),
+                    request_id,
+                ));
+            }
+        };
         let bytes = match self.read_artifact_bytes(&image.artifact, ctx) {
             Ok(bytes) => bytes,
             Err(DomainError::StaleEpoch) => {
@@ -1079,7 +1140,7 @@ impl CloudJobService {
         if ctx.account.current_epoch() != origin_epoch {
             return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
         }
-        match write_file(&image.artifact, &bytes) {
+        match write_file(place, &image.artifact, &bytes) {
             Ok((full_path, rel_path)) => {
                 {
                     let mut ledger = self.ledger();
@@ -1136,7 +1197,7 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
-        self.send_new_inner(None, call, planner, false, ctx)
+        self.send_new_inner(None, call, planner, false, false, ctx).map(|(o, _)| o)
     }
 
     /// [`Self::dispatch`] where a paid answer stays marked as awaiting handover in `PendingRuns`
@@ -1148,7 +1209,20 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
-        self.send_new_inner(None, call, planner, true, ctx)
+        self.send_new_inner(None, call, planner, true, false, ctx).map(|(o, _)| o)
+    }
+
+    /// [`Self::dispatch_awaiting_handover`] for a call whose answer still requires local file
+    /// delivery (`ImageGenerate`): transfers the `busy` [`DeliveryClaim`] directly across the
+    /// answer transition with zero gap so no background tick can start a second fetch while the
+    /// caller's own delivery is running.
+    pub fn dispatch_awaiting_delivery(
+        &self,
+        call: &CloudToolCall,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<(DispatchOutcome, Option<DeliveryClaim>), DomainError> {
+        self.send_new_inner(None, call, planner, true, true, ctx)
     }
 
     /// [`Self::dispatch`] for the tool call `caller` that waits for the answer to a video question.
@@ -1159,7 +1233,7 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
-        self.send_new_inner(caller, call, planner, false, ctx)
+        self.send_new_inner(caller, call, planner, false, false, ctx).map(|(o, _)| o)
     }
 
     fn send_new_inner(
@@ -1168,8 +1242,18 @@ impl CloudJobService {
         call: &CloudToolCall,
         planner: &CloudRequestPlanner<'_>,
         await_handover: bool,
+        keep_delivery_claim: bool,
         ctx: &CloudContext<'_>,
-    ) -> Result<DispatchOutcome, DomainError> {
+    ) -> Result<(DispatchOutcome, Option<DeliveryClaim>), DomainError> {
+        let with_claim = |outcome: DispatchOutcome| {
+            let claim = match &outcome {
+                DispatchOutcome::Answered { request_id, .. } if keep_delivery_claim => {
+                    self.try_claim_delivery(request_id)
+                }
+                _ => None,
+            };
+            (outcome, claim)
+        };
         let AccountNow { epoch, id: account } = ctx.account.current();
         let question = account.as_ref().and_then(|account| Question::of(account, call));
         let scope = caller.or(call.caller);
@@ -1186,7 +1270,7 @@ impl CloudJobService {
             {
                 drop(ledger);
                 self.flush_best_effort(ctx.storage);
-                return Ok(DispatchOutcome::ReceivedWithoutResult { request_id });
+                return Ok((DispatchOutcome::ReceivedWithoutResult { request_id }, None));
             }
             if let Some(acct) = account.as_ref()
                 && let Some(index) = ledger.find_existing_operation(acct, call, scope, body_digest)
@@ -1194,13 +1278,15 @@ impl CloudJobService {
                 let request_id = ledger.document.runs[index].request_id.clone();
                 if let PendingState::Answered { body } = &ledger.document.runs[index].state {
                     let body = body.clone();
+                    let dclaim = (keep_delivery_claim && ledger.busy.insert(request_id.clone()))
+                        .then(|| DeliveryClaim { service: self.clone(), request_id: Some(request_id.clone()) });
                     drop(ledger);
                     if !await_handover {
                         self.note_handed_over(&request_id, ctx.storage);
                     } else {
                         self.flush_best_effort(ctx.storage);
                     }
-                    return Ok(DispatchOutcome::Answered { request_id, body });
+                    return Ok((DispatchOutcome::Answered { request_id, body }, dclaim));
                 }
                 if let PendingState::Accepted { job, .. } = &ledger.document.runs[index].state {
                     let job = job.clone();
@@ -1210,7 +1296,7 @@ impl CloudJobService {
                     } else {
                         self.flush_best_effort(ctx.storage);
                     }
-                    return Ok(DispatchOutcome::Accepted { request_id, job });
+                    return Ok((DispatchOutcome::Accepted { request_id, job }, None));
                 }
                 if let Some(flight) = ledger.inflight.get(&request_id).cloned() {
                     if call.order.is_some() {
@@ -1222,7 +1308,9 @@ impl CloudJobService {
                     if newly_attached {
                         self.persist_best_effort(ctx.storage);
                     }
-                    return self.wait_or_takeover_flight(flight, waiter, call, planner, await_handover, epoch, ctx);
+                    return self
+                        .wait_or_takeover_flight(flight, waiter, call, planner, await_handover, epoch, ctx)
+                        .map(with_claim);
                 }
                 if call.order.is_some() {
                     ledger.document.runs[index].order.clone_from(&call.order);
@@ -1230,27 +1318,32 @@ impl CloudJobService {
                 let state = ledger.document.runs[index].state.clone();
                 drop(ledger);
                 if call.tool == FirstPartyCloudTool::Dispatch || state == PendingState::NotReceived {
-                    return self.send_again_inner(&request_id, call, planner, false, await_handover, ctx);
+                    return self
+                        .send_again_inner(&request_id, call, planner, false, await_handover, ctx)
+                        .map(with_claim);
                 }
-                return self.reconcile_inner(&request_id, await_handover, ctx);
+                return self.reconcile_inner(&request_id, await_handover, ctx).map(with_claim);
             }
             if ctx.transport.is_cancelled() {
-                return Ok(DispatchOutcome::CancelledBeforeSend);
+                return Ok((DispatchOutcome::CancelledBeforeSend, None));
             }
             let request_id = ledger.mint_free_request_id(ctx.ids)?;
             let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
             let payer = match account {
                 None if call.tool.is_billable() => {
-                    return Ok(DispatchOutcome::Refused {
-                        request_id,
-                        failure: CloudFailure::Unauthorized,
-                        prior_unconfirmed: false,
-                    });
+                    return Ok((
+                        DispatchOutcome::Refused {
+                            request_id,
+                            failure: CloudFailure::Unauthorized,
+                            prior_unconfirmed: false,
+                        },
+                        None,
+                    ));
                 }
                 account => account.filter(|_| call.tool.is_billable()),
             };
             ledger.busy.insert(request_id.clone());
-            let claim = Claim { service: self, request_id: request_id.clone() };
+            let claim = Claim { service: self, request_id: Some(request_id.clone()) };
             let mut flight_guard = None;
             if let Some(account) = payer {
                 let flight = Arc::new(OperationFlight::new(request_id.clone()));
@@ -1308,7 +1401,7 @@ impl CloudJobService {
                 if let Some(guard) = flight_guard {
                     guard.finish(&res);
                 }
-                res
+                res.map(|o| (o, None))
             }
             BudgetOutcome::NeverSent => {
                 let request_id = request.request_id().clone();
@@ -1318,16 +1411,15 @@ impl CloudJobService {
                 if let Some(guard) = flight_guard {
                     guard.finish(&raw);
                 }
-                raw.map(|outcome| heard(outcome, &request_id, request.epoch(), ctx))
+                raw.map(|outcome| (heard(outcome, &request_id, request.epoch(), ctx), None))
             }
             BudgetOutcome::PreSendStorage(error) => {
                 let _ = self.exit_run(request.request_id(), LedgerExit::ProvenNeverSent, ctx.storage);
                 drop(claim);
-                let err = Err(error);
                 if let Some(guard) = flight_guard {
-                    guard.finish(&err);
+                    guard.finish(&Err(error.clone()));
                 }
-                err
+                Err(error)
             }
             BudgetOutcome::LeaderHandoff { cause } => {
                 let request_id = request.request_id().clone();
@@ -1336,11 +1428,14 @@ impl CloudJobService {
                 if let Some(guard) = flight_guard {
                     guard.handoff();
                 }
-                Ok(heard(
-                    DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause },
-                    &request_id,
-                    request.epoch(),
-                    ctx,
+                Ok((
+                    heard(
+                        DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause },
+                        &request_id,
+                        request.epoch(),
+                        ctx,
+                    ),
+                    None,
                 ))
             }
             BudgetOutcome::Attempted(answer) => {
@@ -1348,11 +1443,20 @@ impl CloudJobService {
                 if !call.tool.is_billable() {
                     self.flush_best_effort(ctx.storage);
                 }
-                drop(claim);
+                let final_out = settled
+                    .as_ref()
+                    .map(|outcome| heard(outcome.clone(), request.request_id(), request.epoch(), ctx))
+                    .map_err(Clone::clone);
+                let dclaim = if keep_delivery_claim && matches!(final_out, Ok(DispatchOutcome::Answered { .. })) {
+                    Some(claim.into_delivery_claim())
+                } else {
+                    drop(claim);
+                    None
+                };
                 if let Some(guard) = flight_guard {
                     guard.finish(&settled);
                 }
-                settled.map(|outcome| heard(outcome, request.request_id(), request.epoch(), ctx))
+                final_out.map(|o| (o, dclaim))
             }
         }
     }
@@ -1521,7 +1625,7 @@ impl CloudJobService {
     }
 
     /// Resends an unheard task directly from its persisted request body and order under the
-    /// exact same `request_id` and `idempotency_key`, etiam across a restart (I-46).
+    /// exact same `request_id` and `idempotency_key`, also across a restart (I-46).
     pub fn resend_persisted(
         &self,
         request_id: &RequestId,
@@ -2368,7 +2472,7 @@ impl CloudJobService {
     /// one settles it.
     fn claim(&self, request_id: &RequestId) -> Result<Claim<'_>, DomainError> {
         if self.ledger().busy.insert(request_id.clone()) {
-            Ok(Claim { service: self, request_id: request_id.clone() })
+            Ok(Claim { service: self, request_id: Some(request_id.clone()) })
         } else {
             Err(DomainError::InvalidState)
         }

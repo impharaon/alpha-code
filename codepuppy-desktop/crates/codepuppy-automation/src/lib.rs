@@ -48,7 +48,7 @@ pub use runner::{
     run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
-pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
+pub use summary::{Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
 pub use words::{
     ModelSaid, Said, SaidTime, derive_task_text, hear_schedule_sentence, model_schedule_prompt, parse_model_schedule,
     read_schedule,

@@ -1749,6 +1749,7 @@ mod tests {
         on_schedule_make: Mutex<Option<Box<dyn Fn() + Send>>>,
         on_schedule_end: Mutex<Option<Box<dyn Fn() + Send>>>,
         schedule_end_gate: Mutex<Option<(Gate, Mutex<std::sync::mpsc::Receiver<()>>)>>,
+        schedule_end_ambiguous: AtomicBool,
     }
 
     type ScheduleChangeGate = (Gate, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
@@ -1772,6 +1773,7 @@ mod tests {
                 on_schedule_make: Mutex::default(),
                 on_schedule_end: Mutex::default(),
                 schedule_end_gate: Mutex::default(),
+                schedule_end_ambiguous: AtomicBool::new(false),
             }
         }
     }
@@ -1924,6 +1926,12 @@ mod tests {
                 }
                 CloudRoute::ScheduleEnd => {
                     self.schedule_deletes.fetch_add(1, Ordering::SeqCst);
+                    if self.schedule_end_ambiguous.load(Ordering::SeqCst) {
+                        return Err(MutationFailure::Ambiguous {
+                            correlation_id: String::from("end"),
+                            cause: AmbiguousCause::Transport,
+                        });
+                    }
                     let id = request.schedule().unwrap().as_str().to_owned();
                     if let Some(hook) = self.on_schedule_end.lock().unwrap().as_ref() {
                         hook();
@@ -6537,6 +6545,134 @@ mod tests {
                 Some(RunPhase::Cancelled),
                 Some(RunPhase::Succeeded { report: report() }),
                 Some(RunPhase::Succeeded { report: report() }),
+            )
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn p2_1_open_wishes_hide_unkept_next_time_and_show_pending_wish_on_page_and_sidebar() {
+        let world = World::new("p2-1-open-wishes-page-words");
+        let move_id = AutomationId::new("auto_move").unwrap();
+        let home_id = AutomationId::new("auto_home").unwrap();
+        let rem_id = AutomationId::new("auto_rem").unwrap();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        host.upsert_automation(AutomationTask {
+            id: move_id.clone(),
+            name: String::from("本地迁云"),
+            prompt: String::from("汇总"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor,
+            next_due: None,
+        })
+        .unwrap();
+        seed_cloud_task(&host, &home_id, "sch_home", "acct_a", true);
+        seed_cloud_task(&host, &rem_id, "sch_rem", "acct_a", true);
+
+        let side_detail = |host: &DesktopHost, id: &AutomationId| {
+            let core = host.core.borrow();
+            let list = core.automation_side(core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).list;
+            let feature_automation::SideList::Tasks(rows) = list else { panic!("{list:?}") };
+            rows.into_iter().find(|r| &r.id == id).unwrap().detail
+        };
+        let summary_next = |host: &DesktopHost, id: &AutomationId| {
+            let core = host.core.borrow();
+            let now = core.kernel.clock.now_utc();
+            core.automations().summary().unwrap().task(id).unwrap().next_run(now)
+        };
+
+        // 1. Open `MoveToCloud` wish (answer unknown): must hide local 09:00 next time and show "待确认".
+        *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
+        host.core.borrow_mut().select_automation(window, Some(move_id.clone()));
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(move_id.clone()), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+        let moving =
+            (summary_next(&host, &move_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &move_id));
+
+        // 2. Open `BringHome` wish (answer unknown): must show "待确认" on page and sidebar (not "—").
+        world.cloud.schedule_end_ambiguous.store(true, Ordering::SeqCst);
+        host.core.borrow_mut().select_automation(window, Some(home_id.clone()));
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(home_id.clone()), setting: feature_automation::Setting::InCloud(false) },
+        )
+        .unwrap();
+        rest(&host);
+        let bringing_home =
+            (summary_next(&host, &home_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &home_id));
+
+        // 3. Open `Remove` wish (active job still cancelling): must show "正在停止" on page and sidebar.
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(vec![serde_json::json!({
+            "id": "sch_rem", "name": "云端移除", "cron": "0 9 * * *", "tz": "UTC+08:00",
+            "envelope": { "schema_version": 1, "idempotency_key": "cp-rem", "autonomy": "pipeline",
+                          "kind": "research", "input": { "question": "检查" } },
+            "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+            "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+        })]));
+        *world.cloud.fired_override.lock().unwrap() =
+            Some(Ok(vec![(String::from("sch_rem"), String::from("job_rem"), 1_765_000_010_000)]));
+        world.cloud.moves(job("job_rem"), "running");
+        host.core.borrow_mut().select_automation(window, Some(rem_id.clone()));
+        host.automation_action(window, AutomationAction::Delete(rem_id.clone())).unwrap();
+        rest(&host);
+        let removing =
+            (summary_next(&host, &rem_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &rem_id));
+
+        // 4. Open `PauseAll(true)` and `PauseAll(false)` wishes (answers unknown): never a next time, never "—".
+        let local_id = AutomationId::new("auto_pause_local").unwrap();
+        let pause_cloud_id = AutomationId::new("auto_pause_cloud").unwrap();
+        host.upsert_automation(AutomationTask {
+            id: local_id.clone(),
+            name: String::from("本地暂停项"),
+            prompt: String::from("检查"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor,
+            next_due: None,
+        })
+        .unwrap();
+        seed_cloud_task(&host, &pause_cloud_id, "sch_pause", "acct_a", true);
+        world.cloud.schedule_change_ambiguous.store(true, Ordering::SeqCst);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
+        host.core.borrow_mut().select_automation(window, Some(local_id.clone()));
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        rest(&host);
+        let pausing =
+            (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
+
+        // Force paused: true + open resume wish `pause_wish: Some(false)` with unknown cloud answer.
+        host.core
+            .borrow_mut()
+            .automation_inline(|h, ids, clock| {
+                h.in_ledger(ids, clock, |s, c| {
+                    s.set_paused(true, c)?;
+                    s.begin_pause_wish(false, c)
+                })
+            })
+            .unwrap();
+        rest(&host);
+        let resuming =
+            (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
+
+        assert_eq!(
+            (moving, bringing_home, removing, pausing, resuming),
+            (
+                (None, Some(String::from("待确认")), String::from("待确认")),
+                (None, Some(String::from("待确认")), String::from("待确认")),
+                (None, Some(String::from("正在停止")), String::from("正在停止")),
+                (None, Some(String::from("已暂停")), String::from("已暂停")),
+                (None, Some(String::from("待确认")), String::from("待确认")),
             )
         );
         host.shutdown(PATIENCE);

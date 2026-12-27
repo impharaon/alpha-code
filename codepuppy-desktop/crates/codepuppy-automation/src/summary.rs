@@ -140,9 +140,49 @@ impl RunCounts {
     }
 }
 
+/// An unsettled wish about a plan while the cloud's answer is not yet known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingTaskWish {
+    /// Stopping active cloud runs and deleting the plan (`CloudTaskWish::Remove`).
+    Removing,
+    /// Moving the plan from this computer to the cloud (`PendingCloudSchedule::moving_to_cloud`).
+    MovingToCloud,
+    /// Bringing the plan from the cloud back to this computer (`CloudTaskWish::BringHome`).
+    BringingHome,
+    /// Pausing all plans (`pause_wish == Some(true)`).
+    Pausing,
+    /// Resuming all plans (`pause_wish == Some(false)`).
+    Resuming,
+}
+
+impl PendingTaskWish {
+    /// Whether this wish is changing where the plan runs (`Row::Place`).
+    pub const fn moves_place(self) -> bool {
+        matches!(self, Self::MovingToCloud | Self::BringingHome)
+    }
+
+    fn of(entry: &TaskEntry, is_moving_to_cloud: bool, is_paused: bool, pause_wish: Option<bool>) -> Option<Self> {
+        let place = entry.cloud.as_ref();
+        match place.and_then(|place| place.wish.as_ref()) {
+            Some(crate::CloudTaskWish::Remove { .. }) => Some(Self::Removing),
+            Some(crate::CloudTaskWish::BringHome) => Some(Self::BringingHome),
+            None if is_moving_to_cloud => Some(Self::MovingToCloud),
+            None => match pause_wish {
+                Some(true) if is_paused => Some(Self::Pausing),
+                Some(false) if !is_paused && entry.task.enabled && place.is_none_or(|p| p.stopped_by.is_none()) => {
+                    Some(Self::Resuming)
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
 /// What there is to say of a task first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskStanding<'a> {
+    /// An unsettled wish is stopping, moving or resuming it.
+    Wish(PendingTaskWish),
     /// A run of it has not ended.
     Open(&'a OpenRun),
     /// The user wants that it does not start by itself.
@@ -175,6 +215,7 @@ pub struct TaskSummary {
     pub is_paused: bool,
     pub is_removing: bool,
     pub is_bringing_home: bool,
+    pub open_wish: Option<PendingTaskWish>,
     pub counts: RunCounts,
     open: Option<OpenRun>,
     last: Option<LastRun>,
@@ -185,24 +226,26 @@ pub struct TaskSummary {
 }
 
 impl TaskSummary {
-    /// The task without its runs, reflecting any open wish (`Remove`, `BringHome`, `pause_wish`) right away.
-    fn of(entry: &TaskEntry, shown_paused: bool, pause_wish: Option<bool>) -> Self {
+    /// The task without its runs, reflecting any open wish (`Remove`, `BringHome`, `MoveToCloud`, `pause_wish`) right away.
+    fn of(entry: &TaskEntry, is_moving_to_cloud: bool, shown_paused: bool, pause_wish: Option<bool>) -> Self {
         let place = entry.cloud.as_ref();
-        let wish = place.and_then(|place| place.wish.as_ref());
-        let is_removing = matches!(wish, Some(crate::CloudTaskWish::Remove { .. }));
-        let is_bringing_home = matches!(wish, Some(crate::CloudTaskWish::BringHome));
+        let is_paused = entry.is_paused(shown_paused, pause_wish);
+        let open_wish = PendingTaskWish::of(entry, is_moving_to_cloud, is_paused, pause_wish);
+        let is_removing = open_wish == Some(PendingTaskWish::Removing);
+        let is_bringing_home = open_wish == Some(PendingTaskWish::BringingHome);
         let shown_place = place.filter(|_| !is_bringing_home);
         Self {
             id: entry.task.id.clone(),
             name: entry.task.name.clone(),
             is_in_cloud: shown_place.is_some(),
-            is_paused: entry.is_paused(shown_paused, pause_wish),
+            is_paused,
             is_removing,
             is_bringing_home,
+            open_wish,
             counts: RunCounts::default(),
             open: None,
             last: None,
-            next_due: if is_removing {
+            next_due: if open_wish.is_some() || is_paused {
                 None
             } else {
                 match shown_place {
@@ -240,11 +283,15 @@ impl TaskSummary {
 
     /// The first of what is true of it.
     pub fn standing(&self) -> TaskStanding<'_> {
-        match (&self.open, &self.last) {
-            (Some(open), _) => TaskStanding::Open(open),
-            (None, _) if self.is_paused => TaskStanding::Paused,
-            (None, Some(LastRun { at, state: RunState::Failed(_), .. })) => TaskStanding::Failed(*at),
-            (None, last) => TaskStanding::Rests(last.map(|last| last.state)),
+        if self.open_wish == Some(PendingTaskWish::Removing) {
+            return TaskStanding::Wish(PendingTaskWish::Removing);
+        }
+        match (&self.open, self.open_wish, &self.last) {
+            (Some(open), _, _) => TaskStanding::Open(open),
+            (None, _, _) if self.is_paused => TaskStanding::Paused,
+            (None, Some(wish), _) => TaskStanding::Wish(wish),
+            (None, None, Some(LastRun { at, state: RunState::Failed(_), .. })) => TaskStanding::Failed(*at),
+            (None, None, last) => TaskStanding::Rests(last.map(|last| last.state)),
         }
     }
 
@@ -324,7 +371,10 @@ impl AutomationService {
         let in_cloud = self.cloud_runs().iter().map(|run| (&run.automation, Ran::InCloud(run)));
         let passes = entries.iter().map(|entry| (&entry.task.id, &entry.cloud_passes));
         let passed = passes.flat_map(|(id, passes)| passes.iter().map(move |pass| (id, Ran::Passed(pass))));
-        let tasks = entries.iter().map(|entry| TaskSummary::of(entry, shown_paused, pause_wish)).collect();
+        let tasks = entries
+            .iter()
+            .map(|entry| TaskSummary::of(entry, self.is_moving_to_cloud(&entry.task.id), shown_paused, pause_wish))
+            .collect();
         Summary::of(shown_paused, pause_wish.is_some(), tasks, here.chain(in_cloud).chain(passed))
     }
 

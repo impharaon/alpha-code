@@ -35,6 +35,8 @@ pub(super) struct ClearScope {
     direct: Option<Arc<Running>>,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
+    /// A clear closed the ledger of the packages and came to nothing: the data root was not there any more.
+    is_ledger_closed: bool,
     /// Keeps this host's [`codepuppy_storage::ClearGate`] bound to its data root for background writers.
     _gate_reg: crate::composition::local::ClearGateRegistration,
 }
@@ -78,7 +80,7 @@ impl ClearScope {
         let wiper = wiper.with_engine_database(engine_database);
         let clear = DesktopClearState::new();
         let gate_reg = crate::composition::local::register_clear_gate(wiper.root(), Arc::clone(clear.gate()));
-        Self { wiper, clear, direct: None, left: None, _gate_reg: gate_reg }
+        Self { wiper, clear, direct: None, left: None, is_ledger_closed: false, _gate_reg: gate_reg }
     }
 
     /// The folder a clear empties.

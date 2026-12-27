@@ -215,7 +215,18 @@ impl HostCore {
         self.kernel.redraw();
     }
 
+    /// Has the ledger of the packages opened again once the data root is back.
+    pub(in crate::application) fn follow_data_root(&mut self) {
+        let is_back = |owner: codepuppy_platform::RootOwnership| owner.is_of(self.data_clear.root());
+        if self.data_clear.is_ledger_closed && self.kernel.root_ownership().is_none_or(is_back) {
+            self.data_clear.is_ledger_closed = self.retry_extensions().is_err();
+        }
+    }
+
     fn return_to_data_root(&mut self) {
+        let extensions = self.extensions.shared().lock().unwrap_or_else(PoisonError::into_inner);
+        self.data_clear.is_ledger_closed = extensions.is_unreadable();
+        drop(extensions);
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
         self.workspaces_returned();
         self.workspace.unsaved_is_uncertain();

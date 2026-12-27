@@ -154,6 +154,7 @@ impl DesktopHost {
             core.submit_due_fence();
             core.follow_tool_rules();
             core.follow_sites();
+            core.follow_data_root();
             core.wipe_ended_epochs();
             core.follow_lists();
             core.follow_renewal();

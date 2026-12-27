@@ -153,7 +153,7 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
                 PassFact::Went(true)
             }
             PassStep::CloseLedger => {
-                root.reopen_ledger(root.packages.unopened());
+                root.reopen_ledger(root.packages.closed());
                 PassFact::Went(true)
             }
             PassStep::CheckRoot => PassFact::Went(root.is_owned()),
@@ -243,6 +243,10 @@ impl ClearedRoot {
     }
 
     fn forget_keys(&self, authorization: &WipeAuthorization) -> bool {
+        // A clear that lost sight of the data root left it closed.
+        if self.extensions().is_unreadable() {
+            self.reopen_ledger(self.packages.open());
+        }
         let forgotten = self.extensions().forget_credentials(self.clock.now_utc()).is_ok();
         self.wiper.wipe_package_keys(authorization).is_ok() && forgotten
     }

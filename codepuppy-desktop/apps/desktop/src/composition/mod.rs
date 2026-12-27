@@ -816,8 +816,13 @@ impl PackagesLedgerSource {
         }
     }
 
-    /// A ledger that opens nothing now; its first change would create one. A data clear holds it
-    /// while the data root is emptied, so no connection to the old ledger stays open.
+    /// What a data clear holds while the data root is emptied, so no connection to the old ledger stays
+    /// open. Whether there is one is not known until [`Self::open`] looks again.
+    pub fn closed(&self) -> PackagesLedger {
+        PackagesLedger { existing: Err(PackagesDbError::Busy), ..self.unopened() }
+    }
+
+    /// A ledger that opens nothing now; its first change would create one.
     pub fn unopened(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);

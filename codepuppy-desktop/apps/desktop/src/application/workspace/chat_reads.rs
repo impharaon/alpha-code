@@ -1,38 +1,11 @@
-//! What the engine says about a chat when it is asked, for as long as a window shows it. It is asked when
-//! the page is opened and once more after every step of a turn; what it said last stays meanwhile.
+//! Has the engine asked about the chats that windows show. When it is asked, and what its answer means, is of
+//! [`ChatReads`].
 
-use codepuppy_contracts::entities::MessageId;
+use codepuppy_workspace::{ChatEngine, ChatFound, ChatMark, ChatReads, ReadStep};
 
 use super::*;
 use crate::application::engine_events::Wanted;
 use crate::composition::engine::LazyEngine;
-
-/// What was read of the chats that windows show, by their session.
-pub(super) struct ChatReads<T>(BTreeMap<SessionId, ChatRead<T>>);
-
-struct ChatRead<T> {
-    found: ChatFound<T>,
-    /// How far the chat was when it was asked for last.
-    asked: Option<ChatMark>,
-    is_on_its_way: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ChatFound<T> {
-    Reading,
-    Failed,
-    Is(T),
-}
-
-/// How far a chat is. It is asked for again once this is another one: with the next prompt, after a step
-/// and at the end of the turn.
-#[derive(Clone, PartialEq, Eq)]
-struct ChatMark {
-    generation: EngineGeneration,
-    messages: usize,
-    last: Option<MessageId>,
-    is_running: bool,
-}
 
 /// One thing that is read of a chat.
 pub(super) struct ChatReader<T> {
@@ -40,74 +13,6 @@ pub(super) struct ChatReader<T> {
     /// What an engine is started for when the user waits for it.
     pub subject: &'static str,
     pub wanted: fn(SessionId) -> Wanted,
-}
-
-impl<T> Default for ChatReads<T> {
-    fn default() -> Self {
-        Self(BTreeMap::new())
-    }
-}
-
-impl<T> Default for ChatRead<T> {
-    fn default() -> Self {
-        Self { found: ChatFound::Reading, asked: None, is_on_its_way: false }
-    }
-}
-
-impl<T: PartialEq> ChatReads<T> {
-    pub(super) fn of(&self, session: &SessionId) -> Option<&ChatFound<T>> {
-        self.0.get(session).map(|read| &read.found)
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// Forgets the chats no window is in any more.
-    pub(super) fn keep(&mut self, chats: &BTreeSet<SessionId>) {
-        self.0.retain(|session, read| read.is_on_its_way || chats.contains(session));
-    }
-
-    /// Reads `session` anew, as if it was never read.
-    pub(super) fn start_over(&mut self, session: &SessionId) {
-        self.0.remove(session);
-    }
-
-    /// Reads `session` once more. What is known of it holds until then.
-    pub(super) fn look_again(&mut self, session: &SessionId) {
-        if let Some(read) = self.0.get_mut(session) {
-            read.asked = None;
-        }
-    }
-
-    /// A read of `session` ended; `None` when its engine is gone. Whether that is another answer than before.
-    fn ended(&mut self, session: SessionId, found: Option<ChatFound<T>>) -> bool {
-        let read = self.0.entry(session).or_default();
-        read.is_on_its_way = false;
-        let found = match found {
-            Some(found) => found,
-            // What the engine said before still holds.
-            None if read.found == ChatFound::Reading => ChatFound::Failed,
-            None => return false,
-        };
-        // The same one stays as it is drawn.
-        let is_new = found != read.found;
-        if is_new {
-            read.found = found;
-        }
-        is_new
-    }
-
-    /// The engine that was started to be asked about `session` runs, or does not.
-    pub(super) fn engine_started(&mut self, session: SessionId, runs: bool) {
-        if !runs {
-            self.ended(session, None);
-            return;
-        }
-        if let Some(read) = self.0.get_mut(&session) {
-            read.is_on_its_way = false;
-        }
-    }
 }
 
 /// The job that has `read` say what is `kept` of `session`. The windows that are in it are drawn for that, and
@@ -121,20 +26,18 @@ fn chat_read<T: PartialEq + Send + 'static>(
     let read = move || -> Settle<WorkspaceScope> {
         let found = read(&session);
         Box::new(move |own, standing, _| {
-            let is_new = if standing.is_current() {
-                kept(own).ended(session.clone(), found)
-            } else {
+            if !standing.is_current() {
+                // Whoever answers for it now is asked anew.
                 kept(own).start_over(&session);
-                true
-            };
-            if is_new {
-                own.redraw_chat(&session);
+            } else if !kept(own).ended(&session, found) {
+                return None;
             }
+            own.redraw_chat(&session);
             None
         })
     };
     let lost = move |own: &mut Own<'_, WorkspaceScope>, _, _: &mut Effects| {
-        if kept(own).ended(unread.clone(), None) {
+        if kept(own).ended(&unread, None) {
             own.redraw_chat(&unread);
         }
     };
@@ -152,33 +55,29 @@ impl HostCore {
         is_awaited: bool,
         read: impl FnOnce(&LazyEngine, &SessionId, EngineGeneration) -> Option<ChatFound<T>> + Send + 'static,
     ) {
-        let mark = self.chat_mark(&session);
+        let (mark, kept) = (self.chat_mark(&session), reader.kept);
         let engine = self.server.engine().cloned();
-        let kept = reader.kept;
-        let known = kept(&mut self.workspace).0.entry(session.clone()).or_default();
-        if known.is_on_its_way || known.asked.as_ref() == Some(&mark) {
-            return;
-        }
-        let Some(engine) = engine else {
-            known.asked = Some(mark);
-            known.found = ChatFound::Failed;
-            return self.windows.redraw_chat(&session);
+        let state = match engine.as_ref().map(|engine| engine.running_generation()) {
+            None => ChatEngine::Missing,
+            Some(runs) if runs == Some(mark.generation) => ChatEngine::Runs,
+            Some(_) => ChatEngine::Rests,
         };
-        let submitted = if engine.running_generation() == Some(mark.generation) {
-            let generation = mark.generation;
-            let read = chat_read(kept, session.clone(), move |session| read(&engine, session, generation));
-            self.submit(read).map(|()| Some(mark)).map_err(drop)
-        } else if is_awaited && known.found == ChatFound::Reading {
-            // Nothing was read yet, and the user waits for it.
-            let (owner, wanted) = (LeaseOwner::Window { id: window }, (reader.wanted)(session.clone()));
-            self.start_engine_for(window, owner, reader.subject, wanted).map(|()| None).map_err(drop)
-        } else {
-            return;
+        let step = kept(&mut self.workspace).next(&session, &mark, state, is_awaited);
+        let is_begun = match (step, engine) {
+            (ReadStep::Ask, Some(engine)) => {
+                let generation = mark.generation;
+                let read = chat_read(kept, session.clone(), move |session| read(&engine, session, generation));
+                self.submit(read).is_ok()
+            }
+            (ReadStep::Start, _) => {
+                let (owner, wanted) = (LeaseOwner::Window { id: window }, (reader.wanted)(session.clone()));
+                self.start_engine_for(window, owner, reader.subject, wanted).is_ok()
+            }
+            (ReadStep::Say, _) => return self.windows.redraw_chat(&session),
+            _ => return,
         };
-        // A lane that is full is asked again with the next poll.
-        if let (Ok(asked), Some(known)) = (submitted, kept(&mut self.workspace).0.get_mut(&session)) {
-            known.is_on_its_way = true;
-            known.asked = asked;
+        if is_begun {
+            kept(&mut self.workspace).begun(&session, step, mark);
         }
     }
 

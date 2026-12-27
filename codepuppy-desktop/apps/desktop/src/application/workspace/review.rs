@@ -5,10 +5,12 @@
 use std::cell::RefCell;
 
 use codepuppy_ui::diff_line_path;
-use codepuppy_workspace::{REVIEW_SPLIT_WIDTH, ReviewNote, ReviewRow, ReviewView, TurnReview, block_row};
+use codepuppy_workspace::{
+    ChatFound, ChatReads, REVIEW_SPLIT_WIDTH, ReviewNote, ReviewRow, ReviewView, TurnReview, block_row,
+};
 use feature_workspace::{TURN_KEY, TurnAction, TurnChangesView, TurnState};
 
-use super::chat_reads::{ChatFound, ChatReader, ChatReads};
+use super::chat_reads::ChatReader;
 use super::comments::{Jump, Writing};
 use super::*;
 use crate::application::engine_events::Wanted;
@@ -157,7 +159,7 @@ impl HostCore {
 
     /// The engine that was started to say what `session` changed runs, or does not.
     pub(in crate::application) fn changes_engine_started(&mut self, session: SessionId, runs: bool) {
-        self.workspace.reviews.engine_started(session, runs);
+        self.workspace.reviews.engine_started(&session, runs);
     }
 
     pub(super) fn act_on_review(&mut self, window: WindowId, action: TurnAction) -> Result<(), HostError> {

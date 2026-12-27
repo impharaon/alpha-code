@@ -6,10 +6,9 @@ use codepuppy_contracts::session::{CommentId, CommentedLine};
 use codepuppy_session::ReviewComment;
 use codepuppy_ui::host::Mods;
 use codepuppy_ui::{DiffPress, I18nCatalog, diff_part_key, list_item_key};
-use codepuppy_workspace::{ReviewNote, TurnReview, line_row};
+use codepuppy_workspace::{ChatFound, ReviewNote, TurnReview, line_row};
 use feature_workspace::{TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_KEY, TurnAction, TurnNote};
 
-use super::chat_reads::ChatFound;
 use super::review::{ReviewPart, line_path};
 use super::*;
 use crate::shell::SystemAsk;

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod app_state;
+mod chat_reads;
 pub mod commit;
 mod deeplink;
 mod files;
@@ -38,6 +39,7 @@ pub use app_state::{
     ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
     WipeAuthorization, decode_app_state, encode_app_state,
 };
+pub use chat_reads::{ChatEngine, ChatFound, ChatMark, ChatReads, ReadStep};
 pub use commit::{
     COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX, CommitJournal, CommitKind,
     CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget, FileVersion, HardLinkResult,

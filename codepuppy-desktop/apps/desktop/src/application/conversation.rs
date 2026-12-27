@@ -707,17 +707,6 @@ impl HostCore {
         self.send_control(Some(window), stop)
     }
 
-    /// Ends every command that is on its way: what waits for them would wait for the user.
-    pub(super) fn stop_calls(&mut self) {
-        let sent = self.conversation.snapshot().submissions.values();
-        let chats: BTreeSet<_> = sent.filter_map(|record| record.submission.session_id.clone()).collect();
-        for session in chats {
-            if let Some(stop) = self.conversation.session.stop_call(&session) {
-                self.send_control(None, stop).ok();
-            }
-        }
-    }
-
     /// The engine says something of `session`: a chat whose first message is still on its way is there from now
     /// on, and its window shows it.
     pub(super) fn chat_has_begun(&mut self, session: &SessionId) {

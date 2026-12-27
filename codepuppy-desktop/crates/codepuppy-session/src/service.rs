@@ -47,10 +47,10 @@ use crate::timeline::{
 use crate::tool_display::TrustedBindingSet;
 use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
-    AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, DomainError, Draft, DraftKey,
-    HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort, QueuedProbe,
-    ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission,
-    wider_tier,
+    AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
+    DraftKey, HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort,
+    QueuedProbe, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
+    tier_of_submission, wider_tier,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -71,8 +71,8 @@ pub struct PreparedPrompt {
     pub(crate) confirmed: Draft,
     /// It is the first of a new chat.
     pub(crate) starts_chat: bool,
-    /// It went out as this command before, and nobody knows what became of that.
-    pub(crate) command: Option<SentCommand>,
+    /// What it goes out as, if it is a command, and what those went out as whose words it repeats.
+    pub(crate) commands: BTreeMap<MessageId, SentCommand>,
     /// It is made of an old message.
     pub(crate) ends_edit: bool,
     /// The comments on lines it takes along.
@@ -95,13 +95,13 @@ impl PreparedPrompt {
         &self.submission
     }
 
-    pub const fn command(&self) -> Option<&SentCommand> {
-        self.command.as_ref()
+    pub fn command(&self) -> Option<&SentCommand> {
+        self.commands.get(&self.submission.message_id)
     }
 
     /// What is known of the command it goes out as.
     pub(crate) fn looked(&self) -> Option<Looked<'_>> {
-        let command = self.command.as_ref()?;
+        let command = self.command()?;
         Some(if self.is_unclear { Looked::WentOut(command) } else { Looked::Kept(command) })
     }
 
@@ -113,7 +113,7 @@ impl PreparedPrompt {
             submission: sent.submission.clone(),
             confirmed: sent.confirmed.clone(),
             starts_chat: false,
-            command: sent.command.clone(),
+            commands: BTreeMap::new(),
             ends_edit: sent.ends_edit,
             comments: sent.comments.clone(),
             repeats: sent.repeats.clone(),
@@ -265,10 +265,10 @@ pub fn send_prepared(
         CallKind::Skill => None,
         CallKind::Command => match looked {
             Some(Looked::WentOut(earlier)) => Some(earlier.clone()),
-            looked => match ports.before_command(submission, name) {
-                None => return PromptReceipt::held_back(HeldBack::CommandUnread),
-                Some(now) if looked == Some(Looked::Kept(&now)) => Some(now),
-                Some(now) => return PromptReceipt::held_back(HeldBack::Command(now)),
+            looked => match (ports.before_command(submission, name), looked) {
+                (None, _) => return PromptReceipt::held_back(HeldBack::CommandUnread),
+                (Some(now), Some(Looked::Kept(kept))) if kept.has_seen_all(&now) => Some(kept.clone()),
+                (Some(now), _) => return PromptReceipt::held_back(HeldBack::Command(now)),
             },
         },
     };
@@ -307,10 +307,10 @@ pub fn probe_submission(
 /// Read-only: where the engine has `prepared`. A command has no id there, so it is asked for by what its chat had
 /// before it, and has arrived or is nowhere.
 pub fn probe_outgoing(ports: &dyn PromptReconcilePort, prepared: &PreparedPrompt) -> QueuedProbe {
-    match (&prepared.submission.session_id, &prepared.command) {
+    match (&prepared.submission.session_id, prepared.command()) {
         (None, _) => QueuedProbe::StillUnknown,
         (Some(session), None) => ports.probe_queued(session, &prepared.submission.message_id),
-        (Some(_), command) => match probe_submission(ports, &prepared.submission, command.as_ref()) {
+        (Some(_), command) => match probe_submission(ports, &prepared.submission, command) {
             ReconcileOutcome::Accepted => QueuedProbe::Delivered,
             ReconcileOutcome::Absent => QueuedProbe::Absent,
             ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
@@ -728,7 +728,7 @@ impl SessionService {
             let Some(HeldBack::Command(command)) = receipt.held_back else {
                 return self.settle_prompt_submission(&message_id, receipt);
             };
-            prepared.command = Some(command);
+            prepared.commands.insert(message_id.clone(), command);
         }
     }
 
@@ -785,18 +785,20 @@ impl SessionService {
         let submission = prepare_submission(previous, input, ids)?;
         let pressed = self.snapshot.unsent.next_press();
         let before = self.snapshot.submissions.get(&submission.message_id);
-        let is_unclear = before.is_some_and(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }));
-        let command = before.and_then(|sent| sent.command.clone());
+        let is_unclear = before.is_some_and(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }))
+            && self.snapshot.may_have_gone(&submission.message_id);
         let (starts_chat, ends_edit) = (key.session.is_none(), self.snapshot.aside.contains_key(key));
         let key = key.clone();
         let (repeats, unclear) = self.repeats(&key, &submission);
+        let messages = unclear.iter().map(|sent| &sent.submission.message_id).chain([&submission.message_id]);
+        let commands = self.snapshot.commands_of(messages);
         let prepared = PreparedPrompt {
             key,
             pressed,
             submission,
             confirmed: draft,
             starts_chat,
-            command,
+            commands,
             ends_edit,
             comments,
             repeats,
@@ -828,7 +830,7 @@ impl SessionService {
     /// Records that `prepared` is on its way to the engine.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
         let PreparedPrompt { key, pressed, submission, confirmed, starts_chat, .. } = prepared;
-        let PreparedPrompt { command, ends_edit, comments, .. } = prepared;
+        let PreparedPrompt { ends_edit, comments, .. } = prepared;
         let (repeats, unclear, message_id) = (prepared.repeats, prepared.unclear, submission.message_id.clone());
         let engine_gen = self
             .snapshot
@@ -857,7 +859,6 @@ impl SessionService {
                 place: OutgoingPlace::Going { engine: engine_gen },
                 wish: OutgoingWish::None,
                 starts_chat,
-                command: command.clone(),
                 ends_edit,
                 repeats: repeats.clone(),
                 unclear: unclear.clone(),
@@ -930,7 +931,6 @@ impl SessionService {
             sent_before,
             sent_before_seq,
             prior_unconfirmed_tier,
-            command,
             repeats,
             unclear,
             ends_edit,
@@ -1035,15 +1035,16 @@ impl SessionService {
             }
         }
         let sent = self.snapshot.submissions.get(message_id).and_then(|record| record.submission.session_id.as_ref());
-        if let (Some(session), Some(command)) = (sent.or(self.snapshot.admitted_in(message_id)), &receipt.command) {
-            let before = (session.clone(), command.messages.clone());
-            self.snapshot.commands.insert(message_id.clone(), before);
+        if let (Some(chat), Some(sent)) = (sent.or(self.snapshot.admitted_in(message_id)), receipt.command.clone()) {
+            // What it was known by as it went out says no more than what is known of it since.
+            let of =
+                CommandSent { chat: chat.clone(), pressed: self.snapshot.press_of(message_id), sent, may_run: true };
+            self.snapshot.commands.entry(message_id.clone()).or_insert(of).may_run = true;
         }
         self.message_called(message_id, receipt.called);
         if self.snapshot.is_admitted(message_id) {
             return self.settle_admitted(message_id);
         }
-        let command = receipt.command.clone();
         let found_before_send = receipt.found_before_send;
         let failure = match receipt {
             PromptReceipt { admission: PromptAdmission::Rejected { failure }, probed, .. }
@@ -1071,7 +1072,6 @@ impl SessionService {
             (SendFailure::Definite { error }, _) | (_, SubmissionState::Rejected { error }) => error,
             (SendFailure::Ambiguous { cause, .. }, _) => {
                 record.state = SubmissionState::Unconfirmed { cause };
-                record.command = command.or(record.command.take());
                 // The files may have reached the engine.
                 self.snapshot.media.mark_sent(&key, &message_id, &confirmed.attachments);
                 if was_on_its_way {
@@ -1081,7 +1081,7 @@ impl SessionService {
             }
         };
         record.state = SubmissionState::Rejected { error };
-        record.command = None;
+        self.snapshot.commands.remove(&message_id);
         if was_on_its_way {
             self.comes_back(&message_id);
         }
@@ -1115,7 +1115,7 @@ impl SessionService {
             return Ok(ReconcileOutcome::Accepted);
         }
         let record = self.snapshot.submissions.get(message_id).ok_or(DomainError::UnknownSubmission)?;
-        let outcome = probe_submission(ports, &record.submission, record.command.as_ref());
+        let outcome = probe_submission(ports, &record.submission, self.snapshot.command_of(message_id));
         self.settle_reconcile_probe(message_id, outcome)
     }
 
@@ -1135,10 +1135,10 @@ impl SessionService {
             let settled = self.settle_admitted(message_id)?;
             self.sync_outgoing_after_send_settled(message_id, &settled);
         }
-        let record = self.snapshot.submissions.get_mut(message_id);
-        if let Some(record) = record.filter(|record| {
+        let Snapshot { submissions, commands, .. } = &mut self.snapshot;
+        if let Some(record) = submissions.get_mut(message_id).filter(|record| {
             matches!(record.state, SubmissionState::Unconfirmed { .. }) && outcome == ReconcileOutcome::Absent
-        }) && record.command.take().is_some()
+        }) && commands.remove(message_id).is_some()
         {
             record.state = SubmissionState::Rejected { error: DefiniteSendError::Conflict };
             self.snapshot.outgoing.remove(message_id);
@@ -1622,6 +1622,7 @@ impl SessionService {
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
         }
+        self.snapshot.commands.extend(since.commands);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| {
                 let before = had.text.trim();
@@ -1827,13 +1828,10 @@ impl SessionService {
     /// The chat `session` has something new. Nothing in it says which message a command made, for the engine takes no
     /// id with one: a command whose answer never came is looked for by what the engine keeps of it.
     fn look_for_commands(&mut self, session: &SessionId) {
-        let is_lost = |record: &&SubmissionRecord| {
-            let is_unknown = matches!(record.state, SubmissionState::Unconfirmed { .. });
-            is_unknown && record.command.is_some() && record.submission.session_id.as_ref() == Some(session)
-        };
-        let lost =
-            self.snapshot.submissions.values().filter(is_lost).map(|record| record.submission.message_id.clone());
-        self.lost.extend(lost);
+        let Snapshot { submissions, commands, .. } = &self.snapshot;
+        let is_unknown = |record: &SubmissionRecord| matches!(record.state, SubmissionState::Unconfirmed { .. });
+        let in_chat = commands.iter().filter(|(_, of)| &of.chat == session).map(|(id, _)| id);
+        self.lost.extend(in_chat.filter(|id| submissions.get(*id).is_some_and(is_unknown)).cloned());
     }
 
     /// An outcome learned outside a submit call (event stream). Replays are idempotent.

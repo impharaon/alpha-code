@@ -96,8 +96,14 @@ fn send_job(
     .if_not_begun(move |own, _, _| own.session.prompt_not_sent(&unsent))
 }
 
-fn probe_job(p: Arc<dyn Ports>, r: &SubmissionRecord, w: Option<WindowId>, all: bool) -> Job<ConversationScope> {
-    let (sub, cmd, id) = (r.submission.clone(), r.command.clone(), r.submission.message_id.clone());
+fn probe_job(
+    p: Arc<dyn Ports>,
+    of: (&codepuppy_session::Snapshot, &SubmissionRecord),
+    w: Option<WindowId>,
+    all: bool,
+) -> Job<ConversationScope> {
+    let (sub, id) = (of.1.submission.clone(), of.1.submission.message_id.clone());
+    let cmd = of.0.command_of(&id).cloned();
     Job::on(LaneName::Prompt, move || -> Settle<ConversationScope> {
         let found = codepuppy_session::probe_submission(p.as_ref(), &sub, cmd.as_ref());
         Box::new(move |own, st, ef| {
@@ -273,7 +279,7 @@ impl HostCore {
         if let (Some(p), Some(r)) =
             (self.server.prompts().cloned(), self.conversation.snapshot().latest_submission(&key))
         {
-            self.submit(probe_job(p, r, Some(w), true))?;
+            self.submit(probe_job(p, (self.conversation.snapshot(), r), Some(w), true))?;
         }
         Ok(())
     }
@@ -281,8 +287,9 @@ impl HostCore {
     pub(in crate::application) fn look_for_lost(&mut self) {
         let Some(prompts) = self.server.prompts().cloned() else { return };
         for id in self.conversation.session.take_lost() {
-            if let Some(r) = self.conversation.snapshot().submissions.get(&id).cloned() {
-                self.submit(probe_job(Arc::clone(&prompts), &r, None, false)).ok();
+            let snapshot = self.conversation.snapshot();
+            if let Some(r) = snapshot.submissions.get(&id) {
+                self.submit(probe_job(Arc::clone(&prompts), (snapshot, r), None, false)).ok();
             }
         }
     }
@@ -518,7 +525,7 @@ impl HostCore {
             }
             OutgoingStep::Ask { id, engine, .. } => {
                 let g = *engine;
-                let asked = self.conversation.snapshot().outgoing.get(id).map(OutgoingRecord::to_prepared);
+                let asked = self.conversation.snapshot().prepared(id);
                 let Some(asked) = asked else { return false };
                 let Some(l) = self.server.engine().cloned() else {
                     let ports = self.server.prompts();
@@ -633,7 +640,8 @@ impl HostCore {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);
             return false;
         };
-        let (sent, prompts, check) = (rec.to_prepared(), self.server.prompts().cloned(), self.file_check());
+        let Some(sent) = self.conversation.snapshot().prepared(id) else { return false };
+        let (prompts, check) = (self.server.prompts().cloned(), self.file_check());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
             match (check.holds_back(sent.submission()), &prompts) {

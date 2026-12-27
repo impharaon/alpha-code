@@ -538,6 +538,11 @@ impl SentCommand {
         self.others.values().all(|other| other.had(id) || names && other.name != self.name)
     }
 
+    /// Whether its chat has by now what it had before this command.
+    pub(crate) fn has_seen_all(&self, now: &Self) -> bool {
+        (&self.name, &self.messages, &self.helpers) == (&now.name, &now.messages, &now.helpers)
+    }
+
     /// `other` goes to its chat as `message`.
     pub(crate) fn is_followed_by(&mut self, message: &MessageId, other: &Self) {
         let since = |had: &BTreeSet<String>, before: &BTreeSet<String>| had.difference(before).cloned().collect();

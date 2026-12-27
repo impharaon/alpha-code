@@ -24,11 +24,12 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, ReviewComment};
-use crate::composer::{SentCommand, mentioned_in};
+use crate::composer::mentioned_in;
 use crate::on_its_way::{Repeated, Unclear, since, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::{
-    Draft, DraftKey, LastPress, ModelPick, Press, SessionService, Snapshot, SubmissionRecord, SubmissionState,
+    CommandSent, Draft, DraftKey, LastPress, ModelPick, Press, SessionService, Snapshot, SubmissionRecord,
+    SubmissionState,
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
@@ -204,8 +205,6 @@ impl From<PersistedRepeated> for Repeated {
 pub(crate) struct PersistedUnclear {
     pressed: Press,
     submission: PromptSubmissionSnapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<SentCommand>,
     draft: Draft,
     comments: PersistedClaim,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -217,7 +216,6 @@ impl From<&Unclear> for PersistedUnclear {
         Self {
             pressed: u.pressed,
             submission: u.submission.clone(),
-            command: u.command.clone(),
             draft: u.draft.clone(),
             comments: PersistedClaim::from(&u.comments),
             repeats: u.repeats.clone(),
@@ -230,7 +228,6 @@ impl From<PersistedUnclear> for Unclear {
         Self {
             pressed: u.pressed,
             submission: u.submission,
-            command: u.command,
             draft: u.draft,
             comments: Claim::from(u.comments),
             repeats: u.repeats,
@@ -253,8 +250,6 @@ pub(crate) struct PersistedOutgoing {
     pub(crate) wish: OutgoingWish,
     #[serde(default)]
     pub(crate) starts_chat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) command: Option<SentCommand>,
     #[serde(default)]
     pub(crate) ends_edit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -278,7 +273,6 @@ impl PersistedOutgoing {
             place: rec.persisted_place(),
             wish: rec.wish,
             starts_chat: rec.starts_chat,
-            command: rec.command.clone(),
             ends_edit: rec.ends_edit,
             repeats: rec.repeats.iter().map(PersistedRepeated::from).collect(),
             unclear: rec.unclear.iter().map(PersistedUnclear::from).collect(),
@@ -297,7 +291,6 @@ impl PersistedOutgoing {
             place: self.place,
             wish: self.wish,
             starts_chat: self.starts_chat,
-            command: self.command,
             ends_edit: self.ends_edit,
             repeats: self.repeats.into_iter().map(Repeated::from).collect(),
             unclear: self.unclear.into_iter().map(Unclear::from).collect(),
@@ -428,6 +421,8 @@ pub struct UnsentTexts {
     pressed: Press,
     drafts: BTreeMap<DraftId, KeptDraft>,
     pub(crate) outgoing: BTreeMap<MessageId, PersistedOutgoing>,
+    /// Those of all these messages that are commands.
+    commands: BTreeMap<MessageId, CommandSent>,
     /// The last press each chat got the tier of, where nobody knows what became of another one: whatever is heard of
     /// that in the next run, it says which was the later one.
     last: BTreeMap<SessionId, LastPress>,
@@ -445,6 +440,8 @@ struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outgoing: Vec<PersistedOutgoing>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    commands: BTreeMap<MessageId, CommandSent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last: BTreeMap<SessionId, LastPress>,
 }
 
@@ -452,10 +449,10 @@ impl UnsentTexts {
     /// What the document `bytes` keeps. One of another version, or that cannot be read, keeps nothing.
     pub fn decode(bytes: &[u8]) -> Self {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, outgoing, last, .. } = read.unwrap_or_default();
+        let Document { pressed, mut drafts, outgoing, commands, last, .. } = read.unwrap_or_default();
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Self { pressed, drafts, outgoing, last, deleted: BTreeSet::new() }
+        Self { pressed, drafts, outgoing, commands, last, deleted: BTreeSet::new() }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -464,10 +461,11 @@ impl UnsentTexts {
         let drafts = drafts.map(|(id, kept)| (*id, kept.clone())).collect();
         let outgoing = self.outgoing.values();
         let outgoing = outgoing.filter(|rec| is_there(&rec.key.session) && is_there(&rec.submission.session_id));
-        let mut last = self.last.clone();
+        let (mut last, mut commands) = (self.last.clone(), self.commands.clone());
         last.retain(|chat, _| !self.deleted.contains(chat));
+        commands.retain(|_, of| !self.deleted.contains(&of.chat));
         let (pressed, outgoing) = (self.pressed, outgoing.cloned().collect());
-        let document = Document { v: VERSION, pressed, drafts, outgoing, last };
+        let document = Document { v: VERSION, pressed, drafts, outgoing, commands, last };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
@@ -743,6 +741,20 @@ impl Snapshot {
             !kept.written.is_choice()
         });
         (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
+        // A command is known for as long as something of it is: it may still make something, or it did.
+        let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
+        let repeated = self.outgoing.values().flat_map(|rec| &rec.unclear);
+        let repeated = repeated.chain(self.submissions.values().flat_map(|sent| &sent.unclear));
+        let unclear = unclear.chain(repeated.map(|sent| &sent.submission));
+        let unclear: BTreeSet<MessageId> = unclear.map(|sent| sent.message_id.clone()).collect();
+        let is_there = |id: &MessageId| {
+            self.outgoing.contains_key(id) || self.submissions.contains_key(id) || unclear.contains(id)
+        };
+        let mut commands = std::mem::take(&mut self.commands);
+        commands.retain(|id, _| is_there(id) || self.is_admitted(id));
+        let is_open = |(id, of): &(&MessageId, &CommandSent)| !self.is_admitted(id) && !self.is_gone(&of.chat);
+        self.unsent.commands = commands.iter().filter(is_open).map(|(id, of)| (id.clone(), of.clone())).collect();
+        self.commands = commands;
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
         let unknown = self.unsent.outgoing.values().map(|rec| &rec.submission).chain(unclear);
         let chats: BTreeSet<_> = unknown.filter_map(|sent| sent.session_id.as_ref()).collect();
@@ -837,7 +849,6 @@ impl Snapshot {
         let unclear = unclear.map(|sent| PersistedUnclear {
             pressed: sent.pressed,
             submission: sent.submission.clone(),
-            command: sent.command.clone(),
             draft: sent.confirmed.clone(),
             comments: PersistedClaim::from(&sent.comments),
             repeats: sent.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
@@ -1089,9 +1100,10 @@ impl SessionService {
     /// [`crate::outgoing::plan_outgoing_steps`] says. What was typed in this run already is newer.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, outgoing, last, .. } = texts;
+        let UnsentTexts { pressed, drafts, outgoing, commands, last, .. } = texts;
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
+        self.snapshot.commands.extend(commands);
         for (chat, press) in last {
             self.was_in_tier_since(&chat, press.pressed);
             self.is_pressed_last(&chat, press);
@@ -1141,7 +1153,6 @@ impl SessionService {
                     let sent = Unclear {
                         pressed: rec.pressed,
                         submission: rec.submission.clone(),
-                        command: rec.command.clone(),
                         draft: rec.confirmed.clone(),
                         comments: rec.comments.clone(),
                         repeats: rec.repeats.iter().map(|repeated| repeated.message.clone()).collect(),
@@ -1184,7 +1195,6 @@ impl SessionService {
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,
-            command: sent.command,
             comments: sent.comments,
             repeats,
             unclear,

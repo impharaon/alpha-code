@@ -198,8 +198,6 @@ pub struct SubmissionRecord {
     /// Widest tier of any earlier unconfirmed attempt of this same message id, preserved even if a retry also
     /// ends unconfirmed so a narrower unanswered retry never hides a wider earlier attempt.
     pub(crate) prior_unconfirmed_tier: Option<PermissionTier>,
-    /// The command that may have run, to be looked for.
-    pub command: Option<SentCommand>,
     /// The comments on lines that went along.
     pub(crate) comments: comments::Claim,
     /// The messages that came back whose words it repeats.
@@ -292,10 +290,17 @@ impl HandOver {
     pub(crate) const fn earlier(pressed: Press) -> Self {
         Self { count: 0, earlier: Some(pressed) }
     }
+}
 
-    pub(crate) const fn is_of_this_run(&self) -> bool {
-        self.count > 0
-    }
+/// A message that is a command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandSent {
+    pub(crate) chat: SessionId,
+    pub(crate) pressed: Press,
+    pub(crate) sent: SentCommand,
+    /// It was written down to go out, so an engine may be at it. Before that its chat was only looked at.
+    pub(crate) may_run: bool,
 }
 
 /// The last message of a chat the engine got, and the tier the user sent it in, or one before it that said so.
@@ -391,9 +396,9 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
-    /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
-    /// the engine makes messages of its own of them.
-    commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
+    /// The messages that are commands, by their ids here. Nothing else says that one is a command, and it is known
+    /// before the first one goes out. The engine makes messages of its own of them.
+    commands: BTreeMap<MessageId, CommandSent>,
     /// Monotonic counter ordering sends and confirmed tier switches.
     tier_seq: u64,
     /// The last press whose tier each chat got, in whatever tier the engine is since.
@@ -513,9 +518,29 @@ impl Snapshot {
         if TimestampedIdMint::is_formed_here(message.as_str()) {
             return None;
         }
-        let mut commands = self.commands.iter().rev().filter(|(_, (chat, _))| chat == session);
-        let made_it = commands.find(|(_, (_, before))| !before.contains(message.as_str()));
+        let is_on_its_way = |id: &MessageId| self.outgoing.get(id).is_some_and(|rec| !rec.is_in_draft());
+        let went_out = self.commands.iter().filter(|(id, of)| &of.chat == session && !is_on_its_way(id));
+        let made_it = went_out.filter(|(_, of)| !of.sent.had(message.as_str())).max_by_key(|(_, of)| of.pressed);
         made_it.map(|(command, _)| command).filter(|command| self.is_admitted(command))
+    }
+
+    /// What the message `id` goes or went out as, if it is a command.
+    pub fn command_of(&self, id: &MessageId) -> Option<&SentCommand> {
+        self.commands.get(id).map(|of| &of.sent)
+    }
+
+    /// Whether an engine may have the message `id`, as far as what it is says that: a command that was only looked at
+    /// did not go out.
+    pub(crate) fn may_have_gone(&self, id: &MessageId) -> bool {
+        self.commands.get(id).is_none_or(|of| of.may_run)
+    }
+
+    /// Those of the messages `ids` that are commands.
+    pub(crate) fn commands_of<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a MessageId>,
+    ) -> BTreeMap<MessageId, SentCommand> {
+        ids.into_iter().filter_map(|id| Some((id.clone(), self.command_of(id)?.clone()))).collect()
     }
 
     /// The permission tier the next prompt of `key` goes out in: the one chosen for it, else the one of
@@ -571,7 +596,7 @@ impl Snapshot {
     /// Everything that was pressed here was so after the press `last` of the runs before.
     pub(crate) fn presses_go_on_from(&mut self, last: Press) {
         let Self { outgoing, submissions, last_press, last_agents, last_models, confirmed_tier_seq, unsent, .. } = self;
-        let mut presses: Vec<&mut Press> = Vec::new();
+        let mut presses: Vec<&mut Press> = self.commands.values_mut().map(|of| &mut of.pressed).collect();
         for rec in outgoing.values_mut() {
             presses.push(&mut rec.pressed);
             presses.extend(rec.unclear.iter_mut().map(|sent| &mut sent.pressed));

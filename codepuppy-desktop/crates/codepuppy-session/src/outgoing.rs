@@ -25,7 +25,7 @@ use crate::on_its_way::{Repeated, Unclear, without};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
 use crate::{
-    Command, ControlFailure, DomainError, Draft, DraftKey, Press, Snapshot, StartedChat, SubmissionRecord,
+    Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, Press, Snapshot, StartedChat, SubmissionRecord,
     SubmissionState,
 };
 
@@ -331,7 +331,6 @@ pub struct OutgoingRecord {
     pub place: OutgoingPlace,
     pub wish: OutgoingWish,
     pub(crate) starts_chat: bool,
-    pub(crate) command: Option<SentCommand>,
     pub(crate) ends_edit: bool,
     pub(crate) repeats: Vec<Repeated>,
     pub(crate) unclear: Vec<Unclear>,
@@ -359,7 +358,6 @@ impl OutgoingRecord {
             place: OutgoingPlace::Here { prior_engine: None },
             wish: OutgoingWish::None,
             starts_chat: prepared.starts_chat,
-            command: prepared.command.clone(),
             ends_edit: prepared.ends_edit,
             repeats: prepared.repeats.clone(),
             unclear: prepared.unclear.clone(),
@@ -375,7 +373,7 @@ impl OutgoingRecord {
         }
     }
 
-    pub fn to_prepared(&self) -> PreparedPrompt {
+    pub(crate) fn to_prepared(&self) -> PreparedPrompt {
         let mut submission = self.submission.clone();
         if self.wish == OutgoingWish::Now {
             submission.delivery = PromptDelivery::Steer;
@@ -386,7 +384,7 @@ impl OutgoingRecord {
             submission,
             confirmed: self.confirmed.clone(),
             starts_chat: self.starts_chat,
-            command: self.command.clone(),
+            commands: BTreeMap::new(),
             ends_edit: self.ends_edit,
             comments: self.comments.clone(),
             repeats: self.repeats.clone(),
@@ -442,10 +440,10 @@ impl OutgoingRecord {
         self.disk_dirty = true;
     }
 
-    /// Whether it is a command of an earlier run that was asked for often enough: an engine that could not be read just
-    /// now was read by then.
-    const fn is_never_known(&self) -> bool {
-        self.from_restart && self.command.is_some() && self.failures >= 2
+    /// Whether it is of an earlier run and was asked for often enough, if it is a command: an engine that could not be
+    /// read just now was read by then.
+    const fn was_asked_for(&self) -> bool {
+        self.from_restart && self.failures >= 2
     }
 
     pub(crate) fn note_failure(&mut self, now_ms: u64) {
@@ -828,6 +826,15 @@ fn plan_unknown(
     }
 }
 
+impl Snapshot {
+    /// The message `id` on its way as it goes out, with all that is known of the commands it takes to look for.
+    pub fn prepared(&self, id: &MessageId) -> Option<PreparedPrompt> {
+        let rec = self.outgoing.get(id)?;
+        let messages = rec.unclear.iter().map(|sent| &sent.submission.message_id).chain([id]);
+        Some(PreparedPrompt { commands: self.commands_of(messages), ..rec.to_prepared() })
+    }
+}
+
 impl SessionService {
     /// Updates `OutgoingRecord`s when a new chat slot becomes a session.
     pub fn follow_started_outgoing(&mut self, started: &StartedChat) {
@@ -1015,39 +1022,35 @@ impl SessionService {
     }
 
     /// A turn began in `chat`, which is that of the message `of`, if the engine says so. A command that is with the
-    /// engine has begun with it, unless it is the turn of a message of its own.
+    /// engine has begun with it, unless it is the turn of a message of its own or of one that was there before. What may
+    /// be a command is not known to be one before it was looked at, and that hands it to no engine.
     pub(crate) fn call_begins(&mut self, chat: &SessionId, of: Option<&str>) {
         if of.is_some_and(|of| self.snapshot.is_from_here(of)) {
             return;
         }
-        let here = self.snapshot.outgoing.values_mut().filter(|rec| rec.submission.session_id.as_ref() == Some(chat));
-        let with_the_engine = here.filter(|rec| matches!(rec.active_step, Some(ActiveStep::Send { .. })));
-        with_the_engine.for_each(|rec| rec.has_begun = may_call(&rec.submission));
+        let Snapshot { outgoing, commands, .. } = &mut self.snapshot;
+        let may_begin = |command: &CommandSent| &command.chat == chat && of.is_none_or(|of| !command.sent.had(of));
+        let here = outgoing.iter_mut().filter(|(id, _)| commands.get(*id).is_some_and(may_begin));
+        let with_the_engine = here.filter(|(_, rec)| matches!(rec.active_step, Some(ActiveStep::Send { .. })));
+        with_the_engine.for_each(|(_, rec)| rec.has_begun = true);
     }
 
     /// The command `id` goes to its chat once that is written down. The engine does not say which command a message is
     /// of, so what comes there from now on proves nothing of a command before it whose outcome nobody knows, and
-    /// nothing of this one while the engine may still be at that.
+    /// nothing of this one while an engine may still be at that: of whichever run it is, unless it never went out.
     fn another_command_goes(&mut self, id: &MessageId) {
-        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
-        let Some(rec) = outgoing.get_mut(id) else { return };
-        let (Some(command), chat) = (&mut rec.command, rec.submission.session_id.clone()) else { return };
-        let is_before = |of: &PromptSubmissionSnapshot| chat.is_some() && of.session_id == chat && &of.message_id != id;
-        let is_at_it = |sent: &&SubmissionRecord| is_before(&sent.submission) && sent.seq.is_of_this_run();
-        for sent in submissions.values().filter(is_at_it) {
-            let name = sent.command.as_ref().map(|before| before.name.clone());
-            let as_named = name.map(|name| SentCommand { name, ..SentCommand::default() });
-            command.others.extend(as_named.map(|before| (sent.submission.message_id.clone(), before)));
+        let Snapshot { commands, admitted, .. } = &mut self.snapshot;
+        let Some(mut goes) = commands.remove(id) else { return };
+        goes.may_run = true;
+        let is_known = |id: &MessageId| admitted.values().any(|messages| messages.contains(id));
+        for (before, of) in commands.iter_mut().filter(|(before, of)| of.chat == goes.chat && !is_known(before)) {
+            if of.may_run {
+                let as_named = SentCommand { name: of.sent.name.clone(), ..SentCommand::default() };
+                goes.sent.others.insert(before.clone(), as_named);
+            }
+            of.sent.is_followed_by(id, &goes.sent);
         }
-        let goes = command.clone();
-        let sent = submissions.values_mut().filter(|sent| is_before(&sent.submission));
-        sent.filter_map(|sent| sent.command.as_mut()).for_each(|before| before.is_followed_by(id, &goes));
-        for rec in outgoing.values_mut() {
-            let unclear = rec.unclear.iter_mut().filter(|sent| is_before(&sent.submission));
-            unclear.filter_map(|sent| sent.command.as_mut()).for_each(|before| before.is_followed_by(id, &goes));
-            let before = rec.command.as_mut().filter(|_| is_before(&rec.submission));
-            before.into_iter().for_each(|before| before.is_followed_by(id, &goes));
-        }
+        commands.insert(id.clone(), goes);
     }
 
     /// A queued background job (`Save`, `Send`, `Withdraw`, `Ask`) was refused by a full lane or cancelled
@@ -1146,12 +1149,13 @@ impl SessionService {
             return;
         }
         rec.active_step = None;
+        let is_never_known = rec.was_asked_for() && self.snapshot.commands.contains_key(id);
         if rec.is_only_a_draft() {
             return self.finish_outgoing_return_to_draft(id);
         }
         match outcome {
             // It took no id along, so nobody may ever know. The user says what becomes of it then.
-            QueuedProbe::StillUnknown if rec.is_never_known() => match rec.wish {
+            QueuedProbe::StillUnknown if is_never_known => match rec.wish {
                 OutgoingWish::Drop => self.finish_outgoing_drop(id),
                 _ => self.finish_outgoing_return_to_draft(id),
             },
@@ -1190,6 +1194,10 @@ impl SessionService {
             }
             QueuedProbe::Absent => {
                 rec.clear_backoff();
+                if let Some(command) = self.snapshot.commands.get_mut(id) {
+                    // One that left nothing by now never will.
+                    command.may_run = false;
+                }
                 let was_there_on_gone =
                     !rec.from_restart && matches!(rec.place, OutgoingPlace::There { engine: old } if old != engine);
                 let (wish, from_restart, already_in_draft) = (rec.wish, rec.from_restart, rec.is_in_draft());
@@ -1314,7 +1322,6 @@ impl SessionService {
             sent_before: None,
             sent_before_seq: None,
             prior_unconfirmed_tier: None,
-            command: rec.command.clone(),
             repeats: rec.repeats.clone(),
             unclear: rec.unclear.clone(),
             ends_edit: rec.ends_edit,
@@ -1610,9 +1617,11 @@ impl SessionService {
         if is_current && let Some(HeldBack::Command(command)) = receipt.held_back {
             // It stays on its way to that engine: written down with what it calls it goes out.
             if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
-                rec.command = Some(command);
-                rec.active_step = None;
+                (rec.active_step, rec.has_begun) = (None, false);
                 rec.is_not_saved();
+                let of = rec.submission.session_id.clone().map(|chat| (chat, rec.pressed));
+                let of = of.map(|(chat, pressed)| CommandSent { chat, pressed, sent: command, may_run: false });
+                self.snapshot.commands.extend(of.map(|of| (id.clone(), of)));
             }
             self.snapshot.sync_outgoing_to_unsent();
             return EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
+use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::DraftKey;
@@ -268,6 +269,8 @@ pub(crate) enum TextOwner {
     Automation(AutomationId),
     /// Of this dialog of the Customization Center, about what it shows there.
     Dialog(Shown, PageDialog),
+    /// Of one terminal instance (by full lease including its unique generation).
+    Terminal(ResourceLease),
 }
 
 /// What the input method composes in a text field that is no draft and no setting.
@@ -288,6 +291,8 @@ pub(crate) struct WindowState {
     pub(crate) chat: Option<ChatSlot>,
     /// The input method's open composition in a page text field or the picker's search.
     pub(crate) page_composing: Option<PageComposition>,
+    /// Terminal instance an active IME composition belongs to, so commits never cross tabs.
+    pub(crate) terminal_composing: codepuppy_workspace::TerminalComposition,
     /// The window took the deep-link stream on its first frame.
     pub(crate) links_ready: bool,
     /// What the window still has to open, in the order it was asked.
@@ -317,6 +322,7 @@ impl WindowState {
             columns: Columns::default(),
             chat,
             page_composing: None,
+            terminal_composing: codepuppy_workspace::TerminalComposition::default(),
             links_ready: false,
             opening: VecDeque::new(),
             looking_up: false,
@@ -429,6 +435,7 @@ impl WindowState {
     pub(crate) fn reset_for_data_clear(&mut self) -> LeftInWindow {
         let left = LeftInWindow { parts: self.parts.forget(), chat: self.chat.clone() };
         self.page_composing = None;
+        self.terminal_composing.clear();
         self.presented = None;
         self.on_screen = None;
         self.job_error = None;

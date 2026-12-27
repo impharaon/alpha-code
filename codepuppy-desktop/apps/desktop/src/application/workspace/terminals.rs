@@ -7,9 +7,10 @@ use std::time::Instant;
 
 use codepuppy_ui::{HeldKeys, TerminalAct};
 use codepuppy_workspace::{
-    DEFAULT_TERMINAL_SIZE, FlushOutcome, InputVerdict, ResizeStep, TerminalInstance, TerminalKey, TerminalModes,
-    TerminalMods, TerminalPointerInput, TerminalScreenAct, TerminalScreenAsk, TerminalShown, TerminalSize, WriteStep,
-    next_terminal_after_close, usable_terminals_of,
+    DEFAULT_TERMINAL_SIZE, FlushOutcome, InputVerdict, PointerOutcome, ResizeStep, TerminalBuffer, TerminalImeAction,
+    TerminalImeEvent, TerminalInstance, TerminalKey, TerminalKeyAction, TerminalMods, TerminalPointerInput,
+    TerminalScreenAct, TerminalScreenAsk, TerminalSize, TerminalUserInput, WriteStep, classify_key,
+    merge_usable_terminals, next_terminal_after_close, poll_order,
 };
 use feature_workspace::{TERMINAL_SCREEN_KEY, TerminalPane, TerminalTabView};
 
@@ -17,10 +18,9 @@ use super::*;
 use crate::application::begin::NotNow;
 use crate::application::use_cases::HostEffect;
 use crate::shell::SystemAsk;
+use crate::windows::TextOwner;
 
-/// How long a new terminal waits for the page that says how much room there is. The next frame does.
 const ROOM_WITHIN: Duration = Duration::from_secs(1);
-/// How long one round goes on taking what a program still writes. Then the page shows it.
 const ROUND: Duration = Duration::from_millis(10);
 
 const fn to_terminal_size(size: PtySize) -> TerminalSize {
@@ -35,54 +35,38 @@ const fn mods_of(held: HeldKeys) -> TerminalMods {
     TerminalMods { shift: held.shift, alt: held.alt, ctrl: held.ctrl }
 }
 
-fn verdict_result(verdict: InputVerdict) -> Result<(), HostError> {
-    match verdict {
-        InputVerdict::Accepted => Ok(()),
-        InputVerdict::NotStarted => Err(DomainError::TerminalNotStarted.into()),
-        InputVerdict::WriteFailed => Err(HostError::Interrupted),
-        InputVerdict::Ended { .. } => Err(DomainError::UnknownLease.into()),
-    }
-}
-
-fn to_system_ask(ask: TerminalScreenAsk) -> SystemAsk {
-    match ask {
-        TerminalScreenAsk::Copy(text) => SystemAsk::Copy { text, is_chat: false },
-        TerminalScreenAsk::OpenLink(link) => SystemAsk::OpenLink(link),
-    }
-}
-
 /// The sole place in the host that writes bytes to a terminal's PTY.
 fn write_with(pty: Option<&dyn PtySupervisor>, session: PtySessionHandle) -> impl FnMut(&[u8]) -> WriteStep + '_ {
     move |chunk| match pty {
-        None => WriteStep::Refused,
+        None => WriteStep::NotNow,
         Some(pty) => match pty.write(session, chunk) {
-            Ok(()) => WriteStep::Taken(chunk.len()),
+            Ok(()) => WriteStep::Taken,
             Err(PtyError::UnknownSession) => WriteStep::Ended,
             Err(PtyError::Io(kind)) => WriteStep::from_io_error(kind),
-            Err(PtyError::Spawn(_)) => WriteStep::Refused,
+            Err(PtyError::Spawn(_)) => WriteStep::NotNow,
         },
     }
 }
 
-/// One terminal's domain state paired with its platform handle and pending start.
+/// One terminal's domain state paired with its workspace, platform handle, screen buffer, and pending start.
 pub(super) struct Terminal {
     pub(super) instance: TerminalInstance,
+    workspace: WorkspaceId,
     session: PtySessionHandle,
+    buffer: TerminalBuffer,
     start: Option<Start>,
 }
 
-/// A shell that waits for the size of its terminal.
 struct Start {
-    window: WindowId,
-    workspace: WorkspaceId,
-    lease: ResourceLease,
     spec: PtySessionSpec,
     since: Instant,
 }
 
-/// One round of the terminal lane: `acts` on the screen of `lease`, and what its program writes.
+type PreparedStart = (WindowId, WorkspaceId, ResourceLease, PtySessionSpec, Arc<dyn PtySupervisor>);
+
+/// One round of the terminal lane: one domain-approved resize attempt, queued screen acts, and output.
 struct Round {
-    service: Arc<DesktopWorkspaces>,
+    buffer: TerminalBuffer,
     pty: Arc<dyn PtySupervisor>,
     lease: ResourceLease,
     session: PtySessionHandle,
@@ -91,53 +75,37 @@ struct Round {
     output: Vec<PtyOutputChunk>,
 }
 
-type RoundDone = (Vec<(WindowId, SystemAsk)>, Option<(TerminalSize, ResizeStep)>, Vec<u8>);
+type RoundDone = (Vec<(WindowId, TerminalScreenAsk)>, Option<(TerminalSize, ResizeStep)>, Vec<u8>);
 
 impl Round {
     fn run(self) -> RoundDone {
-        let Self { service, pty, lease, session, size, acts, mut output } = self;
-        let (mut asks, mut acts, mut all_answers) = (Vec::new(), Some(acts), Vec::new());
-        let (mut pending_size, mut resize_result) = (size, None);
+        let Self { buffer, pty, lease, session, size, acts, output } = self;
+        let resize = size.map(|target| {
+            let step = match pty.resize(session, to_pty_size(target)) {
+                Ok(()) => ResizeStep::Applied,
+                Err(PtyError::UnknownSession) => ResizeStep::Unsupported,
+                Err(PtyError::Io(kind)) => ResizeStep::from_io_error(kind),
+                Err(PtyError::Spawn(_)) => ResizeStep::Refused,
+            };
+            (target, step)
+        });
         let until = Instant::now() + ROUND;
-        loop {
-            if let Some(target) = pending_size {
-                let step = match pty.resize(session, to_pty_size(target)) {
-                    Ok(()) => ResizeStep::Applied,
-                    Err(PtyError::Io(ErrorKind::Unsupported) | PtyError::UnknownSession) => ResizeStep::Unsupported,
-                    Err(PtyError::Io(ErrorKind::WouldBlock)) => ResizeStep::NotReady,
-                    Err(_) => ResizeStep::Refused,
-                };
-                if matches!(step, ResizeStep::Applied | ResizeStep::Unsupported) {
-                    pending_size = None;
-                }
-                resize_result = Some((target, step));
-            }
-            let drawn = service.with_terminal(lease.lease_id, |screen| {
-                let pending = acts.take().unwrap_or_default();
-                screen.draw_round(lease.generation, pending, output.iter().map(|c| c.bytes.as_slice()))
-            });
-            let Some(Some((round_asks, answers))) = drawn else { return (asks, resize_result, all_answers) };
-            asks.extend(round_asks.into_iter().map(|(w, ask)| (w, to_system_ask(ask))));
-            all_answers.extend(answers);
-            if Instant::now() >= until {
-                return (asks, resize_result, all_answers);
-            }
-            match pty.take_output(session) {
-                Ok(more) if !more.is_empty() => output = more,
-                Ok(_) | Err(_) => return (asks, resize_result, all_answers),
-            }
-        }
+        let chunks = |v: Vec<PtyOutputChunk>| v.into_iter().map(|c| c.bytes).collect();
+        let (asks, answers) = buffer.drain_round(
+            lease.generation,
+            acts,
+            chunks(output),
+            || Instant::now() < until,
+            || chunks(pty.take_output(session).unwrap_or_default()),
+        );
+        (asks, resize, answers)
     }
 }
 
-fn key_of(event: &KeyEvent) -> Option<(TerminalKey<'_>, TerminalMods)> {
-    let held = HeldKeys::from(event.mods);
-    if held.logo {
-        return None;
-    }
+fn translate_key<'a>(event: &'a KeyEvent, buf: &'a mut [u8; 4]) -> Option<(TerminalKey<'a>, bool)> {
     let key = match &event.key {
-        Key::Text(typed) if held.ctrl && typed == "`" => return None,
-        Key::Text(typed) => TerminalKey::Text(typed),
+        Key::Text(typed) => return Some((TerminalKey::Text(typed), false)),
+        Key::Command(letter) => return Some((TerminalKey::Text(letter.encode_utf8(buf)), true)),
         Key::Enter => TerminalKey::Enter,
         Key::Backspace => TerminalKey::Backspace,
         Key::Tab => TerminalKey::Tab,
@@ -155,47 +123,63 @@ fn key_of(event: &KeyEvent) -> Option<(TerminalKey<'_>, TerminalMods)> {
         Key::Function(number) => TerminalKey::Function(*number),
         _ => return None,
     };
-    Some((key, mods_of(held)))
-}
-
-fn as_control(event: &KeyEvent) -> Option<KeyEvent> {
-    let Key::Command(letter) = event.key else { return None };
-    HeldKeys::from(event.mods).ctrl.then(|| KeyEvent { key: Key::Text(letter.to_string()), mods: event.mods })
+    Some((key, false))
 }
 
 impl WorkspaceScope {
     pub(in crate::application) fn has_running_terminals(&self) -> bool {
-        self.terminals.values().any(|terminal| terminal.instance.is_running())
+        self.terminals.values().any(|t| t.instance.is_running())
+    }
+
+    fn terminal_mut(&mut self, lease: &ResourceLease) -> Option<&mut Terminal> {
+        self.terminals.get_mut(&lease.generation).filter(|t| t.instance.matches_lease(lease))
     }
 
     pub(super) fn terminals_of(&self, window: WindowId, workspace: &WorkspaceId) -> Vec<ResourceLease> {
-        usable_terminals_of(&self.service.snapshot().open, window, workspace)
+        let live = self
+            .terminals
+            .values()
+            .filter(|t| t.workspace == *workspace && t.instance.is_usable_by(window))
+            .map(|t| t.instance.lease().clone());
+        merge_usable_terminals(live, &self.service.snapshot().open, window, workspace)
     }
 
     pub(super) fn terminal_tabs(&self, leases: Vec<ResourceLease>) -> Vec<TerminalTabView> {
         leases
             .into_iter()
             .map(|lease| {
-                let known = self.terminals.get(&lease.lease_id).filter(|t| t.instance.matches_lease(&lease));
-                let title = known.map_or_else(|| String::from("Terminal"), |t| t.instance.title());
-                let (running, ended) =
-                    known.map_or((false, false), |t| (t.instance.is_running(), t.instance.is_ended()));
-                TerminalTabView { title, running, ended, lease }
+                let known = self.terminals.get(&lease.generation).filter(|t| t.instance.matches_lease(&lease));
+                TerminalTabView {
+                    title: known.map_or_else(|| String::from("Terminal"), |t| t.instance.title()),
+                    running: known.is_some_and(|t| t.instance.is_running()),
+                    ended: known.is_some_and(|t| t.instance.is_ended()),
+                    lease,
+                }
             })
             .collect()
     }
 
-    pub(super) fn terminal_pane(&self, lease: LeaseId, has_focus: bool) -> Option<TerminalPane> {
-        let TerminalShown { view, .. } = self.service.terminal(lease)?;
-        let known = self.terminals.get(&lease)?;
-        let fenced = self.pty.as_ref().is_some_and(|pty| pty.is_fenced(known.session));
-        Some(TerminalPane { view, has_focus, shell: known.instance.shell().map(str::to_owned), fenced })
+    pub(super) fn terminal_pane(&self, lease_id: LeaseId, has_focus: bool) -> Option<TerminalPane> {
+        let known = self.terminals.values().rev().find(|t| t.instance.lease().lease_id == lease_id)?;
+        let fenced = !known.instance.is_ended() && self.pty.as_ref().is_some_and(|pty| pty.is_fenced(known.session));
+        Some(TerminalPane {
+            view: known.buffer.shown().view,
+            has_focus,
+            shell: known.instance.shell().map(str::to_owned),
+            fenced,
+        })
+    }
+
+    pub(super) fn drop_terminals(&mut self, window: WindowId, workspace: Option<&WorkspaceId>) {
+        self.terminals.retain(|_, t| {
+            !(t.instance.owner_window() == Some(window) && workspace.is_none_or(|ws| t.workspace == *ws))
+        });
     }
 
     fn selected_in(&self, view: &WorkspaceWindow, window: WindowId, workspace: &WorkspaceId) -> Option<ResourceLease> {
         let leases = self.terminals_of(window, workspace);
         let selected = workspace_binding::selected_terminal(view, leases.iter().map(|lease| lease.lease_id))?;
-        leases.into_iter().find(|lease| lease.lease_id == selected)
+        leases.into_iter().rev().find(|lease| lease.lease_id == selected)
     }
 
     fn shown_terminal(&self, window: WindowId, state: &WindowState) -> Option<ResourceLease> {
@@ -206,41 +190,82 @@ impl WorkspaceScope {
         &self,
         window: WindowId,
         state: &WindowState,
-        on_terminal_tab: bool,
+        on_tab: bool,
         focused: Option<&str>,
     ) -> Option<ResourceLease> {
-        (focused == Some(TERMINAL_SCREEN_KEY) && on_terminal_tab).then(|| self.shown_terminal(window, state)).flatten()
+        (focused == Some(TERMINAL_SCREEN_KEY) && on_tab).then(|| self.shown_terminal(window, state)).flatten()
     }
 
-    fn waiting_terminals(&self, due: impl Fn(&Start) -> bool) -> Vec<LeaseId> {
-        self.terminals.iter().filter(|(_, t)| t.start.as_ref().is_some_and(&due)).map(|(id, _)| *id).collect()
+    fn waiting_terminals(&self, due: impl Fn(&Terminal, &Start) -> bool) -> Vec<LeaseGeneration> {
+        self.terminals.iter().filter(|(_, t)| t.start.as_ref().is_some_and(|s| due(t, s))).map(|(g, _)| *g).collect()
     }
 
+    /// Releases a terminal and removes its tab (when closed by the user or when startup fails).
     fn release_terminal_once(&mut self, workspace: &WorkspaceId, lease: &ResourceLease) -> Result<(), HostError> {
-        if let Some(terminal) = self.terminals.get_mut(&lease.lease_id).filter(|t| t.instance.matches_lease(lease))
-            && terminal.instance.take_lease_for_release().is_none()
+        if let Some(t) = self.terminal_mut(lease)
+            && t.instance.take_lease_for_release().is_none()
         {
+            self.terminals.remove(&lease.generation);
             return Ok(());
         }
         self.release_terminal(workspace, lease)
     }
 
-    fn prepare_start(&mut self, lease: LeaseId, size: PtySize) -> Option<(Start, Arc<dyn PtySupervisor>)> {
+    fn prepare_start(&mut self, generation: LeaseGeneration, size: PtySize) -> Option<PreparedStart> {
         let has_pty = self.pty.is_some();
-        let terminal = self.terminals.get_mut(&lease)?;
-        let start = terminal.start.take()?;
-        let started = terminal.instance.begin_start(to_terminal_size(size), has_pty);
-        self.service.with_terminal(start.lease.lease_id, |screen| screen.resize(size.columns, size.rows));
-        started.and(self.pty.clone()).map(|pty| (start, pty))
+        let t = self.terminals.get_mut(&generation)?;
+        let start = t.start.take()?;
+        let started = t.instance.begin_start(to_terminal_size(size), has_pty);
+        t.buffer.change(|screen| screen.resize(size.columns, size.rows));
+        let window = t.instance.owner_window()?;
+        started
+            .and(self.pty.clone())
+            .map(|pty| (window, t.workspace.clone(), t.instance.lease().clone(), start.spec, pty))
     }
 }
 
 impl Own<'_, WorkspaceScope> {
     fn redraw_terminal_owners(&mut self, lease: LeaseId) {
         for window in self.windows() {
-            let folder = self.chat(window).map(|chat| chat.workspace.clone());
-            if folder.is_some_and(|ws| self.terminals_of(window, &ws).iter().any(|l| l.lease_id == lease)) {
+            if self
+                .chat(window)
+                .map(|c| c.workspace.clone())
+                .is_some_and(|ws| self.terminals_of(window, &ws).iter().any(|l| l.lease_id == lease))
+            {
                 self.redraw(window);
+            }
+        }
+    }
+
+    /// Releases the active PTY/workspace lease once on natural program exit while keeping the ended tab readable.
+    fn end_terminal(&mut self, generation: LeaseGeneration, lease_id: LeaseId) {
+        if let Some((workspace, lease)) = self
+            .terminals
+            .get_mut(&generation)
+            .and_then(|t| Some((t.workspace.clone(), t.instance.take_lease_for_release()?)))
+        {
+            let _ = self.service.handle(WorkspaceCommand::ReleaseLease {
+                workspace,
+                lease: lease.lease_id,
+                generation: lease.generation,
+            });
+            self.leases.release(lease.lease_id, lease.generation);
+        }
+        self.redraw_terminal_owners(lease_id);
+    }
+
+    fn settle_flush(&mut self, lease: &ResourceLease, outcome: FlushOutcome, effects: &mut Effects) -> bool {
+        match outcome {
+            FlushOutcome::Ready => true,
+            FlushOutcome::UnknownWrite(who) => {
+                if let Some(window) = who {
+                    effects.settle(HostEffect::Tell { window, error: HostError::Interrupted });
+                }
+                true
+            }
+            FlushOutcome::SessionEnded => {
+                self.end_terminal(lease.generation, lease.lease_id);
+                false
             }
         }
     }
@@ -255,86 +280,78 @@ impl Own<'_, WorkspaceScope> {
         self.service
             .handle(WorkspaceCommand::AcquireLease { workspace: chat.workspace.clone(), lease: lease.clone() })?;
         self.leases.record(chat.workspace.clone(), lease.clone());
-        let folder = PathBuf::from(chat.directory.as_str());
+        let buffer = self.service.terminal_buffer(lease.lease_id).unwrap_or_default();
+        buffer.bind(lease.generation, DEFAULT_TERMINAL_SIZE);
         let (scope, part) = self.both(window).ok_or(HostError::UnknownWindow)?;
         (part.view.selected_terminal, part.view.tab) = (Some(lease.lease_id), WorkspaceTab::Terminal);
-        let (room, spec) = (part.room, interactive_shell(&folder, to_pty_size(DEFAULT_TERMINAL_SIZE)));
-        let taken = others.iter().filter_map(|other| scope.terminals.get(&other.lease_id)).map(|t| t.instance.number());
-        let shell = spec.program.file_stem().map(|name| name.to_string_lossy().into_owned());
-        let start = Start { window, workspace: chat.workspace, lease: lease.clone(), spec, since: Instant::now() };
-        let terminal = Terminal {
-            instance: TerminalInstance::new(lease.clone(), taken, shell),
-            session: PtySessionHandle::from(&lease),
-            start: Some(start),
-        };
-        scope.terminals.insert(lease.lease_id, terminal);
-        scope.service.with_terminal(lease.lease_id, |screen| {
-            screen.bind_generation(lease.generation);
-            screen.resize(DEFAULT_TERMINAL_SIZE.columns, DEFAULT_TERMINAL_SIZE.rows);
-        });
+        let (room, spec) =
+            (part.room, interactive_shell(&PathBuf::from(chat.directory.as_str()), to_pty_size(DEFAULT_TERMINAL_SIZE)));
+        let taken = others.iter().filter_map(|o| scope.terminals.get(&o.generation)).map(|t| t.instance.number());
+        let shell = spec.program.file_stem().map(|n| n.to_string_lossy().into_owned());
+        scope.terminals.insert(
+            lease.generation,
+            Terminal {
+                instance: TerminalInstance::new(lease.clone(), taken, shell),
+                workspace: chat.workspace,
+                session: PtySessionHandle::from(&lease),
+                buffer,
+                start: Some(Start { spec, since: Instant::now() }),
+            },
+        );
         Ok(room)
     }
 
-    pub(super) fn terminal_opened(
+    fn terminal_opened(
         &mut self,
         workspace: &WorkspaceId,
         lease: &ResourceLease,
         opened_size: TerminalSize,
         opened: Result<PtySessionHandle, DomainError>,
+        effects: &mut Effects,
     ) -> Option<HostError> {
         let held = self.service.snapshot().open.iter().any(|open| open.terminals.contains(lease));
-        match (opened, held) {
-            (Ok(session), true) => {
+        match opened {
+            Ok(session) => {
                 let pty = self.pty.clone();
-                let settled =
-                    self.terminals.get_mut(&lease.lease_id).filter(|t| t.instance.matches_lease(lease)).and_then(|t| {
-                        t.session = session;
-                        t.instance.on_opened(lease.generation, opened_size, write_with(pty.as_deref(), session))
-                    });
-                match settled {
-                    Some(true) => self.redraw_terminal_owners(lease.lease_id),
-                    Some(false) => {}
+                let outcome = held.then(|| self.terminal_mut(lease)).flatten().and_then(|t| {
+                    t.session = session;
+                    t.instance.on_opened(lease.generation, opened_size, write_with(pty.as_deref(), session))
+                });
+                match outcome {
+                    Some(flush) if self.settle_flush(lease, flush, effects) => {
+                        effects.look_again(WorkspaceEffect::TerminalDrawn(lease.lease_id));
+                    }
+                    Some(_) => {}
                     None => {
-                        if let Some(pty) = &pty {
-                            pty.release(session, TERMINAL_GRACE).ok();
-                        }
+                        pty.map(|p| p.release(session, TERMINAL_GRACE));
                     }
                 }
                 None
             }
-            (Ok(session), false) => {
-                if let Some(pty) = &self.pty {
-                    pty.release(session, TERMINAL_GRACE).ok();
-                }
-                None
-            }
-            (Err(error), true) => {
+            Err(error) if held => {
+                self.redraw_terminal_owners(lease.lease_id);
                 self.release_terminal_once(workspace, lease).ok();
                 Some(error.into())
             }
-            (Err(_), false) => None,
+            Err(_) => None,
         }
     }
 
     fn round_done(&mut self, lease: ResourceLease, (asks, resize, answers): RoundDone, effects: &mut Effects) {
         let pty = self.pty.clone();
-        let settled = self.terminals.get_mut(&lease.lease_id).and_then(|t| {
+        let Some(outcome) = self.terminals.get_mut(&lease.generation).and_then(|t| {
             t.instance.finish_round(lease.generation, resize, &answers, write_with(pty.as_deref(), t.session))
-        });
-        let Some(outcome) = settled else { return };
-        if outcome.just_ended {
-            self.redraw_terminal_owners(lease.lease_id);
-        }
+        }) else {
+            return;
+        };
+        self.settle_flush(&lease, outcome.flush, effects);
         effects.look_again(WorkspaceEffect::TerminalDrawn(lease.lease_id));
         for (window, ask) in asks {
+            let ask = match ask {
+                TerminalScreenAsk::Copy(text) => SystemAsk::Copy { text, is_chat: false },
+                TerminalScreenAsk::OpenLink(link) => SystemAsk::OpenLink(link),
+            };
             effects.raise(HostEffect::AskSystem { window, ask });
-        }
-    }
-
-    fn round_lost(&mut self, lease: ResourceLease, effects: &mut Effects) {
-        if let Some(terminal) = self.terminals.get_mut(&lease.lease_id).filter(|t| t.instance.matches_lease(&lease)) {
-            terminal.instance.cancel_round();
-            effects.look_again(WorkspaceEffect::TerminalDrawn(lease.lease_id));
         }
     }
 
@@ -349,116 +366,54 @@ impl Own<'_, WorkspaceScope> {
         self.release_terminal_once(&workspace, lease)
     }
 
-    fn deliver_input(
-        &mut self,
-        lease: &ResourceLease,
-        send: impl FnOnce(
-            &mut TerminalInstance,
-            TerminalModes,
-            bool,
-            &mut dyn FnMut(&[u8]) -> WriteStep,
-        ) -> Option<InputVerdict>,
-    ) -> Option<(Result<(), HostError>, bool)> {
-        let Some(shown) = self.service.terminal(lease.lease_id) else {
-            return Some((Err(DomainError::UnknownLease.into()), false));
-        };
-        let pty = self.pty.clone();
-        let Some(terminal) = self.terminals.get_mut(&lease.lease_id).filter(|t| t.instance.matches_lease(lease)) else {
-            return Some((Err(DomainError::UnknownLease.into()), false));
-        };
-        let mut writer = write_with(pty.as_deref(), terminal.session);
-        let verdict = send(&mut terminal.instance, shown.modes, pty.is_some(), &mut writer)?;
-        let draw = verdict == InputVerdict::Accepted && terminal.instance.note_accepted_input(&shown);
-        if matches!(verdict, InputVerdict::Ended { just_ended: true }) {
-            self.redraw_terminal_owners(lease.lease_id);
-        }
-        Some((verdict_result(verdict), draw))
-    }
-
-    fn act_on_terminal(
-        &mut self,
-        window: WindowId,
-        lease: &ResourceLease,
-        input: TerminalPointerInput,
-    ) -> Result<bool, HostError> {
-        let workspace = self.chat(window).ok_or(HostError::NoWorkspace)?.workspace.clone();
-        if !self.terminals_of(window, &workspace).contains(lease) {
-            return Err(DomainError::UnknownLease.into());
-        }
-        let shown = self.service.terminal(lease.lease_id).ok_or(DomainError::UnknownLease)?;
-        let pty = self.pty.clone();
-        let terminal = self
-            .terminals
-            .get_mut(&lease.lease_id)
-            .filter(|t| t.instance.matches_lease(lease))
-            .ok_or(DomainError::UnknownLease)?;
-        let writer = write_with(pty.as_deref(), terminal.session);
-        let (just_ended, draw) = terminal.instance.handle_pointer(window, &shown, input, pty.is_some(), writer);
-        if just_ended {
-            self.redraw_terminal_owners(lease.lease_id);
-        }
-        Ok(draw)
-    }
-
-    fn poll_sizes_and_input(&mut self) {
+    fn poll_sizes_and_input(&mut self) -> Vec<WindowId> {
         for window in self.windows() {
-            let Some(workspace) = self.chat(window).map(|chat| chat.workspace.clone()) else { continue };
-            let target = self
-                .both(window)
-                .and_then(|(scope, part)| Some((part.room?, scope.selected_in(&part.view, window, &workspace)?)));
-            if let Some((room, lease)) = target
-                && let Some(t) = self.terminals.get_mut(&lease.lease_id).filter(|t| t.instance.matches_lease(&lease))
+            if let Some(ws) = self.chat(window).map(|c| c.workspace.clone())
+                && let Some((room, lease)) =
+                    self.both(window).and_then(|(s, p)| Some((p.room?, s.selected_in(&p.view, window, &ws)?)))
+                && let Some(t) = self.terminal_mut(&lease)
             {
                 t.instance.want_size(to_terminal_size(room));
             }
         }
         let pty = self.pty.clone();
-        let mut ended = Vec::new();
-        for (lease, terminal) in &mut self.terminals {
-            if terminal.instance.is_running()
-                && terminal.instance.has_pending_input()
-                && terminal.instance.flush_input(write_with(pty.as_deref(), terminal.session))
-                    == FlushOutcome::SessionEnded
-            {
-                ended.push(*lease);
-            }
-        }
-        for lease in ended {
-            self.redraw_terminal_owners(lease);
-        }
-    }
-
-    fn prepare_round(&mut self, lease: LeaseId) -> Option<Round> {
-        let pty = self.pty.clone()?;
-        let (is_running, session, in_round) = {
-            let terminal = self.terminals.get(&lease)?;
-            (terminal.instance.is_running(), terminal.session, terminal.instance.in_round())
-        };
-        if in_round {
-            return None;
-        }
-        let output = if is_running {
-            match pty.take_output(session) {
-                Ok(chunks) => chunks,
-                Err(_) => {
-                    if let Some(terminal) = self.terminals.get_mut(&lease) {
-                        terminal.instance.mark_ended();
-                    }
-                    self.redraw_terminal_owners(lease);
-                    Vec::new()
+        let (mut ended, mut failed) = (Vec::new(), Vec::new());
+        for (&gen_num, t) in &mut self.terminals {
+            if t.instance.is_running() && t.instance.has_pending_input() {
+                match t.instance.flush_input(write_with(pty.as_deref(), t.session)) {
+                    FlushOutcome::Ready => {}
+                    FlushOutcome::UnknownWrite(who) => failed.extend(who),
+                    FlushOutcome::SessionEnded => ended.push((gen_num, t.instance.lease().lease_id)),
                 }
             }
+        }
+        for (gen_num, lease_id) in ended {
+            self.end_terminal(gen_num, lease_id);
+        }
+        failed
+    }
+
+    fn prepare_round(&mut self, generation: LeaseGeneration) -> Option<Round> {
+        let pty = self.pty.clone()?;
+        let (running, session, lease_id) = {
+            let t = self.terminals.get(&generation).filter(|t| !t.instance.in_round())?;
+            (t.instance.is_running(), t.session, t.instance.lease().lease_id)
+        };
+        let output = if running {
+            pty.take_output(session).unwrap_or_else(|_| {
+                self.end_terminal(generation, lease_id);
+                Vec::new()
+            })
         } else {
             Vec::new()
         };
-        let service = Arc::clone(&self.service);
-        let terminal = self.terminals.get_mut(&lease)?;
-        let (size, acts) = terminal.instance.take_round(pty.takes_size(terminal.session), !output.is_empty())?;
+        let t = self.terminals.get_mut(&generation)?;
+        let (size, acts) = t.instance.take_round(pty.takes_size(t.session), !output.is_empty())?;
         Some(Round {
-            service,
+            buffer: t.buffer.clone(),
             pty,
-            lease: terminal.instance.lease().clone(),
-            session: terminal.session,
+            lease: t.instance.lease().clone(),
+            session: t.session,
             size,
             acts,
             output,
@@ -469,13 +424,13 @@ impl Own<'_, WorkspaceScope> {
 impl HostCore {
     pub(super) fn terminal_drawn(&mut self, lease: LeaseId) {
         for window in self.windows.ids() {
-            let shows = self.rail_page(window) == Some(WorkspaceTab::Terminal)
+            if self.rail_page(window) == Some(WorkspaceTab::Terminal)
                 && self
                     .windows
                     .get(&window)
                     .and_then(|s| self.workspace.shown_terminal(window, s))
-                    .is_some_and(|l| l.lease_id == lease);
-            if shows {
+                    .is_some_and(|l| l.lease_id == lease)
+            {
                 self.windows.redraw(window);
             }
         }
@@ -485,11 +440,15 @@ impl HostCore {
         self.own::<WorkspaceScope>().close_terminal(window, lease)
     }
 
-    pub(in crate::application) fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
+    pub(in crate::application) fn typed_terminal(
+        &self,
+        window: WindowId,
+        focused: Option<&str>,
+    ) -> Option<ResourceLease> {
         let on_tab = self.rail_page(window) == Some(WorkspaceTab::Terminal);
         let lease = self.workspace.focused_terminal(window, self.windows.get(&window)?, on_tab, focused)?;
-        let t = self.workspace.terminals.get(&lease.lease_id)?;
-        (t.instance.matches_lease(&lease) && t.instance.accepts_typing()).then_some(lease.lease_id)
+        let t = self.workspace.terminals.get(&lease.generation)?;
+        (t.instance.matches_lease(&lease) && t.instance.accepts_typing()).then_some(lease)
     }
 
     pub(super) fn new_terminal(&mut self, window: WindowId) -> Result<(), HostError> {
@@ -497,29 +456,31 @@ impl HostCore {
         let lease = ResourceLease {
             lease_id: self.kernel.ids.mint_lease_id(),
             owner: LeaseOwner::Window { id: window },
-            generation: LeaseGeneration::new(1),
+            generation: self.workspace.service.next_terminal_generation(),
         };
-        let lease_id = lease.lease_id;
+        let generation = lease.generation;
         let room = self.own::<WorkspaceScope>().create_terminal(window, chat, lease)?;
         self.windows.ask_system(window, SystemAsk::Focus(TERMINAL_SCREEN_KEY));
-        room.map_or(Ok(()), |room| self.start_terminal(lease_id, room))
+        room.map_or(Ok(()), |room| self.start_terminal(generation, room))
     }
 
-    fn start_terminal(&mut self, lease: LeaseId, size: PtySize) -> Result<(), HostError> {
-        let Some((Start { window, workspace, lease, spec, .. }, pty)) = self.workspace.prepare_start(lease, size)
-        else {
+    fn start_terminal(&mut self, generation: LeaseGeneration, size: PtySize) -> Result<(), HostError> {
+        let Some((window, workspace, lease, spec, pty)) = self.workspace.prepare_start(generation, size) else {
             return Ok(());
         };
-        let (unstarted, started) = ((workspace.clone(), lease.clone()), (workspace.clone(), lease.clone()));
-        let opened_size = to_terminal_size(size);
+        let (unstarted, started, opened_size) =
+            ((workspace.clone(), lease.clone()), (workspace.clone(), lease.clone()), to_terminal_size(size));
         let open = move || -> Settle<WorkspaceScope> {
             let ((workspace, lease), spec) = (started, PtySessionSpec { size, ..spec });
             let opened = pty.open(&lease, &spec).map_err(|error| terminal_not_started(&spec.working_dir, error));
-            Box::new(move |own, _, _| own.terminal_opened(&workspace, &lease, opened_size, opened))
+            Box::new(move |own, _, effects| own.terminal_opened(&workspace, &lease, opened_size, opened, effects))
         };
-        let open = Job::on(LaneName::Folder, open).asked_in(window).across_engine().if_lost(move |own, _, _| {
-            own.release_terminal_once(&unstarted.0, &unstarted.1).ok();
-        });
+        let open = Job::on(LaneName::Folder, open).asked_in(window).across_engine().draws_what_it_says().if_lost(
+            move |own, _, _| {
+                own.redraw_terminal_owners(unstarted.1.lease_id);
+                own.release_terminal_once(&unstarted.0, &unstarted.1).ok();
+            },
+        );
         let submitted = self.submit(open);
         if submitted.is_err() {
             self.workspace.release_terminal_once(&workspace, &lease).ok();
@@ -534,14 +495,14 @@ impl HostCore {
         act: TerminalAct,
     ) -> Result<(), HostError> {
         let workspace = self.chat_of(window)?.workspace;
-        if !self.workspace.terminals_of(window, &workspace).contains(lease) {
-            return Err(DomainError::UnknownLease.into());
-        }
+        let pty = self.workspace.pty.clone();
+        let t = self
+            .workspace
+            .terminal_mut(lease)
+            .filter(|t| t.workspace == workspace && t.instance.is_usable_by(window))
+            .ok_or(DomainError::UnknownLease)?;
         let input = match act {
-            TerminalAct::Fits { columns, rows } => {
-                self.workspace.service.terminal(lease.lease_id).ok_or(DomainError::UnknownLease)?;
-                return self.fit_terminal(window, PtySize { columns, rows });
-            }
+            TerminalAct::Fits { columns, rows } => return self.fit_terminal(window, PtySize { columns, rows }),
             TerminalAct::Press { at, clicks, held } => {
                 TerminalPointerInput::Press { at: at.point, row: at.row, clicks, mods: mods_of(held) }
             }
@@ -563,8 +524,16 @@ impl HostCore {
                 TerminalPointerInput::Wheel { column: at.point.column, row: at.row, lines, mods: mods_of(held) }
             }
         };
-        if self.own::<WorkspaceScope>().act_on_terminal(window, lease, input)? {
-            self.draw_terminal(lease.lease_id);
+        let shown = t.buffer.shown();
+        let PointerOutcome { verdict, has_screen_work } =
+            t.instance.handle_pointer(window, &shown, input, pty.is_some(), write_with(pty.as_deref(), t.session));
+        if matches!(verdict, Some(InputVerdict::Ended { just_ended: true })) {
+            self.own::<WorkspaceScope>().end_terminal(lease.generation, lease.lease_id);
+        } else if matches!(verdict, Some(InputVerdict::WriteFailed)) {
+            return Err(HostError::Interrupted);
+        }
+        if has_screen_work {
+            self.draw_terminal(lease.generation);
         }
         Ok(())
     }
@@ -574,38 +543,36 @@ impl HostCore {
             part.room = Some(size);
         }
         self.workspace
-            .waiting_terminals(|start| start.window == window)
+            .waiting_terminals(|t, _| t.instance.owner_window() == Some(window))
             .into_iter()
-            .try_for_each(|lease| self.start_terminal(lease, size))
+            .try_for_each(|g| self.start_terminal(g, size))
     }
 
     pub(super) fn poll_terminals(&mut self) {
         if self.may_begin() != Err(NotNow::Clearing) {
-            for lease in self.workspace.waiting_terminals(|start| start.since.elapsed() > ROOM_WITHIN) {
+            for generation in self.workspace.waiting_terminals(|_, s| s.since.elapsed() > ROOM_WITHIN) {
                 if self.kernel.lanes.folder.has_room().is_ok() {
-                    self.start_terminal(lease, to_pty_size(DEFAULT_TERMINAL_SIZE)).ok();
+                    self.start_terminal(generation, to_pty_size(DEFAULT_TERMINAL_SIZE)).ok();
                 }
             }
         }
-        self.own::<WorkspaceScope>().poll_sizes_and_input();
-        let mut leases: Vec<LeaseId> = self.workspace.terminals.keys().copied().collect();
-        let last = self.workspace.last_turn;
-        let before = leases.partition_point(|lease| Some(*lease) <= last);
-        leases.rotate_left(before);
-        for lease in leases {
+        for window in self.own::<WorkspaceScope>().poll_sizes_and_input() {
+            self.windows.tell(window, HostError::Interrupted);
+        }
+        for generation in poll_order(self.workspace.terminals.keys().copied(), self.workspace.last_turn) {
             if self.kernel.lanes.terminal.has_room().is_err() {
                 return;
             }
-            self.workspace.last_turn = Some(lease);
-            self.draw_terminal(lease);
+            self.workspace.last_turn = Some(generation);
+            self.draw_terminal(generation);
         }
     }
 
-    fn draw_terminal(&mut self, lease: LeaseId) {
+    fn draw_terminal(&mut self, generation: LeaseGeneration) {
         if self.kernel.lanes.terminal.has_room().is_err() {
             return;
         }
-        let Some(round) = self.own::<WorkspaceScope>().prepare_round(lease) else { return };
+        let Some(round) = self.own::<WorkspaceScope>().prepare_round(generation) else { return };
         let (settled_lease, lost_lease) = (round.lease.clone(), round.lease.clone());
         let draw = move || -> Settle<WorkspaceScope> {
             let done = round.run();
@@ -614,113 +581,130 @@ impl HostCore {
                 None
             })
         };
-        let lost =
-            move |own: &mut Own<'_, WorkspaceScope>, _, effects: &mut Effects| own.round_lost(lost_lease, effects);
+        let lost = move |own: &mut Own<'_, WorkspaceScope>, _, effects: &mut Effects| {
+            if let Some(t) = own.terminal_mut(&lost_lease) {
+                t.instance.cancel_round();
+                effects.look_again(WorkspaceEffect::TerminalDrawn(lost_lease.lease_id));
+            }
+        };
         let job = Job::on(LaneName::Terminal, draw).within(&[]).if_lost(lost).draws_what_it_says();
         if self.submit(job).is_err()
-            && let Some(terminal) = self.workspace.terminals.get_mut(&lease)
+            && let Some(t) = self.workspace.terminals.get_mut(&generation)
         {
-            terminal.instance.cancel_round();
+            t.instance.cancel_round();
         }
     }
 }
 
 impl DesktopHost {
-    fn send_to_terminal(
-        &self,
-        window: WindowId,
-        target: Option<ResourceLease>,
-        send: impl FnOnce(
-            &mut TerminalInstance,
-            TerminalModes,
-            bool,
-            &mut dyn FnMut(&[u8]) -> WriteStep,
-        ) -> Option<InputVerdict>,
-    ) -> bool {
+    fn send_input(&self, window: WindowId, target: Option<ResourceLease>, input: TerminalUserInput<'_>) -> bool {
+        let Some(lease) = target else { return false };
         let outcome = {
             let mut core = self.core.borrow_mut();
-            let Some(lease) = target else { return false };
-            let Some((res, draw)) = core.own::<WorkspaceScope>().deliver_input(&lease, send) else { return false };
-            if draw {
-                core.draw_terminal(lease.lease_id);
+            let pty = core.workspace.pty.clone();
+            match core.workspace.terminal_mut(&lease) {
+                None => Err(DomainError::UnknownLease.into()),
+                Some(t) => {
+                    let shown = t.buffer.shown();
+                    let Some((verdict, draw)) = t.instance.handle_user_input(
+                        Some(window),
+                        &shown,
+                        input,
+                        pty.is_some(),
+                        write_with(pty.as_deref(), t.session),
+                    ) else {
+                        return false;
+                    };
+                    if matches!(verdict, InputVerdict::Ended { just_ended: true }) {
+                        core.own::<WorkspaceScope>().end_terminal(lease.generation, lease.lease_id);
+                    }
+                    if draw {
+                        core.draw_terminal(lease.generation);
+                    }
+                    match verdict {
+                        InputVerdict::Accepted => Ok(()),
+                        InputVerdict::NotStarted => Err(DomainError::TerminalNotStarted.into()),
+                        InputVerdict::WriteFailed => Err(HostError::Interrupted),
+                        InputVerdict::Ended { .. } => Err(DomainError::UnknownLease.into()),
+                    }
+                }
             }
-            res
         };
-        match outcome {
-            Ok(()) => true,
-            Err(error) => {
-                self.record_intent_result(window, Err(error));
-                false
-            }
+        if let Err(error) = outcome {
+            self.record_intent_result(window, Err(error));
+            return false;
         }
+        true
     }
 
-    fn focused_lease(&self, window: WindowId, focused: Option<&str>) -> Option<ResourceLease> {
-        let core = self.core.borrow();
-        let on_tab = core.rail_page(window) == Some(WorkspaceTab::Terminal);
-        core.workspace.focused_terminal(window, core.windows.get(&window)?, on_tab, focused)
+    fn send_focused(&self, window: WindowId, focused: Option<&str>, input: TerminalUserInput<'_>) -> bool {
+        let target = {
+            let mut core = self.core.borrow_mut();
+            let on_tab = core.rail_page(window) == Some(WorkspaceTab::Terminal);
+            if let Some(s) = core.windows.get_mut(&window) {
+                s.terminal_composing.clear();
+            }
+            core.windows.get(&window).and_then(|s| core.workspace.focused_terminal(window, s, on_tab, focused))
+        };
+        self.send_input(window, target, input)
     }
 
     pub(crate) fn key_in_terminal(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
-        let held = HeldKeys::from(event.mods);
-        let control = as_control(event);
-        let effective = control.as_ref().unwrap_or(event);
-        let is = |wanted: char| match &effective.key {
-            Key::Text(typed) => typed.chars().eq([wanted]) || typed.chars().eq([wanted.to_ascii_uppercase()]),
-            Key::Command(letter) => *letter == wanted,
-            _ => false,
-        };
-        if is('c') && (held.logo || (held.ctrl && held.shift)) {
-            if focused != Some(TERMINAL_SCREEN_KEY) {
-                return false;
+        let (held, mut cmd) = (HeldKeys::from(event.mods), [0u8; 4]);
+        let Some((key, is_command)) = translate_key(event, &mut cmd) else { return false };
+        match classify_key(key, mods_of(held), held.logo, is_command) {
+            None => false,
+            Some(TerminalKeyAction::Copy) => {
+                let mut core = self.core.borrow_mut();
+                let lease = (focused == Some(TERMINAL_SCREEN_KEY))
+                    .then(|| core.windows.get(&window).and_then(|s| core.workspace.shown_terminal(window, s)))
+                    .flatten();
+                let Some(lease) = lease else { return false };
+                if let Some(t) = core.workspace.terminal_mut(&lease) {
+                    t.instance.queue_act(TerminalScreenAct::Copy(window));
+                    core.draw_terminal(lease.generation);
+                }
+                true
             }
-            let mut core = self.core.borrow_mut();
-            let lease = core.windows.get(&window).and_then(|s| core.workspace.shown_terminal(window, s));
-            let Some(lease) = lease else { return false };
-            if let Some(t) =
-                core.workspace.terminals.get_mut(&lease.lease_id).filter(|t| t.instance.matches_lease(&lease))
-            {
-                t.instance.queue_act(TerminalScreenAct::Copy(window));
-                core.draw_terminal(lease.lease_id);
+            Some(TerminalKeyAction::Send(key, mods)) => {
+                self.send_focused(window, focused, TerminalUserInput::Key(key, mods))
             }
-            return true;
         }
-        if control.is_some() && is('v') {
-            return false;
-        }
-        let Some((key, mods)) = key_of(effective) else { return false };
-        let lease = self.focused_lease(window, focused);
-        self.send_to_terminal(window, lease, |inst, modes, has_pty, w| inst.send_key(modes, key, mods, has_pty, w))
     }
 
     pub(crate) fn paste_in_terminal(&self, window: WindowId, text: &str, focused: Option<&str>) -> bool {
-        let lease = self.focused_lease(window, focused);
-        self.send_to_terminal(window, lease, |inst, modes, has_pty, w| Some(inst.send_paste(modes, text, has_pty, w)))
+        self.send_focused(window, focused, TerminalUserInput::Paste(text))
     }
 
     pub(crate) fn ime_in_terminal(&self, window: WindowId, event: &Ime, focused: Option<&str>) -> bool {
-        let Some(lease) = self.focused_lease(window, focused) else { return false };
-        let ended = {
-            let core = self.core.borrow();
-            core.workspace
-                .terminals
-                .get(&lease.lease_id)
-                .is_none_or(|t| !t.instance.matches_lease(&lease) || !t.instance.accepts_typing())
-        };
-        if ended {
-            if matches!(event, Ime::Commit(text) if !text.is_empty()) {
-                self.record_intent_result(window, Err(DomainError::UnknownLease.into()));
-            }
+        if focused != Some(TERMINAL_SCREEN_KEY) {
             return false;
         }
-        let taken = self.compose_in_page(window, TERMINAL_SCREEN_KEY, false, event);
-        match event {
-            Ime::Commit(text) if !text.is_empty() => {
-                self.send_to_terminal(window, Some(lease), |inst, _, has_pty, w| {
-                    Some(inst.accept_bytes(text.as_bytes(), false, has_pty, w))
-                })
+        let ime_event = match event {
+            Ime::Preedit(text, ..) => TerminalImeEvent::Preedit(text),
+            Ime::Commit(text) => TerminalImeEvent::Commit(text),
+            Ime::Disabled => TerminalImeEvent::Disabled,
+            _ => return false,
+        };
+        let action = {
+            let mut core = self.core.borrow_mut();
+            let (typed, on_tab) =
+                (core.typed_terminal(window, focused), core.rail_page(window) == Some(WorkspaceTab::Terminal));
+            let target =
+                core.windows.get(&window).and_then(|s| core.workspace.focused_terminal(window, s, on_tab, focused));
+            core.windows.get_mut(&window).map_or(TerminalImeAction::Ignore, |state| {
+                let has_open_ui =
+                    state.page_composing.as_ref().is_some_and(|p| matches!(p.owner, Some(TextOwner::Terminal(_))));
+                state.terminal_composing.handle(ime_event, has_open_ui, typed, target)
+            })
+        };
+        match action {
+            TerminalImeAction::Ignore => false,
+            TerminalImeAction::UpdateUi => self.compose_in_page(window, TERMINAL_SCREEN_KEY, false, event),
+            TerminalImeAction::Commit { target, text } => {
+                self.compose_in_page(window, TERMINAL_SCREEN_KEY, false, event);
+                self.send_input(window, Some(target), TerminalUserInput::Commit(text))
             }
-            _ => taken,
         }
     }
 

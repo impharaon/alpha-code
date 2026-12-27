@@ -98,7 +98,7 @@ pub struct ScheduleCadence {
     pub asking_cloud: bool,
     pub asked_cloud: Option<MonotonicInstant>,
     pub zone_read: Option<MonotonicInstant>,
-    pub waits_since: Option<MonotonicInstant>,
+    waits: BTreeMap<AutomationRunId, (MonotonicInstant, bool)>,
     pub looking_schedules: bool,
     pub looked_schedules: Option<(AccountEpoch, MonotonicInstant)>,
 }
@@ -110,14 +110,17 @@ impl ScheduleCadence {
         self.zone_read = None;
     }
 
-    fn advance_wait(&mut self, now: MonotonicInstant) -> (bool, bool) {
-        let is_first = self.waits_since.is_none();
-        let since = *self.waits_since.get_or_insert(now);
-        let is_long = cadence_rested(now, Some(since), SCHEDULE_RETRY_AFTER);
+    fn advance_wait(&mut self, run_id: &AutomationRunId, now: MonotonicInstant, for_balance: bool) -> (bool, bool) {
+        let (since, asked_balance) = self.waits.entry(run_id.clone()).or_insert((now, false));
+        let is_long = cadence_rested(now, Some(*since), SCHEDULE_RETRY_AFTER);
         if is_long {
-            self.waits_since = Some(now);
+            *since = now;
         }
-        (is_first, is_long)
+        let refresh_balance = for_balance && (!*asked_balance || is_long);
+        if for_balance {
+            *asked_balance = true;
+        }
+        (refresh_balance, is_long)
     }
 
     /// Evaluates whether a schedule poll turn starts now and which step the host should carry out.
@@ -142,24 +145,28 @@ impl ScheduleCadence {
         };
         let looks_again = cadence_rested(now, self.followed, SCHEDULE_FOLLOW_EVERY);
         let zone_rested = cadence_rested(now, self.zone_read, ZONE_REFRESH_EVERY);
+        let (cand_id, active_waits) = service.waiting_run_identities(clock.now_utc(), zone, facts);
+        self.waits.retain(|id, _| active_waits.contains(id));
         let decision = service.decide_schedule(clock, zone, looks_again, zone_rested, facts)?;
         self.under_way = true;
         Some(match decision {
             ScheduleDecision::Zone => SchedulePollStep::ReadZone,
             ScheduleDecision::AwaitAccount { for_start } => {
-                let record_not_started = for_start && self.advance_wait(now).1;
+                let record_not_started =
+                    for_start && cand_id.as_ref().is_some_and(|id| self.advance_wait(id, now, false).1);
                 SchedulePollStep::AwaitAccount { record_not_started }
             }
             ScheduleDecision::AwaitBalance => {
-                let (is_first, is_long) = self.advance_wait(now);
-                SchedulePollStep::AwaitBalance { record_not_started: is_long, refresh_balance: is_first || is_long }
+                let (refresh_balance, record_not_started) =
+                    cand_id.as_ref().map_or((true, false), |id| self.advance_wait(id, now, true));
+                SchedulePollStep::AwaitBalance { record_not_started, refresh_balance }
             }
             ScheduleDecision::AwaitModels => {
-                let (_, is_long) = self.advance_wait(now);
-                SchedulePollStep::AwaitModels { record_not_started: is_long }
+                let record_not_started = cand_id.as_ref().is_some_and(|id| self.advance_wait(id, now, false).1);
+                SchedulePollStep::AwaitModels { record_not_started }
             }
             ScheduleDecision::Start | ScheduleDecision::Ledger | ScheduleDecision::LookUp => {
-                self.waits_since = None;
+                self.waits.clear();
                 match decision {
                     ScheduleDecision::Start => SchedulePollStep::StartDueRuns,
                     ScheduleDecision::Ledger => SchedulePollStep::RunLedger,
@@ -713,6 +720,7 @@ pub struct EndedRun {
 
 /// Next runnable candidate considered by [`AutomationService::decide_schedule`].
 struct StartCandidate<'a> {
+    run_id: AutomationRunId,
     automation: &'a AutomationId,
     claimant: Option<(&'a Option<AccountId>, Option<&'a AutomationRunId>)>,
     by_hand: bool,
@@ -1099,6 +1107,7 @@ impl AutomationService {
     ) -> Option<StartCandidate<'_>> {
         if let Some(run) = self.next_waiting_to_start(account) {
             return Some(StartCandidate {
+                run_id: run.run_id.clone(),
                 automation: &run.automation,
                 claimant: Some((&run.account, Some(&run.run_id))),
                 by_hand: run.by_hand,
@@ -1120,11 +1129,64 @@ impl AutomationService {
                 && !entry.asks_for_no_sandbox()
                 && self.blocking_run_for_slot(&task.id, slot.slot, now).is_none()
                 && self.in_line(&task.id, account).is_none()
+                && let Ok(run_id) = self.next_run_id_for_slot(&task.id, slot.slot, now)
             {
-                return Some(StartCandidate { automation: &task.id, claimant: None, by_hand: false });
+                return Some(StartCandidate { run_id, automation: &task.id, claimant: None, by_hand: false });
             }
         }
         None
+    }
+
+    fn waiting_run_identities(
+        &self,
+        now: UtcTimestamp,
+        zone: &LocalZone,
+        facts: &StartFacts,
+    ) -> (Option<AutomationRunId>, BTreeSet<AutomationRunId>) {
+        let mut active = BTreeSet::new();
+        let mut first = None;
+        for run in &self.document.runs {
+            let eligible = run.phase.is_waiting()
+                && !self.is_held_by_open_wish(run)
+                && (!facts.account_known || run.is_of_account(facts.account.as_ref()))
+                && (run.by_hand
+                    || (!self.is_effectively_paused() && self.task(&run.automation).is_some_and(|task| task.enabled)));
+            if eligible {
+                if first.is_none() {
+                    first = Some(run.run_id.clone());
+                }
+                active.insert(run.run_id.clone());
+            }
+        }
+        if !self.is_effectively_paused() {
+            let mut due: Vec<_> = self
+                .document
+                .tasks
+                .iter()
+                .filter(|entry| entry.task.next_due.is_some() && !self.is_moving_to_cloud(&entry.task.id))
+                .collect();
+            due.sort_by_key(|entry| entry.task.next_due);
+            for entry in due {
+                let task = &entry.task;
+                if let DueAction::Fire(slot) = evaluate(&task.schedule_state(), now, zone).action
+                    && !entry.asks_for_no_sandbox()
+                    && self.blocking_run_for_slot(&task.id, slot.slot, now).is_none()
+                    && (!facts.account_known || self.in_line(&task.id, facts.account.as_ref()).is_none())
+                    && let Ok(run_id) = self.next_run_id_for_slot(&task.id, slot.slot, now)
+                {
+                    if first.is_none() {
+                        first = Some(run_id.clone());
+                    }
+                    active.insert(run_id);
+                }
+            }
+        }
+        let primary = if facts.account_known {
+            self.next_candidate_to_start(now, zone, facts.account.as_ref()).map(|cand| cand.run_id)
+        } else {
+            first
+        };
+        (primary, active)
     }
 
     /// Marks any run whose start lies more than [`SETBACK_RELEASE_GRACE_MS`] ahead of `now` as

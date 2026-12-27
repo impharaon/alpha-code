@@ -409,6 +409,8 @@ pub struct MovingChat {
     pub(crate) since: (Option<MessageId>, Option<MessageId>),
     /// Engine generation of the timeline when the wish was created.
     pub(crate) generation: Option<EngineGeneration>,
+    /// The user wrote on since: it is not asked for again.
+    pub(crate) is_overtaken: bool,
     /// Number of retries already sent for this wish (at most 1 total across `Busy` and `Unconfirmed`).
     pub(crate) retries: u8,
 }

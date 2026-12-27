@@ -2,15 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::entities::{InboxItemId, MessageId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
-use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
 
 use super::timeline::{generation, live, mid, pid};
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::mentioned_in;
+use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
@@ -18,7 +19,9 @@ use crate::timeline::{
     LiveOutcome, MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
 };
 use crate::unsent::UnsentTexts;
-use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionTimeline};
+use crate::{
+    AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionEffect, SessionTimeline,
+};
 
 /// Two questions with their answers, as of event 10, with the chat taken back to `checkpoint`.
 fn history(checkpoint: Option<&str>) -> HistorySnapshot {
@@ -871,6 +874,54 @@ fn a_message_said_since_the_press_ends_the_wish_to_go_back() {
         (way, sent, told, sessions.snapshot().moving.len(), draft(&sessions, &chat_key).0)
     });
     assert_eq!(seen, seen.clone().map(|(way, ..)| (way, 0, vec![ChatChanged], 0, String::from("half a thought"))));
+}
+
+/// Whoever writes on ends the going back, also while it is asked for: the message still waits for the engine as the
+/// request comes back busy or not at all, and it is not asked for again.
+#[test]
+fn a_message_pressed_while_a_chat_goes_back_ends_the_wish() {
+    let item = InboxItemId::new("in_1").unwrap();
+    let ways = [ControlFailure::Busy, ControlFailure::Unconfirmed].map(|failure| {
+        ["said here", "said in another window", "sent now"]
+            .map(|press| [true, false].map(|first| (failure, press, first)))
+    });
+    let seen = ways.as_flattened().as_flattened().iter().map(|&(failure, press, is_first)| {
+        let mut sessions = begin(None);
+        let (here, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        event(&mut sessions, 12, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued.clone() }));
+        assert!(sessions.edit_message(&here, &mid("msg_3"), address).is_some());
+        let presses = |sessions: &mut SessionService| {
+            let from = if press == "said here" { &here } else { &there };
+            if press == "sent now" {
+                let sent = Command::SendNow { key: here.clone(), directory: dir(), item: item.clone() };
+                sessions.apply(sent).unwrap();
+                return;
+            }
+            compose(sessions, from);
+            sessions
+                .prepare_prompt_submission(from, dir(), PromptOrigin::Composer, &SequentialIdMint::default())
+                .unwrap();
+        };
+        if is_first {
+            presses(&mut sessions);
+        }
+        answered(&mut sessions, Err(failure));
+        if !is_first {
+            presses(&mut sessions);
+        }
+        event(&mut sessions, 13, TimelineEvent::ExecutionIdle);
+        read(&mut sessions, HistorySnapshot { inbox: vec![queued], ..with_later(14, None, None) });
+        let told: Vec<_> = sessions.take_checkpoint_notices().into_iter().map(|notice| notice.reason).collect();
+        let is_asked = |effect: &SessionEffect| matches!(effect, SessionEffect::Control(EngineControl::Revert { .. }));
+        let asked = sessions.take_effects().iter().filter(|effect| is_asked(effect)).count();
+        ((failure, press, is_first), asked, told, sessions.snapshot().moving.len())
+    });
+    let seen: Vec<_> = seen.collect();
+    let ended: Vec<_> =
+        seen.iter().map(|(way, ..)| (*way, 0, vec![crate::CheckpointDropReason::ChatChanged], 0)).collect();
+    assert_eq!(seen, ended);
 }
 
 /// What a history does not say of the chat is not that it was not taken back: it is read once more, and only when it says

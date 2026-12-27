@@ -803,7 +803,7 @@ impl SessionService {
         }
         self.take_for_sending(&prepared);
         if let Some(session) = &prepared.submission.session_id {
-            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
+            self.overtakes_revert(session);
         }
         Ok(prepared)
     }
@@ -1305,6 +1305,7 @@ impl SessionService {
                 phase: MovingPhase::InFlight,
                 since,
                 generation,
+                is_overtaken: false,
                 retries: 0,
             },
         );
@@ -1335,6 +1336,7 @@ impl SessionService {
                 phase: MovingPhase::InFlight,
                 since,
                 generation,
+                is_overtaken: false,
                 retries: 0,
             },
         );
@@ -1471,7 +1473,8 @@ impl SessionService {
     fn ends_overtaken_revert(&mut self, session: &SessionId) -> bool {
         let is_told_first = MovingPhase::ReconcilingUnconfirmed { is_read_again: false };
         let is_overtaken = |(moving, chat): (&MovingChat, &SessionTimeline)| {
-            moving.phase != is_told_first && moving.since.0.as_ref() != chat.last_said()
+            let is_overtaken = moving.is_overtaken || moving.since.0.as_ref() != chat.last_said();
+            moving.phase != is_told_first && is_overtaken
         };
         let waits = self.snapshot.moving.get(session).zip(self.snapshot.timeline(session));
         let ends = waits.is_some_and(is_overtaken);
@@ -1519,6 +1522,15 @@ impl SessionService {
             self.retry_waiting_revert(session);
         }
         false
+    }
+
+    /// The user writes on in `session`, which ends a `Revert` wish there: one that waits now, and one that is under way as
+    /// soon as its request comes back undone.
+    fn overtakes_revert(&mut self, session: &SessionId) {
+        if let Some(moving) = self.snapshot.moving.get_mut(session) {
+            moving.is_overtaken = true;
+        }
+        self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
     }
 
     /// Drops a waiting or reconciling `Revert` wish on `session` (leaving any in-flight request untouched) and
@@ -1942,9 +1954,9 @@ impl SessionService {
         let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
         let (asked_in, of, chosen) = (key.clone(), session.clone(), tier.filter(|_| is_chosen));
         let request = SendNow { key, session: of, directory, item: item.clone(), tier, is_chosen, is_kept };
-        let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? else {
-            return Ok(());
-        };
+        let effect = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)?;
+        self.overtakes_revert(&session);
+        let Some(effect) = effect else { return Ok(()) };
         self.wants_now(&item, tier);
         if let Some(tier) = chosen {
             self.asks_for_tier(asked_in, session, Some(item), tier);

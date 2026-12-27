@@ -451,11 +451,25 @@ impl OutgoingRecord {
         }
     }
 
-    /// It does not go out by itself. One that is taken back, or only asked for after a restart, goes nowhere anyway.
+    /// It does not go out by itself. One that goes nowhere anyway does not wait for that.
     fn rests(&mut self) {
-        let goes_out = matches!(self.wish, OutgoingWish::None | OutgoingWish::Now) && !self.from_restart;
-        if self.place.is_here() && goes_out {
+        if self.place.is_here() && self.goes_out() {
             self.retry_at_ms = Some(RetryWait::UntilUser);
+        }
+    }
+
+    /// Whether it is still to be handed over: it is not taken back, not in the draft, and none an earlier run left,
+    /// which is only asked for.
+    fn goes_out(&self) -> bool {
+        !matches!(self.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
+            && matches!(self.wish, OutgoingWish::None | OutgoingWish::Now)
+            && !self.from_restart
+    }
+
+    fn is_of_the_chat_of(&self, other: &Self) -> bool {
+        match (&self.submission.session_id, &other.submission.session_id) {
+            (Some(chat), Some(other)) => chat == other,
+            _ => self.key == other.key,
         }
     }
 
@@ -548,7 +562,16 @@ pub fn plan_outgoing_steps(
 ) -> Vec<OutgoingStep> {
     let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
     ordered.sort_by_key(|(id, rec)| (rec.wish != OutgoingWish::Now, *id));
-    ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, world)).collect()
+    let is_behind = |id: &MessageId, rec: &OutgoingRecord| {
+        records.range::<MessageId, _>(..id).any(|(_, earlier)| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
+    };
+    let world = OutgoingWorld {
+        blocked_by_call: &|id, rec| {
+            rec.wish != OutgoingWish::Now && is_behind(id, rec) || (world.blocked_by_call)(id, rec)
+        },
+        ..*world
+    };
+    ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, &world)).collect()
 }
 
 fn plan_one_record(id: &MessageId, rec: &OutgoingRecord, world: &OutgoingWorld<'_>) -> Option<OutgoingStep> {
@@ -591,7 +614,7 @@ fn plan_here(
             return Some(OutgoingStep::Withdraw { id: id.clone(), engine: old, session, item });
         }
         if !world.is_running(old)
-            && rec.wish == OutgoingWish::Drop
+            && matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft)
             && let (Some(cur), Some(session)) =
                 (world.current_engine.filter(|c| c.generation != old), rec.submission.session_id.clone())
         {
@@ -1128,7 +1151,13 @@ impl SessionService {
                 let (wish, from_restart, already_in_draft) = (rec.wish, rec.from_restart, rec.is_in_draft());
                 match wish {
                     OutgoingWish::Drop => self.finish_outgoing_drop(id),
-                    OutgoingWish::BackToDraft => self.finish_outgoing_return_to_draft(id),
+                    OutgoingWish::BackToDraft => {
+                        if let Some(rec) = self.snapshot.outgoing.get_mut(id).filter(|_| !already_in_draft) {
+                            // Nobody has it: sent once more it is another message.
+                            rec.place = OutgoingPlace::Here { prior_engine: None };
+                        }
+                        self.finish_outgoing_return_to_draft(id);
+                    }
                     OutgoingWish::None | OutgoingWish::Now => {
                         if from_restart || was_there_on_gone {
                             self.finish_outgoing_return_to_draft(id);
@@ -1177,7 +1206,7 @@ impl SessionService {
         let mut keep_id_for_retry = None;
         if let Some(rec) = self.snapshot.outgoing.remove(id) {
             let landed_key = if !rec.is_in_draft() { self.put_back(rec.to_prepared()) } else { rec.key.clone() };
-            if rec.place.engine().is_some() && rec.wish != OutgoingWish::BackToDraft {
+            if rec.place.engine().is_some() {
                 keep_id_for_retry = Some((landed_key, rec));
             } else if rec.key.session.is_none()
                 && let Some(session) = &rec.submission.session_id

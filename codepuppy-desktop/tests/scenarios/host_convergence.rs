@@ -59,6 +59,15 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Waits for `count` calls at `gate` while `host` goes on, as the application has it do whenever a lane is done with
+/// something and twice a second: a message leaves once it is written down.
+fn wait_for_calls(host: &DesktopHost, gate: &StepGate, count: usize) {
+    wait_until("the call", || {
+        host.poll_background();
+        gate.entered() >= count
+    });
+}
+
 /// A shell call of the workspace at `directory`, as the engine asks about it.
 fn shell_facts(directory: &CanonicalDirectory, command: &str) -> ApprovalFacts {
     ApprovalFacts {
@@ -574,6 +583,19 @@ fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
     asked.iter().for_each(|name| ask(&host, name, &session, &directory));
 
     let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    // Two prompts, the first of which gets no answer.
+    let unanswered = prompts.hold();
+    let writers = ["first", "second"].map(|text| {
+        let window = host.open_window(Surface::Models).window();
+        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        window
+    });
+    // The first one is with the engine, the second behind it. From here on nobody looks any more.
+    wait_until("the prompts on their way", || {
+        host.poll_background();
+        unanswered.entered() == 1 && host.session_snapshot().submissions.len() == 2
+    });
     let elsewhere = SessionId::new("ses_elsewhere").unwrap();
     let mut taken = 0;
     for _ in 0..1_024 {
@@ -583,15 +605,6 @@ fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
     assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");
     wait_until("the changes are made", || load("automation").unread == PLACES);
 
-    // Two prompts, the first of which gets no answer.
-    let unanswered = prompts.hold();
-    let writers = ["first", "second"].map(|text| {
-        let window = host.open_window(Surface::Models).window();
-        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
-        host.conversation_action(window, ConversationAction::Send).unwrap();
-        window
-    });
-    unanswered.wait_entered(1);
     let gate = replies.hold();
     let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
     assert_eq!((0..asked.len()).filter(|_| allow().is_ok()).count(), PLACES);
@@ -815,7 +828,7 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
 
     let gate = transport.hold();
     press_only(&mut rt1, "models/send");
-    gate.wait_entered(1);
+    wait_for_calls(&host, &gate, 1);
     let admitted =
         |host: &DesktopHost| host.session_snapshot().admitted.values().flatten().cloned().collect::<Vec<_>>();
     assert!(admitted(&host).is_empty(), "the press did not wait for the engine");
@@ -872,7 +885,7 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     let gate = transport.hold();
     type_in(String::from("first"));
     host.conversation_action(window, ConversationAction::Send).unwrap();
-    gate.wait_entered(1);
+    wait_for_calls(&host, &gate, 1);
     let mut waiting = 0;
     let refused = loop {
         type_in(format!("waiting {waiting}"));
@@ -880,6 +893,10 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
             Ok(()) => waiting += 1,
             Err(error) => break error,
         }
+        wait_until("its place in the queue", || {
+            host.poll_background();
+            host.session_snapshot().submissions.len() == waiting + 1
+        });
         assert!(waiting <= 1000, "the queue is bounded");
     };
     assert_eq!(refused, HostError::Busy(TaskSubmitError::QueueFull));
@@ -936,7 +953,7 @@ fn a_prompt_answered_after_an_account_switch_is_checked_by_its_id_and_not_sent_a
     host.conversation_action(window, ConversationAction::EditDraft(String::from("under account a"))).unwrap();
     let gate = transport.hold();
     host.conversation_action(window, ConversationAction::Send).unwrap();
-    gate.wait_entered(1);
+    wait_for_calls(&host, &gate, 1);
     host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
     gate.open();
     host.flush_background();
@@ -970,7 +987,7 @@ fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_i
         host.conversation_action(stays, ConversationAction::EditDraft(String::from("not sent"))).unwrap();
         let gate = transport.hold();
         host.conversation_action(window, ConversationAction::Send).unwrap();
-        gate.wait_entered(1);
+        wait_for_calls(&host, &gate, 1);
         match gone {
             "engine" => host.session_stream_reconnected(EngineGeneration::new(GENERATION.get() + 1)),
             "folder" => {
@@ -1025,20 +1042,24 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     assert_eq!(host.job_error(window), None);
 
     gate.release(2);
-    gate.wait_entered(3);
+    wait_for_calls(&host, &gate, 3);
     host.poll_background();
     let sent = transport.submitted();
     assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
     assert_eq!(host.job_error(window), Some(HostError::PromptRefused(DefiniteSendError::InvalidRequest)));
     assert_eq!(host.chat(window).unwrap().session, sent[1].session_id);
+    let session = sent[1].session_id.clone().unwrap();
+    let reported = |seq: u64| {
+        let message_id = sent[usize::try_from(seq).unwrap()].message_id.clone();
+        let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+        LiveEvent { generation: GENERATION, seq: EventSeq::new(seq), event }
+    };
+    // The engine says that it has the second one.
+    assert_eq!(host.session_live_event(session.clone(), reported(1)), LiveOutcome::Applied);
     assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", vec![String::from("three")]));
 
     // The event stream reports the third before its own answer arrives.
-    let session = sent[1].session_id.clone().unwrap();
-    let message_id = sent[2].message_id.clone();
-    let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
-    let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(1), event };
-    assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
+    assert_eq!(host.session_live_event(session.clone(), reported(2)), LiveOutcome::Applied);
     assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", Vec::new()));
     let settled = host.session_snapshot();
     assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);

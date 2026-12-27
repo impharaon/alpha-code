@@ -351,8 +351,12 @@ impl Written {
         self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
     }
 
-    /// Takes the messages `is_gone` names out of it, with everything they had.
+    /// Takes the messages `is_gone` names out of it, with everything they had and those they repeated: what one of
+    /// them said the engine has, or nobody wants it any more.
     fn lose(&mut self, is_gone: impl Fn(&MessageId) -> bool) {
+        let gone = self.unclear.iter().filter(|sent| is_gone(&sent.submission.message_id));
+        let repeated: BTreeSet<MessageId> = gone.flat_map(|sent| sent.repeats.iter().cloned()).collect();
+        let is_gone = |id: &MessageId| is_gone(id) || repeated.contains(id);
         let back: Vec<Repeated> = self.back.iter().cloned().map(Repeated::from).collect();
         self.draft.text = without(&self.draft.text, &back, &is_gone);
         for sent in self.unclear.iter().filter(|sent| is_gone(&sent.submission.message_id)) {

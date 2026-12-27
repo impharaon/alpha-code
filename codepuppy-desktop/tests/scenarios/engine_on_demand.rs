@@ -146,7 +146,23 @@ fn the_first_prompt_starts_the_engine_once_and_is_on_its_way_until_it_is_admitte
     gate.open();
     poll_until(&host, "the prompt", |_| !outside.engine.prompts.submitted().is_empty());
     host.flush_background();
-    assert_eq!(outside.engine.prompts.submitted().len(), 1, "one press, one prompt");
+    let sent = outside.engine.prompts.submitted();
+    assert_eq!(sent.len(), 1, "one press, one prompt");
+    // The engine says what it took in.
+    outside.engine.live.report(EngineLiveNotification::SessionEvent {
+        session: sent[0].session_id.clone().unwrap(),
+        directory: Ok(sent[0].directory.clone()),
+        event: LiveEvent {
+            generation: outside.engine.started()[0].generation,
+            seq: EventSeq::new(1),
+            event: TimelineEvent::MessageStarted {
+                message_id: sent[0].message_id.clone(),
+                role: MessageRole::User,
+                turn_id: None,
+            },
+        },
+    });
+    poll_until(&host, "what the engine says of it", |host| on_its_way(host, window).is_empty());
     assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("", Vec::new()));
     assert_eq!(engine_states(&host), [RuntimeState::Ready]);
 
@@ -1116,12 +1132,13 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
     // The follow-up is on its way for as long as the engine takes; the stop is not behind it.
     let slow = engine.prompts.hold();
     press_send(&host, window, "and then this");
-    slow.wait_entered(1);
+    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    // It is written down first, which the host hears of as it goes on. The engine is told which folders are open
+    // meanwhile: work of its own, which the stop waits for as little.
+    poll_until(&host, "the follow-up", |_| slow.entered() == 1 && load("control").held() == 0);
     host.conversation_action(window, ConversationAction::Stop).unwrap();
     let stop = EngineControl::Interrupt { session: session.clone(), turn: None };
-    // The engine took it before the host looks again. That look is also the first one since this engine
-    // started, so it tells the engine which folders are open: work of its own, which the stop waits for as little.
-    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    // The engine took it before the host looks again.
     let deadline = Instant::now() + Duration::from_secs(10);
     while load("control").unread == 0 {
         assert!(Instant::now() < deadline, "the stop never ended: {:?}", host.runtime_diagnostics().lane_loads());

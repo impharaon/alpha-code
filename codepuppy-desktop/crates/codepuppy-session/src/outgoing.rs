@@ -464,9 +464,11 @@ impl OutgoingRecord {
     }
 
     /// Whether it is still to be handed over: it is not taken back, not in the draft, and none an earlier run left,
-    /// which is only asked for.
+    /// which is only asked for. What is behind one that is being handed over goes after it by itself, for that is done
+    /// one after the other.
     fn goes_out(&self) -> bool {
         !matches!(self.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
+            && !matches!(self.active_step, Some(ActiveStep::Send { .. }))
             && matches!(self.wish, OutgoingWish::None | OutgoingWish::Now)
             && !self.from_restart
     }
@@ -1261,7 +1263,7 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    fn release_unused_latest(&mut self, id: &MessageId) {
+    pub(crate) fn release_unused_latest(&mut self, id: &MessageId) {
         self.snapshot.latest.retain(|_, latest| latest != id || self.snapshot.submissions.contains_key(id));
     }
 

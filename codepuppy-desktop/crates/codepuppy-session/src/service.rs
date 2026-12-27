@@ -15,6 +15,7 @@
 //! what was typed since it was sent stays in the draft (AC-08).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId,
@@ -1092,13 +1093,17 @@ impl SessionService {
         // One that was not the last (or whose window already closed) has nothing left to reconcile on a page and is
         // dropped; the caller still learns of the refusal and parks it for the chat.
         let landed_key = self.snapshot.submissions.get(&message_id).map(|record| record.key.clone()).unwrap_or(key);
+        let mut later = self.snapshot.outgoing.range::<MessageId, _>((Bound::Excluded(&message_id), Bound::Unbounded));
+        let is_last = self.snapshot.latest.get(&landed_key) == Some(&message_id)
+            && !later.any(|(_, rec)| rec.key == landed_key && !rec.is_in_draft());
         if self.closed.contains(&landed_key.window) {
             if self.snapshot.latest.get(&landed_key) == Some(&message_id) {
                 self.snapshot.latest.remove(&landed_key);
             }
             self.snapshot.submissions.remove(&message_id);
-        } else if self.snapshot.latest.get(&landed_key) != Some(&message_id) {
+        } else if !is_last {
             self.snapshot.submissions.remove(&message_id);
+            self.release_unused_latest(&message_id);
         }
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }

@@ -1058,6 +1058,12 @@ impl Pair {
         self.sessions.snapshot().drafts.get(&self.key).map_or("", |draft| draft.text.as_str())
     }
 
+    /// Whether `said` is there to be sent: in the composer, or beside it as a message that came back.
+    fn is_to_be_sent(&self, said: &str) -> bool {
+        let mut waiting = self.sessions.snapshot().unsent.waiting_for(&self.key);
+        self.typed().contains(said) || waiting.any(|draft| draft.text.contains(said))
+    }
+
     fn record(&self, fx: &Fixture, number: u8) -> Option<&OutgoingRecord> {
         self.sessions.snapshot().outgoing.get(fx.id(number))
     }
@@ -1123,6 +1129,9 @@ impl Pair {
                     });
                 }
             }
+            // One is handed over after the other.
+            ActiveStep::Send { .. }
+                if self.jobs[..index].iter().any(|(before, _)| matches!(before, ActiveStep::Send { .. })) => {}
             ActiveStep::Send { engine } => {
                 let sent = |next: &mut Self, receipt: PromptReceipt| {
                     next.sessions.end_outgoing_send(id, Some(engine), receipt, true);
@@ -1193,7 +1202,7 @@ impl Walked for Pair {
             records: each.map(|id| snapshot.outgoing.get(id).map(|rec| RecordDigest::of(rec, self.now_ms))),
             sent: each.map(|id| snapshot.submissions.get(id).map(SentDigest::of)),
             outlived: each.map(|id| self.sessions.outlived.contains(id)),
-            is_in_draft: SAID.map(|said| self.typed().contains(said)),
+            is_in_draft: SAID.map(|said| self.is_to_be_sent(said)),
             lost: self.sessions.lost_engines.len(),
         }
     }
@@ -1288,7 +1297,7 @@ impl Walked for Pair {
         }
         for (number, said) in (1..=self.pressed).zip(SAID) {
             let is_there = self.queue.contains(&number) || self.delivered.contains(&number);
-            let is_in_the_draft = self.typed().contains(said);
+            let is_in_the_draft = self.is_to_be_sent(said);
             if self.record(fx, number).is_none() && !is_there && !is_in_the_draft {
                 return Err(format!("I2: {number} is nowhere"));
             }
@@ -1321,7 +1330,7 @@ impl Walked for Pair {
 
     fn is_ended(&self, fx: &Fixture) -> bool {
         let is_somewhere = |(number, said): (u8, &str)| {
-            self.record(fx, number).is_none() && self.delivered.contains(&number) != self.typed().contains(said)
+            self.record(fx, number).is_none() && self.delivered.contains(&number) != self.is_to_be_sent(said)
         };
         self.queue.is_empty() && (1..=2).zip(SAID).all(is_somewhere)
     }

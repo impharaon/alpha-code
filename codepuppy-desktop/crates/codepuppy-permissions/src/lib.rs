@@ -39,8 +39,8 @@ pub mod unfence;
 pub mod write_locations;
 
 pub use approval_reply::{
-    ApprovalChoice, ApprovalReplyPort, PolicyBasis, RememberBasis, RememberPlan, can_remember, can_remember_request, remember_plan,
-    remembers_all_project_edits,
+    ApprovalChoice, ApprovalReplyPort, PolicyBasis, RememberBasis, RememberPlan, can_remember, can_remember_request,
+    remember_plan, remembers_all_project_edits,
 };
 pub use public_suffix::is_public_name;
 

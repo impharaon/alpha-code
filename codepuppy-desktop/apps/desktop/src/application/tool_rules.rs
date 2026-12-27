@@ -94,10 +94,6 @@ impl ToolRulesWindow {
         &self.query
     }
 
-    pub(super) fn set_query(&mut self, query: String) {
-        self.query = query;
-    }
-
     /// Whose rules it shows, or is reading.
     pub(super) fn of(&self) -> Option<&RulesOf> {
         self.read.as_ref().map(|read| &read.of)
@@ -335,13 +331,6 @@ impl HostCore {
         done
     }
 
-    /// `window` typed `query` into the search of the tools.
-    pub(super) fn type_tool_search(&mut self, window: WindowId, query: String) {
-        if let Some(part) = self.own::<ToolRulesScope>().window(window) {
-            part.set_query(query);
-        }
-    }
-
     /// Has `change` made for the rules `window` shows.
     fn change_tool_rule(&mut self, window: WindowId, change: RuleChange) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
@@ -434,6 +423,13 @@ impl ToolRulesWindow {
 }
 
 impl Own<'_, ToolRulesScope> {
+    /// `window` typed `query` into the search of the tools.
+    pub(super) fn type_search(&mut self, window: WindowId, query: String) {
+        if let Some(part) = self.window(window) {
+            part.query = query;
+        }
+    }
+
     /// The change `change` of the rule `rule`, one of the rules `of`, ended as `done` says.
     fn change_ended(
         &mut self,

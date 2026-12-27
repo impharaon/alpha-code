@@ -518,13 +518,12 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
 fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_until_it_settled() {
     const PENDING: Result<Option<DecisionId>, DomainError> = Err(DomainError::DecisionPendingReconciliation);
     let answers = [Some(ApprovalScope::Once), Some(project()), None];
-    let earlier = |allows: &Option<ApprovalScope>| UnresolvedDecision {
-        decision_id: decision("dec_0"),
-        allows: allows.clone(),
-    };
-    let repeats = |service: &PermissionsService, answer: &Option<ApprovalScope>, earlier: Option<UnresolvedDecision>| {
-        service.repeats(&request("per_1"), answer.as_ref(), earlier.as_ref())
-    };
+    let earlier =
+        |allows: &Option<ApprovalScope>| UnresolvedDecision { decision_id: decision("dec_0"), allows: allows.clone() };
+    let repeats =
+        |service: &PermissionsService, answer: &Option<ApprovalScope>, earlier: Option<UnresolvedDecision>| {
+            service.repeats(&request("per_1"), answer.as_ref(), earlier.as_ref())
+        };
     let same = || Ok(Some(decision("dec_0")));
 
     // An earlier run recorded one, or none did.

@@ -497,10 +497,9 @@ impl ApprovalDesk {
         let is_directory = pending.facts.target_identity.is_some();
         let mut granted = None;
         let result = match allows {
-            None if is_directory => self
-                .service
-                .reject_directory_write(&pending.request, &fence, &ports, stores.directory)
-                .map(|()| None),
+            None if is_directory => {
+                self.service.reject_directory_write(&pending.request, &fence, &ports, stores.directory).map(|()| None)
+            }
             None => {
                 let reject = PermissionsCommand::Reject { request: pending.request.clone(), fence };
                 self.service.handle(reject, &ports, clock)

@@ -12,6 +12,7 @@ use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_permissions::is_persistent;
 use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
 use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 use codepuppy_permissions::tool_policy::ToolPolicyRecord;
@@ -377,7 +378,7 @@ impl ApprovalHost {
         self.desk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replaces the approval desk after the data root was cleared.
+    /// The data root was emptied: no pending request or receipt survives, and `desk` takes over.
     pub(super) fn cleared(&mut self, desk: ApprovalDesk) {
         self.view = ApprovalsView::of(&desk);
         self.answered.clear();
@@ -519,6 +520,13 @@ impl Own<'_, ApprovalHost> {
             part.saved_rules = Some(rules);
         }
     }
+
+    /// `window` shows the requests it collapsed again.
+    pub(super) fn unfold(&mut self, window: WindowId) {
+        if let Some(part) = self.window(window) {
+            part.unfold();
+        }
+    }
 }
 
 impl HostCore {
@@ -544,18 +552,6 @@ impl HostCore {
             }
         }
         Ok(())
-    }
-
-    /// The data root was emptied: no pending request or receipt survives, and `desk` takes over.
-    pub(super) fn approvals_cleared(&mut self, desk: ApprovalDesk) {
-        self.approvals.cleared(desk);
-    }
-
-    /// `window` shows the requests it collapsed again.
-    pub(super) fn unfold_approvals(&mut self, window: WindowId) {
-        if let Some(part) = self.own::<ApprovalHost>().window(window) {
-            part.unfold();
-        }
     }
 
     /// Has the desk do `work`, after every decision queued before it.
@@ -956,7 +952,7 @@ impl HostCore {
         let replies = self.approvals.replies.clone();
         let protected = Arc::clone(&self.approvals.protected);
         let (clock, ids) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.ids));
-        let remembers = matches!(choice, ApprovalChoice::Always { .. } | ApprovalChoice::AlwaysEverywhere);
+        let remembers = choice.allows().as_ref().is_some_and(is_persistent);
         let (cloud, epoch) = (Arc::clone(self.cloud.host()), target.fence.account_epoch);
         let engine = self.server.engine().cloned();
         let asking = engine.clone();

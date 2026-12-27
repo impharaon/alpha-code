@@ -244,9 +244,7 @@ impl EgressState {
         match policy.effective_effect(destination) {
             Some(RuleEffect::Allow) => HeldGateVerdict::Approved,
             Some(RuleEffect::Deny) => HeldGateVerdict::DenyUser,
-            Some(RuleEffect::Ask) | None if policy.is_approved(destination) || is_known => {
-                HeldGateVerdict::Approved
-            }
+            Some(RuleEffect::Ask) | None if policy.is_approved(destination) || is_known => HeldGateVerdict::Approved,
             Some(RuleEffect::Ask) | None if vouched => HeldGateVerdict::AllowPublic,
             Some(RuleEffect::Ask) | None => {
                 HeldGateVerdict::NeedsApproval { host: destination.host().to_owned(), port: destination.port() }
@@ -573,11 +571,9 @@ impl EgressState {
         let judged = self.judge(proxy, fence, destination, false);
         let verdict = match (answer, judged) {
             _ if !wanted => Some(HeldGateVerdict::DenyUnregistered),
-            (Some(false), _) => Some(if within_deadline(decided_at) {
-                HeldGateVerdict::DenyUser
-            } else {
-                HeldGateVerdict::DenyTimeout
-            }),
+            (Some(false), _) => {
+                Some(if within_deadline(decided_at) { HeldGateVerdict::DenyUser } else { HeldGateVerdict::DenyTimeout })
+            }
             (_, HeldGateVerdict::NeedsApproval { .. }) => expired.then_some(HeldGateVerdict::DenyTimeout),
             (_, HeldGateVerdict::AllowPublic) => Some(if within_deadline(self.basis_at) {
                 HeldGateVerdict::AllowPublic

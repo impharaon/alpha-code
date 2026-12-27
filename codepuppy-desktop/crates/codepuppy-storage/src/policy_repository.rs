@@ -328,7 +328,8 @@ mod tests {
         assert_eq!(refused, Err(MutationFailure::definite(StorageFailure::StorageFull)));
 
         let policy = PolicyJsonStores::new(&layout, hardening);
-        let dialled = |number| EgressLogRecord::Dial(EgressDialRecord::new([7; 16], number, EgressDialResult::Connected));
+        let dialled =
+            |number| EgressLogRecord::Dial(EgressDialRecord::new([7; 16], number, EgressDialResult::Connected));
         policy.log_egress(&[dialled(1)], None).unwrap();
         // Where it ends is not known: it is read, and holds the first already.
         let end = policy.log_egress(&[dialled(1), dialled(2)], None).unwrap();

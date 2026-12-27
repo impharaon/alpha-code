@@ -424,7 +424,11 @@ fn a_folder_nobody_waits_for_any_more_is_closed_again_and_its_card_goes() {
         let world = World::new(&shown_target());
         let mut service = asked(&facts, &world);
         *world.engine.fault.lock().unwrap() = Fault::NobodyWaits;
-        assert_eq!(decide(&mut service, &world, &facts, &scope, "dec_1"), Err(DomainError::UnknownRequest), "{scope:?}");
+        assert_eq!(
+            decide(&mut service, &world, &facts, &scope, "dec_1"),
+            Err(DomainError::UnknownRequest),
+            "{scope:?}"
+        );
         assert_eq!(world.calls().last().map(String::as_str), Some("revoke"), "{scope:?}: {:?}", world.calls());
         assert_eq!(service.snapshot(), &crate::Snapshot::default(), "{scope:?}");
     }

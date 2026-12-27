@@ -359,6 +359,13 @@ impl Written {
         self.is_choice() && self.draft.is_blank() && self.tier.is_none() && self.pick.is_none()
     }
 
+    /// Whether `now` is this, whatever model either goes out on and whatever became of the messages in it.
+    fn is_but_for_its_model(&self, now: &Self) -> bool {
+        let Self { draft: Draft { model, variant, .. }, unclear, .. } = self.clone();
+        let draft = Draft { model, variant, ..now.draft.clone() };
+        *self == Self { draft, unclear, ..now.clone() }
+    }
+
     /// Takes the messages `is_gone` names out of it, with everything they had and those they repeated: what one of
     /// them said the engine has, or nobody wants it any more.
     fn lose(&mut self, is_gone: impl Fn(&MessageId) -> bool) {
@@ -607,9 +614,7 @@ impl TypedTexts {
     }
 
     /// `now` is all there is of the draft of `key`. Every change of any part of any draft gets to the disk here and
-    /// nowhere else. A draft that was sent or emptied is none any more; what is chosen then is of the next one. One
-    /// that is in two windows is what it was changed to last, and the window that goes on with what it was before
-    /// has one of its own from then on.
+    /// nowhere else. A draft that was sent or emptied is none any more; what is chosen then is of the next one.
     fn keep(&mut self, key: &DraftKey, now: Written, after: Option<Press>, kept: &mut UnsentTexts) {
         if now.is_blank() && !self.composers.contains_key(key) {
             return;
@@ -643,9 +648,29 @@ impl TypedTexts {
         kept.drafts.insert(id, KeptDraft { revision, key, typed, after, waits, is_left, written: now });
     }
 
-    /// [`Self::keep`] when not the user changed the draft of `key`, but what was heard of its messages. It is one draft
-    /// all the same in every window that has it, which are returned; a window that shows what a draft was before goes
-    /// on showing that.
+    /// The other composers that show the draft of `key`.
+    fn shown_too(&self, key: &DraftKey, kept: &UnsentTexts) -> Vec<DraftKey> {
+        let Some(id) = self.composers.get(key).and_then(|composer| kept.shown_in(composer)) else { return Vec::new() };
+        let others = self.composers.iter().filter(|(of, composer)| *of != key && kept.shown_in(composer) == Some(id));
+        others.map(|(of, _)| of.clone()).collect()
+    }
+
+    /// [`Self::keep`] when the user changed the draft of `key`. One that another window shows as well stays there as it
+    /// is, and this window has one of its own from then on: two contents are two drafts.
+    fn keep_as_changed(&mut self, key: &DraftKey, now: Written, after: Option<Press>, kept: &mut UnsentTexts) {
+        let others = self.shown_too(key, kept);
+        let is_same = |composer: &Composer| composer.was.is_but_for_its_model(&now);
+        if let Some(composer) = self.composers.get_mut(key).filter(|composer| !is_same(composer))
+            && let Some(other) = others.last()
+            && let Some(draft) = composer.id.take().and_then(|id| kept.drafts.get_mut(&id))
+        {
+            draft.key.clone_from(other);
+        }
+        self.keep(key, now, after, kept);
+    }
+
+    /// [`Self::keep`] when something was heard of the messages of the draft of `key`. It is one draft all the same in
+    /// every window that has it, which are returned; a window that shows what a draft was before goes on showing that.
     fn keep_as_heard(
         &mut self,
         key: &DraftKey,
@@ -716,33 +741,45 @@ impl Snapshot {
     }
 
     /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as
-    /// long as its text is.
-    pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
+    /// long as its text is. Returns the other windows that had that draft.
+    pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) -> Vec<DraftKey> {
         let text = self.drafts.get(key).map_or("", |draft| draft.text.as_str());
         let known = typed.composers.get(key).filter(|composer| composer.was.draft.text == text);
         let back = known.map(|composer| composer.was.back.clone()).unwrap_or_default();
         let back: Vec<Repeated> = back.into_iter().map(Repeated::from).collect();
-        self.keep_unsent_with_back(key, &back, typed);
+        self.keep_unsent_with_back(key, &back, typed)
     }
 
     /// The draft of `key`, into which `back` came back, is what the disk is to have since a message was sent or
     /// something was heard of one. What the user does to a draft [`SessionService::keep_draft`] keeps.
-    pub(crate) fn keep_unsent_with_back(&mut self, key: &DraftKey, back: &[Repeated], typed: &mut TypedTexts) {
+    pub(crate) fn keep_unsent_with_back(
+        &mut self,
+        key: &DraftKey,
+        back: &[Repeated],
+        typed: &mut TypedTexts,
+    ) -> Vec<DraftKey> {
         let now = self.written(key, back);
         if !self.may_keep(key, &now) {
-            return;
+            return Vec::new();
         }
         let after = self.last_pressed(key);
         let was = typed.composers.get(key).map(|composer| composer.was.clone()).unwrap_or_default();
         let is_over = was.back.iter().any(|repeated| self.is_over(&repeated.message));
         if was.has_content() && !now.has_content() && !is_over {
-            // It was sent.
-            return typed.keep(key, now, after, &mut self.unsent);
+            // It was sent, with all that was chosen in it, from every window that had it.
+            let same = typed.shown_too(key, &self.unsent);
+            typed.keep(key, now, after.clone(), &mut self.unsent);
+            for of in &same {
+                typed.keep(of, Written::default(), after.clone(), &mut self.unsent);
+                self.shows(of, Written::default());
+            }
+            return same;
         }
         let loses_words = is_over || was.back.iter().any(|repeated| !now.back.contains(repeated));
         let same = typed.keep_as_heard(key, now.clone(), after, &mut self.unsent);
         // Whoever takes the words of a message out does so in each of them.
         same.iter().filter(|_| !loses_words).for_each(|of| self.shows(of, now.clone()));
+        same
     }
 
     /// A chat that is gone gets no new draft.
@@ -851,10 +888,14 @@ impl SessionService {
             (draft.model, draft.variant) = (None, None);
             drafts.retain(|_, draft| *draft != Draft::default());
         }
-        let now = self.snapshot.written(key, self.back.get(key).map(Vec::as_slice).unwrap_or_default());
-        if self.snapshot.may_keep(key, &now) {
+        let back = self.back.get(key).cloned().unwrap_or_default();
+        let now = self.snapshot.written(key, &back);
+        if self.typed.composers.get(key).is_some_and(|composer| composer.was.is_but_for_its_model(&now)) {
+            // It is the one it goes out on, and no change to what is there.
+            self.snapshot.keep_unsent_with_back(key, &back, &mut self.typed);
+        } else if self.snapshot.may_keep(key, &now) {
             let after = self.snapshot.last_pressed(key);
-            self.typed.keep(key, now, after, &mut self.snapshot.unsent);
+            self.typed.keep_as_changed(key, now, after, &mut self.snapshot.unsent);
         }
     }
 

@@ -360,7 +360,11 @@ impl SessionService {
         if self.typed.of(key).is_none() {
             self.typed.given(key.clone());
         }
-        self.snapshot.keep_unsent(key, &mut self.typed);
+        // Whatever other window had that draft has nothing of it either.
+        for same in self.snapshot.keep_unsent(key, &mut self.typed) {
+            self.back.remove(&same);
+            self.release_attachments(&same);
+        }
         self.snapshot.sync_outgoing_to_unsent();
     }
 

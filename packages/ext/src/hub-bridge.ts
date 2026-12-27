@@ -115,7 +115,7 @@ export type HubBridge = {
   cancelPackageManagerExecution(input: Omit<Extract<PackageManagerControl, { op: "cancel" }>, "op">): Promise<void>
   video(input: VideoAction): Promise<VideoBridgeReply | BridgeFailure>
   /** #1897:原生云工具交给 main 执行;`timeoutMs` 按工具给(生图 / 识图远超默认的 20 秒)。 */
-  cloudCall(input: { tool: CloudCallTool; input: unknown; call: CloudCallContext; timeoutMs: number; signal?: AbortSignal }): Promise<CloudCallReply | BridgeFailure>
+  cloudCall(input: { tool: CloudCallTool; input: unknown; call: CloudCallContext; timeoutMs: number; signal?: AbortSignal; awaitReplyAfterCancel?: boolean }): Promise<CloudCallReply | BridgeFailure>
   /** #1897:main 最近一次推送的云能力就绪态;还没收到过 ⇒ undefined。 */
   cloudAccess(): Omit<CloudAccessMessage, "type" | "id"> | undefined
   /** #1897:向 main 要一次当前就绪态(启动时;此后靠推送)。 */
@@ -310,12 +310,27 @@ export function createHubBridge(
     entry.settle(message)
   })
 
-  const ask = <T>(build: (id: number) => unknown, parse: (message: unknown) => T | undefined, budget = timeoutMs, signal?: AbortSignal, onCancel?: (id: number) => void): Promise<T | BridgeFailure> => {
+  const ask = <T>(build: (id: number) => unknown, parse: (message: unknown) => T | undefined, budget = timeoutMs, signal?: AbortSignal, onCancel?: (id: number) => void, awaitReplyAfterCancel = false): Promise<T | BridgeFailure> => {
     if (!port) return Promise.resolve({ ok: false, reason: "unavailable", detail: "no parent port in this engine host" })
     if (signal?.aborted) return Promise.resolve({ ok: false, reason: "error", detail: "request cancelled" })
     const id = ++seq
     return new Promise((resolve) => {
+      const expire = () => {
+        if (!pending.delete(id)) return
+        signal?.removeEventListener("abort", aborted)
+        untyped.delete(id)
+        resolve({ ok: false, reason: "timeout", detail: "the app did not answer in time" })
+      }
       const aborted = () => {
+        if (awaitReplyAfterCancel) {
+          const current = pending.get(id)
+          if (!current) return
+          clearTimeout(current.timer)
+          onCancel?.(id)
+          current.timer = setTimeout(expire, Math.min(budget, 5_000))
+          current.timer.unref?.()
+          return
+        }
         if (!pending.delete(id)) return
         clearTimeout(timer)
         onCancel?.(id)
@@ -323,11 +338,8 @@ export function createHubBridge(
       }
 
       const timer = setTimeout(() => {
-        pending.delete(id)
-        signal?.removeEventListener("abort", aborted)
         onCancel?.(id)
-        untyped.delete(id)
-        resolve({ ok: false, reason: "timeout", detail: "the app did not answer in time" })
+        expire()
       }, budget)
       const entry: { settle: (message: unknown) => void; timer: ReturnType<typeof setTimeout>; protocol?: string } = {
         timer,
@@ -406,7 +418,7 @@ export function createHubBridge(
         parseVideoBridgeReply,
         input.action === "start" || input.action === "prepare" ? Math.max(timeoutMs, VIDEO_UPLOAD_TIMEOUT_MS) : timeoutMs,
       ),
-    cloudCall: ({ tool, input, call, timeoutMs, signal }) =>
+    cloudCall: ({ tool, input, call, timeoutMs, signal, awaitReplyAfterCancel }) =>
       ask(
         (id) => ({ type: "codepuppy.cloud.call", id, call, tool, input }),
         (message) => {
@@ -416,6 +428,7 @@ export function createHubBridge(
         timeoutMs,
         signal,
         (id) => port?.postMessage({ type: "codepuppy.cloud.call.cancel", id }),
+        awaitReplyAfterCancel,
       ),
     cloudAccess: () => cloudAccess,
     refreshCloudAccess: async () => {

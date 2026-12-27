@@ -65,7 +65,7 @@ const saved = new Map<string, string | undefined>()
 /** main 推给 ext 的就绪态(用例改它 = 换一种账户态)。 */
 let accessState: CloudAccessStateV1 = "ready"
 /** main 侧识图的替身:就绪态之外,桩 gateway 的回答按 main 的映射交回(cloud-native-tools.ts cloudFailure)。 */
-let mainOverride: ((input: unknown) => FakeCloudAnswer) | undefined
+let mainOverride: ((input: unknown) => FakeCloudAnswer | Promise<FakeCloudAnswer>) | undefined
 /** main 侧生图的替身(插件宿主用例):main 落盘并答 `{ saved_path, width, height, sha256 }`(cloud-native-tools.ts imageGenerate)。 */
 let generateAnswer: ((input: unknown) => FakeCloudAnswer) | undefined
 async function viaMain(input: unknown): Promise<FakeCloudAnswer> {
@@ -1079,6 +1079,89 @@ describe("I-46 — automatic picture reading pays at most once per picture and t
       const cancelsFinal = main.sent.filter((m) => (m as { type?: string })?.type === "codepuppy.cloud.call.cancel") as Array<{ type: string; id: number }>
       expect(cancelsFinal.length).toBe(2)
       expect(cancelsFinal[1]!.id).toBe(main.calls[2]!.id)
+    }),
+  )
+
+  it.live("P0 #9: not-sent / not-run failure (including abort before send where host replies certainty=not-run) never freezes picture in turn — recognized once network returns", () =>
+    Effect.gen(function* () {
+      let effects = 0
+      reply = () => {
+        effects += 1
+        return ok()
+      }
+      // 1. Offline / never sent (`certainty: "not-run"`) -> 0 charges, picture NOT frozen in turn!
+      mainOverride = () => ({
+        ok: false,
+        failure: {
+          ok: false,
+          code: "not-received",
+          message: "the cloud never received this call; nothing was charged",
+          certainty: "not-run",
+          retryable: true,
+          next: "none",
+        },
+      })
+      const hooks = yield* load
+      const turnUser = Message.user([TextPart.make("断网再连"), image(screenshot, "reconnect.png")])
+      const offlineStep = yield* contextOf(hooks, "ses_p0_9_offline", GLM, [turnUser])
+      expect(effects).toBe(0)
+      expect(texts(offlineStep.messages[0])[1]).toContain("未能识别")
+
+      mainOverride = undefined
+      const onlineStep = yield* contextOf(hooks, "ses_p0_9_offline", GLM, [turnUser])
+      expect(effects).toBe(1)
+      expect(texts(onlineStep.messages[0])[1]).toBe(transcript("#1 reconnect.png", CLOUD_TEXT))
+
+      // 2. Turn interrupted before host sends (`onAbort` fires first, then host settles with `certainty: "not-run"`):
+      // the late reply from main MUST be heard so `this.unresolved` unfreezes and the next step recognizes the picture!
+      let markEntered!: () => void
+      const entered = new Promise<void>((r) => {
+        markEntered = r
+      })
+      let releaseNotRun!: () => void
+      const gateNotRun = new Promise<void>((r) => {
+        releaseNotRun = r
+      })
+      let markNotRunReplied!: () => void
+      const notRunReplied = new Promise<void>((r) => {
+        markNotRunReplied = r
+      })
+      const withLimit = <T>(p: Promise<T>, what: string) =>
+        Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`timed out waiting for ${what}`)), 5000))])
+      const pic2 = yield* Effect.promise(() => syntheticScreenshot(92, 68))
+      const turnAbort = Message.user([TextPart.make("发送前中断"), image(pic2, "pre-send-stop.png")])
+      let firstCall = true
+      mainOverride = async () => {
+        if (firstCall) {
+          firstCall = false
+          markEntered()
+          await gateNotRun
+          queueMicrotask(markNotRunReplied)
+          return {
+            ok: false,
+            failure: {
+              ok: false,
+              code: "cancelled",
+              message: "the cloud call was cancelled before it was sent",
+              certainty: "not-run",
+              retryable: true,
+              next: "none",
+            },
+          }
+        }
+        effects += 1
+        return { ok: true, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+      }
+      const fAbort = yield* Effect.forkChild(contextOf(hooks, "ses_p0_9_abort", GLM, [turnAbort]))
+      yield* Effect.promise(() => withLimit(entered, "vision call entered"))
+      yield* Fiber.interrupt(fAbort)
+      releaseNotRun()
+      yield* Effect.promise(() => withLimit(notRunReplied.then(() => new Promise<void>((r) => setImmediate(r))), "not-run reply heard"))
+
+      const resumed = yield* contextOf(hooks, "ses_p0_9_abort", GLM, [turnAbort])
+      mainOverride = undefined
+      expect(effects).toBe(2)
+      expect(texts(resumed.messages[0])[1]).toBe(transcript("#1 pre-send-stop.png", CLOUD_TEXT))
     }),
   )
 })

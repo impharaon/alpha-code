@@ -306,3 +306,71 @@ packageIt.live(
       }).pipe(Effect.provide(locations.get({ directory })))
     }),
 )
+
+packageIt.live(
+  "a second Location hearing session.execution.succeeded never drops a subagent binding kept alive by background work",
+  () =>
+    Effect.gen(function* () {
+      const { mkdtempSync, realpathSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+      const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+      const { join } = yield* Effect.promise(() => import("node:path"))
+
+      const defaultDir = (yield* Location.Service).directory
+      const projectDir = realpathSync(mkdtempSync(join(tmpdir(), "cp-exec-loc-")))
+      yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(projectDir, { recursive: true, force: true })))
+
+      const bindings = new Map<string, ExecutionBinding>()
+      const cleanups: Array<() => void> = []
+      yield* Effect.addFinalizer(() => Effect.sync(() => cleanups.forEach((fn) => fn())))
+      const sdk = yield* SdkPlugins.Service
+      yield* sdk.register(
+        PluginPromise.fromPromise({
+          id: "execution-two-locations",
+          async setup(context) {
+            const stop = await registerExecutionPolicy(context, bindings)
+            cleanups.push(stop)
+            return stop
+          },
+        }),
+      )
+
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        yield* (yield* Plugin.Service).awaitActivation
+      }).pipe(Effect.provide(locations.get({ directory: defaultDir })))
+
+      let childID = ""
+      yield* Effect.gen(function* () {
+        yield* (yield* Plugin.Service).awaitActivation
+        const sessions = yield* Session.Service
+        const hooks = yield* PluginHooks.Service
+        const bus = yield* Bus.Service
+        const root = yield* sessions.create({
+          location: { directory: projectDir as never },
+          agent: Agent.ID.make(UNSANDBOXED_AGENT),
+        })
+        const child = yield* sessions.create({
+          location: { directory: projectDir as never },
+          parentID: root.id,
+        })
+        childID = child.id
+        yield* hooks.trigger("tool", "execute.progress", {
+          sessionID: root.id,
+          agent: Agent.ID.make(UNSANDBOXED_AGENT),
+          messageID: SessionMessage.ID.make("msg_parent"),
+          id: Tool.CallID.make("call_sub"),
+          tool: "subagent",
+          metadata: { sessionID: child.id, status: "running" },
+        })
+        const idle: SessionIdle = {
+          sessionID: child.id,
+          background: [{ kind: "shell", id: "sh_bg", command: "sleep 5" }] as never,
+        }
+        yield* hooks.trigger("session", "experimental.idle", idle)
+        yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: child.id })
+      }).pipe(Effect.provide(locations.get({ directory: projectDir as never })))
+
+      yield* Effect.sleep("80 millis")
+      expect(bindings.has(childID)).toBe(true)
+    }),
+)

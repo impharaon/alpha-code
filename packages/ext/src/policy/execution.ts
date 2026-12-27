@@ -4,6 +4,7 @@ import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 
 export type ExecutionBinding = {
   directory: string
+  workspaceID?: string
   root: string
   tier: string
   drivingCallID: string
@@ -32,7 +33,13 @@ export async function registerExecutionPolicy(context: Plugin.Context, bindings:
   const tierOf = async (call: { sessionID: string; agent: string }) => {
     const session = await context.session.get({ sessionID: call.sessionID }).catch(() => undefined)
     if (!session) return
-    if (!session.parentID) return { directory: context.location.directory, root: call.sessionID, tier: call.agent }
+    if (!session.parentID)
+      return {
+        directory: context.location.directory,
+        ...(context.location.workspaceID !== undefined ? { workspaceID: context.location.workspaceID } : {}),
+        root: call.sessionID,
+        tier: call.agent,
+      }
     return bindings.get(call.sessionID)
   }
   const dispose = registerFenceDecider(context.location.directory, async (origin) => {
@@ -66,6 +73,7 @@ export async function registerExecutionPolicy(context: Plugin.Context, bindings:
         binding.drivingSessionID === event.sessionID &&
         binding.drivingMessageID === event.messageID &&
         binding.directory === context.location.directory &&
+        binding.workspaceID === context.location.workspaceID &&
         (event.status === "error" || !working.has(child))
       )
         forget(child)
@@ -77,6 +85,13 @@ export async function registerExecutionPolicy(context: Plugin.Context, bindings:
       signal: events.signal,
     })) {
       const child = event.data.sessionID
+      const binding = bindings.get(child)
+      if (
+        !binding ||
+        binding.directory !== context.location.directory ||
+        binding.workspaceID !== context.location.workspaceID
+      )
+        continue
       // The end of an earlier turn says nothing about the call that continues the subagent since.
       if (event.created < (bound.get(child) ?? 0)) continue
       const nested = [...bindings.values()].some((binding) => binding.drivingSessionID === child)

@@ -270,3 +270,74 @@ test("#1757 被拒的结果按最后一次通知的原因取句：用户拒绝�
   expect(await deniedWith("r_private", "non-public")).toBe(`fetch failed\n\n${networkEgressNote("denied", "non-public")}`)
   expect(await deniedWith("r_here", "this-computer")).toBe(`fetch failed\n\n${networkEgressNote("denied", "this-computer")}`)
 })
+
+packageIt.live("two Locations watching shells: only the Location owning the session reports shell start and end", () => Effect.gen(function* () {
+  const { mkdtempSync, realpathSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+  const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+  const { join } = yield* Effect.promise(() => import("node:path"))
+  const { LocationServiceMap } = yield* Effect.promise(() => import("../../core/src/location-service-map.ts"))
+  const { Shell } = yield* Effect.promise(() => import("../../core/src/shell.ts"))
+
+  const defaultDir = (yield* Location.Service).directory
+  const projectDir = realpathSync(mkdtempSync(join(tmpdir(), "cp-egress-loc-")))
+  yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(projectDir, { recursive: true, force: true })))
+
+  const sent: Array<{ op: string; directory: string; shellID: string }> = []
+  const egress = sourceEgress.createNetworkEgress({
+    send: async (build) => {
+      const msg = build(1)
+      if (msg.type === "codepuppy.network.activity" && msg.activity.kind === "shell")
+        sent.push({ op: msg.op, directory: msg.activity.session.directory, shellID: msg.activity.shellID })
+      return { type: "codepuppy.network.activity.reply", id: 1, seq: msg.seq, ok: true }
+    },
+    log: () => {},
+  })
+  egress.receive({ type: "codepuppy.network.attached", generation: 1 })
+
+  const sdk = yield* SdkPlugins.Service
+  const cleanups: Array<() => void> = []
+  yield* Effect.addFinalizer(() => Effect.sync(() => cleanups.forEach((fn) => fn())))
+  yield* sdk.register(PluginPromise.fromPromise({
+    id: "network-egress-two-locations",
+    setup(context) {
+      const stop = egress.watch(context)
+      cleanups.push(stop)
+      return stop
+    },
+  }))
+
+  const locations = yield* LocationServiceMap.Service
+  // Boot the default Location first, then the project Location.
+  yield* Effect.gen(function* () {
+    yield* (yield* Plugins.Service).awaitActivation
+  }).pipe(Effect.provide(locations.get({ directory: defaultDir })))
+
+  let createdShellID = ""
+  yield* Effect.gen(function* () {
+    yield* (yield* Plugins.Service).awaitActivation
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      location: { directory: projectDir as never },
+      title: "Two locations",
+      agent: "build" as never,
+    } as never)
+    const shell = yield* Shell.Service
+    const info = yield* shell.create({
+      command: "sleep 0.05",
+      cwd: projectDir,
+      shell: "/bin/sh",
+      metadata: { sessionID: session.id },
+    })
+    createdShellID = info.id
+    yield* shell.wait(info.id)
+  }).pipe(Effect.provide(locations.get({ directory: projectDir as never })))
+
+  // Allow both Location event loops to drain shell.created and shell.exited.
+  yield* Effect.sleep("80 millis")
+  yield* Effect.promise(() => egress.settled())
+
+  expect(sent).toEqual([
+    { op: "enter", directory: projectDir, shellID: createdShellID },
+    { op: "leave", directory: projectDir, shellID: createdShellID },
+  ])
+}))

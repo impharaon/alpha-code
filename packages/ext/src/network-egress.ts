@@ -26,6 +26,13 @@ type Terminal =
   | { status: "completed"; result: { content?: unknown; metadata?: Record<string, unknown> } & Record<string, unknown> }
   | { status: "error"; error: Tool.Error }
 
+const locationKey = (location: { directory: string; workspaceID?: string }) =>
+  `${location.directory}\0${location.workspaceID ?? ""}`
+const sameLocation = (
+  a: { directory: string; workspaceID?: string },
+  b: { directory: string; workspaceID?: string },
+) => a.directory === b.directory && a.workspaceID === b.workspaceID
+
 export function createNetworkEgress(deps: {
   send(build: (id: number) => NetworkInbound): Promise<NetworkActivityReply | undefined>
   log(line: string): void
@@ -33,6 +40,7 @@ export function createNetworkEgress(deps: {
   const activities = new Map<string, NetworkActivity>()
   const notices = new Map<string, Map<string, EgressNotice>>()
   const endedShells = new Set<string>()
+  const claimedShells = new Map<string, string>()
   const locations = new Map<string, AbortController>()
   let generation: number | undefined
   let seq = 0
@@ -192,26 +200,45 @@ export function createNetworkEgress(deps: {
     },
     watch(context: Plugin.Context) {
       const directory = context.location.directory
-      locations.get(directory)?.abort()
+      const ownKey = locationKey(context.location)
+      locations.get(ownKey)?.abort()
       const controller = new AbortController()
-      locations.set(directory, controller)
+      locations.set(ownKey, controller)
       void synchronize()
       void (async () => {
         for await (const event of context.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted"], signal: controller.signal })) {
+          if (event.location && !sameLocation(event.location, context.location)) continue
           if (event.type === "shell.created") {
             const info = event.data.info
-            if (typeof info.metadata.sessionID !== "string" || endedShells.has(info.id)) continue
-            const activity = shell(event.location?.directory ?? directory, info.metadata.sessionID, info.id)
+            if (typeof info.metadata.sessionID !== "string") continue
+            if (!event.location) {
+              const owner = await context.session.get({ sessionID: info.metadata.sessionID as never }).catch(() => undefined)
+              if (!owner || !sameLocation(owner.location, context.location)) continue
+            }
+            claimedShells.set(info.id, ownKey)
+            if (endedShells.has(info.id)) continue
+            const activity = shell(directory, info.metadata.sessionID, info.id)
             if (activity) await update("enter", activity)
+            continue
+          }
+          const ownerKey = claimedShells.get(event.data.id)
+          if (ownerKey !== undefined) {
+            if (ownerKey !== ownKey) continue
+          } else if (
+            ![...activities.values()].some(
+              (item) => item.kind === "shell" && item.shellID === event.data.id && item.session.directory === directory,
+            )
+          ) {
             continue
           }
           endedShells.add(event.data.id)
           for (const activity of activities.values()) {
-            if (activity.kind === "shell" && activity.shellID === event.data.id) await update("leave", activity)
+            if (activity.kind === "shell" && activity.shellID === event.data.id && activity.session.directory === directory)
+              await update("leave", activity)
           }
         }
       })().catch(() => { if (!controller.signal.aborted) deps.log("network egress: shell event stream unavailable") })
-      return () => { if (locations.get(directory) === controller) locations.delete(directory); controller.abort() }
+      return () => { if (locations.get(ownKey) === controller) locations.delete(ownKey); controller.abort() }
     },
     settled: () => queue,
   }

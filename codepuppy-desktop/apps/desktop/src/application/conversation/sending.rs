@@ -186,11 +186,9 @@ impl HostCore {
         self.follow_waiting_sends();
         let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
         let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
-        let lifted =
-            aside.map(|item| self.conversation.session.lift(&key, item, shown).ok_or(HostError::NoChatSession));
-        let lifted = lifted.transpose()?;
+        aside.map(|of| self.conversation.session.lift(&key, of, shown).ok_or(HostError::NoChatSession)).transpose()?;
         let sent = self.send_composed(key, dir, how);
-        lifted.into_iter().for_each(|lifted| self.conversation.session.lower(lifted));
+        self.conversation.session.lower();
         self.follow_waiting_sends();
         sent
     }
@@ -548,13 +546,10 @@ impl HostCore {
     fn verify_outgoing_model(&mut self, id: &MessageId, rec: &OutgoingRecord, ans: bool) -> Option<bool> {
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
         let nothing = submission_words(&rec.submission).trim().is_empty() || self.may_begin() == Err(NotNow::Ending);
-        let ((model, variant), verdict) = self.message_model(&rec.key, &asked, rec.decided_model());
-        let (r, b) = match verdict.filter(|_| !nothing) {
-            Some(Ok(())) => (Some((model, variant)), None),
-            Some(Err(r)) => (None, Some(r)),
-            None => (None, None),
-        };
-        match rec.evaluate_send_check(r, b, nothing, ans, self.server.engine().is_some()) {
+        let (model, verdict) = self.message_model(&rec.key, &asked, rec.decided_model());
+        let (runs, blocked) = verdict.filter(|_| !nothing).map_or((false, None), |said| (said.is_ok(), said.err()));
+        let model = runs.then_some(model);
+        match rec.evaluate_send_check(model, blocked, nothing, ans, self.server.engine().is_some()) {
             PrepareDecision::DecideModel(m, v) => {
                 self.conversation.session.decide_outgoing_model(id, m, v);
                 Some(true)

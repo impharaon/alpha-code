@@ -45,6 +45,7 @@ use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
+use crate::unsent::beside::Lifted;
 use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
@@ -346,6 +347,8 @@ pub struct SessionService {
     /// How many comments were written on lines.
     pub(crate) comments_written: u64,
     pub(crate) open_claims: OpenClaims,
+    /// What the user has in a composer while a message that was set aside goes out through it.
+    pub(crate) lifted: Option<Lifted>,
     /// Plain notices for waiting go-back wishes that failed or were dropped.
     checkpoint_notices: Vec<CheckpointNotice>,
     /// Chat keys whose relocating outgoing messages were returned on account change so the host says why.
@@ -795,6 +798,10 @@ impl SessionService {
             unclear,
             is_unclear,
         };
+        if let Some(lifted) = self.lifted.as_ref().filter(|lifted| lifted.key == prepared.key) {
+            let message = prepared.submission.message_id.clone();
+            self.snapshot.goes_on.insert(message, lifted.goes_on.clone());
+        }
         self.take_for_sending(&prepared);
         if let Some(session) = &prepared.submission.session_id {
             self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
@@ -886,7 +893,7 @@ impl SessionService {
             // The prompt starts the session, so nobody gave it another agent or model before.
             let started = LastAgent { message_id: message_id.clone(), agent: submission.agent.clone() };
             self.snapshot.last_agents.entry(session.clone()).or_insert((pressed, started));
-            if let Some(started) = sent_on(&submission) {
+            if let Some(started) = self.snapshot.last_model(&submission) {
                 self.snapshot.last_models.entry(session.clone()).or_insert((pressed, started));
             }
         }
@@ -1640,6 +1647,7 @@ impl SessionService {
             self.goes_on_outgoing(message, rec);
         }
         self.snapshot.commands.extend(since.commands);
+        self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| {
                 let before = had.text.trim();
@@ -1770,7 +1778,7 @@ impl SessionService {
     /// goes on with the agent a session has until a prompt names another, so an automatic prompt names
     /// `build` whenever the engine is not guaranteed to be in `Auto` (including after any unanswered send of
     /// another tier). Computed anew from the tier of now (U-39).
-    fn agent_to_name(&self, key: &DraftKey, draft: &Draft) -> Option<String> {
+    pub(crate) fn agent_to_name(&self, key: &DraftKey, draft: &Draft) -> Option<String> {
         let snapshot = &self.snapshot;
         let Some(tier) = snapshot.tier(key) else { return draft.agent.clone() };
         if let Some(agent) = tier.agent_name() {
@@ -1778,6 +1786,11 @@ impl SessionService {
         }
         if draft.agent.is_some() {
             return draft.agent.clone();
+        }
+        let last = snapshot.pressed_in(key).and_then(|(_, message, _)| snapshot.goes_on.get(message));
+        if let Some(on) = last {
+            let is_its = PermissionTier::from_agent_name(Some(&on.agent)) == tier;
+            return Some(if is_its { on.agent.clone() } else { ENGINE_AGENT.to_owned() });
         }
         if snapshot.needs_tier_switch(key, tier) {
             return Some(ENGINE_AGENT.to_owned());
@@ -1973,7 +1986,7 @@ impl SessionService {
             self.snapshot.last_agents.insert(session.clone(), (since, last));
             self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
         }
-        let tier = tier_of_submission(submission).filter(|_| is_newer);
+        let tier = self.snapshot.tier_after(submission).filter(|_| is_newer);
         self.is_pressed_last(session, LastPress { message: submission.message_id.clone(), pressed, tier });
     }
 
@@ -2063,13 +2076,18 @@ impl SessionService {
             let before = self.snapshot.last_press.get(session).map(|before| before.pressed);
             pressed = pressed.max(*since).max(before.unwrap_or_default());
         }
-        let tier = Some(PermissionTier::from_agent_name(last.agent.as_deref()));
+        let of_chat = self.snapshot.goes_on.get(&last.message_id).map(|on| on.tier);
+        let tier = of_chat.or_else(|| Some(PermissionTier::from_agent_name(last.agent.as_deref())));
         self.is_pressed_last(session, LastPress { message: last.message_id.clone(), pressed, tier });
         self.snapshot.last_agents.insert(session.clone(), (pressed, last));
     }
 
     /// The history of `session` says on which model its last prompt ran.
-    fn found_model(&mut self, session: &SessionId, last: LastModel) {
+    fn found_model(&mut self, session: &SessionId, mut last: LastModel) {
+        if let Some(on) = self.snapshot.goes_on.get(&last.message_id) {
+            let Some(model) = on.model.clone() else { return };
+            (last.model, last.variant) = (model, on.variant.clone());
+        }
         let mut pressed = self.snapshot.press_of(&last.message_id);
         if let Some((since, known)) = self.snapshot.last_models.get(session) {
             let found = &last.message_id;
@@ -2094,7 +2112,7 @@ impl SessionService {
             }
             self.record_agent(session, sent);
             let is_last = self.snapshot.last_models.get(session).is_none_or(|(since, _)| *since <= sent.pressed);
-            if let Some(last) = sent_on(submission).filter(|_| is_last) {
+            if let Some(last) = self.snapshot.last_model(submission).filter(|_| is_last) {
                 self.snapshot.last_models.insert(session.clone(), (sent.pressed, last));
             }
         }
@@ -2110,7 +2128,9 @@ impl SessionService {
             .is_some_and(|(confirmed_seq, last)| {
                 sent.seq >= confirmed_seq && PermissionTier::from_agent_name(last.agent.as_deref()) == admitted_tier
             });
-        if tier_still_current && self.snapshot.chosen_tiers.get(key) == Some(&admitted_tier) {
+        // What the composer has was not sent with one from beside it.
+        let is_of_composer = !self.snapshot.goes_on.contains_key(message_id);
+        if is_of_composer && tier_still_current && self.snapshot.chosen_tiers.get(key) == Some(&admitted_tier) {
             self.snapshot.chosen_tiers.remove(key);
         }
         let model_still_current = submission
@@ -2119,7 +2139,8 @@ impl SessionService {
             .and_then(|session| self.snapshot.last_models.get(session))
             .is_none_or(|(since, _)| *since <= sent.pressed);
         let picked = self.snapshot.picked_models.get(key);
-        if model_still_current
+        if is_of_composer
+            && model_still_current
             && picked.is_some_and(|pick| {
                 (Some(pick.model.engine_ref()), &pick.variant) == (submission.model.clone(), &submission.variant)
             })
@@ -2158,10 +2179,4 @@ fn attached_again(sent: &AttachmentPart, address: impl Fn(&str) -> String) -> Op
         path => (String::new(), address(path)),
     };
     Some(AttachmentRef { mime, url, filename })
-}
-
-/// The model `submission` names for its session, if it names one.
-fn sent_on(submission: &PromptSubmissionSnapshot) -> Option<LastModel> {
-    let (message_id, variant) = (submission.message_id.clone(), submission.variant.clone());
-    submission.model.clone().map(|model| LastModel { message_id, model, variant })
 }

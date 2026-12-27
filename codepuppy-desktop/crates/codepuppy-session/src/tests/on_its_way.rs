@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
-use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -15,15 +15,15 @@ use codepuppy_contracts::session::{
 
 use super::timeline::live;
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
-use crate::composer::{Mention, Mentioned, Picked, Then};
+use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::OutgoingStep;
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome};
-use crate::timeline::{MessageRole, TimelineEvent};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
 use crate::{
-    AttachmentRef, Command, Draft, DraftKey, ModelPick, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
-    UnsentTexts,
+    AttachmentRef, Command, Draft, DraftKey, LastAgent, LastModel, ModelPick, PromptReconcilePort, PromptTransportPort,
+    ReconcileOutcome, UnsentTexts,
 };
 
 /// The user types `text` behind what the composer of `key` shows.
@@ -806,9 +806,9 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert_eq!(sessions.snapshot().waiting_in(&key), std::slice::from_ref(&item));
 
         // It cannot go out.
-        let lifted = sessions.lift(&key, &item, None).unwrap();
+        sessions.lift(&key, &item, None).unwrap();
         assert_eq!((shown(&sessions, &key).as_str(), files(&sessions, &key)), ("said", vec!["file:///a".into()]));
-        sessions.lower(lifted);
+        sessions.lower();
         assert_eq!((composer(&sessions), beside(&sessions, &key).as_slice()), (had.clone(), &is_as_it_was[..]));
 
         let mut taken_away = sessions.clone();
@@ -818,11 +818,15 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert!(!taken_away.withdraw_aside(&key, &item), "it is gone");
 
         let runs_on = on(if is_chosen { "small" } else { "the default" });
-        let lifted = sessions.lift(&key, &item, Some(runs_on.clone())).unwrap();
+        let had_tier = had.1;
+        sessions.lift(&key, &item, Some(runs_on.clone())).unwrap();
         let again = sends(&mut sessions, "large");
-        sessions.lower(lifted);
-        let (draft, tier, pick) = composer(&sessions);
-        assert_eq!((draft, tier, pick), (had.0, had.1, Some(runs_on)), "what comes next goes on as the page showed");
+        sessions.lower();
+        assert_eq!(composer(&sessions), had, "what comes next goes on as the page showed");
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: again.clone(), engine });
+        let went_on = composer(&sessions);
+        assert_eq!((went_on.1, went_on.2), (had_tier, had.2));
+        assert_eq!(sessions.snapshot().next_model(&key), Some((&runs_on.model.engine_ref(), None)));
         assert_eq!(beside(&sessions, &key), []);
         let sent = &sessions.snapshot().outgoing[&again];
         assert_eq!((sent.submission.text.as_str(), sent.submission.parts.len()), ("said", 1));
@@ -859,9 +863,9 @@ fn a_message_from_beside_the_composer_widens_nothing_that_comes_after_it() {
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
 
     let item = sessions.snapshot().waiting_in(&chat)[0].clone();
-    let lifted = sessions.lift(&chat, &item, None).unwrap();
+    sessions.lift(&chat, &item, None).unwrap();
     let sent = press(&mut sessions, &chat, &ids);
-    sessions.lower(lifted);
+    sessions.lower();
     assert_eq!(sent.submission().tier, Some(PermissionTier::FullUnsandboxed));
     sessions.begin_prompt_submission(sent);
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
@@ -882,4 +886,138 @@ fn what_is_set_aside_in_a_new_chat_outlives_its_window() {
     assert_eq!((beside(&sessions, &chat).as_slice(), beside(&sessions, &other).as_slice()), (&said[..], &[][..]));
     sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
     assert_eq!((shown(&sessions, &other).as_str(), beside(&sessions, &other)), ("", said.to_vec()));
+}
+
+/// A message that was set aside goes out in its own tier, on its own model and to its own agent, and says nothing of how
+/// its chat goes on: that is as the last one that was written in it, in the window it goes from, in another one and in
+/// the next run, whatever is heard of it.
+#[test]
+fn a_message_from_beside_the_composer_chooses_nothing_for_its_chat() {
+    let (here, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let model = |name: &str| EngineModelRef {
+        provider_id: ProviderId::new("codepuppy").unwrap(),
+        model_id: ModelId::new(name).unwrap(),
+    };
+    let (open, read_only) = (PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly);
+    let nobody_knows = PromptReceipt::from(ambiguous(AmbiguousCause::Transport));
+    let nobody_knows = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..nobody_knows };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    let went = || PromptReceipt::from(PromptAdmission::Admitted);
+    let on = |sessions: &SessionService, key: &DraftKey| {
+        let snapshot = sessions.snapshot();
+        let model = snapshot.next_model(key).map(|(model, _)| model.model_id.as_str().to_owned());
+        (snapshot.tier(key), model)
+    };
+    let goes_on = (Some(read_only), Some("small".to_owned()));
+    for (first, text) in [(refused.clone(), "said"), (nobody_knows.clone(), "said"), (nobody_knows, "/review")] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let writes = |sessions: &mut SessionService, text: &str, tier, name| {
+            says(sessions, &here, text);
+            sessions.apply(Command::SelectTier { key: here.clone(), tier }).unwrap();
+            let model = Some(model(name));
+            sessions.apply(Command::SetDraftModel { key: here.clone(), model, variant: None }).unwrap();
+        };
+        let goes = |sessions: &mut SessionService| {
+            let sent = press(sessions, &here, &ids);
+            sessions.lower();
+            let id = sent.submission().message_id.clone();
+            sessions.begin_prompt_submission(sent);
+            id
+        };
+        writes(&mut sessions, text, open, "large");
+        let said = goes(&mut sessions);
+        types(&mut sessions, &here, "next");
+        sessions.settle_prompt_submission(&said, first).unwrap();
+        writes(&mut sessions, "next", read_only, "small");
+        let next = goes(&mut sessions);
+        sessions.settle_prompt_submission(&next, went()).unwrap();
+        assert_eq!((on(&sessions, &here), on(&sessions, &there)), (goes_on.clone(), goes_on.clone()));
+
+        let item = sessions.snapshot().waiting_in(&here)[0].clone();
+        sessions.lift(&here, &item, None).unwrap();
+        let again = goes(&mut sessions);
+        let sent = &sessions.snapshot().outgoing[&again].submission;
+        assert_eq!((sent.tier, sent.model.clone()), (Some(open), Some(model("large"))), "it goes as it was sent");
+        let restarted = |sessions: &SessionService| {
+            let mut next = SessionService::new();
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+            next.apply(Command::UnsentRead { texts }).unwrap();
+            next
+        };
+        let agrees = |sessions: &SessionService, when: &str| {
+            let next = restarted(sessions);
+            let of = [(sessions, &here), (sessions, &there), (&next, &there)].map(|(sessions, key)| on(sessions, key));
+            assert_eq!(of, [goes_on.clone(), goes_on.clone(), goes_on.clone()], "{text}, {when}");
+        };
+        agrees(&sessions, "on its way");
+        assert_eq!(sessions.snapshot().submitted_tier(&there), Some(open), "the engine may be in it");
+
+        // What is chosen in the composer meanwhile is chosen for what is written there.
+        let mut chosen = sessions.clone();
+        chosen.apply(Command::SelectTier { key: here.clone(), tier: open }).unwrap();
+        chosen.settle_prompt_submission(&again, went()).unwrap();
+        assert_eq!([&here, &there].map(|key| chosen.snapshot().tier(key)), [Some(open), Some(read_only)]);
+
+        sessions.settle_prompt_submission(&again, went()).unwrap();
+        sessions.keep_drafts();
+        agrees(&sessions, "taken");
+        // The engine gives what a command says an id of its own.
+        let made = if text == "said" { again } else { MessageId::new("msg_of_the_engine").unwrap() };
+        let agent = open.agent_name().map(str::to_owned);
+        let history = HistorySnapshot {
+            generation: EngineGeneration::new(2),
+            seq: EventSeq::new(0),
+            messages: Vec::new(),
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: Some(LastAgent { message_id: made.clone(), agent }),
+            last_model: Some(LastModel { message_id: made, model: model("large"), variant: None }),
+        };
+        for mut sessions in [restarted(&sessions), sessions] {
+            sessions.apply_history(session("ses_1"), history.clone()).unwrap();
+            assert_eq!(on(&sessions, &there), goes_on, "{text}: its history is read");
+            assert_eq!(
+                press_of(&mut sessions, &there, &ids),
+                (Some(read_only), read_only.agent_name().map(str::to_owned))
+            );
+        }
+    }
+}
+
+/// The tier and the agent the next message of `key` goes out in.
+fn press_of(
+    sessions: &mut SessionService,
+    key: &DraftKey,
+    ids: &SequentialIdMint,
+) -> (Option<PermissionTier>, Option<String>) {
+    types(sessions, key, "and then");
+    let sent = press(sessions, key, ids);
+    (sent.submission().tier, sent.submission().agent.clone())
+}
+
+/// A chat whose agent is that of the engine stays with it after a message from beside the composer went to another one.
+#[test]
+fn a_message_from_beside_the_composer_takes_its_agent_along() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let goes = |sessions: &mut SessionService, receipt: PromptReceipt| {
+        let sent = press(sessions, &chat, &ids);
+        sessions.lower();
+        let (id, agent) = (sent.submission().message_id.clone(), sent.submission().agent.clone());
+        sessions.begin_prompt_submission(sent);
+        types(sessions, &chat, "next");
+        sessions.settle_prompt_submission(&id, receipt).unwrap();
+        agent
+    };
+    let went = || PromptReceipt::from(PromptAdmission::Admitted);
+    types(&mut sessions, &chat, "said");
+    sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: Some("reviewer".into()) }).unwrap();
+    assert_eq!(goes(&mut sessions, definite(DefiniteSendError::Conflict).into()).as_deref(), Some("reviewer"));
+    sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: None }).unwrap();
+    goes(&mut sessions, went());
+    let item = sessions.snapshot().waiting_in(&chat)[0].clone();
+    sessions.lift(&chat, &item, None).unwrap();
+    assert_eq!(goes(&mut sessions, went()).as_deref(), Some("reviewer"));
+    assert_eq!(sessions.works_as(&chat), ENGINE_AGENT);
+    assert_eq!(goes(&mut sessions, went()).as_deref(), Some(ENGINE_AGENT), "and says so to the engine");
 }

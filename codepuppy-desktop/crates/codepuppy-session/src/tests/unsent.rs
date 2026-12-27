@@ -1002,9 +1002,9 @@ impl Desk {
             }
             Act::SendAside(_) if self.pressed.len() < 2 => {
                 let Some(item) = sessions.snapshot().waiting_in(&key).first().cloned() else { return false };
-                let lifted = sessions.lift(&key, &item, None).unwrap();
+                sessions.lift(&key, &item, None).unwrap();
                 self.presses_send(&key);
-                self.sessions.lower(lifted);
+                self.sessions.lower();
                 return true;
             }
             Act::TakeAway(_) => {

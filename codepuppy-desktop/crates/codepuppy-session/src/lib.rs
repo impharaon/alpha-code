@@ -68,7 +68,7 @@ pub use timeline::{
 };
 pub use tool_display::{OwnTools, ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
 pub use unsent::UnsentTexts;
-pub use unsent::beside::{Lifted, SetAside};
+pub use unsent::beside::SetAside;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.
@@ -335,11 +335,23 @@ pub struct LastAgent {
 }
 
 /// The model a session works with since one of its user messages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastModel {
     pub message_id: MessageId,
     pub model: EngineModelRef,
     pub variant: Option<ReasoningVariantId>,
+}
+
+/// What a chat goes on with that got a message which was set aside. The tier, the model and the agent that one goes out
+/// with are its own: sending it chooses nothing for what is written next, in no window and no later run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GoesOn {
+    pub(crate) tier: PermissionTier,
+    pub(crate) agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<EngineModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) variant: Option<ReasoningVariantId>,
 }
 
 /// The model the user picked for one draft or session, with the reasoning variant asked for.
@@ -428,6 +440,9 @@ pub struct Snapshot {
     /// The messages that are commands, by their ids here. Nothing else says that one is a command, and it is known
     /// before the first one goes out. The engine makes messages of its own of them.
     commands: BTreeMap<MessageId, CommandSent>,
+    /// The messages that went out from beside the composer, with what their chat goes on with. Of every other one that is
+    /// what it went out with itself.
+    pub(crate) goes_on: BTreeMap<MessageId, GoesOn>,
     /// Monotonic counter ordering sends and confirmed tier switches.
     tier_seq: u64,
     /// The last press whose tier each chat got, in whatever tier the engine is since.
@@ -582,15 +597,43 @@ impl Snapshot {
     /// It is what they chose, in this run or in an earlier one, and not what an engine may still be in
     /// ([`Self::submitted_tier`]).
     fn pressed_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
+        self.pressed_in(key).map(|(_, _, tier)| tier)
+    }
+
+    /// The last press that says in what tier the chat of `key` goes on, with its message.
+    fn pressed_in(&self, key: &DraftKey) -> Option<(Press, &MessageId, PermissionTier)> {
         let unanswered = self.submissions.values().filter(|sent| self.may_be_taken(sent, key));
-        let unanswered = unanswered.map(|sent| (sent.pressed, tier_of_submission(&sent.submission)));
+        let unanswered = unanswered.map(|sent| (sent.pressed, &sent.submission));
         let goes_out = |rec: &&OutgoingRecord| rec.wish != OutgoingWish::Drop && !rec.is_in_draft();
         let on_its_way = self.outgoing.values().filter(goes_out).filter(|rec| rec.belongs_to_chat(key));
-        let on_its_way = on_its_way.map(|rec| (rec.pressed, tier_of_submission(&rec.submission)));
+        let on_its_way = on_its_way.map(|rec| (rec.pressed, &rec.submission));
         let last = key.session.as_ref().and_then(|session| self.last_press.get(session));
-        let last = last.map(|last| (last.pressed, last.tier));
-        let presses = unanswered.chain(on_its_way).chain(last).filter(|(_, tier)| tier.is_some());
-        presses.max_by_key(|(pressed, _)| *pressed)?.1
+        let last = last.and_then(|last| Some((last.pressed, &last.message, last.tier?)));
+        let said = unanswered.chain(on_its_way);
+        let said = said.filter_map(|(pressed, sent)| Some((pressed, &sent.message_id, self.tier_after(sent)?)));
+        said.chain(last).max_by_key(|(pressed, ..)| *pressed)
+    }
+
+    /// The tier the chat of `sent` goes on in, if that says one.
+    pub(crate) fn tier_after(&self, sent: &PromptSubmissionSnapshot) -> Option<PermissionTier> {
+        let of_chat = self.goes_on.get(&sent.message_id).map(|on| on.tier);
+        of_chat.or_else(|| tier_of_submission(sent))
+    }
+
+    /// The model the chat of `sent` goes on with, and its variant, if that says one.
+    fn model_after<'a>(
+        &'a self,
+        sent: &'a PromptSubmissionSnapshot,
+    ) -> Option<(&'a EngineModelRef, Option<&'a ReasoningVariantId>)> {
+        let of_chat = self.goes_on.get(&sent.message_id).map(|on| (&on.model, &on.variant));
+        let (model, variant) = of_chat.unwrap_or((&sent.model, &sent.variant));
+        Some((model.as_ref()?, variant.as_ref()))
+    }
+
+    /// [`Self::model_after`] as it is kept of a chat.
+    pub(crate) fn last_model(&self, sent: &PromptSubmissionSnapshot) -> Option<LastModel> {
+        let (model, variant) = self.model_after(sent)?;
+        Some(LastModel { message_id: sent.message_id.clone(), model: model.clone(), variant: variant.cloned() })
     }
 
     /// The press `message` is of, as far as anybody here knows.
@@ -717,12 +760,8 @@ impl Snapshot {
             matches!(record.state, SubmissionState::Unconfirmed { .. }) && has_its_own
         };
         let sent = self.latest_submission(key).filter(|record| record.is_on_its_way() || is_back(record));
-        if let Some(submission) = sent.map(|record| &record.submission)
-            && let Some(model) = &submission.model
-        {
-            return Some((model, submission.variant.as_ref()));
-        }
-        self.last_models.get(key.session.as_ref()?).map(|(_, last)| (&last.model, last.variant.as_ref()))
+        let last = || self.last_models.get(key.session.as_ref()?).map(|(_, last)| (&last.model, last.variant.as_ref()));
+        sent.and_then(|record| self.model_after(&record.submission)).or_else(last)
     }
 
     /// The model the next message of `key` goes on when none is picked for it, and its variant, which is who pays. A

@@ -172,9 +172,11 @@ pub struct EgressState {
     /// `None` until the sites document was read, and while it cannot be.
     sites: Option<EgressSitesDocument>,
     questions: Vec<Question>,
-    /// The engine that said last whether connections pass without a question, and why they do.
+    /// The engine that said last whether connections pass without a question.
     vouching: Option<EngineGeneration>,
+    /// Why they do, or did last: a connection that was let through is logged with it, also when it has ended since.
     basis: Option<EgressPassBasis>,
+    /// Since when they do; `None` while they do not.
     basis_at: Option<MonotonicInstant>,
     has_running_work: bool,
     passes: u64,
@@ -227,7 +229,7 @@ impl EgressState {
         destination: &EgressDestination,
         is_known: bool,
     ) -> HeldGateVerdict {
-        let vouched = self.basis.is_some();
+        let vouched = self.basis_at.is_some();
         let Some((seen, policy)) = self.served.get_mut(proxy).zip(self.policy.as_mut()) else {
             return HeldGateVerdict::DenyUnregistered;
         };
@@ -442,17 +444,12 @@ impl EgressState {
         if Some(engine) < self.vouching {
             return false;
         }
-        let was_some = self.basis.is_some();
         if self.vouching != Some(engine) && basis.is_none() {
             self.has_running_work = false;
         }
         self.vouching = Some(engine);
-        self.basis = basis;
-        if self.basis.is_none() {
-            self.basis_at = None;
-        } else if !was_some {
-            self.basis_at = Some(now);
-        }
+        self.basis_at = basis.is_some().then(|| self.basis_at.unwrap_or(now));
+        self.basis = basis.or_else(|| self.basis.take());
         true
     }
 
@@ -621,7 +618,7 @@ impl EgressState {
         EgressTold::new(request, destination).say(word, &hearer.running)
     }
 
-    /// Mints the numbered pass log record for a connection vouched by the active session permission basis.
+    /// Mints the numbered pass log record for a connection that was let through without a question.
     pub fn record_pass(
         &mut self,
         run: [u8; 16],
@@ -629,10 +626,10 @@ impl EgressState {
         unseen_end: bool,
         now_utc: UtcTimestamp,
     ) -> Option<(u64, EgressLogRecord)> {
-        let basis = self.basis.clone()?;
+        let basis = self.basis.as_ref()?;
         self.passes += 1;
         let at = SavedAt::from_utc(now_utc);
-        let record = EgressPassRecord::new(run, self.passes, at, destination, &basis);
+        let record = EgressPassRecord::new(run, self.passes, at, destination, basis);
         let record = if unseen_end { record.to_an_unseen_end() } else { record };
         Some((self.passes, EgressLogRecord::Pass(record)))
     }
@@ -851,6 +848,20 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert_eq!((summary[0].host.as_str(), summary[0].port, summary[0].count), ("cdn.test", 443, 2));
         assert!(summary[0].first < summary[0].last);
+
+        // The command that wanted it ended, or another tier runs, while its name was still looked up. It goes there all
+        // the same, so it is logged all the same (BR-05), with what let it through; a data clear forgets that.
+        assert_eq!(state.judge(0, F1, &pub_dest, false), HeldGateVerdict::AllowPublic);
+        assert!(state.set_pass_basis(F1.engine_generation, None, &clock));
+        let at = SavedAt::from_utc(clock.now_utc());
+        let late = EgressPassRecord::new([3; 16], 3, at, &pub_dest, &vouched().unwrap());
+        assert_eq!(
+            state.record_pass([3; 16], &pub_dest, false, clock.now_utc()),
+            Some((3, EgressLogRecord::Pass(late)))
+        );
+        assert!(matches!(state.judge(0, F1, &pub_dest, false), HeldGateVerdict::NeedsApproval { .. }));
+        state.clear_this_run();
+        assert_eq!(state.record_pass([3; 16], &pub_dest, false, clock.now_utc()), None);
     }
 
     /// A card asks about the connection that waits. Once the tier let it through (BR-05), a refusal would refuse nothing.

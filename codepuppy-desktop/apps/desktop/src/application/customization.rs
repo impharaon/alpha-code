@@ -5687,6 +5687,70 @@ mod tests {
         assert!(desk.published_package(&key).is_some());
     }
 
+    /// What is still owed for one package says nothing about another, which the engines know as it was asked for. It
+    /// stays owed.
+    #[test]
+    fn a_package_is_there_whatever_is_owed_for_another() {
+        let desk = Desk::new("owed-for-another");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        install_first(&mut rt);
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        let other = PackageKey {
+            id: PackageId::new(notes_plugin().definition["id"].as_str().unwrap()).unwrap(),
+            ..key.clone()
+        };
+        let item = |key: &PackageKey| ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let act = |rt: &mut Runtime<WindowShell>, action| {
+            let window = rt.state.window();
+            host(rt).record_intent_result(window, host(rt).customization_action(window, action));
+            settle(rt);
+            error(rt)
+        };
+        let list = hold_the_list(&desk);
+        let off = act(&mut rt, CustomizationAction::ToggleEnabled { item: item(&other), enabled: false });
+        assert_eq!(off, Some(CustomizationError::SnapshotUnpublished.into()));
+
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let asked = host(&rt).core.borrow().extensions.lock().request_from_chat(&request, ACCOUNT);
+        let by_chat = asked.map(|asked| asked.wait(Duration::ZERO, || true));
+        let on_page = act(&mut rt, CustomizationAction::Install(item(&key)));
+        assert_eq!((by_chat, on_page), (Ok(Some(true)), None));
+
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+        assert_eq!(act(&mut rt, CustomizationAction::Install(item(&key))), None);
+        let entries = desk.published_package(&other).unwrap()["entries"].as_array().unwrap().clone();
+        assert!(entries.iter().all(|entry| entry["enabled"] == json!(false)), "it is published with that: {entries:?}");
+    }
+
+    /// Two windows may import the same entry of another tool. The later one hears that it is there, also while a
+    /// change of another package could not be published.
+    #[test]
+    fn an_entry_that_was_imported_already_is_there_whatever_is_owed_for_another() {
+        let fx = ForeignFixture::new("owed-for-another");
+        let desk = Desk::new("foreign-owed-for-another");
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelp cleanly.\n");
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        let (hosted, window) = (host(&rt), rt.state.window());
+        let batch = hosted.core.borrow_mut().own::<ExtensionsScope>().window(window).unwrap().foreign.take_batch();
+        let item = batch.unwrap().0;
+        let import = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.install_foreign(&item, clock.now_utc());
+        assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(true));
+
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        let id = PackageId::new(notes_plugin().definition["id"].as_str().unwrap()).unwrap();
+        let other = PackageKey { id, scope: InstallScope::Global };
+        let list = hold_the_list(&desk);
+        let off = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.set_enabled(&other, false, clock.now_utc());
+        let off = hosted.core.borrow_mut().extensions_inline(off);
+        assert_eq!(off, Err(CustomizationError::SnapshotUnpublished));
+        assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(false));
+        codepuppy_platform::own_files::remove_folder(&list).unwrap();
+    }
+
     #[test]
     fn what_a_later_change_published_already_fails_no_import_after_it() {
         let fx = ForeignFixture::new("owed-and-made-up-for");

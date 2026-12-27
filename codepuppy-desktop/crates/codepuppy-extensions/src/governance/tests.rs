@@ -20,7 +20,7 @@ fn an_install_is_decided_by_what_is_asked_for_and_not_by_who_asks() {
         removed_since: false,
         held: None,
     };
-    let held = |name: &str, consent| Some(HeldPackage { digest: digest(name), consent });
+    let held = |name: &str, consent| Some(HeldPackage { digest: digest(name), consent, is_published: true });
     let granted = held("this", McpSkillConsentState::Granted);
     let cases = [
         (fresh, Decision::Goes),
@@ -46,9 +46,11 @@ fn an_install_is_decided_by_what_is_asked_for_and_not_by_who_asks() {
         assert_eq!(decide_install(&inputs), decision, "{inputs:?}");
     }
     for consent in [Consent::None, Consent::Package, Consent::Definition] {
-        for runs_code in [false, true] {
-            let again = InstallInputs { runs_code, consent, held: granted, ..fresh };
-            assert_eq!(decide_install(&again), Decision::IsThere, "whoever asks: {again:?}");
+        for (runs_code, is_published) in [(false, true), (true, true), (false, false), (true, false)] {
+            let held = granted.map(|held| HeldPackage { is_published, ..held });
+            let again = InstallInputs { runs_code, consent, held, ..fresh };
+            let decision = if is_published { Decision::IsThere } else { Decision::Unpublished };
+            assert_eq!(decide_install(&again), decision, "whoever asks: {again:?}");
         }
     }
 }

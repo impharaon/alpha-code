@@ -2226,7 +2226,7 @@ impl ExtensionsHost {
     fn offered(&self) -> Vec<Arc<CatalogPackage>> {
         let stays = |offer: &&Arc<CatalogPackage>| {
             let decision = self.decide(&offer.definition, None, InstallConsent::Package, false);
-            !matches!(decision, InstallDecision::Withdrawn | InstallDecision::IsThere)
+            !matches!(decision, InstallDecision::Withdrawn | InstallDecision::IsThere | InstallDecision::Unpublished)
         };
         self.shelf.packages().iter().filter(stays).cloned().collect()
     }
@@ -2247,8 +2247,30 @@ impl ExtensionsHost {
             consent,
             withdrawn: self.shelf.is_denied(definition),
             removed_since,
-            held: held.map(|row| HeldPackage { digest: row.manifest_digest, consent: self.committed.consent_of(row) }),
+            held: held.map(|row| HeldPackage {
+                digest: row.manifest_digest,
+                consent: self.committed.consent_of(row),
+                is_published: self.is_published(&row.key),
+            }),
         })
+    }
+
+    /// Decides it as it goes on, once whatever is owed was tried again. What cannot be published of another package
+    /// says nothing about this one.
+    fn decide_now(
+        &mut self,
+        definition: &PackageDefinition,
+        project: Option<&CanonicalDirectory>,
+        consent: InstallConsent,
+        removed_since: bool,
+    ) -> Result<InstallDecision, CustomizationError> {
+        let settled = self.settle(self.last_seen);
+        match self.decide(definition, project, consent, removed_since) {
+            InstallDecision::Withdrawn => Err(CustomizationError::Withdrawn),
+            InstallDecision::AsksUser => Err(CustomizationError::ConsentChanged),
+            InstallDecision::Unpublished => settled.and(Err(CustomizationError::SnapshotUnpublished)),
+            decision => Ok(decision),
+        }
     }
 
     // ── installing ───────────────────────────────────────────────────────────────────────────
@@ -2389,18 +2411,9 @@ impl ExtensionsHost {
         }
         let subject = agreed.subject();
         let PendingConsent { definition, scope, source, answer, .. } = agreed;
-        match self.decide(&definition, project_in(&scope), consent, false) {
-            InstallDecision::Withdrawn => return Err(CustomizationError::Withdrawn),
-            InstallDecision::AsksUser => return Err(CustomizationError::ConsentChanged),
-            InstallDecision::IsThere => {
-                if let Err(error) = self.settle(self.last_seen) {
-                    answer.failed(&error);
-                    return Err(error);
-                }
-                answer.installed();
-                return Ok(InstallStep::IsThere);
-            }
-            InstallDecision::Goes | InstallDecision::Removed => {}
+        if self.decide_now(&definition, project_in(&scope), consent, false)? == InstallDecision::IsThere {
+            answer.installed();
+            return Ok(InstallStep::IsThere);
         }
         // The ledger is there before any file is: its next recovery clears what an end in between leaves.
         self.db(self.last_seen)?;
@@ -2451,9 +2464,11 @@ impl ExtensionsHost {
                 Some(directory.map_err(|_| HubInstallRefusal::Invalid)?)
             }
         };
-        if self.decide(definition, directory.as_ref(), InstallConsent::None, false) == InstallDecision::IsThere {
-            self.settle(self.last_seen).map_err(|_| HubInstallRefusal::Unavailable)?;
-            return Ok(AwaitedInstall::is_there());
+        self.settle(self.last_seen).ok();
+        match self.decide(definition, directory.as_ref(), InstallConsent::None, false) {
+            InstallDecision::IsThere => return Ok(AwaitedInstall::is_there()),
+            InstallDecision::Unpublished => return Err(HubInstallRefusal::Unavailable),
+            _ => {}
         }
         let subject = subject_of(definition, directory.as_ref());
         if let Some(install) = self.on_its_way(&subject, account) {
@@ -2561,13 +2576,11 @@ impl ExtensionsHost {
             return Err(CustomizationError::Withdrawn);
         }
         let removed_since = self.removals.removed_since(&key, *removals);
-        match self.decide(definition, project_in(scope), *consent, removed_since) {
-            // A deny-list may have arrived while the files were on their way.
-            InstallDecision::Withdrawn => return Err(CustomizationError::Withdrawn),
-            InstallDecision::AsksUser => return Err(CustomizationError::ConsentChanged),
+        // A deny-list may have arrived while the files were on their way.
+        match self.decide_now(definition, project_in(scope), *consent, removed_since)? {
+            InstallDecision::IsThere => return Ok(true),
             InstallDecision::Removed => return Ok(false),
-            InstallDecision::IsThere => return self.settle(at).map(|()| true),
-            InstallDecision::Goes => {}
+            _ => {}
         }
         let previous = self.committed.packages.iter().find(|row| row.key == key);
         let (runtime, source_key) = code.as_ref().map(|(runtime, source)| (runtime, source.clone())).unzip();
@@ -2640,7 +2653,7 @@ impl ExtensionsHost {
                         .and_then(Value::as_str),
                     stored_tool_filter: runtime
                         .map_or(StoredToolFilter::Absent, |rt| inspect_stored_tool_filter(&rt.options)),
-                    is_published: runtime.is_some_and(|package| self.store.has_published(package)),
+                    is_published: self.is_published(&row.key),
                 }
             })
             .collect();
@@ -2663,8 +2676,8 @@ impl ExtensionsHost {
         accepted.definition.check_names().map_err(|_| ForeignFailure::InvalidDefinition)?;
         let definition = &accepted.definition;
         let key = PackageKey { id: definition.id.clone(), scope: target.install_scope() };
-        let was_published = self.runtime_package(&key).is_some_and(|package| self.store.has_published(package));
-        self.settle(at).map_err(foreign_failure_of)?;
+        let was_published = self.is_published(&key);
+        self.settle(at).ok();
         let existing = self.existing_foreign_entries(target.project_id());
         let removed_since = self.removals.removed_since(&key, item.removal_stamp);
         match decide_foreign_install(
@@ -2726,6 +2739,11 @@ impl ExtensionsHost {
     /// The committed package of `key` as the engine sees it.
     fn runtime_package(&self, key: &PackageKey) -> Option<&RuntimePackage> {
         self.committed.runtime(key)
+    }
+
+    /// Whether the engines go by the package `key` as it is committed now.
+    fn is_published(&self, key: &PackageKey) -> bool {
+        self.runtime_package(key).is_some_and(|package| self.store.has_published(package))
     }
 
     // ── what the engine asks ─────────────────────────────────────────────────────────────────

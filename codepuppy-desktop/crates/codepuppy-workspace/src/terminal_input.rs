@@ -4,13 +4,55 @@
 
 use std::collections::VecDeque;
 
+use codepuppy_contracts::entities::WindowId;
+
 /// Maximum bytes handed to a PTY in one write so large pastes never exceed the PTY input buffer.
 pub const TERMINAL_INPUT_CHUNK: usize = 16 * 1024;
+
+/// Result of attempting to write one slice (`<= TERMINAL_INPUT_CHUNK`) to a terminal's PTY.
+/// Matches the four answers of the platform PTY port: taken, not now, unknown, or ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteStep {
+    /// The slice was accepted by the PTY.
+    Taken,
+    /// Zero bytes were accepted right now (`WouldBlock`, `Interrupted`, `TimedOut` while live);
+    /// every untaken slice stays in order for the next attempt.
+    NotNow,
+    /// Whether the slice reached the PTY is unknown (ambiguous I/O failure): that slice is
+    /// not replayed blindly, while any later queued entries remain waiting.
+    Unknown,
+    /// The PTY session has ended (`UnknownSession` or broken pipe): the queue is freed.
+    Ended,
+}
+
+impl WriteStep {
+    /// Classifies an operating-system I/O error from a PTY write without losing or blindly replaying bytes.
+    pub const fn from_io_error(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut => Self::NotNow,
+            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected => Self::Ended,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Outcome of draining a [`TerminalInput`] queue against a PTY writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushOutcome {
+    /// Every queued slice was accepted, or remaining slices wait behind backpressure / temporary refusal.
+    Ready,
+    /// One write failed with an unknown outcome; that slice was not replayed blindly. Carries the window that typed it.
+    UnknownWrite(Option<WindowId>),
+    /// The session ended; the queue was freed.
+    SessionEnded,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedEntry {
     bytes: Vec<u8>,
     offset: usize,
+    window: Option<WindowId>,
 }
 
 /// Ordered FIFO byte queue for one terminal's pending input (keys, pastes, mouse, wheel, and answers).
@@ -35,48 +77,57 @@ impl TerminalInput {
         self.pending = 0;
     }
 
-    /// Queues `bytes` as one FIFO entry to be delivered in [`TERMINAL_INPUT_CHUNK`] pieces.
-    pub fn enqueue(&mut self, bytes: &[u8]) {
+    /// Queues `bytes` from `window` as one FIFO entry to be delivered in [`TERMINAL_INPUT_CHUNK`] pieces.
+    pub fn enqueue(&mut self, window: Option<WindowId>, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.pending = self.pending.saturating_add(bytes.len());
-        self.entries.push_back(QueuedEntry { bytes: bytes.to_vec(), offset: 0 });
+        self.entries.push_back(QueuedEntry { bytes: bytes.to_vec(), offset: 0, window });
     }
 
-    /// Drops any waiting input and places `bytes` (such as Ctrl+C `\x03`) first in the queue.
-    pub fn interrupt(&mut self, bytes: &[u8]) {
+    /// Drops waiting input per today's rule and places `bytes` (such as Ctrl+C `\x03`) ahead of anything else.
+    pub fn interrupt(&mut self, window: Option<WindowId>, bytes: &[u8]) {
         self.clear();
-        self.enqueue(bytes);
+        if !bytes.is_empty() {
+            self.pending = bytes.len();
+            self.entries.push_front(QueuedEntry { bytes: bytes.to_vec(), offset: 0, window });
+        }
     }
 
-    /// Drains queued entries in FIFO order in slices of at most [`TERMINAL_INPUT_CHUNK`]. Stops cleanly
-    /// without losing order when `is_would_block` reports backpressure. Clears the queue and returns `Err`
-    /// on any other error.
-    pub fn flush<E>(
-        &mut self,
-        mut write: impl FnMut(&[u8]) -> Result<(), E>,
-        is_would_block: impl Fn(&E) -> bool,
-    ) -> Result<(), E> {
+    /// The single flush path: drains queued entries in FIFO order in slices of at most [`TERMINAL_INPUT_CHUNK`]
+    /// according to [`WriteStep`]: `NotNow` keeps all untaken slices in order, `Unknown` drops only the
+    /// ambiguous slice and reports the originating window, and `Ended` frees the queue.
+    pub fn flush_steps(&mut self, mut write: impl FnMut(&[u8]) -> WriteStep) -> FlushOutcome {
         while let Some(front) = self.entries.front_mut() {
             let end = (front.offset + TERMINAL_INPUT_CHUNK).min(front.bytes.len());
             let piece = &front.bytes[front.offset..end];
+            let piece_len = piece.len();
             match write(piece) {
-                Ok(()) => {
+                WriteStep::Taken => {
                     front.offset = end;
-                    self.pending = self.pending.saturating_sub(piece.len());
+                    self.pending = self.pending.saturating_sub(piece_len);
                     if front.offset >= front.bytes.len() {
                         self.entries.pop_front();
                     }
                 }
-                Err(error) if is_would_block(&error) => return Ok(()),
-                Err(error) => {
+                WriteStep::NotNow => return FlushOutcome::Ready,
+                WriteStep::Unknown => {
+                    let origin = front.window;
+                    front.offset = end;
+                    self.pending = self.pending.saturating_sub(piece_len);
+                    if front.offset >= front.bytes.len() {
+                        self.entries.pop_front();
+                    }
+                    return FlushOutcome::UnknownWrite(origin);
+                }
+                WriteStep::Ended => {
                     self.clear();
-                    return Err(error);
+                    return FlushOutcome::SessionEnded;
                 }
             }
         }
-        Ok(())
+        FlushOutcome::Ready
     }
 }
 
@@ -148,6 +199,33 @@ pub enum TerminalKey<'a> {
     Insert,
     Delete,
     Function(u8),
+}
+
+/// Domain decision for a key press directed at a focused terminal screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKeyAction<'a> {
+    /// Copy the terminal's current selection (`Cmd+C` or `Ctrl+Shift+C`).
+    Copy,
+    /// Send this terminal key and modifiers through the terminal's input queue.
+    Send(TerminalKey<'a>, TerminalMods),
+}
+
+/// Classifies a terminal key press under platform modifiers (`logo` = Cmd/Super, `is_command` =
+/// shortcut key event rather than typed text). Returns `None` when the key belongs to the window.
+pub fn classify_key<'a>(
+    key: TerminalKey<'a>,
+    mods: TerminalMods,
+    logo: bool,
+    is_command: bool,
+) -> Option<TerminalKeyAction<'a>> {
+    let is_char = |wanted: char| matches!(key, TerminalKey::Text(t) if t.chars().eq([wanted]) || t.chars().eq([wanted.to_ascii_uppercase()]));
+    if is_char('c') && (logo || (mods.ctrl && mods.shift)) {
+        return Some(TerminalKeyAction::Copy);
+    }
+    if logo || (is_command && (!mods.ctrl || is_char('v'))) || (mods.ctrl && is_char('`')) {
+        return None;
+    }
+    Some(TerminalKeyAction::Send(key, mods))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +398,8 @@ impl TerminalModes {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
     use super::*;
 
     const NONE: TerminalMods = TerminalMods { shift: false, alt: false, ctrl: false };
@@ -427,69 +507,99 @@ mod tests {
 
     #[test]
     fn queued_terminal_input_streams_in_order_without_size_cap_and_interrupts_cleanly() {
+        let win = Some(WindowId::new(1));
         let mut queue = TerminalInput::default();
         let paste = vec![b'a'; TERMINAL_INPUT_CHUNK * 3 + 5];
-        queue.enqueue(&paste);
-        queue.enqueue(b"\r");
+        queue.enqueue(win, &paste);
+        queue.enqueue(win, b"\r");
         assert_eq!(queue.pending_bytes(), paste.len() + 1);
 
         let mut sent = Vec::new();
         let mut budget = TERMINAL_INPUT_CHUNK * 2;
         assert_eq!(
-            queue.flush(
-                |chunk| {
-                    if chunk.len() > budget {
-                        return Err("would-block");
-                    }
-                    budget -= chunk.len();
-                    sent.extend_from_slice(chunk);
-                    Ok(())
-                },
-                |error| *error == "would-block",
-            ),
-            Ok(())
+            queue.flush_steps(|chunk| {
+                if chunk.len() > budget {
+                    return WriteStep::from_io_error(ErrorKind::WouldBlock);
+                }
+                budget -= chunk.len();
+                sent.extend_from_slice(chunk);
+                WriteStep::Taken
+            }),
+            FlushOutcome::Ready
         );
         assert_eq!(sent.len(), TERMINAL_INPUT_CHUNK * 2);
         assert!(!queue.is_empty());
 
         // Large entries (>4 MiB) are accepted and stay queued behind earlier bytes.
         let large = vec![b'b'; 5 * 1024 * 1024];
-        queue.enqueue(&large);
+        queue.enqueue(win, &large);
         assert_eq!(queue.pending_bytes(), (paste.len() + 1 - sent.len()) + large.len());
 
         assert_eq!(
-            queue.flush::<&str>(
-                |chunk| {
-                    sent.extend_from_slice(chunk);
-                    Ok(())
-                },
-                |_| false,
-            ),
-            Ok(())
+            queue.flush_steps(|chunk| {
+                sent.extend_from_slice(chunk);
+                WriteStep::Taken
+            }),
+            FlushOutcome::Ready
         );
         assert!(queue.is_empty());
         assert_eq!(sent.len(), paste.len() + 1 + large.len());
         assert_eq!(&sent[paste.len()..paste.len() + 2], b"\rb");
 
         // Interrupt drops remaining pending bytes and places Ctrl+C first.
-        queue.enqueue(&vec![b'z'; TERMINAL_INPUT_CHUNK * 4]);
-        queue.interrupt(&[0x03]);
+        queue.enqueue(win, &vec![b'z'; TERMINAL_INPUT_CHUNK * 4]);
+        queue.interrupt(win, &[0x03]);
         let mut interrupted = Vec::new();
         assert_eq!(
-            queue.flush::<&str>(
-                |chunk| {
-                    interrupted.extend_from_slice(chunk);
-                    Ok(())
-                },
-                |_| false,
-            ),
-            Ok(())
+            queue.flush_steps(|chunk| {
+                interrupted.extend_from_slice(chunk);
+                WriteStep::Taken
+            }),
+            FlushOutcome::Ready
         );
         assert_eq!(interrupted, [0x03]);
 
-        // Non-backpressure errors clear the queue and surface the error.
-        queue.enqueue(b"lost");
-        assert_eq!(queue.flush(|_| Err("closed"), |error| *error == "would-block"), Err("closed"));
+        // BrokenPipe frees the queue via real error classification.
+        queue.enqueue(win, b"gone");
+        assert_eq!(queue.flush_steps(|_| WriteStep::from_io_error(ErrorKind::BrokenPipe)), FlushOutcome::SessionEnded);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn real_io_error_classification_preserves_interrupted_bytes_and_reports_unknown_without_replay() {
+        let win = Some(WindowId::new(7));
+        let mut queue = TerminalInput::default();
+        queue.enqueue(win, b"hello ");
+        queue.enqueue(win, b"world");
+
+        // Interrupted & WouldBlock classify as NotNow: all bytes stay queued and arrive once on recovery.
+        for kind in [ErrorKind::Interrupted, ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            assert_eq!(queue.flush_steps(|_| WriteStep::from_io_error(kind)), FlushOutcome::Ready);
+            assert_eq!(queue.pending_bytes(), 11, "{kind:?} must keep all untaken bytes in order");
+        }
+        let mut delivered = Vec::new();
+        assert_eq!(
+            queue.flush_steps(|chunk| {
+                delivered.extend_from_slice(chunk);
+                WriteStep::Taken
+            }),
+            FlushOutcome::Ready
+        );
+        assert_eq!(delivered, b"hello world");
+        assert!(queue.is_empty());
+
+        // Ambiguous I/O error classifies as Unknown: reports originating window and never replays that slice.
+        queue.enqueue(win, b"ambiguous");
+        queue.enqueue(win, b"after");
+        assert_eq!(queue.flush_steps(|_| WriteStep::from_io_error(ErrorKind::Other)), FlushOutcome::UnknownWrite(win));
+        let mut after = Vec::new();
+        assert_eq!(
+            queue.flush_steps(|chunk| {
+                after.extend_from_slice(chunk);
+                WriteStep::Taken
+            }),
+            FlushOutcome::Ready
+        );
+        assert_eq!(after, b"after", "ambiguous slice must not be replayed, later entry still delivers");
     }
 }

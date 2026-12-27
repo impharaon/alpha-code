@@ -28,6 +28,9 @@ pub(super) fn typed_in(field: PageTextField, current: String, typed: &str) -> St
 impl HostCore {
     /// What the text keyed `key` on the page of `window` is of, where others have theirs under the same key.
     fn text_owner(&self, window: WindowId, key: &str) -> Option<TextOwner> {
+        if key == feature_workspace::TERMINAL_SCREEN_KEY {
+            return self.typed_terminal(window, Some(key)).map(TextOwner::Terminal);
+        }
         let automation = || match TextInput::from_key(key)? {
             TextInput::Name | TextInput::Prompt => self.shown_automation(window).map(TextOwner::Automation),
             TextInput::Sentence => None,
@@ -374,6 +377,9 @@ impl DesktopHost {
         core.drop_composition(window);
         let owner = core.text_owner(window, field);
         if let Some(state) = core.windows.get_mut(&window) {
+            if field != feature_workspace::TERMINAL_SCREEN_KEY {
+                state.terminal_composing.clear();
+            }
             state.page_composing = (!shown.is_empty()).then_some(PageComposition { field, shown, owner });
         }
         core.windows.redraw(window);
@@ -422,8 +428,9 @@ impl DesktopHost {
         let left = composing.and_then(|open| open.take_if(|open| !is_typed || open.owner != owner));
         drop(core);
         let Some(open) = left else { return false };
+        let is_terminal = matches!(open.owner, Some(TextOwner::Terminal(_)));
         self.keep_page_text(window, open);
-        now.is_some()
+        now.is_some() || (is_terminal && is_typed)
     }
 
     /// What was composed in a text field of a page, or in the picker's search, is part of its text now.
@@ -433,6 +440,7 @@ impl DesktopHost {
         match open.owner {
             Some(TextOwner::Question(asked)) => return core.type_answer(asked, open.field, &open.shown),
             Some(TextOwner::Automation(id)) => return core.finish_automation_text(window, id, open.field, &open.shown),
+            Some(TextOwner::Terminal(_)) => return,
             // What was typed in a dialog went with it.
             Some(TextOwner::Dialog(..)) if core.text_owner(window, open.field) != open.owner => return,
             Some(TextOwner::Dialog(..)) | None => {}

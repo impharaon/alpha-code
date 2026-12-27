@@ -89,11 +89,11 @@ pub(super) struct WorkspaceScope {
     /// The files and the git of the open folders. Off the frame only.
     disk: codepuppy_workspace::FolderDisk,
     facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
-    /// The terminals each window has.
+    /// The terminals each window has, keyed by workspace-unique generation.
     leases: LeaseBook,
-    terminals: BTreeMap<LeaseId, terminals::Terminal>,
+    terminals: BTreeMap<LeaseGeneration, terminals::Terminal>,
     /// The one that had its turn on the lane last.
-    last_turn: Option<LeaseId>,
+    last_turn: Option<LeaseGeneration>,
     /// Runs the terminals; `None` when nothing can. The registry ends a session with its lease.
     pty: Option<Arc<dyn PtySupervisor>>,
     /// Keeps the folder opened last for the next run.
@@ -442,6 +442,7 @@ impl WorkspaceScope {
         if let Ok(outcome) = self.service.handle(WorkspaceCommand::CloseWindow { window }) {
             self.forget_released(&outcome);
         }
+        self.drop_terminals(window, None);
         self.sync_roots();
     }
 
@@ -460,7 +461,7 @@ impl WorkspaceScope {
     fn forget_released(&mut self, outcome: &CommandOutcome) {
         for lease in &outcome.released {
             self.leases.release(lease.lease_id, lease.generation);
-            self.terminals.remove(&lease.lease_id);
+            self.terminals.remove(&lease.generation);
         }
         for closed in &outcome.closed {
             self.facts.remove(closed);
@@ -1634,6 +1635,7 @@ impl HostCore {
         let detach = WorkspaceCommand::Detach { workspace: chat.workspace, window };
         let outcome = self.workspace.service.handle(detach)?;
         self.workspace.forget_released(&outcome);
+        self.workspace.drop_terminals(window, Some(&closed));
         self.workspace.sync_roots();
         // A folder closed everywhere is not where the next window should start, nor the next run.
         if !outcome.closed.is_empty() {

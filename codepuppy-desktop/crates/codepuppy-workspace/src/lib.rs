@@ -25,6 +25,7 @@ mod terminal_input;
 mod unsaved;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{
@@ -74,10 +75,16 @@ pub use review::{
     TurnPatch, block_row,
 };
 pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
-pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
+pub use terminal::{
+    DEFAULT_TERMINAL_SIZE, InputVerdict, MAX_SIZE_REFUSALS, MAX_WHEEL_LINES_TOLD, PointerOutcome, ResizeStep,
+    RoundOutcome, SELECTION_LINES_BEYOND, TERMINAL_COLORS, TERMINAL_LINES, TerminalBuffer, TerminalComposition,
+    TerminalImeAction, TerminalImeEvent, TerminalInstance, TerminalPhase, TerminalPointerInput, TerminalScreen,
+    TerminalScreenAct, TerminalScreenAsk, TerminalSelect, TerminalShown, TerminalSize, TerminalUserInput, WheelAction,
+    merge_usable_terminals, next_terminal_after_close, poll_order, usable_terminals_of,
+};
 pub use terminal_input::{
-    MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
-    TerminalModes, TerminalMods,
+    FlushOutcome, MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
+    TerminalKeyAction, TerminalModes, TerminalMods, WriteStep, classify_key,
 };
 pub use unsaved::UnsavedFiles;
 
@@ -231,6 +238,8 @@ pub struct WorkspaceService<P> {
     registry: Mutex<WorkspaceRegistry>,
     /// The terminals of held leases; one goes with its lease.
     terminals: Mutex<BTreeMap<LeaseId, Arc<HeldTerminal>>>,
+    /// Monotonic workspace-wide terminal instance counter, never reused.
+    terminal_generations: AtomicU64,
     work: Mutex<Work>,
     last: Mutex<LastFolder>,
 }
@@ -256,7 +265,27 @@ fn keep_unsaved(all: &mut BTreeMap<WindowId, WindowWork>, window: WindowId) {
 impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
     pub fn new(ports: P, options: IdentityOptions) -> Self {
         let (registry, terminals, work) = (Mutex::default(), Mutex::default(), Mutex::default());
-        Self { ports, options, registry, terminals, work, last: Mutex::default() }
+        Self {
+            ports,
+            options,
+            registry,
+            terminals,
+            terminal_generations: AtomicU64::new(1),
+            work,
+            last: Mutex::default(),
+        }
+    }
+
+    /// Mints a workspace-wide terminal instance number, never used twice.
+    pub fn next_terminal_generation(&self) -> LeaseGeneration {
+        LeaseGeneration::new(self.terminal_generations.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Returns a handle to the shared terminal buffer for an active `lease`, keeping screen text readable
+    /// after the program exits and releases its active lease until the user closes the tab.
+    pub fn terminal_buffer(&self, lease: LeaseId) -> Option<TerminalBuffer> {
+        let registry = self.registry();
+        registry.holds(lease).then(|| TerminalBuffer::from_held(Arc::clone(self.terminals().entry(lease).or_default())))
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, WorkspaceRegistry> {

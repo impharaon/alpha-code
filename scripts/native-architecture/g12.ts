@@ -1,5 +1,11 @@
 // Conformance probes exercise the actual evidence producer without a candidate or network.
-import { check, validateRun, type Target, type Execution, type Requirement } from "../native-package/evidence/journal"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { randomUUID } from "node:crypto"
+import { execFileSync } from "node:child_process"
+import { parseArgs } from "node:util"
+import { check, record, hash, validateRun, type Target, type Execution, type Requirement } from "../native-package/evidence/journal"
 import { outcomes, permissionIssues, checkSummary } from "../native-package/evidence/runner"
 
 export function checkG12() {
@@ -10,7 +16,7 @@ export function checkG12() {
   check(!validateRun(row,target,run).length, "G12 positive control rejected")
   const first = run.observations[0]!
   const other = run.observations[1]!
-  const bad: Partial<Execution>[] = [{exitCode:101},{signal:"SIGTERM"},{problems:["incomplete"]},{observations:[]},
+  const bad: Partial<Execution>[] = [{observations:[{...first,expected:"2",actual:"2"},other]},{exitCode:101},{signal:"SIGTERM"},{problems:["incomplete"]},{observations:[]},
     {observations:[first]},{observations:[first,first,other]},{observations:[{...first,asserted:false},other]},
     {observations:[{...first,actual:"0"},other]},{observations:[first,{...other,actual:"2"}]}]
   for (const state of ["build-only","invalid","skipped","environment-blocked","failed","partial"] as const)
@@ -29,5 +35,36 @@ export function checkG12() {
   const ok = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
   check(checkSummary(ok,1,0) && !checkSummary(ok,1,101) && !checkSummary("",0,0)
     && !checkSummary(ok.replace("0 ignored","1 ignored"),1,0), "G12 runner summary")
+  const root = mkdtempSync(join(tmpdir(), "g12-"))
+  try {
+    const initial = record(root,"control",row,target,run)
+    let refused = false
+    try {record(root,"control",row,target,run)} catch {refused=true}
+    check(refused && hash(readFileSync(initial.bundle)) === initial.sha256, "G12 allowed overwrite")
+  } finally {rmSync(root, {recursive:true, force:true})}
+  return ["positive-control","empty-selection-rejected","skip-is-not-pass","exit-checked",
+    "complete-set","immutable-archive","identity-checked"]
 }
-if (import.meta.main) { checkG12(); console.log("G12 evidence controls passed (diagnostic only)") }
+
+if (import.meta.main) {
+  const file = {type:"string"} as const
+  const {values} = parseArgs({options:{requirements:file,target:file,out:file}})
+  const proven = checkG12()
+  if (values.out || values.target || values.requirements) {
+    check(values.requirements && values.target && values.out,"provide --requirements, --target and --out together")
+    const catalog = JSON.parse(readFileSync(values.requirements,"utf8"))
+    const target: Target = JSON.parse(readFileSync(values.target,"utf8"))
+    const git = (...args:string[]) => execFileSync("git",args,{encoding:"utf8",cwd:import.meta.dir}).trim()
+    const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : undefined
+    check(target.platform === platform && target.candidate === null && git("rev-parse","HEAD")===target.revision
+      && !git("status","--porcelain"),"G12 requires matching clean checkout and local platform")
+    const matches = catalog.requirements.filter((r:Requirement)=>r.id==="AC-15.g12")
+    check(catalog.schemaVersion===1 && matches.length===1,"expected one G12 obligation")
+    const result = record(values.out,catalog.project,matches[0],target,{
+      runId: randomUUID(), requirement:"AC-15.g12", target, entry:"g12", level:"static",
+      exitCode:0, problems:[], observations:proven.map(id=>({id,state:"passed",expected:"true",actual:"true",asserted:true})),
+    })
+    console.log(JSON.stringify(result))
+    if (result.reasons.length) process.exitCode=1
+  } else console.log("G12 evidence controls passed (diagnostic only)")
+}

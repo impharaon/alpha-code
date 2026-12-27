@@ -6,7 +6,7 @@ import { checkG12 } from "./g12"
 import { record, hash, type Execution } from "../native-package/evidence/journal"
 import { outcomes, permissionIssues } from "../native-package/evidence/runner"
 
-test("G12 false passes and control", checkG12)
+test("G12 false passes and control", () => { checkG12() })
 test("G12 suites and reruns preserve each file and bind its bytes", () => {
   const root = mkdtempSync(join(tmpdir(), "g12-"))
   try {

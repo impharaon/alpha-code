@@ -5270,7 +5270,7 @@ mod tests {
     /// While the list the engines read cannot be written, as on a full disk, a change is in the ledger alone.
     fn hold_the_list(desk: &Desk) -> PathBuf {
         let list = desk.compose().runtime_snapshot.path().to_path_buf();
-        std::fs::remove_file(&list).ok();
+        codepuppy_platform::own_files::place_folder(&list, &desk.root.join("list-before")).ok();
         write_durable(&list.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
         list
     }

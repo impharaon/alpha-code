@@ -407,7 +407,8 @@ fn a_package_that_is_installed_for_two_is_held_back_only_where_it_broke() {
     let held = |rig: &Rig| [&everywhere, &here].map(|it| rig.supervisor.quarantine_state(it) != QuarantineState::Clear);
 
     let events = breaks(&mut rig, 1, &everywhere);
-    assert_eq!(quarantined(&events).into_iter().map(|(package, _)| package).collect::<Vec<_>>(), [everywhere.clone()]);
+    let broken: Vec<PackageKey> = quarantined(&events).into_iter().map(|(package, _)| package).collect();
+    assert_eq!(broken, std::slice::from_ref(&everywhere));
     assert_eq!(held(&rig), [true, false]);
     // What replaces the other lets this one off nothing, and it cannot be let back in where it did not break.
     rig.supervisor.package_upgraded(&here);

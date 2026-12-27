@@ -1583,6 +1583,36 @@ fn restarted(root: &TempRoot) -> (Arc<AccountLink>, DesktopHost) {
     (link, host)
 }
 
+/// The sign-ins an engine keeps behind a link in the data root are not of this application: nobody asks it to forget
+/// them, and the window names them as what stays.
+#[cfg(unix)]
+#[test]
+fn a_clear_of_the_credentials_leaves_the_sign_ins_an_engine_keeps_behind_a_link() {
+    let world = World::new("w1-clear-linked");
+    let host = world.start();
+    let window = host.open_window(Surface::Settings).window();
+    let database = world.engine.state().database.clone();
+    let folder = database.parent().unwrap();
+    let elsewhere = std::path::Path::new(world.directory().as_str()).join("elsewhere");
+    fs::remove_dir_all(folder).ok();
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    let theirs = elsewhere.join(database.file_name().unwrap());
+    fs::write(&theirs, b"of somebody else").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
+    world.engine.state().sign_ins.insert(String::from("cred_elsewhere"), String::from("mcp_notes"));
+
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    production::poll_until(&host, "the clear", |host| {
+        matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+    });
+    let connectors = codepuppy_desktop::application::ClearLeftBehind { connectors: true, ..Default::default() };
+    let told = Some(codepuppy_desktop::HostError::ClearStayed(connectors));
+    assert_eq!((host.job_error(window), world.engine.state().sign_ins.len()), (told, 1));
+    assert_eq!(fs::read(&theirs).unwrap(), b"of somebody else");
+    world.nothing_left_this_computer();
+}
+
 /// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would
 /// cost every other.
 #[cfg(unix)]

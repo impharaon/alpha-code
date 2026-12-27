@@ -41,7 +41,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
-    PreviewResourceRef, ProviderId, WindowId,
+    PreviewResourceRef, ProviderId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -1031,36 +1031,6 @@ fn a_new_key_of_an_endpoint_saved_while_the_credentials_go_does_not_come_back() 
     world.nothing_left_this_computer();
 }
 
-/// The sign-ins an engine keeps behind a link in the data root are not of this application: nobody asks it to forget
-/// them, and the window names them as what stays.
-#[cfg(unix)]
-#[test]
-fn a_clear_of_the_credentials_leaves_the_sign_ins_an_engine_keeps_behind_a_link() {
-    let world = World::new("g8-clear-linked");
-    let host = world.start();
-    let rt = window(&host, Surface::Settings);
-    let database = world.engine.state().database.clone();
-    let (folder, elsewhere) = (database.parent().unwrap(), Path::new(world.directory().as_str()).join("elsewhere"));
-    std::fs::remove_dir_all(folder).ok();
-    std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
-    write(&elsewhere.join(database.file_name().unwrap()), b"of somebody else");
-    std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
-    world.engine.state().sign_ins.insert(String::from("cred_elsewhere"), String::from("mcp_notes"));
-
-    let left = clear_and_hear(&host, id_of(&rt), ClearLevel::Credentials);
-    let connectors = codepuppy_desktop::application::ClearLeftBehind { connectors: true, ..Default::default() };
-    assert_eq!((left, world.engine.state().sign_ins.len()), (Some(HostError::ClearStayed(connectors)), 1));
-    assert_eq!(files(&elsewhere).into_values().collect::<Vec<_>>(), [b"of somebody else"]);
-    world.nothing_left_this_computer();
-}
-
-/// Has `window` clear `level` and returns what it hears at the end.
-fn clear_and_hear(host: &DesktopHost, window: WindowId, level: ClearLevel) -> Option<HostError> {
-    host.clear_as_asked(window, level).unwrap();
-    ends_clearing(host);
-    host.job_error(window)
-}
-
 fn ends_clearing(host: &DesktopHost) {
     poll_until(host, "the end of the clear", |host| {
         matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
@@ -1069,7 +1039,6 @@ fn ends_clearing(host: &DesktopHost) {
 
 /// Another directory takes the place of the data root while everything is cleared, and is gone again after it. Nothing
 /// of what is installed has gone, so it works on in this run, and a clear of the credentials finds the sign-ins.
-#[cfg(unix)]
 #[test]
 fn packages_and_their_sign_ins_are_there_again_once_the_data_root_is_back_after_a_clear() {
     for clears_at_once in [false, true] {

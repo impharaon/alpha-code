@@ -96,7 +96,7 @@ impl CredentialFileStore {
     ) -> Self {
         Self {
             auth: layout.path(key_of(CredentialSlot::Auth)).to_path_buf(),
-            over: layout.root().join(over_note()),
+            over: layout.path(LayoutKey::State).join(OVER_FILE),
             pkce: layout.path(key_of(CredentialSlot::Pkce)).to_path_buf(),
             byok: layout.path(key_of(CredentialSlot::ByokKeys)).to_path_buf(),
             env: layout.path(key_of(CredentialSlot::EnvAllowlist)).to_path_buf(),

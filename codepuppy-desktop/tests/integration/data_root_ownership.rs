@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
+use codepuppy_account::CredentialSlot;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, IdError, MessageId, PartId, PreviewResourceRef,
@@ -58,7 +59,7 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
-use codepuppy_workspace::{ClearLevel, ClearPhase};
+use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator};
 use feature_settings::SettingsSectionTab;
 use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
@@ -893,6 +894,54 @@ fn a_clear_takes_a_link_in_the_data_root_and_nothing_it_points_to() {
         assert!(credentials.symlink_metadata().is_err(), "{level:?}: the link itself goes");
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{level:?} {:?}", host.job_error(window));
     }
+}
+
+/// So it is for every credential by itself, and for the database of the engine.
+#[test]
+fn no_credential_is_removed_through_a_link() {
+    let root = TempRoot::new("ownership-link-slots", BuildChannel::Dev);
+    let elsewhere = TempRoot::new("ownership-link-target", BuildChannel::Dev);
+    std::fs::create_dir_all(elsewhere.path.join("packages")).unwrap();
+    std::fs::create_dir_all(&root.path).unwrap();
+    let (credentials, wiper) = (root.path.join("credentials"), root.compose().wiper);
+    let mut clear = DataClearCoordinator::default();
+    let now = SystemClock::new().monotonic();
+    let generation = clear.begin(ClearLevel::Credentials, now, 5_000).unwrap();
+    for part in ClearSubsystem::ALL {
+        clear.report_drained(generation, part, now).unwrap();
+    }
+    let leave = clear.authorize_wipe(generation).unwrap();
+    let own = ["auth.json", "pkce.json", "byok-keys.json", "codepuppy.env", "packages/TOKEN"];
+    own.iter().for_each(|own| std::fs::write(elsewhere.path.join(own), own).unwrap());
+    let before = written(&elsewhere.path);
+    let slots = || CredentialSlot::ALL.into_iter().for_each(|slot| wiper.wipe_credential(&leave, slot).unwrap());
+    for removes in [&slots as &dyn Fn(), &|| wiper.wipe_package_keys(&leave).unwrap()] {
+        std::fs::remove_dir_all(&credentials).ok();
+        std::os::unix::fs::symlink(&elsewhere.path, &credentials).unwrap();
+        removes();
+        assert_eq!(written(&elsewhere.path), before);
+        assert!(credentials.symlink_metadata().is_err(), "the link is what goes");
+    }
+
+    // The same names in the data root itself are ours.
+    std::fs::create_dir_all(credentials.join("packages")).unwrap();
+    own.iter().for_each(|own| std::fs::write(credentials.join(own), own).unwrap());
+    slots();
+    let left: Vec<_> = std::fs::read_dir(&credentials).unwrap().map(|left| left.unwrap().file_name()).collect();
+    assert_eq!(left, ["packages"], "each has a file of its own");
+
+    let database = root.path.join("opencode/data/opencode/opencode.db");
+    let (folder, wiper) = (database.parent().unwrap(), wiper.with_engine_database(&database));
+    std::fs::remove_dir_all(folder).ok();
+    assert_eq!(wiper.holds_engine_database(), None);
+    std::fs::write(elsewhere.path.join("opencode.db"), b"").unwrap();
+    std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere.path, folder).unwrap();
+    assert_eq!(wiper.holds_engine_database(), Some(false));
+    std::fs::remove_file(folder).unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(&database, b"").unwrap();
+    assert_eq!(wiper.holds_engine_database(), Some(true));
 }
 
 /// A run without a window that writes or starts an engine does neither on the data root of another process,

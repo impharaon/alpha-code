@@ -507,14 +507,14 @@ mod tests {
         let (inside, elsewhere) = (root.join("root"), root.join("elsewhere"));
         fs::create_dir_all(&inside).unwrap();
         fs::create_dir_all(&elsewhere).unwrap();
-        fs::write(elsewhere.join("auth.json"), b"of somebody else").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, inside.join("credentials")).unwrap();
-        let stays = OpenedRootWipeOutcome::Wiped { removed: 0, remaining: vec!["credentials/auth.json".into()] };
-        assert_eq!(wipe_owned_subpath(&inside, Path::new("credentials/auth.json"), None), stays);
+        fs::write(elsewhere.join("kept.txt"), b"of somebody else").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, inside.join("linked")).unwrap();
+        let stays = OpenedRootWipeOutcome::Wiped { removed: 0, remaining: vec!["linked/kept.txt".into()] };
+        assert_eq!(wipe_owned_subpath(&inside, Path::new("linked/kept.txt"), None), stays);
         let gone = OpenedRootWipeOutcome::Wiped { removed: 1, remaining: Vec::new() };
-        assert_eq!(wipe_owned_subpath(&inside, Path::new("credentials"), None), gone);
-        assert!(fs::symlink_metadata(inside.join("credentials")).is_err());
-        assert_eq!(fs::read(elsewhere.join("auth.json")).unwrap(), b"of somebody else");
+        assert_eq!(wipe_owned_subpath(&inside, Path::new("linked"), None), gone);
+        assert!(fs::symlink_metadata(inside.join("linked")).is_err());
+        assert_eq!(fs::read(elsewhere.join("kept.txt")).unwrap(), b"of somebody else");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -524,21 +524,21 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cp-wipe-keeps-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let (inside, elsewhere) = (root.join("root"), root.join("elsewhere"));
-        fs::create_dir_all(inside.join("state/engine")).unwrap();
+        fs::create_dir_all(inside.join("folder/inner")).unwrap();
         fs::create_dir_all(&elsewhere).unwrap();
-        for file in ["settings.json", "state/app.json", "state/note"] {
+        for file in ["one.txt", "folder/two.txt", "folder/note"] {
             fs::write(inside.join(file), b"{}").unwrap();
         }
-        let keeps = Some(Path::new("state/note"));
+        let keeps = Some(Path::new("folder/note"));
         let wiped = |removed| OpenedRootWipeOutcome::Wiped { removed, remaining: Vec::new() };
         let names = |folder: &Path| -> Vec<_> {
             fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
         };
         assert_eq!(wipe_owned_root(&inside, keeps, None), wiped(1));
-        assert_eq!((names(&inside), names(&inside.join("state"))), (vec!["state".into()], vec!["note".into()]));
+        assert_eq!((names(&inside), names(&inside.join("folder"))), (vec!["folder".into()], vec!["note".into()]));
         assert_eq!(wipe_owned_root(&inside, None, None), wiped(1));
-        std::os::unix::fs::symlink(&elsewhere, inside.join("state")).unwrap();
-        assert_eq!((wipe_owned_root(&inside, keeps, None), names(&inside)), (wiped(0), vec!["state".into()]));
+        std::os::unix::fs::symlink(&elsewhere, inside.join("folder")).unwrap();
+        assert_eq!((wipe_owned_root(&inside, keeps, None), names(&inside)), (wiped(0), vec!["folder".into()]));
         assert_eq!((wipe_owned_root(&inside, None, None), names(&inside)), (wiped(1), vec![]));
         fs::remove_dir_all(&root).unwrap();
     }

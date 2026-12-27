@@ -382,113 +382,93 @@ mod tests {
         fs::remove_dir_all(&neighbour).unwrap();
     }
 
+    /// A system that does not remove the files `.0`, wherever they are, and everything else.
+    struct Holds(Vec<PathBuf>);
+
+    impl RootWipePort for Holds {
+        fn wipe_root(&self, root: &Path, keeps: Option<&Path>) -> RootWipeOutcome {
+            let held = || self.0.iter().filter(|held| root.join(held).exists()).cloned();
+            let remaining: Vec<_> = held().collect();
+            let wiped = fallback_wipe_root(root, keeps);
+            remaining.iter().for_each(|held| write(&root.join(held)));
+            wiped.and(RootWipeOutcome::Wiped { removed: 0, remaining })
+        }
+
+        fn wipe_subpath(&self, root: &Path, relative: &Path) -> RootWipeOutcome {
+            if self.0.iter().any(|held| held == relative) {
+                return RootWipeOutcome::Wiped { removed: 0, remaining: vec![relative.to_path_buf()] };
+            }
+            fallback_wipe_subpath(root, relative)
+        }
+    }
+
+    /// One that says what it left and touches nothing.
+    struct Says(PathBuf);
+
+    impl RootWipePort for Says {
+        fn wipe_root(&self, _: &Path, _: Option<&Path>) -> RootWipeOutcome {
+            RootWipeOutcome::Wiped { removed: 0, remaining: vec![self.0.clone()] }
+        }
+
+        fn wipe_subpath(&self, _: &Path, _: &Path) -> RootWipeOutcome {
+            RootWipeOutcome::Wiped { removed: 0, remaining: vec![self.0.clone()] }
+        }
+    }
+
+    fn write(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"{}").unwrap();
+    }
+
     /// The engine keeps what the connectors signed in with in its database, and in the logs beside it.
-    #[cfg(unix)]
     #[test]
     fn a_database_of_the_engine_that_stays_keeps_the_connectors_signed_in() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (_root, layout, hardening) = root("wipe-engine");
+        let (root, layout, hardening) = root("wipe-engine");
         let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
         let input = crate::EngineStorageInput { layout: &layout, roots: &roots, database_override: None };
         let database = crate::resolve_engine_storage_paths(&input).unwrap().database;
         let wiper = DataRootWiper::new(&layout, hardening).with_engine_database(&database);
         let folder = database.parent().unwrap();
-        for (file, held, connectors_stayed) in [
-            (database.clone(), folder, true),
-            (folder.join("opencode.db-wal"), folder, true),
-            (folder.join("log/engine.log"), folder.join("log").as_path(), false),
-            // The database itself went, and only its folder is still there.
-            (database.clone(), folder.parent().unwrap(), false),
+        for (left, is_there, connectors_stayed) in [
+            (database.clone(), true, true),
+            (folder.join("opencode.db-wal"), false, true),
+            (folder.join("log/engine.log"), false, false),
+            // Nobody can look into its folder: what that has is not known to be gone.
+            (folder.to_path_buf(), true, true),
+            (folder.to_path_buf(), false, false),
         ] {
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, b"").unwrap();
-            let hold = |mode| fs::set_permissions(held, fs::Permissions::from_mode(mode)).unwrap();
-            hold(0o500);
+            fs::remove_file(&database).ok();
+            if is_there {
+                write(&database);
+            }
+            let left = left.strip_prefix(&root.0).unwrap().to_path_buf();
+            let wiper = wiper.clone().with_wiper(Arc::new(Says(left.clone())));
             let (report, _) = wiper.wipe_classified(&authorize(ClearLevel::Data)).unwrap();
-            hold(0o700);
-            assert_eq!((report.connectors_stayed, report.data_stayed), (connectors_stayed, true), "{file:?} {held:?}");
-            wiper.wipe(&authorize(ClearLevel::Data)).unwrap();
+            assert_eq!(
+                (report.connectors_stayed, report.data_stayed),
+                (connectors_stayed, true),
+                "{left:?} {is_there}"
+            );
         }
-        // Nobody can look into it: what it has is not known to be gone.
-        fs::create_dir_all(folder).unwrap();
-        fs::write(&database, b"").unwrap();
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
-        let (report, _) = wiper.wipe_classified(&authorize(ClearLevel::Data)).unwrap();
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(report.connectors_stayed && report.data_stayed);
     }
 
     /// A sign-in that cannot be removed is over only as long as the note says so: that one goes behind it.
-    #[cfg(unix)]
     #[test]
     fn the_note_that_a_sign_in_is_over_stays_as_long_as_the_sign_in_does() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (root, layout, hardening) = root("wipe-noted");
         let wiper = DataRootWiper::new(&layout, hardening);
         let (login, note) = (layout.path(LayoutKey::Auth), root.0.join("state/signed-out.json"));
-        let write = |path: &Path| {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, b"{}").unwrap();
-        };
         [login, &note, &root.0.join("state/app.json")].into_iter().for_each(write);
-        let hold = |mode| fs::set_permissions(login.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
-        hold(0o500);
+        let held = wiper.clone().with_wiper(Arc::new(Holds(vec![relative_path(LayoutKey::Auth).into()])));
         let stays = Err(DataWipeError::Incomplete { remaining: vec![login.to_path_buf()] });
-        assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), stays);
+        assert_eq!(held.wipe(&authorize(ClearLevel::Data)), stays);
         assert!(note.exists() && !root.0.join("state/app.json").exists(), "the note is all that is kept");
-        assert!(wiper.wipe_credential(&authorize(ClearLevel::Data), CredentialSlot::Auth).is_err() && note.exists());
+        assert!(held.wipe_credential(&authorize(ClearLevel::Data), CredentialSlot::Auth).is_err() && note.exists());
 
-        hold(0o700);
         wiper.wipe_credential(&authorize(ClearLevel::Credentials), CredentialSlot::Auth).unwrap();
         assert!(!login.exists() && !note.exists());
         // It goes in one step where the sign-in does.
         [login, &note].into_iter().for_each(write);
         assert_eq!((wiper.wipe(&authorize(ClearLevel::Data)), fs::read_dir(&root.0).unwrap().count()), (Ok(2), 0));
-    }
-
-    /// What a link in the data root points to is not ours: of either level, the clear takes the link.
-    #[cfg(unix)]
-    #[test]
-    fn no_credential_is_removed_through_a_link() {
-        let (root, layout, hardening) = root("wipe-linked");
-        let elsewhere = root.0.with_extension("elsewhere");
-        fs::create_dir_all(elsewhere.join("packages")).unwrap();
-        fs::create_dir_all(&root.0).unwrap();
-        let credentials = root.0.join("credentials");
-        let wiper = DataRootWiper::new(&layout, hardening);
-        let leave = authorize(ClearLevel::Credentials);
-        let own = ["auth.json", "pkce.json", "byok-keys.json", "codepuppy.env", "packages/TOKEN"];
-        own.iter().for_each(|own| fs::write(elsewhere.join(own), own).unwrap());
-        let slots = || CredentialSlot::ALL.into_iter().for_each(|slot| wiper.wipe_credential(&leave, slot).unwrap());
-        for removes in [&slots as &dyn Fn(), &|| wiper.wipe_package_keys(&leave).unwrap()] {
-            std::os::unix::fs::symlink(&elsewhere, &credentials).unwrap();
-            removes();
-            for own in own {
-                assert_eq!(fs::read(elsewhere.join(own)).ok().as_deref(), Some(own.as_bytes()), "{own}");
-            }
-            assert!(!is_link(&credentials), "the link is what goes");
-        }
-
-        // The same names in the data root itself are ours.
-        fs::create_dir_all(credentials.join("packages")).unwrap();
-        own.iter().for_each(|own| fs::write(credentials.join(own), own).unwrap());
-        slots();
-        let left: Vec<_> = fs::read_dir(&credentials).unwrap().map(|left| left.unwrap().file_name()).collect();
-        assert_eq!(left, ["packages"], "each has a file of its own");
-
-        let database = root.0.join("opencode/data/opencode/opencode.db");
-        let wiper = wiper.with_engine_database(&database);
-        assert_eq!(wiper.holds_engine_database(), None);
-        fs::write(elsewhere.join("opencode.db"), b"").unwrap();
-        fs::create_dir_all(root.0.join("opencode/data")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, database.parent().unwrap()).unwrap();
-        assert_eq!(wiper.holds_engine_database(), Some(false));
-        fs::remove_file(database.parent().unwrap()).unwrap();
-        fs::create_dir_all(database.parent().unwrap()).unwrap();
-        fs::write(&database, b"").unwrap();
-        assert_eq!(wiper.holds_engine_database(), Some(true));
-        fs::remove_dir_all(&elsewhere).unwrap();
     }
 }

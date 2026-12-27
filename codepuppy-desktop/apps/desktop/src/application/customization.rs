@@ -2560,6 +2560,17 @@ mod tests {
             *self.meanwhile.lock().unwrap() = Some(Box::new(happens));
         }
 
+        /// How many connectors have ended, once `count` have, or have not for long.
+        fn ended(&self, count: usize) -> usize {
+            let (ended, waited) = (|| self.stopped.load(Ordering::SeqCst), std::time::Instant::now());
+            while ended() < count && waited.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Another that is to end does so on a thread of its own as well.
+            std::thread::sleep(Duration::from_millis(100));
+            ended()
+        }
+
         /// Another engine takes the place of the one that runs.
         fn is_replaced(&self) -> EngineGeneration {
             EngineGeneration::new(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
@@ -3778,16 +3789,7 @@ mod tests {
             let outcome = test.run(&extensions);
             assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
         };
-        let ended = |count: usize, why: &str| {
-            let waited = std::time::Instant::now();
-            while desk.launcher.stopped.load(Ordering::SeqCst) < count {
-                assert!(waited.elapsed() < Duration::from_secs(5), "{why}: it still runs");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // Another that is to end does so on a thread of its own as well.
-            std::thread::sleep(Duration::from_millis(100));
-            assert_eq!(desk.launcher.stopped.load(Ordering::SeqCst), count, "{why}: nothing else ends");
-        };
+        let ended = |count: usize, why: &str| assert_eq!(desk.launcher.ended(count), count, "{why}");
         let decide = |decision| {
             let InstallScope::Project { project_id } = of_a.scope.clone() else { panic!("a project's") };
             host.core.borrow_mut().extensions_inline(|host, clock| {
@@ -3829,7 +3831,7 @@ mod tests {
         };
         let id = PackageId::new(two("one").definition["id"].as_str().unwrap()).unwrap();
         let key = &PackageKey { id, scope: InstallScope::Global };
-        let of = |change: &str, when| {
+        let of = |change: &str, when, ends| {
             let desk = Desk::new(&format!("meanwhile-{}-{}", change.replace(' ', "-"), when as usize));
             let mut rt = desk.start();
             // An engine runs already.
@@ -3881,9 +3883,8 @@ mod tests {
             settle(&mut rt);
             let answer = (error(&rt), notice(&rt));
             let told = told() - before;
-            // What ends does so on a thread of its own.
-            std::thread::sleep(Duration::from_millis(150));
-            (started(), desk.launcher.stopped.load(Ordering::SeqCst), told, answer)
+            let ended = desk.launcher.ended(ends);
+            (started(), ended, told, answer)
         };
         let gone = || (Some(CustomizationError::Domain(codepuppy_extensions::DomainError::NotInstalled).into()), None);
         let nobody_knows = || (Some(CustomizationError::Untestable.into()), None);
@@ -3898,8 +3899,8 @@ mod tests {
             (("updated", When::BothAnswered), (2, 2, 1, nobody_knows())),
             (("another engine", When::BothAnswered), (2, 0, 0, nobody_knows())),
         ];
-        let seen: Vec<_> =
-            expected.iter().map(|((change, when), _)| ((*change, *when as usize), of(change, *when))).collect();
+        let seen = expected.iter().map(|((change, when), all)| ((*change, *when as usize), of(change, *when, all.1)));
+        let seen: Vec<_> = seen.collect();
         let expected: Vec<_> =
             expected.into_iter().map(|((change, when), all)| ((change, when as usize), all)).collect();
         assert_eq!(seen, expected, "how many started and ended, how often it was told of the first, and what is said");
@@ -3960,8 +3961,7 @@ mod tests {
         let second = asked.recv_timeout(PATIENCE).unwrap().join().unwrap();
         assert_eq!((first, second), (Err(CustomizationError::Untestable), Ok(Verdict::Healthy)));
         assert_eq!(*desk.launcher.given.lock().unwrap(), [["FAKE-a"], ["FAKE-new"]]);
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(desk.launcher.stopped.load(Ordering::SeqCst), 1, "the first");
+        assert_eq!(desk.launcher.ended(1), 1, "the first");
     }
 
     #[test]

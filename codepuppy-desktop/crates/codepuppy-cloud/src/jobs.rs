@@ -783,11 +783,28 @@ pub enum LedgerExit {
     PutAsideByUser,
 }
 
+/// Why a call proven never to have left this machine stayed here (I-46).
+enum NeverSentReason {
+    /// No way to the cloud before sending (offline, DNS or connection refused).
+    Unreachable,
+    /// Refused locally before sending (signed out, renewal refused or route not permitted).
+    Refused(CloudFailure),
+}
+
+impl NeverSentReason {
+    fn into_outcome(self, request_id: RequestId, prior_unconfirmed: bool) -> DispatchOutcome {
+        match self {
+            Self::Refused(failure) => DispatchOutcome::Refused { request_id, failure, prior_unconfirmed },
+            Self::Unreachable => DispatchOutcome::NotReceived { request_id },
+        }
+    }
+}
+
 /// Outcome of executing an operation's HTTP send(s) under its single persisted attempt budget.
 enum BudgetOutcome {
     Attempted(Result<CloudAnswer, MutationFailure<CloudFailure>>),
-    /// Proven never to have left this machine (`never_sent == true` with 0 prior wire attempts).
-    NeverSent,
+    /// Proven never to have left this machine during this send budget (`never_sent == true`).
+    NeverSent(NeverSentReason),
     CancelledBeforeFirstSend,
     LeaderHandoff {
         cause: AmbiguousCause,
@@ -1403,11 +1420,11 @@ impl CloudJobService {
                 }
                 res.map(|o| (o, None))
             }
-            BudgetOutcome::NeverSent => {
+            BudgetOutcome::NeverSent(reason) => {
                 let request_id = request.request_id().clone();
                 let _ = self.exit_run(&request_id, LedgerExit::ProvenNeverSent, ctx.storage);
                 drop(claim);
-                let raw = Ok(DispatchOutcome::NotReceived { request_id: request_id.clone() });
+                let raw = Ok(reason.into_outcome(request_id.clone(), false));
                 if let Some(guard) = flight_guard {
                     guard.finish(&raw);
                 }
@@ -1738,7 +1755,7 @@ impl CloudJobService {
                 flight_guard.finish(&res);
                 res.map(|o| heard(o, request_id, epoch, ctx))
             }
-            BudgetOutcome::NeverSent => {
+            BudgetOutcome::NeverSent(reason) => {
                 let cause = match &saved_state {
                     PendingState::Unconfirmed { cause } => *cause,
                     _ => AmbiguousCause::Transport,
@@ -1746,13 +1763,22 @@ impl CloudJobService {
                 if is_unknown {
                     self.restore_run_best_effort(request_id, saved_state, prior_attempts, ctx.storage);
                     drop(claim);
-                    let res = Ok(DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause });
+                    let res = Ok(match reason {
+                        NeverSentReason::Refused(failure) => DispatchOutcome::Refused {
+                            request_id: request_id.clone(),
+                            failure,
+                            prior_unconfirmed: true,
+                        },
+                        NeverSentReason::Unreachable => {
+                            DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause }
+                        }
+                    });
                     flight_guard.finish(&res);
                     res.map(|o| heard(o, request_id, epoch, ctx))
                 } else {
                     let _ = self.exit_run(request_id, LedgerExit::ProvenNeverSent, ctx.storage);
                     drop(claim);
-                    let res = Ok(DispatchOutcome::NotReceived { request_id: request_id.clone() });
+                    let res = Ok(reason.into_outcome(request_id.clone(), false));
                     flight_guard.finish(&res);
                     res.map(|o| heard(o, request_id, epoch, ctx))
                 }
@@ -1969,7 +1995,7 @@ impl CloudJobService {
                     && let Err(error) =
                         self.persist_attempts_before_send(request_id, paid.saturating_add(1), paid, ctx.storage)
                 {
-                    if prior_attempts == 0 {
+                    if prior_attempts == 0 && obs.never_sent {
                         return BudgetOutcome::PreSendStorage(error);
                     }
                     return BudgetOutcome::Attempted(obs.answer);
@@ -1979,14 +2005,26 @@ impl CloudJobService {
                     if is_billable {
                         self.set_attempts(request_id, prior_attempts);
                     }
-                    if prior_attempts == 0 {
-                        return BudgetOutcome::NeverSent;
-                    }
+                    return match obs2.answer {
+                        Ok(ok) => BudgetOutcome::Attempted(Ok(ok)),
+                        Err(MutationFailure::Definite { error }) => {
+                            BudgetOutcome::NeverSent(NeverSentReason::Refused(error))
+                        }
+                        Err(MutationFailure::Ambiguous { .. }) => {
+                            BudgetOutcome::NeverSent(NeverSentReason::Unreachable)
+                        }
+                    };
                 }
                 return BudgetOutcome::Attempted(obs2.answer);
             }
-            if obs.never_sent && prior_attempts == 0 {
-                return BudgetOutcome::NeverSent;
+            if obs.never_sent {
+                return match obs.answer {
+                    Ok(ok) => BudgetOutcome::Attempted(Ok(ok)),
+                    Err(MutationFailure::Definite { error }) => {
+                        BudgetOutcome::NeverSent(NeverSentReason::Refused(error))
+                    }
+                    Err(MutationFailure::Ambiguous { .. }) => BudgetOutcome::NeverSent(NeverSentReason::Unreachable),
+                };
             }
             return BudgetOutcome::Attempted(obs.answer);
         }
@@ -2002,15 +2040,16 @@ impl CloudJobService {
         }
         let mut local_tries: u32 = 0;
         let mut paid_attempts = prior_attempts;
-        let mut any_uncertain_wire_send = prior_attempts > 0;
+        let mut sent_uncertain_here = false;
         let mut renewed_once = false;
         let mut pause_step: u32 = 0;
         let mut last_ambiguous: Option<MutationFailure<CloudFailure>> = None;
         loop {
             local_tries = local_tries.saturating_add(1);
+            let any_uncertain_wire_send = prior_attempts > 0 || sent_uncertain_here;
             if local_tries > 1 {
                 if abandoned() {
-                    if !any_uncertain_wire_send {
+                    if !sent_uncertain_here {
                         return BudgetOutcome::CancelledBeforeFirstSend;
                     }
                     return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
@@ -2030,7 +2069,7 @@ impl CloudJobService {
                         ctx.storage,
                     )
                 {
-                    if !any_uncertain_wire_send {
+                    if !sent_uncertain_here {
                         return BudgetOutcome::PreSendStorage(error);
                     }
                     return BudgetOutcome::Attempted(Err(last_ambiguous.unwrap_or_else(ambig_transport)));
@@ -2044,7 +2083,7 @@ impl CloudJobService {
             } else {
                 paid_attempts = paid_attempts.saturating_add(1);
                 if !matches!(obs.answer, Err(MutationFailure::Definite { .. })) {
-                    any_uncertain_wire_send = true;
+                    sent_uncertain_here = true;
                 }
             }
             match obs.answer {
@@ -2061,24 +2100,33 @@ impl CloudJobService {
                         renewed_once = true;
                         continue;
                     }
-                    return BudgetOutcome::Attempted(Err(
-                        last_ambiguous.unwrap_or_else(|| MutationFailure::definite(CloudFailure::Unauthorized))
-                    ));
+                    if let Some(ambiguous) = last_ambiguous {
+                        return BudgetOutcome::Attempted(Err(ambiguous));
+                    }
+                    if obs.never_sent {
+                        return BudgetOutcome::NeverSent(NeverSentReason::Refused(CloudFailure::Unauthorized));
+                    }
+                    return BudgetOutcome::Attempted(Err(MutationFailure::definite(CloudFailure::Unauthorized)));
                 }
                 Err(MutationFailure::Definite { error }) => {
                     if let Some(ambiguous) = last_ambiguous {
                         return BudgetOutcome::Attempted(Err(ambiguous));
                     }
+                    if obs.never_sent {
+                        return BudgetOutcome::NeverSent(NeverSentReason::Refused(error));
+                    }
                     return BudgetOutcome::Attempted(Err(MutationFailure::Definite { error }));
                 }
                 Err(failure @ MutationFailure::Ambiguous { cause, .. }) => {
-                    last_ambiguous = Some(failure);
+                    if !obs.never_sent {
+                        last_ambiguous = Some(failure);
+                    }
                     let finish_ambig = |svc: &Self, ambig: Option<MutationFailure<CloudFailure>>| {
-                        if !any_uncertain_wire_send {
+                        if !sent_uncertain_here {
                             if is_billable {
-                                svc.set_attempts(request_id, 0);
+                                svc.set_attempts(request_id, prior_attempts);
                             }
-                            BudgetOutcome::NeverSent
+                            BudgetOutcome::NeverSent(NeverSentReason::Unreachable)
                         } else {
                             BudgetOutcome::Attempted(Err(ambig.unwrap_or_else(ambig_transport)))
                         }

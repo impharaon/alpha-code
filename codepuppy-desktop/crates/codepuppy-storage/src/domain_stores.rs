@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(store.read(), UnsentTexts::default());
         assert!(!root.0.exists(), "reading makes nothing");
         let texts = UnsentTexts::decode(
-            br#"{"v":6,"pressed":3,"drafts":{"1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"a new idea"}}}"#,
+            br#"{"v":7,"pressed":3,"drafts":{"1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"a new idea"}}}"#,
         );
         assert_eq!(texts.of(None), Some("a new idea"));
         store.commit(&texts).unwrap();

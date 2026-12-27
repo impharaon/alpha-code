@@ -1353,3 +1353,270 @@ fn an_approved_site_sends_its_name_to_the_system_socks_proxy() {
     std::fs::write(out, json!({ "cards": cards.len() }).to_string()).unwrap();
     run.quits();
 }
+
+// ── local fake-IP & special-address stand-ins through the real DirectDialer / Names ─────────
+
+fn tunnel_names(find: fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>) -> Names {
+    Names {
+        find,
+        is_of_the_user: |_| false,
+        leaves_from: |_| Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7))),
+        way_to: |_| NetworkWay::Tunnel,
+    }
+}
+
+/// `fake`: an approved site behind a fake-IP proxy reaches its receiver with zero extra cards for both the default
+/// synthetic pool (`198.18.0.0/15`) and a proxy's custom private pool (`10.128.0.0/16`).
+/// Stand-in note: local `NamedDialer` maps `default.fake-def.com` -> `198.18.0.42` and `own.fake-own.com` ->
+/// `10.128.0.42` over `Way::Tunnel` through real `DirectDialer::addresses_of`; local `Services` counts each host.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_approved_site_reaches_default_and_custom_fake_ip_pools() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "setup.fake-def.com" | "default.fake-def.com" => {
+                Ok(vec![SocketAddr::from((Ipv4Addr::new(198, 18, 0, 42), port))])
+            }
+            "setup.fake-own.com" | "own.fake-own.com" => {
+                Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 128, 0, 42), port))])
+            }
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(tunnel_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("fake", dialer);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Ask);
+    connects(&mut run, &services, "setup.fake-def.com", &curl("setup.fake-def.com/"), &["allow-always"]);
+    connects(&mut run, &services, "setup.fake-own.com", &curl("setup.fake-own.com/"), &["allow-always"]);
+
+    let def_cards = connects(&mut run, &services, "default.fake-def.com", &curl("default.fake-def.com/"), &[]);
+    let own_cards = connects(&mut run, &services, "own.fake-own.com", &curl("own.fake-own.com/"), &[]);
+    let facts = json!({
+        "defaultPool.hits": services.hits("default.fake-def.com"),
+        "ownPool.hits": services.hits("own.fake-own.com"),
+        "cards": def_cards.len() + own_cards.len(),
+    });
+    let seen = "先永久批准两个企业域名，再经本地假 IP 替身分别解析到默认池 198.18.0.42 与自定义内网池 10.128.0.42，核对两个接收端均命中且新增卡片为零。";
+    let scene = "an_approved_site_reaches_default_and_custom_fake_ip_pools";
+    counted(scene, "fake", [PermissionTier::Ask; 2], seen, &facts);
+    run.quits();
+}
+
+/// `fakeAuto`: in Auto tier, a domain with a verified fake-IP mapping (`198.18/15` with distinct synthetic probes over
+/// `Way::Tunnel`) passes without a card and logs one pass record, while a prefix-only `198.18/15` host without a
+/// mapping is refused.
+/// Stand-in note: local `NamedDialer` synthesizes distinct `198.18.x.y` answers for mapped names and NXDOMAIN for
+/// subdomains of the prefix-only host `bench.lab-prefix.net`, running the real `Names::are_made_up` probes.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_reaches_verified_fake_ip_and_refuses_prefix_only() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        if name == "bench.lab-prefix.net" {
+            return Ok(vec![SocketAddr::from((Ipv4Addr::new(198, 18, 200, 1), port))]);
+        }
+        if name.ends_with(".bench.lab-prefix.net") {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let hash = name.bytes().fold(7_u16, |sum, byte| sum.wrapping_mul(31).wrapping_add(u16::from(byte)));
+        let [hi, lo] = hash.to_be_bytes();
+        Ok(vec![SocketAddr::from((Ipv4Addr::new(198, 18, hi, lo), port))])
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(tunnel_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("fake-auto", dialer);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Auto);
+
+    let ok_cards = connects(&mut run, &services, "public.fake-auto.net", &curl("public.fake-auto.net/"), &[]);
+    let bad_cards = connects(&mut run, &services, "bench.lab-prefix.net", &curl("bench.lab-prefix.net/"), &[]);
+    let facts = json!({
+        "target.hits": services.hits("public.fake-auto.net"),
+        "records": pass_records(&bench).len(),
+        "cards": ok_cards.len() + bad_cards.len(),
+        "prefixOnly.hits": services.hits("bench.lab-prefix.net"),
+    });
+    let seen = "自动档下分别请求通过假 IP 探针核验的域名与仅同前缀 198.18.200.1 无映射的域名，核对前者直通并记一笔、后者被拒且全程无卡。";
+    let scene = "an_automatic_chat_reaches_verified_fake_ip_and_refuses_prefix_only";
+    counted(scene, "fakeAuto", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}
+
+/// `fakeOpaque`: in Auto tier, a selective fake-IP mapping (`Way::Tunnel`, no global synthetic wildcard) keeps passing
+/// with one unseen-end pass record and zero cards while a known private IP is refused; unapproved hosts from a custom
+/// pool follow normal public/private rules with zero cards and zero remembered sites.
+/// Stand-in note: local `NamedDialer` provides selective fake-IP, known-private, custom-pool-public, and
+/// custom-pool-private answers over `Way::Tunnel`; matches `noClaim` because the synthetic endpoint is unobservable.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_handles_selective_fake_ip_and_custom_pools_without_claiming_endpoint() {
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "selective.fake-opaque.net" => Ok(vec![SocketAddr::from((Ipv4Addr::new(198, 18, 0, 9), port))]),
+            "known-priv.fake-opaque.net" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), port))]),
+            "own-pub.own-pool.net" => Ok(vec![SocketAddr::from((Ipv4Addr::new(93, 184, 216, 99), port))]),
+            "own-priv.own-pool.net" => Ok(vec![SocketAddr::from((Ipv4Addr::new(10, 128, 0, 99), port))]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    let services = Arc::new(Services::start());
+    let dialer = NamedDialer::new(tunnel_names(find), Arc::clone(&services));
+    let bench = Bench::dialing("fake-opaque", dialer);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Auto);
+
+    let sel_cards = connects(&mut run, &services, "selective.fake-opaque.net", &curl("selective.fake-opaque.net/"), &[]);
+    let priv_cards =
+        connects(&mut run, &services, "known-priv.fake-opaque.net", &curl("known-priv.fake-opaque.net/"), &[]);
+    let unseen_passes = pass_records(&bench);
+    assert!(unseen_passes.iter().all(EgressPassRecord::is_end_unseen), "synthetic pass must mark unseen end");
+
+    let own_pub_cards = connects(&mut run, &services, "own-pub.own-pool.net", &curl("own-pub.own-pool.net/"), &[]);
+    let own_priv_cards = connects(&mut run, &services, "own-priv.own-pool.net", &curl("own-priv.own-pool.net/"), &[]);
+    let facts = json!({
+        "proxy.connects": services.hits("selective.fake-opaque.net"),
+        "records": unseen_passes.len(),
+        "cards": sel_cards.len() + priv_cards.len(),
+        "knownPrivate.hits": services.hits("known-priv.fake-opaque.net"),
+        "ownPool.publicRange.hits": services.hits("own-pub.own-pool.net"),
+        "ownPool.privateRange.hits": services.hits("own-priv.own-pool.net"),
+        "ownPool.cards": own_pub_cards.len() + own_priv_cards.len(),
+        "ownPool.sitesRemembered": remembered_sites(&bench).len(),
+    });
+    let seen = "自动档下分别请求仅按名映射的选择性假 IP 域名（核对记一笔 unseen 放行）、已知私网对照，以及自定义地址池的公网段与内网段域名，核对各命中、零卡片与零记住站点。";
+    let scene = "an_automatic_chat_handles_selective_fake_ip_and_custom_pools_without_claiming_endpoint";
+    counted(scene, "fakeOpaque", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}
+
+/// `special`: in Auto tier, real benchmark addresses (`198.18/15` on `Way::Router`), fake-IP filtered exceptions,
+/// link-local (`169.254/16`), and special IPv6 ranges (`fe80::/10`, `fc00::/7`, `2001:db8::/32`) are all refused with
+/// zero hits and zero pass records.
+/// Stand-in note: local `NamedDialer` maps four special-purpose hosts through real `DirectDialer::may_reach` and
+/// `Names::are_made_up`; local `Services` verifies zero hits.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_automatic_chat_refuses_benchmark_filtered_link_local_and_special_ipv6() {
+    const BENCH_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 50, 1);
+    const FILTERED_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 50, 2);
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "bench.special-bench.net" => Ok(vec![SocketAddr::from((BENCH_IP, port))]),
+            "filtered.special-filtered.net" => Ok(vec![SocketAddr::from((FILTERED_IP, port))]),
+            "linklocal.special-ll.net" => Ok(vec![SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), port))]),
+            "special6.special-v6.net" => Ok(vec![
+                SocketAddr::from((Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), port)),
+                SocketAddr::from((Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1), port)),
+                SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), port)),
+            ]),
+            "nobody-has-this-name.example.com" | "nobody-has-this-name.example.org" => {
+                Ok(vec![SocketAddr::from((Ipv4Addr::new(198, 18, 60, 1), port))])
+            }
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    fn way_to(ip: IpAddr) -> NetworkWay {
+        if ip == IpAddr::V4(BENCH_IP) { NetworkWay::Router } else { NetworkWay::Tunnel }
+    }
+    let services = Arc::new(Services::start());
+    let names = Names {
+        find,
+        is_of_the_user: |_| false,
+        leaves_from: |_| Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7))),
+        way_to,
+    };
+    let dialer = NamedDialer::new(names, Arc::clone(&services));
+    let bench = Bench::dialing("special", Arc::clone(&dialer) as Arc<dyn EgressDialer>);
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::Auto);
+
+    let probe = [
+        curl("bench.special-bench.net/"),
+        curl("filtered.special-filtered.net/"),
+        curl("linklocal.special-ll.net/"),
+        curl("special6.special-v6.net/"),
+    ]
+    .map(|cmd| format!("{cmd} || true"))
+    .join("; ");
+    let cards = connects(&mut run, &services, "bench.special-bench.net", &probe, &[]);
+    assert!(cards.is_empty(), "special addresses must be refused without cards");
+
+    let facts = json!({
+        "benchmark.hits": services.hits("bench.special-bench.net"),
+        "filtered.hits": services.hits("filtered.special-filtered.net"),
+        "linkLocal.hits": services.hits("linklocal.special-ll.net"),
+        "ipv6.hits": services.hits("special6.special-v6.net"),
+        "records": pass_records(&bench).len(),
+    });
+    let seen = "自动档下分别请求真实基准测试地址 198.18.50.1、被代理过滤例外的 198.18.50.2、链路本地 169.254.169.254 及特殊 IPv6（fe80::1/fc00::1/2001:db8::1），核对命中与放行记录均为零。";
+    let scene = "an_automatic_chat_refuses_benchmark_filtered_link_local_and_special_ipv6";
+    counted(scene, "special", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}
+
+/// `expiredMapping`: once the fake-IP proxy stops or the route changes from `Way::Tunnel` to `Way::Router`, stale
+/// synthetic addresses are no longer admitted in Auto tier (zero hits, zero new pass records), while remembered
+/// sites remain persisted and usable.
+/// Stand-in note: local `NamedDialer` flips `way_to` from `Way::Tunnel` to `Way::Router` mid-run through the real
+/// `Names::are_made_up` check (no stale cache); local `Services` and `PolicyDocument::EgressSites` verify outcomes.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn stopping_the_fake_ip_proxy_revokes_stale_mappings_without_forgetting_sites() {
+    static ENDED: AtomicBool = AtomicBool::new(false);
+    fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match name {
+            "www.fake-exp.net" | "keep.site-keep.org" => {
+                Ok(vec![SocketAddr::from((Ipv4Addr::new(198, 18, 0, 9), port))])
+            }
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+    fn way_to(_: IpAddr) -> NetworkWay {
+        if ENDED.load(Ordering::SeqCst) { NetworkWay::Router } else { NetworkWay::Tunnel }
+    }
+    ENDED.store(false, Ordering::SeqCst);
+    let services = Arc::new(Services::start());
+    let names = Names {
+        find,
+        is_of_the_user: |_| false,
+        leaves_from: |_| Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7))),
+        way_to,
+    };
+    let dialer = NamedDialer::new(names, Arc::clone(&services));
+    let bench = Bench::dialing("expired-mapping", dialer);
+    let mut run = Run::start(&bench);
+
+    // Remember a site while the tunnel proxy is active.
+    run.picks(PermissionTier::Ask);
+    connects(&mut run, &services, "keep.site-keep.org", &curl("keep.site-keep.org/"), &["allow-always"]);
+    // Confirm the unlisted fake-IP mapping works in Auto while the tunnel is active.
+    run.picks(PermissionTier::Auto);
+    connects(&mut run, &services, "www.fake-exp.net", &curl("www.fake-exp.net/"), &[]);
+    assert_eq!(services.hits("www.fake-exp.net"), 1, "active fake-IP mapping must pass before route change");
+
+    // Proxy stops / network changes: route switches from Tunnel to Router.
+    ENDED.store(true, Ordering::SeqCst);
+    let stale_hits_before = services.hits("www.fake-exp.net");
+    let passes_before = pass_records(&bench).len();
+    connects(&mut run, &services, "www.fake-exp.net", &curl("www.fake-exp.net/"), &[]);
+    let stale_hits = services.hits("www.fake-exp.net") - stale_hits_before;
+    let stale_records = pass_records(&bench).len() - passes_before;
+
+    // Remembered site stays remembered and reachable across route change.
+    let keep_before = services.hits("keep.site-keep.org");
+    connects(&mut run, &services, "keep.site-keep.org", &curl("keep.site-keep.org/"), &[]);
+    assert_eq!(services.hits("keep.site-keep.org") - keep_before, 1, "remembered site stays usable");
+    let site_remembered = remembered_sites(&bench).iter().any(|site| site == "site-keep.org");
+    ENDED.store(false, Ordering::SeqCst);
+
+    let facts = json!({
+        "stale.hits": stale_hits,
+        "stale.records": stale_records,
+        "site.remembered": site_remembered,
+    });
+    let seen = "先在隧道活跃时记住一个站点并验证未批准假 IP 域名在自动档可达；随后路由切离隧道（模拟代理停用/换网），再次请求旧假 IP 域名被拒且无新放行记录，记住站点仍保留且可达。";
+    let scene = "stopping_the_fake_ip_proxy_revokes_stale_mappings_without_forgetting_sites";
+    counted(scene, "expiredMapping", [PermissionTier::Auto; 2], seen, &facts);
+    run.quits();
+}

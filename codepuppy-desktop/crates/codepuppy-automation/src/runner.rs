@@ -38,9 +38,10 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 pub use self::cloud::{
-    BeginCloudWish, CloudAnswer, CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun,
-    CloudTaskWish, CloudTurn, CloudWish, CloudWishAnswer, GONE, InFlightCloudWishes, OpenCloudWish,
-    OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, SettledCloudWish, TaskWishSnapshot,
+    BeginCloudWish, CloudAnswer, CloudCreateReply, CloudCreateWish, CloudLedgerRecord, CloudLookUpdate, CloudOwner,
+    CloudPass, CloudPlace, CloudRun, CloudScheduleSpec, CloudTaskWish, CloudTurn, CloudWish, CloudWishAnswer,
+    CreatedOrphan, CreatedSchedulePurpose, GONE, InFlightCloudWishes, OpenCloudWish, OpenCloudWishAction,
+    OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, SettledCloudWish, TaskWishSnapshot,
 };
 use crate::local_time::LocalZone;
 use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};

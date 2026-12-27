@@ -7,7 +7,9 @@ use codepuppy_contracts::entities::{AccountId, AutomationId, CanonicalDirectory,
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEntry, TaskOptions, first_line};
+use super::{
+    AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEdit, TaskEntry, TaskOptions, first_line,
+};
 use crate::{AutomationContext, AutomationTask, DomainError};
 
 /// How far back the cloud is asked for what ran while nobody looked, when nothing is known yet.
@@ -219,6 +221,38 @@ impl CloudLedgerRecord {
         self.orphans.iter().filter(|o| !kept_matches(&o.automation, &self.tasks)).collect()
     }
 
+    /// Recorded cloud tasks carrying an open [`CloudTaskWish::Remove`].
+    pub fn removal_wishes(&self) -> Vec<(AutomationId, CloudScheduleId, Vec<CloudJobId>)> {
+        self.tasks
+            .iter()
+            .filter_map(|(sid, task)| match &task.wish {
+                Some(CloudTaskWish::Remove { jobs }) => Some((task.automation.clone(), sid.clone(), jobs.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Recorded cloud tasks carrying an open [`CloudTaskWish::BringHome`].
+    pub fn bring_home_wishes(&self) -> Vec<(AutomationId, CloudScheduleId)> {
+        self.tasks
+            .iter()
+            .filter_map(|(sid, task)| match &task.wish {
+                Some(CloudTaskWish::BringHome) => Some((task.automation.clone(), sid.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Classifies the outcome of switching cloud schedules for `pause_wish` (`Err(true)` = cloud refused,
+    /// `Err(false)` = transient error leaving `pause_wish` open for the next look).
+    pub const fn classify_pause_outcome(want: bool, outcome: Result<(), bool>) -> Option<(bool, bool)> {
+        match outcome {
+            Ok(()) => Some((want, true)),
+            Err(true) => Some((want, false)),
+            Err(false) => None,
+        }
+    }
+
     /// Recorded cloud tasks that were due and still exist in `kept_ids`.
     pub fn due_schedules(&self, kept_ids: &[CloudScheduleId]) -> Vec<(AutomationId, CloudScheduleId)> {
         self.tasks
@@ -289,6 +323,59 @@ impl TaskWishSnapshot {
 
 const fn r_settled(run: &CloudRun) -> bool {
     run.is_settled()
+}
+
+/// Cloud schedule parameters derived from an [`AutomationTask`] and an optional [`TaskEdit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudScheduleSpec {
+    pub name: String,
+    pub cron: String,
+    pub prompt: String,
+    pub timed_anew: bool,
+}
+
+impl CloudScheduleSpec {
+    pub fn of_task(task: &AutomationTask, edit: Option<&TaskEdit>) -> Option<Self> {
+        let name = edit.and_then(|e| e.name.as_deref()).unwrap_or(&task.name).to_owned();
+        let schedule = edit.and_then(|e| e.schedule.as_ref()).unwrap_or(&task.schedule);
+        let prompt = edit.and_then(|e| e.prompt.as_deref()).unwrap_or(&task.prompt).to_owned();
+        let cron = crate::cloud_cron(schedule)?;
+        let timed_anew = edit.is_some_and(|e| e.schedule.is_some());
+        Some(Self { name, cron, prompt, timed_anew })
+    }
+}
+
+/// How a newly created cloud schedule is attached in the ledger once confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreatedSchedulePurpose {
+    Make { task: Box<AutomationTask>, project: Option<CanonicalDirectory>, options: TaskOptions },
+    MoveToCloud,
+    RecreateGone { enabled: bool },
+}
+
+/// Parameters for creating or recreating a cloud schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudCreateWish {
+    pub id: AutomationId,
+    pub spec: CloudScheduleSpec,
+    pub task_enabled: bool,
+    pub purpose: CreatedSchedulePurpose,
+}
+
+/// Domain classification of a schedule-creation response from the cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudCreateReply {
+    Made(Box<CloudPlace>),
+    CertainlyNotMade,
+    Unclear,
+}
+
+/// Newly created cloud schedule that could not be attached locally and must be torn down as an orphan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedOrphan {
+    pub account: AccountId,
+    pub automation: AutomationId,
+    pub schedule: CloudScheduleId,
 }
 
 /// A user wish on cloud-hosted automations persisted on disk until the cloud confirms all of it.
@@ -426,6 +513,20 @@ impl CloudRun {
         self.state.is_terminal() && !self.awaits_files
     }
 
+    /// Transitions a non-terminal run from a live status query (`Err(true)` = 404 NotFound -> `Failed`;
+    /// `Err(false)` = transient error -> keeps current `state`). Terminal runs never regress.
+    pub fn with_queried_state(self, queried: Result<CloudJobState, bool>) -> Self {
+        if self.state.is_terminal() {
+            return self;
+        }
+        let state = match queried {
+            Ok(next) => next,
+            Err(true) => CloudJobState::Failed,
+            Err(false) => self.state,
+        };
+        Self { state, ..self }
+    }
+
     /// Updates a completed run with its inline/saved answer before fetching its files.
     pub fn with_completed_answer(self, says: Option<String>, saved_path: Option<String>) -> Self {
         let answer_text = says.or_else(|| self.answer.as_ref().and_then(|a| a.text.clone()));
@@ -484,6 +585,22 @@ impl AutomationService {
     /// already shows it on this computer until settled).
     pub fn shown_in_cloud(&self, id: &AutomationId) -> bool {
         self.cloud_place(id).is_some_and(|place| !matches!(place.wish, Some(CloudTaskWish::BringHome)))
+    }
+
+    /// Whether a cloud schedule should run (`task_enabled` while automations are not effectively paused).
+    pub const fn cloud_schedule_enabled(&self, task_enabled: bool) -> bool {
+        task_enabled && !self.is_effectively_paused()
+    }
+
+    /// Builds the cloud schedule parameters for `id` with `edit`, returning `Ok(None)` when its schedule
+    /// cannot be expressed as a cloud cron.
+    pub fn cloud_schedule_spec(
+        &self,
+        id: &AutomationId,
+        edit: Option<&TaskEdit>,
+    ) -> Result<Option<CloudScheduleSpec>, DomainError> {
+        let task = self.task(id).ok_or(DomainError::UnknownAutomation)?;
+        Ok(CloudScheduleSpec::of_task(task, edit))
     }
 
     /// [`Self::cloud_place`] for `asker`, who wants to change it there. Only the account that made it can: to any

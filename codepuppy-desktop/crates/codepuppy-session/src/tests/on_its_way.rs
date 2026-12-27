@@ -358,6 +358,118 @@ fn a_command_that_was_held_back_has_not_begun() {
     }
 }
 
+/// A chat in which more was said than a command keeps the ids of. What was there long before the command is no sign that
+/// it began, and was not sent as it. Neither is anything where the chat does not stand any more as the command knew it.
+#[test]
+fn what_a_chat_had_long_before_a_command_is_none_of_it() {
+    use crate::composer::{MadeKind, SentCommand};
+    use crate::service::HeldBack;
+
+    let (on, chat) = (EngineGeneration::new(1), key(1, Some("ses_1")));
+    let mid = |id: &str| MessageId::new(id).unwrap();
+    for taken_back_to in [None, Some("msg_9"), Some("msg_2")] {
+        let (mut sessions, ids, mut seq) = (SessionService::new(), SequentialIdMint::default(), 0);
+        let mut heard = |sessions: &mut SessionService, event| {
+            seq += 1;
+            sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+        };
+        let said =
+            |id: &str| TimelineEvent::MessageStarted { message_id: mid(id), role: MessageRole::User, turn_id: None };
+        (0..=12).for_each(|at| heard(&mut sessions, said(&format!("msg_{at}"))));
+        types(&mut sessions, &chat, "/review");
+        let id = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+        let send = OutgoingStep::Send { id: id.clone(), engine: on };
+        let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(on) };
+        let writes = |sessions: &mut SessionService| {
+            sessions.begin_outgoing_step(&save);
+            sessions.settle_outgoing_save(&id, Some(on), true, 0);
+            sessions.begin_outgoing_step(&send);
+        };
+        let command = SentCommand {
+            name: "review".into(),
+            messages: (3..=12).map(|at| format!("msg_{at}")).collect(),
+            last: [(MadeKind::Said, "msg_12".to_owned())].into(),
+            ..Default::default()
+        };
+        writes(&mut sessions);
+        let looked = PromptReceipt::held_back(HeldBack::Command(command.clone()));
+        sessions.end_outgoing_send(&id, Some(on), looked, true);
+        writes(&mut sessions);
+        if let Some(back) = taken_back_to {
+            heard(&mut sessions, TimelineEvent::HistoryCut { message_id: mid(back) });
+        }
+        let shows = |sessions: &SessionService| sessions.snapshot().on_its_way(&chat).len();
+        assert_eq!(shows(&sessions), 1, "{taken_back_to:?}: it is on its way");
+        heard(&mut sessions, said("msg_its"));
+        let is_known = taken_back_to != Some("msg_2");
+        assert_eq!(shows(&sessions), usize::from(!is_known), "{taken_back_to:?}: something came");
+
+        let receipt = PromptReceipt { command: Some(command), ..PromptAdmission::Admitted.into() };
+        sessions.end_outgoing_send(&id, Some(on), receipt, true);
+        let sent_as = |of: &str| sessions.snapshot().sent_as(&session("ses_1"), &mid(of)).cloned();
+        for before in ["msg_0", "msg_1", "msg_2", "msg_5"] {
+            assert_eq!(sent_as(before), None, "{taken_back_to:?}: {before}");
+        }
+        assert_eq!(sent_as("msg_its"), is_known.then(|| id.clone()), "{taken_back_to:?}");
+    }
+}
+
+/// Two commands went to one chat. What was there as the second one went is of the first, however much was said since. What
+/// came later can be of either: it says of none that it began.
+#[test]
+fn what_another_command_can_have_made_is_no_sign_of_one() {
+    use crate::composer::{MadeKind, SentCommand};
+    use crate::service::HeldBack;
+
+    let (on, of) = (EngineGeneration::new(1), session("ses_1"));
+    for is_long_after in [false, true] {
+        let (mut sessions, ids, mut seq) = (SessionService::new(), SequentialIdMint::default(), 0);
+        let mut heard = |sessions: &mut SessionService, id: &str| {
+            seq += 1;
+            let message_id = MessageId::new(id).unwrap();
+            let said = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+            sessions.apply_live_event(session("ses_1"), live(1, seq, said));
+        };
+        let goes = |sessions: &mut SessionService, window: u64, text: &str, has: Vec<String>| {
+            let chat = key(window, Some("ses_1"));
+            types(sessions, &chat, text);
+            let id = press(sessions, &chat, &ids).submission().message_id.clone();
+            let last = [(MadeKind::Said, has.last().unwrap().clone())].into();
+            let command =
+                SentCommand { name: text[1..].into(), messages: has.into_iter().collect(), last, ..Default::default() };
+            let mut looks = Some(PromptReceipt::held_back(HeldBack::Command(command)));
+            for _ in ["it looks", "it goes"] {
+                sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+                sessions.settle_outgoing_save(&id, Some(on), true, 0);
+                sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+                looks.take().map(|looked| sessions.end_outgoing_send(&id, Some(on), looked, true));
+            }
+            id
+        };
+        let names = |from: usize| (from..=12).map(|at| format!("msg_{at}")).collect::<Vec<_>>();
+        heard(&mut sessions, "msg_0");
+        let first = goes(&mut sessions, 1, "/review", vec!["msg_0".into()]);
+        if is_long_after {
+            heard(&mut sessions, "msg_its");
+            names(1).iter().for_each(|id| heard(&mut sessions, id));
+        }
+        goes(&mut sessions, 2, "/ask", if is_long_after { names(3) } else { vec!["msg_0".into()] });
+        heard(&mut sessions, "msg_of_one");
+        let snapshot = sessions.snapshot();
+        let shown: Vec<_> =
+            snapshot.on_its_way(&key(1, Some("ses_1"))).iter().map(|sent| sent.said.text.clone()).collect();
+        let came = snapshot.command_of(&first).unwrap();
+        let came = came.came_since(MadeKind::Said, snapshot.timeline(&of).unwrap().said_from_the_last());
+        let (its, one) = (came.ids.iter().find(|(id, _)| *id == "msg_its"), came.ids.first());
+        if is_long_after {
+            assert_eq!((shown, its), (vec!["/ask".to_owned()], Some(&("msg_its", true))));
+        } else {
+            assert_eq!((shown, its), (vec!["/review".to_owned(), "/ask".to_owned()], None));
+        }
+        assert_eq!(one, Some(&("msg_of_one", false)));
+    }
+}
+
 /// Nobody knows whether a message arrived, and it goes out again in another tier: until that is known it is shown in
 /// the tier it may run in by now, as its chat is.
 /// The engine took the message in, and nothing it reported shows it yet: neither the queue nor the chat. It is the
@@ -614,7 +726,7 @@ fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() 
 /// first. That the engine has all the later one says is nothing then: it goes out once the first is out of it.
 #[test]
 fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
-    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, plan_outgoing_steps};
+    use crate::outgoing::{LiveEngine, OutgoingWorld, plan_outgoing_steps};
 
     let chat = key(1, Some("ses_1"));
     let engine = EngineGeneration::new(1);
@@ -641,8 +753,8 @@ fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
         let world = OutgoingWorld {
             now_ms: 0,
             current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
-            retiring_fences: &BTreeSet::new(),
-            engine_of: &|_| EnginePresence::Running { fence_taken_back: false },
+            engines: &sessions.snapshot().engines,
+            may_start: Some(true),
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
@@ -772,7 +884,7 @@ fn a_message_of_a_window_comes_back_there_or_where_its_chat_still_is() {
 /// an engine says what became of it, that counts.
 #[test]
 fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
-    use crate::outgoing::{EnginePresence, LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+    use crate::outgoing::{LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 
     let on = EngineGeneration::new(1);
     let went = [None, Some(QueuedProbe::Delivered), Some(QueuedProbe::Absent)].map(|found| (true, found));
@@ -820,8 +932,8 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
         let world = OutgoingWorld {
             now_ms: 0,
             current_engine: engine,
-            retiring_fences: &BTreeSet::new(),
-            engine_of: &|_| EnginePresence::Gone,
+            engines: &next.snapshot().engines,
+            may_start: Some(false),
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
@@ -1267,4 +1379,87 @@ fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
         .iter()
         .map(|&(is_beside, is_next_sent, is_next_run, ..)| (is_beside, is_next_sent, is_next_run, true, false, true));
     assert_eq!(seen, same.collect::<Vec<_>>());
+}
+
+/// Whoever tells of an engine tells the one place that knows of them, and that alone says whether the first one is gone
+/// and whether what it had waits for the next one. One that was lost is gone as one that was replaced is, but nobody has
+/// its queue yet.
+#[test]
+fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
+    use crate::{EnginePresence, LiveEngine};
+
+    type Tells = fn(&mut SessionService);
+    const ONE: EngineGeneration = EngineGeneration::new(1);
+    const TWO: EngineGeneration = EngineGeneration::new(2);
+    fn runs(sessions: &mut SessionService, generation: EngineGeneration, fence_taken_back: bool) {
+        sessions.note_engines(ONE, Some(LiveEngine { generation, fence_taken_back }));
+    }
+    let answers = |sessions: &mut SessionService| {
+        sessions.apply(Command::StreamReconnected { generation: TWO }).unwrap();
+    };
+    let is_another_account = |sessions: &mut SessionService| {
+        runs(sessions, ONE, true);
+        sessions.apply(Command::AccountChanged).unwrap();
+    };
+    let goes_on_after_a_loss = |sessions: &mut SessionService| {
+        let mut since = SessionService::new();
+        since.engine_lost(ONE);
+        sessions.go_on_after(since);
+    };
+    let goes_on_after_another = |sessions: &mut SessionService| {
+        let mut since = SessionService::new();
+        since.note_engines(TWO, None);
+        sessions.go_on_after(since);
+    };
+    let goes_on_after_a_folder = |sessions: &mut SessionService| {
+        let mut since = SessionService::new();
+        runs(&mut since, ONE, true);
+        sessions.go_on_after(since);
+    };
+    let rows: [(&str, Tells, bool, EnginePresence); 11] = [
+        ("it stopped for want of use", |_| {}, false, EnginePresence::Dormant),
+        ("it was lost", |sessions| sessions.engine_lost(ONE), true, EnginePresence::Dormant),
+        ("the host asks under another one", |sessions| sessions.note_engines(TWO, None), true, EnginePresence::Gone),
+        ("another one runs", |sessions| runs(sessions, TWO, false), true, EnginePresence::Gone),
+        ("another one answers", answers, true, EnginePresence::Gone),
+        ("a folder was taken back from it", |sessions| runs(sessions, ONE, true), false, EnginePresence::Gone),
+        (
+            "that folder is there again",
+            |sessions| [true, false].into_iter().for_each(|is_taken_back| runs(sessions, ONE, is_taken_back)),
+            false,
+            EnginePresence::Dormant,
+        ),
+        ("and then another account came", is_another_account, false, EnginePresence::Dormant),
+        ("it was lost while this was put aside", goes_on_after_a_loss, true, EnginePresence::Dormant),
+        ("another one came while this was put aside", goes_on_after_another, true, EnginePresence::Gone),
+        ("a folder was taken back meanwhile", goes_on_after_a_folder, false, EnginePresence::Gone),
+    ];
+    for (what, tells, is_gone, presence) in rows {
+        let mut sessions = SessionService::new();
+        runs(&mut sessions, ONE, false);
+        tells(&mut sessions);
+        sessions.note_engines(ONE, None);
+        let engines = &sessions.snapshot().engines;
+        let seen = [true, false].map(|may_start| EnginePresence::classify(engines, None, Some(may_start), ONE));
+        assert_eq!((engines.is_gone(ONE), seen), (is_gone, [presence, EnginePresence::Gone]), "{what}");
+    }
+    // What an engine with a folder that was taken back had is asked for at the next one once that answers.
+    let mut sessions = SessionService::new();
+    runs(&mut sessions, ONE, true);
+    let was_revoked = sessions.snapshot().engines.is_revoked(ONE);
+    answers(&mut sessions);
+    assert_eq!((was_revoked, sessions.snapshot().engines.is_revoked(ONE)), (true, false));
+    // The one after a loss is there.
+    let mut sessions = SessionService::new();
+    sessions.engine_lost(ONE);
+    runs(&mut sessions, TWO, false);
+    let engines = &sessions.snapshot().engines;
+    let live = Some(LiveEngine { generation: TWO, fence_taken_back: false });
+    assert_eq!([ONE, TWO].map(|engine| engines.is_gone(engine)), [true, false]);
+    let running = EnginePresence::Running { fence_taken_back: false };
+    assert_eq!(EnginePresence::classify(engines, live, Some(true), TWO), running);
+    // A host that starts none has one connection, which answers for every engine as long as it is there.
+    let seen = [(live, None), (None, None), (live, Some(true))];
+    let seen = seen.map(|(live, may_start)| EnginePresence::classify(engines, live, may_start, ONE));
+    assert_eq!(seen, [running, EnginePresence::Gone, EnginePresence::Gone]);
 }

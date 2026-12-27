@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
-const VERSION: u32 = 7;
+const VERSION: u32 = 9;
 
 /// A message the user edits in a composer, and what that had before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,8 +276,6 @@ pub(crate) struct PersistedOutgoing {
     pub(crate) is_unclear: bool,
     #[serde(default)]
     pub(crate) model_decided: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) files_at_press: BTreeMap<String, Sha256Digest>,
     #[serde(default)]
     pub(crate) is_replaced: bool,
 }
@@ -298,7 +296,6 @@ impl PersistedOutgoing {
             unclear: rec.unclear.iter().map(PersistedUnclear::from).collect(),
             is_unclear: rec.is_unclear,
             model_decided: rec.model_decided,
-            files_at_press: rec.files_at_press.clone(),
             is_replaced: rec.is_replaced,
         }
     }
@@ -318,7 +315,6 @@ impl PersistedOutgoing {
             unclear: self.unclear.into_iter().map(Unclear::from).collect(),
             is_unclear: self.is_unclear,
             model_decided: self.model_decided,
-            files_at_press: self.files_at_press,
             is_replaced: self.is_replaced,
             from_restart: true,
             saved_for: None,
@@ -389,10 +385,10 @@ impl Written {
             let Draft { text, attachments, agent, mentions, .. } = of.draft.clone();
             (mention_parts(&text, &mentions), text, attachments, agent, of.comments.clone())
         };
-        let digest = |of: &Self, file: &AttachmentRef| of.draft.revisions.get(&file.url).copied();
+        let version = |of: &Self, file: &AttachmentRef| of.draft.revisions.get(&file.url).copied();
         let mut files = now.draft.attachments.iter();
         told(self) == told(now)
-            && files.all(|file| crate::prompt::same_revision(digest(self, file).as_ref(), digest(now, file).as_ref()))
+            && files.all(|file| crate::prompt::same_revision(version(self, file).as_ref(), version(now, file).as_ref()))
     }
 
     /// Whether `now` is this, whatever model either goes out on and whatever became of the messages in it.
@@ -873,10 +869,9 @@ impl Snapshot {
         self.is_admitted(id) && !self.outgoing.get(id).is_some_and(|rec| self.may_be_out(rec))
     }
 
-    /// Whether no engine may have `rec` any more: it is on its way out, or that engine was lost, which may have it still
-    /// or not.
+    /// Whether no engine may have `rec` any more: it is on its way out, or that engine is gone.
     pub(crate) fn may_be_out(&self, rec: &OutgoingRecord) -> bool {
-        rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.lost_engines.contains(&engine))
+        rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.engines.is_gone(engine))
     }
 
     /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as
@@ -1151,6 +1146,7 @@ impl SessionService {
         let composer = Composer { id: Some(id), revision, typed, was: written };
         self.typed.becomes(to, composer, &mut self.snapshot.unsent);
         self.keep_draft(to);
+        self.files_go_along(&from, to);
     }
 
     /// What is in the composer of `key` makes room there for a message that is edited: it is a draft all the same.
@@ -1188,7 +1184,6 @@ impl SessionService {
 
     /// The messages `of` names that were sent from the composer of `from` are of that of `to` now.
     fn is_sent_from(&mut self, from: &DraftKey, to: &DraftKey, of: impl Fn(&MessageId) -> bool) {
-        self.snapshot.media.rebind(from, to);
         let sent = self.snapshot.submissions.iter_mut().map(|(id, sent)| (id, &mut sent.key));
         let keys = sent.chain(self.snapshot.outgoing.iter_mut().map(|(id, rec)| (id, &mut rec.key)));
         keys.filter(|(id, key)| *key == from && of(id)).for_each(|(_, key)| key.clone_from(to));

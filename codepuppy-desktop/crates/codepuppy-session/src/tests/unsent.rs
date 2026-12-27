@@ -19,8 +19,8 @@ use crate::timeline::{
     MessageRole, PartPayload, TextPart,
 };
 use crate::{
-    AttachmentRef, Command, DraftKey, LastPress, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish,
-    Press, QueuedProbe, ReconcileOutcome, UnsentTexts,
+    AttachmentRef, Command, DraftKey, FileVersion, LastPress, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep,
+    OutgoingWish, Press, QueuedProbe, ReconcileOutcome, UnsentTexts,
 };
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -518,13 +518,13 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         b"[]",
         b"{\"v\":4,\"drafts\":",
         b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
-        b"{\"v\":7,\"drafts\":{}}",
+        b"{\"v\":8,\"drafts\":{}}",
         b"{\"v\":4,\"drafts\":{\"1\":{\"text\":\"x\"}}}",
     ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read = UnsentTexts::decode(
-        br#"{"v":7,"pressed":3,"drafts":{
+        br#"{"v":9,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     );
@@ -1484,19 +1484,21 @@ fn what_the_files_were_at_the_press_is_kept_with_the_message() {
     let attachment = AttachmentRef { mime: String::new(), url: "file:///a.pdf".into(), filename: None };
     sessions.apply(Command::AttachToDraft { key: key.clone(), attachment, content: None }).unwrap();
     let ids = TimestampedIdMint::new(1, 1);
+    let told = FileVersion { told: Some(Sha256Digest::hash_bytes(b"as it was told")), ..FileVersion::default() };
+    sessions.look_at_files(&key, &|_, _| Some(told));
     let sent = sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
     let id = sent.submission().message_id.clone();
-    let files = BTreeMap::from([(String::from("file:///a.pdf"), Sha256Digest::hash_bytes(b"a"))]);
-    let of = |sessions: &SessionService| sessions.snapshot().outgoing[&id].files_at_press.clone();
-    assert_eq!(of(&sessions), BTreeMap::new());
-    sessions.note_files_at_press(&id, &BTreeMap::new(), files.clone());
+    let file = |version| BTreeMap::from([(String::from("file:///a.pdf"), version)]);
+    let of = |sessions: &SessionService| sessions.snapshot().outgoing[&id].confirmed.revisions.clone();
+    assert_eq!(of(&sessions), file(told));
+    let read = FileVersion { read: Some(Sha256Digest::hash_bytes(b"a")), ..told };
+    sessions.note_files_read(&id, &file(read));
     // What is known of an earlier press of it comes late.
-    sessions.note_files_at_press(
-        &id,
-        &BTreeMap::new(),
-        BTreeMap::from([(String::from("file:///a"), Sha256Digest::hash_bytes(b"of another press"))]),
-    );
-    assert_eq!((of(&sessions), of(&run_with(kept(&sessions)))), (files.clone(), files));
+    let other = |of: &[u8]| Some(Sha256Digest::hash_bytes(of));
+    let (before, read_then) = (other(b"as it was told before"), other(b"of another press"));
+    let of_another_press = FileVersion { told: before, read: read_then, before: None };
+    sessions.note_files_read(&id, &file(of_another_press));
+    assert_eq!((of(&sessions), of(&run_with(kept(&sessions)))), (file(read), file(read)));
 }
 
 /// Nobody knows what became of the first message of a new chat. It is a draft again once, in the run that finds that out:

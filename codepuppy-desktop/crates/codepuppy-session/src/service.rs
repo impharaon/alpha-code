@@ -39,7 +39,7 @@ use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
-use crate::prompt::{PromptInput, PromptOrigin, prepare_submission, same_revision};
+use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
@@ -57,9 +57,22 @@ use crate::{
 /// Result of one submission attempt as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitOutcome {
-    Admitted { session_id: Option<SessionId>, message_id: MessageId },
-    Rejected { message_id: MessageId, error: DefiniteSendError, recovery: PromptRecoveryAction },
-    Unconfirmed { message_id: MessageId, cause: AmbiguousSendCause, recovery: PromptRecoveryAction },
+    Admitted {
+        session_id: Option<SessionId>,
+        message_id: MessageId,
+    },
+    /// `is_shown`: the composer it is in again is about it and says so. Any other is told where the user is.
+    Rejected {
+        message_id: MessageId,
+        error: DefiniteSendError,
+        recovery: PromptRecoveryAction,
+        is_shown: bool,
+    },
+    Unconfirmed {
+        message_id: MessageId,
+        cause: AmbiguousSendCause,
+        recovery: PromptRecoveryAction,
+    },
 }
 
 /// A submission ready to go out: its content and ids, and the draft it was made from.
@@ -87,6 +100,20 @@ pub struct PreparedPrompt {
 }
 
 impl PreparedPrompt {
+    /// `read` says what is in its files where a message it repeats may have arrived: what is the same is not sent again.
+    /// And what is in a clip that may be another one than its transcript is of. Returns that ([`PromptReceipt::files`]).
+    pub fn compares_files(
+        &mut self,
+        read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
+    ) -> BTreeMap<String, FileVersion> {
+        let mut asked = self.confirmed.revisions.clone();
+        let is_heard = |url: &str| transcript_of(&self.submission.parts, url).is_some();
+        asked.retain(|url, file| file.read.is_none() && (!self.unclear.is_empty() || is_heard(url)));
+        let files = if asked.is_empty() { asked } else { read(&asked) };
+        self.confirmed.files_read(&mut self.submission.parts, &files);
+        files
+    }
+
     /// The draft it was made from.
     pub const fn key(&self) -> &DraftKey {
         &self.key
@@ -186,6 +213,8 @@ pub struct PromptReceipt {
     pub held_back: Option<HeldBack>,
     /// Read-only probe found an earlier attempt of this id already admitted, so nothing was sent again.
     pub found_before_send: bool,
+    /// What was in its files, where that was read before it went out.
+    pub files: BTreeMap<String, FileVersion>,
 }
 
 impl From<PromptAdmission> for PromptReceipt {
@@ -198,6 +227,7 @@ impl From<PromptAdmission> for PromptReceipt {
             called: None,
             held_back: None,
             found_before_send: false,
+            files: BTreeMap::new(),
         }
     }
 }
@@ -220,6 +250,14 @@ impl PromptReceipt {
     pub const fn definitely_refused(&self) -> bool {
         matches!(self.admission, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
     }
+}
+
+/// Where `parts` have what is said in the attached clip `url`: right behind it.
+pub(crate) fn transcript_of(parts: &[PromptPartSnapshotV1], url: &str) -> Option<usize> {
+    let is_it = |part: &PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url: of, .. } if of == url);
+    let at = parts.iter().position(is_it)? + 1;
+    let part = parts.get(at)?;
+    (matches!(part, PromptPartSnapshotV1::Text { .. }) && !is_comments(part)).then_some(at)
 }
 
 /// Sends `submission` once and, only when the outcome is ambiguous, checks it read-only by its message id, or
@@ -463,7 +501,7 @@ impl SessionService {
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
                 self.snapshot.elicitations_of(generation);
-                self.snapshot.retiring_fences.retain(|had| *had >= generation);
+                self.snapshot.engines.answers(generation);
                 self.drop_waiting_reverts(
                     |moving| {
                         moving.phase != MovingPhase::InFlight && moving.generation.is_some_and(|had| had != generation)
@@ -532,9 +570,8 @@ impl SessionService {
                     // One that is taken back is not sent: that goes on with the next engine.
                     let is_sent = |rec: &&OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
                     let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_sent) else { continue };
-                    let is_gone = |engine| {
-                        self.snapshot.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine)
-                    };
+                    let engines = &self.snapshot.engines;
+                    let is_gone = |engine| engines.is_gone(engine) || engines.is_revoked(engine);
                     if rec.is_looked_for(is_gone) || rec.place.is_here() {
                         self.returned_queued.push(rec.key.clone());
                         self.finish_outgoing_return_to_draft(&id);
@@ -543,7 +580,7 @@ impl SessionService {
                     }
                 }
                 self.nothing_goes_on_by_itself();
-                self.snapshot.retiring_fences.clear();
+                self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
                 self.snapshot.tiers_asked.clear();
                 self.snapshot.sync_outgoing_to_unsent();
@@ -631,7 +668,7 @@ impl SessionService {
                     let externally_cancelled = self.snapshot.outgoing.get(&message_id).is_some_and(|rec| {
                         matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now)
                             && matches!(rec.active_step, None | Some(ActiveStep::Save { .. }))
-                            && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.retiring_fences.contains(&engine))
+                            && matches!(rec.place, OutgoingPlace::There { engine } if !self.snapshot.engines.is_revoked(engine))
                     });
                     if externally_cancelled {
                         self.snapshot.outgoing.remove(&message_id);
@@ -850,7 +887,6 @@ impl SessionService {
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,
-                files_at_press: BTreeMap::new(),
                 is_replaced: false,
                 has_begun: false,
                 beside: BTreeSet::new(),
@@ -1078,7 +1114,7 @@ impl SessionService {
         // That attempt alone is over.
         self.snapshot.submissions.get_mut(&message_id).map(SubmissionRecord::forget_last_attempt);
         // One that was not the last (or whose window already closed) has nothing left to reconcile on a page and is
-        // dropped; the caller still learns of the refusal and parks it for the chat.
+        // dropped; the caller learns of the refusal and tells it, whether it is dropped or not.
         let landed_key = self.snapshot.submissions.get(&message_id).map(|record| record.key.clone()).unwrap_or(key);
         let pressed = self.snapshot.press_of(&message_id);
         let mut later = self.snapshot.outgoing.values().filter(|rec| rec.pressed > pressed);
@@ -1086,15 +1122,16 @@ impl SessionService {
             && !self.snapshot.is_aside(&message_id)
             && !later.any(|rec| rec.key == landed_key && !rec.is_in_draft());
         let is_closed = self.closed.contains(&landed_key.window);
+        let is_shown = is_last && !is_closed;
         if is_closed {
             self.snapshot.latest.retain(|key, latest| *key != landed_key || *latest != message_id);
         }
         // One before it that nobody heard of can arrive still, and a draft that is this message goes out as it.
-        if (is_closed || !is_last) && !is_unknown && !self.snapshot.is_in_a_draft(&message_id) {
+        if !is_shown && !is_unknown && !self.snapshot.is_in_a_draft(&message_id) {
             self.snapshot.submissions.remove(&message_id);
             self.release_unused_latest(&message_id);
         }
-        Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
+        Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error), is_shown })
     }
 
     /// Read-only check of a kept submission by its message id. Never resends.
@@ -1230,8 +1267,6 @@ impl SessionService {
             self.snapshot.picked_models.entry(to.clone()).or_insert(pick);
         }
         if self.snapshot.drafts.get(to).is_none_or(Draft::is_blank) {
-            // The files of a message that was sent from there go along as well.
-            self.snapshot.media.rebind(from, to);
             self.typed.moved(from, to, &mut self.snapshot.unsent);
             if let Some(back) = self.back.remove(from) {
                 self.back.insert(to.clone(), back);
@@ -1251,6 +1286,7 @@ impl SessionService {
         }
         self.keep_draft(from);
         self.keep_draft(to);
+        self.files_go_along(from, to);
     }
 
     /// Builds the `Compact` control for the chat of `key` in `directory` using the tier currently shown to
@@ -1650,6 +1686,7 @@ impl SessionService {
         for (message, rec) in since.outgoing {
             self.goes_on_outgoing(message, rec);
         }
+        self.snapshot.engines.go_on_after(since.engines);
         self.snapshot.commands.extend(since.commands);
         self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
@@ -1734,54 +1771,58 @@ impl SessionService {
                 draft.attachments.push(attachment);
             }
         });
-        self.content_known(&key, &url, content);
+        self.content_known(&key, &url, content.map(FileVersion::from));
     }
 
-    /// The file `url` a draft waits for was read. The draft may have moved from the new-chat slot
-    /// `asked` to the session that slot became.
-    fn attachment_read(&mut self, asked: &DraftKey, url: &str, content: Option<Sha256Digest>) {
-        let Some(key) = self.snapshot.media.reading_draft(asked, url) else { return };
-        self.snapshot.media.set_reading(&key, url, false);
-        self.content_known(&key, url, content);
+    /// The file `url` was read for the composer `asked`: whoever has it from there is told.
+    fn attachment_read(&mut self, asked: &DraftKey, url: &str, content: Option<FileVersion>) {
+        for key in self.snapshot.media.reading_drafts(asked, url) {
+            self.snapshot.media.set_reading(&key, url, false);
+            self.content_known(&key, url, content);
+        }
     }
 
-    /// Records the content digest of an attached file, and starts or joins the transcript of an audio or video file.
-    fn content_known(&mut self, key: &DraftKey, url: &str, content: Option<Sha256Digest>) {
-        let Some(digest) = content else { return };
+    /// Records what an attached file is, and starts or joins the transcript of an audio or video file.
+    fn content_known(&mut self, key: &DraftKey, url: &str, content: Option<FileVersion>) {
+        let Some(version) = content else { return };
         let media = {
             let Some(draft) = self.snapshot.drafts.get_mut(key) else { return };
             let Some(held) = draft.attachments.iter().find(|held| held.url == url) else { return };
             let media = classify_attachment(held.filename.as_deref().unwrap_or(&held.url), &held.mime).media();
-            draft.revisions.insert(url.to_owned(), digest);
+            draft.revisions.insert(url.to_owned(), version);
             media
         };
         self.keep_draft(key);
-        if let Some(kind) = media {
+        if let Some((kind, digest)) = media.zip(version.read) {
             let effects = self.snapshot.media.attach(key, url, kind, digest);
             self.effects.extend(effects.into_iter().map(SessionEffect::Prefetch));
         }
     }
 
-    /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in one put aside, nor in a
-    /// message that did not arrive yet.
+    /// What was said in `from` and is said in `to` now has its files there, with what is known of them and paid for.
+    /// Whatever else is said in `from` keeps its own.
+    pub(crate) fn files_go_along(&mut self, from: &DraftKey, to: &DraftKey) {
+        let said = self.files_said_in(to);
+        self.snapshot.media.share(from, to, &said);
+        self.release_attachments(from);
+    }
+
+    /// Lets go of the prefetches of attachments nothing says any more in `key`.
     pub(crate) fn release_attachments(&mut self, key: &DraftKey) {
+        let cancelled = self.snapshot.media.release(key, &self.files_said_in(key));
+        self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch));
+    }
+
+    /// The files of `key`: those of its draft, of one put aside there, of the messages that wait beside it, and of those
+    /// that did not arrive yet.
+    fn files_said_in(&self, key: &DraftKey) -> BTreeSet<String> {
         let lifted = self.lifted.as_ref().filter(|lifted| lifted.key == *key).map(Lifted::holds);
         let (held, held_edit) = lifted.unwrap_or_default();
         let edits = self.snapshot.aside.get(key).into_iter().chain(held_edit);
         let before = edits.filter_map(|aside| self.snapshot.unsent.before(aside)).map(|before| &before.draft);
-        let kept: BTreeSet<String> = self
-            .snapshot
-            .drafts
-            .get(key)
-            .into_iter()
-            .chain(held)
-            .chain(before)
-            .chain(self.snapshot.sent_from(key))
-            .chain(self.snapshot.unsent.waiting_for(key))
-            .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
-            .collect();
-        let cancelled = self.snapshot.media.release(key, &kept);
-        self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch));
+        let composer = self.snapshot.drafts.get(key).into_iter().chain(held).chain(before);
+        let said = composer.chain(self.snapshot.sent_from(key)).chain(self.snapshot.unsent.waiting_for(key));
+        said.flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone())).collect()
     }
 
     /// The agent the next prompt of `key` names: that of its tier, else the one the user picked. The engine
@@ -1838,15 +1879,13 @@ impl SessionService {
         let before: Vec<_> = again.map_or_else(|| back.collect(), |sent| vec![sent]);
         let heard = |file: &AttachmentRef| {
             let of = |sent: &&SubmissionRecord| {
-                let is_it = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url, .. } if *url == file.url);
-                let mut parts = sent.submission.parts.iter().skip_while(|part| !is_it(part)).skip(1);
-                let is_transcript = |part: &&PromptPartSnapshotV1| {
-                    matches!(part, PromptPartSnapshotV1::Text { .. }) && !is_comments(part)
-                };
-                parts.next().filter(is_transcript).cloned()
+                let parts = &sent.submission.parts;
+                transcript_of(parts, &file.url).map(|at| parts[at].clone())
             };
+            // One that may be another one by now keeps it: only who reads the file knows.
             let had = |sent: &&&SubmissionRecord| {
-                same_revision(sent.confirmed.revisions.get(&file.url), draft.revisions.get(&file.url))
+                let [was, now] = [&sent.confirmed, draft].map(|draft| draft.revisions.get(&file.url));
+                was.is_none_or(|was| now.is_some_and(|now| was.may_be_still(*now)))
             };
             before.iter().filter(had).find_map(of)
         };
@@ -1855,7 +1894,11 @@ impl SessionService {
         for (attachment, file) in draft.attachments.iter().zip(files) {
             parts.push(file);
             let label = attachment.filename.as_deref().unwrap_or(&attachment.url);
-            let ready = || self.snapshot.media.binding(key, &attachment.url, label);
+            let ready = || {
+                let (of, _) = self.snapshot.media.held_by(key, &attachment.url)?;
+                let is_it = draft.revisions.get(&attachment.url)?.last_read() == Some(of.digest);
+                self.snapshot.media.binding(key, &attachment.url, label).filter(|_| is_it)
+            };
             let transcript = if again.is_none() { ready() } else { None };
             parts.extend(transcript.map(|binding| binding.prompt_part()).or_else(|| heard(attachment)));
         }

@@ -17,7 +17,7 @@ use codepuppy_platform::crypto::encode_base64;
 use codepuppy_platform::fs_identity::file_revision;
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
 use codepuppy_session::timeline::AttachmentPart;
-use codepuppy_session::{MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
+use codepuppy_session::{FileVersion, MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -147,17 +147,19 @@ fn copy_in(submission: &PromptSubmissionSnapshot, path: &Path) -> Option<String>
     Some(copy_of(path, reader, &submission.message_id))
 }
 
-/// Makes the copies of `submission` that are not there yet, each of the file as `at_press` knows it. Returns the name of
+/// Makes the copies of `submission` that are not there yet, each of the file as `at_press` has it. Returns the name of
 /// the one that is another by now, of which there is no copy then. One that cannot be made is told as it goes out.
 pub fn copy_as_pressed(
     submission: &PromptSubmissionSnapshot,
-    at_press: &BTreeMap<String, Sha256Digest>,
+    at_press: &BTreeMap<String, FileVersion>,
 ) -> Option<String> {
     let folder = Path::new(submission.directory.as_str());
     submission.parts.iter().find_map(|part| {
         let PromptPartSnapshotV1::File { url, filename, .. } = part else { return None };
         let (path, was) = attached_at(part).zip(at_press.get(url))?;
-        if is_copied(submission, part) || record_of(&path, folder, &submission.message_id).is_err() || is_at(&path, was)
+        if is_copied(submission, part)
+            || record_of(&path, folder, &submission.message_id).is_err()
+            || is_still_at(url, *was)
         {
             return None;
         }
@@ -168,33 +170,40 @@ pub fn copy_as_pressed(
     })
 }
 
-/// What the files are that `submission` has attached, each by its address, as the system says it without a look at what
-/// is in them. A larger one than a message takes whole is not told: what the system says of it changes by itself. `None`
-/// where there is none to tell.
-pub fn versions_of(submission: &PromptSubmissionSnapshot) -> Option<BTreeMap<String, Sha256Digest>> {
-    let files = submission.parts.iter().filter_map(|part| match part {
-        PromptPartSnapshotV1::File { url, .. } => Some((url, attached_at(part)?)),
-        _ => None,
-    });
-    let files = files.filter(|(_, path)| is_read_whole(path));
-    let files: BTreeMap<_, _> = files.filter_map(|(url, path)| Some((url.clone(), version_at(&path)?))).collect();
-    (!files.is_empty()).then_some(files)
+/// What the file at `url` is now, where `was` is what is known of it, as the system says it without a look at what is in
+/// it. A file nobody has any more is what it was: there is no newer one. `None` when nothing can be told, as of a folder,
+/// or of a larger file than a message takes whole: what the system says of that changes by itself.
+pub fn version_now(url: &str, was: Option<FileVersion>) -> Option<FileVersion> {
+    let path = attachment_path(url)?;
+    if path.exists() && !is_read_whole(&path) {
+        return was.filter(|was| was.told.is_none());
+    }
+    let told = version_at(&path);
+    if told.is_none() || was.is_some_and(|was| was.told == told) {
+        return was;
+    }
+    Some(FileVersion { told, read: None, before: was.and_then(|was| was.read.or(was.before)) })
 }
 
-/// The files `at_press` has, each by what is in it as it was then. One that changed since stays as it was told.
-pub fn read_as_pressed(at_press: &BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
-    let read = |url: &str, was| {
+/// The files `at_press` has of which nobody read yet what is in them, each with what was in it then. One that changed
+/// since is not among them.
+pub fn read_as_pressed(at_press: &BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion> {
+    let read = |url: &str, was: &FileVersion| {
         let path = attachment_path(url)?;
+        let read = Some(file_revision(&path, MAX_COMPARED_BYTES).ok()?);
         // It is what it was as this was read.
-        file_revision(&path, MAX_COMPARED_BYTES).ok().filter(|_| version_at(&path) == Some(was))
+        (version_at(&path) == was.told).then_some(FileVersion { read, before: None, ..*was })
     };
-    at_press.iter().map(|(url, was)| (url.clone(), read(url, *was).unwrap_or(*was))).collect()
+    let unread = at_press.iter().filter(|(_, was)| was.read.is_none());
+    unread.filter_map(|(url, was)| Some((url.clone(), read(url, was)?))).collect()
 }
 
-/// Whether the file at `path` is the one that was told as `was`, by what is in it or by what the system says.
-pub fn is_at(path: &Path, was: &Sha256Digest) -> bool {
-    is_read_whole(path)
-        && [0, MAX_COMPARED_BYTES].into_iter().any(|up_to| file_revision(path, up_to).is_ok_and(|now| now == *was))
+/// Whether the file at `url` is the one it `was`, by what the system says or by what is in it.
+pub fn is_still_at(url: &str, was: FileVersion) -> bool {
+    let is_told = version_now(url, Some(was)).is_some_and(|now| was.is_still(now));
+    let read = || attachment_path(url).filter(|path| is_read_whole(path));
+    let is_in_it = |path: PathBuf| file_revision(&path, MAX_COMPARED_BYTES).is_ok_and(|now| was.read == Some(now));
+    is_told || read().is_some_and(is_in_it)
 }
 
 fn is_read_whole(path: &Path) -> bool {
@@ -438,15 +447,23 @@ mod tests {
             model: None,
             variant: None,
         };
+        let told_of = |sent: &PromptSubmissionSnapshot| -> BTreeMap<String, FileVersion> {
+            let files = sent.parts.iter().filter_map(|part| match part {
+                PromptPartSnapshotV1::File { url, .. } => Some((url.clone(), version_now(url, None)?)),
+                _ => None,
+            });
+            files.collect()
+        };
         let copied =
             |sent: &PromptSubmissionSnapshot| sent.parts.iter().map(|part| is_copied(sent, part)).collect::<Vec<_>>();
         for is_read in [false, true] {
             let (message, was) = (sent(&format!("msg_{is_read}")), ["a.pdf", "b.pdf"]);
             files.iter().zip(was).for_each(|(file, was)| fs::write(file, was).unwrap());
-            let mut at_press = versions_of(&message).unwrap();
+            let mut at_press = told_of(&message);
             assert_eq!(at_press.len(), 2);
             if is_read {
                 at_press = read_as_pressed(&at_press);
+                assert_eq!(at_press.len(), 2);
                 // Written again with the same in it, it is the same one.
                 fs::write(&files[0], "a.pdf").unwrap();
             }
@@ -455,7 +472,7 @@ mod tests {
             assert_eq!(copied(&message), [true, false], "{is_read}");
 
             fs::write(&files[1], "b.pdf").unwrap();
-            assert_eq!(copy_as_pressed(&message, &versions_of(&message).unwrap()), None);
+            assert_eq!(copy_as_pressed(&message, &told_of(&message)), None);
             files.iter().for_each(|file| fs::write(file, "changed since").unwrap());
             assert_eq!(copy_as_pressed(&message, &at_press), None, "{is_read}");
             let mut left = message.clone();
@@ -466,13 +483,51 @@ mod tests {
             assert_eq!(fs::read_to_string(copy).unwrap(), "b.pdf", "{is_read}");
         }
         // What is read once the file is another one says nothing of the one that was sent.
-        let at_press = versions_of(&sent("msg_late")).unwrap();
+        let at_press = told_of(&sent("msg_late"));
         fs::write(&files[0], "another one").unwrap();
         let read = read_as_pressed(&at_press);
         let is_told = |file: &PathBuf| {
-            read[&format!("file://{}", file.display())] == Sha256Digest::hash_bytes(&fs::read(file).unwrap())
+            let read = read.get(&format!("file://{}", file.display())).and_then(|file| file.read);
+            read == Some(Sha256Digest::hash_bytes(&fs::read(file).unwrap()))
         };
         assert_eq!([is_told(&files[0]), is_told(&files[1])], [false, true]);
+    }
+
+    /// What is known of a file is that as long as the system says the same of it. Of one it says something else of only what
+    /// was in it before is known, however often that happens; of one that is something else by now nothing is; and one
+    /// nobody has any more is what it was.
+    #[test]
+    fn a_file_is_what_it_was_until_the_system_says_something_else_of_it() {
+        let folder = Folder::new("now");
+        let file = folder.file("notes.txt");
+        let url = format!("file://{}", file.display());
+        let (now, told) = (|was| version_now(&url, was), version_now(&url, None).unwrap());
+        assert_eq!((told.told.is_some(), told.read, told.before), (true, None, None));
+        let of = |told: &FileVersion| BTreeMap::from([(url.clone(), *told)]);
+        let read = read_as_pressed(&of(&told))[&url];
+        assert_eq!(read, FileVersion { read: Some(Sha256Digest::hash_bytes(b"notes.txt")), ..told });
+        assert_eq!((now(Some(read)), read_as_pressed(&of(&read)).len()), (Some(read), 0));
+
+        let mut known = read;
+        for (words, is_it) in [("other", false), ("notes.txt", true)] {
+            fs::write(&file, words).unwrap();
+            let next = now(Some(known)).unwrap();
+            assert_ne!(next.told, known.told);
+            assert_eq!((next.read, next.before), (None, read.read), "{words}");
+            assert_eq!((read.is_still(next), is_still_at(&url, read), is_still_at(&url, next)), (false, is_it, true));
+            assert_eq!(read.is_still(read_as_pressed(&of(&next))[&url]), is_it);
+            known = next;
+        }
+        // Of a larger one nothing was ever told, and it is what it was.
+        let large = FileVersion { told: None, ..read };
+        fs::File::options().write(true).open(&file).unwrap().set_len(MAX_COMPARED_BYTES + 1).unwrap();
+        assert_eq!((now(None), now(Some(read)), now(Some(large))), (None, None, Some(large)));
+        assert!(!is_still_at(&url, read) && is_still_at(&url, large));
+        fs::remove_file(&file).unwrap();
+        assert_eq!((now(None), now(Some(read))), (None, Some(read)));
+        fs::create_dir(&file).unwrap();
+        assert_eq!((now(None), now(Some(read)), is_still_at(&url, read)), (None, None, false));
+        assert_eq!(version_now("data:image/png;base64,AA==", None), None);
     }
 
     /// As much as the engine takes of any other file, and as the released client took.

@@ -14,7 +14,7 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    EnginePresence, Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
+    Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
     plan_outgoing_steps, probe_outgoing,
 };
 
@@ -217,6 +217,7 @@ impl HostCore {
         self.conversation.unsent_read(&key);
         let outdated = self.outdated_lines(&key);
         let (session, ids) = (&mut self.conversation.session, &*self.kernel.ids);
+        session.look_at_files(&key, &codepuppy_engine::version_now);
         let id = session.prepare_outgoing_submission(&key, (model, variant, decided), dir, how, ids, &outdated)?;
         self.note_files(&id);
         self.conversation.host_sends.insert(id, HostSend::new(self.account.epoch(), asked));
@@ -423,22 +424,15 @@ impl HostCore {
         }
         for _ in 0..3 {
             let (now_ms, cur) = (self.kernel.clock.monotonic().nanos() / 1_000_000, self.server.live());
-            if let Some(e) = cur.filter(|_| self.server.engine().is_some()) {
-                self.conversation.session.note_retiring_fence(e.generation, e.fence_taken_back);
-            }
+            self.conversation.session.note_engines(self.server.generation(), cur);
             let steps = {
-                let (snap, s_gen, l) = (self.conversation.snapshot(), self.server.generation(), self.server.engine());
-                let (has_l, down, dir) =
-                    (l.is_some(), l.is_some_and(|e| e.stays_down()), self.server.prompts().is_some());
-                let presence =
-                    |g| EnginePresence::classify(cur, snap.retiring_fences_set(), s_gen, has_l, down, dir, g);
-                let starting = self.conversation.is_starting();
+                let (snap, starting) = (self.conversation.snapshot(), self.conversation.is_starting());
                 let blocked = |_: &MessageId, r: &OutgoingRecord| starting || self.record_has_to_follow(&r.submission);
                 let w = OutgoingWorld {
                     now_ms,
                     current_engine: cur,
-                    retiring_fences: snap.retiring_fences_set(),
-                    engine_of: &presence,
+                    engines: &snap.engines,
+                    may_start: self.server.engine().map(|engine| !engine.stays_down()),
                     blocked_by_call: &blocked,
                 };
                 plan_outgoing_steps(&snap.outgoing, &w)
@@ -525,7 +519,7 @@ impl HostCore {
                 let Some(l) = self.server.engine().cloned() else {
                     let ports = self.server.prompts();
                     let out = ports.map_or(QueuedProbe::StillUnknown, |p| probe_outgoing(p.as_ref(), &asked));
-                    let rev = self.conversation.snapshot().is_fence_retiring(g);
+                    let rev = self.conversation.snapshot().engines.is_revoked(g);
                     self.conversation.session.settle_outgoing_ask(id, g, out, rev, now_ms);
                     return true;
                 };
@@ -633,13 +627,16 @@ impl HostCore {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);
             return false;
         };
-        let Some(sent) = self.conversation.snapshot().prepared(id) else { return false };
+        let Some(mut sent) = self.conversation.snapshot().prepared(id) else { return false };
         let (prompts, check) = (self.server.prompts().cloned(), self.file_check());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
             match (check.holds_back(&rec), &prompts) {
                 (Some(why), _) => PromptReceipt::held_back(why),
-                (None, Some(p)) => codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call),
+                (None, Some(p)) => {
+                    let files = sent.compares_files(codepuppy_engine::read_as_pressed);
+                    PromptReceipt { files, ..codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call) }
+                }
                 (None, None) => PromptReceipt::unanswered(),
             }
         });

@@ -1386,7 +1386,7 @@ fn a_late_arriving_attachment_digest_is_not_treated_as_a_change() {
 
     // Digest finishes reading after the draft came back.
     sessions
-        .apply(Command::AttachmentRead { key: chat.clone(), url: url.clone(), content: Some(digest(0x11)) })
+        .apply(Command::AttachmentRead { key: chat.clone(), url: url.clone(), content: Some(digest(0x11).into()) })
         .unwrap();
 
     // Retry must keep the same message id and probe the old id first.

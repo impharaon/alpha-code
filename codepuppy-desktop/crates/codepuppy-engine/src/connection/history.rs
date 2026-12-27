@@ -155,6 +155,25 @@ pub(super) fn read_messages_of(
     message_page(connection, request.query("type", kind).query("limit", limit), cursor)
 }
 
+/// What `look` finds first in the messages of the type `kind` that `session` has, newest first.
+pub(super) fn find_message<T>(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+    mut look: impl FnMut(&Value) -> Option<T>,
+) -> Result<Option<T>, EngineReadError> {
+    let mut cursor = None;
+    for _ in 0..MAX_PAGES {
+        let (page, next) = read_messages_of(connection, session, kind, FEW, cursor.as_deref())?;
+        let found = page.iter().find_map(&mut look);
+        if found.is_some() || next.is_none() {
+            return Ok(found);
+        }
+        cursor = next;
+    }
+    Err(EngineReadError::Malformed)
+}
+
 /// The page of `request` for messages, newest first, that begins at `cursor`.
 fn message_page(
     connection: &EngineConnectionHandle,
@@ -174,27 +193,29 @@ fn message_page(
     }
 }
 
-/// The messages of the type `kind` that came to `session` since one of `known`, newest first. Without any known
-/// one it is the latest few.
-pub(crate) fn read_since(
+/// The messages of the type `kind` that `session` has, newest first, back to `last`, or to its beginning where that is
+/// not there.
+pub(crate) fn read_back_to(
     connection: &EngineConnectionHandle,
     session: &SessionId,
     kind: &str,
-    known: &BTreeSet<String>,
+    last: Option<&str>,
 ) -> Result<Vec<Value>, EngineReadError> {
-    let (mut since, mut cursor) = (Vec::new(), None::<String>);
-    for _ in 0..MAX_PAGES {
-        let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]);
-        let request = request.query("type", kind).query("limit", FEW);
-        let (page, next) = message_page(connection, request, cursor.as_deref())?;
-        let end = page.iter().position(|message| text(message, "id").is_some_and(|id| known.contains(id)));
-        since.extend(page.into_iter().take(end.unwrap_or(usize::MAX)));
-        cursor = next;
-        if known.is_empty() || end.is_some() || cursor.is_none() {
-            return Ok(since);
-        }
-    }
-    Err(EngineReadError::Malformed)
+    let mut messages = Vec::new();
+    find_message(connection, session, kind, |message| {
+        messages.push(message.clone());
+        last.and_then(|last| (text(message, "id") == Some(last)).then_some(()))
+    })?;
+    Ok(messages)
+}
+
+/// The last few messages of the type `kind` that `session` has, newest first.
+pub(crate) fn read_last_few(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+) -> Result<Vec<Value>, EngineReadError> {
+    Ok(read_messages_of(connection, session, kind, FEW, None)?.0)
 }
 
 /// Whom the session `info` describes works for; `None` for one that works for nobody.
@@ -232,13 +253,38 @@ pub(super) fn lines(
     Ok(lines)
 }
 
-/// The latest chats that work for `session`.
+/// The chats that work for `session`, the one that changed last first.
 pub(crate) fn read_helpers(
     connection: &EngineConnectionHandle,
     session: &SessionId,
 ) -> Result<Vec<Value>, EngineReadError> {
-    let children = EngineRequest::get(&["api", "session"]).query("parentID", session.as_str());
-    read_list(connection, &children.query("order", "desc").query("limit", PAGE))
+    read_chats(connection, &|chats| chats.query("parentID", session.as_str()))
+}
+
+/// Every chat that `of` asks for, the one that changed last first.
+fn read_chats(
+    connection: &EngineConnectionHandle,
+    of: &dyn Fn(EngineRequest) -> EngineRequest,
+) -> Result<Vec<Value>, EngineReadError> {
+    let (mut chats, mut cursor) = (Vec::new(), None::<String>);
+    for _ in 0..MAX_PAGES {
+        let request = of(EngineRequest::get(&["api", "session"])).query("order", "desc").query("limit", PAGE);
+        let request = match &cursor {
+            Some(cursor) => request.query("cursor", cursor),
+            None => request,
+        };
+        let mut page = read(connection, &request)?;
+        cursor = page.get("cursor").and_then(|cursor| text(cursor, "next")).map(str::to_owned);
+        let Some(Value::Array(read)) = page.get_mut("data").map(Value::take) else {
+            return Err(EngineReadError::Malformed);
+        };
+        let is_last = cursor.is_none() || read.is_empty();
+        chats.extend(read);
+        if is_last {
+            return Ok(chats);
+        }
+    }
+    Err(EngineReadError::Malformed)
 }
 
 /// A subagent at work for a session.
@@ -360,27 +406,9 @@ pub(super) fn list(connection: &EngineConnectionHandle) -> Result<ChatListing, E
     let projects = projects.as_array().ok_or(EngineReadError::Malformed)?;
     let projects = projects.iter().filter_map(|project| listed_project(connection, project)).collect();
     let default_folder = connection.default_directory().cloned();
-    let mut chats = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES {
-        let request = EngineRequest::get(&["api", "session"])
-            .query("parentID", "null")
-            .query("archived", "false")
-            .query("order", "desc")
-            .query("limit", PAGE);
-        let request = match &cursor {
-            Some(cursor) => request.query("cursor", cursor),
-            None => request,
-        };
-        let page = read(connection, &request)?;
-        let sessions = page.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
-        chats.extend(sessions.iter().filter_map(|info| listed_chat(connection, info)));
-        cursor = page.get("cursor").and_then(|cursor| text(cursor, "next")).map(str::to_owned);
-        if cursor.is_none() || sessions.is_empty() {
-            return Ok(ChatListing { projects, chats, default_folder });
-        }
-    }
-    Err(EngineReadError::Malformed)
+    let chats = read_chats(connection, &|chats| chats.query("parentID", "null").query("archived", "false"))?;
+    let chats = chats.iter().filter_map(|info| listed_chat(connection, info)).collect();
+    Ok(ChatListing { projects, chats, default_folder })
 }
 
 /// The folder the engine calls the project of everything that is in no repository.

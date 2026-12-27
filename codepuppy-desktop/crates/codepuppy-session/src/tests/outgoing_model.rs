@@ -32,8 +32,8 @@ use super::{ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
 use crate::on_its_way::{Repeated, Unclear};
 use crate::outgoing::{
-    ActiveStep, EnginePresence, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
-    QueuedProbe, plan_outgoing_steps,
+    ActiveStep, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe,
+    plan_outgoing_steps,
 };
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PromptReceipt, SessionService};
@@ -126,7 +126,7 @@ impl Fixture {
         draft.text == MSG_TEXT
             && draft.attachments.len() == 1
             && draft.attachments[0] == self.pdf
-            && draft.revisions.get(PDF_URL) == Some(&self.pdf_digest)
+            && draft.revisions.get(PDF_URL) == Some(&self.pdf_digest.into())
             && draft.model.as_ref() == Some(&self.model)
             && draft.variant.as_ref() == Some(&self.variant)
             && svc.snapshot().comments_of(key).len() == 1
@@ -301,7 +301,7 @@ struct StateKey {
     drafts: DraftFlags,
     queued: u8,
     fences: u8,
-    lost: u8,
+    gone: u8,
     disk: DiskDigest,
 }
 
@@ -543,11 +543,8 @@ impl World {
         self.engine_runs.then_some(live)
     }
 
-    fn presence(&self, generation: EngineGeneration) -> EnginePresence {
-        match self.live().filter(|live| live.generation == generation) {
-            Some(live) => EnginePresence::Running { fence_taken_back: live.fence_taken_back },
-            None => EnginePresence::Gone,
-        }
+    fn runs(&self, generation: EngineGeneration) -> bool {
+        self.live().is_some_and(|live| live.generation == generation)
     }
 
     fn hears(&mut self, event: TimelineEvent, fx: &Fixture) {
@@ -584,7 +581,7 @@ impl World {
         let unclear = was.iter().flat_map(|rec| &rec.unclear);
         let unclear = unclear.map(|sent| fx.number(sent.submission.message_id.as_str())).collect();
         if let OutgoingStep::Send { engine, .. } = step {
-            let is_revoked = self.fence_taken_back || self.sessions.snapshot().retiring_fences.contains(engine);
+            let is_revoked = self.fence_taken_back || self.sessions.snapshot().engines.is_revoked(*engine);
             let written = self.disk_digest.outgoing[usize::from(message) - 1];
             let is_written = matches!(written, Some((place, _, true)) if place.engine() == Some(*engine));
             for (is_wrong, what) in [
@@ -698,7 +695,7 @@ impl World {
                 continue;
             }
             let mut next = self.clone();
-            if self.presence(engine) != EnginePresence::Gone && self.has(fx.number(id.as_str())) {
+            if self.runs(engine) && self.has(fx.number(id.as_str())) {
                 next.sessions.settle_reconcile_probe(id, ReconcileOutcome::Accepted).unwrap();
             } else {
                 next.sessions.finish_outgoing_return_to_draft(id);
@@ -748,14 +745,20 @@ impl World {
 
     fn the_step(&self, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) -> Result<(), String> {
         let snapshot = self.sessions.snapshot();
-        let world = OutgoingWorld {
-            now_ms: self.now_ms,
-            current_engine: self.live(),
-            retiring_fences: &snapshot.retiring_fences,
-            engine_of: &|generation| self.presence(generation),
-            blocked_by_call: &|_, _| false,
+        let planned = |may_start| {
+            let world = OutgoingWorld {
+                now_ms: self.now_ms,
+                current_engine: self.live(),
+                engines: &snapshot.engines,
+                may_start: Some(may_start),
+                blocked_by_call: &|_, _| false,
+            };
+            plan_outgoing_steps(&snapshot.outgoing, &world)
         };
-        let steps = plan_outgoing_steps(&snapshot.outgoing, &world);
+        let mut steps = planned(true);
+        // After several losses none starts until the user presses for one.
+        let without = if self.engine_runs { Vec::new() } else { planned(false) };
+        steps.extend(without.into_iter().filter(|step| !steps.contains(step)).collect::<Vec<_>>());
         for step in steps.iter().filter(|step| !matches!(step, OutgoingStep::PrepareEngine { .. })) {
             let mut next = self.clone();
             next.begins(step, fx, cache)?;
@@ -786,7 +789,6 @@ impl World {
             next.flush(fx, cache);
             out.push((event, is_free, next));
         };
-        let runs = |engine: EngineGeneration| self.presence(engine) != EnginePresence::Gone;
         match job.step {
             // One is written after the other.
             ActiveStep::Save { .. } if self.jobs[..index].iter().any(|before| before.writes.is_some()) => {}
@@ -804,13 +806,13 @@ impl World {
                 let sent = |next: &mut Self, receipt: PromptReceipt| {
                     next.sessions.end_outgoing_send(id, Some(engine), receipt, !job.is_stale);
                 };
-                ends(Event::SendLost, !runs(engine), &mut |next| {
-                    if self.can_be_unheard && runs(engine) && !job.arrived {
+                ends(Event::SendLost, !self.runs(engine), &mut |next| {
+                    if self.can_be_unheard && self.runs(engine) && !job.arrived {
                         next.late = job.message;
                     }
                     sent(next, unknown());
                 });
-                if !runs(engine) {
+                if !self.runs(engine) {
                     return Ok(());
                 }
                 if self.fence_taken_back && !job.arrived {
@@ -856,12 +858,12 @@ impl World {
                 out.push((Event::TakenIn, true, next));
             }
             ActiveStep::Withdraw { engine } => {
-                let is_there = runs(engine) && self.queue == job.message;
+                let is_there = self.runs(engine) && self.queue == job.message;
                 for (worked, ok) in [(true, true), (true, false), (false, false)] {
-                    if worked && !runs(engine) || !worked && !is_there && runs(engine) {
+                    if worked && !self.runs(engine) || !worked && !is_there && self.runs(engine) {
                         continue;
                     }
-                    let is_free = !runs(engine) || worked && ok;
+                    let is_free = !self.runs(engine) || worked && ok;
                     ends(Event::Withdrawn { worked, ok }, is_free, &mut |next| {
                         if worked && is_there {
                             next.queue = 0;
@@ -875,7 +877,7 @@ impl World {
                 }
             }
             ActiveStep::Ask { engine } => {
-                let can_say = runs(engine) && !job.is_stale;
+                let can_say = self.runs(engine) && !job.is_stale;
                 for known in [true, false].into_iter().filter(|known| can_say || !*known) {
                     let probe = match (known, self.delivered == job.message, self.queue == job.message) {
                         (false, ..) => QueuedProbe::StillUnknown,
@@ -887,8 +889,7 @@ impl World {
                         if probe == QueuedProbe::Absent && next.late == job.message {
                             next.late = 0;
                         }
-                        let is_revoked =
-                            self.fence_taken_back || next.sessions.snapshot().retiring_fences.contains(&engine);
+                        let is_revoked = self.fence_taken_back || next.sessions.snapshot().engines.is_revoked(engine);
                         next.sessions.settle_outgoing_ask(id, engine, probe, is_revoked, next.now_ms);
                     });
                 }
@@ -913,6 +914,7 @@ impl World {
             (next.engine, next.engine_runs) = (self.engine + 1, true);
             next.seq += 1;
             let snapshot = nothing_said(next.generation(), EventSeq::new(next.seq));
+            next.sessions.note_engines(next.generation(), next.live());
             next.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
             next.refresh_drafts(fx);
             out.push((Event::EngineStarts, true, next));
@@ -951,7 +953,7 @@ impl World {
             out.push((Event::EngineRetired, true, next));
         } else if let Some(mut next) = self.troubled() {
             next.fence_taken_back = true;
-            next.sessions.note_retiring_fence(self.generation(), true);
+            next.sessions.note_engines(next.generation(), next.live());
             out.push((Event::FenceTakenBack, false, next));
         }
         for keeps_queue in [false, true] {
@@ -1055,8 +1057,9 @@ impl Walked for World {
         let record = self.record();
         let number = |id: &MessageId| self.seen(fx.number(id.as_str()));
         let back = self.sessions.back_in(&fx.key_for(self.open_window));
-        let mask = |generations: &BTreeSet<EngineGeneration>| {
-            generations.iter().fold(0, |mask, generation| mask | (1u8 << generation.get()))
+        let engines = (1..=self.engine).map(|number| (number, EngineGeneration::new(u64::from(number))));
+        let mask = |is: &dyn Fn(EngineGeneration) -> bool| {
+            engines.clone().filter(|(_, engine)| is(*engine)).fold(0, |mask, (number, _)| mask | (1u8 << number))
         };
         let key = fx.key_for(self.open_window);
         // Which number the last one has says nothing of what comes next.
@@ -1105,8 +1108,8 @@ impl Walked for World {
             back: back.iter().map(|repeated| number(&repeated.message)).collect(),
             drafts: self.drafts,
             queued: self.seen(self.queued(fx)),
-            fences: mask(&snapshot.retiring_fences),
-            lost: mask(&self.sessions.snapshot().lost_engines),
+            fences: mask(&|engine| snapshot.engines.is_revoked(engine)),
+            gone: mask(&|engine| snapshot.engines.is_gone(engine)),
             disk: seen_on_disk(self.disk_digest),
         }
     }
@@ -1195,16 +1198,18 @@ impl Walked for World {
 
 /// The next steps of `sessions` while `engine` runs. What is sent behind a command waits for it, as the application has
 /// it (`record_has_to_follow`).
-fn planned(sessions: &SessionService, now_ms: u64, engine: Option<EngineGeneration>) -> Vec<OutgoingStep> {
+fn planned(
+    sessions: &SessionService,
+    now_ms: u64,
+    engine: Option<EngineGeneration>,
+    may_start: bool,
+) -> Vec<OutgoingStep> {
     let snapshot = sessions.snapshot();
     let world = OutgoingWorld {
         now_ms,
         current_engine: engine.map(|generation| LiveEngine { generation, fence_taken_back: false }),
-        retiring_fences: &snapshot.retiring_fences,
-        engine_of: &|generation| match engine == Some(generation) {
-            true => EnginePresence::Running { fence_taken_back: false },
-            false => EnginePresence::Gone,
-        },
+        engines: &snapshot.engines,
+        may_start: Some(may_start),
         blocked_by_call: &|_, rec| {
             rec.submission.session_id.as_ref().is_some_and(|chat| snapshot.call_in(chat).is_some())
         },
@@ -1233,6 +1238,8 @@ struct Pair {
     delivered: BTreeSet<u8>,
     /// The first one was refused, and the user sent it once more, after the second one.
     is_again: bool,
+    /// Whether an engine starts when one is needed.
+    may_start: bool,
     /// The number of the message each of them is: the first one is another one then where nobody has it.
     numbers: [u8; 2],
     /// The later one went out before the earlier one, which was still going to.
@@ -1279,7 +1286,7 @@ struct PairKey {
     sent: [Option<SentDigest>; 2],
     outlived: [bool; 2],
     is_in_draft: [bool; 2],
-    lost: usize,
+    is_lost: bool,
 }
 
 impl Pair {
@@ -1288,7 +1295,7 @@ impl Pair {
         self.delivered.contains(&number) || number == 3 && self.delivered.contains(&1)
     }
 
-    fn initial(fx: &Fixture) -> Self {
+    fn initial(may_start: bool, fx: &Fixture) -> Self {
         let mut sessions = SessionService::new();
         let key = fx.key_for(1);
         let (model, variant) = (Some(fx.model.clone()), Some(fx.variant.clone()));
@@ -1317,6 +1324,7 @@ impl Pair {
             queue,
             delivered,
             is_again,
+            may_start,
             numbers: [1, 2],
             overtook,
         }
@@ -1356,7 +1364,7 @@ impl Pair {
     }
 
     fn plan(&self) -> Vec<OutgoingStep> {
-        planned(&self.sessions, self.now_ms, self.engine_runs.then(|| self.generation()))
+        planned(&self.sessions, self.now_ms, self.engine_runs.then(|| self.generation()), self.may_start)
     }
 
     /// All of `steps` in their order, as the application begins them.
@@ -1489,7 +1497,7 @@ impl Walked for Pair {
             sent: each.map(|id| snapshot.submissions.get(id).map(SentDigest::of)),
             outlived: each.map(|id| self.sessions.outlived.contains(id)),
             is_in_draft: SAID.map(|said| self.is_to_be_sent(said)),
-            lost: self.sessions.snapshot().lost_engines.len(),
+            is_lost: self.sessions.snapshot().engines.is_gone(self.generation()),
         }
     }
 
@@ -1568,6 +1576,7 @@ impl Walked for Pair {
         if !self.engine_runs {
             (next.engine, next.engine_runs) = (self.engine + 1, true);
             let snapshot = nothing_said(next.generation(), EventSeq::new(next.seq));
+            next.sessions.note_engines(next.generation(), None);
             next.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
             out.push((PairEvent::EngineStarts, true, next));
             return Ok(out);
@@ -1836,9 +1845,50 @@ fn a_message_that_was_changed_is_carried_out_once_where_the_first_outlived_its_e
 #[test]
 fn two_messages_of_one_chat_go_in_their_order_and_none_waits_for_one_that_stays() {
     let fx = Fixture::new();
-    let seen = walk(&fx, |_| Pair::initial(&fx));
-    eprintln!("[outgoing_model] states and depth of two: {seen:?}");
-    assert!(seen.is_ok(), "{seen:?}");
+    for may_start in [true, false] {
+        let seen = walk(&fx, |_| Pair::initial(may_start, &fx));
+        eprintln!("[outgoing_model] states and depth of two: {may_start}: {seen:?}");
+        assert!(seen.is_ok(), "{seen:?}");
+    }
+}
+
+/// What is wrong with any world on this `way` from `world`, by its first words, or how much of the way is left where
+/// nothing of the kind can happen any more.
+fn goes_wrong(world: World, way: &[Event], fx: &Fixture, cache: &mut DiskCache) -> Result<usize, String> {
+    let (mut open, mut left) = (vec![(way, world)], way.len());
+    while let Some((way, world)) = open.pop() {
+        left = left.min(way.len());
+        let next = world.check(fx).and_then(|()| world.follows(fx, cache));
+        let next = next.map_err(|wrong| wrong.chars().take(60).collect::<String>())?;
+        let Some((event, rest)) = way.split_first() else { continue };
+        open.extend(next.into_iter().filter(|(of, ..)| of == event).map(|(_, _, next)| (rest, next)));
+    }
+    Ok(left)
+}
+
+/// The first message is with an engine the host replaced, and nobody heard yet what became of the later one, which says
+/// it again. An engine that was replaced is gone as one that was lost is, also after the later one is a draft again: the
+/// first is no more said to be there than the later one, and is asked for before that goes out.
+#[test]
+fn an_engine_that_was_replaced_is_gone_as_one_that_was_lost_is() {
+    use Event::*;
+
+    let (fx, mut cache) = (Fixture::new(), DiskCache::default());
+    let mut unheard = arrived_unheard(&fx, &mut cache, &[TakenIn]);
+    unheard.troubles = 4;
+    let is_replaced = [PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack, EngineRetired, EngineStarts];
+    let later_is_there = [EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump, TakenIn];
+    let mut first_is_removed = vec![Pump, Pump, SendLost, LookedUp, Wish(OutgoingWish::Drop), Pump];
+    first_is_removed.extend([Asked { known: true }, BackoffOver, Pump, Withdrawn { worked: true, ok: true }, Pump]);
+    first_is_removed.extend([Asked { known: true }, Press, Pump, Pump]);
+    let first_is_back = [Pump, Pump, SendLost, LookedUp, Pump, Press, Pump, Pump];
+    let ways = [
+        [&is_replaced[..], &later_is_there, &[SendLost, Enqueued]].concat(),
+        [&is_replaced[..], &first_is_removed].concat(),
+        [&is_replaced[..], &first_is_back].concat(),
+    ];
+    let wrong = ways.map(|way| goes_wrong(unheard.clone(), &way, &fx, &mut cache));
+    assert_eq!(wrong, [const { Ok(0) }; 3]);
 }
 
 /// Orders that only a walk with a fourth trouble comes upon, each followed through everything its events can lead to.
@@ -1899,18 +1949,7 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         (unheard, first_is_removed),
         (World::initial(1, 3, &fx, &mut cache), writes_late),
     ];
-    let wrong = ways.map(|(world, way)| {
-        let mut open = vec![(way.as_slice(), world)];
-        while let Some((way, world)) = open.pop() {
-            let next = world.check(&fx).and_then(|()| world.follows(&fx, &mut cache));
-            let (next, Some((event, rest))) =
-                (next.map_err(|wrong| wrong.chars().take(60).collect::<String>())?, way.split_first())
-            else {
-                continue;
-            };
-            open.extend(next.into_iter().filter(|(of, ..)| of == event).map(|(_, _, next)| (rest, next)));
-        }
-        Ok::<_, String>(())
-    });
-    assert_eq!(wrong, [const { Ok(()) }; 7]);
+    let wrong = ways.map(|(world, way)| goes_wrong(world, &way, &fx, &mut cache));
+    // On the last way the write for the engine before ends nothing: that goes on only where it does.
+    assert_eq!(wrong, [Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(3)]);
 }

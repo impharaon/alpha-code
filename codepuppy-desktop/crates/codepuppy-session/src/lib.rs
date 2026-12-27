@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::{ReviewComment, said};
-pub use composer::{CallKind, Looked, SentCommand, SlashCall, slash_call};
+pub use composer::{CallKind, CameSince, Looked, MadeKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -53,11 +53,11 @@ pub use media_prefetch::{
 };
 pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
 pub use outgoing::{
-    ActiveStep, EnginePresence, LeavingStep, LiveEngine, MAX_BACKOFF_MS, OutgoingPlace, OutgoingRecord, OutgoingStep,
-    OutgoingWish, OutgoingWorld, QueuedProbe, UnknownFence, backoff_ms, plan_outgoing_steps,
+    ActiveStep, EnginePresence, Engines, LeavingStep, LiveEngine, MAX_BACKOFF_MS, OutgoingPlace, OutgoingRecord,
+    OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, UnknownFence, backoff_ms, plan_outgoing_steps,
 };
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
-pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
+pub use prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
     FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_outgoing,
@@ -109,9 +109,10 @@ pub struct Draft {
     /// so what the user takes out and brings back goes along again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<composer::Mention>,
-    /// Content revisions of attachments in this draft, by attachment URL.
+    /// What its files are, by their addresses: of a draft as they were attached or as it was sent last, of a message as
+    /// they were at the press. One of which nothing is known goes out as it is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) revisions: BTreeMap<String, Sha256Digest>,
+    pub revisions: BTreeMap<String, FileVersion>,
     /// The message it is, which came back and which the user changed nothing of since: pressed again it is that one and
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,17 +138,30 @@ impl Draft {
         text: &str,
         mut attachments: Vec<AttachmentRef>,
         mentions: Vec<composer::Mention>,
-        revisions: BTreeMap<String, Sha256Digest>,
+        revisions: BTreeMap<String, FileVersion>,
     ) {
         (self.text, self.made_of) = (on_its_way::joined(text, &self.text), None);
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
         mentions.into_iter().for_each(|mention| self.mention(mention));
-        for (url, digest) in revisions {
-            self.revisions.entry(url).or_insert(digest);
+        for (url, version) in revisions {
+            self.revisions.entry(url).or_insert(version);
         }
         self.prune_revisions();
+    }
+
+    /// What was in its files is known now, as far as those are the ones it has. `parts` are what goes out of it: what was
+    /// said in a clip before does not go along with one that is another by now.
+    fn files_read(&mut self, parts: &mut Vec<PromptPartSnapshotV1>, files: &BTreeMap<String, FileVersion>) {
+        for (url, known) in &mut self.revisions {
+            if let Some(read) = files.get(url).filter(|read| read.told == known.told) {
+                if !known.may_be_still(*read) {
+                    service::transcript_of(parts, url).map(|at| parts.remove(at));
+                }
+                *known = *read;
+            }
+        }
     }
 
     /// Drops content revisions of attachments no longer in the draft.
@@ -449,8 +463,8 @@ pub struct Snapshot {
     aside: BTreeMap<DraftKey, unsent::Aside>,
     /// One record per outgoing message from press until it ends (`Delivered`, back in draft, or dropped).
     pub outgoing: BTreeMap<MessageId, OutgoingRecord>,
-    /// Engine generations whose directory fence had a folder taken back.
-    pub(crate) retiring_fences: BTreeSet<EngineGeneration>,
+    /// What is known of the engines the messages went to.
+    pub engines: Engines,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; a message that came back is sent again under its own id.
@@ -467,8 +481,6 @@ pub struct Snapshot {
     tier_seq: u64,
     /// The last press whose tier each chat got, in whatever tier the engine is since.
     last_press: BTreeMap<SessionId, LastPress>,
-    /// The engines that ended by themselves.
-    pub(crate) lost_engines: BTreeSet<EngineGeneration>,
     /// When the latest confirmed tier of each session went there (admitted tier-naming prompt, confirmed `SendNow`, or
     /// confirmed `Compact`). Unanswered sends at or before that are superseded.
     confirmed_tier_seq: BTreeMap<SessionId, HandOver>,
@@ -533,21 +545,11 @@ impl Snapshot {
         self.admitted_in(message_id).is_some()
     }
 
-    /// Engine generations whose directory fence had a folder taken back.
-    pub fn retiring_fences_set(&self) -> &BTreeSet<EngineGeneration> {
-        &self.retiring_fences
-    }
-
-    /// Whether `generation`'s directory fence had a folder taken back.
-    pub fn is_fence_retiring(&self, generation: EngineGeneration) -> bool {
-        self.retiring_fences.contains(&generation)
-    }
-
     /// Whether `item` in `session` remains in a retiring engine fence (either because it entered without a
     /// local submission record, or because a withdrawal attempt failed and is still being retried).
     pub fn stays_in_old_fence(&self, session: &SessionId, item: &InboxItemId) -> bool {
         let Some(timeline) = self.timelines.get(session) else { return false };
-        let Some(generation) = timeline.generation().filter(|g| self.retiring_fences.contains(g)) else {
+        let Some(generation) = timeline.generation().filter(|g| self.engines.is_revoked(*g)) else {
             return false;
         };
         if !timeline.dock().queue().iter().any(|q| &q.id == item) {
@@ -584,7 +586,14 @@ impl Snapshot {
         }
         let is_on_its_way = |id: &MessageId| self.outgoing.get(id).is_some_and(|rec| !rec.is_in_draft());
         let went_out = self.commands.iter().filter(|(id, of)| &of.chat == session && !is_on_its_way(id));
-        let made_it = went_out.filter(|(_, of)| !of.sent.had(message.as_str())).max_by_key(|(_, of)| of.pressed);
+        let has_come_since = |sent: &SentCommand| match self.timeline(session) {
+            Some(chat) => {
+                let came = sent.came_since(MadeKind::Said, chat.said_from_the_last());
+                came.ids.iter().any(|(id, _)| *id == message.as_str())
+            }
+            None => !sent.had(message.as_str()),
+        };
+        let made_it = went_out.filter(|(_, of)| has_come_since(&of.sent)).max_by_key(|(_, of)| of.pressed);
         made_it.map(|(command, _)| command).filter(|command| self.is_admitted(command))
     }
 
@@ -887,7 +896,7 @@ pub enum Command {
     AttachmentRead {
         key: DraftKey,
         url: String,
-        content: Option<Sha256Digest>,
+        content: Option<FileVersion>,
     },
     /// Removes a file from a draft; a prefetch nothing holds any more is cancelled.
     RemoveDraftAttachment {

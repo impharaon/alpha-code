@@ -6,6 +6,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
+use serde::{Deserialize, Serialize};
 
 use crate::composer::ENGINE_AGENT;
 
@@ -55,12 +56,54 @@ pub struct PromptInput {
     pub variant: Option<ReasoningVariantId>,
 }
 
+/// What is known of a file as it was at one time: what the system said of it, and what was in it where that was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<Sha256Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<Sha256Digest>,
+    /// What was in it before, where nobody read it since the system says something else of it: that may be nothing new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Sha256Digest>,
+}
+
+impl From<Sha256Digest> for FileVersion {
+    fn from(read: Sha256Digest) -> Self {
+        Self { read: Some(read), ..Self::default() }
+    }
+}
+
+fn is_one(was: Option<Sha256Digest>, now: Option<Sha256Digest>) -> bool {
+    was.is_some() && was == now
+}
+
+impl FileVersion {
+    /// Whether the file is known to be the same as it is `now`.
+    pub fn is_still(self, now: Self) -> bool {
+        is_one(self.told, now.told) || is_one(self.read, now.read)
+    }
+
+    /// What was in it as somebody read it last. A transcript that goes along with it is of that.
+    pub(crate) fn last_read(self) -> Option<Sha256Digest> {
+        self.read.or(self.before)
+    }
+
+    /// Whether nobody knows it to be another one `now`.
+    pub(crate) fn may_be_still(self, now: Self) -> bool {
+        match (self.last_read(), now.last_read()) {
+            (Some(was), Some(now)) => was == now,
+            _ => self.is_still(now),
+        }
+    }
+}
+
 /// Whether `after` agrees with `before` on a file's revision. `before == None` means the revision
 /// was not known when the earlier attempt was sent, so a digest arriving later is "not known then",
 /// not "changed".
-pub(crate) fn same_revision(before: Option<&Sha256Digest>, after: Option<&Sha256Digest>) -> bool {
+pub(crate) fn same_revision(before: Option<&FileVersion>, after: Option<&FileVersion>) -> bool {
     match (before, after) {
-        (Some(a), Some(b)) => a == b,
+        (Some(before), Some(after)) => before.is_still(*after),
         (None, _) => true,
         (Some(_), None) => false,
     }

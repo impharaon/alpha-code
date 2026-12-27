@@ -185,6 +185,12 @@ impl SessionTimeline {
         self.messages.list.iter().inspect(|_| self.messages.visits.count(1))
     }
 
+    /// The ids of what the user said there, the last one first. Only those that are taken are looked at.
+    pub(crate) fn said_from_the_last(&self) -> impl Iterator<Item = &str> + Clone {
+        let messages = self.messages.list.iter().rev().inspect(|_| self.messages.visits.count(1));
+        messages.filter(|message| message.role == MessageRole::User).map(|message| message.id.as_str())
+    }
+
     /// The messages of the turn from `id` on. Only those that are taken are looked at.
     pub fn turn_from(&self, id: &MessageId) -> impl Iterator<Item = &TimelineMessage> {
         let place = self.messages.place(id).unwrap_or(self.messages.list.len());

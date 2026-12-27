@@ -1,6 +1,5 @@
 //! What the composer offers for a `/` or an `@`, and what a pick puts into the message that is sent.
 
-use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, MessageId, SessionId};
@@ -14,7 +13,7 @@ use codepuppy_contracts::session::{
 use super::timeline::{history, live, message, mid};
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::*;
-use crate::outgoing::{EnginePresence, LiveEngine, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+use crate::outgoing::{LiveEngine, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PromptReceipt, SessionService, SubmitOutcome, probe_outgoing, send_prepared};
 use crate::timeline::{HistoryExecution, MessageRole, TimelineEvent};
@@ -380,8 +379,8 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
         let world = OutgoingWorld {
             now_ms: 0,
             current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
-            retiring_fences: &BTreeSet::new(),
-            engine_of: &|_| EnginePresence::Running { fence_taken_back: false },
+            engines: &sessions.snapshot().engines,
+            may_start: Some(true),
             blocked_by_call: &|_, _| false,
         };
         let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);

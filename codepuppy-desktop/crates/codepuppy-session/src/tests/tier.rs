@@ -399,7 +399,7 @@ fn after_a_restart_a_chat_goes_on_in_the_tier_of_the_last_press() {
         if is_sent_again {
             let silent = timed_out();
             send(&mut earlier, &chat, "tidy up", &silent, &ids);
-            assert_eq!(silent.sent_ids(), [old.clone()], "it is the same message");
+            assert_eq!(silent.sent_ids(), std::slice::from_ref(&old), "it is the same message");
         }
         earlier.keep_drafts();
         let kept = earlier.snapshot().unsent.encode();

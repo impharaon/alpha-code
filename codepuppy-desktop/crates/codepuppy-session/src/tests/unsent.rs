@@ -78,7 +78,7 @@ fn what_is_only_chosen_in_a_new_chat_ends_with_its_window() {
     };
     let chosen = |sessions: &SessionService, key: &DraftKey| {
         let snapshot = sessions.snapshot();
-        (snapshot.chosen_tiers.get(key).copied(), snapshot.picked_models.get(key).is_some())
+        (snapshot.chosen_tiers.get(key).copied(), snapshot.picked_models.contains_key(key))
     };
     let (all, nothing) = ((Some(PermissionTier::ReadOnly), true), (None, false));
     for (chat, text, stays) in [
@@ -283,7 +283,8 @@ fn a_draft_of_two_windows_that_is_changed_in_one_of_them_is_two_drafts() {
         let draft = snapshot.drafts.get(key).cloned().unwrap_or_default();
         (draft.text, draft.attachments.len(), format!("{:?}", snapshot.chosen_tiers.get(key)))
     };
-    let changes: [(&str, fn(&mut SessionService, &DraftKey)); 4] = [
+    type Change = fn(&mut SessionService, &DraftKey);
+    let changes: [(&str, Change); 4] = [
         ("its words", |sessions, key| write(sessions, key, "B")),
         ("its picture", |sessions, key| {
             let url = String::from("file:///a.png");
@@ -313,7 +314,8 @@ fn a_draft_of_two_windows_that_is_changed_in_one_of_them_is_two_drafts() {
                 next.apply(Command::ChatShown { key: window.clone() }).unwrap();
             }
             let mut has = [of(&next, &first), of(&next, &second)];
-            (had.sort(), has.sort());
+            had.sort();
+            has.sort();
             if what == "all of it" {
                 // One draft is left, which both windows are given.
                 had[0] = had[1].clone();

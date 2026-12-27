@@ -380,7 +380,7 @@ impl Written {
         let repeated: BTreeSet<MessageId> = gone.flat_map(|sent| sent.repeats.iter().cloned()).collect();
         let is_gone = |id: &MessageId| is_gone(id) || repeated.contains(id);
         let back: Vec<Repeated> = self.back.iter().cloned().map(Repeated::from).collect();
-        self.draft.text = without(&self.draft.text, &back, &is_gone);
+        self.draft.text = without(&self.draft.text, &back, is_gone);
         for sent in self.unclear.iter().filter(|sent| is_gone(&sent.submission.message_id)) {
             let (had, revisions) = (&sent.draft, &self.draft.revisions);
             self.draft.attachments.retain(|file| {

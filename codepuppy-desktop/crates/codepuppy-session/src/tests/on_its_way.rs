@@ -653,7 +653,7 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
             let snapshot = sessions.snapshot();
             // The chat it began in the first one, with an engine that has it.
             let begun = chat_of(&windows[0], &sent);
-            let begun = Some(&begun).filter(|_| snapshot.is_admitted(&id));
+            let begun = snapshot.is_admitted(&id).then_some(&begun);
             let seen = windows.iter().chain(begun).flat_map(|key| {
                 let on_its_way = snapshot.on_its_way(key).into_iter().map(|sent| sent.said.text.clone());
                 let beside = snapshot.unsent.waiting_for(key).map(|said| said.text.clone());

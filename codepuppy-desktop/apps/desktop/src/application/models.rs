@@ -12,9 +12,9 @@ use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_models::custom_providers::{CustomProviderEntryV1, CustomProviderError};
 use codepuppy_models::{
-    ChatChoice, CustomSaveOutcome, EndpointField, EndpointPart, EndpointRevisions, EndpointsReadTicket,
+    ChatChoice, CustomSaveOutcome, EndpointDraft, EndpointField, EndpointPart, EndpointsReadTicket,
     Event as ModelsEvent, Outcome as ModelsOutcome, PlatformFetchTicket, ProviderFetchTicket, RegistrationTicket,
-    SavedDefault, ServiceKeySettlement, SessionBinding, StoredCatalogTicket, StoredModels, StoredModelsTicket,
+    SavedDefault, ServiceKeySettlement, StoredCatalogTicket, StoredModels, StoredModelsTicket,
 };
 use codepuppy_platform::CatalogFetchError;
 use codepuppy_session::ModelPick;
@@ -86,10 +86,7 @@ pub(crate) struct ModelsWindow {
     early_pick: Option<ModelPick>,
     picker_query: String,
     form: Option<CustomProviderForm>,
-    read: Option<CustomProviderEntryV1>,
-    revisions: EndpointRevisions,
-    saving_at: Option<(u64, u64)>,
-    key_changed_at: Option<u64>,
+    draft: EndpointDraft,
     providers: ProvidersWindow,
 }
 
@@ -101,8 +98,7 @@ impl WindowPart for ModelsWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         self.early_pick = self.early_pick.take().or(left.early_pick);
         if self.form.is_none() {
-            (self.form, self.read, self.revisions, self.saving_at, self.key_changed_at) =
-                (left.form, left.read, left.revisions, left.saving_at, left.key_changed_at);
+            (self.form, self.draft) = (left.form, left.draft);
         }
         put_back(&mut self.picker_query, left.picker_query);
     }
@@ -122,59 +118,29 @@ impl ModelsWindow {
     }
 
     fn open_form_over(&mut self, read: Option<CustomProviderEntryV1>, form: Option<CustomProviderForm>) {
-        (self.form, self.read, self.revisions, self.saving_at, self.key_changed_at) =
-            (form, read, EndpointRevisions::default(), None, None);
+        (self.form, self.draft) = (form, EndpointDraft::over(read));
         self.providers.dialog_changed();
-    }
-
-    fn typed_address_before_key_change(&self, stored_address: &str, typed_address: &str) -> bool {
-        stored_address != typed_address
-            && self.key_changed_at.is_some_and(|at| {
-                let rev = self.revisions.revision(EndpointField::Part(EndpointPart::BaseUrl));
-                rev > 0 && rev <= at
-            })
     }
 
     fn sync_dirty(&mut self) {
-        let Some(form) = self.form.as_ref() else { return };
-        let baseline = self.read.as_ref().map(models_binding::form_of);
-        for field in CustomProviderField::ALL {
-            let differs = match (&baseline, field) {
-                (_, CustomProviderField::ApiKey) => !form.api_key.expose_secret().is_empty(),
-                (Some(was), _) => form.text(field) != was.text(field),
-                (None, _) => !form.text(field).is_empty(),
-            };
-            self.revisions.set_dirty(endpoint_field(field), differs);
+        if let Some(form) = self.form.as_ref() {
+            self.draft.sync_dirty_flags(form.dirty_flags(self.draft.read().map(models_binding::form_of).as_ref()));
         }
-        let proto_diff = baseline.as_ref().is_none_or(|was| was.protocol != form.protocol);
-        let img_diff = baseline.as_ref().is_none_or(|was| was.images != form.images);
-        self.revisions.set_dirty(EndpointField::Part(EndpointPart::Protocol), proto_diff);
-        self.revisions.set_dirty(EndpointField::Part(EndpointPart::Images), img_diff);
     }
 
     fn type_text(&mut self, field: CustomProviderField, text: String) {
-        let Some(form) = self.form.as_mut() else { return };
-        if (form.built_in.is_some() && field != CustomProviderField::ApiKey)
-            || (field == CustomProviderField::Id && form.editing.is_some())
-        {
-            return;
+        let base = self.draft.read().map(models_binding::form_of);
+        if let Some(differs) = self.form.as_mut().and_then(|f| f.accept_text_edit(field, text, base.as_ref())) {
+            self.draft.record(endpoint_field(field), differs);
+            self.providers.dialog_changed();
         }
-        form.set_text(field, text);
-        let baseline = self.read.as_ref().map(models_binding::form_of);
-        let differs = match (&baseline, field) {
-            (_, CustomProviderField::ApiKey) => !form.api_key.expose_secret().is_empty(),
-            (Some(was), _) => form.text(field) != was.text(field),
-            (None, _) => !form.text(field).is_empty(),
-        };
-        self.revisions.record(endpoint_field(field), differs);
-        self.providers.dialog_changed();
     }
 
     pub(super) fn set_protocol(&mut self, protocol: EndpointProtocol) {
         if let Some(form) = self.form.as_mut() {
             form.set_protocol(protocol);
-            let differs = self.read.as_ref().is_none_or(|entry| models_binding::form_of(entry).protocol != protocol);
-            self.revisions.record(EndpointField::Part(EndpointPart::Protocol), differs);
+            let differs = self.draft.read().is_none_or(|e| models_binding::form_of(e).protocol != protocol);
+            self.draft.record(EndpointField::Part(EndpointPart::Protocol), differs);
             self.providers.dialog_changed();
         }
     }
@@ -182,8 +148,8 @@ impl ModelsWindow {
     pub(super) fn set_images(&mut self, on: bool) {
         if let Some(form) = self.form.as_mut() {
             form.set_images(on);
-            let differs = self.read.as_ref().is_none_or(|entry| models_binding::form_of(entry).images != form.images);
-            self.revisions.record(EndpointField::Part(EndpointPart::Images), differs);
+            let differs = self.draft.read().is_none_or(|e| models_binding::form_of(e).images != form.images);
+            self.draft.record(EndpointField::Part(EndpointPart::Images), differs);
             self.providers.dialog_changed();
         }
     }
@@ -191,46 +157,20 @@ impl ModelsWindow {
     pub(super) fn choose_provider(&mut self, provider: Option<ProviderId>) {
         if let Some(form) = self.form.as_mut() {
             form.choose(provider);
-            (self.revisions, self.saving_at, self.key_changed_at) = (EndpointRevisions::default(), None, None);
+            self.draft.reset_edits();
             self.providers.dialog_changed();
         }
     }
 
-    fn apply_parts(&mut self, now: &CustomProviderEntryV1, allow: impl Fn(EndpointPart) -> bool) -> bool {
-        let Some(mut form) = self.form.clone().filter(|f| f.editing.as_ref() == Some(&now.provider_id)) else {
+    fn apply_parts(&mut self, now: &CustomProviderEntryV1, allow: [bool; 5]) -> bool {
+        let Some(form) = self.form.as_mut().filter(|f| f.editing.as_ref() == Some(&now.provider_id)) else {
             return false;
         };
-        let is = models_binding::form_of(now);
-        if allow(EndpointPart::Name) {
-            form.name = is.name;
+        let (changed, probe_stale) = form.apply_parts_from(models_binding::form_of(now), allow);
+        if probe_stale {
+            self.providers.dialog_changed();
         }
-        if allow(EndpointPart::Protocol) {
-            form.protocol = is.protocol;
-        }
-        if allow(EndpointPart::BaseUrl) {
-            form.base_url = is.base_url;
-        }
-        if allow(EndpointPart::Models) {
-            form.model = is.model;
-        }
-        if allow(EndpointPart::Images) {
-            form.images = is.images;
-        }
-        let changed = self.form.as_ref() != Some(&form);
-        if changed {
-            let addr_changed = self.form.as_ref().is_some_and(|b| b.base_url != form.base_url);
-            let probe_stale = self
-                .form
-                .as_ref()
-                .is_some_and(|b| (&b.base_url, b.protocol, &b.model) != (&form.base_url, form.protocol, &form.model));
-            if addr_changed {
-                form.seen.address += 1;
-            }
-            self.form = Some(form);
-            if probe_stale {
-                self.providers.dialog_changed();
-            }
-        }
+        self.sync_dirty();
         changed
     }
 
@@ -238,21 +178,12 @@ impl ModelsWindow {
         if self.form.as_ref().and_then(|f| f.editing.as_ref()) != Some(&now.provider_id) {
             return false;
         }
-        let Some(mut read) = self.read.clone() else { return false };
-        let in_flight = self.saving_at.map(|(_, at)| at);
-        let revs = self.revisions;
-        read.follow_allowed(now, |part| revs.can_follow_external(part, in_flight));
-        self.read = Some(read);
-        let changed = self.apply_parts(now, |part| revs.can_follow_external(part, in_flight));
-        self.sync_dirty();
-        changed
+        self.draft.follow_external(now).is_some_and(|allow| self.apply_parts(now, allow))
     }
 
     fn on_own_save_committed(&mut self, now: &CustomProviderEntryV1, pressed_rev: u64) {
-        self.read = Some(now.clone());
-        let revs = self.revisions;
-        self.apply_parts(now, |part| revs.untouched_since(part, pressed_rev));
-        self.sync_dirty();
+        let allow = self.draft.commit_own_save(now, pressed_rev);
+        self.apply_parts(now, allow);
     }
 }
 
@@ -303,10 +234,10 @@ pub(super) struct KeyEdit {
 }
 
 fn read_stored_catalog(path: &Path) -> (Option<Vec<u8>>, Option<UtcTimestamp>) {
-    let bytes = match codepuppy_storage::read_raw(path) {
-        Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
+    let bytes = codepuppy_storage::read_raw(path).ok().and_then(|r| match r {
+        RawReadOutcome::Bytes(b) => Some(b),
         _ => None,
-    };
+    });
     (bytes, codepuppy_storage::written_at(path))
 }
 
@@ -404,11 +335,8 @@ impl ModelsScope {
         has_catalog_feed: bool,
         is_staged: bool,
     ) -> ModelsService {
-        let mut service = ModelsService::new(Box::new(SharedRegistration(Arc::clone(registration))), epoch);
-        service.configure_start(has_catalog_feed, is_staged, epoch);
-        service.apply(ModelsCommand::AccountFactsArrived(account.clone())).ok();
-        service.apply(ModelsCommand::CatalogChanged(catalog.clone())).ok();
-        service
+        let src = Box::new(SharedRegistration(Arc::clone(registration)));
+        ModelsService::started(src, epoch, account, catalog, has_catalog_feed, is_staged)
     }
 
     pub(super) const fn registration(&self) -> &Arc<dyn RegistrationSource> {
@@ -428,9 +356,11 @@ impl ModelsScope {
     }
 
     fn active_service_keys(&self) -> Option<BTreeMap<ServiceAt, Sha256Digest>> {
-        let active = self.active_service_digests()?;
         Some(
-            active.into_iter().map(|((provider, address), digest)| (ServiceAt { provider, address }, digest)).collect(),
+            self.active_service_digests()?
+                .into_iter()
+                .map(|((provider, address), d)| (ServiceAt { provider, address }, d))
+                .collect(),
         )
     }
 
@@ -440,11 +370,10 @@ impl ModelsScope {
         part: &ModelsWindow,
         form: &CustomProviderForm,
     ) -> Option<(ServiceAt, Option<Redacted<String>>)> {
-        let provider = form.editing.as_ref()?;
-        let (address, _) = self.custom_service_state(provider)?;
-        let service = ServiceAt { provider: provider.clone(), address: address.to_owned() };
-        let unseen = part.typed_address_before_key_change(&service.address, form.base_url.trim());
-        Some((service.clone(), account.and_then(|a| a.service_key(&service)).filter(|_| !unseen)))
+        let (provider, address, allow) =
+            self.readable_service_address(form.editing.as_ref(), &form.base_url, &part.draft)?;
+        let service = ServiceAt { provider, address };
+        Some((service.clone(), account.and_then(|a| a.service_key(&service)).filter(|_| allow)))
     }
 
     fn custom_write<C>(&self, change: C) -> impl FnOnce() -> WrittenCustomList + Send + use<C>
@@ -515,6 +444,12 @@ impl Own<'_, ModelsScope> {
         }
     }
 
+    pub(super) fn redraw_if_models(&mut self, window: WindowId) {
+        if self.shows(window, Surface::Models) {
+            self.redraw(window);
+        }
+    }
+
     pub(super) fn redraw_viewers(&mut self) {
         for window in self.windows() {
             if self.shows(window, Surface::Models)
@@ -533,7 +468,7 @@ impl Own<'_, ModelsScope> {
                 editing.and_then(|id| list.get(&id)).is_some_and(|now| part.follow(now))
             });
             if changed {
-                self.redraw(window);
+                self.redraw_if_models(window);
             }
         }
     }
@@ -544,12 +479,10 @@ impl Own<'_, ModelsScope> {
                 && let Some(part) = self.window(window)
                 && let Some(form) = part.form.as_mut().filter(|form| form.editing.as_ref() == Some(provider))
             {
-                let rev = part.revisions.current();
-                part.key_changed_at = Some(rev);
-                form.is_behind = true;
-                form.seen.key += 1;
+                part.draft.note_key_changed();
+                form.note_key_behind();
                 part.providers.dialog_changed();
-                self.redraw(window);
+                self.redraw_if_models(window);
             }
         }
     }
@@ -782,12 +715,8 @@ impl HostCore {
             effects.raise(ModelsEffect::RegistrationRead { ticket, found: Err(CatalogError::Unavailable) });
         });
         if self.queue(read).is_err() {
-            let current_seen = self.server.registrations();
-            self.apply_models_event(ModelsEvent::RegistrationRead {
-                ticket,
-                current_seen,
-                found: Err(CatalogError::Unavailable),
-            });
+            let (current_seen, found) = (self.server.registrations(), Err(CatalogError::Unavailable));
+            self.apply_models_event(ModelsEvent::RegistrationRead { ticket, current_seen, found });
         }
     }
 
@@ -836,27 +765,15 @@ impl HostCore {
         });
         if self.submit(fetch).is_err() {
             let (now, now_utc) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
-            self.apply_models_event(ModelsEvent::PlatformCatalogFetched {
-                ticket,
-                now,
-                now_utc,
-                result: Err(fetch_failure(CatalogFetchError::Unavailable)),
-            });
+            let result = Err(fetch_failure(CatalogFetchError::Unavailable));
+            self.apply_models_event(ModelsEvent::PlatformCatalogFetched { ticket, now, now_utc, result });
         }
     }
 
     pub(super) fn chat_choice(&self, key: &DraftKey, settings: &SettingsSnapshot) -> ChatChoice {
         let session = self.conversation.snapshot();
-        let (bound, pick) = (session.bound_model(key), session.picked_models.get(key));
-        ChatChoice {
-            explicit: pick.map(|pick| pick.model.clone()),
-            variant: pick.map_or_else(|| bound.and_then(|(_, variant)| variant.cloned()), |pick| pick.variant.clone()),
-            session: match bound {
-                Some((model, _)) => Some(SessionBinding::Model(model.clone())),
-                None => key.session.as_ref().map(|_| SessionBinding::Unknown),
-            },
-            saved: Some(saved_default(settings)),
-        }
+        let pick = session.picked_models.get(key).map(|p| (&p.model, p.variant.as_ref()));
+        ChatChoice::for_chat(pick, session.bound_model(key), key.session.is_some(), saved_default(settings))
     }
 
     pub(super) fn window_models(&self, window: WindowId, settings: &SettingsSnapshot) -> ModelsSnapshot {
@@ -864,13 +781,9 @@ impl HostCore {
             Some(key) => self.chat_choice(&key, settings),
             None => {
                 let early: Option<ModelPick> =
-                    self.windows.get(&window).and_then(|state| state.parts.models().early_pick.clone());
-                ChatChoice {
-                    explicit: early.as_ref().map(|pick| pick.model.clone()),
-                    variant: early.and_then(|pick| pick.variant),
-                    saved: Some(saved_default(settings)),
-                    ..ChatChoice::default()
-                }
+                    self.windows.get(&window).and_then(|s| s.parts.models().early_pick.clone());
+                let pick = early.as_ref().map(|p| (&p.model, p.variant.as_ref()));
+                ChatChoice::for_chat(pick, None, false, saved_default(settings))
             }
         };
         self.models.snapshot_for(&choice)
@@ -1003,17 +916,16 @@ impl HostCore {
         }
         self.sync_keys_to_models(true);
         if let Some(part) = self.own::<ModelsScope>().window(edit.window) {
-            let saved = |f: &CustomProviderForm| edit.save.is_some_and(|seq| f.is_saving(Some(&edit.provider), seq));
-            part.form = match part.form.take() {
-                Some(f) if saved(&f) => ended.as_ref().err().map(|e| CustomProviderForm {
-                    saving: None,
-                    problem: Some(problem_after(e)),
-                    ..f
-                }),
-                open => open,
-            };
+            part.form = CustomProviderForm::finish_key_save(
+                part.form.take(),
+                &edit.provider,
+                edit.save,
+                ended.as_ref().err().map(problem_after),
+            );
         }
-        self.windows.redraw(edit.window);
+        if ended.is_err() || self.windows.get(&edit.window).is_some_and(|s| s.shows(Surface::Models)) {
+            self.windows.redraw(edit.window);
+        }
         if ended.is_ok() && edit.save.is_some() {
             self.register_own_models(edit.window);
         }
@@ -1081,46 +993,38 @@ impl HostCore {
     }
 
     pub(super) fn save_custom_form(&mut self, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
-        let known = self.models.latest_custom_list().unwrap_or_default();
-        let taken = self.models.taken_provider_ids();
+        let (known, taken) = (self.models.latest_custom_list().unwrap_or_default(), self.models.taken_provider_ids());
         let mut own = self.own::<ModelsScope>();
         let Some(part) = own.window(window) else { return Ok(()) };
-        let Some(mut form) = part.form.clone().filter(|form| form.saving.is_none()) else { return Ok(()) };
+        let Some(form) = part.form.clone().filter(|form| form.saving.is_none()) else { return Ok(()) };
         if seen.is_some_and(|seen| seen != form.seen) {
             own.redraw(window);
             return Ok(());
         }
-        let (read, pressed_rev) = (part.read.clone(), part.revisions.current());
+        let (read, draft) = (part.draft.read().cloned(), part.draft.clone());
         let typed = match models_binding::endpoint_in(&known, &taken, read.as_ref(), &form) {
             Ok(typed) => typed,
             Err(field) => return Err(own.refuse_form(window, field)),
         };
-        let service = models_binding::place_of(&typed);
-        let typed_key = models_binding::typed_key(&form);
-        let unseen_move = |old_addr: &str| {
-            self.windows
-                .get(&window)
-                .is_some_and(|s| s.parts.models().typed_address_before_key_change(old_addr, &service.address))
-        };
-        let move_from = form.editing.as_ref().filter(|_| typed_key.is_none()).and_then(|id| {
-            self.models.custom_service_state(id).and_then(|(old_addr, _)| {
-                (old_addr != service.address && !unseen_move(old_addr))
-                    .then(|| ServiceAt { provider: id.clone(), address: old_addr.to_owned() })
-            })
-        });
-        let (staged_key, changed_key) = (typed_key.is_some() || move_from.is_some(), typed_key.is_some());
-        let pending =
-            self.models.begin_service_save(service.provider.clone(), service.address.clone(), staged_key, changed_key);
+        let (service, typed_key) = (models_binding::place_of(&typed), models_binding::typed_key(&form));
+        let (pending, move_from) = self.models.plan_service_save(
+            form.editing.as_ref(),
+            service.provider.clone(),
+            service.address.clone(),
+            typed_key.is_some(),
+            &draft,
+        );
+        let move_from = move_from.map(|(provider, address)| ServiceAt { provider, address });
         let seq = self.kernel.submitted;
-        form.editing = Some(service.provider.clone());
-        if let Some(open) = self.own::<ModelsScope>().window(window) {
-            open.saving_at = Some((seq, pressed_rev));
+        let pressed_rev = self.own::<ModelsScope>().window(window).map_or(0, |open| {
             if let Some(f) = open.form.as_mut() {
-                f.editing.clone_from(&form.editing);
+                f.editing = Some(service.provider.clone());
                 (f.saving, f.problem) = (Some(seq), None);
             }
-        }
-        let save = FormSave { window, seq, op: pending.op, pressed_rev, typed, read, service, staged_key, changed_key };
+            open.draft.begin_save(seq)
+        });
+        let (op, staged_key, changed_key) = (pending.op, pending.staged_key, pending.changed_key);
+        let save = FormSave { window, seq, op, pressed_rev, typed, read, service, staged_key, changed_key };
         let begun = if staged_key {
             self.store_form_key(save.clone(), typed_key, move_from)
         } else {
@@ -1184,19 +1088,17 @@ impl HostCore {
                 let replaced =
                     replaced_address.map(|address| ServiceAt { provider: save.service.provider.clone(), address });
                 if let Some(account) = self.account.service().cloned() {
-                    let (boxed, lost_save) = (Box::new(save.clone()), Box::new(save.clone()));
-                    let (committed_saved, lost_saved) = (saved.clone(), saved.clone());
+                    let ((b1, b2), (s1, s2)) =
+                        ((Box::new(save.clone()), Box::new(save.clone())), (saved.clone(), saved.clone()));
                     let commit = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
                         account.apply(codepuppy_account::Command::CommitStagedServiceKey { op, replaced }).ok();
                         Box::new(move |_, _, effects| {
-                            effects.settle(ModelsEffect::FormCommitted { save: boxed, saved: committed_saved });
+                            effects.settle(ModelsEffect::FormCommitted { save: b1, saved: s1 });
                             None
                         })
                     })
                     .within(&[Scope::Root])
-                    .if_lost(move |_, _, effects| {
-                        effects.settle(ModelsEffect::FormCommitted { save: lost_save, saved: lost_saved });
-                    });
+                    .if_lost(move |_, _, effects| effects.settle(ModelsEffect::FormCommitted { save: b2, saved: s2 }));
                     if self.go_on(commit).is_ok() {
                         return Ok(());
                     }
@@ -1230,13 +1132,10 @@ impl HostCore {
 
     fn custom_form_ended(&mut self, save: &FormSave, ended: Result<(), HostError>) -> Result<(), HostError> {
         self.sync_keys_to_models(ended.is_ok() && save.staged_key);
-        let provider = &save.service.provider;
-        let known = self.models.latest_custom_list().unwrap_or_default();
+        let (provider, known) = (&save.service.provider, self.models.latest_custom_list().unwrap_or_default());
         let mut is_id_taken = false;
         if let Some(part) = self.own::<ModelsScope>().window(save.window) {
-            if part.saving_at.is_some_and(|(seq, _)| seq == save.seq) {
-                part.saving_at = None;
-            }
+            part.draft.end_save(save.seq);
             part.form = part.form.take().filter(|f| ended.is_err() || !f.is_saving(None, save.seq));
             if ended.is_ok()
                 && part.form.is_some()
@@ -1246,34 +1145,35 @@ impl HostCore {
             }
             if let (Err(error), Some(form)) = (&ended, part.form.as_mut()) {
                 if let HostError::CustomProvidersNotSaved(None) = error {
-                    part.read = known.get(provider).cloned();
+                    part.draft.set_read(known.get(provider).cloned());
                 }
-                if form.is_saving(None, save.seq) {
-                    if let HostError::Models(ModelsError::CustomProvider(CustomProviderError::Changed(clash))) = error {
-                        part.read.clone_from(&clash.stored);
-                        let mut seen = form.seen;
-                        if clash.typed.base_url != form.base_url {
-                            seen.address += 1;
-                        }
-                        let (api_key, is_behind) = (std::mem::take(&mut form.api_key), form.is_behind);
-                        *form =
-                            CustomProviderForm { api_key, is_behind, seen, ..models_binding::form_of(&clash.typed) };
+                let clashed = match error {
+                    HostError::Models(ModelsError::CustomProvider(CustomProviderError::Changed(c)))
+                        if form.is_saving(None, save.seq) =>
+                    {
+                        part.draft.set_read(c.stored.clone());
+                        Some(models_binding::form_of(&c.typed))
                     }
-                    is_id_taken = form.id.trim().is_empty()
-                        && matches!(
-                            error,
-                            HostError::Models(ModelsError::CustomProvider(CustomProviderError::DuplicateProvider(_)))
-                        );
-                    form.saving = None;
-                    form.problem = form.problem.take().or(Some(problem_after(error)));
-                }
-                if part.read.is_none() && form.editing.as_ref() == Some(provider) {
-                    form.editing = None;
-                }
+                    _ => None,
+                };
+                let is_dup = matches!(
+                    error,
+                    HostError::Models(ModelsError::CustomProvider(CustomProviderError::DuplicateProvider(_)))
+                );
+                is_id_taken = form.fail_custom_save(
+                    save.seq,
+                    problem_after(error),
+                    clashed,
+                    is_dup,
+                    part.draft.read().is_some(),
+                    provider,
+                );
                 part.sync_dirty();
             }
         }
-        self.windows.redraw(save.window);
+        if ended.is_err() || self.windows.get(&save.window).is_some_and(|s| s.shows(Surface::Models)) {
+            self.windows.redraw(save.window);
+        }
         if is_id_taken {
             return self.save_custom_form(save.window, None);
         }
@@ -1544,7 +1444,7 @@ impl DesktopHost {
     }
 
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let mut stale_picker_save = false;
+        let mut stale = false;
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
@@ -1553,16 +1453,7 @@ impl DesktopHost {
                 Some(PresentedPage::Providers(drawn)) => feature_models::providers::intent_action(drawn, intent),
                 Some(PresentedPage::Models(drawn)) => {
                     let act = feature_models::intent_action(drawn, intent);
-                    if matches!(
-                        act,
-                        Some(feature_models::FeatureAction::Picker(
-                            PickerAction::SaveCustomProvider | PickerAction::SaveByokKey
-                        ))
-                    ) {
-                        let drawn_seen = drawn.picker.as_ref().and_then(|p| p.form.as_ref()).map(|f| f.seen);
-                        let now_seen = state.parts.models().form().map(|f| f.seen);
-                        stale_picker_save = drawn_seen != now_seen;
-                    }
+                    stale = feature_models::is_stale_picker_save(drawn, state.parts.models().form(), act.as_ref());
                     act
                 }
                 _ if state.parts.models().shows_providers() => {
@@ -1575,7 +1466,7 @@ impl DesktopHost {
                 }
             }
         };
-        if stale_picker_save {
+        if stale {
             self.core.borrow_mut().windows.redraw(window);
             return Ok(());
         }
@@ -4493,4 +4384,65 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(platform_ids, Vec::<String>::new());
     }
+
+    #[test]
+    fn a6_repair_f_window_off_models_page_keeps_form_updated_without_redraw() {
+        use feature_models::providers::ProvidersAction;
+
+        const NEW_URL: &str = "https://moved.example.com/v1";
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, true), StartOrder::BeforeFirstFrame);
+        let lab = ProviderId::new("my-lab").unwrap();
+        let mut p1 = Page::open(&host);
+        let mut p2 = Page::open(&host);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+
+        host.core.borrow_mut().show_providers(p1.window);
+        host.core.borrow_mut().show_providers(p2.window);
+        p1.settle();
+        p2.settle();
+        host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        host.providers_action(p2.window, ProvidersAction::Edit(lab)).unwrap();
+        p1.draw();
+        p2.draw();
+
+        // Window 1 leaves Models for Settings and settles its frame.
+        host.set_surface(p1.window, Surface::Settings);
+        p1.settle();
+        assert!(!host.is_stale(p1.window));
+
+        // Window 2 changes name, address and key and saves; hold Engine lane so engine takeover redraw stays apart.
+        let hold_engine = host.core.borrow_mut().hold_lane(LaneName::Engine);
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::Name, String::from("二窗实验室"));
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, String::from("sk-moved-9999"));
+        p2.draw();
+        p2.click("models/provider-save");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while {
+            let core = host.core.borrow();
+            core.kernel.lanes.account.pending() > 0 || core.kernel.lanes.host.pending() > 0
+        } && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            host.poll_background();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        host.poll_background();
+
+        let redrew_off_page = host.is_stale(p1.window);
+        let form = host.core.borrow().windows.get(&p1.window).unwrap().parts.models().form().cloned().unwrap();
+        drop(hold_engine);
+        host.flush_background();
+        host.poll_background();
+        assert_eq!(
+            (redrew_off_page, form.name.as_str(), form.base_url.as_str(), form.is_behind),
+            (false, "二窗实验室", NEW_URL, true)
+        );
+    }
+
 }

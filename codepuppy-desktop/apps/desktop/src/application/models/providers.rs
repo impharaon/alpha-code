@@ -106,20 +106,13 @@ impl Own<'_, ModelsScope> {
             let mut changed = false;
             if let Some(part) = self.window(window) {
                 changed |= part.providers.tests.remove(provider).is_some();
-                if let Some(form) = part.form.as_mut() {
-                    if form.built_in.as_ref() == Some(provider) {
-                        form.seen.key += 1;
-                        part.providers.dialog_changed();
-                        changed = true;
-                    } else if form.editing.as_ref() == Some(provider) && form.api_key.expose_secret().trim().is_empty()
-                    {
-                        part.providers.dialog_changed();
-                        changed = true;
-                    }
+                if part.form.as_mut().is_some_and(|form| form.forget_provider_test(provider)) {
+                    part.providers.dialog_changed();
+                    changed = true;
                 }
             }
             if changed {
-                self.redraw(window);
+                self.redraw_if_models(window);
             }
         }
     }
@@ -127,21 +120,16 @@ impl Own<'_, ModelsScope> {
     fn service_answered(&mut self, window: WindowId, asked: &Asked, seq: u64, answer: ServiceAnswer) {
         if let Some(part) = self.window(window).filter(|part| part.providers.awaits(asked, seq)) {
             part.providers.put(asked, ServiceTest::Answered(answer));
-            self.redraw(window);
+            self.redraw_if_models(window);
         }
     }
 }
 
 pub(super) const fn fetch_failure(error: CatalogFetchError) -> FetchFailure {
-    FetchFailure {
-        failure: match error {
-            CatalogFetchError::Unreachable => ListFailure::Network,
-            CatalogFetchError::Unavailable | CatalogFetchError::Refused | CatalogFetchError::Unauthorized => {
-                ListFailure::Server
-            }
-        },
-        is_passing: matches!(error, CatalogFetchError::Unreachable | CatalogFetchError::Unavailable),
-    }
+    let is_passing = matches!(error, CatalogFetchError::Unreachable | CatalogFetchError::Unavailable);
+    let failure =
+        if matches!(error, CatalogFetchError::Unreachable) { ListFailure::Network } else { ListFailure::Server };
+    FetchFailure { failure, is_passing }
 }
 
 impl ModelsScope {
@@ -151,16 +139,9 @@ impl ModelsScope {
         provider: &ProviderId,
     ) -> Option<(ProbeTarget, Option<Redacted<String>>)> {
         let (protocol, base_url, model, is_byok) = self.service.probe_endpoint(provider)?;
-        let key = account.and_then(|account| {
-            if is_byok {
-                account.byok_key(provider)
-            } else {
-                account.service_key(&ServiceAt { provider: provider.clone(), address: base_url.clone() })
-            }
-        });
-        let target =
-            ProbeTarget { api: providers_binding::api_of(protocol), base_url, model, key: Redacted::default() };
-        Some((target, key))
+        let at = ServiceAt { provider: provider.clone(), address: base_url.clone() };
+        let key = account.and_then(|a| if is_byok { a.byok_key(provider) } else { a.service_key(&at) });
+        Some((ProbeTarget { api: providers_binding::api_of(protocol), base_url, model, key: Redacted::default() }, key))
     }
 }
 
@@ -181,25 +162,21 @@ impl HostCore {
 
     pub(super) fn fetch_provider_list(&mut self, ticket: ProviderFetchTicket) {
         let Some(feed) = self.models.catalog_feed.clone() else { return };
-        let fetch = move || -> Settle<ModelsScope> {
+        let fetch = models_job(LaneName::Models, move || -> Settle<ModelsScope> {
             let found = feed.fetch_providers();
             Box::new(move |_, _, effects| {
                 effects.raise(ModelsEffect::ProvidersFetched(ticket, found));
                 None
             })
-        };
-        let fetch = Job::on(LaneName::Models, fetch).draws_what_it_says().within(&[Scope::Root]).lost_untold().if_lost(
-            move |_, _, effects| {
-                effects.raise(ModelsEffect::ProvidersFetched(ticket, Err(CatalogFetchError::Unavailable)));
-            },
-        );
+        })
+        .within(&[Scope::Root])
+        .lost_untold()
+        .if_lost(move |_, _, effects| {
+            effects.raise(ModelsEffect::ProvidersFetched(ticket, Err(CatalogFetchError::Unavailable)))
+        });
         if self.queue(fetch).is_err() {
-            let now = self.kernel.clock.monotonic();
-            self.apply_models_event(ModelsEvent::ProvidersCatalogFetched {
-                ticket,
-                now,
-                result: Err(fetch_failure(CatalogFetchError::Unavailable)),
-            });
+            let (now, result) = (self.kernel.clock.monotonic(), Err(fetch_failure(CatalogFetchError::Unavailable)));
+            self.apply_models_event(ModelsEvent::ProvidersCatalogFetched { ticket, now, result });
         }
     }
 
@@ -237,11 +214,8 @@ impl HostCore {
         let asked = match &form.built_in {
             Some(provider) => self.models.service_of(account, provider),
             None => {
-                let stored = self
-                    .windows
-                    .get(&window)
-                    .and_then(|s| self.models.stored_key(account, s.parts.models(), &form))
-                    .and_then(|(_, key)| key);
+                let stored =
+                    self.windows.get(&window).and_then(|s| self.models.stored_key(account, s.parts.models(), &form)?.1);
                 Some((providers_binding::typed_service(&form), stored))
             }
         };

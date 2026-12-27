@@ -224,6 +224,22 @@ impl ModelsService {
         self.registration_of = (!is_staged).then_some(epoch);
     }
 
+    /// Creates a [`ModelsService`] configured with startup account and catalog facts for `epoch`.
+    pub fn started(
+        source: Box<dyn RegistrationSource>,
+        epoch: AccountEpoch,
+        account: &AccountFacts,
+        catalog: &CatalogFacts,
+        has_catalog_feed: bool,
+        is_staged: bool,
+    ) -> Self {
+        let mut service = Self::new(source, epoch);
+        service.configure_start(has_catalog_feed, is_staged, epoch);
+        service.apply(Command::AccountFactsArrived(account.clone())).ok();
+        service.apply(Command::CatalogChanged(catalog.clone())).ok();
+        service
+    }
+
     /// The facts resolved for a new chat nobody picked a model for.
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -516,6 +532,39 @@ impl ModelsService {
     pub fn custom_service_state(&self, provider_id: &ProviderId) -> Option<(&str, bool)> {
         let entry = self.custom.as_ref()?.get(provider_id)?;
         Some((entry.base_url.as_str(), entry.has_credential))
+    }
+
+    /// Committed address of `editing` and whether its stored key may be used for `typed_address`.
+    pub fn readable_service_address(
+        &self,
+        editing: Option<&ProviderId>,
+        typed_address: &str,
+        draft: &crate::EndpointDraft,
+    ) -> Option<(ProviderId, String, bool)> {
+        let provider = editing?;
+        let (address, _) = self.custom_service_state(provider)?;
+        let allow = !draft.typed_address_before_key_change(address, typed_address.trim());
+        Some((provider.clone(), address.to_owned(), allow))
+    }
+
+    /// Begins an own-service form save and determines any authorized key migration from an earlier address.
+    pub fn plan_service_save(
+        &mut self,
+        editing: Option<&ProviderId>,
+        provider: ProviderId,
+        address: String,
+        has_typed_key: bool,
+        draft: &crate::EndpointDraft,
+    ) -> (PendingServiceSave, Option<(ProviderId, String)>) {
+        let move_from = if has_typed_key {
+            None
+        } else {
+            self.readable_service_address(editing, &address, draft)
+                .filter(|(_, old_addr, allow)| *allow && old_addr != &address)
+                .map(|(id, old_addr, _)| (id, old_addr))
+        };
+        let (staged_key, changed_key) = (has_typed_key || move_from.is_some(), has_typed_key);
+        (self.begin_service_save(provider, address, staged_key, changed_key), move_from)
     }
 
     /// Target `(protocol, base_url, model_id, is_byok)` for probing `provider_id` as currently in force.

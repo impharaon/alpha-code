@@ -120,6 +120,16 @@ pub enum FeatureAction {
     Providers(providers::ProvidersAction),
 }
 
+/// Whether `action` is a picker form save pressed against a drawn `FormSeen` that no longer matches `current`.
+pub fn is_stale_picker_save(
+    drawn: &ViewProps,
+    current: Option<&CustomProviderForm>,
+    action: Option<&FeatureAction>,
+) -> bool {
+    matches!(action, Some(FeatureAction::Picker(PickerAction::SaveCustomProvider | PickerAction::SaveByokKey)))
+        && drawn.picker.as_ref().and_then(|p| p.form.as_ref()).map(|f| f.seen) != current.map(|f| f.seen)
+}
+
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {
     props.rows.iter().filter(move |row| row.key.source == source)
 }

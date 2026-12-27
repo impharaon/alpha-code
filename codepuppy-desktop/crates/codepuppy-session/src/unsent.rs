@@ -265,6 +265,8 @@ pub(crate) struct PersistedOutgoing {
     pub(crate) model_decided: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) files_at_press: BTreeMap<String, Sha256Digest>,
+    #[serde(default)]
+    pub(crate) is_replaced: bool,
 }
 
 impl PersistedOutgoing {
@@ -284,6 +286,7 @@ impl PersistedOutgoing {
             is_unclear: rec.is_unclear,
             model_decided: rec.model_decided,
             files_at_press: rec.files_at_press.clone(),
+            is_replaced: rec.is_replaced,
         }
     }
 
@@ -303,6 +306,7 @@ impl PersistedOutgoing {
             is_unclear: self.is_unclear,
             model_decided: self.model_decided,
             files_at_press: self.files_at_press,
+            is_replaced: self.is_replaced,
             from_restart: true,
             saved_for: None,
             disk_dirty: false,
@@ -790,7 +794,12 @@ impl Snapshot {
 
     /// Whether the message `id` arrived, or the user does not want it any more.
     fn is_over(&self, id: &MessageId) -> bool {
-        self.is_admitted(id) || self.outgoing.get(id).is_some_and(|rec| rec.wish == OutgoingWish::Drop)
+        self.stays_there(id) || self.outgoing.get(id).is_some_and(|rec| rec.wish == OutgoingWish::Drop)
+    }
+
+    /// Whether the message `id` arrived and is not on its way out of the engine again.
+    pub(crate) fn stays_there(&self, id: &MessageId) -> bool {
+        self.is_admitted(id) && !self.outgoing.get(id).is_some_and(OutgoingRecord::is_taken_out)
     }
 
     /// [`Self::keep_unsent_with_back`] by who does not know what came back into the draft: the same as before for as
@@ -899,14 +908,20 @@ impl Snapshot {
         let mut asides = self.unsent.drafts.values().filter(|kept| kept.waits.is_some());
         asides.any(|kept| kept.written.back.iter().any(|repeated| &repeated.message == message))
     }
+
+    /// Whether the message `message` came back into a draft that is kept, wherever that is shown.
+    pub(crate) fn is_in_a_draft(&self, message: &MessageId) -> bool {
+        let mut back = self.unsent.drafts.values().flat_map(|kept| &kept.written.back);
+        back.any(|repeated| &repeated.message == message)
+    }
 }
 
 impl SessionService {
     /// Every draft and every message on its way is, as it is now, what the disk is to have; the host writes it.
     pub fn keep_drafts(&mut self) {
         for key in self.composers(|_| true) {
-            let back = self.back.get(&key).map(Vec::as_slice).unwrap_or_default();
-            self.snapshot.keep_unsent_with_back(&key, back, &mut self.typed);
+            let back = self.back_in(&key);
+            self.snapshot.keep_unsent_with_back(&key, &back, &mut self.typed);
         }
         self.snapshot.sync_outgoing_to_unsent();
     }
@@ -923,7 +938,7 @@ impl SessionService {
             (draft.model, draft.variant) = (None, None);
             drafts.retain(|_, draft| *draft != Draft::default());
         }
-        let back = self.back.get(key).cloned().unwrap_or_default();
+        let back = self.back_in(key);
         let now = self.snapshot.written(key, &back);
         if self.typed.composers.get(key).is_some_and(|composer| composer.was.is_but_for_its_model(&now)) {
             // It is the one it goes out on, and no change to what is there.
@@ -1177,6 +1192,7 @@ impl SessionService {
                 not_begun.push(id.clone());
             }
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
+            unknown.extend(rec.unclear.iter().map(|sent| (rec.key.clone(), sent.clone())));
             match (rec.place, rec.wish) {
                 (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => continue,
                 (OutgoingPlace::Unknown { engine, .. }, OutgoingWish::Drop) => {
@@ -1210,13 +1226,18 @@ impl SessionService {
     }
 
     /// Nobody knew in an earlier run what became of `sent`, which went out from the composer of `key`.
-    fn is_unknown_still(&mut self, key: DraftKey, sent: Unclear) {
+    pub(crate) fn is_unknown_still(&mut self, key: DraftKey, sent: Unclear) {
         let id = sent.submission.message_id.clone();
         if self.snapshot.submissions.contains_key(&id) || self.snapshot.is_admitted(&id) {
             return;
         }
         let rec = self.snapshot.outgoing.get(&id);
-        let (repeats, unclear) = rec.map(|rec| (rec.repeats.clone(), rec.unclear.clone())).unwrap_or_default();
+        // The words of those it repeats are in the draft it is in.
+        let repeated = |message: &MessageId| Repeated { message: message.clone(), text: String::new() };
+        let (repeats, unclear) = rec.map_or_else(
+            || (sent.repeats.iter().map(repeated).collect(), Vec::new()),
+            |rec| (rec.repeats.clone(), rec.unclear.clone()),
+        );
         let (ends_edit, cause) = (rec.is_some_and(|rec| rec.ends_edit), AmbiguousSendCause::DurabilityUnconfirmed);
         let record = SubmissionRecord {
             key: key.clone(),

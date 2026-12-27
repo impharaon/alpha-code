@@ -798,7 +798,7 @@ impl Desk {
     fn draft(&self, window: u64) -> Said {
         let (snapshot, key) = (self.sessions.snapshot(), self.key(window));
         let draft = snapshot.drafts.get(&key).cloned().unwrap_or_default();
-        let back = self.sessions.back.get(&key).into_iter().flatten();
+        let back = self.sessions.back_in(&key).into_iter();
         let mut said = Said {
             text: draft.text,
             files: draft.attachments.into_iter().map(|file| file.url).collect(),

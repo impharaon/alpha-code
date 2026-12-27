@@ -393,8 +393,9 @@ fn what_the_engine_has_is_shown_until_the_engine_shows_it() {
     assert_eq!(shown(&sessions), [], "nobody has it any more");
 }
 
+/// What was sent before may have arrived, and the engine be in the tier of that. The one that is sent now goes in its own.
 #[test]
-fn a_message_sent_again_is_shown_in_the_tier_it_may_have_arrived_in() {
+fn a_message_sent_again_is_shown_in_its_own_tier() {
     let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
     let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
     let choose = |sessions: &mut SessionService, tier| {
@@ -407,15 +408,15 @@ fn a_message_sent_again_is_shown_in_the_tier_it_may_have_arrived_in() {
 
     choose(&mut sessions, PermissionTier::Ask);
     let again = press(&mut sessions, &chat, &ids);
-    assert_eq!(Some(&again.submission().message_id), engine.sent_ids().first(), "the same message");
+    assert_ne!(Some(&again.submission().message_id), engine.sent_ids().first(), "it is another message");
     let tiers = |sessions: &SessionService| {
         let now = sessions.snapshot();
         (now.on_its_way(&chat).iter().map(|sent| sent.tier).collect::<Vec<_>>(), now.submitted_tier(&chat))
     };
-    let full = Some(PermissionTier::FullUnsandboxed);
-    assert_eq!(tiers(&sessions), (vec![full], full), "it waits here");
+    let (full, ask) = (Some(PermissionTier::FullUnsandboxed), Some(PermissionTier::Ask));
+    assert_eq!(tiers(&sessions), (vec![ask], full), "it waits here");
     sessions.begin_prompt_submission(again);
-    assert_eq!(tiers(&sessions), (vec![full], full), "it is asked for before it goes out again");
+    assert_eq!(tiers(&sessions), (vec![ask], full), "the first one is asked for before it goes out");
 }
 
 /// Adding, taking away and replacing are what a page asks of a draft; nobody else writes its text.
@@ -545,13 +546,14 @@ fn what_nobody_knows_of_is_asked_for_before_it_is_said_again() {
         assert_eq!(sessions.snapshot().is_admitted(&first), arrives);
     }
 
-    // Unchanged it is the same message, and not sent once more when it is there.
+    // Nothing goes out when all of it is there.
     for arrives in [true, false] {
         let (mut sessions, engine, ids, first) = unclear(arrives);
         says(&mut sessions, &chat, "one");
         sessions.apply(Command::RemoveDraftAttachment { key: chat.clone(), url: "file:///b".into() }).unwrap();
         send(&mut sessions, &engine, &ids);
-        assert!(engine.sent.lock().unwrap().iter().all(|sent| sent.message_id == first));
+        let again = engine.sent.lock().unwrap().iter().filter(|sent| sent.message_id != first).count();
+        assert_eq!(again, usize::from(!arrives), "and it is another message where not");
         assert_eq!(
             (engine.sent.lock().unwrap().len(), shown(&sessions, &chat)),
             (2 - usize::from(arrives), String::new())
@@ -740,11 +742,12 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
         };
         let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
         let Some(found) = found else {
-            // By hand it goes out again as the message it is.
+            // By hand it goes out again, after the one an engine may have is asked for.
             if behind.is_empty() {
                 assert_eq!(files(&next, &windows[0]), ["file:///a"]);
                 let again = press(&mut next, &windows[0], &ids);
-                assert_eq!((again.submission().message_id == id, shown(&next, &windows[0])), (went, String::new()));
+                assert_ne!(again.submission().message_id, id);
+                assert_eq!((again.unclear.len(), shown(&next, &windows[0])), (usize::from(went), String::new()));
             }
             continue;
         };
@@ -833,8 +836,8 @@ fn what_is_set_aside_goes_out_as_it_was_sent_or_away_and_leaves_the_composer_alo
         assert_eq!(sent.submission.tier, Some(PermissionTier::FullUnsandboxed));
         assert_eq!(sent.submission.model, Some(on("large").model.engine_ref()));
         assert_eq!(sessions.snapshot().on_its_way(&key).len(), 1);
-        // With the id it may be known by, or as a message nobody has.
-        assert_eq!(again == first, receipt == nobody_knows);
+        assert_ne!(again, first, "the press makes a message of its own");
+        assert_eq!(sent.unclear.len(), usize::from(receipt == nobody_knows), "one an engine may have is asked for");
     }
 }
 

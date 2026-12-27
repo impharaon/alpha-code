@@ -16,7 +16,7 @@ use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptS
 
 use crate::comments::{Claim, is_comments};
 use crate::composer::{Looked, SentCommand, mention_parts};
-use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
+use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish, may_call};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 use crate::timeline::MessageRole;
 use crate::{
@@ -233,7 +233,8 @@ impl Snapshot {
             .outgoing
             .iter()
             .filter(|(id, rec)| {
-                !rec.is_in_draft() && rec.belongs_to_chat(key) && !is_reported(id) && !has_begun(id, rec)
+                let is_shown = !rec.is_in_draft() && !rec.is_replaced && rec.belongs_to_chat(key);
+                is_shown && !is_reported(id) && !has_begun(id, rec)
             })
             .collect();
         sent.sort_by_key(|(_, rec)| rec.pressed);
@@ -309,16 +310,10 @@ impl Snapshot {
 }
 
 impl SessionService {
-    /// The messages that came back into the draft of `key` which `submission`, made of it, repeats, and those of
-    /// them nobody knows the outcome of.
-    pub(crate) fn repeats(
-        &self,
-        key: &DraftKey,
-        submission: &PromptSubmissionSnapshot,
-    ) -> (Vec<Repeated>, Vec<Unclear>) {
-        let mut repeats = self.back.get(key).cloned().unwrap_or_default();
-        // Sent again as it is a message goes by its own id.
-        repeats.retain(|repeated| repeated.message != submission.message_id);
+    /// The messages that came back into the draft of `key`, which the next one repeats, and those of them nobody knows
+    /// the outcome of.
+    pub(crate) fn repeats(&self, key: &DraftKey) -> (Vec<Repeated>, Vec<Unclear>) {
+        let repeats = self.back_in(key);
         let unclear = |repeated: &Repeated| {
             let sent = self.snapshot.submissions.get(&repeated.message)?;
             matches!(sent.state, SubmissionState::Unconfirmed { .. }).then(|| Unclear {
@@ -337,24 +332,9 @@ impl SessionService {
     /// message. The agent chosen for it is chosen for the chat until the engine has it with the message.
     pub(crate) fn take_for_sending(&mut self, prepared: &PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, comments, .. } = prepared;
-        let previous = self.snapshot.outgoing.get(&submission.message_id);
-        let prior_engine = previous.and_then(|previous| previous.place.engine());
-        let left = previous.map(|previous| previous.key.clone()).filter(|left| left != key);
-        let mut record = OutgoingRecord::from_prepared(prepared);
-        // What is under way for it ends first. A write does not have what goes out now.
-        record.active_step = previous.and_then(|previous| previous.active_step).map(|step| match step {
-            ActiveStep::Save { .. } => ActiveStep::Save { for_engine: None },
-            step => step,
-        });
-        if let Some(old) = prior_engine {
-            record.place = OutgoingPlace::Here { prior_engine: Some(old) };
-            record.is_unclear = self.snapshot.may_have_gone(&submission.message_id);
-        }
+        let record = OutgoingRecord::from_prepared(prepared);
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
         self.goes_on(key);
-        if let Some(left) = left {
-            self.let_go(&left);
-        }
         self.snapshot.drafts.remove(key);
         self.back.remove(key);
         if confirmed.agent.is_some() {
@@ -444,9 +424,13 @@ impl SessionService {
     /// [set aside](crate::unsent::beside) then. One the user does not want any more is nowhere. Returns the composer it
     /// is in or beside.
     pub(crate) fn put_back(&mut self, prepared: PreparedPrompt) -> DraftKey {
-        let is_admitted = |earlier: &&Unclear| self.snapshot.is_admitted(&earlier.submission.message_id);
+        let is_admitted = |earlier: &&Unclear| self.snapshot.stays_there(&earlier.submission.message_id);
         let admitted: Vec<_> = prepared.unclear.iter().filter(is_admitted).collect();
         let left = if admitted.is_empty() { Some(prepared.clone()) } else { prepared.without(&admitted) };
+        if left.is_none() {
+            // All it says is there: should it have arrived as well, it is taken out.
+            self.gives_way(&prepared.submission.message_id);
+        }
         let is_wanted = |rec: &OutgoingRecord| rec.wish != OutgoingWish::Drop;
         let left = left.filter(|_| self.snapshot.outgoing.get(&prepared.submission.message_id).is_none_or(is_wanted));
         let key = &prepared.key;
@@ -467,40 +451,130 @@ impl SessionService {
         to
     }
 
-    /// The draft of `key` says `text` now. What came back is still there as long as it was not changed.
+    /// The draft of `key` says `text` now. Nothing of what came back is in one that was emptied, whatever is written there
+    /// after that.
     pub(crate) fn text_changed(&mut self, key: &DraftKey, text: &str) {
-        let Some(back) = self.back.get_mut(key) else { return };
-        let mut rest = text;
-        back.retain(|repeated| match since(rest, &repeated.text) {
-            Some(behind) => {
-                rest = behind;
-                true
-            }
-            None => false,
-        });
+        if let Some(back) = self.back.get_mut(key).filter(|_| text.is_empty()) {
+            back.retain(|repeated| repeated.text.trim().is_empty());
+        }
+    }
+
+    /// The messages that came back into the draft of `key` and are there as they were. One the user changed is so again
+    /// once that is undone.
+    pub(crate) fn back_in(&self, key: &DraftKey) -> Vec<Repeated> {
+        let mut rest = self.snapshot.drafts.get(key).map_or("", |draft| draft.text.as_str());
+        let is_there = |repeated: &&Repeated| since(rest, &repeated.text).map(|behind| rest = behind).is_some();
+        self.back.get(key).into_iter().flatten().filter(is_there).cloned().collect()
     }
 
     /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]).
     pub(crate) fn has_arrived(&mut self, sent: &SubmissionRecord) {
         let temp_rec = OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
         self.purge_draft_copies_of(&sent.submission.message_id, &temp_rec);
+        // The drafts it was made of are none any more.
+        for repeated in &sent.repeats {
+            if self.snapshot.outgoing.get(&repeated.message).is_some_and(OutgoingRecord::is_in_draft) {
+                self.snapshot.outgoing.remove(&repeated.message);
+            }
+            self.gives_way(&repeated.message);
+        }
+        self.goes_on_without(&sent.submission.message_id);
     }
 
-    /// The messages `arrived` before `message`, which repeats them and went out without them. Whether anything of it
-    /// was left to go out.
-    pub(crate) fn earlier_arrived(&mut self, message: &MessageId, arrived: &[MessageId]) -> bool {
-        let Some(sent) = self.snapshot.submissions.get(message) else { return true };
-        let prepared = PreparedPrompt::again(sent);
-        let left = prepared.without(&prepared.arrived(arrived));
-        let is_left = left.is_some();
-        match (left, self.snapshot.submissions.get_mut(message)) {
-            (Some(left), Some(sent)) => {
-                (sent.submission, sent.confirmed) = (left.submission, left.confirmed);
-                (sent.comments, sent.repeats, sent.unclear) = (left.comments, left.repeats, left.unclear);
-            }
-            _ => drop(self.snapshot.submissions.remove(message)),
+    /// An engine has another message that says what `message` does: what an engine has of this one is taken out of it, and
+    /// it comes back into no draft. A command is in no queue it could be taken out of.
+    fn gives_way(&mut self, message: &MessageId) {
+        let Some(rec) = self.snapshot.outgoing.get_mut(message) else { return };
+        if rec.is_with_none() || may_call(&rec.submission) {
+            self.snapshot.outgoing.remove(message);
+            return;
         }
-        is_left
+        (rec.is_replaced, rec.disk_dirty) = (true, true);
+        if rec.wish != OutgoingWish::Drop {
+            rec.wish = OutgoingWish::BackToDraft;
+        }
+    }
+
+    /// The engine has `message`: what repeats it goes out without it, and what says nothing else not at all.
+    pub(crate) fn goes_on_without(&mut self, message: &MessageId) {
+        if self.snapshot.outgoing.get(message).is_some_and(OutgoingRecord::is_taken_out) {
+            return;
+        }
+        let arrived = [message.clone()];
+        let repeats_it = |rec: &OutgoingRecord| rec.unclear.iter().any(|sent| &sent.submission.message_id == message);
+        let later = self.snapshot.outgoing.iter().filter(|(_, rec)| repeats_it(rec));
+        for (later, rec) in later.map(|(id, rec)| (id.clone(), rec.clone())).collect::<Vec<_>>() {
+            let prepared = rec.to_prepared();
+            if rec.is_with_none() {
+                self.earlier_arrived(&later, &arrived);
+            } else if rec.is_in_draft() && prepared.without(&prepared.arrived(&arrived)).is_none() {
+                self.gives_way(&later);
+            }
+        }
+    }
+
+    /// The engine `later` was to go to has `message`, which came back as nobody knew of it: it is on its way there again
+    /// until it is said.
+    pub(crate) fn is_there_after_all(&mut self, message: &MessageId, later: &MessageId) {
+        let Some(rec) = self.snapshot.outgoing.get(later) else { return };
+        let (key, engine) = (rec.key.clone(), rec.place.engine());
+        // Taken back with the later one while no engine ran it is known by that one alone.
+        if let Some(sent) = rec.unclear.iter().find(|sent| &sent.submission.message_id == message).cloned() {
+            self.is_unknown_still(key, sent);
+        }
+        let Snapshot { submissions, outgoing, .. } = &mut self.snapshot;
+        if let (Some(engine), Some(sent)) = (engine, submissions.get(message)) {
+            let again = || OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
+            let rec = outgoing.entry(message.clone()).or_insert_with(again);
+            if !matches!(rec.place, OutgoingPlace::Leaving { .. }) {
+                (rec.place, rec.disk_dirty) = (OutgoingPlace::There { engine }, true);
+            }
+        }
+    }
+
+    /// Whether a later message says what `rec` does, or a draft it came back into: it comes back into none then.
+    pub(crate) fn is_said_again(&self, rec: &OutgoingRecord) -> bool {
+        let (message, pressed) = (&rec.submission.message_id, rec.pressed);
+        let is_it = |repeated: &Repeated| &repeated.message == message;
+        let is_going = |later: &&OutgoingRecord| {
+            later.pressed > pressed && later.wish != OutgoingWish::Drop && !later.is_in_draft()
+        };
+        let mut later = self.snapshot.outgoing.values().filter(is_going);
+        later.any(|rec| rec.repeats.iter().any(is_it))
+            || self.back.keys().any(|key| self.back_in(key).iter().any(is_it))
+            || self.snapshot.is_in_a_draft(message)
+    }
+
+    /// The messages `arrived` before `message`, which repeats them and goes out without them. Whether anything of it
+    /// is left to go out: else it is none any more, and what the user wanted of it they want of those.
+    pub(crate) fn earlier_arrived(&mut self, message: &MessageId, arrived: &[MessageId]) -> bool {
+        let Snapshot { submissions, outgoing, .. } = &mut self.snapshot;
+        let (mut sent, mut rec) = (submissions.get_mut(message), outgoing.get_mut(message));
+        let of = sent.as_deref().map(PreparedPrompt::again).or(rec.as_deref().map(OutgoingRecord::to_prepared));
+        let Some(prepared) = of else { return true };
+        let Some(left) = prepared.without(&prepared.arrived(arrived)) else {
+            submissions.remove(message);
+            if let Some(rec) = outgoing.remove(message) {
+                // One that is on its way out of the engine goes on with that.
+                let stays = |rec: &&OutgoingRecord| !rec.is_taken_out();
+                let there = arrived.iter().filter_map(|id| Some((id.clone(), outgoing.get(id).filter(stays)?.wish)));
+                let there: Vec<_> = there.filter(|(_, wish)| *wish != rec.wish).collect();
+                there.iter().for_each(|(id, _)| _ = self.set_outgoing_wish(id, rec.wish));
+            }
+            self.release_attachments(&prepared.key);
+            self.let_go(&prepared.key);
+            return false;
+        };
+        if let Some(sent) = &mut sent {
+            (sent.submission, sent.confirmed) = (left.submission.clone(), left.confirmed.clone());
+            (sent.comments, sent.repeats) = (left.comments.clone(), left.repeats.clone());
+            sent.unclear.clone_from(&left.unclear);
+        }
+        if let Some(rec) = &mut rec {
+            (rec.submission, rec.confirmed, rec.disk_dirty) = (left.submission, left.confirmed, true);
+            (rec.comments, rec.repeats, rec.unclear) = (left.comments, left.repeats, left.unclear);
+        }
+        true
     }
 
     /// For a draft of a closed window: that of the same chat in one that is open, the one typed in last if there are

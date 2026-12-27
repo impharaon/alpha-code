@@ -2,8 +2,8 @@
 //! admission of prompt submissions (design §4.2, §4.3).
 //!
 //! A submission is sent exactly once. An ambiguous outcome is reconciled read-only by the
-//! pre-minted message id; while unconfirmed, the text is in the draft again and the message id is kept so a user
-//! retry reuses the same id and the engine admits the message at most once (S2).
+//! pre-minted message id; while unconfirmed, the text is in the draft again, which knows by that id what it was. The
+//! next press makes another message of it, before which the earlier one is asked for: what arrived does not go again.
 //!
 //! Sending is three steps, so the engine call can run off the frame: the service prepares a
 //! submission, which takes it out of the draft ([`crate::on_its_way`]), and records it as on its way,
@@ -28,7 +28,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot, SendFailure,
 };
 
-use crate::comments::{Claim, OpenClaims, without_comments};
+use crate::comments::{Claim, OpenClaims, is_comments, without_comments};
 use crate::composer::{
     CallKind, ENGINE_AGENT, Looked, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts,
     slash_call,
@@ -39,7 +39,7 @@ use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
-use crate::prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission, same_revisions};
+use crate::prompt::{PromptInput, PromptOrigin, prepare_submission, same_revision};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
@@ -66,7 +66,7 @@ pub enum SubmitOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedPrompt {
     pub(crate) key: DraftKey,
-    /// The press it is of: one that is sent once more has the same id, and is of another press.
+    /// The press it is of.
     pub(crate) pressed: Press,
     pub(crate) submission: PromptSubmissionSnapshot,
     pub(crate) confirmed: Draft,
@@ -727,8 +727,7 @@ impl SessionService {
 
     /// The submission the draft of `key` goes out as. From here on that is the draft of the next message, and this
     /// one waits: it is handed to the engine ([`Self::begin_prompt_submission`]) or given back
-    /// ([`Self::give_back`]). One that did not arrive keeps its message id as long as nothing in it was changed; the
-    /// same words sent while it is on its way are another message.
+    /// ([`Self::give_back`]). It is a message of its own, also where the draft is one that did not arrive.
     pub fn prepare_prompt_submission(
         &mut self,
         key: &DraftKey,
@@ -752,39 +751,31 @@ impl SessionService {
         let has_comments = !self.snapshot.comments_of(key).is_empty();
         let draft = self.snapshot.drafts.get(key).cloned().or_else(|| has_comments.then(Draft::default));
         let draft = draft.ok_or(DomainError::NoDraft)?;
-        let again = self.sent_before(key, &directory, &draft);
-        let latest = || self.snapshot.latest_submission(key).filter(|sent| self.snapshot.came_back(sent));
-        let prior = again.or_else(latest);
-        let parts = self.prompt_parts(key, &draft, prior);
+        let parts = self.prompt_parts(key, &draft);
         let (parts, comments) = self.snapshot.with_comments(key, &draft.text, parts, is_outdated);
-        let previous = prior.map(|sent| PreviousSubmission {
-            snapshot: &sent.submission,
-            picked_agent: sent.confirmed.agent.as_deref(),
-            attachment_revisions: &sent.confirmed.revisions,
-        });
+        // The chat that a message which came back may have begun is begun once.
+        let may_be_begun = || {
+            let sent = self.snapshot.latest_submission(key).filter(|sent| self.snapshot.came_back(sent))?;
+            sent.submission.session_id.clone().filter(|_| sent.submission.directory == directory)
+        };
+        let session_id = key.session.clone().or_else(|| self.snapshot.begins(key, &directory)).or_else(may_be_begun);
         let input = PromptInput {
-            session_id: key.session.clone().or_else(|| self.snapshot.begins(key, &directory)),
+            session_id,
             directory,
             origin,
             text: draft.text.clone(),
             parts,
-            picked_agent: draft.agent.clone(),
             agent: self.agent_to_name(key, &draft),
             tier: self.snapshot.tier(key),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
-            attachment_revisions: draft.revisions.clone(),
         };
-        let submission = prepare_submission(previous, input, ids)?;
+        let submission = prepare_submission(input, ids)?;
         let pressed = self.snapshot.unsent.next_press();
-        let before = self.snapshot.submissions.get(&submission.message_id);
-        let is_unclear = before.is_some_and(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }))
-            && self.snapshot.may_have_gone(&submission.message_id);
         let (starts_chat, ends_edit) = (key.session.is_none(), self.snapshot.aside.contains_key(key));
         let key = key.clone();
-        let (repeats, unclear) = self.repeats(&key, &submission);
-        let messages = unclear.iter().map(|sent| &sent.submission.message_id).chain([&submission.message_id]);
-        let commands = self.snapshot.commands_of(messages);
+        let (repeats, unclear) = self.repeats(&key);
+        let commands = self.snapshot.commands_of(unclear.iter().map(|sent| &sent.submission.message_id));
         let prepared = PreparedPrompt {
             key,
             pressed,
@@ -796,7 +787,7 @@ impl SessionService {
             comments,
             repeats,
             unclear,
-            is_unclear,
+            is_unclear: false,
         };
         if let Some(lifted) = self.lifted.as_ref().filter(|lifted| lifted.key == prepared.key) {
             let message = prepared.submission.message_id.clone();
@@ -807,24 +798,6 @@ impl SessionService {
             self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
         }
         Ok(prepared)
-    }
-
-    /// The message with the content of `draft` that was sent from there, came back and did not arrive,
-    /// as far as anybody knows. Decided purely by comparing content at send press, never by keystroke history.
-    fn sent_before(&self, key: &DraftKey, directory: &CanonicalDirectory, draft: &Draft) -> Option<&SubmissionRecord> {
-        // Its window can be another one by now: the draft says which messages it has.
-        let back = self.back.get(key).map(Vec::as_slice).unwrap_or_default();
-        let is_there = |sent: &SubmissionRecord| back.iter().any(|back| back.message == sent.submission.message_id);
-        let before = self.snapshot.submissions.values().filter(|sent| {
-            let had = &sent.confirmed;
-            self.snapshot.came_back(sent)
-                && (sent.key == *key || is_there(sent))
-                && sent.submission.directory == *directory
-                && same_revisions(&had.revisions, &draft.revisions)
-                && (&had.text, &had.attachments, &had.agent, &had.model, &had.variant)
-                    == (&draft.text, &draft.attachments, &draft.agent, &draft.model, &draft.variant)
-        });
-        before.max_by_key(|sent| sent.pressed)
     }
 
     /// Records that `prepared` is on its way to the engine.
@@ -871,6 +844,7 @@ impl SessionService {
                 failures: 0,
                 retry_at_ms: None,
                 files_at_press: BTreeMap::new(),
+                is_replaced: false,
                 has_begun: false,
                 beside: BTreeSet::new(),
             };
@@ -959,6 +933,7 @@ impl SessionService {
         if is_unknown.is_none() {
             self.snapshot.submissions.remove(message_id);
             self.snapshot.outgoing.remove(message_id);
+            self.release_unused_latest(message_id);
             begins.into_iter().for_each(|session| self.snapshot.chat_not_begun(&session));
         } else {
             let mut drop_copy = None;
@@ -1026,10 +1001,13 @@ impl SessionService {
         receipt: PromptReceipt,
     ) -> Result<SubmitOutcome, DomainError> {
         if let Some(last) = receipt.arrived.last() {
+            receipt.arrived.iter().for_each(|earlier| self.is_there_after_all(earlier, message_id));
             let is_left = self.earlier_arrived(message_id, &receipt.arrived);
             for earlier in &receipt.arrived {
                 // One the engine reported meanwhile is settled.
-                self.settle_admitted(earlier).ok();
+                if let Ok(settled) = self.settle_admitted(earlier) {
+                    self.sync_outgoing_after_send_settled(earlier, &settled);
+                }
             }
             if !is_left {
                 return self.settle_admitted(last);
@@ -1120,8 +1098,8 @@ impl SessionService {
         self.settle_reconcile_probe(message_id, outcome)
     }
 
-    /// Applies what a read-only check found. A message that is not found may still come, and sent again it is the
-    /// same one. A command that left nothing by now never will: it was not sent.
+    /// Applies what a read-only check found. A message that is not found may still come, and is asked for once more before
+    /// what it says goes out again. A command that left nothing by now never will: it was not sent.
     pub fn settle_reconcile_probe(
         &mut self,
         message_id: &MessageId,
@@ -1815,33 +1793,34 @@ impl SessionService {
         }
     }
 
-    /// The parts of the next submission of `key`: each file, followed by its ready transcript.
-    /// A resend of the same text, files and attachment revisions reuses the parts sent before, so a
-    /// transcript that got ready meanwhile never changes the content (and the message id) of a retry.
-    fn prompt_parts(
-        &self,
-        key: &DraftKey,
-        draft: &Draft,
-        previous: Option<&SubmissionRecord>,
-    ) -> Vec<PromptPartSnapshotV1> {
+    /// The parts of the next submission of `key`: each file, followed by its ready transcript. That of a message which
+    /// came back goes along again with the same file: it is paid for, whoever holds the file by now.
+    fn prompt_parts(&self, key: &DraftKey, draft: &Draft) -> Vec<PromptPartSnapshotV1> {
+        let back = self.back_in(key);
+        let before: Vec<_> = back.iter().filter_map(|back| self.snapshot.submissions.get(&back.message)).collect();
+        let heard = |file: &AttachmentRef| {
+            let of = |sent: &&SubmissionRecord| {
+                let is_it = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url, .. } if *url == file.url);
+                let mut parts = sent.submission.parts.iter().skip_while(|part| !is_it(part)).skip(1);
+                let is_transcript = |part: &&PromptPartSnapshotV1| {
+                    matches!(part, PromptPartSnapshotV1::Text { .. }) && !is_comments(part)
+                };
+                parts.next().filter(is_transcript).cloned()
+            };
+            let had = |sent: &&&SubmissionRecord| {
+                same_revision(sent.confirmed.revisions.get(&file.url), draft.revisions.get(&file.url))
+            };
+            before.iter().filter(had).find_map(of)
+        };
         let files = draft.parts();
-        let mentioned = mention_parts(&draft.text, &draft.mentions);
-        if let Some(previous) = previous.filter(|sent| same_revisions(&sent.confirmed.revisions, &draft.revisions)) {
-            let is_transcript = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { .. });
-            let before = previous.submission.parts.iter().filter(|part| !is_transcript(part));
-            if previous.submission.text == draft.text && before.eq(files.iter().chain(&mentioned)) {
-                return previous.submission.parts.clone();
-            }
-        }
         let mut parts = Vec::with_capacity(files.len());
         for (attachment, file) in draft.attachments.iter().zip(files) {
             parts.push(file);
             let label = attachment.filename.as_deref().unwrap_or(&attachment.url);
-            if let Some(binding) = self.snapshot.media.binding(key, &attachment.url, label) {
-                parts.push(binding.prompt_part());
-            }
+            let transcript = self.snapshot.media.binding(key, &attachment.url, label);
+            parts.extend(transcript.map(|binding| binding.prompt_part()).or_else(|| heard(attachment)));
         }
-        parts.extend(mentioned);
+        parts.extend(mention_parts(&draft.text, &draft.mentions));
         parts
     }
 

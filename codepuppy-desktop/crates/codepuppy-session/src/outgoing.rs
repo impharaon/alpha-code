@@ -346,6 +346,8 @@ pub struct OutgoingRecord {
     pub(crate) retry_at_ms: Option<RetryWait>,
     /// What its files were at the press, by their addresses. One of which nothing is known goes out as it is.
     pub files_at_press: BTreeMap<String, Sha256Digest>,
+    /// An engine has another message that says the same: out of its own engine it comes back into no draft.
+    pub(crate) is_replaced: bool,
     /// The engine began what it calls ([`SessionService::call_begins`]).
     pub(crate) has_begun: bool,
     /// The commands an engine may have been at since this send began: what comes into the chat from then on can be
@@ -377,6 +379,7 @@ impl OutgoingRecord {
             failures: 0,
             retry_at_ms: None,
             files_at_press: BTreeMap::new(),
+            is_replaced: false,
             has_begun: false,
             beside: BTreeSet::new(),
         }
@@ -538,6 +541,18 @@ impl OutgoingRecord {
 
     pub const fn is_from_restart(&self) -> bool {
         self.from_restart
+    }
+
+    /// Whether it is on its way out of the engine that has it, which may not have heard of that yet.
+    pub(crate) fn is_taken_out(&self) -> bool {
+        matches!(self.place, OutgoingPlace::Leaving { .. })
+            || matches!(self.active_step, Some(ActiveStep::Withdraw { .. }))
+    }
+
+    /// Whether no engine was given it, nor is being given it now.
+    pub(crate) fn is_with_none(&self) -> bool {
+        matches!(self.place, OutgoingPlace::Here { .. } | OutgoingPlace::Going { .. })
+            && !matches!(self.active_step, Some(ActiveStep::Send { .. }))
     }
 
     /// Whether it waits here, or is asked for or taken back before anything goes out: what the page shows as waiting,
@@ -935,24 +950,32 @@ impl SessionService {
         self.outlived.extend(self.snapshot.outgoing.keys().cloned());
     }
 
-    /// `id` is here again. Whether it goes on by itself is up to [that](Self::nothing_goes_on_by_itself).
-    fn is_here_again(&mut self, id: &MessageId) {
+    /// `id` is here again. Whether it goes on by itself is up to [that](Self::nothing_goes_on_by_itself). What the user
+    /// sent once more meanwhile, or has in a draft, goes out as that and not as this one: whether it is still to go.
+    fn is_here_again(&mut self, id: &MessageId) -> bool {
+        if self.snapshot.outgoing.get(id).is_some_and(|rec| rec.is_with_none() && self.is_said_again(rec)) {
+            self.finish_outgoing_return_to_draft(id);
+            return false;
+        }
         if self.outlived.contains(id)
             && let Some(record) = self.snapshot.outgoing.get_mut(id)
         {
             record.rests();
         }
+        true
     }
 
     /// Records the user's wish (`Drop`, `BackToDraft`, `Now`) on `id`. Returns `true` if `id` is tracked.
     pub fn set_outgoing_wish(&mut self, id: &MessageId, wish: OutgoingWish) -> bool {
         let mut purge_copy = None;
+        let mut made_of = Vec::new();
         {
             let Some(record) = self.snapshot.outgoing.get_mut(id) else { return false };
             self.outlived.remove(id);
             record.wish = wish;
             record.retry_at_ms = None;
             record.disk_dirty = true;
+            made_of.extend(record.repeats.iter().map(|repeated| repeated.message.clone()));
             if wish == OutgoingWish::Drop {
                 let was_in_draft = record.is_in_draft();
                 let copy = record.clone();
@@ -968,6 +991,16 @@ impl SessionService {
         }
         if let Some(rec_copy) = purge_copy {
             self.purge_draft_copies_of(id, &rec_copy);
+        }
+        // An engine may have it as the message it was before the user sent it again: that is taken back with it, and no more
+        // once it is to go out after all.
+        let is_taken_back = |wish| matches!(wish, OutgoingWish::Drop | OutgoingWish::BackToDraft);
+        let is_meant = |rec: &OutgoingRecord| {
+            rec.wish != wish && !rec.is_replaced && (is_taken_back(wish) || is_taken_back(rec.wish))
+        };
+        made_of.retain(|earlier| self.snapshot.outgoing.get(earlier).is_some_and(is_meant));
+        for earlier in made_of {
+            self.set_outgoing_wish(&earlier, wish);
         }
         self.snapshot.sync_outgoing_to_unsent();
         true
@@ -1004,7 +1037,9 @@ impl SessionService {
     /// The user wants the message `item` sent now, in `tier` when the chat may be in another one.
     pub(crate) fn wants_now(&mut self, item: &InboxItemId, tier: Option<PermissionTier>) {
         let Ok(id) = MessageId::new(item.as_str()) else { return };
-        if !self.set_outgoing_wish(&id, OutgoingWish::Now) {
+        // What it says went out as a later one.
+        let is_replaced = self.snapshot.outgoing.get(&id).is_some_and(|rec| rec.is_replaced);
+        if is_replaced || !self.set_outgoing_wish(&id, OutgoingWish::Now) {
             return;
         }
         if let Some((rec, tier)) = self.snapshot.outgoing.get_mut(&id).zip(tier) {
@@ -1091,8 +1126,9 @@ impl SessionService {
                 {
                     self.snapshot.forget_admitted(&session, id);
                 }
-                self.is_here_again(id);
-                self.snapshot.submissions.remove(id);
+                if self.is_here_again(id) {
+                    self.snapshot.submissions.remove(id);
+                }
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::PrepareEngine { .. } => {}
@@ -1318,8 +1354,9 @@ impl SessionService {
                                 rec.saved_for = None;
                                 rec.disk_dirty = true;
                             }
-                            self.is_here_again(id);
-                            self.snapshot.submissions.remove(id);
+                            if self.is_here_again(id) {
+                                self.snapshot.submissions.remove(id);
+                            }
                             self.snapshot.sync_outgoing_to_unsent();
                             if wish == OutgoingWish::Now {
                                 self.makes_room_for(id);
@@ -1340,10 +1377,28 @@ impl SessionService {
         }
     }
 
+    /// The message `id` does not go out. A command whose chat was looked at and that did not go there since is with no
+    /// engine, whichever it was on its way to, and what comes in its chat is of the others there.
+    fn stops_before_it_goes(&mut self, id: &MessageId) {
+        let Snapshot { outgoing, commands, .. } = &mut self.snapshot;
+        let Some(rec) = outgoing.get_mut(id).filter(|_| commands.contains_key(id)) else { return };
+        let is_with_none =
+            !rec.is_unclear && !rec.from_restart && !matches!(rec.active_step, Some(ActiveStep::Send { .. }));
+        if is_with_none && matches!(rec.place, OutgoingPlace::Going { .. }) {
+            rec.place = OutgoingPlace::Here { prior_engine: None };
+            commands.values_mut().for_each(|of| drop(of.sent.others.remove(id)));
+            outgoing.values_mut().for_each(|rec| rec.beside.retain(|other| other != id));
+        }
+    }
+
     /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and any draft.
     pub(crate) fn finish_outgoing_drop(&mut self, id: &MessageId) {
+        self.stops_before_it_goes(id);
         if let Some(rec) = self.snapshot.outgoing.remove(id) {
             self.purge_draft_copies_of(id, &rec);
+            if let Some(session) = &rec.submission.session_id {
+                self.snapshot.forget_admitted(session, id);
+            }
             if rec.key.session.is_none()
                 && let Some(session) = &rec.submission.session_id
                 && !self.snapshot.is_admitted(id)
@@ -1358,8 +1413,10 @@ impl SessionService {
 
     /// Completes returning `id` to its draft (in the composer, or beside it while something newer is written)
     /// and removes `id` from `outgoing`. If `id` had already been sent toward an engine (e.g. restored after
-    /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord` so resending reuses `id`.
+    /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord`: it is asked for before its words go
+    /// out again.
     pub fn finish_outgoing_return_to_draft(&mut self, id: &MessageId) {
+        self.stops_before_it_goes(id);
         let Some(mut rec) = self.snapshot.outgoing.remove(id) else {
             self.snapshot.submissions.remove(id);
             self.release_unused_latest(id);
@@ -1368,6 +1425,7 @@ impl SessionService {
         if let Some(session) = &rec.submission.session_id {
             self.snapshot.forget_admitted(session, id);
         }
+        let is_said_again = rec.is_replaced || self.is_said_again(&rec);
         if rec.place.engine().is_some() || rec.is_unclear {
             // An engine may have it, so the draft goes by its id: said before the draft is written, which keeps that for
             // the next run too.
@@ -1375,13 +1433,15 @@ impl SessionService {
             let cause = codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed;
             (sent.state, sent.unconfirmed) = (SubmissionState::Unconfirmed { cause }, Some(cause));
             self.snapshot.submissions.insert(id.clone(), sent);
-            if !rec.is_in_draft() {
+            if !rec.is_in_draft() && !is_said_again {
                 rec.key = self.put_back(rec.to_prepared());
             }
             if let Some(sent) = self.snapshot.submissions.get_mut(id) {
                 sent.key = rec.key.clone();
             }
-            self.snapshot.latest.insert(rec.key.clone(), id.clone());
+            if !is_said_again {
+                self.snapshot.latest.insert(rec.key.clone(), id.clone());
+            }
             if let Some(ActiveStep::Withdraw { engine } | ActiveStep::Ask { engine }) = rec.active_step {
                 // It ends before the message goes out again: else it takes that one from the queue.
                 rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::Cleared };
@@ -1389,7 +1449,9 @@ impl SessionService {
                 self.snapshot.outgoing.insert(id.clone(), rec);
             }
         } else {
-            self.put_back(rec.to_prepared());
+            if !is_said_again {
+                self.put_back(rec.to_prepared());
+            }
             if rec.key.session.is_none()
                 && let Some(session) = &rec.submission.session_id
                 && !self.snapshot.is_admitted(id)
@@ -1402,8 +1464,23 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
+    /// `id` may be no submission any more. A composer that was about it is about the last message again that came back
+    /// into it and that nobody knows the outcome of.
     pub(crate) fn release_unused_latest(&mut self, id: &MessageId) {
-        self.snapshot.latest.retain(|_, latest| latest != id || self.snapshot.submissions.contains_key(id));
+        let Snapshot { latest, submissions, .. } = &self.snapshot;
+        if submissions.contains_key(id) {
+            return;
+        }
+        let about = latest.iter().filter(|(_, latest)| *latest == id).map(|(key, _)| key.clone());
+        for key in about.collect::<Vec<_>>() {
+            let sent = |back: &Repeated| self.snapshot.submissions.get(&back.message);
+            let is_unknown = |sent: &SubmissionRecord| matches!(sent.state, SubmissionState::Unconfirmed { .. });
+            let before = self.back_in(&key).into_iter().rfind(|back| sent(back).is_some_and(is_unknown));
+            match before {
+                Some(back) => _ = self.snapshot.latest.insert(key, back.message),
+                None => _ = self.snapshot.latest.remove(&key),
+            }
+        }
     }
 
     fn make_admitted_submission_record(&self, rec: &OutgoingRecord) -> SubmissionRecord {
@@ -1440,6 +1517,7 @@ impl SessionService {
         }
         let removed = self.snapshot.outgoing.remove(id);
         self.purge_draft_copies_by_id(id, removed.as_ref());
+        self.goes_on_without(id);
         self.snapshot.sync_outgoing_to_unsent();
     }
 
@@ -1464,11 +1542,11 @@ impl SessionService {
         }
 
         for key in keys_to_clean {
+            let back = self.back_in(&key);
             let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
-            let back = self.back.get(&key).map(Vec::as_slice).unwrap_or_default();
             let is_back = back.iter().any(|repeated| is_gone(&repeated.message));
             if is_back {
-                draft.text = without(&draft.text, back, is_gone);
+                draft.text = without(&draft.text, &back, is_gone);
                 if let Some(rec) = rec {
                     draft.attachments.retain(|file| {
                         !rec.confirmed.attachments.contains(file)
@@ -1500,10 +1578,10 @@ impl SessionService {
                 self.snapshot.drafts.insert(key.clone(), draft);
             }
             if let Some(back) = self.back.get_mut(&key) {
-                back.retain(|repeated| !is_back || !is_gone(&repeated.message));
+                back.retain(|repeated| !is_gone(&repeated.message));
             }
             if is_back {
-                let remaining = self.back.get(&key).cloned().unwrap_or_default();
+                let remaining = self.back_in(&key);
                 self.snapshot.keep_unsent_with_back(&key, &remaining, &mut self.typed);
             }
             self.release_attachments(&key);

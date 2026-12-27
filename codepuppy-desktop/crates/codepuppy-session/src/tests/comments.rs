@@ -214,7 +214,7 @@ fn only_what_went_along_is_gone() {
 }
 
 #[test]
-fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_as_the_same_one() {
+fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_with_them() {
     let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
     write(&mut sessions, &chat, "看一下");
     let one = sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), String::from("one"));
@@ -223,13 +223,12 @@ fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_as_the_same_one(
     for receipt in [PromptReceipt::from(definite(DefiniteSendError::Conflict)), unknown] {
         let before = send(&mut sessions, &chat, &ids, receipt);
         assert_eq!(notes(&sessions, &chat), ["one"]);
-        assert_eq!(would_send(&mut sessions, &chat, &ids), before);
+        let again = would_send(&mut sessions, &chat, &ids);
+        assert_ne!(again.message_id, before.message_id);
+        assert_eq!(PromptSubmissionSnapshot { message_id: before.message_id.clone(), ..again }, before);
     }
-    // With another comment it is another message, also when only that is new.
-    let before = would_send(&mut sessions, &chat, &ids);
     sessions.rewrite_comment(&chat, one, String::from("one, but better"));
     let after = would_send(&mut sessions, &chat, &ids);
-    assert_ne!(after.message_id, before.message_id);
     assert_eq!(texts(&after).len(), 1, "the comments as they were are not in it");
     sessions.remove_comment(&chat, one);
     assert_eq!(texts(&would_send(&mut sessions, &chat, &ids)), Vec::<&str>::new());

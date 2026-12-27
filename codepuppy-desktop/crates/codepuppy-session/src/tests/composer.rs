@@ -343,10 +343,11 @@ impl PromptReconcilePort for Losing {
     }
 }
 
-/// The engine would run a command as often as it is asked to. One nobody knows the outcome of is looked for by
-/// what its chat had before it first ran, and it runs again only when the user sends it again and it left nothing.
+/// The engine would run a command as often as it is asked to. One nobody knows the outcome of never runs again by
+/// itself. Sent again by the user it is another one: it is looked for by what its chat had before it ran, and runs
+/// unless that says it did already.
 #[test]
-fn a_command_nobody_heard_of_is_looked_for_before_it_runs_again() {
+fn a_command_nobody_heard_of_is_looked_for_before_the_user_runs_it_again() {
     let ids = SequentialIdMint::default();
     let engine =
         Losing { ran: Mutex::default(), looked: Mutex::default(), found: ReconcileOutcome::StillUnknown.into() };
@@ -361,11 +362,13 @@ fn a_command_nobody_heard_of_is_looked_for_before_it_runs_again() {
     };
     let kept = Some(String::from("/deploy now"));
     assert_eq!(send(ReconcileOutcome::StillUnknown), (true, 1, kept.clone()));
-    assert_eq!(send(ReconcileOutcome::StillUnknown), (true, 1, kept.clone()), "it may have run");
-    assert_eq!(send(ReconcileOutcome::Absent), (true, 2, kept), "it left nothing");
-    assert_eq!(send(ReconcileOutcome::Accepted), (false, 2, None));
+    assert_eq!(send(ReconcileOutcome::StillUnknown), (true, 2, kept.clone()), "the user wants it");
+    assert_eq!(send(ReconcileOutcome::Absent), (true, 3, kept), "it left nothing");
+    assert_eq!(send(ReconcileOutcome::Accepted), (false, 3, None));
     let looked = engine.looked.lock().unwrap();
-    assert!(looked.iter().all(|sent| sent.messages.contains("msg_before_run_1")), "{looked:?}");
+    assert!(looked[0].messages.contains("msg_before_run_1"), "{looked:?}");
+    let before = |sent: &SentCommand| (1..=3).any(|run| sent.messages.contains(&format!("msg_before_run_{run}")));
+    assert!(looked.iter().all(before), "{looked:?}");
 }
 
 /// The engine takes no id for a command, so what it is known by is on the disk before it goes out: the run after this
@@ -416,6 +419,11 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
             sessions.begin_outgoing_step(&OutgoingStep::ReturnToDraft { id });
             assert_eq!(sessions.snapshot().drafts[&chat].text, "/deploy now");
             assert!(sessions.snapshot().call_in(&session("ses_1")).is_none());
+            // No engine ever had it.
+            let snapshot = sessions.snapshot();
+            assert_eq!((snapshot.submissions.len(), snapshot.outgoing.len(), snapshot.commands.len()), (0, 0, 0));
+            let again = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+            assert_eq!((again.unclear.len(), again.looked()), (0, None), "it goes as if it was never sent");
             continue;
         }
         let written = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
@@ -564,7 +572,7 @@ fn what_another_command_makes_is_no_sign_of_one_that_never_went_out() {
             continue;
         }
 
-        // Nobody asks once more what became of one that did nothing: sent again it looks at its chat, and goes.
+        // Sent again it is another one, which looks at its chat itself.
         if is_seen_to {
             (1..=3).for_each(|_| asked(&mut sessions, QueuedProbe::StillUnknown));
         } else {
@@ -573,8 +581,7 @@ fn what_another_command_makes_is_no_sign_of_one_that_never_went_out() {
         sessions.apply(Command::ChatShown { key: chat(3) }).unwrap();
         assert_eq!(sessions.snapshot().drafts[&chat(3)].text, "/init");
         let again = sessions.prepare_prompt_submission(&chat(3), dir(), PromptOrigin::Composer, &ids).unwrap();
-        let before = is_seen_to.then(|| known(&sessions, &first));
-        assert_eq!(again.looked(), before.as_ref().map(Looked::Kept), "{what}");
+        assert_eq!(again.looked(), None, "{what}");
     }
 }
 
@@ -773,8 +780,8 @@ fn a_chat_begins_with_what_its_first_command_asks() {
     assert_eq!(on_its_way.iter().map(|sent| sent.said.text.as_str()).collect::<Vec<_>>(), ["/deploy now"]);
 }
 
-/// A prompt that is held back before the engine is no submission, unless it went out before: that it may have
-/// arrived is not forgotten.
+/// A prompt that is held back before the engine is no submission. That the one it was before may have arrived is not
+/// forgotten.
 #[test]
 fn holding_a_prompt_back_forgets_nothing_of_it() {
     let (engine, ids) = (
@@ -790,11 +797,21 @@ fn holding_a_prompt_back_forgets_nothing_of_it() {
         sessions.prompt_not_sent(&message);
         sessions.snapshot().submissions.get(&message).map(|record| record.state)
     };
+    let may_have_arrived = |sessions: &mut SessionService| {
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let unclear: Vec<_> = sent.unclear.iter().map(|sent| sent.submission.message_id.clone()).collect();
+        sessions.give_back(sent);
+        unclear
+    };
     sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/etc/hosts is empty") }).unwrap();
     assert_eq!(hold_back(&mut sessions), None);
     sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
-    let unknown = Some(SubmissionState::Unconfirmed { cause: AmbiguousCause::Timeout });
-    assert_eq!((hold_back(&mut sessions), hold_back(&mut sessions)), (unknown, unknown));
+    for _ in 0..2 {
+        assert_eq!(hold_back(&mut sessions), None);
+        let shown = sessions.snapshot().composed_submission(&chat).map(|sent| sent.submission.message_id.clone());
+        assert_eq!(shown.as_ref(), engine.sent_ids().first(), "the page still says that nobody knows");
+        assert_eq!(may_have_arrived(&mut sessions), engine.sent_ids());
+    }
 }
 
 /// The first message of a new chat that is held back starts none: there is no chat yet for anybody to see.

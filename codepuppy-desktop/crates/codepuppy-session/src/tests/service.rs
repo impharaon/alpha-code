@@ -201,20 +201,20 @@ fn ambiguous_unconfirmed_keeps_draft_and_message_id_and_never_resends() {
 }
 
 #[test]
-fn user_retry_after_unconfirmed_reuses_the_message_id_and_appears_once() {
+fn what_is_sent_again_after_an_unknown_outcome_is_another_message_and_is_asked_for_first() {
     let mut sessions = SessionService::new();
     let ids = SequentialIdMint::default();
     let a = key(1, Some("ses_1"));
     write_draft(&mut sessions, &a, TEXT);
     let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::StillUnknown);
     let first = message_of(&submit(&mut sessions, &a, &engine, &ids));
-    // The user presses send again on the unchanged draft: same message id, engine dedupes.
     engine.answer_next(PromptAdmission::Admitted);
-    let retry = submit(&mut sessions, &a, &engine, &ids);
-    assert_eq!(message_of(&retry), first);
-    assert_eq!(engine.sent_ids(), vec![first.clone(), first.clone()]);
-    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![first]);
-    assert!(sessions.snapshot().submissions.is_empty());
+    let retry = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    assert_ne!(retry, first);
+    assert_eq!(engine.sent_ids(), vec![first.clone(), retry.clone()]);
+    assert!(engine.probed.lock().unwrap().iter().any(|(_, id)| *id == first), "before its words go out again");
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![retry]);
+    assert!(sessions.snapshot().outgoing.keys().all(|id| *id != first), "no draft has it any more");
     assert!(!sessions.snapshot().drafts.contains_key(&a));
 }
 
@@ -282,7 +282,7 @@ fn new_content_after_unconfirmed_mints_a_new_id_and_keeps_the_old_one_reconcilab
 }
 
 #[test]
-fn superseded_refusal_is_dropped_and_retry_after_refusal_reuses_the_id() {
+fn superseded_refusal_is_dropped() {
     let mut sessions = SessionService::new();
     let ids = SequentialIdMint::default();
     let a = key(1, Some("ses_1"));
@@ -293,15 +293,16 @@ fn superseded_refusal_is_dropped_and_retry_after_refusal_reuses_the_id() {
     );
     let first = message_of(&submit(&mut sessions, &a, &engine, &ids));
     let again = message_of(&submit(&mut sessions, &a, &engine, &ids));
-    assert_eq!(again, first, "unchanged content keeps its id after a definite refusal");
+    assert_ne!(again, first);
+    assert!(!sessions.snapshot().submissions.contains_key(&first), "nothing left to reconcile for a refusal");
     assert_eq!(
-        sessions.snapshot().submissions[&first].state,
+        sessions.snapshot().submissions[&again].state,
         SubmissionState::Rejected { error: DefiniteSendError::Conflict }
     );
     sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("改正后的输入") }).unwrap();
     let corrected = message_of(&submit(&mut sessions, &a, &engine, &ids));
-    assert_ne!(corrected, first);
-    assert!(!sessions.snapshot().submissions.contains_key(&first), "nothing left to reconcile for a refusal");
+    assert_ne!(corrected, again);
+    assert!(!sessions.snapshot().submissions.contains_key(&again), "nothing left to reconcile for a refusal");
 }
 
 #[test]

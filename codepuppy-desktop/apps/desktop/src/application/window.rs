@@ -219,28 +219,6 @@ impl DesktopHost {
         is_late || is_new || shown != Some((&published.ui, published.state))
     }
 
-    #[cfg(test)]
-    pub(crate) fn stale_facts(&self, window: WindowId) -> String {
-        let core = self.core.borrow();
-        let Some(state) = core.windows.get(&window) else { return String::from("window_closed") };
-        let published = core.settings.shared_snapshot();
-        let shown = state.presented.as_ref().map(|presented| (&presented.settings, presented.document));
-        let now = core.kernel.clock.now_utc();
-        let sidebar_late = state.presented.as_ref().is_some_and(|presented| presented.sidebar.is_late(now));
-        let settings_differ = shown != Some((&published.ui, published.state));
-        let generation_older = state.rendered_generation != core.kernel.generation;
-        let redraws = super::kernel::redraw_trace::format_since(state.rendered_generation);
-        format!(
-            "is_changed={}, generation_older={} ({}->{}), settings_differ={}, sidebar_late={}, redraws={redraws}",
-            state.is_changed,
-            generation_older,
-            state.rendered_generation,
-            core.kernel.generation,
-            settings_differ,
-            sidebar_late,
-        )
-    }
-
     /// Takes a press on the frame of `window` itself: a mode, the toggle of the rail or the edge of a column.
     pub(crate) fn frame_intent(&self, window: WindowId, intent: FrameIntent) {
         match intent {

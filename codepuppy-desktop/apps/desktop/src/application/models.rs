@@ -3907,15 +3907,13 @@ mod tests {
         host.poll_background();
 
         let redrew_off_page = host.is_stale(p1.window);
-        let facts = host.stale_facts(p1.window);
         let form = host.core.borrow().windows.get(&p1.window).unwrap().parts.models().form().cloned().unwrap();
         drop(hold_engine);
         host.flush_background();
         host.poll_background();
         assert_eq!(
             (redrew_off_page, form.name.as_str(), form.base_url.as_str(), form.is_behind),
-            (false, "二窗实验室", NEW_URL, true),
-            "{facts}"
+            (false, "二窗实验室", NEW_URL, true)
         );
     }
 

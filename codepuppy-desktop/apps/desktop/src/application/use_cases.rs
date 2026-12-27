@@ -136,13 +136,6 @@ macro_rules! use_cases {
         /// What a background job came to, for the use case that asked.
         pub(super) enum HostReceipt { $($case(Settle<$scope>),)+ }
 
-        #[cfg(test)]
-        impl HostReceipt {
-            pub(super) const fn use_case_name(&self) -> &'static str {
-                match self { $(Self::$case(_) => stringify!($scope),)+ }
-            }
-        }
-
         /// Something a use case is asked to do.
         pub(super) enum HostEffect {
             /// `window` says why something failed that it did not ask for itself just now.

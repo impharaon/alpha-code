@@ -304,8 +304,6 @@ impl Kernel {
         locale: Locale,
         timeline: StartupTimeline,
     ) -> Self {
-        #[cfg(test)]
-        redraw_trace::clear();
         let waker = Waker::default();
         Self {
             lanes: Lanes::start(&diagnostics, &writes, &waker),
@@ -376,10 +374,8 @@ impl Kernel {
     }
 
     /// Something any window may show changed.
-    pub(super) fn redraw(&mut self) {
+    pub(super) const fn redraw(&mut self) {
         self.generation += 1;
-        #[cfg(test)]
-        redraw_trace::note_redraw(self.generation);
     }
 
     pub(super) const fn root(&self) -> u64 {
@@ -405,112 +401,5 @@ impl Kernel {
     /// `window` closed.
     pub(super) fn window_gone(&mut self, window: WindowId) {
         self.asked.retain(|(of, _), _| *of != Some(window));
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod redraw_trace {
-    use std::cell::RefCell;
-
-    use super::receipts::Ticket;
-    use super::use_cases::HostReceipt;
-    use super::{LaneName, Scope};
-    use crate::runtime::LaneOutcome;
-
-    #[derive(Clone, Debug)]
-    pub(crate) struct TicketRedraw {
-        lane: Option<LaneName>,
-        use_case: &'static str,
-        scopes: &'static [Scope],
-    }
-
-    impl std::fmt::Display for TicketRedraw {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "Ticket.draws_all(lane={:?}, use_case={}, scopes={:?})", self.lane, self.use_case, self.scopes)
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    pub(crate) struct RedrawEntry {
-        generation: u64,
-        tickets: Vec<TicketRedraw>,
-    }
-
-    impl std::fmt::Display for RedrawEntry {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            if self.tickets.is_empty() {
-                write!(f, "gen={} Kernel::redraw(direct)", self.generation)
-            } else {
-                let joined: Vec<String> = self.tickets.iter().map(ToString::to_string).collect();
-                write!(f, "gen={} [{}]", self.generation, joined.join(", "))
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct TraceState {
-        absorbing_lane: Option<LaneName>,
-        pending_tickets: Vec<TicketRedraw>,
-        redraws: Vec<RedrawEntry>,
-    }
-
-    thread_local! {
-        static TRACE: RefCell<TraceState> = RefCell::new(TraceState::default());
-    }
-
-    pub(crate) fn clear() {
-        TRACE.with(|t| *t.borrow_mut() = TraceState::default());
-    }
-
-    pub(crate) fn set_absorbing_lane(lane: Option<LaneName>) {
-        TRACE.with(|t| t.borrow_mut().absorbing_lane = lane);
-    }
-
-    pub(crate) fn end_absorb() {
-        TRACE.with(|t| t.borrow_mut().absorbing_lane = None);
-    }
-
-    pub(crate) fn note_outcome(outcome: &LaneOutcome<Option<HostReceipt>, Ticket>) {
-        if !outcome.meta().draws_all() {
-            return;
-        }
-        let scopes = outcome.meta().within();
-        let use_case = match outcome {
-            LaneOutcome::Completed { result: Some(receipt), .. } => receipt.use_case_name(),
-            LaneOutcome::Completed { meta, result: None } | LaneOutcome::NotBegun { meta } => {
-                meta.fallback_use_case_name()
-            }
-            LaneOutcome::Aborted { meta } => meta.lost_use_case_name(),
-        };
-        TRACE.with(|t| {
-            let mut s = t.borrow_mut();
-            let lane = s.absorbing_lane;
-            s.pending_tickets.push(TicketRedraw { lane, use_case, scopes });
-        });
-    }
-
-    pub(crate) fn note_redraw(generation: u64) {
-        TRACE.with(|t| {
-            let mut s = t.borrow_mut();
-            let tickets = std::mem::take(&mut s.pending_tickets);
-            s.redraws.push(RedrawEntry { generation, tickets });
-            if s.redraws.len() > 512 {
-                let drain = s.redraws.len() - 256;
-                s.redraws.drain(0..drain);
-            }
-        });
-    }
-
-    pub(crate) fn format_since(rendered_generation: u64) -> String {
-        TRACE.with(|t| {
-            let items: Vec<String> = t
-                .borrow()
-                .redraws
-                .iter()
-                .filter(|r| r.generation > rendered_generation)
-                .map(ToString::to_string)
-                .collect();
-            format!("[{}]", items.join("; "))
-        })
     }
 }

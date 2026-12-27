@@ -54,7 +54,7 @@ pub use deeplink::{
 pub use files::{
     ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
     FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, is_protected_path,
+    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, is_protected_path, ways_to,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
@@ -567,7 +567,7 @@ mod work {
     use codepuppy_contracts::primitives::{LeaseId, RevisionToken, Sha256Digest};
 
     use crate::commit::ObjectIdentity;
-    use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
+    use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome, TreeLimits};
     use crate::line_diff::changed;
 
     /// Lines of a draft a page lists at a time.
@@ -663,8 +663,7 @@ mod work {
     pub struct ParkedPage {
         /// The folder whose files it listed, by its path; empty for the open one.
         pub folder: String,
-        pub folder_limits: BTreeMap<String, usize>,
-        pub tree_row_limit: usize,
+        pub limits: TreeLimits,
         pub selected_change: Option<String>,
         pub selected_terminal: Option<LeaseId>,
         /// The file its preview was on.

@@ -49,11 +49,50 @@ pub struct TreeRow {
     pub kind: TreeRowKind,
 }
 
-/// How much of a tree is asked for: entries of long folders by their path, and rows of all.
+/// How much of a tree is asked for: entries of long folders by their path, and rows of all. The first batch of each
+/// unless a window asked for more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeLimits {
     pub folders: BTreeMap<String, usize>,
     pub rows: usize,
+}
+
+impl Default for TreeLimits {
+    fn default() -> Self {
+        Self { folders: BTreeMap::new(), rows: TREE_ROWS }
+    }
+}
+
+impl TreeLimits {
+    /// The most any of the windows asked for: one listing serves all of them.
+    pub fn most<'a>(asked: impl Iterator<Item = &'a Self>) -> Self {
+        let mut most = Self::default();
+        for limits in asked {
+            most.rows = most.rows.max(limits.rows);
+            for (folder, entries) in &limits.folders {
+                let known = most.folders.entry(folder.clone()).or_default();
+                *known = (*known).max(*entries);
+            }
+        }
+        most
+    }
+
+    /// Asks for the next batch of `folder` as well, going on from what is `shared` with the other windows. A tree that
+    /// is full with the `rows` it has needs room for them too.
+    pub fn ask_more(&mut self, folder: String, shared: &Self, rows: usize) {
+        let entries = shared.folders.get(&folder).copied().unwrap_or(FOLDER_ENTRIES);
+        self.folders.insert(folder, entries.saturating_add(FOLDER_ENTRIES));
+        if rows >= shared.rows {
+            self.rows = shared.rows.saturating_add(TREE_ROWS);
+        }
+    }
+}
+
+/// The opened folder, which has an empty path, and those on the way to `folder`, the last of them: a tree that is open
+/// there lists each.
+pub fn ways_to(folder: &str) -> Vec<String> {
+    let ends = folder.match_indices('/').map(|(at, _)| at).chain((!folder.is_empty()).then_some(folder.len()));
+    std::iter::once(String::new()).chain(ends.map(|end| folder[..end].to_owned())).collect()
 }
 
 /// Why git gave no answer or made no change.
@@ -819,6 +858,26 @@ mod tests {
         fn prefix(&self, _: &CanonicalDirectory) -> Result<String, GitError> {
             Err(GitError::NoRepository)
         }
+    }
+
+    #[test]
+    fn a_full_tree_grows_with_the_folder_that_asks_for_more() {
+        let src = || String::from("src");
+        let shares = |windows: &[&TreeLimits]| TreeLimits::most(windows.iter().copied());
+        let (mut first, mut second) = (TreeLimits::default(), TreeLimits::default());
+        first.ask_more(src(), &shares(&[&first, &second]), FOLDER_ENTRIES);
+        assert_eq!(first.folders, [(src(), 2 * FOLDER_ENTRIES)].into());
+        assert_eq!(first.rows, TREE_ROWS, "the tree has room for the next batch");
+        // The other window goes on from what is listed.
+        second.ask_more(src(), &shares(&[&first, &second]), TREE_ROWS);
+        assert_eq!(shares(&[&first, &second]), second);
+        assert_eq!((second.folders[&src()], second.rows), (3 * FOLDER_ENTRIES, 2 * TREE_ROWS));
+    }
+
+    #[test]
+    fn a_folder_is_listed_with_every_one_on_the_way_to_it() {
+        assert_eq!(ways_to(""), [""]);
+        assert_eq!(ways_to("src/bin/tools"), ["", "src", "src/bin", "src/bin/tools"]);
     }
 
     #[test]

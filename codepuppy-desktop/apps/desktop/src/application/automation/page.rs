@@ -1,15 +1,13 @@
 //! What a window does with the automations: which one it shows, what it writes, and which of its presses are
 //! on their way. A setting is saved as it is chosen, and its row says what became of that.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, Plan, ScheduleSpec, Summary, TaskEdit, TaskOptions, TaskSummary, derive_task_text,
-    hear_schedule_sentence, limits,
+    NewTaskDraft, PendingScheduleQuestion, PlanField, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
+    TaskSettingChange, TaskSummary, limits,
 };
-use codepuppy_contracts::entities::{AutomationId, StagedPromptRef};
+use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
@@ -17,9 +15,6 @@ use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInpu
 use super::changes::{Making, Wish};
 use super::*;
 use crate::windows::PageTextField;
-
-/// How long a row says that it was saved.
-const SAVED_FOR: Duration = Duration::from_millis(1500);
 
 /// A press that is on its way. The control that made it waits as long.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,203 +47,99 @@ impl Press {
     }
 }
 
-/// What the user chose for an automation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Change {
-    When(Plan),
-    InCloud(bool),
-    Project(CanonicalDirectory),
-    Notify(bool),
-    Limit(u16),
-    Name(String),
-    Prompt(String),
-}
+pub(crate) type Change = TaskSettingChange;
 
-impl Change {
-    const fn row(&self) -> Row {
-        match self {
-            Self::When(_) => Row::When,
-            Self::InCloud(_) => Row::Place,
-            Self::Project(_) => Row::Project,
-            Self::Notify(_) => Row::Notify,
-            Self::Limit(_) => Row::Limit,
-            Self::Name(_) => Row::Name,
-            Self::Prompt(_) => Row::Prompt,
-        }
-    }
-
-    /// Whether the cloud hears of it when it keeps the automation.
-    const fn is_told_to_the_cloud(&self) -> bool {
-        matches!(self, Self::When(_) | Self::InCloud(_) | Self::Name(_) | Self::Prompt(_))
-    }
-
-    /// What it changes of the task. Where that runs is not of it.
-    fn edit(&self) -> TaskEdit {
-        let edit = TaskEdit::default();
-        match self.clone() {
-            Self::When(plan) => TaskEdit { schedule: plan.schedule(), ..edit },
-            Self::InCloud(_) => edit,
-            Self::Project(project) => TaskEdit { project: Some(project), ..edit },
-            Self::Notify(notify) => TaskEdit { notify: Some(notify), ..edit },
-            Self::Limit(minutes) => TaskEdit { max_minutes: Some(minutes), ..edit },
-            Self::Name(name) => TaskEdit { name: Some(name), ..edit },
-            Self::Prompt(prompt) => TaskEdit { prompt: Some(prompt), ..edit },
-        }
+const fn row_of(change: &Change) -> Row {
+    match change {
+        Change::When(_) => Row::When,
+        Change::InCloud(_) => Row::Place,
+        Change::Project(_) => Row::Project,
+        Change::Notify(_) => Row::Notify,
+        Change::Limit(_) => Row::Limit,
+        Change::Name(_) => Row::Name,
+        Change::Prompt(_) => Row::Prompt,
     }
 }
 
-/// How saving went.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Saving {
-    UnderWay,
-    Done(MonotonicInstant),
-    Failed(HostError),
-}
-
-/// The last change of a row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RowEdit {
-    ticket: u64,
-    pub(crate) change: Change,
-    pub(crate) saving: Saving,
-}
-
-impl RowEdit {
-    /// It was saved a while ago: the row is as the ledger has it.
-    fn is_over(&self, now: MonotonicInstant) -> bool {
-        matches!(self.saving, Saving::Done(at) if u128::from(now.saturating_elapsed_since(at)) >= SAVED_FOR.as_nanos())
-    }
-}
+pub(crate) type Saving = SavingState<HostError>;
+pub(crate) type RowEdit = RowEditState<Change, HostError>;
 
 /// The page of one automation in a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TaskPage {
-    /// Whose it is.
-    of: Option<AutomationId>,
     pub(crate) tab: DetailTab,
-    /// Every run is listed.
-    pub(crate) shows_all: bool,
-    /// What is typed and not saved.
-    pub(crate) name: Option<String>,
-    pub(crate) prompt: Option<String>,
-    rows: BTreeMap<Row, RowEdit>,
+    edits: TaskPageEdits<Row, Change, HostError>,
+}
+
+impl std::ops::Deref for TaskPage {
+    type Target = TaskPageEdits<Row, Change, HostError>;
+    fn deref(&self) -> &Self::Target {
+        &self.edits
+    }
+}
+
+impl std::ops::DerefMut for TaskPage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.edits
+    }
 }
 
 impl TaskPage {
-    /// The rows that say something of their last change.
     pub(crate) fn rows(&self, now: MonotonicInstant) -> impl Iterator<Item = (Row, &RowEdit)> {
-        self.rows.iter().filter(move |(_, edit)| !edit.is_over(now)).map(|(row, edit)| (*row, edit))
-    }
-
-    /// What is on its way or could not be saved of `row`: it shows that and not what the ledger has.
-    pub(crate) fn chosen(&self, row: Row, now: MonotonicInstant) -> Option<&Change> {
-        self.rows.get(&row).filter(|edit| !edit.is_over(now)).map(|edit| &edit.change)
+        self.edits.active_rows(now)
     }
 
     fn typed(&mut self, row: Row) -> &mut Option<String> {
-        if row == Row::Name { &mut self.name } else { &mut self.prompt }
+        if row == Row::Name { &mut self.edits.name } else { &mut self.edits.prompt }
     }
 
-    /// The window has what it `left` again, unless it went to another page since. What was on its way then has
-    /// come to its end where nobody saw it: the ledger says how.
     pub(super) fn take_back(&mut self, left: Self) {
-        if self.of.is_none() {
-            *self = left;
-            self.rows.retain(|_, edit| edit.saving != Saving::UnderWay);
+        if self.edits.of.is_none() {
+            self.tab = left.tab;
+            self.edits.take_back(left.edits);
         }
     }
 
-    /// The text of `row` is as the ledger has it.
     fn forget_typed(&mut self, row: Row) {
         *self.typed(row) = None;
-        self.rows.remove(&row);
+        self.edits.rows.remove(&row);
     }
 }
 
-pub(crate) use codepuppy_automation::ModelSaid;
+pub(crate) type Asked = PendingScheduleQuestion;
 
 /// The automation a window is about to make.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NewTask {
-    /// Every attempt to make it is for the same one, so that the cloud never has two of it.
-    id: Option<AutomationId>,
-    pub(crate) sentence: String,
-    /// The schedule that was heard in it last, with the time that does not exist. What is chosen by hand stays
-    /// as long as the sentence says the same.
-    heard: Option<(ScheduleSpec, Option<String>)>,
-    /// What a model made of a sentence, as long as that is still the one.
-    pub(super) model: Option<(String, ModelSaid)>,
+    pub(crate) draft: NewTaskDraft,
     /// The sentence a model reads now.
     pub(super) question: Option<Asked>,
-    /// What was chosen by hand since a model was asked, which its answer leaves alone.
-    pub(super) chosen: Vec<PlanPart>,
-    pub(crate) plan: Plan,
-    pub(crate) in_cloud: bool,
-    /// `None` is the folder of the window's chat.
-    pub(crate) project: Option<CanonicalDirectory>,
-    pub(crate) notify: bool,
     pub(crate) failure: Option<ChoiceLabel>,
 }
 
-/// A sentence that a model reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Asked {
-    pub(super) staged: StagedPromptRef,
-    /// When it was last looked up, and when anybody last said that it goes on.
-    pub(super) looked: MonotonicInstant,
-    pub(super) heard: MonotonicInstant,
-    /// It is being looked up.
-    pub(super) is_looked_up: bool,
+impl std::ops::Deref for NewTask {
+    type Target = NewTaskDraft;
+    fn deref(&self) -> &Self::Target {
+        &self.draft
+    }
+}
+
+impl std::ops::DerefMut for NewTask {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.draft
+    }
 }
 
 impl NewTask {
-    /// The project it works in, in a window whose chat is in `folder`.
-    pub(crate) fn project_in(&self, folder: Option<&CanonicalDirectory>) -> Option<CanonicalDirectory> {
-        self.project.as_ref().or(folder).cloned()
-    }
-
-    /// As it was left. The model that read the sentence was ended meanwhile.
     pub(super) fn taken_back(self) -> Self {
         Self { question: None, ..self }
     }
-}
 
-impl Default for NewTask {
-    fn default() -> Self {
-        Self {
-            id: None,
-            sentence: String::new(),
-            heard: None,
-            model: None,
-            question: None,
-            chosen: Vec::new(),
-            plan: Plan::default(),
-            in_cloud: false,
-            project: None,
-            notify: true,
-            failure: None,
-        }
-    }
-}
-
-impl NewTask {
-    /// The sentence is `sentence` now. A time that does not exist is left open: nobody chooses one for the
-    /// user.
     pub(super) fn hear(&mut self, sentence: String) {
-        self.question.take_if(|_| sentence != self.sentence);
-        let (heard, plan) = hear_schedule_sentence(&self.heard, &self.plan, &sentence);
-        (self.heard, self.plan, self.sentence, self.failure) = (heard, plan, sentence, None);
-    }
-
-    /// What a model made of the sentence as it is now.
-    pub(crate) fn model_said(&self) -> Option<&ModelSaid> {
-        self.model.as_ref().filter(|(sentence, _)| *sentence == self.sentence).map(|(_, said)| said)
-    }
-
-    /// The name and the instructions of the automation it becomes. `templates` are those on offer, by name and
-    /// sentence.
-    fn task(&self, templates: impl IntoIterator<Item = (String, String)>, locale: Locale) -> (String, String) {
-        derive_task_text(&self.sentence, self.model_said(), templates, locale == Locale::ZhCn)
+        if self.draft.hear(sentence) {
+            self.question = None;
+        }
+        self.failure = None;
     }
 }
 
@@ -301,7 +192,8 @@ impl AutomationWindow {
 
     fn page_mut(&mut self, id: &AutomationId) -> &mut TaskPage {
         if self.page.of.as_ref() != Some(id) {
-            self.page = TaskPage { of: Some(id.clone()), ..TaskPage::default() };
+            self.page = TaskPage::default();
+            self.page.of = Some(id.clone());
         }
         &mut self.page
     }
@@ -327,56 +219,35 @@ impl AutomationWindow {
         self.under_way.push(press);
     }
 
-    /// `press` came to its end. A change nobody heard of was not saved as far as anybody knows.
     fn end(&mut self, press: &Press) {
         self.under_way.retain(|other| other != press);
-        if let Press::Save(ticket) = press
-            && let Some(edit) = self.page.rows.values_mut().find(|edit| edit.ticket == *ticket)
-            && edit.saving == Saving::UnderWay
-        {
-            edit.saving = Saving::Failed(HostError::OperationRefused(Message::CommonSaveFailed));
+        if let Press::Save(ticket) = press {
+            self.page.fail_if_under_way(*ticket, || HostError::OperationRefused(Message::CommonSaveFailed));
         }
     }
 
-    /// The row of `change` says that it is being saved.
     fn save(&mut self, id: &AutomationId, change: Change, saving: Saving) -> u64 {
         self.tickets += 1;
         let ticket = self.tickets;
-        self.page_mut(id).rows.insert(change.row(), RowEdit { ticket, change, saving });
+        let row = row_of(&change);
+        self.page_mut(id).record_save(row, ticket, change, saving);
         ticket
     }
 }
 
-/// `plan` with what stands at `index` of what a page offers for `part`.
-fn planned(plan: &Plan, part: PlanPart, index: usize) -> Option<Plan> {
-    let mut plan = plan.clone();
+const fn plan_field(part: PlanPart) -> PlanField {
     match part {
-        PlanPart::Repeat => plan.repeat = *plan.repeats().get(index)?,
-        PlanPart::Weekday => plan.weekday = *Plan::weekdays().get(index)?,
-        PlanPart::Day => plan.day = u8::try_from(index + 1).ok().filter(|day| *day <= 31)?,
-        PlanPart::Every => plan.minutes = *plan.intervals().get(index)?,
-        PlanPart::Clock => plan.clock = Some(*plan.clocks().get(index)?),
+        PlanPart::Repeat => PlanField::Repeat,
+        PlanPart::Weekday => PlanField::Weekday,
+        PlanPart::Day => PlanField::Day,
+        PlanPart::Every => PlanField::Every,
+        PlanPart::Clock => PlanField::Clock,
     }
-    Some(plan)
 }
 
 /// Why something was not done, for the place it was asked for.
 pub(super) fn words(error: &HostError) -> ChoiceLabel {
     status_binding::window_error(error).into()
-}
-
-/// `plan`, where `parts` are as in `own`.
-pub(super) fn with_own(mut plan: Plan, own: &Plan, parts: &[PlanPart]) -> Plan {
-    for part in parts {
-        match part {
-            PlanPart::Repeat => (plan.repeat, plan.other) = (own.repeat, own.other.clone().or(plan.other)),
-            PlanPart::Weekday => plan.weekday = own.weekday,
-            PlanPart::Day => plan.day = own.day,
-            PlanPart::Every => plan.minutes = own.minutes,
-            PlanPart::Clock => plan.clock = own.clock,
-        }
-    }
-    plan
 }
 
 impl Own<'_, AutomationScope> {
@@ -390,23 +261,9 @@ impl Own<'_, AutomationScope> {
         }
     }
 
-    /// The change with `ticket` was saved, or not. A failure whose row is not there any more is returned.
     pub(super) fn saved(&mut self, window: WindowId, ticket: u64, result: Result<(), HostError>) -> Option<HostError> {
         let now = self.clock.monotonic();
-        let part = self.window(window)?;
-        let Some(edit) = part.page.rows.values_mut().find(|edit| edit.ticket == ticket) else { return result.err() };
-        if let Err(error) = result {
-            edit.saving = Saving::Failed(error);
-            return None;
-        }
-        edit.saving = Saving::Done(now);
-        let row = edit.change.row();
-        if let Change::Name(saved) | Change::Prompt(saved) = &edit.change {
-            let saved = saved.clone();
-            // What was typed since is not saved yet.
-            part.page.typed(row).take_if(|typed| typed.trim() == saved);
-        }
-        None
+        self.window(window)?.page.settle_ticket(ticket, now, result, TaskSettingChange::saved_text)
     }
 
     /// The new automation `id` of `window` is there, or could not be made. A failure nobody shows is returned.
@@ -418,7 +275,7 @@ impl Own<'_, AutomationScope> {
     ) -> Option<HostError> {
         let service = self.view.service();
         let is_made = service.is_some_and(|service| service.task(&id).is_some());
-        let in_cloud = service.is_some_and(|service| service.cloud_place(&id).is_some());
+        let in_cloud = service.is_some_and(|service| service.shown_in_cloud(&id));
         let part = self.window(window)?;
         if is_made {
             let is_listed = part.filter.has(in_cloud);
@@ -566,7 +423,7 @@ impl HostCore {
     /// `window` goes to the automation `id`; `None` leaves it where it is.
     pub(in crate::application) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
         let Some(id) = id else { return };
-        let in_cloud = self.automations().service().is_some_and(|service| service.cloud_place(&id).is_some());
+        let in_cloud = self.automations().service().is_some_and(|service| service.shown_in_cloud(&id));
         if let Some(part) = self.own::<AutomationScope>().window(window) {
             let is_listed = part.filter.has(in_cloud);
             part.select(id, is_listed);
@@ -633,25 +490,16 @@ impl HostCore {
         let locale = state.summary.locale;
         let new = state.parts.automation().new.clone().unwrap_or_default();
         let id = new.id.clone().unwrap_or(minted);
-        // Without a time there is nothing to make, and the page says so.
-        let Some(schedule) = new.plan.schedule() else { return Ok(()) };
         let templates = automation_binding::templates(locale).map(|template| (template.name, template.sentence));
-        let (name, prompt) = new.task(templates, locale);
-        if prompt.trim().is_empty() {
+        let anchor = self.kernel.clock.now_utc();
+        let Some(built) = new.build_task(id.clone(), anchor, templates, locale == Locale::ZhCn) else {
+            return Ok(());
+        };
+        let Ok(task) = built else {
             self.on_automation_page(window, |part| {
                 part.new_task().failure = Some(Message::AutomationPromptBlank.into());
             });
             return Ok(());
-        }
-        let task = AutomationTask {
-            id: id.clone(),
-            name,
-            prompt,
-            enabled: true,
-            schedule,
-            catch_up: CatchUpPolicy::default(),
-            anchor: self.kernel.clock.now_utc(),
-            next_due: None,
         };
         let project = new.project_in(self.chat_folder(window));
         // 自动 stays None in the ledger and is resolved anew at every start; an explicit saved default is kept.
@@ -699,10 +547,7 @@ impl HostCore {
             self.on_automation_page(window, |part| {
                 let new = part.new_task();
                 match setting {
-                    Setting::When(part, index) => {
-                        new.plan = planned(&new.plan, part, index).unwrap_or(new.plan.clone());
-                        new.chosen.push(part);
-                    }
+                    Setting::When(part, index) => new.choose(plan_field(part), index),
                     Setting::InCloud(in_cloud) => new.in_cloud = in_cloud,
                     Setting::Notify(notify) => new.notify = notify,
                     Setting::Project | Setting::Limit(_) => {}
@@ -718,7 +563,7 @@ impl HostCore {
         let shown = automation_binding::Settings::of(service, &id, state.parts.automation().page(&id), now);
         let change = match setting {
             Setting::When(part, index) => {
-                planned(&shown.plan, part, index).filter(|plan| *plan != shown.plan).map(Change::When)
+                shown.plan.choose(plan_field(part), index).filter(|plan| *plan != shown.plan).map(Change::When)
             }
             Setting::InCloud(in_cloud) => (in_cloud != shown.in_cloud).then_some(Change::InCloud(in_cloud)),
             Setting::Notify(notify) => Some(Change::Notify(notify)),
@@ -801,7 +646,16 @@ impl HostCore {
         let begun = match (&change, place) {
             (_, Err(error)) => Err(error),
             (Change::InCloud(true), Ok(None)) => self.move_to_cloud(window, id, ticket),
-            (Change::InCloud(false), Ok(Some(place))) => self.move_home(window, id, place, ticket),
+            (Change::InCloud(true), Ok(Some(place))) if place.is_gone() => self.move_to_cloud(window, id, ticket),
+            (Change::InCloud(true), Ok(Some(place))) => self.automation_job(AutomationJob {
+                window: Some(window),
+                press: Some(press.clone()),
+                change: Box::new(move |host, ids, clock| {
+                    host.in_ledger(ids, clock, |service, ctx| service.move_task(&id, Some(place), ctx))
+                }),
+                settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
+            }),
+            (Change::InCloud(false), Ok(Some(_))) => self.move_home(window, id, ticket),
             (Change::When(_) | Change::Name(_) | Change::Prompt(_), Ok(Some(place))) => {
                 self.change_in_cloud(window, id, place, change.edit(), ticket)
             }
@@ -853,10 +707,9 @@ impl HostCore {
             if !part.opened_reports.is_empty() {
                 part.opened_reports.retain(|(resource, _)| scope.reports.contains_live(resource));
             }
-            let rows = part.page.rows.len();
-            part.page.rows.retain(|_, edit| !edit.is_over(now));
+            let rows_changed = part.page.prune_expired(now);
             let counted = std::mem::replace(&mut part.counted, counts);
-            if is_shown && (counted != counts || part.page.rows.len() != rows) {
+            if is_shown && (counted != counts || rows_changed) {
                 self.windows.redraw(window);
             }
         }

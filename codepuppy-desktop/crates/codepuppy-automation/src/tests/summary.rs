@@ -46,6 +46,7 @@ fn in_cloud(id: &str) -> TaskEntry {
         next_due: Some(at(START + 60 * MINUTE)),
         stopped_by: None,
         was_due: false,
+        wish: None,
     };
     TaskEntry { cloud: Some(place), ..task(id) }
 }
@@ -135,7 +136,7 @@ fn every_run_is_looked_at_once_for_all_tasks() {
     let looks = Cell::new(0);
     let each = runs.iter().map(|run| (&run.automation, Ran::Here(run))).inspect(|_| looks.set(looks.get() + 1));
     // It is given to it once, so it can be read once.
-    let summary = Summary::of(false, without_runs.summary().tasks, each);
+    let summary = Summary::of(false, false, without_runs.summary().tasks, each);
     assert_eq!((looks.get(), summary.failed, summary.tasks.len()), (1000, 100, 100));
     assert_eq!(summary, service.summary());
     let counts = RunCounts { ended: 10, succeeded: 9, ..RunCounts::default() };
@@ -283,4 +284,54 @@ fn a_run_was_accepted_when_an_engine_said_so() {
         assert_eq!((ended.chat().is_some(), ended.took_millis().is_some()), (has_it, has_it), "{script:?}");
         assert_eq!(AutomationService::load(&harness.storage).unwrap().history(&id), [&ended]);
     }
+}
+
+#[test]
+fn open_cloud_wishes_decide_what_the_summary_offers_once() {
+    let mut home = in_cloud("home");
+    home.task.next_due = None;
+    home.cloud.as_mut().unwrap().wish = Some(crate::CloudTaskWish::BringHome);
+    let mut removing = in_cloud("removing");
+    removing.cloud.as_mut().unwrap().wish =
+        Some(crate::CloudTaskWish::Remove { jobs: vec![CloudJobId::new("job_1").unwrap()] });
+    let entries = vec![home, removing, in_cloud("stays"), task("local")];
+
+    // 1. Open pause-all wish (`paused: false, pause_wish: Some(true)`): shown as paused everywhere, BringHome shown as local.
+    let harness = Harness::at(START);
+    let doc = AutomationsDocument {
+        paused: false,
+        pause_wish: Some(true),
+        tasks: entries.clone(),
+        ..AutomationsDocument::default()
+    };
+    harness.storage.put(&serde_json::to_vec(&doc).unwrap());
+    let service = AutomationService::load(&harness.storage).unwrap();
+    let summary = service.summary();
+    assert_eq!((service.paused(), service.is_effectively_paused(), service.shown_paused()), (false, true, true));
+    assert_eq!((summary.is_paused, summary.is_pausing, summary.in_cloud), (true, true, 2));
+    assert_eq!((service.shown_in_cloud(&automation("home")), summary.tasks[0].is_in_cloud), (false, false));
+    assert!(summary.tasks[0].is_bringing_home && summary.tasks[0].is_paused);
+    assert!(summary.tasks[1].is_removing && summary.tasks[1].next_run(at(START)).is_none());
+    assert!(summary.tasks[2].is_in_cloud && summary.tasks[2].is_paused);
+    assert!(!summary.tasks[3].is_in_cloud && summary.tasks[3].is_paused);
+
+    // 2. Open resume-all wish (`paused: true, pause_wish: Some(false)`): execution still held, summary shows unpaused.
+    let mut paused_entries = entries;
+    for entry in &mut paused_entries {
+        if let Some(place) = &mut entry.cloud {
+            place.enabled = false;
+        }
+    }
+    let doc = AutomationsDocument {
+        paused: true,
+        pause_wish: Some(false),
+        tasks: paused_entries,
+        ..AutomationsDocument::default()
+    };
+    harness.storage.put(&serde_json::to_vec(&doc).unwrap());
+    let service = AutomationService::load(&harness.storage).unwrap();
+    let summary = service.summary();
+    assert_eq!((service.paused(), service.is_effectively_paused(), service.shown_paused()), (true, true, false));
+    assert_eq!((summary.is_paused, summary.is_pausing), (false, true));
+    assert!(!summary.tasks[0].is_paused && !summary.tasks[2].is_paused && !summary.tasks[3].is_paused);
 }

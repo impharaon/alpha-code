@@ -22,9 +22,10 @@ use std::time::Duration;
 pub(crate) use codepuppy_automation::QuestionAnswer as Answer;
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, ModelPayer, Question, Ran,
-    RecoveredRun, RunFailureReason, RunPhase, RunRecord, RunWaitReason, ScheduleDecision, Snapshot, StageRequest,
-    StagedProbe, StartFacts, Summary, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DisconnectedEngine, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone,
+    ModelPayer, Question, Ran, RecoveredRun, RunFailureReason, RunPhase, RunRecord, RunWaitReason, ScheduleDecision,
+    Snapshot, StageRequest, StagedProbe, StartFacts, Summary, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun,
+    UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef,
@@ -33,7 +34,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{EngineModelRef, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, MutationFailure};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_engine::UnattendedDelivery;
@@ -69,32 +70,6 @@ pub enum AutomationError {
     Domain(#[from] DomainError),
 }
 
-/// Nothing is known to have arrived.
-fn unanswered() -> MutationFailure<EngineRefusal> {
-    MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport }
-}
-
-/// Stands in for the engine while none is connected: nothing reaches it, and a probe says so.
-struct NoEngine;
-
-impl AutomationEnginePort for NoEngine {
-    fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
-        Err(unanswered())
-    }
-
-    fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-        Err(unanswered())
-    }
-
-    fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-        Err(unanswered())
-    }
-
-    fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
-        StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
-    }
-}
-
 /// One engine the registry runs: a later one in its place has a later generation.
 type RunningEngine = (ResourceKey, LeaseGeneration);
 
@@ -109,9 +84,10 @@ struct Told {
 type ToldLast = Arc<Mutex<Option<Told>>>;
 
 fn map_payer(provider: &ProviderId) -> ModelPayer {
-    match codepuppy_models::Payer::of(provider) {
-        codepuppy_models::Payer::Platform => ModelPayer::Platform,
-        codepuppy_models::Payer::User => ModelPayer::User,
+    if codepuppy_models::Payer::of(provider) == codepuppy_models::Payer::Platform {
+        ModelPayer::Platform
+    } else {
+        ModelPayer::User
     }
 }
 
@@ -344,7 +320,7 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
             if self.list.account_changed() {
                 Err(MutationFailure::definite(EngineRefusal::AccountChanged))
             } else {
-                Err(unanswered())
+                Err(DisconnectedEngine::unanswered())
             }
         })
     }
@@ -358,7 +334,7 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
             }
             asked
         });
-        asked.unwrap_or_else(|| Err(unanswered()))
+        asked.unwrap_or_else(|| Err(DisconnectedEngine::unanswered()))
     }
 
     fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -370,7 +346,7 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
             }
             steered
         });
-        steered.unwrap_or_else(|| Err(unanswered()))
+        steered.unwrap_or_else(|| Err(DisconnectedEngine::unanswered()))
     }
 
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -641,10 +617,12 @@ impl AutomationHost {
         self.with(false, ids, clock, |_, _| Ok(()))
     }
 
-    /// Whether an automation is switched on that is started here, so the schedule has something to run.
+    /// Whether an automation is switched on that is started here, or an open cloud wish still needs settling.
     pub(crate) fn has_enabled_schedule(&self) -> bool {
         let is_ours = |service: &AutomationService, task: &AutomationTask| service.cloud_place(&task.id).is_none();
-        self.service.as_ref().is_ok_and(|service| service.tasks().any(|task| task.enabled && is_ours(service, task)))
+        self.service.as_ref().is_ok_and(|service| {
+            service.has_open_cloud_wishes() || service.tasks().any(|task| task.enabled && is_ours(service, task))
+        })
     }
 
     /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
@@ -709,7 +687,7 @@ impl AutomationHost {
         let engine: &dyn AutomationEnginePort = match &self.engine {
             Some(engine) => engine.as_ref(),
             None if needs_engine => return Err(AutomationError::EngineOffline),
-            None => &NoEngine,
+            None => &DisconnectedEngine,
         };
         let (unattended, is_sign_in_unreadable) = UnattendedList::of(
             engine,
@@ -1175,6 +1153,11 @@ impl AutomationView {
         }
         (watched.looking, watched.looked) = (true, Some((epoch, now)));
         Some(ScheduleLook(Arc::clone(&self.watch)))
+    }
+
+    /// Records that a direct schedule operation just ran under `epoch` so background polling waits its normal pause.
+    pub(crate) fn note_schedule_attempt(&self, clock: &dyn ClockPort, epoch: AccountEpoch) {
+        self.watch.watched().looked = Some((epoch, clock.monotonic()));
     }
 
     /// The next look does not wait for a pause.

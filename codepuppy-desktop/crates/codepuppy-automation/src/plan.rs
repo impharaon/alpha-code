@@ -1,10 +1,17 @@
 //! A schedule as the few choices a page offers: which days, and at what time.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, StagedPromptRef};
+use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
-use crate::cron::CronDays;
+use crate::cron::{Cron, CronDays, CronLimits};
 use crate::local_time::LocalZone;
-use crate::schedule::ScheduleSpec;
+use crate::schedule::{CatchUpPolicy, ScheduleSpec};
+use crate::words::{ModelSaid, derive_task_text, hear_schedule_sentence, parse_model_schedule};
+use crate::{AutomationTask, QuestionAnswer};
 
 /// How often something comes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,6 +131,397 @@ impl Plan {
     pub fn intervals(&self) -> Vec<u32> {
         with(&INTERVALS, self.minutes)
     }
+
+    /// Returns a copy with `field` set to the `index`-th option offered on the page.
+    pub fn choose(&self, field: PlanField, index: usize) -> Option<Self> {
+        let mut plan = self.clone();
+        match field {
+            PlanField::Repeat => plan.repeat = *plan.repeats().get(index)?,
+            PlanField::Weekday => plan.weekday = *Self::weekdays().get(index)?,
+            PlanField::Day => plan.day = u8::try_from(index + 1).ok().filter(|day| *day <= 31)?,
+            PlanField::Every => plan.minutes = *plan.intervals().get(index)?,
+            PlanField::Clock => plan.clock = Some(*plan.clocks().get(index)?),
+        }
+        Some(plan)
+    }
+
+    /// Overlays the user's manually chosen `fields` from `own` onto `self`.
+    pub fn keep_chosen(mut self, own: &Self, fields: &[PlanField]) -> Self {
+        for field in fields {
+            match field {
+                PlanField::Repeat => (self.repeat, self.other) = (own.repeat, own.other.clone().or(self.other)),
+                PlanField::Weekday => self.weekday = own.weekday,
+                PlanField::Day => self.day = own.day,
+                PlanField::Every => self.minutes = own.minutes,
+                PlanField::Clock => self.clock = own.clock,
+            }
+        }
+        self
+    }
+}
+
+/// Which part of a [`Plan`] the user changed on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanField {
+    Repeat,
+    Weekday,
+    Day,
+    Every,
+    Clock,
+}
+
+/// Pure domain draft for a new automation being composed before creation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTaskDraft {
+    pub id: Option<AutomationId>,
+    pub sentence: String,
+    heard: Option<(ScheduleSpec, Option<String>)>,
+    pub model: Option<(String, ModelSaid)>,
+    pub chosen: Vec<PlanField>,
+    pub plan: Plan,
+    pub in_cloud: bool,
+    pub project: Option<CanonicalDirectory>,
+    pub notify: bool,
+}
+
+impl Default for NewTaskDraft {
+    fn default() -> Self {
+        Self {
+            id: None,
+            sentence: String::new(),
+            heard: None,
+            model: None,
+            chosen: Vec::new(),
+            plan: Plan::default(),
+            in_cloud: false,
+            project: None,
+            notify: true,
+        }
+    }
+}
+
+impl NewTaskDraft {
+    pub fn project_in(&self, folder: Option<&CanonicalDirectory>) -> Option<CanonicalDirectory> {
+        self.project.as_ref().or(folder).cloned()
+    }
+
+    /// Updates `sentence` and re-parses any recognized schedule phrase; returns whether `sentence` changed.
+    pub fn hear(&mut self, sentence: String) -> bool {
+        let changed = sentence != self.sentence;
+        let (heard, plan) = hear_schedule_sentence(&self.heard, &self.plan, &sentence);
+        (self.heard, self.plan, self.sentence) = (heard, plan, sentence);
+        changed
+    }
+
+    pub fn choose(&mut self, field: PlanField, index: usize) {
+        if let Some(plan) = self.plan.choose(field, index) {
+            self.plan = plan;
+        }
+        self.chosen.push(field);
+    }
+
+    pub fn apply_model_text(&mut self, text: &str) -> bool {
+        let Some(said) = parse_model_schedule(text) else { return false };
+        self.plan = Plan::of(&said.schedule).keep_chosen(&self.plan, &self.chosen);
+        self.model = Some((self.sentence.clone(), said));
+        true
+    }
+
+    pub fn model_said(&self) -> Option<&ModelSaid> {
+        self.model.as_ref().filter(|(sentence, _)| *sentence == self.sentence).map(|(_, said)| said)
+    }
+
+    /// Builds the [`AutomationTask`] when a schedule is chosen (`None` = no time yet, `Some(Err(()))` = blank prompt).
+    pub fn build_task(
+        &self,
+        id: AutomationId,
+        anchor: UtcTimestamp,
+        templates: impl IntoIterator<Item = (String, String)>,
+        is_zh: bool,
+    ) -> Option<Result<AutomationTask, ()>> {
+        let schedule = self.plan.schedule()?;
+        let (name, prompt) = derive_task_text(&self.sentence, self.model_said(), templates, is_zh);
+        if prompt.trim().is_empty() {
+            return Some(Err(()));
+        }
+        Some(Ok(AutomationTask {
+            id,
+            name,
+            prompt,
+            enabled: true,
+            schedule,
+            catch_up: CatchUpPolicy::default(),
+            anchor,
+            next_due: None,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedChange<K> {
+    key: K,
+    target: Option<AutomationId>,
+    epoch: AccountEpoch,
+}
+
+impl<K> QueuedChange<K> {
+    fn conflicts(&self, other: &Self) -> bool {
+        self.target.is_none() || other.target.is_none() || self.target == other.target
+    }
+}
+
+/// Serializes per-automation mutations against one another and against global pause-all mutations (`oneAtATime`).
+#[derive(Clone, Debug)]
+pub struct AutomationChangeQueue<K, W> {
+    begun: Vec<QueuedChange<K>>,
+    waiting: VecDeque<(QueuedChange<K>, W)>,
+}
+
+impl<K, W> Default for AutomationChangeQueue<K, W> {
+    fn default() -> Self {
+        Self { begun: Vec::new(), waiting: VecDeque::new() }
+    }
+}
+
+impl<K: PartialEq, W> AutomationChangeQueue<K, W> {
+    fn has_to_wait(&self, item: &QueuedChange<K>, before: usize) -> bool {
+        let earlier = self.waiting.iter().take(before).map(|(other, _)| other);
+        self.begun.iter().chain(earlier).any(|other| other.conflicts(item))
+    }
+
+    /// Either marks `key` as begun immediately (`Ok(())`) or queues `wish` behind conflicting work (`Err(())`).
+    pub fn start_or_queue(&mut self, key: K, target: Option<AutomationId>, epoch: AccountEpoch, wish: W) -> Option<W> {
+        let item = QueuedChange { key, target, epoch };
+        if self.has_to_wait(&item, self.waiting.len()) {
+            self.waiting.push_back((item, wish));
+            None
+        } else {
+            self.begun.push(item);
+            Some(wish)
+        }
+    }
+
+    pub fn finish(&mut self, key: &K) {
+        self.begun.retain(|item| &item.key != key);
+    }
+
+    pub fn epoch_of(&self, key: &K) -> Option<AccountEpoch> {
+        self.begun.iter().find(|item| &item.key == key).map(|item| item.epoch)
+    }
+
+    /// Promotes and returns the next waiting item that no longer conflicts with any begun or earlier item.
+    pub fn take_ready(&mut self) -> Option<(K, W)>
+    where
+        K: Clone,
+    {
+        let idx = self.waiting.iter().enumerate().position(|(at, (item, _))| !self.has_to_wait(item, at))?;
+        let (item, wish) = self.waiting.remove(idx)?;
+        let key = item.key.clone();
+        self.begun.push(item);
+        Some((key, wish))
+    }
+}
+
+const ROW_SAVED_FOR: Duration = Duration::from_millis(1500);
+
+/// Lifecycle state of saving one row edit on an automation page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavingState<E> {
+    UnderWay,
+    Done(MonotonicInstant),
+    Failed(E),
+}
+
+/// One row's latest change and saving status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowEditState<C, E> {
+    pub ticket: u64,
+    pub change: C,
+    pub saving: SavingState<E>,
+}
+
+impl<C, E> RowEditState<C, E> {
+    pub fn is_over(&self, now: MonotonicInstant) -> bool {
+        matches!(self.saving, SavingState::Done(at) if u128::from(now.saturating_elapsed_since(at)) >= ROW_SAVED_FOR.as_nanos())
+    }
+}
+
+/// Per-task form draft and row-save status tracker independent of UI tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskPageEdits<R: Ord, C, E> {
+    pub of: Option<AutomationId>,
+    pub shows_all: bool,
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    pub rows: BTreeMap<R, RowEditState<C, E>>,
+}
+
+impl<R: Ord, C, E> Default for TaskPageEdits<R, C, E> {
+    fn default() -> Self {
+        Self { of: None, shows_all: false, name: None, prompt: None, rows: BTreeMap::new() }
+    }
+}
+
+impl<R: Copy + Ord, C, E: PartialEq> TaskPageEdits<R, C, E> {
+    pub fn active_rows(&self, now: MonotonicInstant) -> impl Iterator<Item = (R, &RowEditState<C, E>)> {
+        self.rows.iter().filter(move |(_, edit)| !edit.is_over(now)).map(|(row, edit)| (*row, edit))
+    }
+
+    pub fn chosen(&self, row: R, now: MonotonicInstant) -> Option<&C> {
+        self.rows.get(&row).filter(|edit| !edit.is_over(now)).map(|edit| &edit.change)
+    }
+
+    pub fn take_back(&mut self, left: Self) {
+        if self.of.is_none() {
+            *self = left;
+            self.rows.retain(|_, edit| edit.saving != SavingState::UnderWay);
+        }
+    }
+
+    pub fn record_save(&mut self, row: R, ticket: u64, change: C, saving: SavingState<E>) {
+        self.rows.insert(row, RowEditState { ticket, change, saving });
+    }
+
+    pub fn fail_if_under_way(&mut self, ticket: u64, make_err: impl FnOnce() -> E) {
+        if let Some(edit) = self.rows.values_mut().find(|edit| edit.ticket == ticket)
+            && edit.saving == SavingState::UnderWay
+        {
+            edit.saving = SavingState::Failed(make_err());
+        }
+    }
+
+    pub fn settle_ticket(
+        &mut self,
+        ticket: u64,
+        now: MonotonicInstant,
+        result: Result<(), E>,
+        saved_text: impl FnOnce(&C) -> Option<(bool, String)>,
+    ) -> Option<E> {
+        let Some(edit) = self.rows.values_mut().find(|edit| edit.ticket == ticket) else { return result.err() };
+        match result {
+            Err(error) => {
+                edit.saving = SavingState::Failed(error);
+                None
+            }
+            Ok(()) => {
+                edit.saving = SavingState::Done(now);
+                if let Some((is_name, saved)) = saved_text(&edit.change) {
+                    let slot = if is_name { &mut self.name } else { &mut self.prompt };
+                    slot.take_if(|typed| typed.trim() == saved);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn prune_expired(&mut self, now: MonotonicInstant) -> bool {
+        let before = self.rows.len();
+        self.rows.retain(|_, edit| !edit.is_over(now));
+        self.rows.len() != before
+    }
+}
+
+/// One user setting change on an existing automation task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskSettingChange {
+    When(Plan),
+    InCloud(bool),
+    Project(CanonicalDirectory),
+    Notify(bool),
+    Limit(u16),
+    Name(String),
+    Prompt(String),
+}
+
+impl TaskSettingChange {
+    /// Whether the cloud schedule needs to be updated when the task runs in the cloud.
+    pub const fn is_told_to_the_cloud(&self) -> bool {
+        matches!(self, Self::When(_) | Self::InCloud(_) | Self::Name(_) | Self::Prompt(_))
+    }
+
+    /// Converts this change into a [`TaskEdit`].
+    pub fn edit(&self) -> crate::TaskEdit {
+        let edit = crate::TaskEdit::default();
+        match self.clone() {
+            Self::When(plan) => crate::TaskEdit { schedule: plan.schedule(), ..edit },
+            Self::InCloud(_) => edit,
+            Self::Project(project) => crate::TaskEdit { project: Some(project), ..edit },
+            Self::Notify(notify) => crate::TaskEdit { notify: Some(notify), ..edit },
+            Self::Limit(minutes) => crate::TaskEdit { max_minutes: Some(minutes), ..edit },
+            Self::Name(name) => crate::TaskEdit { name: Some(name), ..edit },
+            Self::Prompt(prompt) => crate::TaskEdit { prompt: Some(prompt), ..edit },
+        }
+    }
+
+    /// Returns `(is_name, saved_text)` when this change saved a text field.
+    pub fn saved_text(&self) -> Option<(bool, String)> {
+        match self {
+            Self::Name(saved) => Some((true, saved.clone())),
+            Self::Prompt(saved) => Some((false, saved.clone())),
+            _ => None,
+        }
+    }
+}
+
+const QUESTION_LOOK_EVERY: Duration = Duration::from_secs(1);
+const QUESTION_SILENT_FOR: Duration = Duration::from_secs(30);
+
+/// Why a schedule-parsing model question ended without a usable schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionFailure {
+    SaysNothing,
+    Blocked,
+    Unavailable,
+}
+
+/// Polling state for an in-flight schedule-parsing model question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingScheduleQuestion {
+    pub staged: StagedPromptRef,
+    pub looked: MonotonicInstant,
+    pub heard: MonotonicInstant,
+    pub is_looked_up: bool,
+}
+
+impl PendingScheduleQuestion {
+    pub const fn new(staged: StagedPromptRef, now: MonotonicInstant) -> Self {
+        Self { staged, looked: now, heard: now, is_looked_up: false }
+    }
+
+    pub fn take_due(&mut self, now: MonotonicInstant) -> bool {
+        let due = !self.is_looked_up
+            && u128::from(now.saturating_elapsed_since(self.looked)) >= QUESTION_LOOK_EVERY.as_nanos();
+        if due {
+            self.is_looked_up = true;
+        }
+        due
+    }
+
+    /// Processes a probe [`QuestionAnswer`], returning `None` while still waiting or `Some` once terminal.
+    pub fn on_answer(
+        &mut self,
+        draft: &mut NewTaskDraft,
+        now: MonotonicInstant,
+        answer: QuestionAnswer,
+    ) -> Option<Result<(), QuestionFailure>> {
+        (self.is_looked_up, self.looked) = (false, now);
+        match answer {
+            QuestionAnswer::Pending => {
+                self.heard = now;
+                None
+            }
+            QuestionAnswer::Unheard
+                if u128::from(now.saturating_elapsed_since(self.heard)) < QUESTION_SILENT_FOR.as_nanos() =>
+            {
+                None
+            }
+            QuestionAnswer::Said(text) => {
+                Some(if draft.apply_model_text(&text) { Ok(()) } else { Err(QuestionFailure::SaysNothing) })
+            }
+            QuestionAnswer::Blocked => Some(Err(QuestionFailure::Blocked)),
+            QuestionAnswer::Failed | QuestionAnswer::Unheard => Some(Err(QuestionFailure::Unavailable)),
+        }
+    }
 }
 
 /// How long one run may take, in minutes: what is on offer, with `chosen`.
@@ -170,6 +568,133 @@ pub fn cloud_cron(schedule: &ScheduleSpec) -> Option<String> {
             fits.then(|| if hours == 24 { String::from("0 0 * * *") } else { format!("0 */{hours} * * *") })
         }
         ScheduleSpec::OnceAt { .. } => None,
+    }
+}
+
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MINUTES: u32 = 60;
+const DAY_MINUTES: u32 = 24 * HOUR_MINUTES;
+const WEEK_MINUTES: u32 = 7 * DAY_MINUTES;
+const WAKE_OFTEN_MINUTES: u32 = 15;
+const MAX_WAKE_TIMES: usize = 400;
+
+/// One wall-clock pattern (`month`, `day`, Monday-based `weekday`, `hour`, `minute`) at which the OS wakes the app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WakeSlot {
+    pub month: Option<u8>,
+    pub day: Option<u8>,
+    pub weekday: Option<u8>,
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+}
+
+const ANY_WAKE: WakeSlot = WakeSlot { month: None, day: None, weekday: None, hour: None, minute: None };
+
+/// Pure OS wake schedule computed from enabled local tasks and the current wall-clock [`LocalZone`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeSchedule {
+    pub at: BTreeSet<WakeSlot>,
+    pub every: Option<u32>,
+}
+
+impl WakeSchedule {
+    /// Computes when the system must start the application for `tasks` in `zone`.
+    pub fn of<'a>(tasks: impl Iterator<Item = &'a AutomationTask>, zone: &LocalZone) -> Self {
+        let mut plan = Self::default();
+        for task in tasks.filter(|task| task.next_due.is_some()) {
+            match &task.schedule {
+                ScheduleSpec::Cron { expr } => plan.at.extend(times_of(expr)),
+                ScheduleSpec::Interval { every_minutes } => plan.interval(*every_minutes, task.anchor, zone),
+                ScheduleSpec::OnceAt { at } => {
+                    let time = zone.local(whole_minute(*at));
+                    let (month, day) = (Some(time.month), Some(time.day));
+                    plan.at.insert(WakeSlot {
+                        month,
+                        day,
+                        hour: Some(time.hour),
+                        minute: Some(time.minute),
+                        ..ANY_WAKE
+                    });
+                }
+            }
+        }
+        if plan.at.remove(&ANY_WAKE) || plan.every == Some(1) {
+            plan = Self { at: BTreeSet::new(), every: Some(1) };
+        }
+        plan
+    }
+
+    fn interval(&mut self, every: u32, anchor: UtcTimestamp, zone: &LocalZone) {
+        let every = every.max(1);
+        let first = zone.local(whole_minute(anchor));
+        let of_the_day = u32::from(first.hour) * HOUR_MINUTES + u32::from(first.minute);
+        let part = |value: u32| u8::try_from(value).ok();
+        if every.is_multiple_of(DAY_MINUTES) {
+            let weekday = every.is_multiple_of(WEEK_MINUTES).then(|| from_monday(first.weekday));
+            self.at.insert(WakeSlot { weekday, hour: Some(first.hour), minute: Some(first.minute), ..ANY_WAKE });
+        } else if HOUR_MINUTES.is_multiple_of(every) {
+            let minutes = (of_the_day % every..HOUR_MINUTES).step_by(every as usize);
+            self.at.extend(minutes.map(|minute| WakeSlot { minute: part(minute), ..ANY_WAKE }));
+        } else if DAY_MINUTES.is_multiple_of(every) {
+            let times = (of_the_day % every..DAY_MINUTES).step_by(every as usize);
+            self.at.extend(times.map(|time| WakeSlot {
+                hour: part(time / HOUR_MINUTES),
+                minute: part(time % HOUR_MINUTES),
+                ..ANY_WAKE
+            }));
+        } else {
+            let every = every.min(WAKE_OFTEN_MINUTES);
+            self.every = Some(self.every.map_or(every, |often| often.min(every)));
+        }
+        if every == 1 {
+            self.every = Some(1);
+        }
+    }
+}
+
+fn whole_minute(at: UtcTimestamp) -> UtcTimestamp {
+    let millis = at.epoch_millis();
+    UtcTimestamp::from_epoch_millis(millis.saturating_add((-millis).rem_euclid(MINUTE_MS)))
+}
+
+const fn from_monday(weekday: u8) -> u8 {
+    (weekday + 6) % 7
+}
+
+fn times_of(cron: &Cron) -> Vec<WakeSlot> {
+    let CronLimits { minutes, hours, days, months, weekdays } = cron.limits();
+    let open = |values: Option<Vec<u8>>| values.map_or_else(|| vec![None], |all| all.into_iter().map(Some).collect());
+    let (minutes, hours, months) = (open(minutes), open(hours), open(months));
+    let days = days.unwrap_or_default().into_iter().map(|day| (Some(day), None));
+    let weekdays = weekdays.unwrap_or_default().into_iter().map(|weekday| (None, Some(from_monday(weekday))));
+    let mut days: Vec<(Option<u8>, Option<u8>)> = days.chain(weekdays).collect();
+    if days.is_empty() {
+        days.push((None, None));
+    }
+    let every = |months: &[Option<u8>], days: &[(Option<u8>, Option<u8>)], hours: &[Option<u8>]| {
+        let mut times = Vec::new();
+        for month in months {
+            for (day, weekday) in days {
+                for hour in hours {
+                    let at = |minute: &Option<u8>| WakeSlot {
+                        month: *month,
+                        day: *day,
+                        weekday: *weekday,
+                        hour: *hour,
+                        minute: *minute,
+                    };
+                    times.extend(minutes.iter().map(at));
+                }
+            }
+        }
+        times
+    };
+    if months.len() * days.len() * hours.len() * minutes.len() <= MAX_WAKE_TIMES {
+        every(&months, &days, &hours)
+    } else if hours.len() * minutes.len() <= MAX_WAKE_TIMES {
+        every(&[None], &[(None, None)], &hours)
+    } else {
+        every(&[None], &[(None, None)], &[None])
     }
 }
 

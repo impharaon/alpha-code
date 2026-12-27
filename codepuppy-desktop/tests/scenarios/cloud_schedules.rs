@@ -33,7 +33,7 @@ use feature_workspace::WorkspaceTab;
 use serde_json::{Value, json};
 
 use entrypoints::*;
-use production::account_of;
+use production::{account_of, poll_until};
 use support::*;
 
 /// High enough that the page of a new automation fits.
@@ -1609,4 +1609,246 @@ fn p0_2_unopenable_project_folder_waits_for_files_names_folder_and_fetches_on_re
         .insert(String::from("GET /v1/cloud/jobs/job_3/artifacts"), [Fate::Refused(404, "not_found")].into());
     pass(&world, &mut rt, 61_000);
     assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("1 files could not be saved"));
+}
+
+fn reopen_on_automations(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));
+    until(&mut rt, "the restored plan page", |rt| element(rt, "automation/tab#2").is_some());
+    (host, rt)
+}
+
+#[test]
+fn p0_1_remove_stops_active_jobs_keeps_finished_files_and_bring_home_follows_running_job() {
+    let world = World::new("p0-1-remove-and-bring-home");
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, true);
+
+    // Part (a): Removing a cloud plan stops active jobs, hears they ended, saves already-finished files, then deletes.
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_done"), NOW + 30_000));
+        state.schedules.files.insert(String::from("job_done"), vec![("art_done", "done.md", REPORT)]);
+        state.jobs.insert(String::from("job_done"), json!("completed"));
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_running"), NOW + 60_000));
+        state.jobs.insert(String::from("job_running"), json!("running"));
+    }
+    remove(&mut rt);
+    assert_eq!(
+        asked_by(&world, "POST /v1/cloud/jobs/job_running/cancel"),
+        ["acct_a"],
+        "removing a cloud plan must stop its running job first"
+    );
+    assert_eq!(
+        asked_by(&world, "DELETE /v1/cloud/schedules/sch_1"),
+        Vec::<String>::new(),
+        "schedule must not be deleted before its stopped job has ended"
+    );
+    assert_eq!(tasks(&host).len(), 1, "open removal wish stays on disk until confirmed");
+    assert_eq!(text_of(&rt, "automation/state").as_deref(), Some("Stopping"), "{:?}", page(&rt));
+    assert_eq!(text_of(&rt, "automation/next-run").as_deref(), Some("Stopping"), "{:?}", page(&rt));
+    assert_eq!(
+        std::fs::read(folder.join(".codepuppy/runs/job_done/artifacts/done.md")).unwrap(),
+        REPORT,
+        "run that finished before removal must still deliver its files"
+    );
+
+    // Crash/restart while job_running is still cancelling: page still shows Stopping, then finishes once cancelled.
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (host, mut rt) = opened_on(&world);
+    guard.0 = Some(host.clone());
+    assert_eq!(text_of(&rt, "automation/state").as_deref(), Some("Stopping"), "{:?}", page(&rt));
+    world.platform.state().jobs.insert(String::from("job_running"), json!("cancelled"));
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(
+        (asked_by(&world, "DELETE /v1/cloud/schedules/sch_1"), kept(&world).len(), tasks(&host).len()),
+        (vec![String::from("acct_a")], 0, 0)
+    );
+
+    // Part (b): Bringing a plan home persists wish across restart, does NOT stop running job, and delivers its files.
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_2"), String::from("job_home"), NOW + 200_000));
+        state.schedules.files.insert(String::from("job_home"), vec![("art_home", "home.md", ANOTHER)]);
+        state.jobs.insert(String::from("job_home"), json!("running"));
+    }
+    fates(&world, &[Fate::Lost]);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let gate = holds_changes(&world);
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    assert_eq!(
+        text_of(&rt, "automation/place-now").as_deref(),
+        Some(said(&rt, Message::AutomationPlaceLocal).as_str()),
+        "{:?}",
+        page(&rt)
+    );
+    press_only(&mut rt, "automation/tab#2");
+    let chosen_place = match node(&rt, "automation/place") {
+        Some(codepuppy_ui::Node::Component(codepuppy_ui::components::Component::Segmented(s))) => s.chosen,
+        _ => None,
+    };
+    assert_eq!(
+        chosen_place,
+        Some(0),
+        "open bring-home wish after restart must show Local selected rather than reverting to Cloud"
+    );
+    assert!(reads(&rt, &said(&rt, Message::CommonSaving)), "{:?}", page(&rt));
+    wait_cloud(&mut rt, &gate);
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world), tasks(&host)[0].next_due.is_some()), (0, None, true));
+    assert_eq!(
+        asked_by(&world, "POST /v1/cloud/jobs/job_home/cancel"),
+        Vec::<String>::new(),
+        "bringing a plan home is no removal and must not stop the job under way"
+    );
+
+    press(&mut rt, "automation/tab#0");
+    world.platform.state().jobs.insert(String::from("job_home"), json!("completed"));
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("home.md"), "{:?}", page(&rt));
+    assert_eq!(std::fs::read(folder.join(".codepuppy/runs/job_home/artifacts/home.md")).unwrap(), ANOTHER);
+}
+
+#[test]
+fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
+    let world = World::new("p0-5-pause-wish-restart");
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, true);
+    make(&mut rt, "每小时看一次邮件", false);
+    let local_id = tasks(&host)[1].id.clone();
+
+    // Crash right after begin_pause_wish(true) persisted pauseWish: true while paused is still false.
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let mut on_disk = written(&world);
+    on_disk["pauseWish"] = json!(true);
+    std::fs::write(ledger(&world), on_disk.to_string()).unwrap();
+
+    let gate = holds_changes(&world);
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    assert_eq!(
+        text_of(&rt, "automation/state").as_deref(),
+        Some("Paused"),
+        "open pauseWish on startup must show Paused on the cloud task page right away"
+    );
+    assert_eq!(label_of(&rt, PAUSE_KEY).as_deref(), Some("Resume all"));
+    press_only(&mut rt, &task_key(&local_id));
+    assert_eq!(
+        text_of(&rt, "automation/state").as_deref(),
+        Some("Paused"),
+        "open pauseWish on startup must show Paused on the local task page instead of silently holding automations still"
+    );
+    wait_cloud(&mut rt, &gate);
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    assert_eq!(
+        (
+            kept(&world)[0]["enabled"].as_bool(),
+            host.automation_snapshot().unwrap().paused,
+            written(&world).get("pauseWish")
+        ),
+        (Some(false), true, None)
+    );
+
+    // Undoing pause (paused: true, pauseWish: false) found at startup shows resuming until cloud refuses and settles back.
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let mut on_disk = written(&world);
+    on_disk["pauseWish"] = json!(false);
+    std::fs::write(ledger(&world), on_disk.to_string()).unwrap();
+    fates(&world, &[Fate::Refused(429, "rate_limited")]);
+    let gate = holds_changes(&world);
+
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    assert_eq!(text_of(&rt, "automation/state"), None, "open resume wish shows unpaused until cloud answers");
+    assert_eq!(label_of(&rt, PAUSE_KEY).as_deref(), Some("Pause all"));
+    wait_cloud(&mut rt, &gate);
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "automation/state").as_deref(), Some("Paused"));
+    assert_eq!(label_of(&rt, PAUSE_KEY).as_deref(), Some("Resume all"));
+    assert_eq!(
+        (
+            kept(&world)[0]["enabled"].as_bool(),
+            host.automation_snapshot().unwrap().paused,
+            written(&world).get("pauseWish")
+        ),
+        (Some(false), true, None)
+    );
+}
+
+#[test]
+fn p0_7_open_cloud_wishes_reconcile_without_any_window() {
+    let drive_headless = |host: &DesktopHost, what: &str, done: &dyn Fn() -> bool| {
+        poll_until(host, what, |host| {
+            host.poll_automation_schedule();
+            done() && host.pending_background_jobs() == 0
+        });
+    };
+
+    let world = World::new("p0-7-windowless-wishes");
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+
+    // 1. Unheard move-to-cloud leaves PendingCloudSchedule on disk; closing all windows still cleans up sch_1.
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    unheard(&world);
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (1, None));
+    world.platform.state().next.clear();
+    let closed_win = id_of(&rt);
+    host.close_window(closed_win);
+    drop(rt);
+    assert!(host.window(closed_win).is_none());
+    world.clock.advance_millis(901_000);
+    drive_headless(&host, "windowless orphan cleanup", &|| kept(&world).is_empty());
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 1));
+
+    // 2. Cloud-only plan with an open Remove wish reconciles across a windowless background start.
+    let mut rt = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    remove(&mut rt);
+    make(&mut rt, "每天 20 点检查备份", true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_2"), String::from("job_bg"), NOW + 60_000));
+        state.jobs.insert(String::from("job_bg"), json!("running"));
+    }
+    remove(&mut rt);
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    world.platform.state().jobs.insert(String::from("job_bg"), json!("cancelled"));
+    let headless = world.start();
+    let _guard_bg = ShutdownOnDrop(Some(headless.clone()));
+    let plan = codepuppy_desktop::BackgroundPlan { id: String::from("bg-wishes"), revision: 1 };
+    assert_eq!(headless.resume_background_schedule(&plan), codepuppy_desktop::BackgroundResume::Resumed);
+    drive_headless(&headless, "windowless remove wish cleanup", &|| {
+        kept(&world).is_empty() && tasks(&headless).is_empty()
+    });
+    assert_eq!((kept(&world).len(), tasks(&headless).len()), (0, 0));
 }

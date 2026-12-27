@@ -30,13 +30,19 @@ pub mod words;
 
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
-pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
+pub use plan::{
+    AutomationChangeQueue, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure, Repeat,
+    RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, cloud_cron, limits, upcoming,
+    upcoming_in_cloud,
+};
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudLedgerRecord,
-    CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES,
-    OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, RecoveredRun, RunFailureReason, RunPhase, RunRecord,
-    TaskEdit, TaskOptions, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginCloudWish, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps,
+    CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTaskWish, CloudTurn,
+    CloudWish, CloudWishAnswer, DueWork, EndedRun, GONE, InFlightCloudWishes, LinkedCloudJob, MAX_LIMIT_MINUTES,
+    OpenCloudWish, OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, RecoveredRun,
+    RunFailureReason, RunPhase, RunRecord, SettledCloudWish, TaskEdit, TaskOptions, TaskWishSnapshot, TickReport,
+    run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
@@ -378,6 +384,33 @@ pub trait AutomationEnginePort: Send + Sync {
     /// The text of the report a turn of the item ended with; `None` when it is no message or nobody can tell.
     fn report_text(&self, _staged: &StagedPromptRef, _report: &PreviewResourceRef) -> Option<String> {
         None
+    }
+}
+
+/// Stand-in [`AutomationEnginePort`] when no engine is connected: every call is transport-ambiguous.
+pub struct DisconnectedEngine;
+
+impl DisconnectedEngine {
+    pub fn unanswered() -> MutationFailure<EngineRefusal> {
+        MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport }
+    }
+}
+
+impl AutomationEnginePort for DisconnectedEngine {
+    fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(Self::unanswered())
+    }
+
+    fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(Self::unanswered())
+    }
+
+    fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(Self::unanswered())
+    }
+
+    fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
+        StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
     }
 }
 

@@ -38,8 +38,9 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 pub use self::cloud::{
-    CloudAnswer, CloudLedgerRecord, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, GONE, OrphanRemaining,
-    PendingCloudSchedule, RecordedCloudTask,
+    BeginCloudWish, CloudAnswer, CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun,
+    CloudTaskWish, CloudTurn, CloudWish, CloudWishAnswer, GONE, InFlightCloudWishes, OpenCloudWish,
+    OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, SettledCloudWish, TaskWishSnapshot,
 };
 use crate::local_time::LocalZone;
 use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};
@@ -588,6 +589,11 @@ impl AutomationService {
     /// Whether the user paused all tasks.
     pub const fn paused(&self) -> bool {
         self.document.paused
+    }
+
+    /// Whether the pages show all tasks as paused right now (reflecting an open `pause_wish` before cloud settlement).
+    pub fn shown_paused(&self) -> bool {
+        self.document.pause_wish.unwrap_or(self.document.paused)
     }
 
     /// Whether tasks are paused or a pause-all wish is persisted on disk awaiting cloud confirmation.
@@ -1155,10 +1161,20 @@ impl AutomationService {
         }
     }
 
+    /// Any open pause-all wish persisted on disk and not yet confirmed by the cloud.
+    pub const fn pause_wish(&self) -> Option<bool> {
+        self.document.pause_wish
+    }
+
     /// Re-evaluates future `next_due` cursors against `ctx.clock`, pulls back any schedule left past its
-    /// next slot after a wall-clock setback, and releases runs from another clock (> 5 min ahead of `now`).
-    /// Persists only when at least one cursor or run changed.
+    /// next slot after a wall-clock setback, settles a leftover `pause_wish` when no cloud schedules exist,
+    /// and releases runs from another clock (> 5 min ahead of `now`).
     pub fn realign_schedules(&mut self, ctx: &AutomationContext<'_>) {
+        if let Some(want) = self.document.pause_wish
+            && self.document.tasks.iter().all(|entry| entry.cloud.is_none())
+        {
+            self.set_paused(want, ctx).ok();
+        }
         let now = ctx.clock.now_utc();
         let mut moved = self.release_other_clock_runs(now);
         for TaskEntry { task, .. } in &mut self.document.tasks {

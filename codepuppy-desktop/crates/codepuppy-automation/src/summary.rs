@@ -173,6 +173,8 @@ pub struct TaskSummary {
     pub name: String,
     pub is_in_cloud: bool,
     pub is_paused: bool,
+    pub is_removing: bool,
+    pub is_bringing_home: bool,
     pub counts: RunCounts,
     open: Option<OpenRun>,
     last: Option<LastRun>,
@@ -183,22 +185,32 @@ pub struct TaskSummary {
 }
 
 impl TaskSummary {
-    /// The task without its runs. The user may have paused all of them.
-    fn of(entry: &TaskEntry, all_paused: bool) -> Self {
+    /// The task without its runs, reflecting any open wish (`Remove`, `BringHome`, `pause_wish`) right away.
+    fn of(entry: &TaskEntry, shown_paused: bool, pause_wish: Option<bool>) -> Self {
         let place = entry.cloud.as_ref();
+        let wish = place.and_then(|place| place.wish.as_ref());
+        let is_removing = matches!(wish, Some(crate::CloudTaskWish::Remove { .. }));
+        let is_bringing_home = matches!(wish, Some(crate::CloudTaskWish::BringHome));
+        let shown_place = place.filter(|_| !is_bringing_home);
         Self {
             id: entry.task.id.clone(),
             name: entry.task.name.clone(),
-            is_in_cloud: place.is_some(),
-            is_paused: entry.is_paused(all_paused),
+            is_in_cloud: shown_place.is_some(),
+            is_paused: entry.is_paused(shown_paused, pause_wish),
+            is_removing,
+            is_bringing_home,
             counts: RunCounts::default(),
             open: None,
             last: None,
-            next_due: match place {
-                Some(place) => place.next_due.filter(|_| place.enabled),
-                None => entry.task.next_due,
+            next_due: if is_removing {
+                None
+            } else {
+                match shown_place {
+                    Some(place) => place.next_due.filter(|_| place.enabled),
+                    None => entry.task.next_due,
+                }
             },
-            stopped_by: place.and_then(|place| place.stopped_by.clone()),
+            stopped_by: shown_place.and_then(|place| place.stopped_by.clone()),
             took: (0, 0),
         }
     }
@@ -274,14 +286,17 @@ pub struct Summary {
     pub in_cloud: usize,
     /// How many failed when they last ran, as the list marks them.
     pub failed: usize,
-    /// The user paused all of them.
+    /// The user paused all of them (including an open pause-all wish being settled).
     pub is_paused: bool,
+    /// A pause-all or resume-all wish is open on disk awaiting cloud settlement.
+    pub is_pausing: bool,
 }
 
 impl Summary {
     /// Looks at each of `runs` once. Those of a task come oldest first, the ones made here before those of the cloud.
     pub(crate) fn of<'a>(
         is_paused: bool,
+        is_pausing: bool,
         mut tasks: Vec<TaskSummary>,
         runs: impl Iterator<Item = (&'a AutomationId, Ran<'a>)>,
     ) -> Self {
@@ -293,7 +308,7 @@ impl Summary {
         }
         let count = |is: fn(&TaskSummary) -> bool| tasks.iter().filter(|task| is(task)).count();
         let failed = count(|task| matches!(task.standing(), TaskStanding::Failed(_)));
-        Self { in_cloud: count(|task| task.is_in_cloud), failed, is_paused, tasks }
+        Self { in_cloud: count(|task| task.is_in_cloud), failed, is_paused, is_pausing, tasks }
     }
 
     pub fn task(&self, id: &AutomationId) -> Option<&TaskSummary> {
@@ -304,13 +319,13 @@ impl Summary {
 impl AutomationService {
     /// What the pages say of the tasks now, made in one pass over the runs.
     pub fn summary(&self) -> Summary {
-        let (entries, all_paused) = (self.entries(), self.paused());
+        let (entries, pause_wish, shown_paused) = (self.entries(), self.pause_wish(), self.shown_paused());
         let here = self.runs().iter().map(|run| (&run.automation, Ran::Here(run)));
         let in_cloud = self.cloud_runs().iter().map(|run| (&run.automation, Ran::InCloud(run)));
         let passes = entries.iter().map(|entry| (&entry.task.id, &entry.cloud_passes));
         let passed = passes.flat_map(|(id, passes)| passes.iter().map(move |pass| (id, Ran::Passed(pass))));
-        let tasks = entries.iter().map(|entry| TaskSummary::of(entry, all_paused)).collect();
-        Summary::of(all_paused, tasks, here.chain(in_cloud).chain(passed))
+        let tasks = entries.iter().map(|entry| TaskSummary::of(entry, shown_paused, pause_wish)).collect();
+        Summary::of(shown_paused, pause_wish.is_some(), tasks, here.chain(in_cloud).chain(passed))
     }
 
     /// The runs of a task, the newest first, for the page that lists them. Those that began at the same time keep

@@ -189,6 +189,10 @@ pub(super) struct AutomationScope {
     /// Cloud schedule creations currently in flight on `LaneName::Cloud`, excluded from background tidy-up
     /// until they settle or are lost.
     in_flight_cloud_makes: Vec<(AccountId, AutomationId)>,
+    /// Per-task cloud removal or bring-home wishes currently in flight from a direct press.
+    in_flight_task_wishes: Vec<AutomationId>,
+    /// Whether a direct pause-all press is currently in flight on `LaneName::Cloud`.
+    in_flight_pause: bool,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -272,6 +276,8 @@ impl AutomationScope {
             ending: Vec::new(),
             changes: Changes::default(),
             in_flight_cloud_makes: Vec::new(),
+            in_flight_task_wishes: Vec::new(),
+            in_flight_pause: false,
             ids,
             clock,
         }
@@ -282,6 +288,12 @@ impl AutomationScope {
             && let Some(pos) = self.in_flight_cloud_makes.iter().position(|kept| kept == entry)
         {
             self.in_flight_cloud_makes.remove(pos);
+        }
+    }
+
+    pub(super) fn finish_task_wish(&mut self, id: &AutomationId) {
+        if let Some(pos) = self.in_flight_task_wishes.iter().position(|kept| kept == id) {
+            self.in_flight_task_wishes.remove(pos);
         }
     }
 
@@ -3927,6 +3939,7 @@ mod tests {
                 next_due,
                 stopped_by: None,
                 was_due: false,
+                wish: None,
             });
             document.tasks.push(TaskEntry {
                 task: AutomationTask {
@@ -5737,6 +5750,7 @@ mod tests {
                             next_due: None,
                             stopped_by: None,
                             was_due: false,
+                            wish: None,
                         }),
                         ctx,
                     )

@@ -37,7 +37,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_desktop::{NoticeClicks, Notices};
+use codepuppy_desktop::{NoticeClicks, Notices, Surface};
 use codepuppy_platform::system::notifications::NotificationTarget;
 use entrypoints::*;
 use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP};
@@ -110,7 +110,8 @@ fn an_engine_that_does_not_come_back_is_brought_back_by_hand() {
         let chat = Rc::clone(&run.chat);
         run.wait("the next engine, or that there is none", |rt| {
             bench.time_passes();
-            chat.pid().is_some_and(|pid| pid != gone) || node(rt, OUT_OF_REACH).is_some()
+            (chat.pid().is_some_and(|pid| pid != gone) && node(rt, "conversation/syncing").is_none())
+                || node(rt, OUT_OF_REACH).is_some()
         });
     }
     press(&mut run.rt, READ_AGAIN);
@@ -130,6 +131,10 @@ fn one_notice_tells_of_a_turn_that_is_cut_off_without_a_window() {
     let mut run = Run::start(&bench);
     let (told, clicks) = (Arc::<Told>::default(), Arc::<NoticeClicks>::default());
     run.chat.host.notify_by(Notices { port: told.clone(), clicks: clicks.clone() });
+    go(&mut run.rt, Surface::Settings);
+    press(&mut run.rt, "settings/tab-notifications");
+    press(&mut run.rt, "settings/notify-errors");
+    go_to_chat_alone(&mut run.rt);
     let began = bench.project().join("began");
     let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &bench.project().join("ended"));
     run.types(&tools_of(&[&[long]]), "conversation/send");
@@ -137,20 +142,26 @@ fn one_notice_tells_of_a_turn_that_is_cut_off_without_a_window() {
     let session = run.chat.session().unwrap();
     let Run { chat, .. } = run;
     chat.host.close_window(chat.window);
-    chat.kills();
+    let gone = chat.kills();
     let end = Instant::now() + ENGINE_PATIENCE;
     while told.notices.lock().unwrap().is_empty() {
         assert!(Instant::now() < end, "nobody was told");
         bench.time_passes();
+        chat.host.run_due_work();
         chat.host.flush_background();
         std::thread::sleep(Duration::from_millis(50));
     }
     // A second one would come as soon as the next engine is there.
     let end = Instant::now() + Duration::from_secs(10);
+    let mut came_back = false;
     while Instant::now() < end {
+        bench.time_passes();
+        chat.host.run_due_work();
         chat.host.flush_background();
+        came_back |= chat.pid().is_some_and(|pid| pid != gone);
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(came_back, "the next engine did not come back");
     let notices = told.notices.lock().unwrap().clone();
     let [notice] = notices.as_slice() else { panic!("{notices:?}") };
     assert!(matches!(&notice.target, NotificationTarget::Chat { session: of, .. } if *of == session), "{notice:?}");
@@ -272,24 +283,28 @@ fn a_tier_that_was_only_picked_is_not_that_of_what_waited() {
     run.picks(PermissionTier::ReadOnly);
     run.greets();
     run.picks(PermissionTier::Auto);
-    let (began, waits) = (bench.project().join("began"), run.pair());
-    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &bench.project().join("ended"));
+    let (began, ended, waits) = (bench.project().join("began"), bench.project().join("ended"), run.pair());
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &ended);
+    let waited = tools_of(&[&waits.calls("shell")]);
     let gone = {
         run.types(&tools_of(&[&[long]]), "conversation/send");
         run.wait("the command", |_| began.exists());
-        run.queues(&tools_of(&[&waits.calls("shell")]));
+        run.queues(&waited);
         run.picks(PermissionTier::FullUnsandboxed);
         run.chat.kills()
     };
     run.is_back(gone);
+    run.wait("that it says so", |rt| node(rt, CUT_OFF).is_some() && node(rt, STOP).is_none());
+    assert_eq!(waiting(&run.rt), [waited.as_str()], "what waits is still there");
     run.picks(PermissionTier::Auto);
     run.types("go on", "conversation/send");
-    let asked = run.is_asked("go on");
+    let asked = run.is_asked(&waited);
     assert_eq!(
         waits.effect(&asked),
         json!({ "projectWritten": true, "projectCards": 0, "outsideWritten": false, "outsideCards": 1 }),
         "without a sandbox was picked and never sent"
     );
+    assert_eq!((bench.told(&waited), bench.told("sleep 45"), lines_of(&ended)), (1, 1, 0));
     run.quits();
 }
 
@@ -305,16 +320,20 @@ fn what_waits_keeps_its_tier_when_the_chat_is_made_shorter_after_a_crash() {
     run.types("hello", "conversation/send");
     let chat = Rc::clone(&run.chat);
     run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some() && chat.is_idle());
-    let (began, waits) = (bench.project().join("began"), run.pair());
-    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &bench.project().join("ended"));
+    let (began, ended, waits) = (bench.project().join("began"), bench.project().join("ended"), run.pair());
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &ended);
     let told = tools_of(&[&waits.calls("shell")]);
     let gone = cut_off(&mut run, &[long], Some(&told), &began);
     run.is_back(gone);
+    run.wait("that it says so", |rt| node(rt, CUT_OFF).is_some() && node(rt, STOP).is_none());
+    assert_eq!(waiting(&run.rt), [told.as_str()], "what waits is still there");
+    bench.machine.gateway.says_next("## Objective\nwhat was said so far");
     press(&mut run.rt, CONTEXT_BUTTON);
     press(&mut run.rt, COMPACT);
     let chat = Rc::clone(&run.chat);
     run.wait("what waited", |_| waits.0.iter().all(|file| file.exists()) && chat.is_idle());
     assert!(waiting(&run.rt).is_empty());
+    assert_eq!(lines_of(&ended), 0);
     run.quits();
 }
 

@@ -188,27 +188,33 @@ mod tests {
     fn read_dir_walks_past_one_thousand_entries_enforces_depth_and_size_cap_and_leaves_sources_untouched() {
         let root = temp_root("walk");
         let commands = root.join(".claude/commands");
-        fs::create_dir_all(commands.join("nested/too_deep")).unwrap();
+        let nested = commands.join("nested");
+        fs::create_dir_all(nested.join("too_deep")).unwrap();
+        // Both root and nested folder have >1,000 `a_skip_*` entries sorted strictly before `zzz_*`.
         for idx in 0..1005 {
-            fs::write(commands.join(format!("skip_{idx:04}.txt")), b"ignored").unwrap();
+            fs::write(commands.join(format!("a_skip_{idx:04}.txt")), b"ignored").unwrap();
+            fs::write(nested.join(format!("a_skip_{idx:04}.txt")), b"ignored").unwrap();
         }
-        let target = commands.join("nested/zzz.MD");
-        fs::write(&target, b"Run check.\n").unwrap();
-        let deep = commands.join("nested/too_deep/hidden.md");
+        let root_target = commands.join("zzz_root.MD");
+        fs::write(&root_target, b"Root check.\n").unwrap();
+        let nested_target = nested.join("zzz_nested.MD");
+        fs::write(&nested_target, b"Nested check.\n").unwrap();
+        let deep = nested.join("too_deep/hidden.md");
         fs::write(&deep, b"Beyond max depth.\n").unwrap();
-        let big = commands.join("big.md");
+        let big = commands.join("zzz_big.md");
         fs::write(&big, vec![b'a'; 64]).unwrap();
-        let mtime_before = fs::metadata(&target).unwrap().modified().unwrap();
+        let mtime_before = fs::metadata(&nested_target).unwrap().modified().unwrap();
 
         let env = ForeignSourceEnv::isolated(root.clone(), BTreeMap::new());
         let found = env.read_dir(&commands, "md", 2, 32);
         let rels: BTreeMap<String, FileContent> = found.into_iter().map(|(_, rel, content)| (rel, content)).collect();
 
-        assert_eq!(rels.get("nested/zzz.MD"), Some(&FileContent::Bytes(b"Run check.\n".to_vec())));
-        assert_eq!(rels.get("big.md"), Some(&FileContent::TooLarge { bytes: 33 }));
+        assert_eq!(rels.get("zzz_root.MD"), Some(&FileContent::Bytes(b"Root check.\n".to_vec())));
+        assert_eq!(rels.get("nested/zzz_nested.MD"), Some(&FileContent::Bytes(b"Nested check.\n".to_vec())));
+        assert_eq!(rels.get("zzz_big.md"), Some(&FileContent::TooLarge { bytes: 33 }));
         assert!(!rels.contains_key("nested/too_deep/hidden.md"), "files past max_depth must not be read");
-        assert_eq!(fs::read(&target).unwrap(), b"Run check.\n");
-        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), mtime_before);
+        assert_eq!(fs::read(&nested_target).unwrap(), b"Nested check.\n");
+        assert_eq!(fs::metadata(&nested_target).unwrap().modified().unwrap(), mtime_before);
 
         let _ = fs::remove_dir_all(&root);
     }

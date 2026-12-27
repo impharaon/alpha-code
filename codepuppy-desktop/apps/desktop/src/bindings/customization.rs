@@ -530,14 +530,15 @@ fn unmapped_words(say: &I18nCatalog, field: &UnmappedField) -> ChoiceLabel {
     say.filled(message, &field.field).into()
 }
 
-const fn foreign_failure_message(failure: ForeignFailure) -> Message {
+fn foreign_failure_words(say: &I18nCatalog, failure: ForeignFailure, name: &str) -> ChoiceLabel {
     match failure {
-        ForeignFailure::KeyStoreUnavailable => Message::CustomizationForeignFailKeyStore,
-        ForeignFailure::SecretTooLarge => Message::CustomizationForeignFailSecretTooLarge,
-        ForeignFailure::ComponentConflict => Message::CustomizationForeignFailConflict,
-        ForeignFailure::ProjectClosed => Message::CustomizationForeignFailProjectClosed,
-        ForeignFailure::WriteFailed => Message::CustomizationForeignFailWrite,
-        ForeignFailure::InvalidDefinition => Message::CustomizationForeignFailInvalid,
+        ForeignFailure::KeyStoreUnavailable => Message::CustomizationForeignFailKeyStore.into(),
+        ForeignFailure::SecretTooLarge => Message::CustomizationForeignFailSecretTooLarge.into(),
+        ForeignFailure::ComponentConflict => Message::CustomizationForeignFailConflict.into(),
+        ForeignFailure::ProjectClosed => Message::CustomizationForeignFailProjectClosed.into(),
+        ForeignFailure::WriteFailed => Message::CustomizationForeignFailWrite.into(),
+        ForeignFailure::InvalidDefinition => Message::CustomizationForeignFailInvalid.into(),
+        ForeignFailure::Removed => say.filled(Message::CustomizationRemoved, name).into(),
     }
 }
 
@@ -583,7 +584,7 @@ fn foreign_row(say: &I18nCatalog, known: &Known<'_>, row: ForeignRowProjection<'
         disabled_in_source: row.disabled_in_source,
         allowed_tools: row.allowed_tools,
         notes,
-        failure: row.failure.map(foreign_failure_message),
+        failure: row.failure.map(|failure| foreign_failure_words(say, failure, &entry.name)),
         live_status,
     }
 }

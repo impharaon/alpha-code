@@ -2029,3 +2029,32 @@ fn codex_mcp_enabled_and_disabled_tools_are_retained_not_unmapped() {
         ]
     );
 }
+
+#[test]
+fn inspect_stored_tool_filter_distinguishes_absent_valid_and_damaged() {
+    let inspect = |val: Option<Value>| {
+        let mut opts = BTreeMap::new();
+        if let Some(v) = val {
+            opts.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), v);
+        }
+        inspect_stored_tool_filter(&opts)
+    };
+    assert_eq!(inspect(None), StoredToolFilter::Absent);
+    assert_eq!(inspect(Some(Value::Null)), StoredToolFilter::Absent);
+    assert_eq!(inspect(Some(json!(""))), StoredToolFilter::Absent);
+
+    let expected = SourceToolFilter { enabled_tools: Some(vec![String::from("read")]), disabled_tools: Vec::new() };
+    assert_eq!(inspect(Some(json!("{\"enabled_tools\":[\"read\"]}"))), StoredToolFilter::Valid(expected));
+
+    for corrupt in [
+        json!({}),
+        json!("{}"),
+        json!("{not-json"),
+        json!(42),
+        json!(true),
+        json!("{\"unknown\":[\"read\"]}"),
+        json!("{\"enabled_tools\":[\"bad\\nname\"]}"),
+    ] {
+        assert_eq!(inspect(Some(corrupt.clone())), StoredToolFilter::Damaged, "must classify {corrupt} as Damaged");
+    }
+}

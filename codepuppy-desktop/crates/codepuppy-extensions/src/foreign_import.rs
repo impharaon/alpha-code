@@ -22,7 +22,12 @@ use crate::definition::is_builtin_command;
 use crate::foreign::{
     EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, FileContent, ForeignEntry, ForeignIdentity,
     ForeignKind, ForeignScope, ForeignTool, NameConflict, PlaceId, PlaceLayout, PlaceRoot, ScanInput, ScanReport,
-    SourceFile, SourceToolFilter, UnimportableReason, UnmappedField, codex_referenced_agent_files, places, scan,
+    SourceFile, SourceToolFilter, StoredToolFilter, UnimportableReason, UnmappedField, codex_referenced_agent_files,
+    places, scan,
+};
+use crate::governance::{
+    HeldPackage, InstallConsent, InstallDecision, InstallInputs, McpSkillConsentState, RemovalStamp, RemovalTracker,
+    decide_install,
 };
 use crate::key::PackageKey;
 use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView, SecretState};
@@ -366,7 +371,7 @@ pub struct CommittedForeignPackage<'a> {
     pub committed_need_refs: &'a BTreeMap<String, String>,
     pub held_credentials: PackageSecretView<'a>,
     pub stored_fingerprint_hex: Option<&'a str>,
-    pub stored_tool_filter_json: Option<&'a str>,
+    pub stored_tool_filter: StoredToolFilter,
     /// False while a committed transaction for this package has not yet published its runtime snapshot.
     pub is_published: bool,
 }
@@ -406,8 +411,13 @@ fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256
     if !package.is_published || !package.key.id.as_str().starts_with("local:") {
         return None;
     }
+    let stored_filter_json = match &package.stored_tool_filter {
+        StoredToolFilter::Absent => None,
+        StoredToolFilter::Valid(filter) => filter.canonical_json_opt(),
+        StoredToolFilter::Damaged => return None,
+    };
     if package.declared_need_ids.is_empty() {
-        return Some(content_fingerprint_of_with_filter(package.manifest_digest, &[], package.stored_tool_filter_json));
+        return Some(content_fingerprint_of_with_filter(package.manifest_digest, &[], stored_filter_json.as_deref()));
     }
     // Every declared secret must still have a live reference in `package_secrets`; clearing
     // credentials removes references while leaving options untouched, so never mask that with fallback.
@@ -431,34 +441,53 @@ fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256
         return Some(content_fingerprint_of_with_filter(
             package.manifest_digest,
             &digests,
-            package.stored_tool_filter_json,
+            stored_filter_json.as_deref(),
         ));
     }
     package.stored_fingerprint_hex.and_then(|hex| Sha256Digest::parse_hex(hex).ok())
 }
 
-/// Whether installing a foreign entry should commit or skip as already up to date.
+/// Whether installing a foreign entry should commit, skip as already up to date, or stay removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForeignInstallDecision {
     /// Identical `(scope, package_id, content_fingerprint)` is already committed (second press / race).
     AlreadyCommitted,
+    /// The user removed this package after the scan/request that started this batch; keep it removed.
+    RemovedSinceAsked,
     /// Proceed with the atomic install-with-config transaction.
     Commit,
 }
 
-/// Decides idempotently whether `package_id` with `content_fingerprint` in `scope` needs committing.
+/// Decides through [`crate::governance::decide_install`] whether `package_id` with
+/// `content_fingerprint` in `scope` needs committing, is already committed, or was removed since
+/// this import was asked.
 pub fn decide_foreign_install(
     existing: &[ExistingEntry],
     scope: ForeignScope,
     package_id: &PackageId,
     content_fingerprint: Sha256Digest,
+    removed_since: bool,
 ) -> ForeignInstallDecision {
     let already_there = existing.iter().any(|entry| {
         entry.scope == scope
             && entry.package_id.as_ref() == Some(package_id)
             && entry.fingerprint == Some(content_fingerprint)
     });
-    if already_there { ForeignInstallDecision::AlreadyCommitted } else { ForeignInstallDecision::Commit }
+    match decide_install(&InstallInputs {
+        digest: content_fingerprint,
+        runs_code: false,
+        consent: InstallConsent::Definition,
+        withdrawn: false,
+        removed_since,
+        held: already_there
+            .then_some(HeldPackage { digest: content_fingerprint, consent: McpSkillConsentState::NotRequired }),
+    }) {
+        InstallDecision::IsThere => ForeignInstallDecision::AlreadyCommitted,
+        InstallDecision::Removed => ForeignInstallDecision::RemovedSinceAsked,
+        InstallDecision::Goes | InstallDecision::Withdrawn | InstallDecision::AsksUser => {
+            ForeignInstallDecision::Commit
+        }
+    }
 }
 
 /// Validates extracted credentials against the domain entry-name rules and 64 KiB raw-value cap,
@@ -498,6 +527,7 @@ pub enum ForeignFailure {
     ProjectClosed,
     WriteFailed,
     InvalidDefinition,
+    Removed,
 }
 
 /// Install target scope resolved once by the foreign-import domain from a discovered entry's scope
@@ -564,11 +594,12 @@ pub struct ForeignInstallPlan {
 
 /// Plans the desired enabled state, package options (`FOREIGN_FINGERPRINT_OPTION` and
 /// `FOREIGN_TOOL_FILTER_OPTION`), and validated secret values for a foreign install or update.
-/// Updating an existing package preserves what the user switched on or off.
+/// Updating an existing package preserves what the user switched on or off. Both valid and
+/// damaged stored filters are explicitly cleared when the new source carries no tool limits.
 pub fn plan_foreign_install_config(
     existing_enabled: Option<bool>,
     enabled_in_source: bool,
-    had_stored_filter: bool,
+    stored_filter: &StoredToolFilter,
     secrets: &[ExtractedSecret],
     tool_filter: &SourceToolFilter,
     content_fingerprint: Sha256Digest,
@@ -580,7 +611,7 @@ pub fn plan_foreign_install_config(
     }
     if let Some(filter_json) = tool_filter.canonical_json_opt() {
         options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!(filter_json).to_string());
-    } else if had_stored_filter {
+    } else if *stored_filter != StoredToolFilter::Absent {
         options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!("").to_string());
     }
     Ok(ForeignInstallPlan { enabled: existing_enabled.unwrap_or(enabled_in_source), options, secrets: secret_map })
@@ -598,7 +629,13 @@ pub struct ForeignBatchItem {
     pub enabled_in_source: bool,
     pub tool_filter: SourceToolFilter,
     pub content_fingerprint: Sha256Digest,
+    pub removal_stamp: RemovalStamp,
 }
+
+/// Token identifying one in-flight foreign scan; only the scan currently under way may end
+/// [`ForeignImportPhase::Loading`] or replace the session's report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForeignScanToken(u64);
 
 /// Terminal summary once every item in a [`ForeignBatchRunner`] has settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,7 +650,7 @@ pub enum ForeignBatchOutcome {
 pub struct ForeignBatchSettlement {
     pub outcome: ForeignBatchOutcome,
     pub close_dialog: bool,
-    pub rescan: bool,
+    pub rescan: Option<ForeignScanToken>,
 }
 
 /// Deduplicated collision category of one foreign row, owned by the domain for pure binding translation.
@@ -720,10 +757,13 @@ impl ForeignBatchRunner {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignImportSession {
     phase: ForeignImportPhase,
+    scan_seq: u64,
+    active_scan: Option<ForeignScanToken>,
     project: Option<(ProjectId, CanonicalDirectory)>,
     report: Option<ScanReport>,
     missing_env: BTreeMap<ForeignIdentity, Vec<String>>,
     install_names: BTreeMap<ForeignIdentity, String>,
+    removals: RemovalTracker,
     selected: BTreeSet<ForeignIdentity>,
     failures: BTreeMap<ForeignIdentity, ForeignFailure>,
 }
@@ -753,36 +793,54 @@ impl ForeignImportSession {
         &self.failures
     }
 
-    /// Starts a scan unless an import batch is already running.
-    pub fn begin_scan(&mut self) -> bool {
+    fn allocate_scan(&mut self) -> ForeignScanToken {
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        let token = ForeignScanToken(self.scan_seq);
+        self.active_scan = Some(token);
+        token
+    }
+
+    /// Starts a scan unless an import batch is already running, returning the token that owns
+    /// this scan's loading state.
+    pub fn begin_scan(&mut self) -> Option<ForeignScanToken> {
         if self.phase == ForeignImportPhase::Importing {
-            return false;
+            return None;
         }
         self.phase = ForeignImportPhase::Loading;
         self.failures.clear();
-        true
+        Some(self.allocate_scan())
     }
 
-    /// Rolls back a scan whose background job could not be queued.
-    pub fn cancel_scan(&mut self) {
+    /// Rolls back a scan whose background job could not be queued or was superseded/lost.
+    /// A late receipt of an earlier scan (`token != active_scan`) changes nothing.
+    pub fn cancel_scan(&mut self, token: ForeignScanToken) -> bool {
+        if self.active_scan != Some(token) {
+            return false;
+        }
+        self.active_scan = None;
         if self.phase == ForeignImportPhase::Loading {
             self.phase = if self.report.is_some() { ForeignImportPhase::Ready } else { ForeignImportPhase::Idle };
         }
+        true
     }
 
-    /// Applies a fresh [`ScannedPlaces`] for `project`, settles install names, agent references
-    /// and fingerprints against `existing`, reconciles selection (preserving choices on rescan and
-    /// re-selecting failed entries that are still importable so the user's next press retries only
-    /// what failed), and moves to [`ForeignImportPhase::Ready`].
+    /// Applies an already-settled [`ScannedPlaces`] (settled once inside [`crate::foreign::scan`])
+    /// for `project` ONLY when `token` matches the active scan, reconciles selection (preserving
+    /// choices on rescan and re-selecting failed entries that are still importable so the user's
+    /// next press retries only what failed), and moves to [`ForeignImportPhase::Ready`].
     pub fn apply_scan(
         &mut self,
+        token: ForeignScanToken,
         project: Option<(ProjectId, CanonicalDirectory)>,
         scanned: ScannedPlaces,
-        existing: &[ExistingEntry],
+        removals: RemovalTracker,
         preserve_selection: bool,
-    ) {
-        let ScannedPlaces { mut report, missing_env } = scanned;
-        settle_batch(&mut report.entries, existing);
+    ) -> bool {
+        if self.active_scan != Some(token) {
+            return false;
+        }
+        self.active_scan = None;
+        let ScannedPlaces { report, missing_env } = scanned;
         let install_names: BTreeMap<ForeignIdentity, String> = report
             .entries
             .iter()
@@ -802,17 +860,21 @@ impl ForeignImportSession {
         };
         let still_present: BTreeSet<&ForeignIdentity> = report.entries.iter().map(|entry| &entry.identity).collect();
         self.failures.retain(|id, _| still_present.contains(id));
-        for id in self.failures.keys() {
-            if report.entries.iter().any(|entry| &entry.identity == id && can_import_entry(entry)) {
+        for (id, reason) in &self.failures {
+            if *reason != ForeignFailure::Removed
+                && report.entries.iter().any(|entry| &entry.identity == id && can_import_entry(entry))
+            {
                 selected.insert(id.clone());
             }
         }
         self.project = project;
         self.missing_env = missing_env;
         self.install_names = install_names;
+        self.removals = removals;
         self.selected = selected;
         self.report = Some(report);
         self.phase = ForeignImportPhase::Ready;
+        true
     }
 
     /// Projects every discovered entry with its settled status, deduplicated conflict kinds,
@@ -909,16 +971,22 @@ impl ForeignImportSession {
             let install_name =
                 self.install_names.get(&entry.identity).cloned().unwrap_or_else(|| entry.install_name.clone());
             let plugin = plugin_for_install(entry, &install_name).ok_or(ForeignFailure::InvalidDefinition);
+            let target_scope = self.resolve_scope(entry.scope);
+            let removal_stamp = match (entry.identity.package_id(), &target_scope) {
+                (Some(id), Ok(scope)) => self.removals.stamp(&PackageKey { id, scope: scope.install_scope() }),
+                _ => RemovalStamp::default(),
+            };
             remaining.push_back(ForeignBatchItem {
                 identity: entry.identity.clone(),
                 scope: entry.scope,
-                target_scope: self.resolve_scope(entry.scope),
+                target_scope,
                 install_name,
                 plugin,
                 extracted: item.secrets.clone(),
                 enabled_in_source: !item.disabled_in_source,
                 tool_filter: item.tool_filter.clone(),
                 content_fingerprint: item.content_fingerprint,
+                removal_stamp,
             });
         }
         let first = remaining.pop_front()?;
@@ -933,16 +1001,19 @@ impl ForeignImportSession {
     /// Settles a finished batch, immediately removing succeeded entries from the selection so they
     /// cannot be re-taken before a rescan settles, and decides whether the dialog closes or rescans.
     pub fn finish_batch(&mut self, completion: ForeignBatchCompletion) -> ForeignBatchSettlement {
-        self.selected.retain(|id| !completion.succeeded.contains(id));
+        self.selected.retain(|id| {
+            !completion.succeeded.contains(id) && completion.failures.get(id) != Some(&ForeignFailure::Removed)
+        });
         self.failures = completion.failures;
         match completion.outcome {
             ForeignBatchOutcome::AllSucceeded { .. } => {
                 self.phase = ForeignImportPhase::Ready;
-                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: true, rescan: false }
+                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: true, rescan: None }
             }
             ForeignBatchOutcome::Partial { .. } | ForeignBatchOutcome::AllFailed { .. } => {
                 self.phase = ForeignImportPhase::Loading;
-                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: false, rescan: true }
+                let rescan = Some(self.allocate_scan());
+                ForeignBatchSettlement { outcome: completion.outcome, close_dialog: false, rescan }
             }
         }
     }
@@ -1201,7 +1272,7 @@ mod tests {
             committed_need_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: None,
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         let expected_fp = content_fingerprint_of(
@@ -1211,7 +1282,7 @@ mod tests {
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].fingerprint, Some(expected_fp));
         assert_eq!(
-            decide_foreign_install(&projected, ForeignScope::User, &key.id, expected_fp),
+            decide_foreign_install(&projected, ForeignScope::User, &key.id, expected_fp, false),
             ForeignInstallDecision::AlreadyCommitted
         );
         let rotated_fp = content_fingerprint_of(
@@ -1219,8 +1290,16 @@ mod tests {
             &[("token", secret_digest(&Redacted::new(String::from("FAKE-new-secret"))))],
         );
         assert_eq!(
-            decide_foreign_install(&projected, ForeignScope::User, &key.id, rotated_fp),
+            decide_foreign_install(&projected, ForeignScope::User, &key.id, rotated_fp, false),
             ForeignInstallDecision::Commit
+        );
+        assert_eq!(
+            decide_foreign_install(&projected, ForeignScope::User, &key.id, rotated_fp, true),
+            ForeignInstallDecision::RemovedSinceAsked
+        );
+        assert_eq!(
+            decide_foreign_install(&projected, ForeignScope::User, &key.id, expected_fp, true),
+            ForeignInstallDecision::AlreadyCommitted
         );
 
         // When the package is off (no opened secret) but refs are still intact, projection falls back to the stored option hex.
@@ -1234,7 +1313,7 @@ mod tests {
             committed_need_refs: &refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(projected_off[0].fingerprint, Some(expected_fp));
@@ -1249,7 +1328,7 @@ mod tests {
             committed_need_refs: &cleared_refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(projected_cleared[0].fingerprint, None);
@@ -1295,19 +1374,20 @@ mod tests {
 
         let mut session = ForeignImportSession::default();
         let proj = (ProjectId::new("proj").unwrap(), CanonicalDirectory::new("/proj").unwrap());
-        assert!(session.begin_scan());
-        session.apply_scan(
+        let scan_1 = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan_1,
             Some(proj.clone()),
             ScannedPlaces { report: report_1.clone(), missing_env: BTreeMap::new() },
-            &[],
+            RemovalTracker::default(),
             false,
-        );
+        ));
         assert_eq!(session.selected().len(), 2);
 
         let (first, runner) = session.take_batch().expect("first press starts batch");
         assert_eq!(session.phase(), ForeignImportPhase::Importing);
         assert!(session.take_batch().is_none(), "second press while importing is a no-op");
-        assert!(!session.begin_scan(), "scan cannot interrupt an active batch");
+        assert!(session.begin_scan().is_none(), "scan cannot interrupt an active batch");
 
         // First entry fails, second entry still runs and succeeds.
         assert_eq!(
@@ -1324,7 +1404,8 @@ mod tests {
         };
         assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
         let settled = session.finish_batch(completion);
-        assert!(settled.rescan && !settled.close_dialog);
+        let rescan = settled.rescan.expect("partial failure allocates a rescan token");
+        assert!(!settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
 
         // Rescan sees second entry already committed (Unchanged) and first entry still New.
@@ -1343,7 +1424,7 @@ mod tests {
             committed_need_refs: &empty_refs,
             held_credentials: empty_secrets.of(&second_key),
             stored_fingerprint_hex: None,
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         let report_2 = scan(&ScanInput {
@@ -1351,12 +1432,13 @@ mod tests {
             files: vec![file],
             existing: existing_after.clone(),
         });
-        session.apply_scan(
+        assert!(session.apply_scan(
+            rescan,
             Some(proj),
             ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
-            &existing_after,
+            RemovalTracker::default(),
             true,
-        );
+        ));
         assert_eq!(session.phase(), ForeignImportPhase::Ready);
         assert_eq!(session.selected().len(), 1);
         assert!(session.selected().contains(&first.identity), "only the failed entry is selected for the second press");
@@ -1396,7 +1478,7 @@ mod tests {
             committed_need_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: Some(&stored_fp),
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(projected[0].fingerprint, None, "unreadable secret must not be treated as still present");
@@ -1404,6 +1486,7 @@ mod tests {
 
     #[test]
     fn finish_batch_drops_succeeded_and_loading_blocks_take_batch() {
+        let proj = (ProjectId::new("proj").unwrap(), CanonicalDirectory::new("/proj").unwrap());
         let file = mcp_source(
             PlaceId::ClaudeProjectMcp,
             "/proj/.mcp.json",
@@ -1411,21 +1494,44 @@ mod tests {
         );
         let report =
             scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
+
+        // Without an open project, a project-scoped entry reports ProjectClosed.
+        let mut closed_session = ForeignImportSession::default();
+        let closed_scan = closed_session.begin_scan().unwrap();
+        assert!(closed_session.apply_scan(
+            closed_scan,
+            None,
+            ScannedPlaces { report: report.clone(), missing_env: BTreeMap::new() },
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(closed_session.take_batch().unwrap().0.target_scope, Err(ForeignFailure::ProjectClosed));
+
+        // With an open project, WriteFailed on the first item still lets the second commit cleanly.
         let mut session = ForeignImportSession::default();
-        assert!(session.begin_scan());
-        session.apply_scan(None, ScannedPlaces { report, missing_env: BTreeMap::new() }, &[], false);
+        let scan = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan,
+            Some(proj.clone()),
+            ScannedPlaces { report, missing_env: BTreeMap::new() },
+            RemovalTracker::default(),
+            false,
+        ));
         let (first, runner) = session.take_batch().unwrap();
-        assert_eq!(first.target_scope, Err(ForeignFailure::ProjectClosed));
+        let expected_scope = Ok(ForeignTargetScope::Project { project: proj.0, path: proj.1 });
+        assert_eq!(first.target_scope, expected_scope);
         let ForeignBatchProgress::Continue { next: second, runner } =
             runner.record_step(first.identity.clone(), Err(ForeignFailure::WriteFailed))
         else {
             panic!("expected second item");
         };
+        assert_eq!(second.target_scope, expected_scope);
         let ForeignBatchProgress::Finished(completion) = runner.record_step(second.identity.clone(), Ok(true)) else {
             panic!("expected finished batch");
         };
+        assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
         let settled = session.finish_batch(completion);
-        assert!(settled.rescan && !settled.close_dialog);
+        assert!(settled.rescan.is_some() && !settled.close_dialog);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
         assert!(!session.selected().contains(&second.identity), "succeeded item must leave selection on settle");
         assert!(session.take_batch().is_none(), "must not build a batch from stale report while Loading");
@@ -1438,8 +1544,6 @@ mod tests {
             "/proj/.mcp.json",
             r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","@a/docs"]}}}"#,
         );
-        let report =
-            scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
         let existing = vec![ExistingEntry {
             kind: ForeignKind::McpServer,
             name: String::from("docs"),
@@ -1447,8 +1551,16 @@ mod tests {
             package_id: Some(PackageId::new("acme:docs").unwrap()),
             fingerprint: None,
         }];
+        let report = scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing });
         let mut session = ForeignImportSession::default();
-        session.apply_scan(None, ScannedPlaces { report, missing_env: BTreeMap::new() }, &existing, false);
+        let scan = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan,
+            None,
+            ScannedPlaces { report, missing_env: BTreeMap::new() },
+            RemovalTracker::default(),
+            false,
+        ));
         let (item, _) = session.take_batch().unwrap();
         assert_eq!(item.install_name, "docs-project");
         let accepted = item.plugin.unwrap().accept().unwrap();
@@ -1465,7 +1577,7 @@ mod tests {
             committed_need_refs: &empty_refs,
             held_credentials: PackageSecrets::default().of(&key),
             stored_fingerprint_hex: None,
-            stored_tool_filter_json: None,
+            stored_tool_filter: StoredToolFilter::Absent,
             is_published: true,
         }]);
         assert_eq!(
@@ -1473,7 +1585,8 @@ mod tests {
                 &projected,
                 ForeignScope::Project,
                 &accepted.definition.id,
-                item.content_fingerprint
+                item.content_fingerprint,
+                false,
             ),
             ForeignInstallDecision::AlreadyCommitted
         );
@@ -1497,7 +1610,7 @@ mod tests {
             "/home/u/.claude.json",
             r#"{"mcpServers":{"dup":{"command":"npx","args":["-y","@c/dup"]}}}"#,
         );
-        let existing = vec![
+        let base_existing = vec![
             ExistingEntry {
                 kind: ForeignKind::McpServer,
                 name: String::from("dup"),
@@ -1513,29 +1626,71 @@ mod tests {
                 fingerprint: None,
             },
         ];
+        // Pre-scan once to capture settled identities/fingerprints so f2 projects Imported and f3 projects Changed.
+        let initial = scan(&ScanInput {
+            open_project: Some(String::from("/proj")),
+            files: vec![f1.clone(), f2.clone(), f3.clone()],
+            existing: base_existing.clone(),
+        });
+        let f2_entry = initial.entries.iter().find(|e| e.tool == ForeignTool::Codex).unwrap();
+        let f3_entry = initial.entries.iter().find(|e| e.scope == ForeignScope::User).unwrap();
+        let EntryOutcome::Importable(f2_item) = &f2_entry.outcome else { panic!("expected importable f2") };
+        let mut existing = base_existing;
+        existing.push(ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: f2_entry.install_name.clone(),
+            scope: ForeignScope::Project,
+            package_id: f2_entry.identity.package_id(),
+            fingerprint: Some(f2_item.content_fingerprint),
+        });
+        existing.push(ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: f3_entry.install_name.clone(),
+            scope: ForeignScope::User,
+            package_id: f3_entry.identity.package_id(),
+            fingerprint: Some(Sha256Digest::hash_bytes(b"older-fingerprint")),
+        });
+
         let report = scan(&ScanInput {
             open_project: Some(String::from("/proj")),
             files: vec![f1, f2, f3],
             existing: existing.clone(),
         });
-        let proj_entry_id = report.entries.iter().find(|e| e.scope == ForeignScope::Project).unwrap().identity.clone();
+        let proj_entry_id = report
+            .entries
+            .iter()
+            .find(|e| e.tool == ForeignTool::ClaudeCode && e.scope == ForeignScope::Project)
+            .unwrap()
+            .identity
+            .clone();
+        let codex_entry_id = report.entries.iter().find(|e| e.tool == ForeignTool::Codex).unwrap().identity.clone();
+        let user_entry_id = report.entries.iter().find(|e| e.scope == ForeignScope::User).unwrap().identity.clone();
+
         let mut session = ForeignImportSession::default();
-        session.apply_scan(
+        let scan = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan,
             Some(proj.clone()),
             ScannedPlaces {
                 report,
                 missing_env: BTreeMap::from([(proj_entry_id.clone(), vec![String::from("API_KEY")])]),
             },
-            &existing,
+            RemovalTracker::default(),
             false,
-        );
+        ));
         let rows = session.rows();
         assert_eq!(rows.len(), 3);
         let proj_row = rows.iter().find(|r| r.entry.identity == proj_entry_id).unwrap();
+        let codex_row = rows.iter().find(|r| r.entry.identity == codex_entry_id).unwrap();
+        let user_row = rows.iter().find(|r| r.entry.identity == user_entry_id).unwrap();
         assert_eq!(proj_row.state, ForeignRowState::New);
+        assert!(proj_row.selected);
+        assert_eq!(codex_row.state, ForeignRowState::Imported);
+        assert!(!codex_row.selected);
+        assert_eq!(user_row.state, ForeignRowState::Changed);
+        assert!(user_row.selected);
         assert_eq!(proj_row.install_scope, Some(InstallScope::Project { project_id: proj.0 }));
         assert_eq!(proj_row.missing_env, &["API_KEY"]);
-        let user_row = rows.iter().find(|r| r.entry.scope == ForeignScope::User).unwrap();
         assert_eq!(user_row.install_scope, Some(InstallScope::Global));
         assert_eq!(
             proj_row.conflicts.iter().filter(|c| **c == ForeignConflictKind::AlreadyInstalled).count(),
@@ -1545,13 +1700,23 @@ mod tests {
         assert!(proj_row.conflicts.contains(&ForeignConflictKind::OtherSource));
         assert!(proj_row.conflicts.contains(&ForeignConflictKind::UserAndProject));
 
-        let settled = session.finish_batch(ForeignBatchCompletion {
-            outcome: ForeignBatchOutcome::AllSucceeded { imported: 3 },
-            succeeded: BTreeSet::new(),
-            failures: BTreeMap::new(),
-        });
-        assert!(settled.close_dialog && !settled.rescan);
+        // Drive the real batch through take_batch -> record_step -> finish_batch.
+        let (mut current, mut runner) = session.take_batch().expect("two selectable entries start a batch");
+        assert_eq!(session.phase(), ForeignImportPhase::Importing);
+        let completion = loop {
+            match runner.record_step(current.identity, Ok(true)) {
+                ForeignBatchProgress::Continue { next, runner: next_runner } => {
+                    current = *next;
+                    runner = next_runner;
+                }
+                ForeignBatchProgress::Finished(done) => break done,
+            }
+        };
+        assert_eq!(completion.outcome, ForeignBatchOutcome::AllSucceeded { imported: 2 });
+        let settled = session.finish_batch(completion);
+        assert!(settled.close_dialog && settled.rescan.is_none());
         assert_eq!(session.phase(), ForeignImportPhase::Ready);
+        assert!(session.selected().is_empty(), "all succeeded entries must leave selection");
     }
 
     #[test]
@@ -1563,7 +1728,8 @@ mod tests {
             value: crate::foreign::SecretValue::new(Redacted::new(String::from("FAKE-val"))),
         };
         let filter = SourceToolFilter { enabled_tools: Some(vec![String::from("read")]), disabled_tools: Vec::new() };
-        let plan = plan_foreign_install_config(Some(false), true, false, &[secret], &filter, fp).unwrap();
+        let plan =
+            plan_foreign_install_config(Some(false), true, &StoredToolFilter::Absent, &[secret], &filter, fp).unwrap();
         assert!(!plan.enabled, "updating a user-disabled package must preserve disabled state");
         assert_eq!(plan.options.get(FOREIGN_FINGERPRINT_OPTION), Some(&json!(fp.to_hex()).to_string()));
         assert_eq!(
@@ -1572,10 +1738,66 @@ mod tests {
         );
         assert_eq!(plan.secrets.len(), 1);
 
-        let cleared = plan_foreign_install_config(None, true, true, &[], &SourceToolFilter::default(), fp).unwrap();
-        assert!(cleared.enabled);
-        assert!(!cleared.options.contains_key(FOREIGN_FINGERPRINT_OPTION));
-        assert_eq!(cleared.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+        let cleared_valid = plan_foreign_install_config(
+            None,
+            true,
+            &StoredToolFilter::Valid(filter.clone()),
+            &[],
+            &SourceToolFilter::default(),
+            fp,
+        )
+        .unwrap();
+        assert!(cleared_valid.enabled);
+        assert!(!cleared_valid.options.contains_key(FOREIGN_FINGERPRINT_OPTION));
+        assert_eq!(cleared_valid.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+
+        // First install of an entry switched off in its source starts disabled.
+        let source_enabled = false;
+        let disabled_first = plan_foreign_install_config(
+            None,
+            source_enabled,
+            &StoredToolFilter::Absent,
+            &[],
+            &SourceToolFilter::default(),
+            fp,
+        )
+        .unwrap();
+        assert_eq!(disabled_first.enabled, source_enabled, "first install of a source-disabled entry starts disabled");
+
+        // A damaged stored filter is NOT treated as absent: re-importing without limits clears it,
+        // and re-importing with limits replaces it in the same transaction.
+        let cleared_damaged = plan_foreign_install_config(
+            Some(true),
+            true,
+            &StoredToolFilter::Damaged,
+            &[],
+            &SourceToolFilter::default(),
+            fp,
+        )
+        .unwrap();
+        assert_eq!(cleared_damaged.options.get(FOREIGN_TOOL_FILTER_OPTION), Some(&json!("").to_string()));
+        let replaced_damaged =
+            plan_foreign_install_config(Some(true), true, &StoredToolFilter::Damaged, &[], &filter, fp).unwrap();
+        assert_eq!(
+            replaced_damaged.options.get(FOREIGN_TOOL_FILTER_OPTION),
+            Some(&json!("{\"enabled_tools\":[\"read\"]}").to_string())
+        );
+
+        // Damaged stored filter never produces a committed fingerprint, so re-import always commits.
+        let key = PackageKey { id: PackageId::new("local:0123456789abcdef").unwrap(), scope: InstallScope::Global };
+        let empty_refs = BTreeMap::new();
+        let damaged_projected = project_existing_entries(&[CommittedForeignPackage {
+            key: &key,
+            manifest_digest: fp,
+            components: &[(LedgerEntryKind::Mcp, String::from("scoped"))],
+            declared_need_ids: &[],
+            committed_need_refs: &empty_refs,
+            held_credentials: PackageSecrets::default().of(&key),
+            stored_fingerprint_hex: Some(&fp.to_hex()),
+            stored_tool_filter: StoredToolFilter::Damaged,
+            is_published: true,
+        }]);
+        assert_eq!(damaged_projected[0].fingerprint, None);
 
         assert_eq!(
             ForeignFailure::from_install_error(ForeignInstallErrorKind::Storage(StorageFailure::KeyStoreUnavailable)),
@@ -1594,5 +1816,116 @@ mod tests {
             ForeignFailure::InvalidDefinition
         );
         assert_eq!(ForeignFailure::from_install_error(ForeignInstallErrorKind::Other), ForeignFailure::WriteFailed);
+    }
+
+    #[test]
+    fn removed_entry_in_batch_records_stamp_refuses_reinstall_and_does_not_auto_reselect() {
+        let file_a = cmd_source(PlaceId::ClaudeUserAgents, "agent_a.md", "---\nname: agent_a\n---\nA.\n");
+        let file_b = cmd_source(PlaceId::ClaudeUserAgents, "agent_b.md", "---\nname: agent_b\n---\nB v2.\n");
+        let report_1 =
+            scan(&ScanInput { open_project: None, files: vec![file_a.clone(), file_b.clone()], existing: Vec::new() });
+
+        let mut tracker = RemovalTracker::default();
+        let mut session = ForeignImportSession::default();
+        let scan_1 = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            scan_1,
+            None,
+            ScannedPlaces { report: report_1, missing_env: BTreeMap::new() },
+            tracker.clone(),
+            false,
+        ));
+        let (first, runner) = session.take_batch().unwrap();
+        let ForeignBatchProgress::Continue { next: second, runner } =
+            runner.record_step(first.identity.clone(), Ok(true))
+        else {
+            panic!("expected second item");
+        };
+        let key_b = PackageKey { id: second.identity.package_id().unwrap(), scope: InstallScope::Global };
+        tracker.record_removal(key_b.clone());
+        assert!(tracker.removed_since(&key_b, second.removal_stamp));
+        assert_eq!(
+            decide_foreign_install(&[], ForeignScope::User, &key_b.id, second.content_fingerprint, true),
+            ForeignInstallDecision::RemovedSinceAsked
+        );
+
+        let ForeignBatchProgress::Finished(completion) =
+            runner.record_step(second.identity.clone(), Err(ForeignFailure::Removed))
+        else {
+            panic!("expected finished batch");
+        };
+        assert_eq!(completion.outcome, ForeignBatchOutcome::Partial { imported: 1, failed: 1 });
+        let settled = session.finish_batch(completion);
+        let rescan = settled.rescan.expect("removed item triggers rescan");
+        assert!(!settled.close_dialog);
+        assert!(
+            !session.selected().contains(&second.identity),
+            "removed entry must leave selection immediately on finish_batch"
+        );
+
+        let report_2 = scan(&ScanInput { open_project: None, files: vec![file_a, file_b], existing: Vec::new() });
+        assert!(session.apply_scan(
+            rescan,
+            None,
+            ScannedPlaces { report: report_2, missing_env: BTreeMap::new() },
+            tracker,
+            true,
+        ));
+        let row_b = session.rows().into_iter().find(|r| r.entry.identity == second.identity).unwrap();
+        assert!(!row_b.selected, "removed entry must not auto-reselect after rescan");
+        assert_eq!(row_b.failure, Some(ForeignFailure::Removed));
+    }
+
+    #[test]
+    fn stale_scan_receipt_changes_neither_phase_nor_rows_nor_selection() {
+        let old_file = cmd_source(PlaceId::ClaudeUserAgents, "old.md", "---\nname: old\n---\nOld.\n");
+        let new_file = cmd_source(PlaceId::ClaudeUserAgents, "fresh.md", "---\nname: fresh\n---\nFresh.\n");
+        let report_initial =
+            scan(&ScanInput { open_project: None, files: vec![old_file.clone()], existing: Vec::new() });
+        let report_stale = scan(&ScanInput { open_project: None, files: vec![old_file], existing: Vec::new() });
+        let report_current = scan(&ScanInput { open_project: None, files: vec![new_file], existing: Vec::new() });
+
+        let mut session = ForeignImportSession::default();
+        let initial = session.begin_scan().unwrap();
+        assert!(session.apply_scan(
+            initial,
+            None,
+            ScannedPlaces { report: report_initial, missing_env: BTreeMap::new() },
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(session.phase(), ForeignImportPhase::Ready);
+
+        // Two overlapping scans: scan_1 is superseded by scan_2 before either finishes.
+        let scan_1 = session.begin_scan().unwrap();
+        let scan_2 = session.begin_scan().unwrap();
+        assert_ne!(scan_1, scan_2);
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+
+        // Stale cancel_scan and stale apply_scan must both be ignored completely.
+        assert!(!session.cancel_scan(scan_1));
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+        assert!(session.take_batch().is_none());
+        assert!(!session.apply_scan(
+            scan_1,
+            None,
+            ScannedPlaces { report: report_stale, missing_env: BTreeMap::new() },
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+        assert_eq!(session.rows()[0].entry.name, "old");
+
+        // Only the active scan ends Loading and updates rows.
+        assert!(session.apply_scan(
+            scan_2,
+            None,
+            ScannedPlaces { report: report_current, missing_env: BTreeMap::new() },
+            RemovalTracker::default(),
+            false,
+        ));
+        assert_eq!(session.phase(), ForeignImportPhase::Ready);
+        assert_eq!(session.rows().len(), 1);
+        assert_eq!(session.rows()[0].entry.name, "fresh");
     }
 }

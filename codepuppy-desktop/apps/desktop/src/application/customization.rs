@@ -16,7 +16,7 @@ use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, Catal
 use codepuppy_extensions::conversion::ConvertedPlugin;
 pub use codepuppy_extensions::foreign_import::ForeignFailure;
 use codepuppy_extensions::foreign_import::{
-    ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession,
+    ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
 use codepuppy_extensions::supervisor::SupervisorEvent;
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -833,22 +833,23 @@ impl ExtensionsScope {
     fn foreign_scan_job(
         &self,
         window: WindowId,
+        scan: ForeignScanToken,
         project: Option<(ProjectId, CanonicalDirectory)>,
         preserve_selection: bool,
     ) -> Job<Self> {
         let (host, env) = (Arc::clone(&self.host), self.foreign_env.clone());
         let work = move || {
-            let existing = host
+            let (existing, removals) = host
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .existing_foreign_entries(project.as_ref().map(|(id, _)| id));
-            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing.clone());
+                .foreign_scan_state(project.as_ref().map(|(id, _)| id));
+            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing);
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
                 if let Some(page) = own.window(window) {
                     if standing.is_current() {
-                        page.foreign.apply_scan(project, scanned, &existing, preserve_selection);
+                        page.foreign.apply_scan(scan, project, scanned, removals, preserve_selection);
                     } else {
-                        page.foreign.cancel_scan();
+                        page.foreign.cancel_scan(scan);
                     }
                 }
                 None
@@ -860,7 +861,7 @@ impl ExtensionsScope {
             .the_latest("customization.foreign.scan")
             .if_lost(move |own, _, _| {
                 if let Some(page) = own.window(window) {
-                    page.foreign.cancel_scan();
+                    page.foreign.cancel_scan(scan);
                 }
             })
     }
@@ -897,9 +898,9 @@ impl ExtensionsScope {
                             page.close(dialog);
                         }
                         page.tell(customization_binding::foreign_outcome_notice(settled.outcome).map(Said::of));
-                        if settled.rescan {
+                        if let Some(scan) = settled.rescan {
                             let project = page.foreign.project().cloned();
-                            effects.go_on(own.foreign_scan_job(window, project, true));
+                            effects.go_on(own.foreign_scan_job(window, scan, project, true));
                         }
                     }
                 }
@@ -1674,15 +1675,15 @@ impl HostCore {
     /// Starts an off-frame scan of Claude Code and Codex locations for `window`.
     fn start_foreign_scan(&mut self, window: WindowId, preserve_selection: bool) -> Result<(), HostError> {
         let project = self.chat_project(window).map(|(project, _, directory)| (project, directory));
-        if !self.own::<ExtensionsScope>().window(window).is_some_and(|page| page.foreign.begin_scan()) {
+        let Some(scan) = self.own::<ExtensionsScope>().window(window).and_then(|page| page.foreign.begin_scan()) else {
             return Ok(());
-        }
-        let job = self.extensions.foreign_scan_job(window, project, preserve_selection);
+        };
+        let job = self.extensions.foreign_scan_job(window, scan, project, preserve_selection);
         let result = self.submit(job).map_err(HostError::from);
         if result.is_err()
             && let Some(page) = self.own::<ExtensionsScope>().window(window)
         {
-            page.foreign.cancel_scan();
+            page.foreign.cancel_scan(scan);
         }
         self.windows.redraw(window);
         result
@@ -6742,7 +6743,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let committed_names: BTreeSet<&str> = pkgs.iter().map(|p| p.components[0].name.as_str()).collect();
         assert_eq!(committed_names, BTreeSet::from(["helper", "hello"]));
         let secure_row = props.foreign.rows.iter().find(|r| r.name == "secure").unwrap();
-        assert_eq!(secure_row.failure, Some(Message::CustomizationForeignFailKeyStore));
+        assert_eq!(secure_row.failure, Some(Message::CustomizationForeignFailKeyStore.into()));
         assert!(secure_row.selected, "failed row stays checked for retry");
         assert!(
             props
@@ -6779,7 +6780,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let props = props_of(&rt);
         assert_eq!(props.dialog, Some(PageDialog::Import));
         let huge = props.foreign.rows.iter().find(|r| r.name == "huge").unwrap();
-        assert_eq!(huge.failure, Some(Message::CustomizationForeignFailSecretTooLarge));
+        assert_eq!(huge.failure, Some(Message::CustomizationForeignFailSecretTooLarge.into()));
         assert!(desk.ledger().installed_packages().unwrap().iter().any(|p| p.components[0].name == "small"));
         assert!(!desk.ledger().installed_packages().unwrap().iter().any(|p| p.components[0].name == "huge"));
     }
@@ -7009,7 +7010,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         press(&mut rt, FOREIGN_IMPORT_KEY);
         let props = props_of(&rt);
         let row = props.foreign.rows.iter().find(|r| r.name == "vault").unwrap();
-        assert_eq!(row.failure, Some(Message::CustomizationForeignFailKeyStore));
+        assert_eq!(row.failure, Some(Message::CustomizationForeignFailKeyStore.into()));
         assert_eq!(desk.published()["revision"].as_u64(), Some(1), "failed atomic update commits no half transaction");
         assert_eq!(desk.ledger().installed_packages().unwrap()[0].manifest_digest, v1_digest);
         desk.keys.set_locked(false);
@@ -7118,7 +7119,7 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let props = props_of(&rt);
         assert_eq!(props.dialog, Some(PageDialog::Import), "dialog stays open when publish fails");
         let row = props.foreign.rows.iter().find(|r| r.name == "helper").unwrap();
-        assert_eq!(row.failure, Some(Message::CustomizationForeignFailWrite));
+        assert_eq!(row.failure, Some(Message::CustomizationForeignFailWrite.into()));
         assert!(row.status.is_selectable() && row.selected, "unpublished entry must remain selectable for retry");
 
         // Unblock publication and press Import a second time: publishes without creating a duplicate tx/row.
@@ -7612,6 +7613,167 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         assert_eq!(props_of(&rt).dialog, None);
         assert_eq!(props_of(&rt).consent, None);
         assert_eq!(desk.installed_count(), 2);
+    }
+
+    #[test]
+    fn foreign_import_removed_in_other_window_stays_removed_and_row_says_so() {
+        let fx = ForeignFixture::new("audit-a-removed");
+        let desk = Desk::new("foreign-audit-a-removed");
+        let agent_b = fx.put(&fx.home.join(".claude/agents/agent_b.md"), b"---\nname: agent_b\n---\nVersion 1.\n");
+
+        let mut rt1 = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt1, "app/customize-connectors");
+        open_foreign_import(&mut rt1);
+        press(&mut rt1, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt1).dialog, None);
+        let pkg_b = desk.ledger().installed_packages().unwrap().pop().unwrap();
+        let item_b = ItemRef { id: pkg_b.key.id.clone(), scope: pkg_b.key.scope.clone() };
+
+        // Source for B changes and A is added; Window 1 opens Import seeing A (New) and B (Changed).
+        fx.put(&fx.home.join(".claude/agents/agent_a.md"), b"---\nname: agent_a\n---\nAgent A.\n");
+        fx.put(&agent_b, b"---\nname: agent_b\n---\nVersion 2.\n");
+        open_foreign_import(&mut rt1);
+        assert_eq!(props_of(&rt1).foreign.rows.len(), 2);
+
+        // Open Window 2 on the same DesktopHost; while A runs in Window 1's batch, Window 2 uninstalls B.
+        let mut rt2 = host(&rt1).open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
+        rt2.frame(0.0);
+        let release = host(&rt1).core.borrow_mut().hold_lane(LaneName::Host);
+        host(&rt1).customization_action(rt1.state.window(), CustomizationAction::ImportForeign).unwrap();
+        host(&rt2).customization_action(rt2.state.window(), CustomizationAction::Uninstall(item_b)).unwrap();
+        release.send(()).unwrap();
+        settle(&mut rt1);
+        settle(&mut rt2);
+
+        let installed_names: Vec<String> =
+            desk.ledger().installed_packages().unwrap().into_iter().map(|p| p.components[0].name.clone()).collect();
+        assert_eq!(installed_names, vec![String::from("agent_a")], "uninstalled B must stay removed");
+        let props = props_of(&rt1);
+        assert_eq!(props.dialog, Some(PageDialog::Import));
+        let row_b = props.foreign.rows.iter().find(|r| r.name == "agent_b").unwrap();
+        assert!(!row_b.selected, "removed item must not auto-reselect for retry");
+        let expected_words =
+            codepuppy_ui::i18n::I18nCatalog::new(props.locale).filled(Message::CustomizationRemoved, "agent_b");
+        assert_eq!(row_b.failure, Some(expected_words.into()), "removed row must tell the user what happened");
+    }
+
+    #[test]
+    fn foreign_import_stale_scan_receipt_never_ends_active_loading_or_reopens_old_rows() {
+        let fx = ForeignFixture::new("audit-b-stale-scan");
+        let desk = Desk::new("foreign-audit-b-stale-scan");
+        fx.put(&fx.home.join(".claude/agents/ephemeral.md"), b"---\nname: ephemeral\n---\nTemporary agent.\n");
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        assert_eq!(props_of(&rt).foreign.phase, ForeignPhase::Ready);
+        assert_eq!(props_of(&rt).foreign.rows.len(), 1);
+
+        // Delete the source, start a rescan, close & reopen Import before the earlier scan returns.
+        codepuppy_platform::own_files::remove_folder(&fx.home.join(".claude/agents")).unwrap();
+        let release_1 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshForeign).unwrap();
+        let release_2 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::CloseDialog).unwrap();
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Open(PageDialog::Import)).unwrap();
+
+        // Let the superseded earlier scan finish while the newer scan is still blocked.
+        release_1.send(()).unwrap();
+        until(&mut rt, "stale scan receipt settled", |rt| host(rt).pending_background_jobs() == 2);
+
+        assert_eq!(
+            props_of(&rt).foreign.phase,
+            ForeignPhase::Loading,
+            "stale scan receipt must never end the newer scan's Loading state"
+        );
+        assert!(page(&rt).find(FOREIGN_IMPORT_KEY).is_none(), "import button must stay hidden while Loading");
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::ImportForeign).unwrap();
+        assert_eq!(desk.installed_count(), 0, "deleted old item must not be importable");
+
+        // Now let the active scan finish: deleted source is gone and phase reaches Ready cleanly.
+        release_2.send(()).unwrap();
+        settle(&mut rt);
+        assert_eq!(props_of(&rt).foreign.phase, ForeignPhase::Ready);
+        assert!(props_of(&rt).foreign.rows.is_empty());
+        assert_eq!(desk.installed_count(), 0);
+    }
+
+    #[test]
+    fn foreign_import_damaged_object_tool_filter_stays_quarantined_until_reimported_cleanly() {
+        use codepuppy_extensions::foreign_import::FOREIGN_TOOL_FILTER_OPTION;
+        use codepuppy_storage::packages_db::PackageConfig;
+
+        let fx = ForeignFixture::new("audit-c-damaged-obj");
+        let desk = Desk::new("foreign-audit-c-damaged-obj");
+        let codex = fx.put(
+            &fx.home.join(".codex/config.toml"),
+            b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-v1\"]\ndisabled_tools = [\"delete\"]\n",
+        );
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        let key = desk.ledger().installed_packages().unwrap()[0].key.clone();
+        drop(rt);
+
+        let corrupt_filter = |raw_json: String, ts: i64| {
+            let now = UtcTimestamp::from_epoch_millis(ts);
+            let db = desk.ledger();
+            db.recover_incomplete_transactions(now).unwrap();
+            let tx = db
+                .save_package_config(
+                    &key,
+                    &PackageConfig {
+                        options: BTreeMap::from([(FOREIGN_TOOL_FILTER_OPTION.to_owned(), raw_json)]),
+                        secrets: BTreeMap::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            db.finish(tx, now).unwrap();
+        };
+
+        // 1. Store a non-string JSON object `{}` and restart: connector stays isolated.
+        corrupt_filter(json!({}).to_string(), NOW + 500);
+        let mut rt2 = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt2, "app/customize-connectors");
+        assert!(
+            matches!(state(&rt2, &key), Some(PackageRuntimeState::Quarantined(_))),
+            "damaged JSON object limit must isolate the connector"
+        );
+
+        // Explicit re-import WITHOUT tool limits clears the damaged object limit in the same write.
+        fx.put(&codex, b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-v2\"]\n");
+        open_foreign_import(&mut rt2);
+        press(&mut rt2, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt2).dialog, None);
+        assert_eq!(
+            state(&rt2, &key),
+            Some(PackageRuntimeState::Active),
+            "explicit re-import without tool limits must clear damaged object limit and restore Active"
+        );
+        let pkg = desk.published_package(&key).unwrap();
+        assert_eq!(pkg["options"][FOREIGN_TOOL_FILTER_OPTION], json!(""));
+        drop(rt2);
+
+        // 2. Corrupt again with `{}` and restart; explicit re-import WITH a new limit replaces it atomically.
+        corrupt_filter(json!({}).to_string(), NOW + 1_000);
+        let mut rt3 = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt3, "app/customize-connectors");
+        assert!(matches!(state(&rt3, &key), Some(PackageRuntimeState::Quarantined(_))));
+
+        fx.put(
+            &codex,
+            b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped-v3\"]\nenabled_tools = [\"read\"]\n",
+        );
+        open_foreign_import(&mut rt3);
+        press(&mut rt3, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt3).dialog, None);
+        assert_eq!(state(&rt3, &key), Some(PackageRuntimeState::Active));
+        let pkg2 = desk.published_package(&key).unwrap();
+        assert_eq!(pkg2["options"][FOREIGN_TOOL_FILTER_OPTION], json!("{\"enabled_tools\":[\"read\"]}"));
     }
 
     #[test]

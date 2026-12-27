@@ -109,3 +109,31 @@ fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
     assert!(!accounts.take_ended_notice());
     assert_eq!(accounts.standing(a_back), AccountStanding::Current);
 }
+
+#[test]
+fn removal_tracker_distinguishes_packages_scopes_and_generations() {
+    use codepuppy_contracts::entities::{InstallScope, ProjectId};
+
+    let global_a = PackageKey { id: PackageId::new("local:aaaa").unwrap(), scope: InstallScope::Global };
+    let project_a = PackageKey {
+        id: PackageId::new("local:aaaa").unwrap(),
+        scope: InstallScope::Project { project_id: ProjectId::new("proj-1").unwrap() },
+    };
+    let global_b = PackageKey { id: PackageId::new("local:bbbb").unwrap(), scope: InstallScope::Global };
+
+    let mut tracker = RemovalTracker::default();
+    let stamp_a0 = tracker.stamp(&global_a);
+    let stamp_proj0 = tracker.stamp(&project_a);
+    let stamp_b0 = tracker.stamp(&global_b);
+    assert!(!tracker.removed_since(&global_a, stamp_a0));
+
+    tracker.record_removal(global_a.clone());
+    assert!(tracker.removed_since(&global_a, stamp_a0));
+    assert!(!tracker.removed_since(&project_a, stamp_proj0), "project scope is independent of global removal");
+    assert!(!tracker.removed_since(&global_b, stamp_b0), "other packages are unaffected");
+
+    let stamp_a1 = tracker.stamp(&global_a);
+    assert!(!tracker.removed_since(&global_a, stamp_a1), "a fresh request after removal sees current generation");
+    tracker.record_removal(global_a.clone());
+    assert!(tracker.removed_since(&global_a, stamp_a1));
+}

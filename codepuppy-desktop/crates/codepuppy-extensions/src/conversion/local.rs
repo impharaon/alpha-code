@@ -12,6 +12,7 @@ mod arguments;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::{Map, Value, json};
@@ -84,6 +85,51 @@ pub struct ConvertedLocal {
 pub enum CommandSyntax {
     Claude,
     Codex,
+}
+
+/// File name inside a folder that identifies a local skill package.
+pub const LOCAL_SKILL_FILE: &str = "SKILL.md";
+/// Maximum byte length of a single local import definition file (4 MiB).
+pub const LOCAL_DEFINITION_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum total byte length read from a local skill folder (32 MiB).
+pub const LOCAL_SKILL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of files read from a local skill folder.
+pub const LOCAL_SKILL_MAX_ENTRIES: usize = 1_000;
+
+/// Entry file path and byte limit planned by the conversion domain for a user-supplied path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalReadPlan {
+    pub entry: PathBuf,
+    pub max_bytes: u64,
+}
+
+/// How the conversion domain classifies a local import file path before the host reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalImportKind {
+    /// A `SKILL.md` file (or folder containing one): read the containing folder under the skill caps.
+    Skill { max_entries: usize, max_bytes: u64 },
+    /// Any other `.md` (case-insensitive) Markdown file: one standalone agent definition.
+    Agent,
+    /// Any other file: JSON/JSONC MCP server configuration.
+    Servers,
+}
+
+/// Plans the file path and read byte cap for a user-chosen `path` (`is_dir` appends `SKILL.md`).
+pub fn entry_plan(path: &Path, is_dir: bool) -> LocalReadPlan {
+    let entry = if is_dir { path.join(LOCAL_SKILL_FILE) } else { path.to_path_buf() };
+    LocalReadPlan { entry, max_bytes: LOCAL_DEFINITION_MAX_BYTES }
+}
+
+/// Classifies a resolved local import file path as a skill folder, an agent Markdown file, or an
+/// MCP server configuration, returning the domain's read limits alongside the kind.
+pub fn classify_import(path: &Path) -> LocalImportKind {
+    if path.file_name().is_some_and(|name| name == LOCAL_SKILL_FILE) {
+        LocalImportKind::Skill { max_entries: LOCAL_SKILL_MAX_ENTRIES, max_bytes: LOCAL_SKILL_MAX_BYTES }
+    } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        LocalImportKind::Agent
+    } else {
+        LocalImportKind::Servers
+    }
 }
 
 /// What the file the user named holds.
@@ -1770,5 +1816,24 @@ mod tests {
         let values: BTreeSet<&str> = converted.secrets.iter().map(|s| s.value.expose_secret()).collect();
         assert_eq!(values, BTreeSet::from(["canaryAuth42", "shortKey7"]));
         converted.plugin.accept().unwrap();
+    }
+
+    #[test]
+    fn local_import_classification_and_caps_match_domain_rules() {
+        assert_eq!(
+            entry_plan(Path::new("/work/my-skill"), true),
+            LocalReadPlan { entry: PathBuf::from("/work/my-skill/SKILL.md"), max_bytes: 4 * 1024 * 1024 }
+        );
+        assert_eq!(
+            entry_plan(Path::new("/work/reviewer.md"), false),
+            LocalReadPlan { entry: PathBuf::from("/work/reviewer.md"), max_bytes: 4 * 1024 * 1024 }
+        );
+        assert_eq!(
+            classify_import(Path::new("/work/my-skill/SKILL.md")),
+            LocalImportKind::Skill { max_entries: 1_000, max_bytes: 32 * 1024 * 1024 }
+        );
+        assert_eq!(classify_import(Path::new("/work/reviewer.MD")), LocalImportKind::Agent);
+        assert_eq!(classify_import(Path::new("/work/skill.md")), LocalImportKind::Agent);
+        assert_eq!(classify_import(Path::new("/work/mcp.jsonc")), LocalImportKind::Servers);
     }
 }

@@ -89,7 +89,7 @@ impl ExtensionsHost {
         let order = InstallOrder {
             scope: LedgerScope::Global,
             consent: InstallConsent::Package,
-            removals: self.removals.get(&key).copied().unwrap_or_default(),
+            removals: self.removals.stamp(&key),
             account: None,
             answer: InstallAnswer::default(),
         };

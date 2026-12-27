@@ -11,6 +11,7 @@ import { checkG6 } from "./g6"
 import { checkEngineChanges, checkG7 } from "./g7"
 import { checkG8 } from "./g8"
 import { checkG9, readG9Options } from "./g9"
+import { checkG12 } from "./g12"
 import { checkG10, readG10Inputs } from "./g10"
 import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkSamples } from "./samples"
@@ -74,6 +75,8 @@ const g8 = files.size ? checkG8(files, rules) : undefined
 const g9 = files.size ? checkG9(readG9Options(root)) : undefined
 const g10 = files.size ? checkG10(files, readG10Inputs(root)) : undefined
 const registry = readDecisionRegistry(root)
+checkG12()
+console.log("G12 evidence controls checked, no product acceptance inferred")
 const g11 = checkG11Native(readG11Files(root, registry), registry)
 const t08 = checkT08()
 const t24 = verifyT24Parity()

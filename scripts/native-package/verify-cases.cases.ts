@@ -3,7 +3,7 @@
 // every kind. `scripts/native-architecture/gates.fast.test.ts` runs this; `verify-cases.ts` runs the cases themselves.
 import { expect, test } from "bun:test"
 import { redByDesign } from "../../packages/ext/src/policy/session-grant-upstream-reds.cases"
-import { endedBy, fullName, redWithoutReason, saidByBun, saidByRust, targetOf } from "./verify-cases"
+import { selectCases, endedBy, fullName, redWithoutReason, saidByBun, saidByRust, targetOf } from "./verify-cases"
 
 const LISTED = ["holds", "inner::tests::goes_wrong", "inner::tests::has_to_panic", "inner::tests::holds", "inner::tests::left_out"]
 const RUST = `
@@ -77,6 +77,7 @@ test("a TypeScript case became what the report says of all it stands for", () =>
   expect(saidByBun(BUN, "goes wrong")).toBe("FAILED")
   // A group stands for the cases in it, and one of them failed.
   expect(saidByBun(BUN, "a group & more")).toBe("FAILED")
+  expect(saidByBun(BUN.replace('classname="a group &amp; more" time="0.00008"', 'classname="different" time="0.00008"'), "a group & more")).toBe("skipped")
   // The file it is in and what it failed with are no titles, and neither is an empty report.
   for (const [report, name] of [[BUN, "ran under this name"], [BUN, "sample.test"], [BUN, "Expected: 2"], ["", "left out"]] as const) expect(saidByBun(report, name)).toBe("never ran")
 })
@@ -130,4 +131,9 @@ test("the cases of OpenCode that are red by design have the decision that takes 
   const known = redByDesign("packages/core/test/tool-shell.test.ts")
   expect(known.map(({ decision, cases }) => [decision, cases.length])).toEqual([["engine-db-records-not-honoured", 9], ["permission-session-grant", 1]])
   expect(redByDesign("packages/ext/src/plugin-host.test.ts")).toEqual([])
+})
+
+test("zero selections fail before launching the runner", () => {
+  expect(()=>selectCases(["one.rs::case"],["other"])).toThrow()
+  expect(selectCases(["one.rs::case"],["one"])).toEqual(["one.rs::case"])
 })

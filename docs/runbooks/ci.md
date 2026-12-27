@@ -399,3 +399,7 @@ bash scripts/worktree-bootstrap.sh 916-worktree-bootstrap -b feat/916-worktree-b
 `bun install --frozen-lockfile` 都在 3s 左右以同样的 `failed to resolve` 失败(exit 1)。
 另外两条:CI 跑的是裸 `bun install`(bootstrap 与之对齐),且实测裸 install **不会**改写
 `bun.lock`(装完 `git status` 干净)。三条合起来 ⇒ 加它只多一种失败形态,不带来好处。
+
+### G12 验收工具
+
+`bin/check --static` 和本地合入门检查验收工具的正反例，CodePuppy CI 的 unit tests 步骤镜像该检查。日志中的 G12 通过只证明工具反例。设备、运行结果和证据见[采集说明](../../scripts/native-package/evidence/README.md)。

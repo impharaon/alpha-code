@@ -59,3 +59,7 @@ bin/check --static
 `CapabilityRulesDocument` 的 TypeScript 声明变化时运行 `bun scripts/native-architecture/wire.ts --write` 重新生成 Rust 类型，并为新增的字段和取值补上黄金向量。
 
 `pins.opencode` 变化时用 `bun scripts/native-architecture/upstream-inventory.ts` 从固定上游提交重新生成清单。本地有该提交时，检查会重新派生并逐项比对，手改清单会失败。核对提交、快照及执行脚本的差异后再提交。运行时核对器使用 `--worktree` 读取候选文件，原版核对器默认读取固定历史提交。新增生产者 Wire Schema 或 `LAYER_LAYOUT` 路径必须同步在契约索引与归属表中登记，否则门禁直接失败关闭。
+
+## G12 验收证据
+
+静态入口执行 [G12](g12.ts) 的正反例。PR 测试另核对每次运行的文件与摘要。参见[采集与复验](../native-package/evidence/README.md)。不修改 G1–G11 和双端候选验收前置条件。

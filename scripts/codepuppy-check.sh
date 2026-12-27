@@ -79,6 +79,7 @@ CI_STEPS=(
   "typecheck|typecheck plugin (alpha 自有判据住在上游包里)|MIRRORED"
   "typecheck|typecheck core (alpha 自有判据住在上游包里)|MIRRORED"
   "typecheck|typecheck schema (alpha 自有判据住在上游包里)|MIRRORED"
+  "test|G12 evidence controls|MIRRORED"
   "test|verify immutable Code Puppy contract vendor lock|SUPERSET:开发机有兄弟仓 ⇒ 跑的是 provenance 已验档,CI 是降级档(#769)"
   "test|bun test (contracts consumer fixtures)|MIRRORED"
   "test|bun test (ext)|MIRRORED"

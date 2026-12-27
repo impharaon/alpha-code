@@ -5,6 +5,7 @@
 //! itself with a symlink to another folder or linking outside the root is refused. Unrecorded
 //! text previews pass an explicit `limit` and stop reading as soon as that excerpt is filled.
 
+use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
@@ -44,6 +45,23 @@ impl PlatformPreviewReader {
 
     pub const fn ceiling(&self) -> u64 {
         self.ceiling
+    }
+
+    /// Reads `file`, which is open at `path`, through `reads` and names the version of it that was read. What was
+    /// written to meanwhile is none: it may be of two.
+    fn read_open(
+        &self,
+        path: &Path,
+        file: &File,
+        mut reads: impl Read,
+        limit: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ReadPart>, PreviewReadError> {
+        let version = || stat_revision(path, &file.metadata().ok()?).ok();
+        let before = version();
+        let part = self.read_loop(&mut reads, limit, cancel)?;
+        let file_revision = before.filter(|before| version().as_ref() == Some(before));
+        Ok(part.map(|part| ReadPart { file_revision, ..part }))
     }
 
     fn read_loop(
@@ -158,23 +176,19 @@ impl PreviewReadPort for PlatformPreviewReader {
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let (mut file, opened) = open_contained_file(&contained)?;
+        let (file, opened) = open_contained_file(&contained)?;
         if effective_limit.is_none() && opened.len() > self.ceiling {
             return Err(PreviewReadError::TooLarge);
         }
-        let file_revision = stat_revision(&contained.file, &opened).ok();
-        let Some(mut part) = self.read_loop(&mut file, effective_limit, cancel)? else {
-            return Ok(None);
-        };
-        part.resolved_name = resolved_name;
-        part.file_revision = file_revision;
-        Ok(Some(part))
+        let part = self.read_open(&contained.file, &file, &file, effective_limit, cancel)?;
+        Ok(part.map(|part| ReadPart { resolved_name, ..part }))
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -252,6 +266,41 @@ mod tests {
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert_eq!(reader.read_bounded(&read_grant, ReadLimit::AtMost(1_024), &cancelled).unwrap(), None);
+    }
+
+    /// The page says "Saved" of a part by the version it was read with: what is written while it is read has none.
+    #[test]
+    fn a_file_that_is_written_to_while_it_is_read_has_no_version() {
+        struct Reads<'a> {
+            file: &'a File,
+            /// What another program does once the first piece was read.
+            meanwhile: Option<&'a dyn Fn()>,
+        }
+
+        impl Read for Reads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.file.read(buf)?;
+                self.meanwhile.take().inspect(|act| act());
+                Ok(read)
+            }
+        }
+
+        let scratch = Scratch::new("written-to");
+        let path = scratch.0.join("big.txt");
+        std::fs::write(&path, "mine mine mine").unwrap();
+        // Whatever step the clock of the volume has, a write is later than this.
+        File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        let read = |meanwhile: Option<&dyn Fn()>| {
+            let (file, reader) = (File::open(&path).unwrap(), PlatformPreviewReader::new(5));
+            let reads = Reads { file: &file, meanwhile };
+            let part = reader.read_open(&path, &file, reads, Some(10), &CancellationToken::new()).unwrap().unwrap();
+            (String::from_utf8(part.chunks.concat()).unwrap(), part.file_revision)
+        };
+        let (text, version) = read(None);
+        assert_eq!((text.as_str(), version.is_some()), ("mine mine ", true));
+        // In place and as long as before: only the time tells.
+        let theirs = || File::options().write(true).open(&path).unwrap().write_all(b"them them them").unwrap();
+        assert_eq!(read(Some(&theirs)), (String::from("mine them "), None));
     }
 
     #[cfg(unix)]

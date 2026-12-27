@@ -20,8 +20,9 @@ use codepuppy_platform::{
 };
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
-    ChangesFound, CommandOutcome, DomainError, DraftKey, FileDraft, FileError, FileSave, FolderChange, FolderDisk,
-    FolderNews, IdentityError, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork, typed_directory, ways_to,
+    ChangesFound, CommandOutcome, DomainError, DraftKey, FileDraft, FileError, FileSave, FileVersion, FolderChange,
+    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork, typed_directory,
+    ways_to,
 };
 use feature_workspace::{
     ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
@@ -1223,22 +1224,19 @@ impl HostCore {
                 }
                 _ => FileEdit::No,
             };
-            let shown_revision = pane.as_ref().and_then(|pane| match &pane.status {
-                codepuppy_preview::PreviewStatus::Ready(ready) => {
-                    let content = ready.content?;
-                    let is_truncated =
-                        matches!(&ready.body, codepuppy_preview::PreviewBody::Text { truncated: true, .. });
-                    if is_truncated {
-                        content.file_revision.map(codepuppy_workspace::FileRevision::Disk)
-                    } else {
-                        Some(codepuppy_workspace::FileRevision::Content(content.digest))
-                    }
-                }
-                _ => None,
+            let read = pane.as_ref().and_then(|pane| {
+                let codepuppy_preview::PreviewStatus::Ready(ready) = &pane.status else { return None };
+                let content = ready.content?;
+                let is_part = matches!(&ready.body, codepuppy_preview::PreviewBody::Text { truncated: true, .. });
+                Some(if is_part {
+                    FileVersion::Stamp(RevisionToken::from_digest(content.file_revision?))
+                } else {
+                    FileVersion::Digest(RevisionToken::from_digest(content.digest))
+                })
             });
             let left = self.workspace.service.left_in(&directory);
             self.workspace.service.with_work(window, |work| {
-                workspace_binding::show_work(&mut props, &directory, work, left, shown.as_ref(), shown_revision);
+                workspace_binding::show_work(&mut props, &directory, work, left, shown.as_ref(), read);
             });
         }
         props

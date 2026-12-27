@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{
-    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, FileRevision, LineChange, ParkedPage, SaveRecord, SaveState,
-    TypedLine, WindowWork, missing_unsaved_entries,
+    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, LineChange, ParkedPage, SaveRecord, SaveState, TypedLine, WindowWork,
+    missing_unsaved_entries,
 };
 
 pub use app_state::{
@@ -564,9 +564,9 @@ mod work {
     use std::collections::{BTreeMap, BTreeSet};
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-    use codepuppy_contracts::primitives::{LeaseId, RevisionToken, Sha256Digest};
+    use codepuppy_contracts::primitives::{LeaseId, RevisionToken};
 
-    use crate::commit::ObjectIdentity;
+    use crate::commit::{ExpectedTarget, FileVersion, ObjectIdentity, TargetState, compare_target};
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome, TreeLimits};
     use crate::line_diff::changed;
 
@@ -606,24 +606,21 @@ mod work {
         Unconfirmed,
     }
 
-    /// Whole-file revision used to match a save record against a shown preview.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum FileRevision {
-        /// SHA-256 of the whole file's bytes (when the preview read the entire file).
-        Content(Sha256Digest),
-        /// Whole-file filesystem revision stamp (when the preview only read a 4 MiB excerpt).
-        Disk(Sha256Digest),
-    }
-
-    /// What the last save of a window belongs to: one file, its state, and (when saved) the whole-file revision.
+    /// What the last save of a window belongs to: one file, its state, and (when saved) what the file held then.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct SaveRecord {
         pub file: Option<DraftKey>,
         pub state: SaveState,
-        /// Whole-file content digest of the bytes written when `state == SaveState::Saved`.
-        pub revision: Option<Sha256Digest>,
-        /// The stamp the file had while it held what was saved, for previews that read a part of it.
-        pub disk_revision: Option<RevisionToken>,
+        /// What was saved, with the stamp the file had while it held that.
+        pub held: Option<TargetState>,
+    }
+
+    impl SaveRecord {
+        /// Whether `version` of the file is the one that was saved.
+        fn holds(&self, version: FileVersion) -> bool {
+            let version = ExpectedTarget::Present { version, identity: None };
+            self.held.as_ref().is_some_and(|held| compare_target(&version, held).is_match())
+        }
     }
 
     /// Unsaved file paths under `folder` that are absent from the listed filesystem entries, together with
@@ -772,48 +769,28 @@ mod work {
             }
         }
 
-        /// Save status to show for `shown` (whose whole-file revision is `shown_revision` when ready).
-        /// Status belongs strictly to one file and, for `Saved`, strictly to the saved whole-file revision.
-        pub fn save_for(&self, shown: Option<&DraftKey>, shown_revision: Option<FileRevision>) -> SaveState {
+        /// How the last save of `shown` went, for a page that has `read` this version of it. It is saved only while
+        /// that is what was saved: the draft may say the same and the file something else by now.
+        pub fn save_for(&self, shown: Option<&DraftKey>, read: Option<FileVersion>) -> SaveState {
             let Some(key) = shown else { return SaveState::None };
-            if self.is_saving_file(key) {
-                return SaveState::Saving;
-            }
-            if let Some(draft) = self.drafts.get(key) {
-                return match draft.error() {
-                    Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
-                    Some(_) => SaveState::Failed,
-                    None if draft.is_changed() => {
-                        if self.save.file.as_ref() == Some(key) && self.save.state == SaveState::Failed {
-                            SaveState::Failed
-                        } else {
-                            SaveState::None
-                        }
-                    }
-                    None if self.save.file.as_ref() == Some(key) => match self.save.state {
-                        SaveState::Saved if self.save.revision == Some(Sha256Digest::hash_bytes(&draft.bytes())) => {
-                            SaveState::Saved
-                        }
-                        SaveState::Failed => SaveState::Failed,
-                        SaveState::Unconfirmed => SaveState::Unconfirmed,
-                        _ => SaveState::None,
-                    },
-                    None => SaveState::None,
-                };
-            }
-            if self.save.state == SaveState::Saved && self.save.file.as_ref() == Some(key) {
-                let matches = match shown_revision {
-                    Some(FileRevision::Content(digest)) => self.save.revision == Some(digest),
-                    Some(FileRevision::Disk(stamp)) => {
-                        self.save.disk_revision == Some(RevisionToken::from_digest(stamp))
-                    }
-                    None => false,
-                };
-                if matches {
-                    return SaveState::Saved;
+            let (draft, is_own) = (self.drafts.get(key), self.save.file.as_ref() == Some(key));
+            let is_as_saved = |draft: &FileDraft| {
+                !draft.is_changed() && self.save.holds(FileVersion::Digest(RevisionToken::of_bytes(&draft.bytes())))
+            };
+            match (self.save.state, draft.and_then(FileDraft::error)) {
+                (SaveState::Saving, _) if is_own => SaveState::Saving,
+                (_, Some(FileError::Unconfirmed)) => SaveState::Unconfirmed,
+                (_, Some(_)) => SaveState::Failed,
+                (SaveState::Saved, None) if is_own => {
+                    let is_there = read.is_some_and(|read| self.save.holds(read)) && draft.is_none_or(is_as_saved);
+                    if is_there { SaveState::Saved } else { SaveState::None }
                 }
+                (SaveState::Failed, None) if is_own && draft.is_some() => SaveState::Failed,
+                (SaveState::Unconfirmed, None) if is_own && draft.is_some_and(|draft| !draft.is_changed()) => {
+                    SaveState::Unconfirmed
+                }
+                _ => SaveState::None,
             }
-            SaveState::None
         }
 
         /// Whether the window still holds something of `key` that is not in the file.
@@ -882,8 +859,12 @@ mod work {
         /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
         pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
             let not_saved = |problem| (None, None, Some(problem));
-            let (saved_identity, disk_revision, problem) = match outcome {
-                SaveOutcome::Saved { identity, stamp, .. } => (identity, stamp, None),
+            let (saved_identity, held, problem) = match outcome {
+                SaveOutcome::Saved { identity, stamp, .. } => {
+                    let digest = Some(RevisionToken::of_bytes(&save.bytes));
+                    let held = TargetState::RegularFile { identity, bytes: save.bytes.len() as u64, digest, stamp };
+                    (identity, Some(held), None)
+                }
                 SaveOutcome::Conflict { now, identity, .. } => not_saved(SaveProblem::Conflict { now, identity }),
                 SaveOutcome::Refused(error) => not_saved(SaveProblem::Refused(error)),
                 SaveOutcome::Unconfirmed => {
@@ -896,8 +877,7 @@ mod work {
                 Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
                 Some(_) => SaveState::Failed,
             };
-            let revision = error.is_none().then(|| Sha256Digest::hash_bytes(&save.bytes));
-            self.save = SaveRecord { file: Some(save.file.clone()), state, revision, disk_revision };
+            self.save = SaveRecord { file: Some(save.file.clone()), state, held };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
                 draft.in_flight = None;
                 draft.problem = problem;
@@ -1429,22 +1409,31 @@ mod work {
             assert_eq!(work.save_for(Some(&key), None), SaveState::None, "newer unsaved text is not saved");
             assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
 
+            // What was typed since is deleted again: the file may hold something else by now.
+            let says = |work: &WindowWork, key, version: &FileVersion| work.save_for(Some(key), Some(version.clone()));
+            let text = |text: &[u8]| FileVersion::Digest(RevisionToken::of_bytes(text));
+            work.drafts.get_mut(&key).unwrap().type_line("two");
+            assert_eq!(says(&work, &key, &text(b"two\n")), SaveState::Saved);
+            assert_eq!(says(&work, &key, &text(b"outside\n")), SaveState::None);
+            work.drafts.get_mut(&key).unwrap().type_line("three");
+
             let next = work.start_save(&key, false).unwrap();
-            let disk_stamp = Sha256Digest::hash_bytes(b"disk-v1");
-            let other_stamp = Sha256Digest::hash_bytes(b"disk-v2");
-            let stamp = Some(RevisionToken::from_digest(disk_stamp));
+            let stamps = [RevisionToken::of_bytes(b"disk-v1"), RevisionToken::of_bytes(b"disk-v2")];
+            let stamp = Some(stamps[0].clone());
             let outcome = SaveOutcome::Saved { identity: None, unproven: Vec::new(), stamp };
             assert_eq!(work.settle_save(next, outcome), None);
-            let saved_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"three\n"));
-            let other_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"outside\n"));
-            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
-            work.drafts.remove(&key);
-            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
-            assert_eq!(work.save_for(Some(&key), Some(other_rev)), SaveState::None);
-            assert_eq!(work.save_for(Some(&other), Some(saved_rev)), SaveState::None);
-            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(disk_stamp))), SaveState::Saved);
-            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(other_stamp))), SaveState::None);
-            assert_eq!(work.save_for(Some(&other), Some(FileRevision::Disk(disk_stamp))), SaveState::None);
+            let [saved_part, other_part] = stamps.map(FileVersion::Stamp);
+            for has_draft in [true, false] {
+                if !has_draft {
+                    work.drafts.remove(&key);
+                }
+                for (saved, outside) in [(&text(b"three\n"), &text(b"outside\n")), (&saved_part, &other_part)] {
+                    assert_eq!(says(&work, &key, saved), SaveState::Saved, "{saved:?} {has_draft}");
+                    assert_eq!(says(&work, &key, outside), SaveState::None, "{outside:?} {has_draft}");
+                    assert_eq!(says(&work, &other, saved), SaveState::None, "{saved:?} {has_draft}");
+                }
+                assert_eq!(work.save_for(Some(&key), None), SaveState::None, "nobody has read what the file holds");
+            }
         }
 
         /// A window that opened `file` and typed `typed` in its first line.
@@ -1583,7 +1572,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Adapter {
+    pub(super) struct Adapter {
         released: Mutex<Vec<LeaseId>>,
         refuse: Option<LeaseId>,
     }

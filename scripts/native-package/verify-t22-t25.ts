@@ -12,11 +12,11 @@
 // was of this very package. Another package of the same source has to be measured itself: nothing but what the source shows is carried over.
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { checkSummary } from "./evidence/runner"
 import { parseArgs } from "node:util"
 import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
-import { checkSummary } from "./evidence/runner"
 import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
@@ -123,10 +123,11 @@ async function main() {
       const seconds = Math.round((performance.now() - began) / 100) / 10
       const seen = foreign(what, await watched.end(), folder, developerFolders())
       // All it said: a run that went wrong is told by the order of what happened in it, and not tried again.
-      expect(checkSummary(out, tests, exit), `${what} ended with ${exit}:\n${out}${err}`)
+      expect(exit === 0 && out.includes(`test result: ok. ${tests} passed; 0 failed`), `${what} ended with ${exit}:\n${out}${err}`)
       return { out, pid: child.pid, facts: { test: `codepuppy-desktop/tests/scenarios/${name}.rs`, testProgramSha256: program.sha256, exit, seconds, environment: Object.keys(environment).sort(), ...seen } }
     }
     const { out, pid, facts: played } = await play("the journey", JOURNEY, journey, 1, WALK, "--exact")
+    expect(checkSummary(out, 1, played.exit), "journey did not complete exactly once")
     const trace = out.split("\n").flatMap((line) => (line.includes(TRACE) ? [JSON.parse(line.slice(line.indexOf(TRACE) + TRACE.length)) as Step] : []))
     const started = followed(trace)
     const twice = started.desktopHosts === 2 && started.desktopProcesses === 2 && started.engineProcesses >= 2
@@ -136,6 +137,7 @@ async function main() {
     expect(engine?.source === "candidate" && inside, `the engine is ${JSON.stringify(engine)}, and not the unpacked candidate's`)
     if (engine) engine.entry = String(engine.entry).replace(`${folder}/`, "")
     const firstScenes = await play("the first scenes", SCENES, scenes, 2)
+    expect(checkSummary(firstScenes.out, 2, firstScenes.facts.exit), "incomplete first scenes")
 
     const facts = {
       schemaVersion: 1,

@@ -6802,4 +6802,83 @@ mod tests {
         host.shutdown(PATIENCE);
     }
 
+    #[test]
+    fn plan_6_resume_all_after_unconfirmed_pause_sends_to_cloud_and_keeps_wish_until_confirmed() {
+        let world = World::new("plan-6-resume-after-ambiguous-pause");
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        seed_cloud_task(&host, &cloud_id, "sch_1", "acct_a", true);
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(vec![serde_json::json!({
+            "id": "sch_1", "name": "云端项", "cron": "0 9 * * *", "tz": "UTC+08:00",
+            "envelope": { "schema_version": 1, "idempotency_key": "cp-cloud", "autonomy": "pipeline",
+                          "kind": "research", "input": { "question": "检查" } },
+            "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+            "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+        })]));
+
+        // 1. User presses PauseAll(true): server applies `enabled = false`, while HTTP response + immediate
+        // follow-up lookup are lost (`pause_wish == Some(true)`, local `place.enabled` still `true`).
+        world.cloud.schedule_change_ambiguous.store(true, Ordering::SeqCst);
+        {
+            let cloud = Arc::clone(&world.cloud);
+            *world.cloud.on_schedule_change.lock().unwrap() = Some(Box::new(move |id, enabled| {
+                if let Some(Ok(list)) = cloud.schedules_override.lock().unwrap().as_mut() {
+                    for item in list {
+                        if item.get("id").and_then(serde_json::Value::as_str) == Some(id) {
+                            item["enabled"] = serde_json::json!(enabled);
+                        }
+                    }
+                }
+                cloud.fail_next_schedules.store(1, Ordering::SeqCst);
+            }));
+        }
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        rest(&host);
+        assert_eq!(codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish(), Some(true));
+        let patches_before_resume = world.cloud.schedule_changes.load(Ordering::SeqCst);
+
+        // 2. Before background `look()`, user presses PauseAll(false) ("resume all"); first attempt is lost
+        // before reaching server (`enabled` on server remains `false`), so wish MUST be sent AND stay on disk!
+        {
+            let cloud = Arc::clone(&world.cloud);
+            *world.cloud.on_schedule_change.lock().unwrap() = Some(Box::new(move |_, _| {
+                cloud.fail_next_schedules.store(1, Ordering::SeqCst);
+            }));
+        }
+        host.core.borrow_mut().pause_automations(window, false).unwrap();
+        rest(&host);
+        let patches_sent_on_resume = world.cloud.schedule_changes.load(Ordering::SeqCst) - patches_before_resume;
+        let wish_on_disk_while_unconfirmed =
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish();
+
+        // 3. Network recovers and background `look()` runs: `pause_wish = Some(false)` switches server back to
+        // `enabled = true` and settles cleanly.
+        world.cloud.schedule_change_ambiguous.store(false, Ordering::SeqCst);
+        {
+            let cloud = Arc::clone(&world.cloud);
+            *world.cloud.on_schedule_change.lock().unwrap() = Some(Box::new(move |id, enabled| {
+                if let Some(Ok(list)) = cloud.schedules_override.lock().unwrap().as_mut() {
+                    for item in list {
+                        if item.get("id").and_then(serde_json::Value::as_str) == Some(id) {
+                            item["enabled"] = serde_json::json!(enabled);
+                        }
+                    }
+                }
+            }));
+        }
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+        let reloaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        let enabled_after_look = reloaded.cloud_place(&cloud_id).unwrap().enabled;
+
+        assert_eq!(
+            (patches_sent_on_resume, wish_on_disk_while_unconfirmed, enabled_after_look, reloaded.pause_wish()),
+            (1, Some(false), true, None)
+        );
+        host.shutdown(PATIENCE);
+    }
 }

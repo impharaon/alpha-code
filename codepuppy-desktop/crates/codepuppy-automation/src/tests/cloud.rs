@@ -595,3 +595,49 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
     );
 }
 
+#[test]
+fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
+    use crate::{BeginCloudWish, CloudWish, OpenCloudWishAction, TaskOptions};
+
+    let acct = account("acct_a");
+    let harness = Harness::at(START);
+    let cloud_id = automation("auto_cloud_p6");
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    service
+        .add_in_cloud(
+            AutomationTask {
+                id: cloud_id,
+                name: String::from("Cloud Plan"),
+                prompt: String::from("check"),
+                enabled: true,
+                schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                catch_up: CatchUpPolicy::SkipMissed,
+                anchor: at(START),
+                next_due: None,
+            },
+            None,
+            TaskOptions::default(),
+            place("sch_p6"),
+            &harness.ctx(),
+        )
+        .unwrap();
+
+    // 1. PauseAll(true) opens `pause_wish = Some(true)` while local `place.enabled` is still `true` (answer lost).
+    let begun_pause =
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap();
+    assert!(matches!(begun_pause, BeginCloudWish::Open(_)));
+    assert_eq!(service.pause_wish(), Some(true));
+
+    // 2. Reversing with PauseAll(false) while `pause_wish` is open MUST still send `on: true` and persist `Some(false)`.
+    let begun_resume =
+        service.begin_cloud_wish(CloudWish::PauseAll(false), Some(owner()), Some(&acct), &harness.ctx()).unwrap();
+    let turns = match begun_resume {
+        BeginCloudWish::Open(open) => match open.action {
+            OpenCloudWishAction::PauseAll { paused: false, turns } => turns,
+            other => panic!("unexpected action: {other:?}"),
+        },
+        other => panic!("expected OpenCloudWish, got {other:?}"),
+    };
+    let reloaded = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!((turns.len(), turns[0].on, reloaded.pause_wish()), (1, true, Some(false)));
+}

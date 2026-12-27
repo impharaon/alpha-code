@@ -1449,8 +1449,9 @@ impl AutomationService {
 
     /// Records the user's pause-all wish on disk before telling the cloud, holding runs that were
     /// already waiting before the press without holding manual runs started afterwards.
+    /// While an earlier `pause_wish` is still open, remote state is unknown so the new wish stays persisted.
     pub fn begin_pause_wish(&mut self, paused: bool, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        let wish = (self.document.paused != paused).then_some(paused);
+        let wish = (self.document.pause_wish.is_some() || self.document.paused != paused).then_some(paused);
         if self.document.pause_wish == wish {
             return Ok(());
         }
@@ -1467,6 +1468,9 @@ impl AutomationService {
         succeeded: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
+        if self.document.pause_wish.is_some_and(|open| open != paused) {
+            return Ok(());
+        }
         if succeeded {
             return self.set_paused(paused, ctx);
         }

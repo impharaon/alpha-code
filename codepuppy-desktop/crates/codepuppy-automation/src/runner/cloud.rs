@@ -806,11 +806,14 @@ impl AutomationService {
     /// What `asker` has to switch in the cloud when all tasks are paused, or with `false` go on. With it the name
     /// of an account that has some there which stay as they are, because only it can switch them.
     pub fn turns_in_cloud(&self, paused: bool, asker: Option<&AccountId>) -> (Vec<CloudTurn>, Option<String>) {
+        let wish_open = self.document.pause_wish.is_some();
         let (mut turns, mut stays) = (Vec::new(), None);
         for (id, place) in self.in_the_cloud() {
             let on = !paused && self.task(id).is_some_and(|task| task.enabled);
+            let remote_unknown = wish_open && place.is_of(asker);
             // One the cloud stopped by itself, or that already carries an open Remove/BringHome wish, stays untouched.
-            if place.enabled == on || place.stopped_by.is_some() || place.wish.is_some() {
+            // While a pause_wish is open on disk, what the cloud holds for `asker` is unknown so the next wish is always sent.
+            if (!remote_unknown && place.enabled == on) || place.stopped_by.is_some() || place.wish.is_some() {
                 continue;
             }
             if place.is_of(asker) {

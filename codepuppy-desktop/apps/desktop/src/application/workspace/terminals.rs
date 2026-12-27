@@ -15,7 +15,6 @@ use codepuppy_workspace::{
 use feature_workspace::{TERMINAL_SCREEN_KEY, TerminalPane, TerminalTabView};
 
 use super::*;
-use crate::application::begin::NotNow;
 use crate::application::use_cases::HostEffect;
 use crate::shell::SystemAsk;
 use crate::windows::TextOwner;
@@ -549,7 +548,7 @@ impl HostCore {
     }
 
     pub(super) fn poll_terminals(&mut self) {
-        if self.may_begin() != Err(NotNow::Clearing) {
+        if !self.may_begin().is_err_and(|why| why.stops_by_itself(LaneName::Folder)) {
             for generation in self.workspace.waiting_terminals(|_, s| s.since.elapsed() > ROOM_WITHIN) {
                 if self.kernel.lanes.folder.has_room().is_ok() {
                     self.start_terminal(generation, to_pty_size(DEFAULT_TERMINAL_SIZE)).ok();

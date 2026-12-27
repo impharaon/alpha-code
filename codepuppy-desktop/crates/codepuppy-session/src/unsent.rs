@@ -468,7 +468,8 @@ pub struct UnsentTexts {
     /// What the chats go on with that got one from beside the composer, by those messages.
     goes_on: BTreeMap<MessageId, GoesOn>,
     /// The last press each chat got the tier of, where nobody knows what became of another one: whatever is heard of
-    /// that in the next run, it says which was the later one. Also where that press says nothing of the chat. `models` has
+    /// that in the next run, it says which was the later one. Also where that press says nothing of the chat, and where
+    /// nothing else is left of it. `models` has
     /// the model each of these chats goes on with.
     last: BTreeMap<SessionId, LastPress>,
     models: BTreeMap<SessionId, (Press, LastModel)>,
@@ -845,7 +846,9 @@ impl Snapshot {
         let unknown = self.unsent.outgoing.values().map(|rec| &rec.submission).chain(unclear);
         let chats: BTreeSet<_> = unknown.filter_map(|sent| sent.session_id.as_ref()).collect();
         let says_nothing = |last: &LastPress| goes_on.contains_key(&last.message);
-        let last = self.last_press.iter().filter(|(chat, last)| chats.contains(chat) || says_nothing(last));
+        let is_wanted =
+            |chat: &SessionId, last: &LastPress| chats.contains(chat) || says_nothing(last) || last.is_unheard;
+        let last = self.last_press.iter().filter(|(chat, last)| is_wanted(chat, last));
         self.unsent.last = last.map(|(chat, press)| (chat.clone(), press.clone())).collect();
         let model = |chat: &SessionId| Some((chat.clone(), self.last_models.get(chat)?.clone()));
         self.unsent.models = self.unsent.last.keys().filter_map(model).collect();
@@ -1262,7 +1265,9 @@ impl SessionService {
             self.snapshot.last_models.entry(chat).or_insert(model);
         }
         for (chat, press) in last {
-            self.was_in_tier_since(&chat, press.pressed);
+            if !press.is_unheard {
+                self.was_in_tier_since(&chat, press.pressed);
+            }
             self.is_pressed_last(&chat, press);
         }
         let last = drafts.iter().map(|(id, kept)| id.0.max(kept.typed)).max().unwrap_or_default();

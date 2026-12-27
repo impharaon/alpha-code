@@ -2010,7 +2010,7 @@ impl SessionService {
             self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
         }
         let tier = self.snapshot.tier_after(submission).filter(|_| is_newer);
-        self.is_pressed_last(session, LastPress { message: submission.message_id.clone(), pressed, tier });
+        self.is_pressed_last(session, LastPress::new(submission.message_id.clone(), pressed, tier));
     }
 
     /// The chat `session` got the tier of `now`, which is the last one unless one after it is known.
@@ -2063,7 +2063,7 @@ impl SessionService {
         let Some(message_id) = message_id else { return };
         let last = self.snapshot.last_press.get(session).map(|last| last.pressed);
         let pressed = sent.map(|sent| sent.pressed).max(last).unwrap_or_else(|| self.snapshot.press_of(&message_id));
-        let press = LastPress { message: message_id.clone(), pressed, tier: Some(tier) };
+        let press = LastPress::new(message_id.clone(), pressed, Some(tier));
         self.snapshot.last_press.insert(session.clone(), press);
         let keep_picked_agent = (!needed_switch)
             .then(|| {
@@ -2101,7 +2101,7 @@ impl SessionService {
         }
         let of_chat = self.snapshot.goes_on.get(&last.message_id).map(|on| on.tier);
         let tier = of_chat.or_else(|| Some(PermissionTier::from_agent_name(last.agent.as_deref())));
-        self.is_pressed_last(session, LastPress { message: last.message_id.clone(), pressed, tier });
+        self.is_pressed_last(session, LastPress::new(last.message_id.clone(), pressed, tier));
         self.snapshot.last_agents.insert(session.clone(), (pressed, last));
     }
 

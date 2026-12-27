@@ -19,8 +19,8 @@ use crate::timeline::{
     MessageRole, PartPayload, TextPart,
 };
 use crate::{
-    AttachmentRef, Command, DraftKey, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish,
-    QueuedProbe, ReconcileOutcome, UnsentTexts,
+    AttachmentRef, Command, DraftKey, LastPress, ModelPick, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish,
+    Press, QueuedProbe, ReconcileOutcome, UnsentTexts,
 };
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -1431,6 +1431,26 @@ fn walk(begins: Vec<(Desk, Vec<Act>)>, can: &[Act], depth: usize) -> (usize, usi
     assert!(wrong.is_empty(), "{}", wrong.into_values().collect::<Vec<_>>().join("\n"));
     println!("{} states, {asides} of them with a message aside, and {steps} acts", seen.len());
     (seen.len(), asides)
+}
+
+/// Nothing is left of the last message but the tier the user chose with it. The next run goes on in that one, and takes
+/// no engine to be in it.
+#[test]
+fn the_tier_of_a_message_that_is_none_any_more_is_kept_as_what_the_user_chose() {
+    for is_unheard in [true, false] {
+        let mut sessions = run_with(UnsentTexts::default());
+        let chat = key(1, Some("ses_1"));
+        let of = |id: &str, tier| LastPress {
+            is_unheard,
+            ..LastPress::new(MessageId::new(id).unwrap(), Press(3), Some(tier))
+        };
+        sessions.is_pressed_last(&session("ses_1"), of("msg_1", PermissionTier::ReadOnly));
+        sessions.snapshot.sync_outgoing_to_unsent();
+        let next = run_with(kept(&sessions));
+        let is_heard = next.snapshot().confirmed_tier_seq.contains_key(&session("ses_1"));
+        let seen = (next.snapshot().tier(&chat), is_heard);
+        assert_eq!(seen, (is_unheard.then_some(PermissionTier::ReadOnly), false), "{is_unheard}");
+    }
 }
 
 /// The next run knows what the files of a message were as it was sent: one that changed meanwhile is another one there too.

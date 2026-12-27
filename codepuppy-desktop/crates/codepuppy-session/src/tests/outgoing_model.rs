@@ -1862,7 +1862,15 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         vec![Press, Pump, Saved(true), Pump, SendLost, PressChanged, Pump, Saved(true), Pump, SendLost];
     writes_late.extend([LookedUp, Press, Pump, OtherAccount, Press, EngineStarts, Pump, Saved(true), Pump, Pump]);
     writes_late.extend([Saved(true), Saved(true)]);
-    let ways = [(unheard, first_is_let_go.to_vec()), (World::initial(1, 3, &fx, &mut cache), writes_late)];
+    // The later one is over with its engine, and the first is a draft in the tier the later one was sent in.
+    let mut both_come_back = vec![PressChanged, Pump, Pump, Wish(OutgoingWish::BackToDraft), Enqueued];
+    both_come_back.extend([EngineLost { keeps_queue: false }, SendLost, EngineStarts, Pump, Asked { known: true }]);
+    both_come_back.extend([Pump, Restart]);
+    let ways = [
+        (unheard.clone(), first_is_let_go.to_vec()),
+        (unheard, both_come_back),
+        (World::initial(1, 3, &fx, &mut cache), writes_late),
+    ];
     let wrong = ways.map(|(world, way)| {
         let mut open = vec![(way.as_slice(), world)];
         while let Some((way, world)) = open.pop() {
@@ -1876,5 +1884,5 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         }
         Ok::<_, String>(())
     });
-    assert_eq!(wrong, [Ok(()), Ok(())]);
+    assert_eq!(wrong, [Ok(()), Ok(()), Ok(())]);
 }

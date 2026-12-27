@@ -27,8 +27,8 @@ use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::prompt::{PromptOrigin, agent_of_tier};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
 use crate::{
-    Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, Press, SessionEffect, Snapshot,
-    StartedChat, SubmissionRecord, SubmissionState,
+    Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, LastPress, Press, SessionEffect,
+    Snapshot, StartedChat, SubmissionRecord, SubmissionState,
 };
 
 /// Maximum backoff between retries of a failed step (30 seconds).
@@ -1449,6 +1449,12 @@ impl SessionService {
             self.snapshot.forget_admitted(session, id);
         }
         let is_said_again = rec.is_replaced || self.is_said_again(&rec);
+        if let Some(session) = rec.submission.session_id.as_ref().filter(|_| is_said_again) {
+            // Another one has its words. The tier the user chose with it is the chat's until they choose again.
+            let tier = self.snapshot.tier_after(&rec.submission);
+            let press = LastPress { is_unheard: true, ..LastPress::new(id.clone(), rec.pressed, tier) };
+            self.is_pressed_last(session, press);
+        }
         if rec.place.engine().is_some() || rec.is_unclear {
             // An engine may have it, so the draft goes by its id: said before the draft is written, which keeps that for
             // the next run too.

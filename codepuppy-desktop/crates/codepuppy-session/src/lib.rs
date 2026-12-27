@@ -325,13 +325,23 @@ pub(crate) struct CommandSent {
     pub(crate) may_run: bool,
 }
 
-/// The last message of a chat the engine got, and the tier the user sent it in, or one before it that said so.
+/// The last message of a chat the engine got, or that is no message any more, and the tier the user sent it in, or one
+/// before it that said so.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LastPress {
     pub(crate) message: MessageId,
     pub(crate) pressed: Press,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tier: Option<PermissionTier>,
+    /// The user chose that tier, and nobody heard an engine say that it got it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) is_unheard: bool,
+}
+
+impl LastPress {
+    pub(crate) const fn new(message: MessageId, pressed: Press, tier: Option<PermissionTier>) -> Self {
+        Self { message, pressed, tier, is_unheard: false }
+    }
 }
 
 /// The agent a session works with since one of its user messages.

@@ -616,6 +616,8 @@ impl Default for CustomizationServices {
 type Instances = ResourceRegistry<Arc<dyn ConnectorInstance>>;
 /// What may be started, each until a change takes it out of use ([`ConnectorRuntime::retire`]).
 type Launches = Arc<Mutex<HashMap<ResourceKey, Arc<LaunchedConnector>>>>;
+/// What came to the end of its start only after that, when whoever runs it had been told of the change already.
+type Late = Arc<Mutex<Vec<ConnectorTurn>>>;
 
 /// The connector instances this process runs: one per connector, project and authorization, shared
 /// by whoever uses it and reclaimed by the resource registry when nobody does.
@@ -623,6 +625,7 @@ type Launches = Arc<Mutex<HashMap<ResourceKey, Arc<LaunchedConnector>>>>;
 pub struct ConnectorRuntime {
     registry: Instances,
     launches: Launches,
+    late: Late,
     launcher: Arc<dyn ConnectorLauncher>,
     ids: Arc<dyn IdMintPort>,
 }
@@ -630,13 +633,18 @@ pub struct ConnectorRuntime {
 struct LaunchDriver {
     launcher: Arc<dyn ConnectorLauncher>,
     launches: Launches,
+    late: Late,
 }
 
 impl ResourceDriver<Arc<dyn ConnectorInstance>> for LaunchDriver {
     fn start_instance(&self, context: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
         let connector = lock(&self.launches).get(&context.key).cloned();
         let connector = connector.ok_or_else(|| StartFailure::clean("connector-unknown"))?;
-        self.launcher.launch(&connector.launch, context)
+        let started = self.launcher.launch(&connector.launch, context);
+        if !lock(&self.launches).contains_key(&context.key) {
+            lock(&self.late).extend(connector.launch.turned_on());
+        }
+        started
     }
 
     fn stop_instance(&self, handle: &Arc<dyn ConnectorInstance>, within_ms: u32) -> StopReport {
@@ -660,12 +668,12 @@ impl ConnectorRuntime {
         diagnostics: Arc<RuntimeDiagnostics>,
     ) -> Self {
         let registry = Instances::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
-        let launches = Launches::default();
+        let (launches, late) = (Launches::default(), Late::default());
         for kind in [ResourceKind::Connection, ResourceKind::Container] {
-            let driver = LaunchDriver { launcher: Arc::clone(&launcher), launches: Arc::clone(&launches) };
-            registry.register_driver(kind, Arc::new(driver));
+            let (launches, late) = (Arc::clone(&launches), Arc::clone(&late));
+            registry.register_driver(kind, Arc::new(LaunchDriver { launcher: Arc::clone(&launcher), launches, late }));
         }
-        Self { registry, launches, launcher, ids }
+        Self { registry, launches, late, launcher, ids }
     }
 
     /// Has the connector start and answer. Returns what came of it, with the engine that ran it.
@@ -716,15 +724,13 @@ impl ConnectorRuntime {
     }
 
     /// Stops the instances whose start `is_over` picks: what they were started from is no longer in
-    /// force. One that is asked for and not started yet is not started any more.
+    /// force. One that is asked for and not started yet is not started any more, and nobody waits for one that starts.
     fn retire(&self, is_over: impl Fn(&Begun) -> bool) {
         let over: Vec<_> = lock(&self.launches).extract_if(|_, connector| is_over(&connector.begun)).collect();
-        over.iter().for_each(|(key, _)| self.end(key));
-    }
-
-    fn end(&self, key: &ResourceKey) {
-        if let Some(slot) = self.registry.view(key) {
-            self.registry.retire(key, slot.generation);
+        for (key, _) in over {
+            if let Some(slot) = self.registry.view(&key) {
+                self.registry.end_generation(&key, slot.generation);
+            }
         }
     }
 }
@@ -1783,9 +1789,11 @@ impl ExtensionsHost {
         self.turns.left(left);
     }
 
-    /// Has the engine told once more of what is [left](Self::tell_again), unless it turned again meanwhile.
-    /// Returns whether there is anything to tell.
+    /// Has the engine told once more of what is [left](Self::tell_again), unless it turned again meanwhile, and of what
+    /// came up late. Returns whether there is anything to tell.
     pub fn turned_again(&mut self) -> bool {
+        let late = self.runtime.iter().flat_map(|runtime| std::mem::take(&mut *lock(&runtime.late)));
+        late.for_each(|was| self.turns.came_late(was));
         self.turns.again()
     }
 

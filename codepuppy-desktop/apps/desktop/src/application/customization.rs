@@ -3893,9 +3893,8 @@ mod tests {
             }
             settle(&mut rt);
             let answer = (error(&rt), notice(&rt));
-            let told = told() - before;
             let ended = desk.launcher.ended(ends);
-            (started(), ended, told, answer)
+            (started(), ended, told() - before, answer)
         };
         let gone = || (Some(CustomizationError::Domain(codepuppy_extensions::DomainError::NotInstalled).into()), None);
         let nobody_knows = || (Some(CustomizationError::Untestable.into()), None);
@@ -3904,8 +3903,9 @@ mod tests {
             (("switched off", When::TheFirstStarts), (1, 1, 2, nobody_knows())),
             (("updated", When::TheFirstStarts), (1, 1, 2, nobody_knows())),
             (("another engine", When::TheFirstStarts), (2, 0, 0, nobody_knows())),
-            // Both ran, and both end; the first was asked to start anew by then, which it does not.
-            (("removed", When::TheOneBeforeItEnds), (2, 2, 2, gone())),
+            // Both ran, and both end; the first was asked to start anew by then, which it does not. So nothing of it
+            // comes up that its engine had to be told of once more.
+            (("removed", When::TheOneBeforeItEnds), (2, 2, 1, gone())),
             (("removed", When::BothAnswered), (2, 2, 1, gone())),
             (("updated", When::BothAnswered), (2, 2, 1, nobody_knows())),
             (("another engine", When::BothAnswered), (2, 0, 0, nobody_knows())),
@@ -3915,6 +3915,47 @@ mod tests {
         let expected: Vec<_> =
             expected.into_iter().map(|((change, when), all)| ((change, when as usize), all)).collect();
         assert_eq!(seen, expected, "how many started and ended, how often it was told of the first, and what is said");
+    }
+
+    /// A connector may take long to start, and go out of use meanwhile. Nobody waits for it then: the window has its
+    /// answer at once. What comes up after all ends, and whoever runs it is told once more how it is now.
+    #[test]
+    fn a_connector_that_goes_out_of_use_while_its_start_hangs_is_not_waited_for() {
+        let desk = Desk::new("hangs");
+        let servers = json!({ "mcpServers": { "docs": { "command": "docs" } } });
+        let one = convert("/home/me/one.json", LocalFile::Servers(servers)).unwrap();
+        let id = PackageId::new(one.definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        let mut rt = desk.start();
+        // An engine runs already.
+        desk.launcher.is_replaced();
+        press(&mut rt, "app/customize-packages");
+        install_for(&rt, LedgerScope::Global, one);
+        open_installed(&mut rt);
+        let host = host(&rt);
+        let told = || {
+            desk.clock.advance_millis(1_000);
+            look(&host);
+            look(&host);
+            desk.launcher.turned.lock().unwrap().clone()
+        };
+        let (comes_up, hangs) = std::sync::mpsc::channel::<()>();
+        desk.launcher.meanwhile(move || _ = hangs.recv_timeout(PATIENCE));
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let window = rt.state.window();
+        host.customization_action(window, CustomizationAction::TestConnection { item, part: None }).unwrap();
+        until(&mut rt, "it does not start", |_| desk.launcher.started.load(Ordering::SeqCst) == 1);
+        let extensions = Arc::clone(&host.core.borrow().extensions.host);
+        extensions.lock().unwrap().set_enabled(&key, false, desk.clock.now_utc()).unwrap();
+        until(&mut rt, "it is waited for", |rt| error(rt).is_some());
+        assert_eq!((error(&rt), notice(&rt)), (Some(CustomizationError::Untestable.into()), None));
+
+        let off = (String::from("docs"), false);
+        assert_eq!(told().last(), Some(&off));
+        let before = told().len();
+        comes_up.send(()).unwrap();
+        assert_eq!(desk.launcher.ended(1), 1);
+        assert_eq!(told()[before..], [off]);
     }
 
     /// Another window removes a package just as work begins in a folder, and whoever runs its connector was told of that

@@ -1521,18 +1521,30 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
     /// Stops the ready instance of `generation`, whoever holds it: what it was started with is no
     /// longer in force. Its key stays, so the next request gets a new instance once this one is gone.
     pub fn retire(&self, key: &ResourceKey, generation: LeaseGeneration) -> bool {
+        self.fence_if(key, |slot| slot.is_ready_at(generation))
+    }
+
+    /// [Stops](Self::retire) the instance of `generation` also while it is still starting: who waits for it is
+    /// answered at once, and what comes up after that is stopped.
+    pub fn end_generation(&self, key: &ResourceKey, generation: LeaseGeneration) -> bool {
+        self.fence_if(key, |slot| {
+            slot.is_ready_at(generation) || slot.generation == generation && slot.state() == RuntimeState::Starting
+        })
+    }
+
+    fn fence_if(&self, key: &ResourceKey, is_meant: impl FnOnce(&Slot<H>) -> bool) -> bool {
         let mut effects = Vec::new();
-        let retired = {
+        let is_meant = {
             let mut state = self.lock();
-            let ready = state.slots.get(key).is_some_and(|slot| slot.is_ready_at(generation));
-            if ready {
+            let is_meant = state.slots.get(key).is_some_and(is_meant);
+            if is_meant {
                 self.fence_slot(&mut state, key, &AcquireError::Invalidated, StopReason::Fenced, &mut effects);
             }
-            ready
+            is_meant
         };
         self.inner.changed.notify_all();
         self.run(effects);
-        retired
+        is_meant
     }
 
     /// Stops a degraded instance again. It does nothing while a stop of it still runs.

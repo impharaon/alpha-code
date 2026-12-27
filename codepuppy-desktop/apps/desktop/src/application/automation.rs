@@ -1742,7 +1742,7 @@ mod tests {
         schedule_change: Mutex<Option<ScheduleChangeGate>>,
         schedule_changes: AtomicUsize,
         schedule_change_ambiguous: AtomicBool,
-        on_schedule_change: Mutex<Option<Box<dyn Fn(&str, bool) + Send>>>,
+        on_schedule_change: Mutex<Option<ScheduleChangeHook>>,
         schedule_makes: AtomicUsize,
         schedule_make_ambiguous: AtomicBool,
         fail_next_schedules: AtomicUsize,
@@ -1757,6 +1757,7 @@ mod tests {
 
     type FiredOverride = Result<Vec<(String, String, i64)>, bool>;
     type ScheduleChangeGate = (Gate, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
+    type ScheduleChangeHook = Box<dyn Fn(&str, bool) + Send>;
 
     impl Default for Cloud {
         fn default() -> Self {

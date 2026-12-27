@@ -862,3 +862,11 @@ fn an_installation_in_ask_tier_asks_once_and_only_for_that_command() {
         },
     );
 }
+
+/// `container`: reconnecting a local connector and a Docker container connector while verifying container loopback
+/// isolation from host loopback requires a real Docker daemon, which this Mac test run does not touch.
+#[test]
+#[ignore = "environment-blocked: real Docker daemon is not used on this Mac; container connector loopback isolation requires real Docker"]
+fn a_connector_in_a_real_docker_container_isolates_loopback_from_host() {
+    panic!("environment-blocked: requires a real Docker daemon on this host");
+}

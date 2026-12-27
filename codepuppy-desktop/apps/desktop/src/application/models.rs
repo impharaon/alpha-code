@@ -3344,11 +3344,10 @@ mod tests {
             }
         }
 
+        type RawDiskState = (Vec<(String, String, Vec<String>)>, Vec<(String, String, String)>, bool);
+
         /// Reads raw endpoint & credential files directly off disk BEFORE any host restart or cleanup runs.
-        fn raw_disk_state(
-            root: &Root,
-            sealer: &Arc<LockableSealer>,
-        ) -> (Vec<(String, String, Vec<String>)>, Vec<(String, String, String)>, bool) {
+        fn raw_disk_state(root: &Root, sealer: &Arc<LockableSealer>) -> RawDiskState {
             let raw_entries = match codepuppy_storage::read_raw(&root.document_path()) {
                 Ok(RawReadOutcome::Bytes(bytes)) => providers(&bytes),
                 _ => Vec::new(),

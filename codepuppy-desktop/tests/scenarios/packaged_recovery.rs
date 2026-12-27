@@ -161,14 +161,16 @@ fn an_engine_that_does_not_come_back_is_brought_back_by_hand() {
         });
         if node(&run.rt, OUT_OF_REACH).is_none() {
             let pause = pauses[ended - 1];
-            let elapsed = Duration::from_nanos(bench.machine.world.clock.monotonic().saturating_elapsed_since(killed_at));
-            assert!(
-                elapsed >= pause,
-                "recovery #{ended} arrived after {elapsed:?}, before life.rs pause {pause:?}"
-            );
+            let elapsed =
+                Duration::from_nanos(bench.machine.world.clock.monotonic().saturating_elapsed_since(killed_at));
+            assert!(elapsed >= pause, "recovery #{ended} arrived after {elapsed:?}, before life.rs pause {pause:?}");
         }
     }
-    assert_eq!(ended, limit + 1, "expected 1 initial loss + {limit} automatic recoveries from life.rs before giving up");
+    assert_eq!(
+        ended,
+        limit + 1,
+        "expected 1 initial loss + {limit} automatic recoveries from life.rs before giving up"
+    );
     // After giving up, advancing past the longest pause must not start another engine automatically.
     let longest = pauses.last().copied().unwrap_or_default();
     bench.machine.world.clock.advance_millis(u32::try_from(longest.as_millis()).unwrap() + 1_000);

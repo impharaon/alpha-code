@@ -1,10 +1,11 @@
 //! Where what the user allowed for good counts: for whom, and in which project (EP-11).
 //!
-//! A rule of a project is kept under two names of it, and counts under either. This desktop's is that of the folder
-//! it was opened as: under it a rule holds there, whatever the engine calls the project. The engine's, which the
-//! caller says, is another one after the first commit and after a remote was added, and the worktrees and copies of
-//! one repository all have it: under it a rule holds in those too. The extension of the engine reads this document as
-//! well and looks a call up under both (`isSaved` of `packages/ext/src/policy/index.ts`).
+//! A rule of a project is kept under two names of it. This desktop's is that of the folder it was opened as: under it
+//! a rule holds there, whatever the engine calls the project, and this desktop answers a request by no other. The
+//! engine's, which the caller says, is another one after the first commit and after a remote was added, and the
+//! worktrees and copies of one repository all have it. The extension of the engine reads this document as well and
+//! looks a call up under both (`isSaved` of `packages/ext/src/policy/index.ts`): what was allowed while a repository
+//! had such a name, it lets through in those too.
 //!
 //! Nobody can tell the engine's name while the folder is not there. The document therefore keeps every name a
 //! rule of the project was saved under, and a rule is taken back under all of them: what is taken back in one of
@@ -308,15 +309,15 @@ impl CapabilityRulesDocument {
         every
     }
 
-    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions`, under any
-    /// name of it.
+    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions` ([`partitions_of`]).
+    /// They said so of its folder: only the first, this desktop's name of that, tells. Others have the engine's too.
     pub fn remembers_in(&self, partitions: &[PolicyPartition], facts: &ApprovalFacts) -> bool {
-        partitions.iter().any(|partition| self.remembers(partition, facts))
+        partitions.first().is_some_and(|own| self.remembers(own, facts))
     }
 
-    /// Whether any partition in `partitions` covers all `resources` of capability `action`.
+    /// Whether what they allowed there, told in the same way, covers all `resources` of capability `action`.
     pub fn remembers_action_in(&self, partitions: &[PolicyPartition], action: &str, resources: &[String]) -> bool {
-        partitions.iter().any(|partition| self.remembers_action(partition, action, resources))
+        partitions.first().is_some_and(|own| self.remembers_action(own, action, resources))
     }
 
     /// What is allowed in any of `partitions`, whatever else their projects were called, each action and
@@ -459,6 +460,21 @@ mod tests {
         assert!(!document.remembers_in(&copy, &facts) && document.grants_in(&copy).is_empty());
         assert!(document.take_back(&after[1], "shell", "ls"));
         assert_eq!((holds(&document), document), ([(false, 0); 3], CapabilityRulesDocument::default()));
+    }
+
+    /// Ruled 2026-12-27: it never holds for another folder. One that has the engine's name of the project as well, a
+    /// copy with the same remote, asks the user itself, also about what was allowed while both were called that.
+    #[test]
+    fn a_rule_answers_no_request_of_another_folder_the_engine_calls_the_same() {
+        let of = |folder: &str| partitions_of(&project(folder), None, named("remote"));
+        let (facts, rule) = command("ls");
+        let mut document = CapabilityRulesDocument::default();
+        document.save(&of("prj_1"), &[rule]).unwrap();
+        let resources = [String::from("ls")];
+        let holds = |at: &[PolicyPartition]| {
+            (document.remembers_in(at, &facts), document.remembers_action_in(at, "shell", &resources))
+        };
+        assert_eq!(["prj_1", "prj_2"].map(|folder| holds(&of(folder))), [(true, true), (false, false)]);
     }
 
     #[test]

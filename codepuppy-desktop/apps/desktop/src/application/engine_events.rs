@@ -3948,6 +3948,13 @@ mod tests {
         let (host, engine, window) = chat("one-project");
         let here = host.chat(window).unwrap().directory;
         let copy = CanonicalDirectory::new(folder_beside(&host, "copy")).unwrap();
+        // Both have one remote, by which the engine calls both: the rule of the one is kept under that name as well.
+        let clone = r#"git -C "$1" init --quiet && git -C "$1" remote add origin https://git.example.test/a/notes.git"#;
+        let names = [&here, &copy].map(|folder| {
+            shell(clone, folder.as_str());
+            codepuppy_engine::project_of(folder)
+        });
+        assert!(names[0].is_some() && names[0] == names[1], "{names:?}");
         let other = chat_in(&host, &copy, "ses_2");
         let listed = |chat: &str, directory: &CanonicalDirectory| ListedChat {
             session: session(chat),

@@ -1489,14 +1489,22 @@ impl DesktopHost {
                 let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
                 let directory = core.chat_folder(window).cloned().ok_or(HostError::NoChatSession)?;
                 core.kernel.redraw();
+                if core.conversation.snapshot().is_set_aside(&key, &item) {
+                    return core.submit_prompt(Some(&item), key, directory, PromptDelivery::Steer);
+                }
                 core.conversation.session.apply(codepuppy_session::Command::SendNow { key, directory, item })?;
                 return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
                 // The engine owns the queue; its inbox event takes the item off the timeline.
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
                 core.kernel.redraw();
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
+                if core.conversation.session.withdraw_aside(&key, &item) {
+                    core.follow_waiting_sends();
+                    return Ok(());
+                }
+                let session = key.session.ok_or(HostError::NoChatSession)?;
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
             ConversationAction::Page(action) => return self.chat_page_action(window, action),

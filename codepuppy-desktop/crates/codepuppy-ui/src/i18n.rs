@@ -2666,6 +2666,7 @@ messages! {
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
     ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
     ConversationQueuedTier = "conversation.queued.tier" { zh: "按「{}」运行", en: "Runs in {}" }
+    ConversationNotSent = "conversation.queued.unsent" { zh: "未发送", en: "Not sent" }
     ConversationQueuedStays = "conversation.queued.stays" {
         zh: "留在原引擎中等待（非本窗口发送，不会自动改道）",
         en: "Stays in the previous engine (not sent from here; won’t be moved automatically)"

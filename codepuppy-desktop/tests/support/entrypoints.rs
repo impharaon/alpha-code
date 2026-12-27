@@ -984,6 +984,8 @@ pub struct EngineState {
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
     pub lose_next_answer: bool,
+    /// The next message is refused: it is nowhere.
+    pub refuses_next_message: bool,
     /// The folders it says it has open.
     pub folders: Vec<CanonicalDirectory>,
     /// Its connectors by name, with the state each is in.
@@ -1417,6 +1419,7 @@ impl Engine {
                 state.publish("session.revert.cleared", &json!({ "sessionID": id }), id);
                 done()
             }
+            ("POST", ["prompt"]) if std::mem::take(&mut state.refuses_next_message) => refused(409, "ConflictError"),
             ("POST", ["prompt"]) => {
                 if let Some(to) = chat.revert.take().get("messageID") {
                     let from = chat.messages.iter().position(|known| known["id"] == *to).unwrap();

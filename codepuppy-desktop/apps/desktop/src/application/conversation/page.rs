@@ -165,12 +165,8 @@ impl DesktopHost {
                 Ok(())
             }
             PageAction::ClearQueue => {
-                let queue = {
-                    let core = self.core.borrow();
-                    let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                    let queued = core.conversation.snapshot().timeline(&session).map(|chat| chat.dock().queue());
-                    queued.into_iter().flatten().map(|queued| queued.id.clone()).collect::<Vec<_>>()
-                };
+                let key = self.draft_key(window).ok_or(HostError::NoChatSession)?;
+                let queue = self.core.borrow().conversation.snapshot().waiting_in(&key);
                 // One that cannot be taken back does not keep the others.
                 let taken = queue.into_iter().map(|item| {
                     self.conversation_action(window, feature_conversation::FeatureAction::CancelQueued(item))

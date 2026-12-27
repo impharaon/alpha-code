@@ -179,6 +179,8 @@ fn a_comment_written_after_the_press_is_for_the_next_message() {
         let next = sessions.snapshot().comments_of(&chat)[0].id;
         sessions.remove_comment(&chat, next);
         sessions.keep_drafts();
+        assert_eq!(notes(&sessions, &chat), Vec::<String>::new());
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
         assert_eq!(notes(&sessions, &chat), comes_back, "with its message");
     }
 }

@@ -68,6 +68,7 @@ pub use timeline::{
 };
 pub use tool_display::{OwnTools, ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
 pub use unsent::UnsentTexts;
+pub use unsent::beside::{Lifted, SetAside};
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.

@@ -845,12 +845,16 @@ fn a_message_behind_a_command_goes_out_after_it() {
     follow(&mut rt, "per_stopped");
     press(&mut rt, STOP);
     until(&mut rt, "the end of the command", |rt| node(rt, STOP).is_none());
-    // Neither of the two went out: one is in the composer, and once that is empty the other one.
+    // Neither of the two went out: one is in the composer, the other one is seen over it until it is taken away.
     assert_eq!((node(&rt, HELD).is_none(), value(&rt, COMPOSER).as_str()), (true, "and tell me"));
     press(&mut rt, COMPOSER);
     "and tell me".chars().for_each(|_| key(&mut rt, Key::Backspace, Mods::NONE));
-    until(&mut rt, "the command in the composer", |rt| value(rt, COMPOSER) == "/deploy to staging");
-    empty(&mut rt, COMPOSER);
+    refresh(&mut rt);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["/deploy to staging".to_owned()], ""));
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut rt, &menu);
+    press(&mut rt, &menu_item_key(&menu, 2));
+    until(&mut rt, "that it is gone", |rt| waiting(rt).is_empty());
     until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
 
     follow(&mut rt, "per_allowed");
@@ -1027,6 +1031,101 @@ fn a_waiting_message_can_be_sent_at_once_again_after_a_press_that_failed() {
     send_first_at_once(&mut rt);
     until(&mut rt, "the message", |rt| waiting(rt).is_empty() && node(rt, STOP).is_some());
     assert_eq!(turns("interrupted"), 2, "the one that was stopped is not stopped again");
+    quit(host, vec![rt]);
+}
+
+/// A message that came back while the next one is written is seen: it has a row of its own over the composer, which
+/// says that it was not sent. From there it goes out as it was sent the first time, or away. The composer is the
+/// user's meanwhile: nothing of it goes, and nothing comes into it, also not when it is emptied key by key.
+#[test]
+fn what_comes_back_while_the_next_message_is_written_waits_in_a_row_until_it_is_sent_or_taken_away() {
+    let world = World::new("chat-beside");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let is_refused = |rt: &mut Runtime<WindowShell>, text: &str, next: &str| {
+        world.engine.state().refuses_next_message = true;
+        fill(rt, COMPOSER, text);
+        // The next one is written before the host hears anything of this one.
+        for pressed in [Key::Enter, Key::Text(next.to_owned())] {
+            rt.key(KeyEvent { key: pressed, mods: Mods::NONE });
+            rt.frame(0.0);
+        }
+        assert_eq!(value(rt, COMPOSER), next);
+        until(rt, "that it is refused", |_| !world.engine.state().refuses_next_message);
+        until(rt, "the end of it", |rt| host_of(rt).pending_background_jobs() == 0);
+    };
+    let does = |rt: &mut Runtime<WindowShell>, item: usize| {
+        let menu = queued_menu_key(QUEUE, 0);
+        press(rt, &menu);
+        press(rt, &menu_item_key(&menu, item));
+    };
+
+    choose_tier(&mut rt, PermissionTier::FullUnsandboxed);
+    is_refused(&mut rt, "tidy up", "what now");
+    choose_tier(&mut rt, PermissionTier::ReadOnly);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["tidy up".to_owned()], "what now"));
+    let says = reads(&rt, QUEUE).unwrap_or_default();
+    assert!(says.contains("Not sent") && says.contains("Runs in"), "{says}");
+    assert!(node(&rt, "conversation/reconciling").is_none(), "nothing is said of what is in the composer");
+
+    // The text of the composer goes key by key, and stays gone.
+    empty(&mut rt, COMPOSER);
+    for _ in 0..3 {
+        refresh(&mut rt);
+        assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["tidy up".to_owned()], ""));
+    }
+    fill(&mut rt, COMPOSER, "what now");
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["tidy up".to_owned()], "what now"));
+    assert_eq!(tier(&rt), Some(PermissionTier::ReadOnly));
+
+    // At once, as it was pressed: in the tier of then. The next one keeps its own.
+    does(&mut rt, 0);
+    until(&mut rt, "the message", |rt| world.engine.prompts_of("tidy up") == 1 && node(rt, STOP).is_some());
+    let went = world.engine.state().chats[&session].agent.as_str().map(str::to_owned);
+    assert_eq!(went.as_deref(), PermissionTier::FullUnsandboxed.agent_name());
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), "what now"));
+    assert_eq!(tier(&rt), Some(PermissionTier::ReadOnly));
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    // Taken away it is nowhere.
+    empty(&mut rt, COMPOSER);
+    is_refused(&mut rt, "never mind", "what now");
+    assert_eq!(waiting(&rt), ["never mind"]);
+    does(&mut rt, 2);
+    until(&mut rt, "that it is gone", |rt| waiting(rt).is_empty());
+    assert_eq!((node(&rt, QUEUE).is_none(), value(&rt, COMPOSER).as_str()), (true, "what now"));
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the next message", |_| world.engine.prompts_of("what now") == 1);
+    assert_eq!((world.engine.prompts_of("never mind"), world.engine.prompts_of("tidy up")), (0, 1));
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    // So are all of them at once.
+    is_refused(&mut rt, "not this", "nor that");
+    is_refused(&mut rt, "", "but this");
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["not this".into(), "nor that".into()], "but this"));
+    press(&mut rt, &format!("{QUEUE}:clear"));
+    until(&mut rt, "that they are gone", |rt| waiting(rt).is_empty());
+    assert_eq!(value(&rt, COMPOSER), "but this");
+
+    // A new chat begins with it, and what was written since is the next message there.
+    press(&mut rt, NEW_CHAT_KEY);
+    is_refused(&mut rt, "a new one", "and then");
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["a new one".to_owned()], "and then"));
+    does(&mut rt, 0);
+    until(&mut rt, "the message", |rt| world.engine.prompts_of("a new one") == 1 && node(rt, STOP).is_some());
+    let begun = host.chat(id_of(&rt)).unwrap().session;
+    assert!(begun.is_some_and(|begun| begun.as_str() != session));
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), "and then"));
+    assert_eq!((world.engine.prompts_of("not this"), world.engine.prompts_of("nor that")), (0, 0));
     quit(host, vec![rt]);
 }
 

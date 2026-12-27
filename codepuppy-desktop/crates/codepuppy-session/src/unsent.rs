@@ -8,8 +8,10 @@
 //! draft of a message. No draft has the words of a message on its way, and no words, chat or window ever say that
 //! two things are the same one.
 //!
-//! A composer has one draft of the map. One that no composer has waits there for a window that shows its chat or,
-//! when it is a message that came back while something newer was written, until that composer is empty.
+//! A composer has one draft of the map. One that no composer has waits there for a window that shows its chat. When it
+//! is a message that came back while something newer was written, the chat shows it [beside] the composer.
+
+pub mod beside;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -491,12 +493,10 @@ impl UnsentTexts {
         self.drafts.values().filter(move |kept| kept.waits && &kept.key == key).map(|kept| &kept.written.draft)
     }
 
-    /// For the new chat `key`: the message that was sent first of those that came back into another new one, which wait
-    /// there for good once its window is closed.
-    fn left_new(&self, key: &DraftKey, is_closed: impl Fn(&WindowId) -> bool) -> Option<DraftId> {
-        let is_left = |kept: &KeptDraft| kept.waits && kept.key.session.is_none() && is_closed(&kept.key.window);
-        let left = self.drafts.iter().filter(|(_, kept)| key.session.is_none() && is_left(kept));
-        left.min_by_key(|(_, kept)| &kept.after).map(|(id, _)| *id)
+    /// `window` is closed, and what was set aside there is in none that is open.
+    pub(crate) fn leaves_beside(&mut self, window: WindowId) {
+        let beside = self.drafts.values_mut().filter(|kept| kept.waits && kept.key.window == window);
+        beside.for_each(|kept| kept.is_left = true);
     }
 
     /// `chat` was deleted: nothing of it is on the disk any more.
@@ -836,28 +836,13 @@ impl Snapshot {
 }
 
 impl SessionService {
-    /// Every draft and every message on its way is, as it is now, what the disk is to have; the host writes it. What
-    /// came back is in its composer by then if nothing is written there. Returns whether one has something else for
-    /// that.
-    pub fn keep_drafts(&mut self) -> bool {
+    /// Every draft and every message on its way is, as it is now, what the disk is to have; the host writes it.
+    pub fn keep_drafts(&mut self) {
         for key in self.composers(|_| true) {
             let back = self.back.get(&key).map(Vec::as_slice).unwrap_or_default();
             self.snapshot.keep_unsent_with_back(&key, back, &mut self.typed);
         }
         self.snapshot.sync_outgoing_to_unsent();
-        let waiting = self.snapshot.unsent.drafts.iter().filter(|(_, kept)| kept.waits);
-        let waiting = waiting.filter_map(|(id, kept)| Some((&kept.written.back.last()?.message, *id, &kept.key)));
-        // The one that was sent first comes first.
-        let mut waiting: Vec<_> = waiting.map(|(message, id, key)| (message.clone(), id, key.clone())).collect();
-        waiting.sort();
-        let mut has_come = false;
-        for (_, id, key) in waiting {
-            if let Some(to) = self.free_composer(&key) {
-                self.take(id, &to);
-                has_come = true;
-            }
-        }
-        has_come
     }
 
     /// The user changed the draft of `key`: it is what the disk is to have, with everything in it. Once nothing is
@@ -922,14 +907,14 @@ impl SessionService {
 
     /// A window shows the chat of `key`. The first time, while nothing is written there, it goes on with a draft of
     /// that chat: one no window has or else, but not in a new chat, the one another window has. That is one draft in
-    /// two windows until one of them goes on with it. What came back into a new chat whose window was closed is in the
-    /// next new one, whenever that is shown.
+    /// two windows until one of them goes on with it. Else a message that is [set aside](beside) there comes into it,
+    /// whenever the chat is shown: never because the user has just sent or removed what he wrote.
     pub(crate) fn chat_shown(&mut self, key: &DraftKey) {
         self.typed.given(key.clone());
         let is_first = self.shown.is_read && self.shown.shown.insert(key.clone());
         if !self.closed.contains(&key.window) && self.free_composer(key).is_some() {
             let draft = if is_first { self.draft_for(key) } else { None };
-            let draft = draft.or_else(|| self.snapshot.unsent.left_new(key, |of| self.closed.contains(of)));
+            let draft = draft.or_else(|| self.first_beside(key));
             draft.into_iter().for_each(|id| self.take(id, key));
         }
         self.keep_drafts();
@@ -1034,8 +1019,8 @@ impl SessionService {
     }
 
     /// The message `sent`, which went out from the composer of `from` with the press `pressed` as `draft` with
-    /// `comments`, came back: it is a draft of its own, whole, that waits for the composer of `to`. Its words begin with
-    /// those of `repeats`.
+    /// `comments`, came back: it is a draft of its own, whole, that waits beside the composer of `to`. Its words begin
+    /// with those of `repeats`.
     pub(crate) fn is_a_draft_again(
         &mut self,
         (sent, pressed, from): (&PromptSubmissionSnapshot, &Press, &DraftKey),
@@ -1061,7 +1046,7 @@ impl SessionService {
         };
         self.typed.last += 1;
         let (id, after) = (DraftId(self.typed.last), Some(pressed.clone()));
-        let (key, waits, is_left) = (to.clone(), true, false);
+        let (key, waits, is_left) = (to.clone(), true, self.closed.contains(&to.window));
         let kept = KeptDraft { revision: 1, key, typed: 0, after, waits, is_left, written };
         self.snapshot.unsent.drafts.insert(id, kept);
         id
@@ -1090,6 +1075,7 @@ impl SessionService {
         let (mut unknown, mut not_begun) = (Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
+            kept.is_left |= kept.waits;
             let before = kept.written.before_edit.iter().flat_map(|aside| &aside.comments);
             numbers.extend(kept.written.comments.iter().chain(before).map(|comment| comment.id.0));
             unknown.extend(kept.written.unclear.iter().map(|sent| (kept.key.clone(), Unclear::from(sent.clone()))));

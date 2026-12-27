@@ -20,8 +20,8 @@ use std::sync::Arc;
 use codepuppy_account::Edition;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, SessionId,
-    ToolOrigin,
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, InboxItemId,
+    SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -916,15 +916,21 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     assert_eq!(session.unsettled().count(), accepted, "each stays open for the read-only check");
     assert!(session.admitted.is_empty());
     assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
-    // What the user sends next goes out: another worker is there.
+    // What the user sends next goes out: another worker is there. The one is in the composer, the others are beside it.
     let said = [format!("waiting {waiting}"), String::from("first")].into_iter();
     let said: Vec<String> = said.chain((0..waiting).map(|at| format!("waiting {at}"))).collect();
-    for next in &said {
-        wait_until("the next one in the composer", || {
-            host.poll_background();
-            host.draft(window) == *next
+    for (at, next) in said.iter().enumerate() {
+        let (key, session) = (host.draft_key(window).unwrap(), host.session_snapshot());
+        let beside = session.set_aside(&key);
+        assert_eq!(
+            (beside.len(), host.draft(window).as_str()),
+            (said.len() - at.max(1), if at == 0 { next } else { "" })
+        );
+        let action = beside.first().filter(|_| at > 0).map_or(ConversationAction::Send, |aside| {
+            assert_eq!(aside.said.text, *next);
+            ConversationAction::SteerQueued(InboxItemId::new(aside.message.as_str()).unwrap())
         });
-        host.conversation_action(window, ConversationAction::Send).unwrap();
+        host.conversation_action(window, action).unwrap();
         host.flush_background();
     }
     let sent: Vec<String> = transport.submitted().into_iter().map(|sent| sent.text).collect();

@@ -242,6 +242,9 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if queued.is_on_its_way {
             notes.push(catalog.text(Message::ConversationWaitsToGo).to_owned());
         }
+        if queued.is_unsent {
+            notes.push(catalog.text(Message::ConversationNotSent).to_owned());
+        }
         if queued.comments > 0 && !queued.text.trim().is_empty() {
             notes.push(catalog.filled(Message::ConversationComments, &queued.comments.to_string()));
         }

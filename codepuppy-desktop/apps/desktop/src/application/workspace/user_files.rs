@@ -256,7 +256,7 @@ impl HostCore {
     /// typed in it and did not save.
     pub(super) fn save_copy(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         let (file, disk) = (self.file_in(window, path)?, self.workspace.disk.clone());
-        let is_typed = self.own::<WorkspaceScope>().unsaved(window, &file).is_some();
+        let is_typed = self.workspace.service.with_work(window, |work| work.is_changed(&file));
         let look = move || -> Settle<WorkspaceScope> {
             let found = if is_typed { Ok(()) } else { real_file(&disk, &file).map(drop) };
             Box::new(move |_, _, effects| match found {
@@ -273,7 +273,7 @@ impl HostCore {
 
     /// Puts a copy of `file` where the user wants it, with what `window` shows of it.
     fn copy_to(&mut self, window: WindowId, file: DraftKey, place: CopyPlace) -> Result<(), HostError> {
-        let Some(text) = self.own::<WorkspaceScope>().unsaved(window, &file) else {
+        let Some(text) = self.workspace.service.with_work(window, |work| work.unsaved(&file)) else {
             return self.hand_on(file, window, HandOn::CopyTo(place));
         };
         let store = Arc::clone(&self.workspace.disk.store);

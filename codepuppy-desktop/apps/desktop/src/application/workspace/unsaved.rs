@@ -65,7 +65,6 @@ impl HostCore {
     /// [`Self::store_kept`] for the files.
     pub(in crate::application) fn store_unsaved(&mut self) -> bool {
         let now = self.kernel.clock.monotonic();
-        self.windows.ids().into_iter().for_each(|window| self.own::<WorkspaceScope>().fold_typed(window));
         let WorkspaceScope { service, kept, .. } = &mut self.workspace;
         if !kept.files.is_to_write(now, |stored| service.unsaved_are(stored)) {
             return false;

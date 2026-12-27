@@ -21,8 +21,7 @@ use codepuppy_platform::{
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
-    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TypedLine,
-    WindowWork,
+    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, WindowWork,
 };
 use feature_workspace::{
     ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
@@ -498,15 +497,6 @@ impl WorkspaceScope {
     }
 }
 
-/// Brings the edited line up to what is `typed` now.
-fn follow_typing(work: &mut WindowWork, typed: &str) {
-    if let TypedLine::File(key) = &work.line
-        && let Some(draft) = work.drafts.get_mut(key)
-    {
-        draft.type_line(typed);
-    }
-}
-
 impl Own<'_, WorkspaceScope> {
     /// [`WorkspaceScope::shown_file`] of `window` in the chat it is in.
     fn file_in(&self, window: WindowId) -> Option<DraftKey> {
@@ -518,89 +508,41 @@ impl Own<'_, WorkspaceScope> {
         self.windows().into_iter().any(|window| self.chat(window).is_some_and(|chat| chat.workspace == *workspace))
     }
 
-    /// Brings the line `window` types in a file into its draft.
-    fn fold_typed(&mut self, window: WindowId) {
-        if let Some((scope, part)) = self.both(window) {
-            scope.service.with_work(window, |work| follow_typing(work, &part.typed));
-        }
-    }
-
-    /// Gives the typed line of `window` to `line`, which starts out as `text`. What was typed before
-    /// stays with what it was typed for: a line of a file in its draft, that of the page until it has its
-    /// line back.
-    fn type_for(&mut self, window: WindowId, line: TypedLine, text: String) {
-        let Some((scope, part)) = self.both(window) else { return };
-        let typed = &mut part.typed;
-        scope.service.with_work(window, |work| {
-            follow_typing(work, typed);
-            if work.line == TypedLine::Page {
-                work.left = std::mem::take(typed);
-            }
-            *typed = if line == TypedLine::Page { std::mem::take(&mut work.left) } else { text };
-            work.line = line;
-        });
+    /// Lets `act` have what `window` is in the middle of, and the line it types in.
+    fn typing<R>(&mut self, window: WindowId, act: impl FnOnce(&mut WindowWork, &mut String) -> R) -> Option<R> {
+        let (scope, part) = self.both(window)?;
+        Some(scope.service.with_work(window, |work| act(work, &mut part.typed)))
     }
 
     /// Gives the typed line back to the page.
     fn type_for_page(&mut self, window: WindowId) {
-        self.type_for(window, TypedLine::Page, String::new());
+        self.typing(window, WindowWork::type_for_page);
     }
 
-    /// What `window` typed in the file `key` and did not save.
-    fn unsaved(&mut self, window: WindowId, key: &DraftKey) -> Option<Vec<u8>> {
-        let (scope, part) = self.both(window)?;
-        scope.service.with_work(window, |work| {
-            follow_typing(work, &part.typed);
-            work.unsaved(key)
-        })
-    }
-
-    /// Gives the typed line back to the page once the preview is on something else than the file it is
-    /// typed in, whatever took it there. What was typed in the file it shows, in a window that closed since, is
-    /// there again.
+    /// What was typed in the file `window` shows, in a window that closed since, is there again, and what is typed
+    /// goes to no file it does not show.
     fn follow_preview(&mut self, window: WindowId) {
-        if let Some(shown) = self.file_in(window) {
-            self.service.take_up(window, &shown);
+        let shown = self.file_in(window);
+        if let Some(shown) = &shown {
+            self.service.take_up(window, shown);
         }
-        let line = self.service.with_work(window, |work| work.line.clone());
-        if matches!(&line, TypedLine::File(key) if self.file_in(window).as_ref() != Some(key)) {
-            self.type_for_page(window);
-        }
+        self.typing(window, |work, typed| work.shows(shown.as_ref(), typed));
     }
 
-    /// Lets `change` have the draft of `key` with everything typed in it, then types in the line that is
-    /// selected in it. `false` when `window` has no such draft.
-    fn edit_line(&mut self, window: WindowId, key: DraftKey, change: impl FnOnce(&mut FileDraft)) -> bool {
-        // What is typed goes into the line it was typed in before another one is selected.
-        self.type_for_page(window);
-        let line = self.service.with_work(window, |work| {
-            let draft = work.drafts.get_mut(&key)?;
-            change(draft);
-            Some(draft.line().to_owned())
-        });
-        let Some(line) = line else { return false };
-        self.type_for(window, TypedLine::File(key), line);
-        true
-    }
-
-    /// [`Self::edit_line`] in the draft of the file the window shows.
+    /// Lets `change` have the draft of the file `window` shows.
     fn change_draft(&mut self, window: WindowId, change: impl FnOnce(&mut FileDraft)) -> Result<(), HostError> {
         let key = self.file_in(window).ok_or(NOTHING_TO_EDIT)?;
-        if self.edit_line(window, key, change) { Ok(()) } else { Err(NOTHING_TO_EDIT) }
+        match self.typing(window, |work, typed| work.edit(&key, typed, change)) {
+            Some(true) => Ok(()),
+            _ => Err(NOTHING_TO_EDIT),
+        }
     }
 
-    /// The draft of `key` was opened for `window`, which may have gone on to something else meanwhile or have
-    /// it already.
-    fn draft_opened(&mut self, window: WindowId, key: DraftKey, draft: FileDraft) {
-        if self.file_in(window).as_ref() != Some(&key) {
-            return;
+    /// The draft of `key` was opened for `window`, which may have gone on to something else meanwhile.
+    fn draft_opened(&mut self, window: WindowId, key: &DraftKey, draft: FileDraft) {
+        if self.file_in(window).as_ref() == Some(key) {
+            self.typing(window, |work, typed| work.begin_edit(key, draft, typed));
         }
-        self.service.with_work(window, |work| {
-            // The save of another file may still be on its way.
-            work.clear_save_of(&key);
-            work.drafts.entry(key.clone()).or_insert(draft);
-        });
-        self.edit_line(window, key, |_| ());
     }
 
     /// `save`, of a file of `workspace`, ended. The editor says why something is not in its file; the window
@@ -621,28 +563,19 @@ impl Own<'_, WorkspaceScope> {
             effects.look_again(WorkspaceEffect::FilesChanged { workspace, changed: ChangedFiles::One(key.path) });
             return None;
         }
-        let (scope, part) = self.both(window)?;
-        let (error, done) = scope.service.with_work(window, |work| {
-            follow_typing(work, &part.typed);
-            (work.settle_save_at(save, outcome, disk_revision), !work.is_changed(&key))
+        let error = self.typing(window, |work, typed| {
+            let error = work.settle_save_at(save, outcome, disk_revision);
+            if error.is_none() && !work.is_changed(&key) {
+                work.end_edit(&key, typed);
+            }
+            error
         });
-        if let Some(error) = error {
+        if let Some(error) = error.flatten() {
             let is_said = in_view && self.file_in(window).as_ref() == Some(&key);
             return (!is_said).then(|| DomainError::from(error).into());
         }
-        if done {
-            self.end_edit(window, &key);
-        }
         effects.look_again(WorkspaceEffect::FilesChanged { workspace, changed: ChangedFiles::One(key.path) });
         None
-    }
-
-    /// Takes the draft of `key` away; its file stays as it is.
-    fn end_edit(&mut self, window: WindowId, key: &DraftKey) {
-        if self.service.with_work(window, |work| work.line == TypedLine::File(key.clone())) {
-            self.type_for_page(window);
-        }
-        self.service.with_work(window, |work| work.drafts.remove(key));
     }
 
     /// Keeps what a look found while some window still shows its workspace.
@@ -833,9 +766,10 @@ impl HostCore {
 
     /// `window` typed `text` in the line of its workspace page.
     pub(super) fn type_in_workspace(&mut self, window: WindowId, text: String) {
-        if let Some(part) = self.own::<WorkspaceScope>().window(window) {
-            part.typed = text;
-        }
+        self.own::<WorkspaceScope>().typing(window, |work, typed| {
+            work.type_line(&text);
+            *typed = text;
+        });
     }
 
     /// The chat of `window`, as the workspace knows its file by.
@@ -1323,7 +1257,6 @@ impl HostCore {
             });
             let left = self.workspace.service.left_in(&directory);
             self.workspace.service.with_work(window, |work| {
-                follow_typing(work, &part.typed);
                 workspace_binding::show_work(&mut props, &directory, work, left, shown.as_ref(), shown_revision);
             });
         }
@@ -1471,7 +1404,6 @@ impl HostCore {
         let previewed = self.file_shown_in(window).map(|key| key.path);
         // A file that is edited keeps what was typed in it, for when the window is back in its folder.
         self.own::<WorkspaceScope>().type_for_page(window);
-        self.workspace.service.with_work(window, |work| work.left.clear());
         self.workspace.service.last_folder_is(Some(directory.clone()));
         self.store_last_folder();
         self.workspace.show_only(window, workspace.clone());
@@ -1560,10 +1492,8 @@ impl HostCore {
     /// Shows the page where another folder is chosen. The open one stays until that is found.
     fn show_folders(&mut self, window: WindowId) {
         self.switch_surface(window, Surface::Workspace);
-        let has_folder = self.chat_of(window).is_ok();
-        let asked = self.workspace.service.with_work(window, |work| work.line == TypedLine::Folder);
-        if has_folder && !asked {
-            self.own::<WorkspaceScope>().type_for(window, TypedLine::Folder, String::new());
+        if self.chat_of(window).is_ok() {
+            self.own::<WorkspaceScope>().typing(window, WindowWork::ask_for_folder);
         }
     }
 
@@ -1901,7 +1831,7 @@ impl HostCore {
     /// Starts to edit the file the preview of `window` shows, or goes on where the window left it.
     fn edit_file(&mut self, window: WindowId) -> Result<(), HostError> {
         let key = self.file_shown_in(window).ok_or(NOTHING_TO_EDIT)?;
-        if self.own::<WorkspaceScope>().edit_line(window, key.clone(), |_| ()) {
+        if self.own::<WorkspaceScope>().change_draft(window, |_| ()).is_ok() {
             return Ok(());
         }
         let (disk, protected) = (self.workspace.disk.clone(), Arc::clone(self.approvals.protected()));
@@ -1909,7 +1839,7 @@ impl HostCore {
             let draft = disk.open(&key, &closes(&protected));
             Box::new(move |own, _, _| match draft {
                 Ok(draft) => {
-                    own.draft_opened(window, key, draft);
+                    own.draft_opened(window, &key, draft);
                     None
                 }
                 Err(refused) => Some(DomainError::from(refused).into()),
@@ -1926,10 +1856,7 @@ impl HostCore {
         let chat = self.chat_of(window)?;
         let mut own = self.own::<WorkspaceScope>();
         let (scope, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
-        let save = scope.service.with_work(window, |work| {
-            follow_typing(work, &part.typed);
-            work.start_save(&key, knowingly)
-        });
+        let save = scope.service.with_work(window, |work| work.start_save(&key, knowingly));
         let Some(save) = save else { return Ok(()) };
         // The diff of what was saved is the one that is looked for next.
         part.view.selected_change = Some(key.path.clone());
@@ -1974,8 +1901,10 @@ impl HostCore {
         let gone = self.workspace.previews.service.pane(window).is_some_and(|pane| {
             pane.status == codepuppy_preview::PreviewStatus::Failed(codepuppy_preview::PreviewFailure::Gone)
         });
-        self.own::<WorkspaceScope>().end_edit(window, &key);
-        self.workspace.service.with_work(window, |work| work.clear_save_of(&key));
+        self.own::<WorkspaceScope>().typing(window, |work, typed| {
+            work.end_edit(&key, typed);
+            work.clear_save_of(&key);
+        });
         if error == Some(FileError::Gone) || gone {
             // There is nothing to show of it any more.
             return self.close_preview(window);

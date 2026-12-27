@@ -630,6 +630,74 @@ mod work {
     }
 
     impl WindowWork {
+        /// The window typed `text` in its line. In a file that is in its draft at once: whoever asks for what is not
+        /// saved never has to know what the line says.
+        pub fn type_line(&mut self, text: &str) {
+            if let TypedLine::File(key) = &self.line
+                && let Some(draft) = self.drafts.get_mut(key)
+            {
+                draft.type_line(text);
+            }
+        }
+
+        /// Gives the line, which says `typed`, back to the page.
+        pub fn type_for_page(&mut self, typed: &mut String) {
+            self.type_for(TypedLine::Page, typed);
+        }
+
+        /// Gives the line, which says `typed`, to `line` and has it say what stands there. What was typed for the page
+        /// waits until it has the line back; the path of a folder nobody went to is gone.
+        fn type_for(&mut self, line: TypedLine, typed: &mut String) {
+            if self.line == TypedLine::Page {
+                self.left = std::mem::take(typed);
+            }
+            *typed = match &line {
+                TypedLine::Page => std::mem::take(&mut self.left),
+                TypedLine::Folder => String::new(),
+                TypedLine::File(key) => self.drafts.get(key).map_or("", FileDraft::line).to_owned(),
+            };
+            self.line = line;
+        }
+
+        /// The user asks for another folder: its path is typed next, which goes on if it was asked for before.
+        pub fn ask_for_folder(&mut self, typed: &mut String) {
+            if self.line != TypedLine::Folder {
+                self.type_for(TypedLine::Folder, typed);
+            }
+        }
+
+        /// Lets `change` have the draft of `key`, then types in the line that is selected in it. `false` when the
+        /// window has no such draft; the page has the line back then.
+        pub fn edit(&mut self, key: &DraftKey, typed: &mut String, change: impl FnOnce(&mut FileDraft)) -> bool {
+            let is_edited = self.drafts.get_mut(key).map(change).is_some();
+            self.type_for(if is_edited { TypedLine::File(key.clone()) } else { TypedLine::Page }, typed);
+            is_edited
+        }
+
+        /// `draft` of `key` was opened for the window, which goes on with its own if it has one by now.
+        pub fn begin_edit(&mut self, key: &DraftKey, draft: FileDraft, typed: &mut String) {
+            // The save of another file may still be on its way.
+            self.clear_save_of(key);
+            self.drafts.entry(key.clone()).or_insert(draft);
+            self.edit(key, typed, |_| ());
+        }
+
+        /// Takes the draft of `key` away; its file stays as it is.
+        pub fn end_edit(&mut self, key: &DraftKey, typed: &mut String) {
+            if self.line == TypedLine::File(key.clone()) {
+                self.type_for_page(typed);
+            }
+            self.drafts.remove(key);
+        }
+
+        /// The window shows the file `shown`, or none. The page has the line back once the file it is typed in is not
+        /// shown any more, whatever took it away.
+        pub fn shows(&mut self, shown: Option<&DraftKey>, typed: &mut String) {
+            if matches!(&self.line, TypedLine::File(key) if shown != Some(key)) {
+                self.type_for_page(typed);
+            }
+        }
+
         /// Whether any save is currently in flight in this window.
         pub fn is_saving(&self) -> bool {
             self.save.state == SaveState::Saving
@@ -1231,6 +1299,54 @@ mod work {
             assert_eq!(listed(&edited), (800, 201));
             edited.list_from(usize::MAX);
             assert_eq!(listed(&edited), (1_000, 1));
+        }
+
+        #[test]
+        fn what_is_typed_is_at_once_where_it_was_typed_for() {
+            let (mut work, key) = working("one\ntwo\n", "one");
+            let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
+            let mut typed = String::from("/repo");
+            work.type_line(&typed);
+            assert!(!work.is_changed(&key), "that was for the page");
+            assert!(work.edit(&key, &mut typed, |draft| draft.select(1)));
+            assert_eq!(typed, "two", "the selected line is there to be typed on");
+            work.type_line("2");
+            assert_eq!((work.is_changed(&key), work.unsaved(&key).as_deref()), (true, Some(&b"one\n2\n"[..])));
+            assert!(work.edit(&key, &mut typed, |draft| draft.select(0)));
+            assert_eq!((typed.as_str(), work.unsaved(&key).as_deref()), ("one", Some(&b"one\n2\n"[..])));
+
+            // The page has its line back once another file is shown, and none is written in after that.
+            work.shows(Some(&key), &mut typed);
+            assert_eq!(typed, "one");
+            work.shows(Some(&other), &mut typed);
+            assert_eq!(typed, "/repo");
+            work.type_line("/repo/more");
+            assert_eq!(work.unsaved(&key).as_deref(), Some(&b"one\n2\n"[..]));
+
+            // The path of another folder begins empty and goes on, but not where the page goes on.
+            work.ask_for_folder(&mut typed);
+            assert_eq!(typed, "");
+            typed.push_str("/els");
+            work.ask_for_folder(&mut typed);
+            assert_eq!(typed, "/els");
+            assert!(!work.edit(&other, &mut typed, FileDraft::insert_below), "there is no such draft");
+            assert_eq!((typed.as_str(), &work.line), ("/repo", &TypedLine::Page));
+        }
+
+        #[test]
+        fn a_file_that_was_read_late_takes_nothing_of_what_was_typed_and_its_line_goes_with_the_edit() {
+            let (mut work, key) = working("one\n", "mine");
+            let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
+            let mut typed = String::from("/repo");
+            work.begin_edit(&key, draft("one\n"), &mut typed);
+            assert_eq!((typed.as_str(), work.unsaved(&key).as_deref()), ("mine", Some(&b"mine\n"[..])));
+            work.start_save(&key, false).unwrap();
+            work.begin_edit(&other, draft("two\n"), &mut typed);
+            assert_eq!((typed.as_str(), work.is_saving_file(&key)), ("two", true), "the save is on its way still");
+            work.end_edit(&key, &mut typed);
+            assert_eq!(typed, "two", "that is the line of the other one");
+            work.end_edit(&other, &mut typed);
+            assert_eq!((typed.as_str(), work.drafts.len()), ("/repo", 0));
         }
 
         #[test]

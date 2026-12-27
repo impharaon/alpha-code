@@ -471,7 +471,9 @@ impl Ledger {
     /// - Cross-turn in-flight `Vision` readings share by `(account, Vision, body_digest)`.
     /// - Scoped operations (`scope = Some(s)`) match any run of `(account, tool, body_digest)` that
     ///   has `s` (including `Answered` awaiting hand-over, `Accepted`, or `is_unheard()`).
-    /// - `Dispatch` also matches any `is_unheard()` run of the same `(account, body_digest, session)`.
+    ///
+    /// A call without a scope is a wish of its own, however equal it is to another: only its request id finds its
+    /// operation again ([`CloudJobService::send_again`]).
     fn find_existing_operation(
         &self,
         account: &AccountId,
@@ -503,15 +505,6 @@ impl Ledger {
             })
         {
             return Some(idx);
-        }
-        if call.tool == FirstPartyCloudTool::Dispatch && scope.is_none() {
-            let session = |order: &Option<TaskOrder>| order.as_ref().and_then(|order| order.session.clone());
-            return self.document.runs.iter().position(|run| {
-                run.caller.is_none()
-                    && (run.tool, &run.account, run.body_digest) == (call.tool, account, body)
-                    && (run.state.is_unheard() || self.inflight.contains_key(&run.request_id))
-                    && session(&run.order) == session(&call.order)
-            });
         }
         None
     }
@@ -1214,8 +1207,9 @@ impl CloudJobService {
 
     /// Sends one tool call. Billable calls are ledgered first; if the ledger cannot be
     /// written the call is not sent. A video question that is on record already, on its way or
-    /// answered, is refused. A task that was asked for before, and nobody knows whether that arrived, is
-    /// asked for under the key it had. What is billable is not sent while nobody is signed in to pay.
+    /// answered, is refused. What the same tool call asked for before is found again, under the key it had; a task
+    /// of a form is asked for again only by its request id ([`Self::send_again`]). What is billable is not sent while
+    /// nobody is signed in to pay.
     pub fn dispatch(
         &self,
         call: &CloudToolCall,
@@ -1313,9 +1307,6 @@ impl CloudJobService {
                     return Ok((DispatchOutcome::Accepted { request_id, job }, None));
                 }
                 if let Some(flight) = ledger.inflight.get(&request_id).cloned() {
-                    if call.order.is_some() {
-                        ledger.document.runs[index].order.clone_from(&call.order);
-                    }
                     let newly_attached = scope.is_some_and(|s| ledger.document.runs[index].attach_caller(s));
                     let waiter = OperationWaiterGuard::enter(&flight);
                     drop(ledger);
@@ -1325,9 +1316,6 @@ impl CloudJobService {
                     return self
                         .wait_or_takeover_flight(flight, waiter, call, planner, await_handover, epoch, ctx)
                         .map(with_claim);
-                }
-                if call.order.is_some() {
-                    ledger.document.runs[index].order.clone_from(&call.order);
                 }
                 let state = ledger.document.runs[index].state.clone();
                 drop(ledger);
@@ -1700,9 +1688,9 @@ impl CloudJobService {
             if let Some(index) = ledger.position(request_id) {
                 ledger.document.runs[index].state = PendingState::PreCommitted;
                 ledger.document.runs[index].attempts = prior_attempts.saturating_add(1);
-                if call.order.is_some() {
-                    ledger.document.runs[index].order.clone_from(&call.order);
-                }
+                // Where its files go was decided as it was asked for first, unless nobody did.
+                let order = &mut ledger.document.runs[index].order;
+                *order = order.take().or_else(|| call.order.clone());
             }
         }
         if let Err(error) = self.persist(ctx.storage) {

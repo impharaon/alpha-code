@@ -114,9 +114,6 @@ impl CloudCallFailure {
                 status: None,
                 message: String::from(if looked_up {
                     "the cloud did not answer and may have run this call; it is looked up, so do not send it again"
-                } else if tool == FirstPartyCloudTool::Dispatch {
-                    "the cloud did not answer and may have started this task. Its outcome cannot be looked up; asking \
-                     for exactly the same task again returns the one that is there and never starts a second one"
                 } else {
                     "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up \
                      and it is not sent again; ask the user to check the account's usage before asking for it anew"

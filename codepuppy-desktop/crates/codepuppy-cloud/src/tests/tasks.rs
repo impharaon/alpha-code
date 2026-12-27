@@ -216,11 +216,41 @@ fn a_task_asked_again_keeps_its_identity_and_a_new_wish_is_a_task_of_its_own() {
     let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
     send(&h, &service, (again, "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_3") })).unwrap();
     assert_eq!((identity(4), entry().len()), (identity(3), 3));
+    let folder = service.run(&unheard.request_id).unwrap().order.unwrap().folder;
+    assert_eq!(folder.as_str(), "/work/out", "the chat had named none, so the one chosen now is its own");
 
     // It was composed for a sign-in that is gone: nothing leaves.
     h.account.switch_to(2);
     assert_eq!(send(&h, &service, (first, "/work/out"), lost()), Err(DomainError::StaleEpoch));
     assert_eq!(h.transport.send_count(), 5);
+}
+
+/// Two windows have the same form filled in alike and each a folder of its own. The first press gets no answer before
+/// the second one is sent: they stay two tasks, each with the folder it was pressed for.
+#[test]
+fn two_presses_are_two_tasks_whatever_became_of_the_first() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let (form, values) = (TaskForm::of(&described()).unwrap(), filled(&[("prompt", "summarize")]));
+    let pressed = || form.prepare_or_reask(&values, None, &h.account.current()).unwrap();
+    let lost = || Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout });
+    let (first, second) = (pressed(), pressed());
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    send(&h, &service, (first, "/work/a"), lost()).unwrap();
+    send(&h, &service, (second, "/work/b"), Ok(CloudAnswer::Accepted { job: job("job_2") })).unwrap();
+    let folders = || {
+        let runs = service.runs();
+        runs.iter().map(|run| run.order.as_ref().unwrap().folder.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(folders(), ["/work/a", "/work/b"]);
+    assert_ne!(h.transport.sent(0).idempotency_key(), h.transport.sent(1).idempotency_key());
+
+    // Asked again, the first one is the task it was, and its files go where they were to go.
+    let unheard = service.activity(&account(1)).into_iter().find(|run| run.phase == RunPhase::Unconfirmed).unwrap();
+    let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
+    send(&h, &service, (again, "/work/c"), Ok(CloudAnswer::Accepted { job: job("job_1") })).unwrap();
+    assert_eq!(h.transport.sent(2).idempotency_key(), h.transport.sent(0).idempotency_key());
+    assert_eq!(folders(), ["/work/a", "/work/b"]);
 }
 
 #[test]

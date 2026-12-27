@@ -3810,8 +3810,16 @@ mod tests {
                                     String::from("我的实验室二号"),
                                 );
                                 host.providers_action(p1.window, ProvidersAction::SetImages(true)).unwrap();
+                                // Hold the `WorkspaceScope::report_viewed_folders` (`LaneName::Engine`) answer back
+                                // until the Settings window `w3` was drawn, reproducing the `VIEW_RETRY_MS` frame-poll race.
+                                let held_viewed = matches!(order, AnswerOrder::Interleaved).then(|| {
+                                    let held = hold_quiet(&host, LaneName::Engine);
+                                    host.core.borrow().workspace.service().views_unknown();
+                                    held
+                                });
                                 rt3.invalidate();
                                 rt3.frame(0.0);
+                                drop(held_viewed);
 
                                 host.providers_action(w2, ProvidersAction::Edit(lab)).unwrap();
                                 host.core.borrow_mut().type_in_form(
@@ -3863,7 +3871,11 @@ mod tests {
                                 host.poll_background();
 
                                 assert!(host.is_stale(p1.window), "viewer p1 must redraw {order:?}");
-                                assert!(!host.is_stale(w3), "Settings window must not redraw {order:?}");
+                                assert!(
+                                    !host.is_stale(w3),
+                                    "Settings window must not redraw {order:?}: {}",
+                                    host.stale_facts(w3)
+                                );
                                 drop(hold_engine);
                                 settle_all(&host);
                                 assert_eq!(

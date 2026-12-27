@@ -165,6 +165,8 @@ impl DesktopHost {
         }
         let mut changed = core.absorb_settings();
         if LaneName::ALL.into_iter().fold(false, |d, l| {
+            #[cfg(test)]
+            kernel::redraw_trace::set_absorbing_lane(Some(l));
             let jobs = core.kernel.lane(l).drain();
             d | core.absorb_jobs(jobs)
         }) {

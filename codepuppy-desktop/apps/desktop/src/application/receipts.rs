@@ -257,6 +257,25 @@ pub(super) struct Ticket {
     draws_all: bool,
 }
 
+#[cfg(test)]
+impl Ticket {
+    pub(super) const fn draws_all(&self) -> bool {
+        self.draws_all
+    }
+
+    pub(super) const fn within(&self) -> &'static [Scope] {
+        self.origin.within
+    }
+
+    pub(super) fn fallback_use_case_name(&self) -> &'static str {
+        self.not_begun.as_ref().or(self.lost.as_ref()).map_or("none", HostReceipt::use_case_name)
+    }
+
+    pub(super) fn lost_use_case_name(&self) -> &'static str {
+        self.lost.as_ref().map_or("aborted", HostReceipt::use_case_name)
+    }
+}
+
 /// What a receipt has the host do after it, in order.
 pub(super) struct Effects {
     raised: Vec<Raised>,
@@ -408,6 +427,8 @@ impl HostCore {
         }
         let mut draws_all = false;
         for outcome in ended {
+            #[cfg(test)]
+            super::kernel::redraw_trace::note_outcome(&outcome);
             draws_all |= outcome.meta().draws_all;
             match outcome {
                 LaneOutcome::Completed { meta, result: Some(receipt) } => self.end(&meta.origin, Some(receipt), None),
@@ -424,6 +445,8 @@ impl HostCore {
         if draws_all {
             self.kernel.redraw();
         }
+        #[cfg(test)]
+        super::kernel::redraw_trace::end_absorb();
         self.begin_waiting_changes();
         self.begin_look_ups();
         true

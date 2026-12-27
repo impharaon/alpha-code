@@ -133,6 +133,9 @@ pub struct PendingCloudSchedule {
     pub schedule: Option<CloudScheduleId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<CloudJobId>,
+    /// True while an open `MoveToCloud` wish holds local execution of this plan so at most one executor runs a slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moving_to_cloud: bool,
 }
 
 /// Cloud wishes currently being executed directly on a user press and therefore excluded from concurrent background looks.
@@ -814,6 +817,11 @@ impl AutomationService {
             || self.in_the_cloud().any(|(_, place)| place.wish.is_some())
     }
 
+    /// Whether an open `MoveToCloud` wish currently holds local execution of `id` so at most one executor runs a slot.
+    pub fn is_moving_to_cloud(&self, id: &AutomationId) -> bool {
+        self.document.pending_cloud_schedules.iter().any(|item| item.moving_to_cloud && &item.automation == id)
+    }
+
     /// Records an open `Remove` wish on disk before telling the cloud (or deletes immediately when local/settled).
     pub fn begin_remove_task(
         &mut self,
@@ -987,7 +995,7 @@ impl AutomationService {
                 };
                 let owner = owner.ok_or(DomainError::InvalidState)?;
                 let (id, on) = (task.id.clone(), self.cloud_schedule_enabled(task.enabled));
-                self.note_pending_cloud_schedule(owner.account.clone(), id.clone(), ctx)?;
+                self.note_pending_cloud_schedule_for(owner.account.clone(), id.clone(), false, ctx)?;
                 let purpose = CreatedSchedulePurpose::Make { task, project, options };
                 Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
                     owner,
@@ -1002,7 +1010,7 @@ impl AutomationService {
                 };
                 let owner = owner.ok_or(DomainError::InvalidState)?;
                 let on = self.cloud_schedule_enabled(task_enabled);
-                self.note_pending_cloud_schedule(owner.account.clone(), id.clone(), ctx)?;
+                self.note_pending_cloud_schedule_for(owner.account.clone(), id.clone(), true, ctx)?;
                 Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
                     owner,
                     elsewhere: None,
@@ -1036,7 +1044,7 @@ impl AutomationService {
                         return Ok(BeginCloudWish::UnsupportedCloudInterval);
                     };
                     let owner = owner.ok_or(DomainError::InvalidState)?;
-                    self.note_pending_cloud_schedule(owner.account.clone(), id.clone(), ctx)?;
+                    self.note_pending_cloud_schedule_for(owner.account.clone(), id.clone(), false, ctx)?;
                     return Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
                         owner,
                         elsewhere: None,
@@ -1212,21 +1220,33 @@ impl AutomationService {
         automation: AutomationId,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        if self
+        self.note_pending_cloud_schedule_for(account, automation, false, ctx)
+    }
+
+    fn note_pending_cloud_schedule_for(
+        &mut self,
+        account: AccountId,
+        automation: AutomationId,
+        moving_to_cloud: bool,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let before = self.document.pending_cloud_schedules.clone();
+        match self
             .document
             .pending_cloud_schedules
-            .iter()
-            .any(|item| item.account == account && item.automation == automation)
+            .iter_mut()
+            .find(|item| item.account == account && item.automation == automation)
         {
-            return Ok(());
+            Some(existing) if existing.moving_to_cloud || !moving_to_cloud => return Ok(()),
+            Some(existing) => existing.moving_to_cloud = true,
+            None => self.document.pending_cloud_schedules.push(PendingCloudSchedule {
+                account,
+                automation,
+                schedule: None,
+                jobs: Vec::new(),
+                moving_to_cloud,
+            }),
         }
-        let before = self.document.pending_cloud_schedules.clone();
-        self.document.pending_cloud_schedules.push(PendingCloudSchedule {
-            account,
-            automation,
-            schedule: None,
-            jobs: Vec::new(),
-        });
         let written = self.persist(ctx);
         if written.is_err() {
             self.document.pending_cloud_schedules = before;
@@ -1261,6 +1281,7 @@ impl AutomationService {
                 automation: automation.clone(),
                 schedule,
                 jobs,
+                moving_to_cloud: false,
             }),
         }
         if self.document.pending_cloud_schedules == before {

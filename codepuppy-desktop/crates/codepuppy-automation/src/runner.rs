@@ -903,7 +903,7 @@ impl AutomationService {
         let Some(entry) = self.entry(automation) else {
             return StartVerdict::Refused;
         };
-        if entry.asks_for_no_sandbox() {
+        if entry.asks_for_no_sandbox() || self.is_moving_to_cloud(automation) {
             return StartVerdict::Refused;
         }
         if claimant.is_some() && self.has_pause_wish() {
@@ -1044,6 +1044,7 @@ impl AutomationService {
         }
         self.document.runs.iter().find(|run| {
             run.phase.is_waiting()
+                && !self.is_moving_to_cloud(&run.automation)
                 && run.is_of_account(account)
                 && (run.by_hand
                     || (!self.is_effectively_paused() && self.task(&run.automation).is_some_and(|task| task.enabled)))
@@ -1062,7 +1063,12 @@ impl AutomationService {
         if self.is_effectively_paused() {
             return None;
         }
-        let mut due: Vec<_> = self.document.tasks.iter().filter(|entry| entry.task.next_due.is_some()).collect();
+        let mut due: Vec<_> = self
+            .document
+            .tasks
+            .iter()
+            .filter(|entry| entry.task.next_due.is_some() && !self.is_moving_to_cloud(&entry.task.id))
+            .collect();
         due.sort_by_key(|entry| entry.task.next_due);
         for entry in due {
             let task = &entry.task;
@@ -1200,7 +1206,12 @@ impl AutomationService {
         if self.is_effectively_paused() {
             return due;
         }
-        for entry in self.document.tasks.iter().filter(|entry| entry.task.next_due.is_some()) {
+        for entry in self
+            .document
+            .tasks
+            .iter()
+            .filter(|entry| entry.task.next_due.is_some() && !self.is_moving_to_cloud(&entry.task.id))
+        {
             let task = &entry.task;
             let decision = evaluate(&task.schedule_state(), now, zone);
             match decision.action {
@@ -1517,7 +1528,12 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let mut unstarted = Vec::new();
-        for entry in self.document.tasks.iter().filter(|entry| !entry.asks_for_no_sandbox()) {
+        for entry in self
+            .document
+            .tasks
+            .iter()
+            .filter(|entry| !entry.asks_for_no_sandbox() && !self.is_moving_to_cloud(&entry.task.id))
+        {
             let task = &entry.task;
             let has_one = self.document.runs.iter().any(|run| run.automation == task.id && !run.phase.is_terminal());
             let DueAction::Fire(DueSlot { slot, catch_up, .. }) = evaluate(&task.schedule_state(), at, ctx.zone).action
@@ -2085,7 +2101,7 @@ impl AutomationService {
         report: &mut TickReport,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        if self.is_effectively_paused() {
+        if self.is_effectively_paused() || self.is_moving_to_cloud(id) {
             return Ok(());
         }
         let Some(task) = self.task(id) else { return Ok(()) };

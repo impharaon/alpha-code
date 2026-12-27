@@ -354,3 +354,97 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     let ended = run("job_done", START, CloudJobState::Completed);
     assert_eq!(ended.with_queried_state(Ok(CloudJobState::Running)).state, CloudJobState::Completed);
 }
+
+#[test]
+fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_missed_policy_on_refusal() {
+    use crate::runner::{CloudCreateReply, CloudWish, CloudWishAnswer, CreatedSchedulePurpose};
+
+    // 2026-12-28 08:59:55 UTC+8 -> due at 09:00:00 UTC+8 (+5_000 ms).
+    const T_0859_55: i64 = 1_798_419_595_000;
+    let harness = Harness::at(T_0859_55);
+    let acct = account("acct_a");
+    harness.engine.set_account(Some(acct.clone()));
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let moved_id = automation("auto_moved");
+    let skip_refused_id = automation("auto_skip_refused");
+    let catch_refused_id = automation("auto_catch_refused");
+    for (id, policy) in [
+        (&moved_id, CatchUpPolicy::RunOnceOnWake),
+        (&skip_refused_id, CatchUpPolicy::SkipMissed),
+        (&catch_refused_id, CatchUpPolicy::RunOnceOnWake),
+    ] {
+        service
+            .upsert_task(
+                AutomationTask {
+                    id: id.clone(),
+                    name: id.as_str().to_owned(),
+                    prompt: String::from("daily"),
+                    enabled: true,
+                    schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                    catch_up: policy,
+                    anchor: at(T_0859_55),
+                    next_due: None,
+                },
+                &harness.ctx(),
+            )
+            .unwrap();
+    }
+
+    // Begin moving all three to the cloud at 08:59:55 (before 09:00:00).
+    for id in [&moved_id, &skip_refused_id, &catch_refused_id] {
+        service
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .unwrap();
+    }
+
+    // Reload from disk (proving restart persistence) and advance to 09:03:00 (past 09:00 + 2-min grace)
+    // while all three move wishes are still open/unknown: this machine must start NOTHING!
+    let mut reloaded = AutomationService::load(&harness.storage).unwrap();
+    harness.clock.advance_millis(185_000);
+    let due_while_moving = reloaded.due_at_for(&harness.clock, &harness.zone, Some(&acct));
+    let tick_while_moving = reloaded.tick(&harness.ctx()).unwrap();
+    assert_eq!(
+        (due_while_moving, tick_while_moving.started.len(), harness.engine.execution_count()),
+        (DueWork::Nothing, 0, 0)
+    );
+
+    // `moved_id` succeeds in cloud -> attached in cloud, 0 local runs.
+    let (res, _) = reloaded.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: acct.clone(),
+            id: moved_id.clone(),
+            purpose: CreatedSchedulePurpose::MoveToCloud,
+            reply: CloudCreateReply::Made(Box::new(place("sch_moved"))),
+        },
+        true,
+        &harness.ctx(),
+    );
+    res.unwrap();
+
+    // `skip_refused_id` and `catch_refused_id` are definitely refused -> local execution resumes and
+    // applies each plan's missed-time CatchUpPolicy (`SkipMissed` skips 09:00; `RunOnceOnWake` catches up once).
+    for id in [&skip_refused_id, &catch_refused_id] {
+        let (res, _) = reloaded.settle_cloud_wish(
+            CloudWishAnswer::Created {
+                account: acct.clone(),
+                id: id.clone(),
+                purpose: CreatedSchedulePurpose::MoveToCloud,
+                reply: CloudCreateReply::CertainlyNotMade,
+            },
+            true,
+            &harness.ctx(),
+        );
+        res.unwrap();
+    }
+    let after_refusal = reloaded.tick(&harness.ctx()).unwrap();
+    assert_eq!(
+        (
+            after_refusal.skipped_missed,
+            reloaded.history(&moved_id).len(),
+            reloaded.history(&skip_refused_id).len(),
+            reloaded.history(&catch_refused_id).len(),
+            reloaded.history(&catch_refused_id).first().map(|r| r.catch_up),
+        ),
+        (1, 0, 0, 1, Some(true))
+    );
+}

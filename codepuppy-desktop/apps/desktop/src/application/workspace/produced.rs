@@ -52,11 +52,7 @@ impl HostCore {
         let sessions: BTreeSet<SessionId> =
             shares.filter(|chat| chat.workspace == *workspace).filter_map(|chat| chat.session.clone()).collect();
         for session in sessions {
-            if let Some(ChatFound::Is(files)) = self.workspace.produced.of(&session)
-                && files.iter().any(|file| changed(&file.path))
-            {
-                self.workspace.produced.look_again(&session);
-            }
+            self.workspace.produced.look_again(&session, |files| files.iter().any(|file| changed(&file.path)));
         }
     }
 

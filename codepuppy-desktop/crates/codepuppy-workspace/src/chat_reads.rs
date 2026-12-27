@@ -85,9 +85,12 @@ impl<T: PartialEq> ChatReads<T> {
         self.0.remove(session);
     }
 
-    /// Reads `session` once more. What is known of it holds until then.
-    pub fn look_again(&mut self, session: &SessionId) {
-        if let Some(read) = self.0.get_mut(session) {
+    /// Something changed. `session` is read once more when what is known of it `concerns` that, and always after a read
+    /// that is on its way, which may have come too early. What is known holds until then.
+    pub fn look_again(&mut self, session: &SessionId, concerns: impl FnOnce(&T) -> bool) {
+        if let Some(read) = self.0.get_mut(session)
+            && (read.is_on_its_way || matches!(&read.found, ChatFound::Is(known) if concerns(known)))
+        {
             read.asked = None;
         }
     }
@@ -179,12 +182,29 @@ mod tests {
         assert!(reads.ended(&chat, Some(ChatFound::Is(1))));
         assert_eq!(ask(&mut reads, after(1)), ReadStep::Nothing);
         assert!(!read(&mut reads, &chat, after(2), Some(ChatFound::Is(1))), "it is what it was");
-        reads.look_again(&chat);
+        reads.look_again(&chat, |known| *known != 1);
+        assert_eq!(ask(&mut reads, after(2)), ReadStep::Nothing, "it is nothing of this chat");
+        reads.look_again(&chat, |known| *known == 1);
         assert_eq!(reads.of(&chat), Some(&ChatFound::Is(1)), "what is known holds until then");
         assert!(read(&mut reads, &chat, after(2), Some(ChatFound::Is(2))));
         reads.start_over(&chat);
         assert_eq!(reads.of(&chat), None);
         assert_eq!(ask(&mut reads, after(2)), ReadStep::Ask);
+    }
+
+    #[test]
+    fn what_changes_while_a_chat_is_read_has_it_read_once_more() {
+        let (mut reads, chat) = (ChatReads::default(), session("ses_1"));
+        let ask = |reads: &mut ChatReads<u8>| reads.next(&chat, &after(1), ChatEngine::Runs, true);
+        assert_eq!(ask(&mut reads), ReadStep::Ask);
+        reads.begun(&chat, ReadStep::Ask, after(1));
+        reads.look_again(&chat, |_| false);
+        assert_eq!(ask(&mut reads), ReadStep::Nothing, "it is on its way");
+        reads.ended(&chat, Some(ChatFound::Is(1)));
+        assert_eq!(ask(&mut reads), ReadStep::Ask, "what it says may be older than the change");
+        reads.begun(&chat, ReadStep::Ask, after(1));
+        reads.ended(&chat, Some(ChatFound::Is(2)));
+        assert_eq!(ask(&mut reads), ReadStep::Nothing);
     }
 
     #[test]

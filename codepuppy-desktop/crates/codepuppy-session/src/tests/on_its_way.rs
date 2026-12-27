@@ -560,6 +560,33 @@ fn a_late_answer_takes_only_what_came_back() {
     assert_eq!((shown(&sessions, &chat).as_str(), files(&sessions, &chat)), ("two", vec!["file:///b".into()]));
 }
 
+/// A message is not its words. The same ones sent while it waits beside the composer are another one: with its id they
+/// would be gone with the first of the two that arrives.
+#[test]
+fn the_words_of_a_message_that_waits_are_another_message_when_they_are_sent_again() {
+    let nobody_knows = PromptReceipt::from(ambiguous(AmbiguousCause::Transport));
+    let nobody_knows = PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..nobody_knows };
+    for (chat, receipt) in [
+        (Some("ses_1"), definite(DefiniteSendError::Conflict).into()),
+        (Some("ses_1"), nobody_knows.clone()),
+        (None, nobody_knows),
+    ] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, chat), SequentialIdMint::default());
+        types(&mut sessions, &chat, "go on");
+        let first = press(&mut sessions, &chat, &ids);
+        let id = first.submission().message_id.clone();
+        sessions.begin_prompt_submission(first);
+        types(&mut sessions, &chat, "go on");
+        sessions.settle_prompt_submission(&id, receipt).unwrap();
+        assert!(sessions.snapshot().is_aside(&id));
+        let is_new = sessions.snapshot().composed_submission(&chat).is_none();
+        let second = press(&mut sessions, &chat, &ids);
+        assert_ne!(second.submission().message_id, id);
+        assert!(is_new, "what is in the composer was not sent");
+        assert!(sessions.snapshot().is_aside(&id), "it waits on");
+    }
+}
+
 /// Two windows have the same chat. What is written in the one is not in the way of what the other sent, and once that
 /// one is closed, what did not arrive is where the chat still is open.
 #[test]

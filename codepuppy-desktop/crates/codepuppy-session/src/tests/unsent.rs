@@ -824,15 +824,7 @@ impl Desk {
             }
             Act::WorkAs(_) if now.agent.is_none() => Command::SetDraftAgent { key, agent: Some("reviewer".into()) },
             Act::Send(_) if now.has_content() && self.presses < 2 => {
-                // The same words as those of a message that waits beside them are only told from it once
-                // `Snapshot::came_back` asks `Snapshot::is_aside`.
-                let snapshot = sessions.snapshot();
-                let is_aside = |id: &&MessageId| snapshot.is_aside(id);
-                let same = snapshot.submissions.iter().filter(|(id, _)| is_aside(id));
-                if same.into_iter().any(|(_, sent)| sent.confirmed.text == now.text) {
-                    return false;
-                }
-                let pick = snapshot.picked_models.get(&key).cloned();
+                let pick = sessions.snapshot().picked_models.get(&key).cloned();
                 let (model, variant) =
                     (pick.as_ref().map(|pick| pick.model.engine_ref()), pick.and_then(|pick| pick.variant));
                 sessions.apply(Command::SetDraftModel { key: key.clone(), model, variant }).unwrap();

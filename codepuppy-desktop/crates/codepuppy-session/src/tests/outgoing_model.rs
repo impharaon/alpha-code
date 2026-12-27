@@ -421,15 +421,14 @@ impl World {
             self.drafts = DraftFlags { open_intact, open_any, ..DraftFlags::default() };
             return;
         }
-        let is_parked = snapshot.closed_chat_drafts.contains_key(&fx.some_session);
         self.drafts = DraftFlags::default();
-        if is_parked || snapshot.unsent.of(Some(&fx.session_id)).is_some() {
+        if snapshot.unsent.of(Some(&fx.session_id)).is_some() {
             let mut opened = self.sessions.clone();
             opened.apply(Command::ChatShown { key: fx.probe_key_98.clone() }).unwrap();
             self.drafts.parked_intact = fx.draft_matches_intact(&opened, &fx.probe_key_98);
-            self.drafts.parked_any = is_parked
-                || opened.snapshot().drafts.get(&fx.probe_key_98).is_some_and(|draft| !draft.is_blank())
-                || !opened.snapshot().comments_of(&fx.probe_key_98).is_empty();
+            self.drafts.parked_any =
+                opened.snapshot().drafts.get(&fx.probe_key_98).is_some_and(|draft| !draft.is_blank())
+                    || !opened.snapshot().comments_of(&fx.probe_key_98).is_empty();
         }
     }
 

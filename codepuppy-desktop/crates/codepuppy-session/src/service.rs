@@ -529,7 +529,6 @@ impl SessionService {
                 });
                 self.snapshot.chat_gone(&session);
                 if is_deleted {
-                    self.snapshot.closed_chat_drafts.remove(&Some(session.clone()));
                     self.snapshot.unsent.forget(session);
                 }
                 self.snapshot.sync_outgoing_to_unsent();
@@ -876,17 +875,6 @@ impl SessionService {
             rec.clear_backoff();
             self.snapshot.outgoing.insert(message_id.clone(), rec);
         }
-        if self.typed.of(&key).is_some() {
-            if self.typed.is_current(&key) {
-                self.snapshot.keep_unsent(&key, &mut self.typed);
-            } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
-                self.snapshot.keep_unsent(&owner, &mut self.typed);
-            }
-        } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
-            self.snapshot.keep_unsent(&owner, &mut self.typed);
-        } else if let Some(rec_copy) = self.snapshot.outgoing.get(&message_id).cloned() {
-            self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == &message_id);
-        }
         self.snapshot.sync_outgoing_to_unsent();
         if self.snapshot.is_admitted(&message_id) {
             // It was sent before and the engine has said meanwhile that it has it.
@@ -1104,6 +1092,7 @@ impl SessionService {
         let pressed = self.snapshot.press_of(&message_id);
         let mut later = self.snapshot.outgoing.values().filter(|rec| rec.pressed > pressed);
         let is_last = self.snapshot.latest.get(&landed_key) == Some(&message_id)
+            && !self.snapshot.is_aside(&message_id)
             && !later.any(|rec| rec.key == landed_key && !rec.is_in_draft());
         if self.closed.contains(&landed_key.window) {
             if self.snapshot.latest.get(&landed_key) == Some(&message_id) {
@@ -1928,17 +1917,17 @@ impl SessionService {
             let last = LastAgent { message_id, agent: submission.agent.clone() };
             self.snapshot.last_agents.insert(session.clone(), last);
             self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
-            if let Some(tier) = tier_of_submission(submission) {
-                self.is_pressed_last(session, LastPress { pressed, tier });
-            }
         }
+        let tier = tier_of_submission(submission).filter(|_| is_newer);
+        self.is_pressed_last(session, LastPress { pressed, tier });
     }
 
     /// The chat `session` got the tier of `press`, which is the last one unless one after it is known.
-    pub(crate) fn is_pressed_last(&mut self, session: &SessionId, press: LastPress) {
+    pub(crate) fn is_pressed_last(&mut self, session: &SessionId, LastPress { pressed, tier }: LastPress) {
         let last = self.snapshot.last_press.get(session);
-        if last.is_none_or(|last| last.pressed <= press.pressed) {
-            self.snapshot.last_press.insert(session.clone(), press);
+        if last.is_none_or(|last| last.pressed <= pressed) {
+            let tier = tier.or_else(|| last?.tier);
+            self.snapshot.last_press.insert(session.clone(), LastPress { pressed, tier });
         }
     }
 
@@ -1993,7 +1982,7 @@ impl SessionService {
         let sent = sent.filter(|sent| sent.seq <= seq).map(|sent| sent.pressed.clone());
         let last = self.snapshot.last_press.get(session).map(|last| last.pressed.clone());
         let pressed = sent.chain(last).max().unwrap_or_else(|| self.snapshot.press_of(&message_id));
-        self.snapshot.last_press.insert(session.clone(), LastPress { pressed, tier });
+        self.snapshot.last_press.insert(session.clone(), LastPress { pressed, tier: Some(tier) });
         let keep_picked_agent = (!needed_switch)
             .then(|| {
                 self.snapshot
@@ -2028,7 +2017,7 @@ impl SessionService {
             let before = self.snapshot.last_press.get(session).map(|before| before.pressed.clone());
             pressed = before.map_or(pressed.clone(), |before| before.max(pressed));
         }
-        let tier = PermissionTier::from_agent_name(last.agent.as_deref());
+        let tier = Some(PermissionTier::from_agent_name(last.agent.as_deref()));
         self.is_pressed_last(session, LastPress { pressed, tier });
         self.snapshot.last_agents.insert(session.clone(), last);
     }

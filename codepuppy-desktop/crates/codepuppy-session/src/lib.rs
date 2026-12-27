@@ -320,11 +320,12 @@ impl HandOver {
     }
 }
 
-/// The last message of a chat whose tier the engine got, and the tier the user sent it in.
+/// The last message of a chat the engine got, and the tier the user sent it in, or one before it that said so.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LastPress {
     pub(crate) pressed: Press,
-    pub(crate) tier: PermissionTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tier: Option<PermissionTier>,
 }
 
 /// The agent a session works with since one of its user messages.
@@ -405,8 +406,6 @@ pub struct Snapshot {
     pub outgoing: BTreeMap<MessageId, OutgoingRecord>,
     /// Engine generations whose directory fence had a folder taken back.
     pub(crate) retiring_fences: BTreeSet<EngineGeneration>,
-    /// Returned messages of chats (`None` = new chat) that had no open window when they came back.
-    pub(crate) closed_chat_drafts: BTreeMap<Option<SessionId>, on_its_way::ClosedChatDraft>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
@@ -558,7 +557,7 @@ impl Snapshot {
         let on_its_way = self.outgoing.values().filter(goes_out).filter(|rec| rec.belongs_to_chat(key));
         let on_its_way = on_its_way.map(|rec| (&rec.pressed, tier_of_submission(&rec.submission)));
         let last = key.session.as_ref().and_then(|session| self.last_press.get(session));
-        let last = last.map(|last| (&last.pressed, Some(last.tier)));
+        let last = last.map(|last| (&last.pressed, last.tier));
         let presses = unanswered.chain(on_its_way).chain(last).filter(|(_, tier)| tier.is_some());
         presses.max_by_key(|(pressed, _)| *pressed)?.1
     }

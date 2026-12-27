@@ -14,7 +14,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
-use crate::comments::{Claim, ReviewComment, is_comments};
+use crate::comments::{Claim, is_comments};
 use crate::composer::{Looked, SentCommand, mention_parts};
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
@@ -26,17 +26,6 @@ use crate::{
 
 /// What stands between a text that comes back and what was written since.
 const BETWEEN: &str = "\n\n";
-
-/// A returned draft parked for a chat (`None` = new chat) that had no open window when its send did not go
-/// out; restored with everything it was sent with when any window opens that chat again.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ClosedChatDraft {
-    pub(crate) draft: Draft,
-    pub(crate) comments: Vec<ReviewComment>,
-    pub(crate) back: Vec<Repeated>,
-    pub(crate) tier: Option<PermissionTier>,
-    pub(crate) returned_submission: Option<PromptSubmissionSnapshot>,
-}
 
 /// A message that came back, with its words as they are at the beginning of a text, behind those of the one before.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,7 +284,9 @@ impl Snapshot {
     pub fn composed_submission(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
         let is_next = |draft: &Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
         let is_begun = self.drafts.get(key).is_some_and(is_next);
-        self.latest_submission(key).filter(|sent| !(sent.is_on_its_way() && is_begun))
+        let is_another =
+            |sent: &SubmissionRecord| sent.is_on_its_way() && is_begun || self.is_aside(&sent.submission.message_id);
+        self.latest_submission(key).filter(|sent| !is_another(sent))
     }
 
     /// The drafts sent from that of `key` that did not arrive yet.
@@ -308,9 +299,11 @@ impl Snapshot {
             .map(|rec| &rec.confirmed)
     }
 
-    /// Whether what `sent` said is in its draft again, and was not sent once more since.
+    /// Whether what `sent` said is in the composer again, and was not sent once more since. One that waits beside it is
+    /// another message than the same words there.
     pub(crate) fn came_back(&self, sent: &SubmissionRecord) -> bool {
-        !sent.is_on_its_way() && self.outgoing.get(&sent.submission.message_id).is_none_or(OutgoingRecord::is_in_draft)
+        let id = &sent.submission.message_id;
+        !sent.is_on_its_way() && !self.is_aside(id) && self.outgoing.get(id).is_none_or(OutgoingRecord::is_in_draft)
     }
 
     /// The session the new chat `key` in `directory` becomes with what was sent from it and did not arrive yet.
@@ -494,8 +487,7 @@ impl SessionService {
         });
     }
 
-    /// The engine has `sent`: purges any open draft, parked `closed_chat_drafts`, and kept `unsent` copies
-    /// via the single unified function [`Self::purge_draft_copies_of`].
+    /// The engine has `sent`: no draft says it any more ([`Self::purge_draft_copies_of`]).
     pub(crate) fn has_arrived(&mut self, sent: &SubmissionRecord) {
         let temp_rec = OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
         self.purge_draft_copies_of(&sent.submission.message_id, &temp_rec);

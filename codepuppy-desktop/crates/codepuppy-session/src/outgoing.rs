@@ -921,21 +921,11 @@ impl SessionService {
                     };
                     record.place = OutgoingPlace::Leaving { engine, step };
                 }
-                purge_copy = Some((was_in_draft, copy));
+                purge_copy = was_in_draft.then_some(copy);
             }
         }
-        if let Some((was_in_draft, rec_copy)) = purge_copy {
-            if was_in_draft {
-                self.purge_draft_copies_of(id, &rec_copy);
-            } else {
-                let key = &rec_copy.key;
-                if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
-                    let back = self.back.get(&owner).map(Vec::as_slice).unwrap_or_default();
-                    self.snapshot.keep_unsent_with_back(&owner, back, &mut self.typed);
-                } else {
-                    self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == id);
-                }
-            }
+        if let Some(rec_copy) = purge_copy {
+            self.purge_draft_copies_of(id, &rec_copy);
         }
         self.snapshot.sync_outgoing_to_unsent();
         true
@@ -955,27 +945,12 @@ impl SessionService {
     pub fn begin_outgoing_step(&mut self, step: &OutgoingStep) {
         match step {
             OutgoingStep::Save { id, for_engine } => {
-                let mut strip_rec = None;
                 if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
-                    let was_here = rec.persisted_place().is_here();
                     rec.active_step = Some(ActiveStep::Save { for_engine: *for_engine });
                     // Written is the record as it is now. What changes from here on is not.
                     rec.disk_dirty = false;
-                    if was_here && !rec.persisted_place().is_here() && !rec.is_in_draft() {
-                        strip_rec = Some(rec.clone());
-                    }
                 }
                 self.another_command_goes(id);
-                if let Some(rec_copy) = strip_rec {
-                    let key = &rec_copy.key;
-                    if self.typed.of(key).is_some() && self.typed.is_current(key) {
-                        self.snapshot.keep_unsent(key, &mut self.typed);
-                    } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
-                        self.snapshot.keep_unsent(&owner, &mut self.typed);
-                    } else {
-                        self.snapshot.unsent.strip_record(key.session.as_ref(), &rec_copy, |m| m == id);
-                    }
-                }
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::Send { id, engine } => {
@@ -1277,7 +1252,7 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// Completes returning `id` to its draft (open window or `closed_chat_drafts`, plus `unsent` on disk)
+    /// Completes returning `id` to its draft (in the composer, or beside it while something newer is written)
     /// and removes `id` from `outgoing`. If `id` had already been sent toward an engine (e.g. restored after
     /// restart when `Ask` answered `Absent`), keeps an unconfirmed `SubmissionRecord` so resending reuses `id`.
     pub fn finish_outgoing_return_to_draft(&mut self, id: &MessageId) {
@@ -1349,7 +1324,7 @@ impl SessionService {
     }
 
     /// Settles `id` as delivered (seen as a user message of the chat): updates admission projection,
-    /// purges any open draft, parked `closed_chat_drafts`, and `unsent` copies by id, and ends `outgoing`.
+    /// purges the drafts by id, and ends `outgoing`.
     pub(crate) fn settle_outgoing_delivered(&mut self, id: &MessageId) {
         if let Some(mut sub) = self.snapshot.submissions.remove(id) {
             sub.forget_last_attempt();
@@ -1365,10 +1340,8 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// ONE function that removes an arrived message (and any earlier messages it repeated) by id from:
-    /// 1. Every open window draft (`drafts`, `back`, `comments`),
-    /// 2. Any parked windowless draft (`closed_chat_drafts`), and
-    /// 3. The persisted unsent texts (`unsent`).
+    /// Takes an arrived message (and any earlier messages it repeated) by id out of every composer (`drafts`, `back`,
+    /// `comments`). The drafts no composer has lose it in [`crate::Snapshot::sync_outgoing_to_unsent`].
     pub(crate) fn purge_draft_copies_of(&mut self, message: &MessageId, rec: &OutgoingRecord) {
         self.purge_draft_copies_by_id(message, Some(rec));
     }
@@ -1377,7 +1350,6 @@ impl SessionService {
         let is_gone =
             |id: &MessageId| id == message || rec.is_some_and(|r| r.repeats.iter().any(|rep| &rep.message == id));
 
-        // 1. Open window drafts (`drafts`, `back`, `comments`).
         let mut keys_to_clean: BTreeSet<DraftKey> = self
             .back
             .iter()
@@ -1432,80 +1404,6 @@ impl SessionService {
                 self.snapshot.keep_unsent_with_back(&key, &remaining, &mut self.typed);
             }
             self.release_attachments(&key);
-        }
-
-        // 2. Parked windowless draft (`closed_chat_drafts`).
-        let slots: Vec<Option<SessionId>> = self
-            .snapshot
-            .closed_chat_drafts
-            .iter()
-            .filter(|(_, parked)| {
-                parked.back.iter().any(|r| is_gone(&r.message))
-                    || parked.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id))
-            })
-            .map(|(slot, _)| slot.clone())
-            .collect();
-        for slot in slots {
-            let mut remove_slot = false;
-            if let Some(parked) = self.snapshot.closed_chat_drafts.get_mut(&slot) {
-                parked.draft.text = without(&parked.draft.text, &parked.back, is_gone);
-                parked.back.retain(|repeated| !is_gone(&repeated.message));
-                if parked.returned_submission.as_ref().is_some_and(|s| is_gone(&s.message_id)) {
-                    parked.returned_submission = None;
-                }
-                if let Some(rec) = rec {
-                    parked.draft.attachments.retain(|file| {
-                        !rec.confirmed.attachments.contains(file)
-                            || !crate::prompt::same_revision(
-                                rec.confirmed.revisions.get(&file.url),
-                                parked.draft.revisions.get(&file.url),
-                            )
-                    });
-                    parked.draft.prune_revisions();
-                    if (&parked.draft.model, &parked.draft.variant) == (&rec.confirmed.model, &rec.confirmed.variant) {
-                        (parked.draft.model, parked.draft.variant) = (None, None);
-                    }
-                    if parked.draft.agent == rec.confirmed.agent {
-                        parked.draft.agent = None;
-                    }
-                    if rec.comments.is_sure {
-                        parked.comments.retain(|c| !rec.comments.taken().iter().any(|taken| taken.is_same_revision(c)));
-                    }
-                    if parked.back.is_empty() && parked.tier == rec.submission.tier {
-                        parked.tier = None;
-                    }
-                } else if parked.draft.text.is_empty() && parked.back.is_empty() {
-                    parked.draft = Draft::default();
-                    parked.comments.clear();
-                    parked.tier = None;
-                }
-                remove_slot = parked.draft.is_blank() && parked.comments.is_empty() && parked.back.is_empty();
-            }
-            if remove_slot {
-                self.snapshot.closed_chat_drafts.remove(&slot);
-            }
-            let has_open_typed = self.typed.last_typed(|k| k.session == slot).is_some();
-            if has_open_typed {
-                // Open window already synced `unsent`.
-            } else if let Some(parked) = self.snapshot.closed_chat_drafts.get(&slot) {
-                self.snapshot.unsent.keep_parked(slot, parked);
-            } else {
-                self.snapshot.unsent.remove_chat(&slot);
-            }
-        }
-
-        // 3. Synchronize or purge `unsent.chats` entries.
-        if let Some(rec) = rec {
-            for slot in [rec.key.session.clone(), rec.submission.session_id.clone()] {
-                if let Some(open_key) = self.typed.last_typed(|k| k.session == slot).cloned() {
-                    let back = self.back.get(&open_key).map(Vec::as_slice).unwrap_or_default();
-                    self.snapshot.keep_unsent_with_back(&open_key, back, &mut self.typed);
-                } else if !self.snapshot.closed_chat_drafts.contains_key(&slot) {
-                    self.snapshot.unsent.strip_record(slot.as_ref(), rec, is_gone);
-                }
-            }
-        } else {
-            self.snapshot.unsent.strip_by_id(is_gone);
         }
     }
 

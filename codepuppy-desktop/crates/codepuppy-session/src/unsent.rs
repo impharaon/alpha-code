@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, ReviewComment};
 use crate::composer::{SentCommand, mentioned_in};
-use crate::on_its_way::{ClosedChatDraft, Repeated, Unclear, since, without};
+use crate::on_its_way::{Repeated, Unclear, since, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::{
     Draft, DraftKey, LastPress, ModelPick, Press, SessionService, Snapshot, SubmissionRecord, SubmissionState,
@@ -503,18 +503,6 @@ impl UnsentTexts {
     }
 }
 
-/// [`crate::outgoing`] calls these until its part is joined with this one. No draft has the words of a message on its
-/// way any more, so there is nothing for them to do.
-impl UnsentTexts {
-    pub(crate) fn strip_record(&mut self, _: Option<&SessionId>, _: &OutgoingRecord, _: impl Fn(&MessageId) -> bool) {}
-
-    pub(crate) fn strip_by_id(&mut self, _: impl Fn(&MessageId) -> bool) {}
-
-    pub(crate) fn remove_chat(&mut self, _: &Option<SessionId>) {}
-
-    pub(crate) fn keep_parked(&mut self, _: Option<SessionId>, _: &ClosedChatDraft) {}
-}
-
 /// Which chats a window showed since the kept texts are known.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ShownChats {
@@ -593,11 +581,6 @@ impl TypedTexts {
     /// The number of the text in the draft of `key`, if there is one.
     pub(crate) fn of(&self, key: &DraftKey) -> Option<u64> {
         self.composers.get(key).map(|composer| composer.typed)
-    }
-
-    /// Whether there is a composer `key`: each has a draft of its own.
-    pub(crate) fn is_current(&self, key: &DraftKey) -> bool {
-        self.composers.contains_key(key)
     }
 
     /// The numbers of this run are higher than `last`, the last one of the run before.
@@ -842,12 +825,11 @@ impl Snapshot {
         sent.chain(admitted.chain(known).map(|sent| self.press_of(sent))).chain(last).max()
     }
 
-    /// Whether the message `message` came back while something newer was written. It is a draft of its own then and in
-    /// no composer.
-    #[cfg_attr(not(test), expect(dead_code, reason = "`Snapshot::came_back` asks once both parts are joined"))]
+    /// Whether the message `message` came back while something newer was written, or one that repeats it did. It is a
+    /// draft of its own then and in no composer.
     pub(crate) fn is_aside(&self, message: &MessageId) -> bool {
         let mut asides = self.unsent.drafts.values().filter(|kept| kept.waits);
-        asides.any(|kept| kept.written.back.last().is_some_and(|own| &own.message == message))
+        asides.any(|kept| kept.written.back.iter().any(|repeated| &repeated.message == message))
     }
 }
 

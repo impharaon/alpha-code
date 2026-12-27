@@ -44,8 +44,7 @@ use codepuppy_desktop::application::approval_desk::{ApprovalAsker, PendingApprov
 use codepuppy_engine::ConnectorState;
 use codepuppy_permissions::egress_documents::{EgressPassRecord, EgressSitesDocument, read_passes};
 use codepuppy_platform::proxy::{
-    DialFailure, DialScope, DirectDialer, EgressDialer, EgressTarget, FarEnd, Names, UserProxyDialer,
-    Way as NetworkWay,
+    DialFailure, DialScope, DirectDialer, EgressDialer, EgressTarget, FarEnd, Names, UserProxyDialer, Way as NetworkWay,
 };
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::components::ApprovalTarget;
@@ -530,7 +529,8 @@ fn an_automatic_chat_reaches_a_public_site_once_without_remembering_it() {
         "records": pass_records(&bench).len(),
         "sitesRemembered": remembered_sites(&bench).len(),
     });
-    let seen = "只有自动档对话在运行时，curl 请求替身域名解析到的公网地址，由本地接收端计数并核对放行日志与记住站点文件。";
+    let seen =
+        "只有自动档对话在运行时，curl 请求替身域名解析到的公网地址，由本地接收端计数并核对放行日志与记住站点文件。";
     let scene = "an_automatic_chat_reaches_a_public_site_once_without_remembering_it";
     counted(scene, "home", [PermissionTier::Auto; 2], seen, &facts);
     run.quits();
@@ -586,9 +586,8 @@ fn a_step_in_ask_tier_still_asks_after_the_same_chat_commits_auto() {
     // 1. Old Ask-tier tool connects after Auto was committed -> must still ask before hitting receiver.
     std::fs::write(&go_old, "").unwrap();
     let chat = Rc::clone(&second.chat);
-    second.wait("egress card for old Ask step", |rt| {
-        element(rt, &card("allow-once")).is_some() && held(&chat).is_some()
-    });
+    second
+        .wait("egress card for old Ask step", |rt| element(rt, &card("allow-once")).is_some() && held(&chat).is_some());
     let old_hits_before = services.hits("old.example.com");
     let old_cards = all_held(&second.chat).len();
     press(&mut second.rt, &card("allow-once"));
@@ -617,7 +616,8 @@ fn a_step_in_ask_tier_still_asks_after_the_same_chat_commits_auto() {
             both_cards.push(services.hits("both.example.com") - both_hits_start);
             press(&mut second.rt, &card("allow-once"));
             let host = second.chat.host.clone();
-            second.wait("both card closed", |_| host.pending_approvals().iter().all(|one| one.request != first.request));
+            second
+                .wait("both card closed", |_| host.pending_approvals().iter().all(|one| one.request != first.request));
         } else {
             press(&mut second.rt, &card("allow-once"));
             let chat = Rc::clone(&second.chat);
@@ -789,7 +789,8 @@ fn a_first_connection_to_an_enterprise_service_asks_once_and_blocks_deny_and_tim
     let mut run = Run::start(&bench);
     run.picks(PermissionTier::Ask);
 
-    let first_cards = connects(&mut run, &services, "allow.corp-allow.com", &curl("allow.corp-allow.com/"), &["allow-always"]);
+    let first_cards =
+        connects(&mut run, &services, "allow.corp-allow.com", &curl("allow.corp-allow.com/"), &["allow-always"]);
     let allow_hits = services.hits("allow.corp-allow.com");
     let second_cards = connects(&mut run, &services, "allow.corp-allow.com", &curl("allow.corp-allow.com/"), &[]);
 
@@ -937,18 +938,13 @@ fn a_local_developer_connector_reaches_only_its_permitted_port() {
 
     run.picks(PermissionTier::Ask);
     let mut call_reach = |port: u16| -> String {
-        let code = format!(
-            "return await tools.devsvc.reach({})",
-            json!({ "writes": [], "read": "/etc/hosts", "port": port })
-        );
+        let code =
+            format!("return await tools.devsvc.reach({})", json!({ "writes": [], "read": "/etc/hosts", "port": port }));
         let told = format!("reach {port}: {}", tools_of(&[&[("execute", json!({ "code": code }))]]));
         run.types(&told, "conversation/send");
         run.is_asked(&told);
         let raw = bench.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap_or_default();
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v["connects"].as_str().map(str::to_owned))
-            .unwrap_or(raw)
+        serde_json::from_str::<Value>(&raw).ok().and_then(|v| v["connects"].as_str().map(str::to_owned)).unwrap_or(raw)
     };
     let allowed_result = call_reach(permitted_port);
     let other_result = call_reach(other_port);
@@ -997,7 +993,8 @@ fn an_automatic_chat_refuses_a_name_with_both_public_and_private_addresses() {
         "records": pass_records(&bench).len(),
         "direct.hits": dialer.hits(),
     });
-    let seen = "自动档下请求同时解析出公网 93.184.216.34 与私网 10.0.0.8 的域名，核对公网、私网、直连命中数与放行记录均为零。";
+    let seen =
+        "自动档下请求同时解析出公网 93.184.216.34 与私网 10.0.0.8 的域名，核对公网、私网、直连命中数与放行记录均为零。";
     let scene = "an_automatic_chat_refuses_a_name_with_both_public_and_private_addresses";
     counted(scene, "mixedAddresses", [PermissionTier::Auto; 2], seen, &facts);
     run.quits();
@@ -1205,12 +1202,8 @@ fn an_approved_site_uses_the_system_http_proxy_and_never_falls_back_direct() {
             &["ALL_PROXY", "all_proxy"],
         );
         let child: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
-        let connects_for_corp = proxy_connects
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|auth| *auth == "corp.proxy-http.com:80")
-            .count();
+        let connects_for_corp =
+            proxy_connects.lock().unwrap().iter().filter(|auth| *auth == "corp.proxy-http.com:80").count();
         let target_hits_total = services.hits("corp.proxy-http.com");
         let after_down = services.hits("down.proxy-http.com");
         let facts = json!({
@@ -1267,11 +1260,7 @@ fn an_automatic_chat_uses_the_system_socks_proxy_with_checked_address() {
         let proxy_url = format!("socks5://127.0.0.1:{socks_port}");
         spawn_with_proxy(
             SCENE,
-            &[
-                ("ALL_PROXY", &proxy_url),
-                ("all_proxy", &proxy_url),
-                (SYSTEM_PROXY_OUT, out_file.to_str().unwrap()),
-            ],
+            &[("ALL_PROXY", &proxy_url), ("all_proxy", &proxy_url), (SYSTEM_PROXY_OUT, out_file.to_str().unwrap())],
             &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"],
         );
         let child: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
@@ -1318,11 +1307,7 @@ fn an_approved_site_sends_its_name_to_the_system_socks_proxy() {
         let proxy_url = format!("socks5://127.0.0.1:{socks_port}");
         spawn_with_proxy(
             SCENE,
-            &[
-                ("ALL_PROXY", &proxy_url),
-                ("all_proxy", &proxy_url),
-                (SYSTEM_PROXY_OUT, out_file.to_str().unwrap()),
-            ],
+            &[("ALL_PROXY", &proxy_url), ("all_proxy", &proxy_url), (SYSTEM_PROXY_OUT, out_file.to_str().unwrap())],
             &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"],
         );
         let child: Value = serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
@@ -1466,7 +1451,8 @@ fn an_automatic_chat_handles_selective_fake_ip_and_custom_pools_without_claiming
     let mut run = Run::start(&bench);
     run.picks(PermissionTier::Auto);
 
-    let sel_cards = connects(&mut run, &services, "selective.fake-opaque.net", &curl("selective.fake-opaque.net/"), &[]);
+    let sel_cards =
+        connects(&mut run, &services, "selective.fake-opaque.net", &curl("selective.fake-opaque.net/"), &[]);
     let priv_cards =
         connects(&mut run, &services, "known-priv.fake-opaque.net", &curl("known-priv.fake-opaque.net/"), &[]);
     let unseen_passes = pass_records(&bench);

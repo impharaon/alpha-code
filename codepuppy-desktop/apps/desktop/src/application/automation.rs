@@ -1745,13 +1745,14 @@ mod tests {
         schedule_makes: AtomicUsize,
         schedule_deletes: AtomicUsize,
         schedules_override: Mutex<Option<Result<Vec<serde_json::Value>, bool>>>,
-        fired_override: Mutex<Option<Result<Vec<(String, String, i64)>, bool>>>,
+        fired_override: Mutex<Option<FiredOverride>>,
         on_schedule_make: Mutex<Option<Box<dyn Fn() + Send>>>,
         on_schedule_end: Mutex<Option<Box<dyn Fn() + Send>>>,
         schedule_end_gate: Mutex<Option<(Gate, Mutex<std::sync::mpsc::Receiver<()>>)>>,
         schedule_end_ambiguous: AtomicBool,
     }
 
+    type FiredOverride = Result<Vec<(String, String, i64)>, bool>;
     type ScheduleChangeGate = (Gate, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
 
     impl Default for Cloud {

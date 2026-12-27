@@ -590,10 +590,16 @@ pub fn on_a_computer_ignored(
         let facts = uses(run);
         write(&run.computer.folder.join("permission-facts.json"), facts.to_string().as_bytes());
     };
-    run_on_a_computer(name, true, sets_up, vec![(SUBJECT, Box::new(wrapped))], Some(&mut |folder: &Path| {
-        let bytes = std::fs::read(folder.join("permission-facts.json")).unwrap();
-        parent_facts = Some(serde_json::from_slice(&bytes).unwrap());
-    }));
+    run_on_a_computer(
+        name,
+        true,
+        sets_up,
+        vec![(SUBJECT, Box::new(wrapped))],
+        Some(&mut |folder: &Path| {
+            let bytes = std::fs::read(folder.join("permission-facts.json")).unwrap();
+            parent_facts = Some(serde_json::from_slice(&bytes).unwrap());
+        }),
+    );
     if let Some(facts) = parent_facts {
         record(facts);
     }

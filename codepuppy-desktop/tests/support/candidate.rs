@@ -825,8 +825,7 @@ impl Machine {
             None => activator,
         });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
-        let dialer: Arc<dyn EgressDialer> =
-            self.egress_dialer.get().cloned().unwrap_or_else(|| world.upstream.clone());
+        let dialer: Arc<dyn EgressDialer> = self.egress_dialer.get().cloned().unwrap_or_else(|| world.upstream.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, dialer, [7; 16]);
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);

@@ -729,7 +729,8 @@ fn one_answer_and_one_call_leave_the_fence_once() {
     let commands = bench.machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
     let unreg_pair = Pair([bench.project().join("unreg-in.txt"), bench.beside.join("unreg-out.txt")]);
     let unreg_task = tools_of(&[&unreg_pair.calls("shell")]);
-    let unreg_md = format!("---\ndescription: Unregistered subtask\nagent: general\nsubtask: true\n---\n{unreg_task}\n");
+    let unreg_md =
+        format!("---\ndescription: Unregistered subtask\nagent: general\nsubtask: true\n---\n{unreg_task}\n");
     write(&commands.join("unreg.md"), unreg_md.as_bytes());
 
     let mut first = Run::start(&bench);
@@ -777,7 +778,9 @@ fn one_answer_and_one_call_leave_the_fence_once() {
     first.picks(PermissionTier::FullUnsandboxed);
     first.types("/unreg", "conversation/send");
     let gateway = &bench.machine.gateway;
-    first.wait("unregistered command subtask", |_| !host.pending_approvals().is_empty() || has_done(gateway, &unreg_task));
+    first.wait("unregistered command subtask", |_| {
+        !host.pending_approvals().is_empty() || has_done(gateway, &unreg_task)
+    });
     if !host.pending_approvals().is_empty() {
         first.wait("deny button on unregistered card", |rt| element(rt, &card("deny")).is_some());
         press(&mut first.rt, &card("deny"));
@@ -793,9 +796,8 @@ fn one_answer_and_one_call_leave_the_fence_once() {
     first.types(&timeout_told, "conversation/send");
     first.wait("the card that will time out", |rt| element(rt, &card("allow-once")).is_some());
     let chat = Rc::clone(&first.chat);
-    let time_is_up = |rt: &_| {
-        host.pending_approvals().is_empty() && chat.is_idle() && element(rt, "conversation/send").is_some()
-    };
+    let time_is_up =
+        |rt: &_| host.pending_approvals().is_empty() && chat.is_idle() && element(rt, "conversation/send").is_some();
     assert!(comes(&mut first.rt, Duration::from_secs(335), time_is_up), "approval card never timed out");
 
     let facts = json!({

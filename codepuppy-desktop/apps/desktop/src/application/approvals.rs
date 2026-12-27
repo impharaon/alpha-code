@@ -23,6 +23,7 @@ use feature_settings::SavedRuleView;
 use feature_settings::allowed::AllowedView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, ToolPolicySavePort};
+use super::engine_events::takes_answers;
 use super::look_ups::LookUpOf;
 use super::tool_rules::ToolRulesEffect;
 use super::*;
@@ -831,8 +832,7 @@ impl HostCore {
             return Err(ApprovalError::Unknown.into());
         };
         // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
-        let is_over = target.asker == ApprovalAsker::Engine && !self.server.runs(target.fence.engine_generation);
-        if is_over || !target.fence.admits(&self.fence()) {
+        if !target.fence.admits(&self.fence()) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
         Ok(target)
@@ -978,15 +978,14 @@ impl HostCore {
             let installs = desk.installs_of(&target.request);
             let commands =
                 desk.get(&target.request).map(|pending| pending.facts.normalized_resources.clone()).unwrap_or_default();
-            let result = desk.decide_with_tool_policy(
-                &target,
-                choice,
-                &context,
-                &stores,
-                Some(&engine_policy),
-                clock.as_ref(),
-                ids.as_ref(),
-            );
+            let (clock, ids) = (clock.as_ref(), ids.as_ref());
+            let mut result =
+                desk.decide_with_tool_policy(&target, choice, &context, &stores, Some(&engine_policy), clock, ids);
+            // Whoever asked waits for no answer once it was told to stop: the request is over, and nobody answers it again.
+            let asker = asking.as_ref().filter(|_| target.asker == ApprovalAsker::Engine);
+            if result.is_err() && asker.is_some_and(|of| !takes_answers(of, target.fence.engine_generation)) {
+                result = Err(codepuppy_permissions::DomainError::StaleFence.into());
+            }
             if let (Ok(Some(_)), Some(engine), true) = (&result, asking, remembers && !installs.is_empty()) {
                 let grant = AllowedInstallGrant {
                     project: target.origin.as_ref().and_then(|origin| origin.engines.as_ref()),

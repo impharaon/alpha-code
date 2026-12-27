@@ -223,8 +223,7 @@ impl ServerScope {
 
     /// Whether the engine of `generation` runs and everything is asked under it: only then is what it asks for a request.
     pub(super) fn runs(&self, generation: EngineGeneration) -> bool {
-        let is_up = |engine: &Arc<LazyEngine>| engine.running_generation() == Some(generation);
-        generation == self.generation && self.engine.as_ref().is_none_or(is_up)
+        generation == self.generation && self.engine.as_ref().is_none_or(|engine| takes_answers(engine, generation))
     }
 
     /// The engine that ended by itself, once. What else follows from that is [due](HostCore::follow_loss).
@@ -1110,6 +1109,11 @@ impl HostCore {
     }
 }
 
+/// Whether the engine of `generation` waits for what it asked: it runs, and was not told to stop.
+pub(super) fn takes_answers(engine: &LazyEngine, generation: EngineGeneration) -> bool {
+    engine.running_generation() == Some(generation) && engine.is_running(EnginePurpose::Interactive)
+}
+
 /// The facts of an approval card and its title: the tool as the request itself names it or else as its
 /// own card in the timeline does, and everything it asks to use. A request may come before its call was
 /// reported. A tool nothing vouches for is taken for a plugin's, and what one says of itself is in neither.
@@ -1391,6 +1395,8 @@ mod tests {
         submitted_on: Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>,
         /// How often it was started.
         starts: Mutex<usize>,
+        /// The next one that is told to stop is gone once the other end is.
+        stops_until: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// Instances up to and including this id have a revoked folder still open.
         taken_back_from: AtomicU64,
         /// Why the next starts fail, which are not counted.
@@ -1468,6 +1474,8 @@ mod tests {
         }
 
         fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+            let until = self.0.stops_until.lock().unwrap().take();
+            until.into_iter().for_each(|until| _ = until.recv());
             StopReport::Released
         }
 
@@ -3628,41 +3636,55 @@ mod tests {
         ask_from(host, engine, from, request, ("external_directory", &[&format!("{folder}/*")], metadata), None);
     }
 
-    /// What an engine asked is over with it. The folder of a request can say what it is only once that engine is gone, and
-    /// a card can be pressed before the loss is heard of: neither is a request any more.
+    /// What an engine asked is over with it, also a request whose folder says what it is only once that engine is gone.
     #[test]
     fn a_request_of_an_engine_that_does_not_run_is_void() {
         let (host, engine, window) = chat("request-outlived");
         let here = host.chat(window).unwrap().directory;
         let gone = CanonicalDirectory::new(folder_beside(&host, "slow")).unwrap();
-        // It is gone, and the host has not heard of it.
-        let ends = || {
-            let engine = Arc::clone(host.core.borrow().server.engine().unwrap());
-            engine.end_running(EngineDemand::user("test"));
-            let is_gone = (0..500).any(|_| {
-                std::thread::sleep(Duration::from_millis(2));
-                engine.running_generation().is_none()
-            });
-            assert!(is_gone, "the engine did not end");
-        };
         let answers = silence(&host, &[&gone]);
         ask_to_write_from(&host, &engine, ("ses_1", &here), "per_late", &gone);
         until(&host, "nobody looks", || looks(&host) == 1);
-        ends();
+        host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
         host.poll_background();
         drop(answers);
         settle(&host);
         assert_eq!((waits(&host), answered(&engine)), (Vec::new(), Vec::new()), "the late card");
+    }
 
-        host.core.borrow().server.engine().unwrap().prewarm(EngineDemand::user("test")).unwrap();
-        until(&host, "the next engine", || host.core.borrow().server.live().is_some());
-        settle(&host);
-        ask_for(&host, &engine, "per_pressed", ("shell", &["ls"]), None);
-        assert_eq!(waits(&host), ["per_pressed"]);
-        ends();
-        let pressed = host.submit_approval(window, ApprovalAnswer::AllowOnce);
-        settle(&host);
-        assert_eq!((pressed.is_err(), answered(&engine)), (true, Vec::new()), "the pressed card");
+    /// A card belongs to the engine that asked. Once that was told to stop an answer reaches nobody and starts none, and
+    /// the card goes: whether the press comes when it is gone, while it stops, or before that and waits for the desk.
+    #[test]
+    fn an_answer_goes_to_the_engine_that_asked_or_to_none() {
+        let ways = [("gone", true, false), ("told to stop", false, false), ("before that", false, true)];
+        let seen = ways.map(|(way, is_gone, waits_for_the_desk)| {
+            let (host, engine, window) = chat("answer-outlived");
+            ask_for(&host, &engine, "per_pressed", ("shell", &["ls"]), None);
+            assert_eq!(waits(&host), ["per_pressed"], "{way}");
+            let (stops, until_then) = std::sync::mpsc::channel::<()>();
+            *engine.stops_until.lock().unwrap() = Some(until_then);
+            let of = Arc::clone(host.core.borrow().server.engine().unwrap());
+            let desk = waits_for_the_desk.then(|| host.core.borrow_mut().hold_lane(LaneName::Decision));
+            if waits_for_the_desk {
+                host.submit_approval(window, ApprovalAnswer::AllowOnce).unwrap();
+            }
+            of.end_running(EngineDemand::user("test"));
+            let stops = (!is_gone).then_some(stops);
+            let ends = || {
+                std::thread::sleep(Duration::from_millis(2));
+                of.running_generation().is_none()
+            };
+            assert!(!is_gone || (0..500).any(|_| ends()), "{way}: the engine did not end");
+            let refused = (!waits_for_the_desk).then(|| host.submit_approval(window, ApprovalAnswer::AllowOnce).err());
+            drop(desk);
+            settle(&host);
+            let told = refused.flatten().or_else(|| host.job_error(window));
+            let starts = *engine.starts.lock().unwrap();
+            drop(stops);
+            (way, answered(&engine), waits(&host), starts, told)
+        });
+        let over = || Some(crate::application::approval_desk::ApprovalError::Permissions(Refusal::StaleFence).into());
+        assert_eq!(seen, ways.map(|(way, ..)| (way, Vec::new(), Vec::new(), 1, over())));
     }
 
     /// The drive of a folder may be gone for good. Whoever asks from there waits, in the order they came, and

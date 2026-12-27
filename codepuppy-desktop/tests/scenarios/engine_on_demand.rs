@@ -678,6 +678,39 @@ fn lazy(activator: Arc<dyn EngineActivatorPort>) -> (Arc<LazyEngine>, Arc<codepu
     (Arc::new(engine), clock)
 }
 
+/// An answer goes to the engine that asked. Once that was told to stop, or another one runs, it certainly reached nobody,
+/// and none is started for it.
+#[test]
+fn an_answer_reaches_the_engine_that_asked_and_starts_none() {
+    use codepuppy_contracts::primitives::MutationFailure;
+    use codepuppy_permissions::{ApprovalReplyPort, DomainError};
+
+    let outside = CountingEngine::managed();
+    let (engine, _clock) = lazy(outside.clone());
+    let demand = || EngineDemand::user("conversation.send");
+    let runs = || {
+        let held = engine.request_blocking(LeaseOwner::Application, demand()).unwrap();
+        let generation = held.ports().generation;
+        engine.give_back(held);
+        EpochFence { account_epoch: AccountEpoch::new(1), engine_generation: generation, workspace_id: None }
+    };
+    let answers = |name: &str, fence: &EpochFence| {
+        let request = ApprovalRequestId::new(name).unwrap();
+        [engine.reply_once(&request, fence), engine.reply_reject(&request, fence)]
+    };
+    let heard = || outside.approvals.0.lock().unwrap().len();
+
+    let first = runs();
+    let taken = answers("per_1", &first);
+    engine.end_running(demand());
+    let nobody = || [(); 2].map(|()| Err(MutationFailure::definite(DomainError::StaleFence)));
+    let stopped = answers("per_2", &first);
+    assert_eq!((taken, stopped, heard(), outside.start_count()), ([Ok(()), Ok(())], nobody(), 2, 1));
+    let second = runs();
+    assert!(second.engine_generation > first.engine_generation);
+    assert_eq!((answers("per_3", &first), heard(), outside.start_count()), (nobody(), 2, 2));
+}
+
 #[test]
 fn an_engine_held_for_work_that_never_runs_is_given_back() {
     let activator = CountingEngine::managed();

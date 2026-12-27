@@ -2322,13 +2322,15 @@ impl LazyEngine {
         self.try_using(held, call).ok()
     }
 
+    /// Gives an answer to the engine that asked, that of `fence`. Once that takes nothing any more it reaches nobody.
     fn reply(
         &self,
+        fence: &EpochFence,
         reply: impl FnOnce(&dyn ApprovalReplyPort) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>>,
     ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
-        let demand = EngineDemand::user("conversation.approval");
-        self.with_engine_at_work(demand, |engine| reply(engine.approvals.as_ref()))
-            .unwrap_or_else(|_| Err(unanswered()))
+        let reply = |engine: &EngineRuntimePorts| reply(engine.approvals.as_ref());
+        self.on_engine_of(fence.engine_generation, "conversation.approval", reply)
+            .unwrap_or_else(|| Err(MutationFailure::definite(codepuppy_permissions::DomainError::StaleFence)))
     }
 }
 
@@ -2338,7 +2340,7 @@ impl ApprovalReplyPort for LazyEngine {
         request: &ApprovalRequestId,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
-        self.reply(|port| port.reply_once(request, fence))
+        self.reply(fence, |port| port.reply_once(request, fence))
     }
 
     fn reply_reject(
@@ -2346,7 +2348,7 @@ impl ApprovalReplyPort for LazyEngine {
         request: &ApprovalRequestId,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
-        self.reply(|port| port.reply_reject(request, fence))
+        self.reply(fence, |port| port.reply_reject(request, fence))
     }
 }
 

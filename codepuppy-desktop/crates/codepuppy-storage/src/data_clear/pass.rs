@@ -136,7 +136,7 @@ pub struct ClearPass {
 
 impl ClearPass {
     /// A pass whose waits end at `until`. It is made `again` when one before it removed something already.
-    pub const fn new(level: ClearLevel, again: bool, until: Instant) -> Self {
+    pub(super) const fn new(level: ClearLevel, again: bool, until: Instant) -> Self {
         let is_data = matches!(level, ClearLevel::Data);
         Self {
             level,
@@ -154,7 +154,7 @@ impl ClearPass {
 
     /// The pass after one that was lost, for a thread that waits for nothing: no engine is started for it, so the
     /// connectors stay signed in.
-    pub fn after_a_lost_one(level: ClearLevel, now: Instant) -> Self {
+    pub(super) fn after_a_lost_one(level: ClearLevel, now: Instant) -> Self {
         let mut pass = Self::new(level, true, now);
         pass.at = pass.steps.iter().position(|step| *step == ShutWrites).unwrap_or_default();
         pass.is_signed_out = (level == ClearLevel::Credentials).then_some(false);

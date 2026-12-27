@@ -1,21 +1,19 @@
-//! What a clear does off the frame: it ends what runs, and it empties the data root and reads it again.
+//! What a clear does off the frame: it ends what runs, and carries out its [`ClearPass`] over the data root.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_engine::EngineConnectionHandle;
 use codepuppy_platform::system::log_files::LogPort;
 use codepuppy_platform::{RootOwnership, WalletOwner};
+use codepuppy_storage::data_clear::{PassFact, PassStep};
 use codepuppy_storage::{ClearGate, ClearWriterKind, DataWipeError};
 use codepuppy_workspace::WipeAuthorization;
 
-use super::{
-    CLEAR_RECHECK, CLEAR_WITHIN, DesktopClearReceipt, EmptiedOutcome, ForgottenOutcome, QuiesceStep, StepEnded,
-    WipeStep,
-};
+use super::{CLEAR_RECHECK, DesktopClearReceipt, QuiesceStep, StepEnded, WipeStep};
 use crate::application::automation_wakes::ScheduledWakes;
 use crate::application::extensions_host::ExtensionsLook;
 use crate::application::models::StoredCustomProviders;
@@ -24,7 +22,7 @@ use crate::application::*;
 use crate::composition::PackagesLedger;
 use crate::composition::engine::EngineDemand;
 use crate::composition::managed_engine::end_engines_left_behind;
-use crate::runtime::{ResourceKind, Shut};
+use crate::runtime::ResourceKind;
 
 /// What runs as a clear begins and could write to the data root.
 pub(in crate::application) struct Running {
@@ -122,92 +120,70 @@ pub(super) fn run_quiesce(step: QuiesceStep<Running>) -> DesktopClearReceipt {
     DesktopClearReceipt { ticket: step.ticket, ended: StepEnded::Quiesced { unstopped } }
 }
 
-/// Forgets the credentials of `account`, and for a data clear also what its sign-in announced.
-fn forget_account(account: &AccountService, level: ClearLevel) -> bool {
-    let is_gone = account.forget_all_credentials().persisted.is_ok();
-    if level == ClearLevel::Data {
-        account.forget_discovery();
-    }
-    is_gone
-}
-
+/// Carries out the pass of `step`, one thing after the other as it says, on the thread this is called on.
 pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &WriteGate) -> DesktopClearReceipt {
     std::thread::sleep(step.pause);
-    let is_data = step.level == ClearLevel::Data;
     root.diagnostics.frame().note_blocking();
-    let (signed_out, until, alone, mut unstopped) = if !step.signs_out && !is_data {
-        (Some(false), step.until, writes.shut(step.until), BTreeSet::new())
-    } else if is_data {
-        (None, step.until, writes.shut(step.until), BTreeSet::new())
-    } else {
-        sign_out_connectors(&step, root, writes)
-    };
-    if alone.is_none() {
-        unstopped.insert(ClearWriterKind::Storage);
-    } else if unstopped.is_empty() {
-        unstopped = step.running.end(step.level, until);
-    }
-    if !unstopped.is_empty() {
-        let subsystem = if unstopped.contains(&ClearWriterKind::Storage) && unstopped.len() == 1 {
-            ClearSubsystem::BackgroundWriters
-        } else {
-            ClearSubsystem::EngineSidecars
+    let WipeStep { ticket, mut pass, running, held, .. } = step;
+    let (level, mut alone, mut leave, mut shown) = (pass.level(), None, None, None);
+    while let Some(next) = pass.step() {
+        let until = pass.until();
+        let fact = match next {
+            PassStep::EndSignIns | PassStep::LookForSignIns => PassFact::SignIns(root.extensions().end_sign_in()),
+            PassStep::WaitForWrites => {
+                drop(alone.take());
+                PassFact::Went(writes.shut(until).is_some())
+            }
+            PassStep::SignOutOfConnectors => {
+                PassFact::SignedOut(root.sign_out_of_connectors(running.engine.as_deref()))
+            }
+            PassStep::ShutWrites => {
+                alone = writes.shut(until);
+                PassFact::Went(alone.is_some())
+            }
+            PassStep::StopWriters => PassFact::Writing(running.end(level, until)),
+            PassStep::TakeLeave => {
+                let taken = leave.insert(held.lock().unwrap_or_else(PoisonError::into_inner));
+                PassFact::Went(taken.is_some())
+            }
+            PassStep::ForgetAccount => PassFact::Went(root.forget_account()),
+            PassStep::ForgetDiscovery => {
+                root.account.iter().for_each(|account| account.forget_discovery());
+                PassFact::Went(true)
+            }
+            PassStep::CloseLedger => {
+                root.reopen_ledger(root.packages.unopened());
+                PassFact::Went(true)
+            }
+            PassStep::CheckRoot => PassFact::Went(root.is_owned()),
+            PassStep::EndGrants => {
+                root.egress.iter().for_each(|egress| egress.reset());
+                PassFact::Went(true)
+            }
+            PassStep::ClearWakes => PassFact::Went(root.wakes.as_ref().is_none_or(ScheduledWakes::clear)),
+            PassStep::ForgetWallets => PassFact::Went(root.forget_wallets()),
+            PassStep::ForgetConnectorKeys => {
+                PassFact::Went(leave.as_deref().and_then(Option::as_ref).is_some_and(|leave| root.forget_keys(leave)))
+            }
+            PassStep::RemoveFiles => {
+                let removed = leave.as_deref().and_then(Option::as_ref).ok_or(DataWipeError::NotAuthorized);
+                let removed = removed.and_then(|leave| root.wiper.wipe_classified(leave)).map(|(report, _)| report);
+                running.resume_log();
+                PassFact::Removed(removed)
+            }
+            PassStep::ForgetKept => {
+                crate::composition::local::clear_cached_shell_env();
+                root.app_state.forget_pending();
+                PassFact::Went(true)
+            }
+            PassStep::ReadAgain => {
+                shown = Some(root.read_again(level));
+                PassFact::Went(true)
+            }
         };
-        let ended = if signed_out.is_some() {
-            let kept = ForgottenOutcome { account: false, connectors: false, wallets: false, shown: root.look() };
-            StepEnded::Forgotten(Box::new(kept))
-        } else {
-            StepEnded::Kept { subsystem, unstopped, domains: step.again.then(|| root.read()) }
-        };
-        return DesktopClearReceipt { ticket: step.ticket, ended };
+        pass.report(fact, Instant::now());
     }
-    let credentials_gone = root.account.as_ref().is_some_and(|account| forget_account(account, step.level));
-    let ended = match step.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        Some(leave) if is_data => {
-            root.reopen_ledger(root.packages.unopened());
-            let emptied = root.empty(leave, &step.running.log_held);
-            StepEnded::Wiped { credentials_gone, emptied }
-        }
-        leave => StepEnded::Forgotten(Box::new(ForgottenOutcome {
-            account: credentials_gone,
-            connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
-            wallets: root.forget_wallets(),
-            shown: root.look(),
-        })),
-    };
-    DesktopClearReceipt { ticket: step.ticket, ended }
-}
-
-fn sign_out_connectors<'gate>(
-    step: &WipeStep<Running>,
-    root: &ClearedRoot,
-    writes: &'gate WriteGate,
-) -> (Option<bool>, Instant, Option<Shut<'gate>>, BTreeSet<ClearWriterKind>) {
-    let (last_try, mut until, mut is_gone) = (Instant::now() + CLEAR_WITHIN, step.until, None);
-    loop {
-        let turn = root.end_sign_in();
-        if writes.shut(until).is_none() {
-            return (is_gone, until, None, BTreeSet::from([ClearWriterKind::Storage]));
-        }
-        is_gone = root.sign_out_of_connectors(step.running.engine.as_deref());
-        if is_gone.is_some() {
-            until = Instant::now() + CLEAR_WITHIN;
-        }
-        let unstopped = step.running.end(step.level, until);
-        if !unstopped.is_empty() {
-            return (is_gone, until, None, unstopped);
-        }
-        root.end_sign_in();
-        let alone = writes.shut(until);
-        let is_last = root.end_sign_in() <= turn + 2;
-        if is_last || alone.is_none() {
-            let writers = if alone.is_none() { BTreeSet::from([ClearWriterKind::Storage]) } else { BTreeSet::new() };
-            return (is_gone, until, alone, writers);
-        }
-        if Instant::now() >= last_try {
-            return (Some(false), until, alone, BTreeSet::new());
-        }
-    }
+    DesktopClearReceipt { ticket, ended: StepEnded::Passed { end: pass.end(), shown } }
 }
 
 /// What the windows show once a clear is over with the disk.
@@ -250,7 +226,8 @@ pub(super) struct ClearedRoot {
 }
 
 impl ClearedRoot {
-    pub(super) fn sign_out_of_connectors(&self, engine: Option<&LazyEngine>) -> Option<bool> {
+    /// `None` when no engine ever kept a sign-in here.
+    fn sign_out_of_connectors(&self, engine: Option<&LazyEngine>) -> Option<bool> {
         if !self.engine_database.exists() {
             return None;
         }
@@ -260,26 +237,20 @@ impl ClearedRoot {
         Some(matches!(forgotten, Some(Ok(true))))
     }
 
-    fn end_sign_in(&self) -> u64 {
-        self.extensions().end_sign_in()
+    fn forget_account(&self) -> bool {
+        self.account.as_ref().is_some_and(|account| account.forget_all_credentials().persisted.is_ok())
     }
 
-    pub(super) fn forget_keys(&self, authorization: &WipeAuthorization) -> bool {
-        self.diagnostics.frame().note_blocking();
+    fn forget_keys(&self, authorization: &WipeAuthorization) -> bool {
         let forgotten = self.extensions().forget_credentials(self.clock.now_utc()).is_ok();
         self.wiper.wipe_package_keys(authorization).is_ok() && forgotten
-    }
-
-    pub(super) fn look(&self) -> Shown {
-        Shown::Extensions(Box::new(self.extensions().look()))
     }
 
     fn extensions(&self) -> MutexGuard<'_, ExtensionsHost> {
         self.extensions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsLook {
-        self.diagnostics.frame().note_blocking();
+    fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsLook {
         let (snapshot, generation) = (self.runtime_snapshot.clone(), self.fence.engine_generation);
         let mut opened = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
         let mut host = self.extensions();
@@ -288,7 +259,7 @@ impl ClearedRoot {
         host.look()
     }
 
-    pub(super) fn forget_wallets(&self) -> bool {
+    fn forget_wallets(&self) -> bool {
         let Some(sink) = &self.web_surfaces else { return true };
         if let Some(epoch) = self.account.as_ref().map(|account| account.snapshot().epoch) {
             sink.account_epoch_changed(epoch, WalletOwner::Nobody);
@@ -296,72 +267,21 @@ impl ClearedRoot {
         sink.wipe_ended_epochs().failures.is_empty()
     }
 
-    /// Empties everything `authorization` allows after checking [`RootOwnership::is_of`] and
-    /// wiping through the opened root handle. If another folder stands at the root path, nothing
-    /// is deleted or created there.
-    pub(super) fn empty(&self, authorization: &WipeAuthorization, log_held: &AtomicBool) -> EmptiedOutcome<Shown> {
-        self.diagnostics.frame().note_blocking();
-        if self.ownership.as_ref().is_some_and(|owner| !owner.is_of(self.wiper.root())) && self.wiper.root().exists() {
-            return EmptiedOutcome {
-                foreign_root: true,
-                data_gone: false,
-                connectors_gone: false,
-                wallets_gone: false,
-                wakes_gone: false,
-                domains: None,
-            };
-        }
-        if let Some(egress) = &self.egress {
-            egress.reset();
-        }
-        // Clear scheduled wakes and system wallet partitions before emptying the root directory,
-        // which still holds the partition list WebKit needs to locate them.
-        let wakes_gone = self.wakes.as_ref().is_none_or(ScheduledWakes::clear);
-        let wallets_gone = self.forget_wallets();
-        let wipe_result = if log_held.load(Ordering::SeqCst) {
-            let res = self.wiper.wipe_classified(authorization);
-            if log_held.swap(false, Ordering::SeqCst)
-                && let Some(log) = self.diagnostics.log()
-            {
-                log.go_on();
-            }
-            res
-        } else {
-            let held = self.diagnostics.log().is_some_and(|log| log.hold_within(Duration::from_secs(1)));
-            let res = self.wiper.wipe_classified(authorization);
-            if held && let Some(log) = self.diagnostics.log() {
-                log.go_on();
-            }
-            res
-        };
-        let report = match wipe_result {
-            Err(DataWipeError::ForeignRoot) => {
-                return EmptiedOutcome {
-                    foreign_root: true,
-                    data_gone: false,
-                    connectors_gone: false,
-                    wallets_gone,
-                    wakes_gone,
-                    domains: None,
-                };
-            }
-            Ok((report, _)) => report,
-            Err(_) => codepuppy_storage::WipeReport { removed: 0, data_stayed: true, connectors_stayed: false },
-        };
-        crate::composition::local::clear_cached_shell_env();
-        self.app_state.forget_pending();
-        EmptiedOutcome {
-            foreign_root: false,
-            data_gone: !report.data_stayed,
-            connectors_gone: !report.connectors_stayed,
-            wallets_gone,
-            wakes_gone,
-            domains: Some(self.read()),
+    /// Whether the directory at the path of the data root is the one this process claimed. One that is gone is no
+    /// other. The wiper looks again at the handle it opens.
+    fn is_owned(&self) -> bool {
+        let root = self.wiper.root();
+        self.ownership.as_ref().is_none_or(|owner| owner.is_of(root)) || !root.exists()
+    }
+
+    fn read_again(&self, level: ClearLevel) -> Shown {
+        match level {
+            ClearLevel::Data => Shown::Everything(self.read()),
+            ClearLevel::Credentials => Shown::Extensions(Box::new(self.extensions().look())),
         }
     }
 
-    pub(super) fn read(&self) -> Shown {
-        self.diagnostics.frame().note_blocking();
+    fn read(&self) -> Box<ClearedDomains> {
         self.settings.reload().ok();
         let mut approvals = ApprovalDesk::new(self.fence.clone(), Some(self.journal.clone()));
         if let Some(desk) = self.egress.as_ref().and_then(|egress| egress.desk()) {
@@ -373,12 +293,12 @@ impl ClearedRoot {
             host.view()
         };
         self.cloud.reset();
-        Shown::Everything(Box::new(ClearedDomains {
+        Box::new(ClearedDomains {
             engine: self.registration.snapshot(),
             custom: self.custom.read_document(),
             approvals,
             extensions: self.reopen_ledger(self.packages.open()),
             automation,
-        }))
+        })
     }
 }

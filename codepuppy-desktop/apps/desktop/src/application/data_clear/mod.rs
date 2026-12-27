@@ -1,9 +1,8 @@
 //! Clearing what is stored, as one use case backed by [`codepuppy_storage::data_clear::DataClearState`].
 //!
-//! [`DataClearState`] holds the clear's scope, scoped [`ClearGate`], single deadline, stayed-parts
-//! set across retry passes, and unshown failure outcome until a settings window displays it. The
-//! host starts the clear, carries out [`ClearEffect`]s off the frame ([`steps`], [`host`]), and
-//! shows what is left.
+//! [`DataClearState`] says what a clear ends and removes, in which order and what stayed, and keeps the
+//! outcome until a settings window displays it. The host starts the clear, carries out its
+//! [`ClearEffect`]s ([`steps`] off the frame, [`host`] in the windows), and shows what is left.
 
 mod host;
 mod steps;
@@ -14,8 +13,8 @@ mod tests;
 use std::path::PathBuf;
 
 use codepuppy_storage::data_clear::{
-    Around, CLEAR_RECHECK, CLEAR_WITHIN, ClearEffect, ClearFailure, ClearReceipt, ClearTicket, ClearWriterKind,
-    DataClearState, EmptiedOutcome, ForgottenOutcome, QuiesceStep, StepEnded, WipeStep,
+    Around, CLEAR_RECHECK, ClearEffect, ClearFailure, ClearReceipt, ClearTicket, ClearWriterKind, DataClearState,
+    QuiesceStep, StepEnded, WipeStep,
 };
 
 use super::use_cases::WindowPart;

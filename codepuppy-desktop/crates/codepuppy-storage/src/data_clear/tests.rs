@@ -83,55 +83,18 @@ fn quiesced(unstopped: impl IntoIterator<Item = ClearWriterKind>) -> Ended {
     StepEnded::Quiesced { unstopped: unstopped.into_iter().collect() }
 }
 
-/// A pass over the data root that left `left` behind.
-fn wiped(left: ClearLeftBehind) -> Ended {
-    StepEnded::Wiped {
-        credentials_gone: !left.credentials,
-        emptied: EmptiedOutcome {
-            foreign_root: false,
-            data_gone: !left.data,
-            connectors_gone: !left.connectors,
-            wallets_gone: !left.wallet,
-            wakes_gone: !left.wakes,
-            domains: Some(READ),
-        },
-    }
+/// A pass that left `left` behind.
+fn passed(left: ClearLeftBehind) -> Ended {
+    StepEnded::Passed { end: PassEnd::Removed(left), shown: Some(READ) }
 }
 
-/// A pass that found another directory at the path of the data root.
-fn another_root() -> Ended {
-    let none = EmptiedOutcome {
-        foreign_root: true,
-        data_gone: false,
-        connectors_gone: false,
-        wallets_gone: false,
-        wakes_gone: false,
-        domains: None,
-    };
-    StepEnded::Wiped { credentials_gone: false, emptied: none }
+fn all_gone() -> Ended {
+    passed(ClearLeftBehind::default())
 }
 
-fn wiped_all() -> Ended {
-    wiped(ClearLeftBehind::default())
-}
-
-/// A pass over the credentials that left `left` behind.
-fn forgotten(left: ClearLeftBehind) -> Ended {
-    StepEnded::Forgotten(Box::new(ForgottenOutcome {
-        account: !left.credentials,
-        connectors: !left.connectors,
-        wallets: !left.wallet,
-        shown: READ,
-    }))
-}
-
-/// A pass that removed nothing, because these still wrote.
+/// A pass that removed nothing, because this one still wrote.
 fn kept(writer: ClearWriterKind) -> Ended {
-    let subsystem = match writer {
-        ClearWriterKind::Storage => ClearSubsystem::BackgroundWriters,
-        _ => ClearSubsystem::EngineSidecars,
-    };
-    StepEnded::Kept { subsystem, unstopped: BTreeSet::from([writer]), domains: Some(READ) }
+    StepEnded::Passed { end: PassEnd::Kept(BTreeSet::from([writer])), shown: Some(READ) }
 }
 
 #[test]
@@ -156,7 +119,7 @@ fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
     ];
     for beside in beside {
         beside(&mut clearing.around);
-        let effects = clearing.settle(ticket, wiped_all());
+        let effects = clearing.settle(ticket, all_gone());
         assert!(
             matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.pause == CLEAR_RECHECK)
         );
@@ -165,7 +128,7 @@ fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
         clearing.around.terminals = false;
         clearing.queue_wipe(ticket);
     }
-    let effects = clearing.settle(ticket, wiped_all());
+    let effects = clearing.settle(ticket, all_gone());
     assert!(matches!(&effects[..], [ClearEffect::Show { shown: Some(_), .. }]));
     assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
 }
@@ -178,14 +141,14 @@ fn a_receipt_of_a_clear_that_is_over_does_nothing_to_the_next_one() {
     let next = clearing.press();
     assert_ne!(earlier, next);
     let phase = clearing.clear.phase().clone();
-    for ended in [quiesced([]), wiped_all(), StepEnded::Lost(Some(LOST))] {
+    for ended in [quiesced([]), all_gone(), StepEnded::Lost(Some(LOST))] {
         assert!(clearing.settle(earlier, ended).is_empty());
         clearing.clear.wipe_queued(earlier, Some(9));
         assert_eq!(clearing.clear.phase(), &phase);
     }
     clearing.begin_wipe(next);
-    assert!(matches!(&clearing.settle(next, wiped_all())[..], [ClearEffect::Show { .. }]));
-    assert!(clearing.settle(next, wiped_all()).is_empty());
+    assert!(matches!(&clearing.settle(next, all_gone())[..], [ClearEffect::Show { .. }]));
+    assert!(clearing.settle(next, all_gone()).is_empty());
     assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
 }
 
@@ -205,7 +168,7 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     let [ClearEffect::WipeHere(step)] = &effects[..] else { panic!("part of it may be gone already") };
     assert!(step.held.lock().unwrap().is_some(), "the leave is handed on");
     clearing.around.submitted += 1;
-    let effects = clearing.settle(ticket, wiped_all());
+    let effects = clearing.settle(ticket, all_gone());
     let [ClearEffect::Leave { again: true }, ClearEffect::Show { shown: Some(_), .. }, _] = &effects[..] else {
         panic!("there is no other pass")
     };
@@ -215,7 +178,7 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
     clearing.settle(ticket, StepEnded::Lost(None));
-    let effects = clearing.settle(ticket, another_root());
+    let effects = clearing.settle(ticket, StepEnded::Passed { end: PassEnd::ForeignRoot, shown: None });
     assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::DeliverOutcome { .. }]));
     assert_eq!(clearing.take_told(&effects), Some(ClearFailure::ForeignRoot));
     clearing.press();
@@ -246,7 +209,7 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     clearing.begin_wipe(ticket);
     clearing.around.host_unstopped.insert(Storage);
     clearing.pass(CLEAR_WITHIN);
-    let effects = clearing.settle(ticket, wiped_all());
+    let effects = clearing.settle(ticket, all_gone());
     assert!(matches!(&effects[..], [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { .. }]));
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
@@ -259,7 +222,7 @@ fn a_data_clear_names_what_stayed_without_hiding_one_part_behind_another() {
         let left = ClearLeftBehind { data: is(0), credentials: is(1), connectors: is(2), wallet: is(3), wakes: is(4) };
         let ticket = clearing.press();
         clearing.begin_wipe(ticket);
-        let effects = clearing.settle(ticket, wiped(left));
+        let effects = clearing.settle(ticket, passed(left));
         assert!(matches!(&effects[0], ClearEffect::Show { shown: Some(_), .. }));
         if left.is_empty() {
             assert_eq!((clearing.aborted(), effects.len()), (None, 1));
@@ -282,7 +245,7 @@ fn a_clear_of_the_credentials_names_what_stays() {
         let ticket = clearing.press_for(ClearLevel::Credentials);
         let effects = clearing.settle(ticket, quiesced([]));
         assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
-        let effects = clearing.settle(ticket, forgotten(left));
+        let effects = clearing.settle(ticket, passed(left));
         assert!(matches!(&effects[0], ClearEffect::Show { shown: Some(_), .. }));
         if left.is_empty() {
             assert_eq!((clearing.aborted(), effects.len()), (None, 1));
@@ -308,7 +271,7 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
     clearing.around.submitted += 1;
-    let effects = clearing.settle(ticket, wiped_all());
+    let effects = clearing.settle(ticket, all_gone());
     assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(_)]));
     let effects = clearing.settle(ticket, kept(ClearWriterKind::Storage));
     assert!(matches!(&effects[..], [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { .. }]));
@@ -318,7 +281,7 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
 
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    assert!(matches!(&clearing.settle(ticket, wiped_all())[..], [ClearEffect::Show { .. }]));
+    assert!(matches!(&clearing.settle(ticket, all_gone())[..], [ClearEffect::Show { .. }]));
     assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
 }
 
@@ -330,7 +293,7 @@ fn a_retry_wipe_that_cannot_begin_keeps_earlier_stayed_parts() {
     clearing.begin_wipe(ticket);
     clearing.around.submitted += 1;
     let wakes = ClearLeftBehind { wakes: true, ..ClearLeftBehind::default() };
-    let effects = clearing.settle(ticket, wiped(wakes));
+    let effects = clearing.settle(ticket, passed(wakes));
     assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(_)]));
 
     let effects = clearing.settle(ticket, kept(ClearWriterKind::Storage));
@@ -355,11 +318,11 @@ fn a_clear_begun_directly_is_wiped_where_it_is_asked_for() {
     let [ClearEffect::Leave { again: false }, ClearEffect::WipeHere(step)] = &effects[..] else {
         panic!("the windows leave first")
     };
-    assert_eq!((step.until, step.level), (until, ClearLevel::Data));
+    assert_eq!((step.pass.until(), step.pass.level()), (until, ClearLevel::Data));
     let ticket = step.ticket;
     clearing.around.host_unstopped.insert(ClearWriterKind::Storage);
     let wallet = ClearLeftBehind { wallet: true, ..ClearLeftBehind::default() };
-    let effects = clearing.settle(ticket, wiped(wallet));
+    let effects = clearing.settle(ticket, passed(wallet));
     assert!(matches!(
         &effects[..],
         [ClearEffect::Show { shown: Some(_), .. }, ClearEffect::DeliverOutcome { asked_window: None }]

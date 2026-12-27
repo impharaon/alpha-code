@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use codepuppy_storage::data_clear::PassEnd;
+
 use super::*;
 
 /// Which parts stayed is said by the state of the clear (its cases are in `codepuppy-storage`); here every one of
@@ -106,13 +108,8 @@ fn closing_the_asking_window_delivers_clear_outcome_to_the_next_settings_window(
             ended: StepEnded::Quiesced { unstopped: BTreeSet::new() },
         }))
         .unwrap();
-        let forgotten = ForgottenOutcome {
-            account: true,
-            connectors: true,
-            wallets: false,
-            shown: Shown::Extensions(Box::default()),
-        };
-        core.clear_effect(ClearDone::Step(ClearReceipt { ticket, ended: StepEnded::Forgotten(Box::new(forgotten)) }))
+        let end = PassEnd::Removed(ClearLeftBehind { wallet: true, ..ClearLeftBehind::default() });
+        core.clear_effect(ClearDone::Step(ClearReceipt { ticket, ended: StepEnded::Passed { end, shown: None } }))
             .unwrap();
     }
     assert_eq!(host.job_error(w2), None, "conversation window does not steal unshown settings clear outcome");

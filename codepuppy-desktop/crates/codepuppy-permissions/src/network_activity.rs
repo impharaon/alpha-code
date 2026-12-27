@@ -4,7 +4,7 @@
 //! to a step whose tier does not ask (`pass` of `network-egress-approval.ts`): with one other at work, or as long
 //! as it is not known what runs or what it goes back to, the user decides about each site.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -106,7 +106,7 @@ impl WorkReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineWork {
     running: BTreeMap<(bool, String), BTreeMap<CanonicalDirectory, RunningWork>>,
-    ended_shells: BTreeSet<(CanonicalDirectory, String)>,
+    ended_shells: VecDeque<(CanonicalDirectory, String)>,
     seq: u64,
     /// Every report since the last whole one was heard.
     is_known: bool,
@@ -135,6 +135,7 @@ impl EngineWork {
         }
         self.seq = seq;
         self.is_known |= is_whole;
+        let report = report.traced(|work| self.origin_of(work).or_else(|| work.origin.clone()));
         match report {
             WorkReport::Began(work) => self.begin(work),
             WorkReport::Ended(work) => self.end(work),
@@ -144,6 +145,12 @@ impl EngineWork {
             }
         }
         true
+    }
+
+    /// What `work` was found to go back to when it began. Later steps give their calls the same names again, so who
+    /// looks once more may find another one.
+    pub fn origin_of(&self, work: &RunningWork) -> Option<WorkOrigin> {
+        self.running.get(&owned(work.key()))?.get(&work.session.directory)?.origin.clone()
     }
 
     pub fn running(&self) -> impl Iterator<Item = &RunningWork> {
@@ -181,7 +188,8 @@ impl EngineWork {
             }
         }
         if let WorkKind::Shell(shell) = work.kind {
-            self.ended_shells.insert((work.session.directory, shell));
+            self.ended_shells.push_front((work.session.directory, shell));
+            self.ended_shells.truncate(1_000);
         }
     }
 
@@ -284,6 +292,33 @@ mod tests {
         assert!(work.take(1, 4, WorkReport::All(vec![tool("a", "ses_auto")])) && passes(&work));
         let other = RunningWork::new(called("c"), session("ses_auto", 2));
         assert!(!work.take(1, 5, WorkReport::All(vec![other])) && !passes(&work), "another engine");
+    }
+
+    /// Models give their calls the same names again: whoever looks later may find a newer step for an old command.
+    #[test]
+    fn a_command_keeps_the_step_it_was_found_with() {
+        let chat = SessionId::new("ses_chat").unwrap();
+        let mut sessions = EngineSessions::default();
+        sessions.prompted(&chat, Some(PermissionTier::Ask), Some("codepuppy-ask"), None);
+        sessions.prompted(&chat, Some(PermissionTier::Auto), None, None);
+        let found = |agent: &str| {
+            let origin =
+                WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true, prompt: None };
+            RunningWork { origin: Some(origin), ..shell("sh_old", "ses_chat") }
+        };
+        let mut work = EngineWork::default();
+        assert!(work.take(1, 1, WorkReport::All(vec![found("codepuppy-ask")])));
+        for (seq, report) in [
+            (2, WorkReport::All(vec![found("build")])),
+            (3, WorkReport::Began(found("build"))),
+            (4, WorkReport::All(vec![shell("sh_old", "ses_chat")])),
+            (5, WorkReport::All(vec![found("build")])),
+        ] {
+            assert!(work.take(1, seq, report));
+            assert_eq!(work.basis_by_step(&sessions), None, "report {seq}: its step asked");
+        }
+        assert!(work.take(1, 6, WorkReport::Ended(shell("sh_old", "ses_chat"))));
+        assert_eq!(work.running().count(), 0);
     }
 
     /// `steps`, `sameRoot` and `mixedSessions` of the permission acceptance (EP-09): in one chat a step that asks and

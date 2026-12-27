@@ -69,7 +69,7 @@ use codepuppy_permissions::directory_fence::{
 };
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
-use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
+use codepuppy_permissions::network_activity::{EngineWork, RunningWork, WorkReport};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
@@ -732,8 +732,14 @@ impl KnownEngine {
             });
             runs == Some(false)
         };
+        // Only what begins now is known to come from a call that runs now.
+        let is_new = matches!(work, WorkReport::Began(_));
+        let at_work: Vec<_> = lock(&self.work).running().filter(|_| is_new).cloned().collect();
         // Asks the engine, so not under the lock.
-        let work = work.without(is_over).traced(|work| self.running.get()?.1.origin_of(work));
+        let work = work.without(is_over).traced(|work| {
+            let found = lock(&self.work).origin_of(work);
+            found.or_else(|| self.running.get()?.1.origin_of(work, &at_work))
+        });
         let ok = lock(&self.work).take(self.generation.get(), seq, work);
         self.vouch();
         NetworkActivityReply { seq, ok }

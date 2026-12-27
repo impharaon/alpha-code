@@ -285,6 +285,7 @@ fn a_command_outside_the_fence_gets_a_page_only_the_proxy_of_the_user_leads_to()
 #[test]
 fn a_step_in_ask_tier_still_asks_for_connections_after_another_window_switches_the_chat_to_auto() {
     use candidate::ENGINE_PATIENCE;
+    use codepuppy_contracts::entities::CanonicalDirectory;
     use codepuppy_desktop::application::approval_desk::ApprovalAsker;
     use codepuppy_session::timeline::ExecutionStatus;
     use codepuppy_storage::PolicyDocument;
@@ -298,15 +299,23 @@ fn a_step_in_ask_tier_still_asks_for_connections_after_another_window_switches_t
     choose_tier(&mut run.chat, PermissionTier::Ask);
 
     let project = PathBuf::from(machine.world.directory().as_str());
-    let (began, end_bg, ended) = (project.join("bg-began"), project.join("bg-end"), project.join("bg-ended"));
+    let [began, online, answered, end_bg, ended] =
+        ["bg-began", "bg-online", "bg-answered", "bg-end", "bg-ended"].map(|name| project.join(name));
+    let waits_for = |file: &Path| format!("until [ -e '{}' ]; do sleep 0.1; done", file.display());
+    let curl_cmd = |site: &str| format!("curl -s -m 20 -w 'proxy said %{{http_connect}}' https://{site}/");
     let bg_cmd = format!(
-        "touch '{}'; until [ -e '{}' ]; do sleep 0.1; done; touch '{}'",
-        began.display(),
-        end_bg.display(),
-        ended.display()
+        "touch '{began}'; {}; {} > '{answered}.part'; mv '{answered}.part' '{answered}'; {}; touch '{}'",
+        waits_for(&online),
+        curl_cmd("old.example.com"),
+        waits_for(&end_bg),
+        ended.display(),
+        began = began.display(),
+        answered = answered.display(),
     );
+    // The model gives its next call the same name.
+    let call = "call_1";
     machine.gateway.calls_next(
-        "call_ask_bg",
+        call,
         "shell",
         &json!({ "command": bg_cmd, "description": "ask bg", "background": true }),
     );
@@ -337,12 +346,11 @@ fn a_step_in_ask_tier_still_asks_for_connections_after_another_window_switches_t
     go_to_chat_alone(&mut second);
     choose_tier(&mut second, PermissionTier::Auto);
 
-    let curl_cmd = |site: &str| format!("curl -s -m 20 -w 'proxy said %{{http_connect}}' https://{site}/");
     let dialled_has =
         |needle: &str| machine.world.upstream.dialled.lock().unwrap().iter().any(|entry| entry.contains(needle));
 
     machine.gateway.calls_next(
-        "call_both",
+        call,
         "shell",
         &json!({ "command": curl_cmd("both.example.com"), "description": "connect both" }),
     );
@@ -363,25 +371,51 @@ fn a_step_in_ask_tier_still_asks_for_connections_after_another_window_switches_t
         shown.as_deref().is_some_and(|target| target.contains("both.example.com")),
         "expected egress card for both.example.com, got {shown:?}"
     );
-    let egress_requests: BTreeSet<_> = run
-        .host
-        .pending_approvals()
-        .into_iter()
-        .filter(|p| p.asker == ApprovalAsker::Egress)
-        .map(|p| p.request)
-        .collect();
-    assert_eq!(egress_requests.len(), 1, "exactly one question/request for the held connection");
+    let questions = || {
+        let asked = run.host.pending_approvals().into_iter().filter(|asked| asked.asker == ApprovalAsker::Egress);
+        asked.map(|asked| asked.request).collect::<BTreeSet<_>>().len()
+    };
+    assert_eq!(questions(), 1, "exactly one question/request for the held connection");
 
     press(&mut second, &card("allow-once"));
     until_within(&mut second, ENGINE_PATIENCE, "both finished after allow-once", |rt| {
         shows(rt, "both finished") && is_chat_idle(rt)
     });
     assert!(dialled_has("both.example.com"), "connection passes after allow-once");
+
+    // Another folder opens, so the extension says once more all that runs, now that a later step has a call of that name.
+    let other = project.with_file_name("another-folder");
+    std::fs::create_dir_all(&other).unwrap();
+    let other = CanonicalDirectory::new(other.canonicalize().unwrap().to_str().unwrap()).unwrap();
+    let mut third = opened(run.host.open_window_in(other).headless(VIEWPORT, Env::new(false, 2.0)));
+    go_to_chat_alone(&mut third);
+    machine.gateway.says_next("another folder answers");
+    fill(&mut third, COMPOSER, "hello");
+    press(&mut third, "conversation/send");
+    until_within(&mut third, ENGINE_PATIENCE, "an answer in another folder", |rt| {
+        shows(rt, "another folder answers") && is_chat_idle(rt)
+    });
+
+    // The old command goes online itself: it has the tier of its own step still.
+    std::fs::write(&online, "").unwrap();
+    until_within(&mut second, ENGINE_PATIENCE, "a card for the old command, or its answer", |rt| {
+        asks_for(rt).is_some() || answered.exists()
+    });
+    assert!(!dialled_has("old.example.com"), "it is held until the user answers");
+    let shown = asks_for(&second);
+    assert!(shown.as_deref().is_some_and(|target| target.contains("old.example.com")), "{shown:?}");
+    assert_eq!(questions(), 1);
+    press(&mut second, &card("allow-once"));
+    until_within(&mut second, ENGINE_PATIENCE, "the answer the old command got", |_| answered.exists());
+    assert!(dialled_has("old.example.com"), "it reached whom it called");
+    let said = std::fs::read_to_string(&answered).unwrap();
+    assert!(said.contains("proxy said 200"), "{said}");
+
     let passes_path = machine.world.root.compose().policy.path(PolicyDocument::EgressPasses).to_path_buf();
     let passes_before = std::fs::read_to_string(&passes_path).unwrap_or_default();
     assert!(
-        !passes_before.contains("both.example.com"),
-        "card-approved connection must not record an AllowAll pass: {passes_before}"
+        !passes_before.contains("both.example.com") && !passes_before.contains("old.example.com"),
+        "card-approved connections must not record an AllowAll pass: {passes_before}"
     );
 
     // Finish the Ask background command: it wakes the session once; after it ends, Auto passes without asking.

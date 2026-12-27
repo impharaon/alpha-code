@@ -216,13 +216,17 @@ pub(crate) fn extract_answered_text(tool: FirstPartyCloudTool, body: &[u8]) -> O
 
 impl RunActivity {
     pub(crate) fn of(run: &PendingRun, phase: RunPhase) -> Self {
+        let kind = run.order.as_ref().and_then(|order| order.kind.clone()).or_else(|| {
+            let parsed: serde_json::Value = serde_json::from_slice(run.request_body.as_deref()?).ok()?;
+            parsed.get("kind")?.as_str().map(str::to_owned)
+        });
         Self {
             request_id: run.request_id.clone(),
             account: run.account.clone(),
             tool: run.tool,
             job: run.job().cloned(),
             phase,
-            kind: run.order.as_ref().and_then(|order| order.kind.clone()),
+            kind,
             created_at: run.created_at,
             order: run.order.clone(),
             request_body: run.request_body.clone(),

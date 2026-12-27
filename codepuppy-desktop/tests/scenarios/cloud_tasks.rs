@@ -203,20 +203,52 @@ fn a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder()
 }
 
 /// Nobody hears whether the cloud took the task. It is asked for under its key until somebody does, and pressed
-/// once more it is the same task.
+/// once more it is the same task: without asking for a folder it already has, while one without a folder still asks.
 #[test]
 fn a_task_whose_answer_was_lost_is_started_once() {
     let world = World::new("cloud-task-lost");
-    let (_host, mut rt) = opened_on(&world);
+    let (host, mut rt) = opened_on(&world);
     fill(&mut rt, QUESTION, "What is new?");
     world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost, Fate::Lost, Fate::Lost].into());
-    let folder = world.folder.path.clone();
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
     start(&mut rt, START, Some(&folder));
     assert!(tells(&rt, Message::CloudTaskUnknownSend) && !is_running(&rt), "{:?}", drawn(&rt));
     assert_eq!((dispatched(&world).len(), world.platform.count(DISPATCH)), (1, 3));
-    start(&mut rt, START, Some(&folder));
+    press(&mut rt, START);
+    refresh(&mut rt);
+    assert!(rt.file_dialog().is_none(), "no folder dialog when the first send already has a folder");
+    settled(&mut rt);
     assert!(is_running(&rt), "{:?}", drawn(&rt));
     assert_eq!((dispatched(&world).len(), world.platform.count(DISPATCH)), (1, 4));
+
+    // When an unconfirmed task has no folder yet (such as one started from a chat), the folder dialog stays.
+    fill(&mut rt, CODE, "fn main() {}");
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost, Fate::Lost, Fate::Lost].into());
+    start(&mut rt, START_DOCS, Some(&folder));
+    assert_eq!((dispatched(&world).len(), world.platform.count(DISPATCH)), (2, 7));
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let ledger_path = world.root.path.join("state/cloud/pending-runs.json");
+    let mut ledger: Value = serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+    for run in ledger["runs"].as_array_mut().unwrap() {
+        if run["order"]["kind"] == json!("docs") {
+            run.as_object_mut().unwrap().remove("order");
+        }
+    }
+    std::fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "installed package card", |rt| element(rt, "app/package/all/package:cloud-tasks").is_some());
+    press(&mut rt, "app/package/all/package:cloud-tasks");
+    settled(&mut rt);
+
+    start(&mut rt, START_DOCS, Some(&folder));
+    assert_eq!((dispatched(&world).len(), world.platform.count(DISPATCH)), (2, 8));
+    host.shutdown(PATIENCE);
 }
 
 /// What the platform refuses is said with the way on, and the question is asked of nobody else.

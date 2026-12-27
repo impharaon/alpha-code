@@ -284,7 +284,7 @@ impl HostCore {
         }
     }
 
-    /// Asks for the folder of the results of the task at `index`, and sends it then.
+    /// Asks for the folder of the results of the task at `index` when it still needs one, and sends it.
     fn begin_task(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
         let shown = self.shown_tasks(window).into_iter().nth(index);
         let Some(ShownTask { key, form }) = shown.filter(|_| self.task_gate() == CloudTaskGate::Ready) else {
@@ -292,38 +292,50 @@ impl HostCore {
         };
         let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         let runs = self.runs_of_mine();
-        let is_begun = self.own::<CloudScope>().on_task(window, &key, |page| {
-            let run = page.run_for_form(&form, current.id.as_ref(), &runs);
-            let is_busy = matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending)
-                || run.is_some_and(|r| !r.may_begin_from_form());
-            let values = form.effective_values(&page.typed, run);
-            let Some(prepared) = form.prepare_or_reask(&values, run, &current).filter(|_| !is_busy) else {
-                return false;
-            };
-            (page.step, page.failure, page.is_quiet, page.is_copied) =
-                (TaskStep::Choosing { prepared }, None, false, false);
-            true
-        });
-        if is_begun == Some(true) {
-            self.windows.ask_system(window, SystemAsk::TaskFolder(key));
+        let needs_folder = self
+            .own::<CloudScope>()
+            .on_task(window, &key, |page| {
+                let run = page.run_for_form(&form, current.id.as_ref(), &runs);
+                let is_busy = matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending)
+                    || run.is_some_and(|r| !r.may_begin_from_form());
+                let values = form.effective_values(&page.typed, run);
+                let prepared = form.prepare_or_reask(&values, run, &current).filter(|_| !is_busy)?;
+                let needs_folder = prepared.needs_folder();
+                (page.step, page.failure, page.is_quiet, page.is_copied) =
+                    (TaskStep::Choosing { prepared }, None, false, false);
+                Some(needs_folder)
+            })
+            .flatten();
+        match needs_folder {
+            Some(true) => self.windows.ask_system(window, SystemAsk::TaskFolder(key)),
+            Some(false) => return self.send_task(window, key, None),
+            None => {}
         }
         Ok(())
     }
 
-    /// The folder for the results of the task `key` was chosen, or none was.
+    /// The folder for the results of the task `key` was chosen, or none was (or the task already has one).
     fn send_task(&mut self, window: WindowId, key: TaskKey, folder: Option<PathBuf>) -> Result<(), HostError> {
         let step = self.own::<CloudScope>().on_task(window, &key, |page| std::mem::take(&mut page.step));
-        let (Some(TaskStep::Choosing { prepared }), Some(folder)) = (step, folder) else { return Ok(()) };
+        let Some(TaskStep::Choosing { prepared }) = step else { return Ok(()) };
+        if prepared.needs_folder() && folder.is_none() {
+            return Ok(());
+        }
         let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         prepared.check_current(&current).map_err(HostError::Cloud)?;
         let account = prepared.account().clone();
         let desk = self.cloud_desk()?;
         let catalog = I18nCatalog::new(self.kernel.locale);
         let work = move |desk: &CloudDesk| {
-            let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
-                return binding::Sent::Failed(binding::no_folder());
+            let sent = match folder {
+                Some(folder) => {
+                    let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
+                        return binding::Sent::Failed(binding::no_folder());
+                    };
+                    desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx))
+                }
+                None => desk.run(|jobs, planner, ctx| jobs.send_task_kept(prepared, planner, ctx)),
             };
-            let sent = desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx));
             binding::sent(sent, &catalog)
         };
         self.submit(task_send_job(window, Some(key.clone()), account, desk, work))?;

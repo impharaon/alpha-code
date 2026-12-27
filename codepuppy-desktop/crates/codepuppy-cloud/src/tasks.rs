@@ -245,7 +245,14 @@ impl TaskForm {
     pub fn prepare(&self, values: &BTreeMap<String, String>, current: &AccountNow) -> Option<PreparedTask> {
         let account = current.id.clone()?;
         let task = self.compose(values)?;
-        Some(PreparedTask { task, kind: self.kind.clone(), account, epoch: current.epoch, resend_of: None })
+        Some(PreparedTask {
+            task,
+            kind: self.kind.clone(),
+            account,
+            epoch: current.epoch,
+            resend_of: None,
+            folder: None,
+        })
     }
 
     /// Restores the field values (`input.<field>`) from a persisted task request body so an
@@ -280,6 +287,7 @@ impl TaskForm {
                 account,
                 epoch: current.epoch,
                 resend_of: Some(run.request_id.clone()),
+                folder: run.order.as_ref().map(|order| order.folder.clone()),
             });
         }
         self.prepare(values, current)
@@ -295,6 +303,7 @@ pub struct PreparedTask {
     account: AccountId,
     epoch: AccountEpoch,
     resend_of: Option<RequestId>,
+    folder: Option<CanonicalDirectory>,
 }
 
 impl PreparedTask {
@@ -308,6 +317,12 @@ impl PreparedTask {
 
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    /// Whether a result folder still needs to be chosen before sending: false when asking again for
+    /// a task that already recorded its folder on the first send.
+    pub const fn needs_folder(&self) -> bool {
+        self.folder.is_none()
     }
 
     /// Verifies that the exact sign-in (`AccountEpoch` and `AccountId`) that started this task is
@@ -327,6 +342,7 @@ impl PreparedTask {
         folder: CanonicalDirectory,
     ) -> Result<(AccountId, CloudToolCall), DomainError> {
         self.check_current(current)?;
+        let folder = self.folder.unwrap_or(folder);
         let order = TaskOrder { kind: Some(self.kind), folder, session: None };
         let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task) };
         Ok((self.account, call))
@@ -361,6 +377,17 @@ impl CloudJobService {
             Some(first) => self.send_again(&first, &call, planner, ctx),
             None => self.call(&call, Hearer::Caller, planner, ctx).map(|answer| answer.outcome),
         }
+    }
+
+    /// Sends a re-asked `prepared` task that already carries its result folder from the first send.
+    pub fn send_task_kept(
+        &self,
+        prepared: PreparedTask,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
+        let folder = prepared.folder.clone().ok_or(DomainError::InvalidCall)?;
+        self.send_task(prepared, folder, planner, ctx)
     }
 
     /// The user wants `run` tried again. Nothing that was paid for is paid for a second time: what the cloud has is

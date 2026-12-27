@@ -196,11 +196,13 @@ fn a_task_asked_again_keeps_its_identity_and_a_new_wish_is_a_task_of_its_own() {
     assert_eq!(service.retry(&unheard), Retry::AskAgain(unheard.request_id.clone()));
 
     let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
+    assert!(!again.needs_folder(), "the first send already recorded its folder");
     send(&h, &service, (again, "/work/elsewhere"), Ok(CloudAnswer::Accepted { job: job("job_1") })).unwrap();
     assert_eq!((identity(1), entry().len()), (identity(0), 1), "one wish, one key, one entry, wherever its files go");
     assert_eq!(service.retry(&entry()[0]), Retry::Nothing, "it runs: there is nothing to ask for");
 
     let next = form.prepare_or_reask(&values, Some(&entry()[0]), &h.account.current()).unwrap();
+    assert!(next.needs_folder());
     send(&h, &service, (next, "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_2") })).unwrap();
     assert_ne!(identity(2).1, identity(0).1);
     assert_eq!(entry().len(), 2, "two equal wishes stay two");
@@ -214,6 +216,7 @@ fn a_task_asked_again_keeps_its_identity_and_a_new_wish_is_a_task_of_its_own() {
     service.call(&of_chat, Hearer::Engine, &CloudRequestPlanner::new(&limits, &consents), &h.ctx()).unwrap();
     let unheard = entry().into_iter().find(|run| run.phase == RunPhase::Unconfirmed).unwrap();
     let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
+    assert!(again.needs_folder(), "the chat named no folder, so one is still to be chosen");
     send(&h, &service, (again, "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_3") })).unwrap();
     assert_eq!((identity(4), entry().len()), (identity(3), 3));
     let folder = service.run(&unheard.request_id).unwrap().order.unwrap().folder;

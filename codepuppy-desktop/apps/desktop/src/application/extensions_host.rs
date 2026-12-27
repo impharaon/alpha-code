@@ -66,10 +66,11 @@ use codepuppy_extensions::admission::{
 };
 use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
 use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
-use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
+use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal};
+use codepuppy_extensions::catalog_shelf::{CatalogShelf, Offer};
 use codepuppy_extensions::catalog_trust::{
-    BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogTrustError, CatalogTrustState,
-    CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot, version_less,
+    BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
+    SignatureVerifierPort, SignedDocument, TrustRoot,
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
@@ -96,7 +97,7 @@ use codepuppy_extensions::governance::{
     InstallSubject, McpSkillConsentState, ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
-use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
+use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
@@ -770,13 +771,6 @@ impl CatalogFetch {
 
 type Files = BTreeMap<String, Vec<u8>>;
 
-/// A package a verified catalog offers, with the publication that vouches for it.
-#[derive(Clone)]
-struct Offer {
-    package: Arc<CatalogPackage>,
-    set: Arc<CoherentCatalogSet>,
-}
-
 /// Where the files of a package come from.
 enum PackageSource {
     Catalog(Offer),
@@ -1110,22 +1104,6 @@ struct PendingConsent {
 impl PendingConsent {
     fn subject(&self) -> InstallSubject {
         subject_of(&self.definition, project_in(&self.scope))
-    }
-}
-
-/// The catalog this host last verified. The trust in it outlives a failed refresh.
-#[derive(Default)]
-struct CatalogShelf {
-    trust: Option<CatalogTrustState>,
-    /// The publication `packages` are of.
-    set: Option<Arc<CoherentCatalogSet>>,
-    packages: Vec<Arc<CatalogPackage>>,
-}
-
-impl CatalogShelf {
-    fn offer(&self, id: &str) -> Option<Offer> {
-        let package = self.packages.iter().find(|package| package.definition.id.as_str() == id)?;
-        Some(Offer { package: Arc::clone(package), set: Arc::clone(self.set.as_ref()?) })
     }
 }
 
@@ -1898,8 +1876,8 @@ impl ExtensionsHost {
                 options: runtime
                     .map(|runtime| options_of(runtime, is_package_on(package), self.committed.secrets.of(&package.key)))
                     .unwrap_or_default(),
-                update: self.update_of(package),
-                is_withdrawn: self.is_withdrawn(package),
+                update: self.shelf.update_of(&package.key.id, &package.facts.version),
+                is_withdrawn: package.is_from_catalog && self.shelf.is_withdrawn(&package.key.id),
                 package: package.clone(),
             }
         });
@@ -1918,9 +1896,8 @@ impl ExtensionsHost {
             catalog: self.offered(),
             shelf: self
                 .shelf
-                .set
-                .as_ref()
-                .map(|_| self.shelf.packages.iter().map(|offer| offer.definition.id.clone()).collect()),
+                .has_catalog()
+                .then(|| self.shelf.packages().iter().map(|offer| offer.definition.id.clone()).collect()),
             consents: consents.collect(),
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
@@ -2134,8 +2111,8 @@ impl ExtensionsHost {
     /// Connects what the Customization Center needs from outside; `runtime` runs the connectors of
     /// this computer when there is a launcher for them.
     pub fn connect(&mut self, services: CustomizationServices, runtime: Option<ConnectorRuntime>) {
-        let trust = services.catalog.as_ref().map(|source| CatalogTrustState::new(source.roots.clone()));
-        self.shelf = CatalogShelf { trust, ..CatalogShelf::default() };
+        let shelf = services.catalog.as_ref().map(|source| CatalogShelf::new(source.roots.clone()));
+        self.shelf = shelf.unwrap_or_default();
         self.services = services;
         self.runtime = runtime;
     }
@@ -2143,45 +2120,21 @@ impl ExtensionsHost {
     /// Offers what was published before, until a refresh has what is published now: what the app came with, and
     /// in its place what was kept of the last refresh unless that is older. Asks nothing of the network.
     pub(super) fn take_up_kept_catalog(&mut self) {
-        let Some(source) = self.services.catalog.clone().filter(|_| self.shelf.set.is_none()) else { return };
+        let Some(source) = self.services.catalog.clone().filter(|_| !self.shelf.has_catalog()) else { return };
         let read = |path: &PathBuf| match read_raw(path) {
             Ok(RawReadOutcome::Bytes(file)) => kept_catalog::read(&file),
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
         let kept = self.roots.as_ref().and_then(|roots| read(&roots.catalog));
-        for KeptCatalog { publication, anchor } in source.shipped.and_then(kept_catalog::read).into_iter().chain(kept) {
-            let Some(mut trust) = self.shelf.trust.clone() else { return };
-            // One that does not hold leaves the shelf as it is: the refresh brings another.
-            if let Ok(set) = trust.restore(&publication, anchor.as_ref(), self.last_seen, source.verifier.as_ref())
-                && !self.is_behind(&trust, &set)
-                && self.fill_shelf(set).is_ok()
-            {
-                self.shelf.trust = Some(trust);
-            }
+        let ledger = self.store.existing().ok().flatten();
+        // One whose mark cannot be read may have gone any far.
+        let seen = |document: &str| match ledger.as_ref()?.channel_state(document) {
+            Ok(mark) => mark.map(|mark| mark.sequence),
+            Err(_) => Some(u64::MAX),
+        };
+        for kept in source.shipped.and_then(kept_catalog::read).into_iter().chain(kept) {
+            self.shelf.take_up(&kept, seen, self.last_seen, source.verifier.as_ref());
         }
-    }
-
-    /// Whether the ledger saw a later one of the documents of `set` than are in it.
-    fn is_behind(&self, trust: &CatalogTrustState, set: &CoherentCatalogSet) -> bool {
-        let Ok(Some(db)) = self.store.existing() else { return false };
-        let documents = [
-            ("trust", trust.committed_trust().map(|held| held.document.sequence)),
-            ("advisories", trust.committed_advisories().map(|held| held.document.sequence)),
-            ("snapshot", Some(set.snapshot.sequence)),
-            ("channel:stable", Some(set.metadata.sequence)),
-        ];
-        documents.into_iter().any(|(document, sequence)| match db.channel_state(document) {
-            Ok(seen) => seen.is_some_and(|seen| Some(seen.sequence) > sequence),
-            Err(_) => true,
-        })
-    }
-
-    fn fill_shelf(&mut self, set: CoherentCatalogSet) -> Result<(), CustomizationError> {
-        let catalog = PluginCatalog::read(&set.payload.body, &set.metadata.target.catalog_version)
-            .map_err(CustomizationError::CatalogUnreadable)?;
-        self.shelf.packages = catalog.packages.into_iter().map(Arc::new).collect();
-        self.shelf.set = Some(Arc::new(set));
-        Ok(())
     }
 
     /// Takes over what `previous` was connected to. Its connector instances worked for the ledger
@@ -2204,7 +2157,7 @@ impl ExtensionsHost {
 
     /// What a refresh asks the published catalog for.
     pub fn catalog_fetch(&self) -> Result<CatalogFetch, CustomizationError> {
-        match (&self.services.catalog, &self.shelf.trust) {
+        match (&self.services.catalog, self.shelf.trust()) {
             (Some(source), Some(trust)) => {
                 Ok(CatalogFetch { http: Arc::clone(&self.services.http), source: source.clone(), trust: trust.clone() })
             }
@@ -2222,56 +2175,21 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         let at = clock.now_utc();
         self.observe(at);
-        let (Some(source), Some(mut trust)) = (self.services.catalog.clone(), self.shelf.trust.clone()) else {
+        let (Some(source), Some(mut trust)) = (self.services.catalog.clone(), self.shelf.trust().cloned()) else {
             return Err(CustomizationError::NotConnected("plugin catalog"));
         };
         let marks = LedgerMarks::new(self.db(at)?, at);
         let set = trust.advance(candidate, clock, source.verifier.as_ref(), &marks);
         let refused = marks.refused();
         let anchor = trust.anchor().cloned();
-        self.shelf.trust = Some(trust);
-        if self.shelf.set.as_ref().is_some_and(|set| self.is_taken_back(set, at)) {
-            self.shelf.set = None;
-            self.shelf.packages.clear();
-        }
+        self.shelf.follow(trust, at, source.verifier.as_ref());
         let set = set.map_err(|error| refused.map_or(CustomizationError::CatalogUntrusted(error), Into::into))?;
-        self.fill_shelf(set)?;
+        self.shelf.fill(set).map_err(CustomizationError::CatalogUnreadable)?;
         // Without the copy the next start offers what the app came with until it refreshed.
         if let (Some(roots), Some(file)) = (&self.roots, kept_catalog::write(candidate, anchor.as_ref())) {
             write_durable(&roots.catalog, &file, Confidentiality::Ordinary, &PlatformWriteHardening).ok();
         }
         Ok(())
-    }
-
-    /// Whether the trust committed since no longer holds for the publication `set`.
-    fn is_taken_back(&self, set: &CoherentCatalogSet, now: UtcTimestamp) -> bool {
-        let (Some(trust), Some(source)) = (&self.shelf.trust, &self.services.catalog) else { return false };
-        trust.committed_trust().is_some() && trust.vouches_for(set, now, source.verifier.as_ref()).is_err()
-    }
-
-    /// Whether the catalog denies the package.
-    fn is_denied(&self, definition: &PackageDefinition) -> bool {
-        let advisories: Option<&CatalogAdvisoriesV1> =
-            self.shelf.trust.as_ref().and_then(|trust| trust.committed_advisories()).map(|held| &held.document);
-        advisories.is_some_and(|advisories| {
-            advisories.denying_package(&definition.id, &definition.content, &definition.file_digests()).is_some()
-        })
-    }
-
-    /// The version the catalog has of the installed `package` when it is a newer one.
-    fn update_of(&self, package: &LedgerPackage) -> Option<String> {
-        let offer = self.shelf.offer(package.key.id.as_str())?.package;
-        let version = &offer.definition.version;
-        let is_newer = version_less(&package.facts.version, version) && !self.is_denied(&offer.definition);
-        is_newer.then(|| version.clone())
-    }
-
-    /// Whether the catalog `package` came from does not offer it any more, in any version.
-    fn is_withdrawn(&self, package: &LedgerPackage) -> bool {
-        let offer = self.shelf.offer(package.key.id.as_str());
-        self.shelf.set.is_some()
-            && package.is_from_catalog
-            && offer.is_none_or(|offer| self.is_denied(&offer.package.definition))
     }
 
     /// The catalog without what is withdrawn and what is installed as it stands. A package whose code
@@ -2281,7 +2199,7 @@ impl ExtensionsHost {
             let decision = self.decide(&offer.definition, None, InstallConsent::Package, false);
             !matches!(decision, InstallDecision::Withdrawn | InstallDecision::IsThere)
         };
-        self.shelf.packages.iter().filter(stays).cloned().collect()
+        self.shelf.packages().iter().filter(stays).cloned().collect()
     }
 
     /// Decides the install of `definition` for `project`, by what is committed now.
@@ -2298,7 +2216,7 @@ impl ExtensionsHost {
             digest: definition.digest,
             runs_code: definition.host_code,
             consent,
-            withdrawn: self.is_denied(definition),
+            withdrawn: self.shelf.is_denied(definition),
             removed_since,
             held: held.map(|row| HeldPackage { digest: row.manifest_digest, consent: self.committed.consent_of(row) }),
         })
@@ -2485,12 +2403,12 @@ impl ExtensionsHost {
         }
         // A plugin made in a chat has to be packaged first, which only the kernel can.
         let HubInstallRef::Id { id } = &request.subject else { return Err(HubInstallRefusal::Unavailable) };
-        if request.connector.is_some() || self.shelf.packages.is_empty() {
+        if request.connector.is_some() || self.shelf.packages().is_empty() {
             return Err(HubInstallRefusal::Unavailable);
         }
         let offer = self.shelf.offer(id).ok_or(HubInstallRefusal::Invalid)?;
         let definition = &offer.package.definition;
-        if self.is_denied(definition) || definition.check_names().is_err() {
+        if self.shelf.is_denied(definition) || definition.check_names().is_err() {
             return Err(HubInstallRefusal::Unavailable);
         }
         let digest = definition.digest;
@@ -2606,9 +2524,11 @@ impl ExtensionsHost {
             return Ok(false);
         }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
-        // It may have been published again since, by a catalog that still holds.
-        let is_offered = self.shelf.packages.iter().any(|offer| offer.definition.digest == definition.digest);
-        if !is_offered && set.as_ref().is_some_and(|set| self.is_taken_back(set, at)) {
+        let is_taken_back = |set: &Arc<CoherentCatalogSet>| {
+            let source = self.services.catalog.as_ref();
+            source.is_some_and(|source| self.shelf.is_taken_back(definition, set, at, source.verifier.as_ref()))
+        };
+        if set.as_ref().is_some_and(is_taken_back) {
             return Err(CustomizationError::Withdrawn);
         }
         let removed_since = self.removals.removed_since(&key, *removals);

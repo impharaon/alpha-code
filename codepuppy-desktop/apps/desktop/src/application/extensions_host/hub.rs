@@ -19,7 +19,7 @@ impl ExtensionsHost {
         if let Some(error) = self.store.unavailable_error() {
             warnings.push(format!("package ledger unreadable: {error}"));
         }
-        if self.shelf.packages.is_empty() {
+        if self.shelf.packages().is_empty() {
             warnings.push(String::from("catalog unavailable: it was not refreshed since the app started"));
         }
         let view = self.view();
@@ -150,7 +150,7 @@ impl ExtensionsHost {
     pub fn hub_install_subject(&self, request: &HubInstallSubjectRequest) -> HubInstallSubjectReply {
         let known = match &request.subject {
             InstallSubjectRef::Reference(id) => {
-                self.shelf.packages.iter().any(|offer| offer.definition.id.as_str() == id)
+                self.shelf.packages().iter().any(|offer| offer.definition.id.as_str() == id)
             }
             InstallSubjectRef::Created(_) => true,
         };

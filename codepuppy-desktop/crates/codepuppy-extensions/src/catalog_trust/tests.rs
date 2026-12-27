@@ -13,7 +13,9 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::catalog_shelf::CatalogShelf;
 use crate::encoding::format_iso_utc;
+use crate::kept_catalog::KeptCatalog;
 
 const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
@@ -581,6 +583,102 @@ fn an_advisory_denies_the_package_it_names_and_not_the_catalog_that_lists_it() {
     assert_eq!(denied.advisory_id, "adv-001");
     assert!(advisories.denying_package(&fixture, &ContentDigest::new(sha256(b"next")), &[]).is_none());
     assert!(advisories.denying_package(&PackageId::new("package:other").unwrap(), &content, &[]).is_none());
+}
+
+/// The first `count` packages of the catalog alpha-web published, as the catalog `version`.
+fn listing(version: &str, count: usize) -> Vec<u8> {
+    let bundle = include_str!("../../../../tests/samples/catalog-v2/snapshot.json");
+    let bundle: Value = serde_json::from_str(bundle).unwrap();
+    let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
+    let mut payload: Value = serde_json::from_str(payload).unwrap();
+    payload["version"] = json!(version);
+    payload["packages"].as_array_mut().unwrap().truncate(count);
+    payload.to_string().into_bytes()
+}
+
+/// Takes in `candidate` as a refresh does.
+fn refresh(shelf: &mut CatalogShelf, w: &World, candidate: &CatalogCandidate) -> Result<(), CatalogTrustError> {
+    let mut trust = shelf.trust().unwrap().clone();
+    let set = trust.advance(candidate, &w.clock, &FakeEd25519, &w.store);
+    shelf.follow(trust, w.clock.now_utc(), &FakeEd25519);
+    shelf.fill(set?).unwrap();
+    Ok(())
+}
+
+#[test]
+fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, 2);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    let gone = PackageId::new("package:gone").unwrap();
+    assert!(!shelf.has_catalog() && !shelf.is_withdrawn(&gone), "nobody knows before there is one");
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let [one, other] = shelf.packages() else { panic!("two") };
+    let [one, other] = [one, other].map(|package| package.definition.clone());
+    let set = shelf.offer(one.id.as_str()).unwrap().set;
+    assert_eq!(shelf.update_of(&one.id, "0.0.0"), Some(one.version.clone()));
+    assert_eq!(shelf.update_of(&one.id, &one.version), None, "it is what is installed");
+    assert!(!shelf.is_withdrawn(&one.id) && shelf.is_withdrawn(&gone));
+
+    // The next one denies the one, and lists the other no more. The first still holds.
+    let mut advisory = pulled("adv-001", one.content.digest());
+    advisory["catalogId"] = json!(one.id.as_str());
+    let next = |seq: u64, trust: (SignedDocument, u64), version: &str| Publication {
+        seq,
+        adv_seq: seq,
+        version: version.to_owned(),
+        payload: listing(version, 1),
+        advisories: vec![advisory.clone()],
+        ..w.next(trust.0, trust.1, &w.a)
+    };
+    let denying = next(2, (w.first.trust.clone(), 1), "2026-07-05.10");
+    refresh(&mut shelf, &w, &denying.candidate(false)).unwrap();
+    assert!(shelf.is_denied(&one) && !shelf.is_denied(&other));
+    assert_eq!(shelf.update_of(&one.id, "0.0.0"), None);
+    assert!(shelf.is_withdrawn(&one.id) && shelf.is_withdrawn(&other.id));
+    let is_taken_back =
+        |shelf: &CatalogShelf, definition| shelf.is_taken_back(definition, &set, w.clock.now_utc(), &FakeEd25519);
+    assert_eq!([&one, &other].map(|definition| is_taken_back(&shelf, definition)), [false, false]);
+
+    // The first is taken back: what was begun from it goes on where the one that holds now offers the very same.
+    let revoking = |seq: u64, payloads: &[&[u8]]| {
+        let revoked =
+            |payload: &&[u8]| json!({ "sha256": sha256(payload).to_hex(), "reason": "key leak", "revokedAt": iso(T0) });
+        let trust = trust_doc(seq, &w.a, vec![w.a.entry(false)], payloads.iter().map(revoked).collect());
+        (w.a.sign(&trust), seq)
+    };
+    let third = next(3, revoking(2, &[&w.first.payload]), "2026-07-05.11");
+    refresh(&mut shelf, &w, &third.candidate(true)).unwrap();
+    assert_eq!([&one, &other].map(|definition| is_taken_back(&shelf, definition)), [false, true]);
+
+    // One that does not hold itself takes back the one that is offered, and nothing is left to go by.
+    let fourth = next(4, revoking(3, &[&w.first.payload, &third.payload]), "2026-07-05.8");
+    assert!(refresh(&mut shelf, &w, &fourth.candidate(true)).is_err());
+    assert!(!shelf.has_catalog() && shelf.packages().is_empty() && !shelf.is_withdrawn(&other.id));
+    assert!(is_taken_back(&shelf, &one));
+}
+
+#[test]
+fn a_kept_catalog_is_offered_unless_a_later_one_was_seen() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, 1);
+    let kept = KeptCatalog { publication: w.first.candidate(true), anchor: None };
+    let is_offered = |later: Option<&str>, kept: &KeptCatalog| {
+        let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+        let seen = |document: &str| Some(if later == Some(document) { 2 } else { 1 });
+        shelf.take_up(kept, seen, w.clock.now_utc(), &FakeEd25519);
+        assert_eq!(shelf.trust().unwrap().committed_trust().is_some(), shelf.has_catalog(), "all of it or nothing");
+        shelf.has_catalog()
+    };
+    assert!(is_offered(None, &kept));
+    for document in ["trust", "advisories", "snapshot", "channel:stable"] {
+        assert!(!is_offered(Some(document), &kept), "{document}");
+    }
+    let of_another = KeptCatalog {
+        anchor: None,
+        publication: Publication { signer: w.b.clone(), ..w.first.clone() }.candidate(true),
+    };
+    assert!(!is_offered(None, &of_another), "it does not hold");
 }
 
 #[test]

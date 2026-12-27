@@ -45,6 +45,7 @@ pub mod admission;
 pub mod archive;
 pub mod builtin;
 pub mod catalog;
+pub mod catalog_shelf;
 pub mod catalog_trust;
 pub mod change;
 pub mod connection;

@@ -494,4 +494,549 @@ mod tests {
         assert!(!stale_read.changed);
         assert_eq!(service.snapshot().custom_providers.as_ref().unwrap().entries().len(), 1);
     }
+
+    #[test]
+    fn own_service_forms_and_lists_agree_across_all_answer_orders() {
+        use codepuppy_contracts::entities::EngineGeneration;
+        use codepuppy_contracts::models::{EngineModelFacts, ModelId};
+        use serde_json::Value;
+
+        use crate::catalog_wire::ProviderProtocol;
+        use crate::custom_providers::{
+            CustomModelEntryV1, CustomProviderEntryV1, CustomProviderError, EndpointDraft, EndpointField, EndpointPart,
+        };
+        use crate::{AccountFacts, Command, ModelsService, RegistrationSource};
+
+        #[derive(Clone, Copy, Debug)]
+        enum AnswerOrder {
+            Direct,
+            EndpointsReadInterleaved,
+            ListsFetchInterleaved,
+            LateAnswersAfterCommit,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Scenario {
+            OwnSaveOk,
+            StoreFailed,
+            KeyStoreLocked,
+            CrashBetween,
+            SecondWindowEditsSameService,
+            ServiceDeletedMeanwhile,
+            RefreshLate,
+        }
+
+        struct FixedSource;
+        impl RegistrationSource for FixedSource {
+            fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+                Ok(EngineModelsSnapshot {
+                    generation: EngineGeneration::new(1),
+                    facts: EngineModelFacts::Ready(Vec::new()),
+                })
+            }
+        }
+
+        fn catalog_bytes(models: &[&str]) -> Vec<u8> {
+            const PRODUCER: &str = include_str!(
+                "../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+            );
+            let mut catalog = serde_json::from_str::<Value>(PRODUCER).unwrap()["value"].take();
+            catalog["data"].as_array_mut().unwrap().retain(|model| models.contains(&model["id"].as_str().unwrap()));
+            catalog.to_string().into_bytes()
+        }
+
+        fn entry(name: &str, url: &str, models: &[(&str, bool)], has_credential: bool) -> CustomProviderEntryV1 {
+            CustomProviderEntryV1 {
+                provider_id: ProviderId::new("my-lab").unwrap(),
+                display_name: name.to_owned(),
+                protocol: ProviderProtocol::OpenAiCompatible,
+                base_url: url.to_owned(),
+                models: models
+                    .iter()
+                    .map(|(id, image_input)| CustomModelEntryV1 {
+                        id: ModelId::new(*id).unwrap(),
+                        image_input: *image_input,
+                    })
+                    .collect(),
+                enabled: true,
+                has_credential,
+            }
+        }
+
+        const OLD_URL: &str = "https://lab.example.com/v1";
+        const NEW_URL: &str = "https://moved.example.com/v1";
+        const THIRD_URL: &str = "https://third.example.com/v1";
+
+        let orders = [
+            AnswerOrder::Direct,
+            AnswerOrder::EndpointsReadInterleaved,
+            AnswerOrder::ListsFetchInterleaved,
+            AnswerOrder::LateAnswersAfterCommit,
+        ];
+        let scenarios = [
+            Scenario::OwnSaveOk,
+            Scenario::StoreFailed,
+            Scenario::KeyStoreLocked,
+            Scenario::CrashBetween,
+            Scenario::SecondWindowEditsSameService,
+            Scenario::ServiceDeletedMeanwhile,
+            Scenario::RefreshLate,
+        ];
+
+        for order in orders {
+            for scenario in scenarios {
+                let e1 = AccountEpoch::new(1);
+                let lab = ProviderId::new("my-lab").unwrap();
+                let initial = entry("我的实验室", OLD_URL, &[("lab-large", false)], true);
+                let initial_list = CustomProvidersV1::new(vec![initial.clone()]).unwrap();
+
+                let mut service = ModelsService::new(Box::new(FixedSource), e1);
+                service.configure_start(true, false, e1);
+                service
+                    .apply(Command::AccountFactsArrived(AccountFacts {
+                        epoch: e1,
+                        logged_in: true,
+                        account_usable: true,
+                        verified: true,
+                    }))
+                    .unwrap();
+                let restore = service.endpoints_restore_ticket();
+                service
+                    .handle(Event::CustomEndpointsRestored {
+                        ticket: restore,
+                        switches_off: None,
+                        document: Ok(Some(initial_list.clone())),
+                    })
+                    .unwrap();
+                let keyed = BTreeSet::from([(lab.clone(), OLD_URL.to_owned())]);
+                service.sync_custom_credentials(&keyed);
+
+                // Optional concurrent tickets minted before a save begins, delivered at the order's point.
+                let pre_read = service.begin_endpoints_read().unwrap();
+                let asked = service.handle(Event::AskForLists { epoch: e1, now: at(1) }).unwrap();
+                let (pre_pf, pre_pr) = (asked.fetch_platform.unwrap(), asked.fetch_providers.unwrap());
+
+                let interleave = |svc: &mut ModelsService, at_order: AnswerOrder| {
+                    if matches!(
+                        (order, at_order),
+                        (AnswerOrder::EndpointsReadInterleaved, AnswerOrder::EndpointsReadInterleaved)
+                    ) {
+                        let out = svc
+                            .handle(Event::CustomEndpointsRead {
+                                ticket: pre_read,
+                                document: Ok(Some(initial_list.clone())),
+                            })
+                            .unwrap();
+                        assert!(!out.catalog_trouble_changed);
+                    }
+                    if matches!(
+                        (order, at_order),
+                        (AnswerOrder::ListsFetchInterleaved, AnswerOrder::ListsFetchInterleaved)
+                    ) {
+                        let p_out = svc
+                            .handle(Event::PlatformCatalogFetched {
+                                ticket: pre_pf,
+                                now: at(2),
+                                now_utc: UtcTimestamp::from_epoch_millis(2_000),
+                                result: Ok(catalog_bytes(&["glm-5.3"])),
+                            })
+                            .unwrap();
+                        assert!(!p_out.catalog_trouble_changed);
+                        let b_out = svc
+                            .handle(Event::ProvidersCatalogFetched {
+                                ticket: pre_pr,
+                                now: at(2),
+                                result: Err(FetchFailure { failure: ListFailure::Network, is_passing: true }),
+                            })
+                            .unwrap();
+                        assert!(!b_out.catalog_trouble_changed);
+                    }
+                };
+
+                match scenario {
+                    Scenario::OwnSaveOk => {
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        let mut d2 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::BaseUrl), true);
+                        d1.record(EndpointField::ApiKey, true);
+                        let pressed_rev = d1.begin_save(1);
+
+                        let (pending, move_from) =
+                            service.plan_service_save(Some(&lab), lab.clone(), NEW_URL.to_owned(), true, &d1);
+                        assert_eq!((pending.staged_key, pending.changed_key, move_from), (true, true, None));
+                        // Pending pair is invisible before both stores commit.
+                        assert_eq!(service.custom_service_state(&lab), Some((OLD_URL, true)));
+                        assert!(service.begin_endpoints_read().is_none() && service.active_service_digests().is_none());
+
+                        interleave(&mut service, AnswerOrder::EndpointsReadInterleaved);
+                        interleave(&mut service, AnswerOrder::ListsFetchInterleaved);
+
+                        let typed = entry("我的实验室", NEW_URL, &[("lab-large", false)], true);
+                        let saved = initial_list.with_its_key(d1.read(), typed.clone()).unwrap();
+                        let (settle_out, settlement) =
+                            service.settle_service_save(pending.op, CustomSaveOutcome::Saved(saved.clone()));
+                        assert!(!settle_out.changed && !settle_out.catalog_trouble_changed);
+                        assert_eq!(
+                            service.custom_service_state(&lab),
+                            Some((OLD_URL, true)),
+                            "still unseen before key commit"
+                        );
+                        assert_eq!(
+                            settlement,
+                            ServiceKeySettlement::Commit {
+                                op: pending.op,
+                                replaced_address: Some(OLD_URL.to_owned()),
+                                saved: saved.clone(),
+                                changed_key: true,
+                            }
+                        );
+
+                        let committed = service.handle(Event::ServicePairCommitted { saved }).unwrap();
+                        assert!(committed.changed && !committed.catalog_trouble_changed);
+                        service.sync_custom_credentials(&BTreeSet::from([(lab.clone(), NEW_URL.to_owned())]));
+                        if matches!(order, AnswerOrder::LateAnswersAfterCommit) {
+                            let late = service
+                                .handle(Event::CustomEndpointsRead {
+                                    ticket: pre_read,
+                                    document: Ok(Some(initial_list.clone())),
+                                })
+                                .unwrap();
+                            assert!(!late.changed, "pre-save read never rolls back committed service");
+                        }
+
+                        d1.end_save(1);
+                        assert_eq!(d1.commit_own_save(&typed, pressed_rev), [true; 5]);
+                        assert_eq!(d2.follow_external(&typed), Some([true; 5]));
+                        d2.note_key_changed();
+                        assert_eq!(d2.read().unwrap().base_url, NEW_URL);
+                        assert!(!d2.typed_address_before_key_change(NEW_URL, NEW_URL));
+                        assert_eq!(
+                            service.active_service_digests(),
+                            Some(std::collections::BTreeMap::from([(
+                                (lab.clone(), NEW_URL.to_owned()),
+                                typed.pair_digest()
+                            )]))
+                        );
+
+                        // Toggling off disables usable models without catalog trouble.
+                        let before = service.toggle_custom(lab.clone(), false).unwrap();
+                        assert_eq!(before, Some(BTreeSet::new()));
+                        assert_eq!(service.snapshot().custom_providers.as_ref().unwrap().usable().count(), 0);
+                    }
+                    Scenario::StoreFailed => {
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        let d2 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::BaseUrl), true);
+                        d1.record(EndpointField::ApiKey, true);
+                        let _ = d1.begin_save(1);
+
+                        let (pending, _) =
+                            service.plan_service_save(Some(&lab), lab.clone(), NEW_URL.to_owned(), true, &d1);
+                        interleave(&mut service, AnswerOrder::EndpointsReadInterleaved);
+                        interleave(&mut service, AnswerOrder::ListsFetchInterleaved);
+
+                        let (out, settlement) =
+                            service.settle_service_save(pending.op, CustomSaveOutcome::DefiniteFailure);
+                        assert!(out.changed && !out.catalog_trouble_changed);
+                        assert_eq!(settlement, ServiceKeySettlement::Abort { op: pending.op });
+                        d1.end_save(1);
+                        assert_eq!(d1.follow_external(&initial), Some([true, true, false, true, true]));
+                        assert_eq!(d2.read().unwrap().base_url, OLD_URL);
+                        assert_eq!(service.custom_service_state(&lab), Some((OLD_URL, true)));
+                        assert_eq!(
+                            service.active_service_digests(),
+                            Some(std::collections::BTreeMap::from([(
+                                (lab, OLD_URL.to_owned()),
+                                initial.pair_digest()
+                            )]))
+                        );
+                    }
+                    Scenario::KeyStoreLocked => {
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        let d2 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::BaseUrl), true);
+
+                        for has_typed_key in [false, true] {
+                            if has_typed_key {
+                                d1.record(EndpointField::ApiKey, true);
+                            }
+                            let _ = d1.begin_save(1);
+                            let (pending, move_from) = service.plan_service_save(
+                                Some(&lab),
+                                lab.clone(),
+                                NEW_URL.to_owned(),
+                                has_typed_key,
+                                &d1,
+                            );
+                            let expected_move = (!has_typed_key).then(|| (lab.clone(), OLD_URL.to_owned()));
+                            assert_eq!(
+                                (pending.staged_key, pending.changed_key, move_from),
+                                (true, has_typed_key, expected_move),
+                                "{order:?} typed_key={has_typed_key}"
+                            );
+                            interleave(&mut service, AnswerOrder::EndpointsReadInterleaved);
+                            interleave(&mut service, AnswerOrder::ListsFetchInterleaved);
+
+                            let aborted = service.abort_unwritten_service_save(pending.op);
+                            assert_eq!(aborted, ServiceKeySettlement::Abort { op: pending.op });
+                            d1.end_save(1);
+                        }
+                        assert_eq!(service.custom_service_state(&lab), Some((OLD_URL, true)));
+                        assert_eq!(d2.read().unwrap().base_url, OLD_URL);
+                        assert_eq!(
+                            service.active_service_digests(),
+                            Some(std::collections::BTreeMap::from([(
+                                (lab, OLD_URL.to_owned()),
+                                initial.pair_digest()
+                            )]))
+                        );
+                    }
+                    Scenario::CrashBetween => {
+                        let target_url = match order {
+                            AnswerOrder::Direct | AnswerOrder::ListsFetchInterleaved => NEW_URL,
+                            AnswerOrder::EndpointsReadInterleaved | AnswerOrder::LateAnswersAfterCommit => OLD_URL,
+                        };
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::BaseUrl), target_url != OLD_URL);
+                        d1.record(EndpointField::Part(EndpointPart::Models), true);
+                        d1.record(EndpointField::ApiKey, true);
+                        let _ = d1.begin_save(1);
+
+                        let (pending, _) =
+                            service.plan_service_save(Some(&lab), lab.clone(), target_url.to_owned(), true, &d1);
+                        assert!(pending.staged_key);
+                        interleave(&mut service, AnswerOrder::EndpointsReadInterleaved);
+                        // Before endpoint write/commit, active state remains the old pair.
+                        assert_eq!(service.custom_service_state(&lab), Some((OLD_URL, true)));
+                        assert_eq!(
+                            service.snapshot().custom_providers.as_ref().unwrap().entries()[0].models[0].id.as_str(),
+                            "lab-large"
+                        );
+
+                        // Cold restart restores only the committed endpoint digest, so orphan staged keys reconcile out.
+                        let mut restarted = ModelsService::new(Box::new(FixedSource), e1);
+                        let ticket = restarted.endpoints_restore_ticket();
+                        restarted
+                            .handle(Event::CustomEndpointsRestored {
+                                ticket,
+                                switches_off: None,
+                                document: Ok(Some(initial_list.clone())),
+                            })
+                            .unwrap();
+                        assert_eq!(restarted.custom_service_state(&lab), Some((OLD_URL, true)));
+                        assert_eq!(
+                            restarted.active_service_digests(),
+                            Some(std::collections::BTreeMap::from([(
+                                (lab, OLD_URL.to_owned()),
+                                initial.pair_digest()
+                            )]))
+                        );
+                    }
+                    Scenario::SecondWindowEditsSameService => {
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::Name), true);
+                        d1.record(EndpointField::Part(EndpointPart::Images), true);
+
+                        let mut d2 = EndpointDraft::over(Some(initial.clone()));
+                        d2.record(EndpointField::Part(EndpointPart::Name), true);
+                        d2.record(EndpointField::Part(EndpointPart::BaseUrl), true);
+                        d2.record(EndpointField::Part(EndpointPart::Models), true);
+                        d2.record(EndpointField::ApiKey, true);
+                        let _ = d2.begin_save(2);
+
+                        let (p2, _) = service.plan_service_save(Some(&lab), lab.clone(), NEW_URL.to_owned(), true, &d2);
+                        interleave(&mut service, AnswerOrder::EndpointsReadInterleaved);
+                        interleave(&mut service, AnswerOrder::ListsFetchInterleaved);
+
+                        let typed2 = entry("二窗实验室", NEW_URL, &[("lab-large", false), ("lab-small", false)], true);
+                        let saved2 = initial_list.with_its_key(d2.read(), typed2.clone()).unwrap();
+                        let (_, s2) = service.settle_service_save(p2.op, CustomSaveOutcome::Saved(saved2.clone()));
+                        assert!(matches!(s2, ServiceKeySettlement::Commit { changed_key: true, .. }));
+                        let committed2 = service.handle(Event::ServicePairCommitted { saved: saved2.clone() }).unwrap();
+                        assert!(committed2.changed && !committed2.catalog_trouble_changed);
+                        d2.end_save(2);
+
+                        // d1 keeps touched Name & Images, adopts untouched BaseUrl & Models, and records key change.
+                        assert_eq!(d1.follow_external(&typed2), Some([false, true, true, true, false]));
+                        d1.note_key_changed();
+                        assert_eq!(d1.read().unwrap().base_url, NEW_URL);
+
+                        // Blank key after seeing NEW_URL: d1 types THIRD_URL; key move is authorized!
+                        d1.record(EndpointField::Part(EndpointPart::BaseUrl), true);
+                        let _ = d1.begin_save(3);
+                        let (p3a, move3a) =
+                            service.plan_service_save(Some(&lab), lab.clone(), THIRD_URL.to_owned(), false, &d1);
+                        assert_eq!(
+                            (p3a.staged_key, p3a.changed_key, move3a),
+                            (true, false, Some((lab.clone(), NEW_URL.to_owned())))
+                        );
+                        let typed1_third =
+                            entry("我的实验室二号", THIRD_URL, &[("lab-large", true), ("lab-small", false)], true);
+                        let Err(CustomProviderError::Changed(clash)) = saved2.with(d1.read(), typed1_third.clone())
+                        else {
+                            panic!("expected 3-way Name clash");
+                        };
+                        assert_eq!(clash.parts, vec![EndpointPart::Name]);
+                        assert_eq!(clash.stored.as_ref().unwrap().display_name, "二窗实验室");
+                        let (_, abort3a) = service.settle_service_save(
+                            p3a.op,
+                            CustomSaveOutcome::Refused(
+                                CustomProviderError::Changed(clash.clone()),
+                                Some(saved2.clone()),
+                            ),
+                        );
+                        assert_eq!(abort3a, ServiceKeySettlement::Abort { op: p3a.op });
+                        d1.end_save(3);
+
+                        // Confirming over clash.stored moves the key to THIRD_URL.
+                        d1.set_read(clash.stored);
+                        let _ = d1.begin_save(4);
+                        let (p3b, move3b) =
+                            service.plan_service_save(Some(&lab), lab.clone(), THIRD_URL.to_owned(), false, &d1);
+                        assert_eq!(move3b, Some((lab.clone(), NEW_URL.to_owned())));
+                        let saved3 = saved2.with(d1.read(), typed1_third.clone()).unwrap();
+                        let (_, commit3b) =
+                            service.settle_service_save(p3b.op, CustomSaveOutcome::Saved(saved3.clone()));
+                        assert_eq!(
+                            commit3b,
+                            ServiceKeySettlement::Commit {
+                                op: p3b.op,
+                                replaced_address: Some(NEW_URL.to_owned()),
+                                saved: saved3.clone(),
+                                changed_key: false,
+                            }
+                        );
+                        service.handle(Event::ServicePairCommitted { saved: saved3 }).unwrap();
+                        assert_eq!(service.custom_service_state(&lab), Some((THIRD_URL, true)));
+                    }
+                    Scenario::ServiceDeletedMeanwhile => {
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::Models), true);
+                        d1.record(EndpointField::ApiKey, true);
+
+                        let empty = CustomProvidersV1::default();
+                        service
+                            .handle(Event::CustomSaveSettled { outcome: CustomSaveOutcome::Saved(empty.clone()) })
+                            .unwrap();
+                        assert!(service.snapshot().custom_providers.as_ref().unwrap().entries().is_empty());
+
+                        let _ = d1.begin_save(1);
+                        let (pending, _) =
+                            service.plan_service_save(Some(&lab), lab.clone(), OLD_URL.to_owned(), true, &d1);
+                        interleave(&mut service, AnswerOrder::EndpointsReadInterleaved);
+                        interleave(&mut service, AnswerOrder::ListsFetchInterleaved);
+
+                        let typed = entry("我的实验室", OLD_URL, &[("lab-next", false)], true);
+                        let Err(CustomProviderError::Changed(clash)) = empty.with_its_key(d1.read(), typed) else {
+                            panic!("expected deleted-service clash");
+                        };
+                        assert_eq!((clash.stored.clone(), clash.parts.clone()), (None, Vec::new()));
+                        let (_, settlement) = service.settle_service_save(
+                            pending.op,
+                            CustomSaveOutcome::Refused(CustomProviderError::Changed(clash), Some(empty)),
+                        );
+                        assert_eq!(settlement, ServiceKeySettlement::Abort { op: pending.op });
+                        d1.end_save(1);
+                        d1.set_read(None);
+                        assert!(d1.read().is_none());
+                        assert_eq!(service.active_service_digests(), Some(std::collections::BTreeMap::new()));
+                    }
+                    Scenario::RefreshLate => {
+                        let stale_fetch = service.ensure_platform_ticket(e1);
+                        let stale_provider = ProviderFetchTicket { seq: 999 };
+                        let stale_reg = RegistrationTicket { epoch: e1, seen: 0 };
+                        let stale_read = service.begin_endpoints_read().unwrap();
+                        let stale_stored_cat = service.stored_catalog_ticket();
+                        let stale_stored_models = service.stored_models_ticket();
+
+                        let e2 = AccountEpoch::new(2);
+                        service.apply(Command::AccountChanged(e2)).unwrap();
+                        service
+                            .apply(Command::AccountFactsArrived(AccountFacts {
+                                epoch: e2,
+                                logged_in: true,
+                                account_usable: true,
+                                verified: true,
+                            }))
+                            .unwrap();
+                        let applied = service
+                            .handle(Event::PlatformCatalogApplied { bytes: catalog_bytes(&["qwen4-max"]) })
+                            .unwrap();
+                        assert_eq!(applied.keep_platform_bytes, Some(catalog_bytes(&["qwen4-max"])));
+
+                        let mut d1 = EndpointDraft::over(Some(initial.clone()));
+                        d1.record(EndpointField::Part(EndpointPart::BaseUrl), true);
+                        d1.record(EndpointField::ApiKey, true);
+                        let pressed = d1.begin_save(1);
+                        let (pending, _) =
+                            service.plan_service_save(Some(&lab), lab.clone(), NEW_URL.to_owned(), true, &d1);
+                        interleave(&mut service, AnswerOrder::ListsFetchInterleaved);
+                        let typed = entry("我的实验室", NEW_URL, &[("lab-large", false)], true);
+                        let saved = initial_list.with_its_key(d1.read(), typed.clone()).unwrap();
+                        let (_, settlement) =
+                            service.settle_service_save(pending.op, CustomSaveOutcome::Saved(saved.clone()));
+                        assert!(matches!(settlement, ServiceKeySettlement::Commit { .. }));
+                        service.handle(Event::ServicePairCommitted { saved }).unwrap();
+                        d1.end_save(1);
+                        d1.commit_own_save(&typed, pressed);
+
+                        let mut reopened = EndpointDraft::over(Some(typed));
+                        for late in [
+                            Event::StoredPlatformCatalogRead {
+                                ticket: stale_stored_cat,
+                                bytes: Some(catalog_bytes(&["glm-5.3"])),
+                                written_at: Some(UtcTimestamp::from_epoch_millis(1_000)),
+                            },
+                            Event::StoredModelsRead {
+                                ticket: stale_stored_models,
+                                stored: Some(Box::new(StoredModels::of_catalogs(
+                                    Some(&catalog_bytes(&["glm-5.3"])),
+                                    None,
+                                ))),
+                                last_used: None,
+                            },
+                            Event::PlatformCatalogFetched {
+                                ticket: stale_fetch,
+                                now: at(9),
+                                now_utc: UtcTimestamp::from_epoch_millis(9_000),
+                                result: Ok(catalog_bytes(&["glm-5.3"])),
+                            },
+                            Event::ProvidersCatalogFetched {
+                                ticket: stale_provider,
+                                now: at(9),
+                                result: Err(FetchFailure { failure: ListFailure::Network, is_passing: false }),
+                            },
+                            Event::RegistrationRead {
+                                ticket: stale_reg,
+                                current_seen: 0,
+                                found: Err(CatalogError::Unavailable),
+                            },
+                            Event::CustomEndpointsRead { ticket: stale_read, document: Ok(Some(initial_list)) },
+                        ] {
+                            let out = service.handle(late).unwrap();
+                            assert!(
+                                !out.changed && out.keep_platform_bytes.is_none() && out.follow_custom.is_none(),
+                                "{order:?} late refresh must change nothing"
+                            );
+                        }
+                        if let Some(now) = service.snapshot().custom_providers.as_ref().and_then(|l| l.get(&lab)) {
+                            reopened.follow_external(now);
+                        }
+                        let ids: Vec<&str> = service
+                            .catalog_facts()
+                            .catalog
+                            .as_ref()
+                            .unwrap()
+                            .platform_models
+                            .iter()
+                            .map(|m| m.id.as_str())
+                            .collect();
+                        assert_eq!(ids, ["qwen4-max"]);
+                        assert_eq!(service.custom_service_state(&lab), Some((NEW_URL, true)));
+                        assert_eq!(reopened.read().unwrap().base_url, NEW_URL);
+                    }
+                }
+            }
+        }
+    }
 }

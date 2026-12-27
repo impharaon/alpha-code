@@ -77,7 +77,7 @@ impl HostCore {
                 None
             })
         };
-        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold().by_itself();
+        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold().draws_what_it_says().by_itself();
         // One the lane has no room for is offered with the next poll.
         if self.queue(write.if_lost(|own, _, _| own.kept.files.not_begun())).is_err() {
             return false;

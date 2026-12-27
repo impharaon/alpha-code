@@ -1047,13 +1047,14 @@ impl SessionService {
         Ok(Some(EngineControl::CancelQueued { session, item: item.clone() }))
     }
 
-    /// The user wants the message `item` sent now, in `tier` when the chat may be in another one.
+    /// The user wants the message `item` sent now, in `tier`: whichever engine it goes to has it in that.
     pub(crate) fn wants_now(&mut self, item: &InboxItemId, tier: Option<PermissionTier>) {
         let Ok(id) = MessageId::new(item.as_str()) else { return };
         if !self.set_outgoing_wish(&id, OutgoingWish::Now) {
             return;
         }
-        if let Some((rec, tier)) = self.snapshot.outgoing.get_mut(&id).zip(tier) {
+        let is_another = |rec: &&mut OutgoingRecord| rec.submission.tier != tier;
+        if let Some((rec, tier)) = self.snapshot.outgoing.get_mut(&id).filter(is_another).zip(tier) {
             let agent = agent_of_tier(tier, Some(ENGINE_AGENT)).map(ToOwned::to_owned);
             (rec.submission.tier, rec.submission.agent) = (Some(tier), agent);
         }
@@ -1509,7 +1510,6 @@ impl SessionService {
             seq: self.handed_over_at(&rec.submission.message_id, rec.pressed),
             sent_before: None,
             sent_before_seq: None,
-            prior_unconfirmed_tier: None,
             repeats: rec.repeats.clone(),
             unclear: rec.unclear.clone(),
             ends_edit: rec.ends_edit,

@@ -51,7 +51,7 @@ use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
     DraftKey, HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort,
     QueuedProbe, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, TierAsked,
-    tier_of_submission, wider_tier,
+    is_wider, tier_of_submission,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -883,25 +883,23 @@ impl SessionService {
         let Snapshot { outgoing, submissions, .. } = &self.snapshot;
         self.handed_over.retain(|sent, _| outgoing.contains_key(sent) || submissions.contains_key(sent));
         self.handed_over.insert(message_id.clone(), seq.clone());
-        let (unconfirmed, sent_before, sent_before_seq, prior_unconfirmed_tier) = self
-            .snapshot
-            .submissions
-            .get(&message_id)
-            .map(|before| match before.state {
-                SubmissionState::Unconfirmed { cause } => {
-                    let wider = wider_tier(tier_of_submission(&before.submission), before.prior_unconfirmed_tier);
-                    (Some(cause), Some(before.submission.clone()), Some(before.seq.clone()), wider)
-                }
-                SubmissionState::Sending => (
-                    before.unconfirmed,
-                    before.sent_before.clone(),
-                    before.sent_before_seq.clone(),
-                    before.prior_unconfirmed_tier,
-                ),
-                // The one before that nobody heard of can arrive still.
-                SubmissionState::Rejected { .. } => (before.unconfirmed, None, None, None),
-            })
-            .unwrap_or((None, None, None, None));
+        let before = self.snapshot.submissions.get(&message_id);
+        let (unconfirmed, sent_before, sent_before_seq) = match before {
+            Some(before) if before.is_on_its_way() => {
+                (before.unconfirmed, before.sent_before.clone(), before.sent_before_seq.clone())
+            }
+            // It can arrive still, also when a later attempt was refused.
+            Some(before) if before.is_unknown() => {
+                let sent = before.sent_before.as_ref().filter(|sent| is_wider(sent, &before.submission));
+                let sent = sent.unwrap_or(&before.submission).clone();
+                let cause = match before.state {
+                    SubmissionState::Unconfirmed { cause } => Some(cause),
+                    _ => before.unconfirmed,
+                };
+                (cause, Some(sent), Some(before.seq.clone()))
+            }
+            _ => (None, None, None),
+        };
         let state = SubmissionState::Sending;
         let is_stopped = false;
         let record = SubmissionRecord {
@@ -914,7 +912,6 @@ impl SessionService {
             seq,
             sent_before,
             sent_before_seq,
-            prior_unconfirmed_tier,
             repeats,
             unclear,
             ends_edit,
@@ -1041,19 +1038,13 @@ impl SessionService {
                 failure
             }
             _ => {
-                if found_before_send
-                    && let Some(record) = self.snapshot.submissions.get_mut(message_id)
-                    && record.forget_last_attempt()
-                {
-                    record.prior_unconfirmed_tier = None;
+                if found_before_send && let Some(record) = self.snapshot.submissions.get_mut(message_id) {
+                    record.forget_last_attempt();
                 }
                 return self.settle_admitted(message_id);
             }
         };
         let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
-        if !found_before_send {
-            record.sent_before = None;
-        }
         let (message_id, was_on_its_way) = (message_id.clone(), record.is_on_its_way());
         let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
         let error = match (failure, record.state) {
@@ -1074,6 +1065,8 @@ impl SessionService {
         if was_on_its_way {
             self.comes_back(&message_id);
         }
+        // That attempt alone is over.
+        self.snapshot.submissions.get_mut(&message_id).map(SubmissionRecord::forget_last_attempt);
         // One that was not the last (or whose window already closed) has nothing left to reconcile on a page and is
         // dropped; the caller still learns of the refusal and parks it for the chat.
         let landed_key = self.snapshot.submissions.get(&message_id).map(|record| record.key.clone()).unwrap_or(key);
@@ -1943,7 +1936,7 @@ impl SessionService {
         let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? else {
             return Ok(());
         };
-        self.wants_now(&item, chosen);
+        self.wants_now(&item, tier);
         if let Some(tier) = chosen {
             self.asks_for_tier(asked_in, session, Some(item), tier);
         }

@@ -1344,7 +1344,6 @@ impl SessionService {
             unconfirmed: Some(cause),
             sent_before: None,
             sent_before_seq: None,
-            prior_unconfirmed_tier: None,
             comments: sent.comments,
             repeats,
             unclear,

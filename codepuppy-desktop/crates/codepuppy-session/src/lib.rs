@@ -194,14 +194,11 @@ pub struct SubmissionRecord {
     pub(crate) pressed: Press,
     /// When this submission attempt was sent.
     pub(crate) seq: HandOver,
-    /// The submission actually sent in an earlier unconfirmed attempt of this same id, kept while a retry is
-    /// on its way so finding it already admitted settles the tier and execution agent that really ran.
+    /// What an earlier attempt of this same id was sent as that nobody heard of, the one in the widest tier: what the
+    /// engine has is no less than that, whatever becomes of a later attempt, until it is known.
     pub(crate) sent_before: Option<PromptSubmissionSnapshot>,
-    /// When the earlier unconfirmed attempt in `sent_before` (or `prior_unconfirmed_tier`) was sent.
+    /// When the last of those attempts was sent.
     pub(crate) sent_before_seq: Option<HandOver>,
-    /// Widest tier of any earlier unconfirmed attempt of this same message id, preserved even if a retry also
-    /// ends unconfirmed so a narrower unanswered retry never hides a wider earlier attempt.
-    pub(crate) prior_unconfirmed_tier: Option<PermissionTier>,
     /// The comments on lines that went along.
     pub(crate) comments: comments::Claim,
     /// The messages that came back whose words it repeats.
@@ -264,13 +261,10 @@ pub(crate) fn tier_of_submission(submission: &PromptSubmissionSnapshot) -> Optio
     submission.tier.or_else(|| submission.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent))))
 }
 
-/// The wider of two optional permission tiers.
-pub(crate) fn wider_tier(a: Option<PermissionTier>, b: Option<PermissionTier>) -> Option<PermissionTier> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if tier_rank(x) >= tier_rank(y) { x } else { y }),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
+/// Whether `one` was sent in a wider tier than `other`.
+pub(crate) fn is_wider(one: &PromptSubmissionSnapshot, other: &PromptSubmissionSnapshot) -> bool {
+    let rank = |sent: &PromptSubmissionSnapshot| tier_of_submission(sent).map(tier_rank);
+    rank(one) > rank(other)
 }
 
 /// Which press of send it was: the higher, the later. They are counted in the document that has the messages on their
@@ -702,7 +696,7 @@ impl Snapshot {
     /// Whether an engine may have `record`, which nobody confirmed, in the chat of `key`.
     fn may_be_taken(&self, record: &SubmissionRecord, key: &DraftKey) -> bool {
         let session = key.session.as_ref();
-        !matches!(record.state, SubmissionState::Rejected { .. })
+        (record.is_on_its_way() || record.is_unknown())
             && (record.key == *key || session.is_some() && record.submission.session_id.as_ref() == session)
     }
 
@@ -736,8 +730,7 @@ impl Snapshot {
                 include(tier);
             }
             if *record.sent_before_seq.as_ref().unwrap_or(&record.seq) > confirmed_seq
-                && let Some(tier) =
-                    record.sent_before.as_ref().and_then(tier_of_submission).or(record.prior_unconfirmed_tier)
+                && let Some(tier) = record.sent_before.as_ref().and_then(tier_of_submission)
             {
                 include(tier);
             }

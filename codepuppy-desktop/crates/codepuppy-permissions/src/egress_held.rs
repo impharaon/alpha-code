@@ -380,17 +380,17 @@ impl EgressState {
         (true, notices)
     }
 
-    /// Refuses the connections of `request`. Subsequent connections to the destination ask again.
+    /// Refuses the connections of `request`, and says so while one waits: to those that are gone it is no news that they
+    /// were not let through. Subsequent connections to the destination ask again.
     pub fn deny(&mut self, request: &ApprovalRequestId, clock: &dyn ClockPort) -> Vec<EgressNotice> {
         let now = clock.monotonic();
         let mut asked = self.questions.iter_mut().filter(|question| &question.held.request == request);
         let refused = asked.find(|question| question.allowed.is_none());
-        let notices = if let Some(question) = refused {
+        let is_heard = refused.is_some_and(|question| {
             question.answered(false, now);
-            self.say(request, EgressWord::UserDenied)
-        } else {
-            Vec::new()
-        };
+            question.waiting > 0
+        });
+        let notices = if is_heard { self.say(request, EgressWord::UserDenied) } else { Vec::new() };
         self.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
         self.revision += 1;
         notices
@@ -884,10 +884,10 @@ mod tests {
         assert_eq!(state.held(&open), [], "nothing waits, and nothing was left unanswered");
     }
 
-    /// The card stays after its connection ran out. Whoever heard then that nobody decided hears what the user says
-    /// after all (BR-09, AC-18), and that a try is worth it again.
+    /// The card stays after its connection ran out. Whoever heard then that nobody decided hears when the user allows it
+    /// after all: a try is worth it again (BR-09, AC-18).
     #[test]
-    fn what_the_user_says_is_told_as_he_says_it_also_when_nothing_waits_for_it_any_more() {
+    fn what_the_user_says_is_told_as_he_says_it_and_a_late_refusal_is_no_news() {
         let clock = clock();
         let words = |notices: &[EgressNotice]| notices.iter().map(|notice| notice.word).collect::<Vec<_>>();
         let (open, api) = ([F1], dest("api.example.com", 443));
@@ -913,7 +913,8 @@ mod tests {
                 } else {
                     state.deny(&card, &clock)
                 };
-                assert_eq!(words(&said), [word], "waits: {waits}");
+                let is_news = waits || is_allowed;
+                assert_eq!(words(&said), if is_news { vec![word] } else { Vec::new() }, "waits: {waits}");
                 if waits {
                     let (_, said) = state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open).unwrap();
                     assert_eq!(said, [], "it is no news as the connection ends");

@@ -6,6 +6,7 @@
 use std::io::ErrorKind;
 
 use codepuppy_engine::jsonc::parse_jsonc;
+use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::project_extensions::{
     Asks, PROJECT_FOLDER, PROJECT_PLUGINS, PROJECT_SETTINGS, ProjectExtensions,
 };
@@ -19,6 +20,9 @@ use super::*;
 
 /// The largest settings of a project that are read.
 const SETTINGS_CAP: u64 = 4 * 1024 * 1024;
+
+/// After how long a project is looked at again that could not be read.
+const AGAIN_SECONDS: u32 = 5;
 
 /// What a window asks about the project of its chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,93 +45,111 @@ pub enum ProjectAnswer {
     Run(bool),
 }
 
+/// What there is to ask about a project, as far as that can be told now.
+type Asked = Result<Option<ProjectQuestion>, CustomizationError>;
+
 /// How far a window is with the project of its chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectAsked {
     /// The project that was looked at since the window came into it.
     entered: Option<CanonicalDirectory>,
-    question: Option<ProjectQuestion>,
+    question: Known<Option<ProjectQuestion>>,
+    /// When it is looked at again, which could not be read.
+    again: Option<MonotonicInstant>,
 }
 
 impl ProjectAsked {
     pub const fn question(&self) -> Option<&ProjectQuestion> {
-        self.question.as_ref()
+        self.question.get().as_ref()
     }
 
     /// The window is in `folder` now, if in any. Whether it asked about another one, which is over.
     fn is_in(&mut self, folder: Option<&CanonicalDirectory>) -> bool {
-        if self.entered.as_ref() == folder {
-            return false;
-        }
-        self.entered = None;
-        self.question.take_if(|asked| Some(&asked.directory) != folder).is_some()
+        let is_it = |own: &CanonicalDirectory| Some(own) == folder;
+        let is_same =
+            self.entered.as_ref().is_none_or(is_it) && self.question().is_none_or(|asked| is_it(&asked.directory));
+        !is_same && std::mem::take(self).question().is_some()
     }
 
-    /// `folder` was read, with `question` about it. A question that is there already is asked with what the folder
-    /// has now, and still says that its answer was not kept.
-    fn was_read(&mut self, folder: &CanonicalDirectory, question: Option<ProjectQuestion>) {
-        if self.entered.as_ref() == Some(folder) {
-            let has_failed = self.question.as_ref().is_some_and(|asked| asked.has_failed);
-            self.question = question.map(|asked| ProjectQuestion { has_failed, ..asked });
-        }
+    /// Whether it is to be looked at `now`. What is asked already the user answers first.
+    fn is_due(&self, now: MonotonicInstant) -> bool {
+        self.entered.is_none() || self.question().is_none() && self.again.is_some_and(|again| again <= now)
+    }
+
+    /// Returns whether the user is to hear that it cannot be read.
+    fn take(&mut self, asked: Asked, now: MonotonicInstant) -> bool {
+        self.again = asked.is_err().then(|| later(now, AGAIN_SECONDS));
+        self.question.take(asked, || None)
+    }
+
+    /// `folder` was looked at, with what is `asked` about it. A question that is there already is asked with what the
+    /// folder has now, and still says that its answer was not kept. Returns as [`Self::take`].
+    fn was_read(&mut self, folder: &CanonicalDirectory, asked: Asked, now: MonotonicInstant) -> bool {
+        let has_failed = self.question().is_some_and(|asked| asked.has_failed);
+        let asked = asked.map(|asked| asked.map(|asked| ProjectQuestion { has_failed, ..asked }));
+        self.entered.as_ref() == Some(folder) && self.take(asked, now)
     }
 
     /// The answer about `folder` was kept, with what is asked about it `next`, or not: then the folder is read
     /// again, which may be another one by now.
-    fn was_answered(&mut self, folder: &CanonicalDirectory, kept: Option<&Option<ProjectQuestion>>) {
-        let Some(asked) = self.question.as_mut().filter(|asked| asked.directory == *folder) else { return };
+    fn was_answered(&mut self, folder: &CanonicalDirectory, kept: Option<&Asked>, now: MonotonicInstant) {
+        let Some(asked) = self.question.get_mut().as_mut().filter(|asked| asked.directory == *folder) else { return };
         match kept {
-            Some(next) => self.question.clone_from(next),
+            Some(next) => {
+                self.question = Known::default();
+                self.take(next.clone(), now);
+            }
             None => (asked.is_busy, asked.has_failed, self.entered) = (false, true, None),
         }
     }
 }
 
-/// The folder `project` and what it brings along; `None` when that cannot be told now. The extension of the engine
-/// takes nothing of a project whose own folder is a link, nor of the home of the user.
-fn read_project(project: &CanonicalDirectory) -> Option<(DirectoryIdentity, ProjectExtensions)> {
+/// The folder at `path`, if there is one.
+fn folder_at(path: &Path) -> Result<Option<DirectoryIdentity>, Unread> {
+    match directory_identity(path) {
+        Ok(folder) => Ok(Some(folder)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(_) => Err(Unread),
+    }
+}
+
+/// The folder `project` and what it brings along, if it is there. The extension of the engine takes nothing of a
+/// project whose own folder is a link, nor of the home of the user.
+fn read_project(project: &CanonicalDirectory) -> Result<Option<(DirectoryIdentity, ProjectExtensions)>, Unread> {
     let folder = Path::new(project.as_str());
-    let identity = directory_identity(folder).ok()?;
-    let nothing = |identity| Some((identity, ProjectExtensions::default()));
-    let is_missing = |kind| matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let Some(identity) = folder_at(folder)? else { return Ok(None) };
     let own = folder.join(PROJECT_FOLDER);
     let is_home = user_home().is_ok_and(|home| directory_identity(&home).is_ok_and(|home| home == identity));
-    match directory_identity(&own) {
-        Ok(found) if found.canonical != own || is_home => return nothing(identity),
-        Ok(_) => {}
-        Err(error) if is_missing(error.kind()) => return nothing(identity),
-        Err(_) => return None,
+    if folder_at(&own)?.is_none_or(|found| found.canonical != own || is_home) {
+        return Ok(Some((identity, ProjectExtensions::default())));
     }
     let settings = match read_named_file(&own.join(PROJECT_SETTINGS), SETTINGS_CAP) {
         Ok((_, content)) => parse_jsonc(&content).ok(),
         Err(PreviewReadError::NotFound) => None,
-        Err(_) => return None,
+        Err(_) => return Err(Unread),
     };
-    let plugins = match directory_identity(&own.join(PROJECT_PLUGINS)) {
-        Ok(folder) => read_plugins(&folder.canonical)?,
-        Err(error) if is_missing(error.kind()) => Vec::new(),
-        Err(_) => return None,
-    };
-    Some((identity, ProjectExtensions::read(settings.as_ref(), plugins)))
+    let plugins = folder_at(&own.join(PROJECT_PLUGINS))?.map(|folder| read_plugins(&folder.canonical));
+    let plugins = plugins.transpose()?.unwrap_or_default();
+    Ok(Some((identity, ProjectExtensions::read(settings.as_ref(), plugins))))
 }
 
 /// The files in `folder`, where a project keeps its plugins. The engine runs none that is a link.
-fn read_plugins(folder: &Path) -> Option<Vec<ProjectPlugin>> {
-    let root = CanonicalDirectory::new(folder.to_str()?).ok()?;
+fn read_plugins(folder: &Path) -> Result<Vec<ProjectPlugin>, Unread> {
+    let root = folder.to_str().and_then(|folder| CanonicalDirectory::new(folder).ok()).ok_or(Unread)?;
     let rows = match list_tree(&root, &BTreeSet::new()) {
         Ok(rows) => rows,
         Err(ContainmentError::Missing) => Vec::new(),
-        Err(_) => return None,
+        Err(_) => return Err(Unread),
     };
     if rows.iter().any(|row| matches!(row.kind, TreeRowKind::Omitted { .. } | TreeRowKind::Unreadable)) {
-        return None;
+        return Err(Unread);
     }
     let files = rows.into_iter().filter(|row| row.kind == TreeRowKind::File).filter_map(|row| {
         let place = folder.join(&row.name);
         let real = resolve_contained_file(folder, Path::new(&row.name)).ok()?;
         (real.file == place).then(|| ProjectPlugin::new(row.name, place.to_str().unwrap_or_default()))
     });
-    Some(files.collect())
+    Ok(files.collect())
 }
 
 /// The project a question is about.
@@ -141,10 +163,14 @@ struct AskedProject {
 
 impl AskedProject {
     /// What there is to ask about it now.
-    fn question(&self, host: &Mutex<ExtensionsHost>) -> Option<ProjectQuestion> {
-        let (identity, found) = read_project(&self.folder)?;
+    fn question(&self, host: &Mutex<ExtensionsHost>) -> Asked {
+        let (identity, found) = match read_project(&self.folder).map(Option::unzip) {
+            Ok((identity, found)) => (identity, Ok(found.unwrap_or_default())),
+            Err(unread) => (None, Err(unread)),
+        };
         let host = host.lock().unwrap_or_else(PoisonError::into_inner);
-        host.project_question(&self.folder, found, self.language).map(|asks| self.asked(identity, asks))
+        let asks = host.project_question(&self.folder, found, self.language)?;
+        Ok(identity.zip(asks).map(|(identity, asks)| self.asked(identity, asks)))
     }
 
     fn asked(&self, identity: DirectoryIdentity, asks: Asks) -> ProjectQuestion {
@@ -152,23 +178,23 @@ impl AskedProject {
         ProjectQuestion { project, directory, identity, asks, is_busy: false, has_failed: false }
     }
 
-    /// The question whether the plugin that is the package `id` may run; `None` when its file is not there.
-    fn question_of(&self, id: &PackageId) -> Option<ProjectQuestion> {
-        let (identity, found) = read_project(&self.folder)?;
-        let plugin = found.plugins.into_iter().find(|plugin| plugin.package().as_ref() == Some(id))?;
-        Some(self.asked(identity, Asks::ToRun(vec![plugin])))
+    /// The question whether the plugin that is the package `id` may run.
+    fn question_of(&self, id: &PackageId) -> Result<ProjectQuestion, CustomizationError> {
+        let read = read_project(&self.folder).map_err(|Unread| CustomizationError::ProjectUnread)?;
+        let asked = read.and_then(|(identity, found)| {
+            let plugin = found.plugins.into_iter().find(|plugin| plugin.package().as_ref() == Some(id))?;
+            Some(self.asked(identity, Asks::ToRun(vec![plugin])))
+        });
+        asked.ok_or(CustomizationError::PluginGone)
     }
 }
 
 /// Tells every window that asks about `folder` what became of the answer: what is asked next when it was `kept`.
-fn project_answered(
-    own: &mut Own<'_, ExtensionsScope>,
-    folder: &CanonicalDirectory,
-    kept: Option<&Option<ProjectQuestion>>,
-) {
+fn project_answered(own: &mut Own<'_, ExtensionsScope>, folder: &CanonicalDirectory, kept: Option<&Asked>) {
+    let now = own.clock.monotonic();
     for window in own.windows() {
         if let Some(page) = own.window(window) {
-            page.project.was_answered(folder, kept);
+            page.project.was_answered(folder, kept, now);
         }
     }
 }
@@ -190,6 +216,7 @@ impl HostCore {
         if self.extensions.reading() != Reading::Known {
             return;
         }
+        let now = self.kernel.clock.monotonic();
         for window in self.windows.ids() {
             let chat = self.windows.get(&window).and_then(|state| state.chat.as_ref());
             let (folder, has_begun) =
@@ -197,11 +224,11 @@ impl HostCore {
             let mut own = self.own::<ExtensionsScope>();
             let Some(page) = own.window(window) else { continue };
             let is_over = page.project.is_in(folder.as_ref());
-            let is_looked_at = page.project.entered.is_some();
+            let is_due = has_begun && page.project.is_due(now);
             if is_over {
                 self.windows.redraw(window);
             }
-            if has_begun && !is_looked_at {
+            if is_due {
                 self.look_at_project(window);
             }
         }
@@ -217,18 +244,17 @@ impl HostCore {
         let Some(of) = self.asked_project(window) else { return };
         let (host, directory) = (Arc::clone(&self.extensions.host), of.folder.clone());
         let look = Job::on(self.extensions.outside_lane(LaneName::Host), move || {
-            let question = of.question(&host);
+            let asked = of.question(&host);
             Box::new(move |own: &mut Own<'_, ExtensionsScope>, _, _: &mut Effects| {
-                if let Some(page) = own.window(window) {
-                    page.project.was_read(&of.folder, question);
-                }
-                None
+                let (now, unread) = (own.clock.monotonic(), asked.as_ref().err().cloned());
+                let is_news = own.window(window).is_some_and(|page| page.project.was_read(&of.folder, asked, now));
+                unread.filter(|_| is_news).map(HostError::from)
             })
         });
         if self.submit(look.within(&[Scope::Window]).asked_in(window)).is_ok()
             && let Some(page) = self.own::<ExtensionsScope>().window(window)
         {
-            page.project.entered = Some(directory);
+            (page.project.entered, page.project.again) = (Some(directory), None);
         }
     }
 
@@ -258,13 +284,14 @@ impl HostCore {
     pub(super) fn ask_to_run(&mut self, window: WindowId, id: PackageId) -> Result<(), HostError> {
         let of = self.asked_project(window).ok_or(HostError::NoWorkspace)?;
         let look = Job::on(self.extensions.outside_lane(LaneName::Host), move || {
-            let question = of.question_of(&id);
+            let asked = of.question_of(&id);
             Box::new(move |own: &mut Own<'_, ExtensionsScope>, _, _: &mut Effects| {
-                let is_there = question.is_some();
-                if let Some(page) = own.window(window) {
-                    page.project.question = question;
+                match (asked, own.window(window)) {
+                    (Ok(asked), Some(page)) => page.project.question = Some(asked).into(),
+                    (Ok(_), None) => {}
+                    (Err(error), _) => return Some(error.into()),
                 }
-                (!is_there).then(|| CustomizationError::PluginGone.into())
+                None
             })
         });
         Ok(self.submit(look.within(&[Scope::Window]).asked_in(window))?)
@@ -279,7 +306,7 @@ impl HostCore {
         let language = language(self.kernel.locale);
         let mut own = self.own::<ExtensionsScope>();
         let Some(page) = own.window(window) else { return Ok(()) };
-        let Some(asked) = page.project.question.as_mut().filter(|asked| !asked.is_busy) else { return Ok(()) };
+        let Some(asked) = page.project.question().filter(|asked| !asked.is_busy) else { return Ok(()) };
         let ProjectQuestion { project, directory, identity, asks, .. } = asked.clone();
         let lost = directory.clone();
         let (host, now) = (Arc::clone(&self.extensions.host), self.kernel.clock.now_utc());
@@ -307,8 +334,11 @@ impl HostCore {
             Box::new(move |own: &mut Own<'_, ExtensionsScope>, _, effects: &mut Effects| {
                 own.show(look);
                 project_answered(own, &of.folder, kept.as_ref());
-                if let (Some(None), Some(said)) = (kept, said(answer)) {
-                    effects.raise(ShellEffect::Say(window, said));
+                match (kept, said(answer)) {
+                    (Some(Ok(None)), Some(said)) => effects.raise(ShellEffect::Say(window, said)),
+                    // The answer counts, and nobody knows whether there is more to ask.
+                    (Some(Err(unread)), _) => return Some(unread.into()),
+                    _ => {}
                 }
                 None
             })
@@ -319,7 +349,7 @@ impl HostCore {
         });
         self.submit(keep)?;
         if let Some(asked) =
-            self.own::<ExtensionsScope>().window(window).and_then(|page| page.project.question.as_mut())
+            self.own::<ExtensionsScope>().window(window).and_then(|page| page.project.question.get_mut().as_mut())
         {
             (asked.is_busy, asked.has_failed) = (true, false);
         }
@@ -327,3 +357,8 @@ impl HostCore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "../../../../../tests/unit/project_reads.rs"]
+mod tests;

@@ -787,7 +787,7 @@ impl HostCore {
     pub(super) fn reread_ledgers(&mut self) -> bool {
         let notes = Arc::clone(self.cloud.answered());
         if notes.extensions.swap(false, Ordering::SeqCst) {
-            notes.extensions.fetch_or(!self.reread_extensions(), Ordering::SeqCst);
+            notes.extensions.fetch_or(self.reread_extensions().is_err(), Ordering::SeqCst);
         }
         if notes.automations.swap(false, Ordering::SeqCst) {
             notes.automations.fetch_or(!self.reread_automations(), Ordering::SeqCst);

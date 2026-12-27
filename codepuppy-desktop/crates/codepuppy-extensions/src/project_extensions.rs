@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::governance::ProjectTrustState;
+use crate::known::Unread;
 use crate::project_plugin::ProjectPlugin;
 
 /// The folder a project keeps what is its own in, with its settings and its plugins.
@@ -89,23 +90,22 @@ pub enum Asks {
     ToRun(Vec<ProjectPlugin>),
 }
 
-/// What the user is asked about a project they decided `trust` about and that brings `found` along; `None` for that
-/// is that nobody can tell now. A project is asked about once: what it gets later goes by the answer that is there.
-/// To trust it is no consent to the code of its plugins, so one of those `is_decided` says nothing about is asked
-/// about after that, also when the project gets it later.
+/// What the user is asked about a project they decided `trust` about and that brings `found` along. A project is asked
+/// about once: what it gets later goes by the answer that is there. To trust it is no consent to the code of its
+/// plugins, so one of those `is_decided` says nothing about is asked about after that, also when the project gets it
+/// later. Of one that cannot be read nobody knows what there is to ask, unless the user said no to all of it.
 pub fn question(
     trust: ProjectTrustState,
-    found: Option<ProjectExtensions>,
+    found: Result<ProjectExtensions, Unread>,
     is_decided: impl Fn(&ProjectPlugin) -> bool,
-) -> Option<Asks> {
-    let mut found = found?;
+) -> Result<Option<Asks>, Unread> {
     match trust {
-        ProjectTrustState::Undecided => (!found.is_empty()).then_some(Asks::ToLoad(found)),
-        ProjectTrustState::Trusted => {
+        ProjectTrustState::Undecided => found.map(|found| (!found.is_empty()).then_some(Asks::ToLoad(found))),
+        ProjectTrustState::Trusted => found.map(|mut found| {
             found.plugins.retain(|plugin| !is_decided(plugin));
             (!found.plugins.is_empty()).then_some(Asks::ToRun(found.plugins))
-        }
-        ProjectTrustState::Denied | ProjectTrustState::NotRequired => None,
+        }),
+        ProjectTrustState::Denied | ProjectTrustState::NotRequired => Ok(None),
     }
 }
 
@@ -157,12 +157,14 @@ mod tests {
         use ProjectTrustState::{Denied, Trusted, Undecided};
         let nobody = |_: &ProjectPlugin| false;
         let brings = ProjectExtensions { packages: vec![String::from("Review")], ..ProjectExtensions::default() };
-        assert_eq!(question(Undecided, Some(brings.clone()), nobody), Some(Asks::ToLoad(brings.clone())));
+        assert_eq!(question(Undecided, Ok(brings.clone()), nobody), Ok(Some(Asks::ToLoad(brings.clone()))));
         for trust in [Trusted, Denied] {
-            assert_eq!(question(trust, Some(brings.clone()), nobody), None, "{trust:?}");
+            assert_eq!(question(trust, Ok(brings.clone()), nobody), Ok(None), "{trust:?}");
         }
-        assert_eq!(question(Undecided, None, nobody), None, "it could not be read whole");
-        assert_eq!(question(Undecided, Some(ProjectExtensions::default()), nobody), None, "it brings nothing");
+        assert_eq!(question(Undecided, Ok(ProjectExtensions::default()), nobody), Ok(None), "it brings nothing");
+        // It could not be read whole, which is not that it brings nothing.
+        let unread = [Undecided, Trusted, Denied].map(|trust| question(trust, Err(Unread), nobody));
+        assert_eq!(unread, [Err(Unread), Err(Unread), Ok(None)]);
     }
 
     /// `SPEC-opencode-js-runtime-plugins` AC-08.
@@ -172,7 +174,7 @@ mod tests {
         let [first, later] = ["first.js", "later.js"].map(|file| ProjectPlugin::new(file, format!("/app/{file}")));
         let brings = ProjectExtensions { plugins: vec![first.clone(), later.clone()], ..ProjectExtensions::default() };
         let asks = |trust, decided: &[&ProjectPlugin]| {
-            question(trust, Some(brings.clone()), |plugin| decided.contains(&plugin))
+            question(trust, Ok(brings.clone()), |plugin| decided.contains(&plugin)).unwrap()
         };
         assert_eq!(asks(Undecided, &[]), Some(Asks::ToLoad(brings.clone())));
         assert_eq!(asks(Trusted, &[]), Some(Asks::ToRun(vec![first.clone(), later.clone()])));

@@ -3,30 +3,12 @@
 //! to date when the app ships a newer one. What the user removed stays removed, what they switched stays switched,
 //! and one that cannot be installed keeps none of the others from it.
 
-use codepuppy_extensions::catalog_trust::version_less;
-use serde::Deserialize;
+use codepuppy_extensions::preinstalled::{SeededPackage, seeded};
 
 use super::*;
 
 /// Names the packages, beside the archives with their files. Both are part of the signed application.
 const MANIFEST: &str = "preinstall-seed.json";
-const SCHEMA: &str = "codepuppy.preinstall-seed.v1";
-
-#[derive(Deserialize)]
-struct Seed {
-    schema: String,
-    packages: Vec<SeededPackage>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SeededPackage {
-    id: String,
-    version: String,
-    manifest: Value,
-    /// Nothing for a package without files.
-    zip_rel_path: Option<String>,
-}
 
 impl ExtensionsHost {
     /// Whether this app comes with packages.
@@ -36,23 +18,21 @@ impl ExtensionsHost {
 
     /// Installs those of them that are due. Not from a frame: the first time writes all of their files.
     pub fn install_preinstalled(&mut self, at: UtcTimestamp) {
-        let Some(folder) = self.services.preinstalled.clone() else { return };
-        let Ok(RawReadOutcome::Bytes(seed)) = read_raw(&folder.join(MANIFEST)) else { return };
-        let Ok(Seed { schema, packages }) = serde_json::from_slice(&seed) else { return };
-        if schema != SCHEMA || self.store.is_unreadable() {
-            return;
-        }
-        self.not_preinstalled.clear();
-        for package in packages {
-            if let Err(error) = self.install_seeded(&folder, &package, at) {
-                self.not_preinstalled.push((package.id, error));
-            }
-        }
+        let folder = self.services.preinstalled.clone().filter(|_| !self.is_unreadable());
+        let Some(folder) = folder else { return };
+        let packages = match read_raw(&folder.join(MANIFEST)) {
+            Ok(RawReadOutcome::Bytes(list)) => seeded(&list),
+            Ok(RawReadOutcome::Missing) | Err(_) => Err(Unread),
+        };
+        let mut fails =
+            |package: SeededPackage| self.install_seeded(&folder, &package, at).err().map(|error| (package.id, error));
+        let failed = packages.map(|packages| packages.into_iter().filter_map(&mut fails).collect());
+        self.not_preinstalled.take(failed, Vec::new);
     }
 
     /// Those of them that are due and could not be installed at the last start, each with the reason.
     pub fn not_preinstalled(&self) -> &[(String, CustomizationError)] {
-        &self.not_preinstalled
+        self.not_preinstalled.get()
     }
 
     fn install_seeded(
@@ -64,11 +44,7 @@ impl ExtensionsHost {
         let refused = |_| CustomizationError::Refused(InstallRefusal::Unreadable("id"));
         let key = PackageKey { id: PackageId::new(&package.id).map_err(refused)?, scope: InstallScope::Global };
         let held = self.existing()?.map(|db| db.installed_version(&key)).transpose()?.flatten();
-        let is_due = match &held {
-            Some(version) => version_less(version, &package.version),
-            None => !self.is_tombstoned(&key.id)?,
-        };
-        if !is_due {
+        if !package.is_due(held.as_deref(), self.is_tombstoned(&key.id)?) {
             return Ok(());
         }
         let definition = PackageDefinition::read(&package.manifest).map_err(CustomizationError::Refused)?;

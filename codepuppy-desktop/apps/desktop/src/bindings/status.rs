@@ -407,6 +407,7 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
             Message::WorkspaceFileGone
         }
+        CustomizationError::ProjectUnread => Message::WorkspaceFilesFailed,
         CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
         CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
@@ -707,6 +708,7 @@ mod tests {
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),
                 CustomizationError::CodeNotAllowed.into(),
+                CustomizationError::ProjectUnread.into(),
             ],
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),

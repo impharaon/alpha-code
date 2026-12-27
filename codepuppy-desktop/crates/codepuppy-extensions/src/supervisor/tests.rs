@@ -237,7 +237,8 @@ fn a_trip_waits_for_the_ledger_until_it_is_recorded_or_counts_no_more() {
     let supervisor = &mut rig.supervisor;
     let told = |supervisor: &mut HostCodeSupervisor, refused: &str| {
         let mut told = Vec::new();
-        let has_taken = supervisor.record_trips(|trip| {
+        let has_taken = supervisor.record(|what| {
+            let Unrecorded::Trip(trip) = what else { return true };
             told.push(trip.clone());
             trip.package != package(refused)
         });
@@ -250,6 +251,75 @@ fn a_trip_waits_for_the_ledger_until_it_is_recorded_or_counts_no_more() {
     assert_eq!(told(supervisor, "four"), (vec![trip("four", &["d1"])], false, false));
     assert_eq!(told(supervisor, "nobody"), (vec![trip("four", &["d1"])], true, true));
     assert_eq!(told(supervisor, "nobody"), (Vec::new(), false, true));
+}
+
+/// Of an attempt that is on record as failed the next run of the host makes nothing any more, so what it led to is
+/// recorded first. What the ledger refuses is told again, and so is all after it.
+#[test]
+fn how_an_attempt_went_is_told_after_what_it_led_to_and_until_it_is_recorded() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.begin("a1", "broken", generation).unwrap();
+    rig.activate("b1", "steady", generation);
+    rig.crash(generation, Some("a1"), TripReason::ImportCrash);
+    let mut told = |taken: usize| {
+        let mut told = Vec::new();
+        rig.supervisor.record(|what| {
+            told.push(match what {
+                Unrecorded::Trip(_) => String::from("trip"),
+                Unrecorded::Attempt(id, phase) => format!("{} {phase:?}", id.as_str()),
+            });
+            told.len() <= taken
+        });
+        (told.join(", "), rig.supervisor.is_recorded())
+    };
+    let failed = "a1 Failed { trip_reason: ImportCrash }";
+    assert_eq!(told(0), (String::from("trip"), false));
+    assert_eq!(told(1), (format!("trip, {failed}"), false));
+    assert_eq!(told(1), (format!("{failed}, b1 Active"), false));
+    assert_eq!(told(9), (String::from("b1 Active"), true));
+    assert_eq!(told(9), (String::new(), true));
+}
+
+/// It is on record as importing before it is begun, and stays so until this is told otherwise: the next run of the host
+/// would hold its package back.
+#[test]
+fn an_attempt_that_is_refused_ended_as_planned() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.begin("a1", "broken", generation).unwrap();
+    rig.crash(generation, Some("a1"), TripReason::ImportCrash);
+    rig.supervisor.record(|_| true);
+    assert_eq!(rig.begin("a2", "broken", generation), Err(SupervisorError::Quarantined));
+    rig.supervisor.planned_stop(generation);
+    assert_eq!(rig.begin("b1", "steady", generation), Err(SupervisorError::GenerationUnavailable));
+    let mut told = Vec::new();
+    rig.supervisor.record(|what| {
+        let Unrecorded::Attempt(id, phase) = what else { panic!("nothing broke since") };
+        told.push((id.clone(), phase));
+        true
+    });
+    assert_eq!(told, ["a2", "b1"].map(|id| (attempt(id), AttemptPhase::PlannedStop)));
+}
+
+/// Its code is in the engine that has it until that ends. What was imported of it is not to stay there, and what does
+/// not come back still holds that engine up.
+#[test]
+fn what_the_code_of_a_removed_package_does_is_held_against_nothing_that_comes_after_it() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    for id in ["settles", "hangs"] {
+        rig.begin(id, "gone", generation).unwrap();
+    }
+    rig.supervisor.package_removed(&package("gone"));
+    let settled = rig.supervisor.import_settled(&attempt("settles"), &rig.clock);
+    assert_eq!((settled, rig.phase("settles")), (Err(SupervisorError::InvalidTransition), AttemptPhase::PlannedStop));
+    rig.advance(60_000);
+    let events = rig.supervisor.tick(&rig.clock);
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HandshakeTimeout }));
+    assert_eq!(quarantined(&events), []);
+    let next = rig.start(2);
+    rig.activate("again", "gone", next);
 }
 
 #[test]

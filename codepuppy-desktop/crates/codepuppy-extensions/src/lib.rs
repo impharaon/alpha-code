@@ -11,7 +11,9 @@
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
 //! * [`builtin`]: what the user changed about the abilities the engine brings itself.
+//! * [`known`]: what holds of a value while it cannot be read, which is not that there is nothing.
 //! * [`kept_catalog`]: the publication that is there without the network.
+//! * [`preinstalled`]: the packages an app comes with, and which of them are due.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
@@ -65,8 +67,10 @@ pub mod host_code;
 pub mod in_use;
 pub mod kept_catalog;
 pub mod key;
+pub mod known;
 pub mod local_app;
 pub mod package_validator;
+pub mod preinstalled;
 pub mod process;
 pub mod project_extensions;
 pub mod project_plugin;

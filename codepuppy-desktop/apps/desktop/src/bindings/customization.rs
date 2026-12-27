@@ -460,7 +460,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         shown: window.shown().clone(),
         search: window.search().to_owned(),
         installed: packages,
-        ledger: known.ledger,
+        ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
         builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
         builtin_text: window.builtin_text().to_owned(),
         offers: offers.collect(),

@@ -99,6 +99,7 @@ use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LO
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
 use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
+use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
@@ -114,7 +115,7 @@ use codepuppy_extensions::standing::{
 };
 use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
-    TripReason,
+    TripReason, Unrecorded,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::{
@@ -246,6 +247,8 @@ pub enum CustomizationError {
     CodeNotAllowed,
     #[error("the project has no such plugin any more")]
     PluginGone,
+    #[error("what the project brings along cannot be read")]
+    ProjectUnread,
 }
 
 impl From<LedgerStoreError> for CustomizationError {
@@ -348,6 +351,8 @@ pub struct ExtensionsView {
     pub is_not_loaded: bool,
     /// The ledger cannot be read: the packages are those read last, or none.
     pub is_unreadable: bool,
+    /// What the user changed about the engine or what this app comes with cannot be read ([`Known`]).
+    pub is_unsure: bool,
     /// The operating-system key store did not answer when reading one or more sealed package keys.
     pub key_store_unavailable: bool,
     /// The engine that ran as this was read: what it said of the packages is what counts here.
@@ -611,6 +616,8 @@ impl Default for CustomizationServices {
 type Instances = ResourceRegistry<Arc<dyn ConnectorInstance>>;
 /// What may be started, each until a change takes it out of use ([`ConnectorRuntime::retire`]).
 type Launches = Arc<Mutex<HashMap<ResourceKey, Arc<LaunchedConnector>>>>;
+/// What came to the end of its start only after that, when whoever runs it had been told of the change already.
+type Late = Arc<Mutex<Vec<ConnectorTurn>>>;
 
 /// The connector instances this process runs: one per connector, project and authorization, shared
 /// by whoever uses it and reclaimed by the resource registry when nobody does.
@@ -618,6 +625,7 @@ type Launches = Arc<Mutex<HashMap<ResourceKey, Arc<LaunchedConnector>>>>;
 pub struct ConnectorRuntime {
     registry: Instances,
     launches: Launches,
+    late: Late,
     launcher: Arc<dyn ConnectorLauncher>,
     ids: Arc<dyn IdMintPort>,
 }
@@ -625,13 +633,18 @@ pub struct ConnectorRuntime {
 struct LaunchDriver {
     launcher: Arc<dyn ConnectorLauncher>,
     launches: Launches,
+    late: Late,
 }
 
 impl ResourceDriver<Arc<dyn ConnectorInstance>> for LaunchDriver {
     fn start_instance(&self, context: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
         let connector = lock(&self.launches).get(&context.key).cloned();
         let connector = connector.ok_or_else(|| StartFailure::clean("connector-unknown"))?;
-        self.launcher.launch(&connector.launch, context)
+        let started = self.launcher.launch(&connector.launch, context);
+        if !lock(&self.launches).contains_key(&context.key) {
+            lock(&self.late).extend(connector.launch.turned_on());
+        }
+        started
     }
 
     fn stop_instance(&self, handle: &Arc<dyn ConnectorInstance>, within_ms: u32) -> StopReport {
@@ -655,12 +668,12 @@ impl ConnectorRuntime {
         diagnostics: Arc<RuntimeDiagnostics>,
     ) -> Self {
         let registry = Instances::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
-        let launches = Launches::default();
+        let (launches, late) = (Launches::default(), Late::default());
         for kind in [ResourceKind::Connection, ResourceKind::Container] {
-            let driver = LaunchDriver { launcher: Arc::clone(&launcher), launches: Arc::clone(&launches) };
-            registry.register_driver(kind, Arc::new(driver));
+            let (launches, late) = (Arc::clone(&launches), Arc::clone(&late));
+            registry.register_driver(kind, Arc::new(LaunchDriver { launcher: Arc::clone(&launcher), launches, late }));
         }
-        Self { registry, launches, launcher, ids }
+        Self { registry, launches, late, launcher, ids }
     }
 
     /// Has the connector start and answer. Returns what came of it, with the engine that ran it.
@@ -711,15 +724,13 @@ impl ConnectorRuntime {
     }
 
     /// Stops the instances whose start `is_over` picks: what they were started from is no longer in
-    /// force. One that is asked for and not started yet is not started any more.
+    /// force. One that is asked for and not started yet is not started any more, and nobody waits for one that starts.
     fn retire(&self, is_over: impl Fn(&Begun) -> bool) {
         let over: Vec<_> = lock(&self.launches).extract_if(|_, connector| is_over(&connector.begun)).collect();
-        over.iter().for_each(|(key, _)| self.end(key));
-    }
-
-    fn end(&self, key: &ResourceKey) {
-        if let Some(slot) = self.registry.view(key) {
-            self.registry.retire(key, slot.generation);
+        for (key, _) in over {
+            if let Some(slot) = self.registry.view(&key) {
+                self.registry.end_generation(&key, slot.generation);
+            }
         }
     }
 }
@@ -1173,8 +1184,6 @@ pub struct ExtensionsHost {
     /// How often the user removed each package since this host is here.
     removals: RemovalTracker,
     skills: SkillConsents,
-    /// The skills that wait for the user, as the ledger had it when that last changed.
-    asked_skills: Vec<AskedSkill>,
     /// The packages that may run.
     usable: HashSet<PackageKey>,
     /// Their connectors, and those an engine has still to hear of.
@@ -1184,13 +1193,13 @@ pub struct ExtensionsHost {
     /// The files the windows showed when they were last looked at.
     shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
-    /// Host-code attempts the engine asked for, as the ledger last recorded them.
+    /// What code each load of an engine is of. How it went the supervisor knows.
     attempts: HashMap<HostCodeAttemptId, HostCodeAttemptRecord>,
     /// The committed rows and their runtime snapshot as last read after a recovery or a commit.
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
     /// The packages of this app that could not be installed, each with the reason.
-    not_preinstalled: Vec<(String, CustomizationError)>,
+    not_preinstalled: Known<Vec<(String, CustomizationError)>>,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1209,7 +1218,7 @@ struct Committed {
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
     /// Custody state of every committed enabled package's secret references.
     secrets: PackageSecrets,
-    builtin: BuiltinPolicy,
+    builtin: Known<BuiltinPolicy>,
 }
 
 impl Committed {
@@ -1453,7 +1462,6 @@ impl ExtensionsHost {
             running: Vec::new(),
             removals: RemovalTracker::default(),
             skills: SkillConsents::default(),
-            asked_skills: Vec::new(),
             usable: HashSet::new(),
             turns: Turns::default(),
             sign_ins: SignIns::default(),
@@ -1461,10 +1469,13 @@ impl ExtensionsHost {
             credentials: Arc::default(),
             attempts: HashMap::new(),
             committed: Committed::default(),
-            not_preinstalled: Vec::new(),
+            not_preinstalled: Known::default(),
         };
         if let Some(recovered) = host.store.recover(now, true, TRUST_PROMPT_VERSION) {
             host.apply_recovered(recovered, now, true);
+        }
+        if host.is_unreadable() {
+            host.committed.builtin.take(Err(Unread), BuiltinPolicy::default);
         }
         host
     }
@@ -1489,7 +1500,8 @@ impl ExtensionsHost {
             .into_iter()
             .filter_map(|row| Some((row.package, ConnectionRecordV1::read(&row.record_json).ok()?)))
             .collect();
-        let builtin = builtin_json.and_then(|document| serde_json::from_str(&document).ok()).unwrap_or_default();
+        let mut builtin = self.committed.builtin.clone();
+        builtin.take(BuiltinPolicy::read(builtin_json.as_deref()), BuiltinPolicy::default);
         let enabled: HashSet<&PackageKey> =
             packages.iter().filter(|pkg| is_package_on(pkg)).map(|pkg| &pkg.key).collect();
         let mut secrets = self.committed.secrets.clone();
@@ -1523,6 +1535,9 @@ impl ExtensionsHost {
         let is_decided = before.trusted_projects() != self.committed.trusted_projects();
         let list = self.committed.snapshot.as_ref().map_or(0, |list| list.revision);
         self.loads.changed(&before.rows(), &self.committed.rows(), is_decided, list);
+        if before.builtin.get() != self.committed.builtin.get() {
+            self.loads.note();
+        }
         self.note_turned();
         Ok(())
     }
@@ -1530,7 +1545,7 @@ impl ExtensionsHost {
     /// Has the engines that run load what is noted, now that it is published.
     fn load_noted(&mut self) {
         let Some(Asks { packages, is_code }) = self.loads.to_ask() else { return };
-        let builtin = self.committed.builtin.engine_config();
+        let builtin = self.builtin().engine_config();
         let launcher = self.services.launcher.as_ref();
         self.loads.asked(packages, launcher.and_then(|launcher| launcher.load_packages(builtin, is_code)));
     }
@@ -1614,7 +1629,7 @@ impl ExtensionsHost {
     /// Has the engines that run load the user's own configuration, where it says something else by now.
     pub fn follow_configuration(&mut self) {
         let Some(launcher) = self.services.launcher.clone() else { return };
-        let builtin = self.committed.builtin.engine_config();
+        let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
             // It is no other code of a package, so the engine that runs can load it.
             self.configuration.asked(launcher.load_packages(builtin, false));
@@ -1774,9 +1789,11 @@ impl ExtensionsHost {
         self.turns.left(left);
     }
 
-    /// Has the engine told once more of what is [left](Self::tell_again), unless it turned again meanwhile.
-    /// Returns whether there is anything to tell.
+    /// Has the engine told once more of what is [left](Self::tell_again), unless it turned again meanwhile, and of what
+    /// came up late. Returns whether there is anything to tell.
     pub fn turned_again(&mut self) -> bool {
+        let late = self.runtime.iter().flat_map(|runtime| std::mem::take(&mut *lock(&runtime.late)));
+        late.for_each(|was| self.turns.came_late(was));
         self.turns.again()
     }
 
@@ -1843,9 +1860,8 @@ impl ExtensionsHost {
         let on = self.decide_usable();
         self.turns.starts_with(on);
         if !disposition.tell_left_under_way.is_empty() {
-            let events = settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
-            self.attempts.extend(left_attempts.into_iter().map(|load| (load.attempt.clone(), load)));
-            self.record(&events, now);
+            settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
+            self.record(now);
         }
     }
 
@@ -1932,12 +1948,13 @@ impl ExtensionsHost {
                 .then(|| self.shelf.packages().iter().map(|offer| offer.definition.id.clone()).collect()),
             consents: consents.collect(),
             requested: requested.collect(),
-            skills: self.asked_skills.clone(),
+            skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
             turned: self.turns.turned().to_vec(),
-            builtin: self.committed.builtin.clone(),
+            builtin: self.builtin().clone(),
             is_not_loaded: self.loads.is_behind(),
             is_unreadable: self.is_unreadable(),
+            is_unsure: self.committed.builtin.is_unread() || self.not_preinstalled.is_unread(),
             key_store_unavailable: self.committed.secrets.has_waiting(),
             engine: self.present(),
             install_ended_by_account_change: self.install_account.has_ended_notice(),
@@ -1961,14 +1978,26 @@ impl ExtensionsHost {
     /// Has the engines go by what is committed, where they do not yet: after a change, and before anybody is told that
     /// something is there which an earlier one could not publish.
     fn settle(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        if !self.store.owes()? {
-            return Ok(());
-        }
+        if self.store.owes()? { self.go_by_committed(at) } else { Ok(()) }
+    }
+
+    fn go_by_committed(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.reload()?;
         self.publish(at)?;
         self.note_turned();
         self.load_noted();
         Ok(())
+    }
+
+    /// Reads once more what could not be read of an open ledger and of what this app comes with.
+    pub(super) fn read_again(&mut self, at: UtcTimestamp) {
+        self.observe(at);
+        if self.committed.builtin.is_unread() {
+            self.go_by_committed(at).ok();
+        }
+        if self.not_preinstalled.is_unread() {
+            self.install_preinstalled(at);
+        }
     }
 
     /// Installs (or updates) one package in a single transaction. The package is admitted first:
@@ -1990,7 +2019,7 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         self.observe(at);
         let mut record = admit(install).map_err(CustomizationError::Refused)?;
-        self.save_quarantines(at);
+        self.save_loads(at);
         let key = PackageKey { id: record.package_id.clone(), scope: record.scope.install_scope() };
         if let Some(previous) = self.committed.packages.iter().find(|row| row.key == key) {
             // An update keeps the components the user switched; host code follows its consent.
@@ -2040,7 +2069,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         let mut rows = self.committed.packages.iter();
         if enabled && rows.any(|row| row.key == *key && self.awaits_code_consent(row)) {
             return Err(CustomizationError::CodeNotAllowed);
@@ -2059,7 +2088,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
@@ -2097,10 +2126,11 @@ impl ExtensionsHost {
     /// behind the user's back.
     pub fn uninstall(&mut self, key: &PackageKey, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_quarantines(at);
+        self.save_loads(at);
         self.db(at)?.uninstall_package_tx(key, at)?;
         // Of what they agreed to before, nothing may bring it back.
         self.removals.record_removal(key.clone());
+        self.supervisor.package_removed(key);
         self.settle(at)
     }
 
@@ -2122,19 +2152,17 @@ impl ExtensionsHost {
 
     /// What the user changed about the abilities the engine brings itself.
     pub fn builtin(&self) -> &BuiltinPolicy {
-        &self.committed.builtin
+        self.committed.builtin.get()
     }
 
     /// Changes them once more, for the next message of every chat.
     pub fn edit_builtin(&mut self, edit: &BuiltinEdit, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        let policy = self.committed.builtin.with(edit);
-        if policy == self.committed.builtin {
-            return Ok(());
-        }
+        let policy = self.committed.builtin.after(edit).map_err(|Unread| PackagesDbError::Integrity)?;
+        let Some(policy) = policy else { return Ok(()) };
         let document = serde_json::to_string(&policy).map_err(|_| PackagesDbError::Integrity)?;
         self.db(at)?.save_builtin_policy_tx(&document, at)?;
-        self.committed.builtin = policy;
+        self.committed.builtin = policy.into();
         self.loads.note();
         self.load_noted();
         Ok(())
@@ -2180,9 +2208,13 @@ impl ExtensionsHost {
         }
         // Whoever was told of a skill counts on what changes about it after that.
         self.skills = std::mem::take(&mut previous.skills);
-        self.note_asked_skills(self.last_seen);
         self.credentials = Arc::clone(&previous.credentials);
         self.keep_credentials();
+        // An engine that started meanwhile goes by what held while it could not be read.
+        if previous.committed.builtin.is_unread() && self.builtin() != previous.builtin() {
+            self.loads.note();
+            self.load_noted();
+        }
     }
 
     /// What a refresh asks the published catalog for.
@@ -2780,7 +2812,6 @@ impl ExtensionsHost {
             }
             SkillConsentCommand::Invalidate { .. } => skills.invalidate(&key, ledger),
         });
-        self.note_asked_skills(at);
         let Ok(Ok(SkillConsent { state, revision })) = told else {
             return SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable);
         };
@@ -2795,10 +2826,7 @@ impl ExtensionsHost {
         self.observe(at);
         let content = asked.content.ok_or(CustomizationError::ConsentChanged)?;
         self.db(at)?;
-        let allowed =
-            self.with_skills(at, |skills, ledger| skills.allow(&asked.key, &content, asked.revision, ledger))?;
-        self.note_asked_skills(at);
-        match allowed {
+        match self.with_skills(at, |skills, ledger| skills.allow(&asked.key, &content, asked.revision, ledger))? {
             Ok(_) => Ok(()),
             Err(AnswerRefused::Changed) => Err(CustomizationError::ConsentChanged),
             Err(AnswerRefused::Ledger(error)) => Err(error.into()),
@@ -2808,13 +2836,6 @@ impl ExtensionsHost {
     /// The user does not want to be asked about `asked` until something changes about it.
     pub fn put_off_skill(&mut self, asked: &AskedSkill) {
         self.skills.put_off(&asked.key, asked.revision);
-        self.note_asked_skills(self.last_seen);
-    }
-
-    /// Reads once for every change of a skill which of them wait for the user.
-    fn note_asked_skills(&mut self, at: UtcTimestamp) {
-        // A ledger that cannot be read says nothing of what was decided, so nobody is asked again.
-        self.asked_skills = self.with_skills(at, |skills, ledger| skills.asked(ledger)).unwrap_or_default();
     }
 
     fn with_skills<T>(

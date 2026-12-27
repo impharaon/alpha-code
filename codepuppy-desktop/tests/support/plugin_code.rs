@@ -2,6 +2,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -37,15 +38,20 @@ pub fn install_plugin_called(world: &World, host: &DesktopHost, name: &str) -> P
 
 /// The engine that runs now begins to load the code of `plugin`.
 pub fn begins_to_load(world: &World, host: &DesktopHost, plugin: &PackageId) -> HostCodeBeginReply {
+    begins_to_load_in(world, host, plugin, world.engine.start_count())
+}
+
+/// The engine that was started as the `count`th begins to load the code of `plugin`.
+pub fn begins_to_load_in(world: &World, host: &DesktopHost, plugin: &PackageId, count: usize) -> HostCodeBeginReply {
     let load = HostCodeBeginRequest {
-        request_id: HostCodeRequestId::new("load").unwrap(),
+        request_id: asked_anew(),
         package_id: plugin.clone(),
         scope_key: String::new(),
         entry_id: PLUGIN_ENTRY.into(),
         directory: world.directory(),
         digest: HostCodeDigest::Pinned { runtime_digest: Sha256Digest::hash_bytes(b"guard runtime") },
     };
-    match asks(world, host, &SidecarInbound::HostCodeBegin(load)) {
+    match asks(world, host, count, &SidecarInbound::HostCodeBegin(load)) {
         HostReply::HostCodeBegin(reply) => reply,
         other => panic!("{other:?}"),
     }
@@ -56,14 +62,21 @@ pub fn loads(world: &World, host: &DesktopHost, plugin: &PackageId) {
     let HostCodeBeginReply::Admitted(attempt_id) = begins_to_load(world, host, plugin) else {
         panic!("it is held back")
     };
-    let request_id = HostCodeRequestId::new("loaded").unwrap();
-    let loaded = HostCodeSettleRequest { request_id, attempt_id, outcome: HostCodeOutcome::SetupComplete };
-    let HostReply::HostCodeSettle(reply) = asks(world, host, &SidecarInbound::HostCodeSettle(loaded)) else { panic!() };
-    assert!(reply.ok);
+    let loaded =
+        HostCodeSettleRequest { request_id: asked_anew(), attempt_id, outcome: HostCodeOutcome::SetupComplete };
+    let loaded = asks(world, host, world.engine.start_count(), &SidecarInbound::HostCodeSettle(loaded));
+    let HostReply::HostCodeSettle(reply) = loaded else { panic!() };
+    assert!(reply.ok, "the engine undoes it");
 }
 
-fn asks(world: &World, host: &DesktopHost, question: &SidecarInbound) -> HostReply {
-    let start = world.engine.state().starts.last().unwrap().clone();
+/// Every question has an id of its own (`randomUUID` of `packages/ext/host/main/host-code-requester.ts`).
+fn asked_anew() -> HostCodeRequestId {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    HostCodeRequestId::new(format!("load{}", ASKED.fetch_add(1, Ordering::Relaxed))).unwrap()
+}
+
+fn asks(world: &World, host: &DesktopHost, count: usize, question: &SidecarInbound) -> HostReply {
+    let start = world.engine.state().starts[count - 1].clone();
     let engine = AskingEngine { generation: start.generation, account_epoch: start.account_epoch, fence: None };
     host.sidecar_answers().answer(&engine, question).unwrap()
 }

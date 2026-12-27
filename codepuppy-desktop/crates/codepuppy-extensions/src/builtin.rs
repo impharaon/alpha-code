@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::known::{Known, Unread};
+
 /// The agents of the engine a user may meet, by name (`packages/core/src/plugin/{agent,plan}.ts`). Those it uses
 /// by itself, for a title or a summary, and those of this application are not among them: without them the
 /// functions that need them break.
@@ -70,6 +72,11 @@ fn write(texts: &mut BTreeMap<String, String>, name: &str, text: &str) {
 }
 
 impl BuiltinPolicy {
+    /// What the ledger keeps as `document`, if the user changed anything so far.
+    pub fn read(document: Option<&str>) -> serde_json::Result<Self> {
+        document.map_or_else(|| Ok(Self::default()), serde_json::from_str)
+    }
+
     /// This with `edit`. One about anything but the abilities above changes nothing.
     #[must_use]
     pub fn with(&self, edit: &BuiltinEdit) -> BuiltinPolicy {
@@ -112,6 +119,18 @@ impl BuiltinPolicy {
     }
 }
 
+impl Known<BuiltinPolicy> {
+    /// What is to be kept after `edit`; `None` where that is what there is. What cannot be read is not written over
+    /// with one change more: the user can only begin anew.
+    pub fn after(&self, edit: &BuiltinEdit) -> Result<Option<BuiltinPolicy>, Unread> {
+        if self.is_unread() && *edit != BuiltinEdit::Reset {
+            return Err(Unread);
+        }
+        let policy = self.get().with(edit);
+        Ok((self.is_unread() || policy != *self.get()).then_some(policy))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -151,6 +170,33 @@ mod tests {
         );
         assert_eq!(policy.with(&BuiltinEdit::Reset), BuiltinPolicy::default());
         assert!(BuiltinPolicy::default().engine_config().is_empty());
+    }
+
+    /// That what they changed cannot be read is not that they changed nothing. Until it was read once, everything is
+    /// there as the engine brings it: what they hid was no matter of permission.
+    #[test]
+    fn what_the_user_changed_is_not_written_over_while_it_cannot_be_read() {
+        let hide = |name: &str| BuiltinEdit::Hide { agent: agent(name), is_hidden: true };
+        let hidden = |policy: &BuiltinPolicy| Vec::from_iter(policy.hidden.clone()).join(" ");
+        let read = |known: &mut Known<_>, document| {
+            known.take(BuiltinPolicy::read(document), BuiltinPolicy::default);
+        };
+        let mut known = Known::default();
+        read(&mut known, Some(r#"{"hidden":3}"#));
+        assert_eq!((known.get(), known.after(&hide("plan"))), (&BuiltinPolicy::default(), Err(Unread)));
+        assert_eq!(known.after(&BuiltinEdit::Reset), Ok(Some(BuiltinPolicy::default())), "they can begin anew");
+
+        read(&mut known, Some(r#"{"hidden":["plan"]}"#));
+        assert_eq!(known.after(&hide("plan")), Ok(None), "it is hidden");
+        let both = known.after(&hide("explore")).unwrap().unwrap();
+        assert_eq!(hidden(&both), "explore plan");
+        read(&mut known, Some("{"));
+        assert_eq!((hidden(known.get()).as_str(), known.after(&hide("explore"))), ("plan", Err(Unread)));
+
+        read(&mut known, None);
+        assert_eq!((known.get(), known.after(&BuiltinEdit::Reset)), (&BuiltinPolicy::default(), Ok(None)));
+        read(&mut known, Some("{"));
+        assert_eq!(known.after(&BuiltinEdit::Reset), Ok(Some(BuiltinPolicy::default())), "something else is kept");
     }
 
     #[test]

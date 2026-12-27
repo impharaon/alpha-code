@@ -14,7 +14,7 @@ pub use codepuppy_extensions::admission::LedgerEntryKind as LedgerComponentKind;
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 pub use codepuppy_extensions::key::PackageKey;
-use codepuppy_extensions::supervisor::{BeginAttempt, TripReason};
+use codepuppy_extensions::supervisor::{AttemptPhase, BeginAttempt, TripReason};
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -272,6 +272,18 @@ impl HostCodePhase {
             Self::Healthy => "healthy",
             Self::PlannedStop => "planned-stop",
             Self::Failed => "failed",
+        }
+    }
+}
+
+impl From<AttemptPhase> for HostCodePhase {
+    fn from(phase: AttemptPhase) -> Self {
+        match phase {
+            AttemptPhase::Importing => Self::Importing,
+            AttemptPhase::Active => Self::Active,
+            AttemptPhase::Healthy => Self::Healthy,
+            AttemptPhase::PlannedStop => Self::PlannedStop,
+            AttemptPhase::Failed { .. } => Self::Failed,
         }
     }
 }

@@ -32,7 +32,7 @@ use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_account::FeatureAction as AccountAction;
-use plugin::{begins_to_load, install_plugin, install_plugin_called, loads};
+use plugin::{begins_to_load, begins_to_load_in, install_plugin, install_plugin_called, loads};
 use support::*;
 
 const ASKED: &str = "sum up the notes";
@@ -176,6 +176,20 @@ fn standing(world: &World) -> String {
     String::from_utf8(read.stdout).unwrap().trim().to_owned()
 }
 
+/// The ledger refuses from now on how a load goes on, or takes it again.
+fn refuses(world: &World, it_does: bool) {
+    let ledger = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::PackagesDb));
+    let change = match it_does {
+        true => {
+            "CREATE TRIGGER refuses BEFORE UPDATE OF phase ON host_code_attempts BEGIN SELECT RAISE(ABORT, 'no'); END"
+        }
+        false => "DROP TRIGGER refuses",
+    };
+    let done =
+        Command::new("/usr/bin/sqlite3").args(["-cmd", ".timeout 5000"]).arg(ledger).arg(change).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
 #[test]
 fn plugin_code_that_does_not_return_ends_its_engine_and_is_held_back_the_second_time() {
     let mut desk = Desk::new("plugin-hangs");
@@ -304,6 +318,67 @@ fn a_load_that_went_down_with_the_application_is_held_back_at_the_next_start() {
         assert_eq!(desk.page_names_it(), is_held_back, "{stood_at}");
         desk.quits();
     }
+}
+
+/// The ledger may refuse how a load went, as while something else is at it. It is told again until it has it, so that
+/// the next start takes no plugin that works for one that went down with the application.
+#[test]
+fn how_a_load_went_is_told_again_until_the_ledger_has_it() {
+    let lives: fn(&mut Desk) = |desk| desk.passes(100_000);
+    let breaks: fn(&mut Desk) = |desk| desk.world.engine.crash();
+    let restarts: fn(&mut Desk) = |desk| {
+        desk.host.restart_engine(id_of(&desk.rt));
+        desk.host.flush_background();
+    };
+    // Nor does an engine that is to end load anything more.
+    let asks_late: fn(&mut Desk) = |desk| {
+        let count = desk.world.engine.start_count();
+        desk.host.restart_engine(id_of(&desk.rt));
+        desk.host.flush_background();
+        let late = begins_to_load_in(&desk.world, &desk.host, &desk.plugin, count);
+        assert_eq!(late, HostCodeBeginReply::Refused(HostCodeError::RuntimeUnavailable));
+    };
+    let ways = [
+        ("active", lives, "healthy"),
+        ("active", breaks, "failed"),
+        ("active", restarts, "planned-stop"),
+        ("importing", asks_late, "planned-stop"),
+    ];
+    let seen = ways.map(|(stands_at, goes, ends)| {
+        let mut desk = Desk::new(&format!("plugin-untold-{stands_at}-{ends}"));
+        if stands_at == "active" {
+            desk.loads();
+        }
+        refuses(&desk.world, true);
+        goes(&mut desk);
+        let stood_at = standing(&desk.world);
+        refuses(&desk.world, false);
+        for _ in 0..20 {
+            if standing(&desk.world) != ends {
+                desk.passes(LOOK);
+            }
+        }
+        // The application is gone from one moment to the next.
+        let desk = desk.starts_again(true);
+        let seen = (stood_at, standing(&desk.world), desk.is_held_back());
+        desk.quits();
+        seen
+    });
+    assert_eq!(seen, ways.map(|(stands_at, _, ends)| (stands_at.to_owned(), ends.to_owned(), false)));
+}
+
+/// An engine undoes a plugin nobody took in as loaded. It keeps the one it has, whatever the ledger says of it.
+#[test]
+fn an_engine_keeps_what_it_loaded_though_the_ledger_refuses_it() {
+    let mut desk = Desk::new("plugin-untold");
+    refuses(&desk.world, true);
+    desk.loads();
+    assert_eq!((standing(&desk.world).as_str(), desk.is_held_back()), ("importing", false));
+    refuses(&desk.world, false);
+    desk.passes(LOOK);
+    let Desk { world, rt, .. } = &mut desk;
+    until(rt, "that it is on record", |_| standing(world) == "active");
+    desk.quits();
 }
 
 #[test]

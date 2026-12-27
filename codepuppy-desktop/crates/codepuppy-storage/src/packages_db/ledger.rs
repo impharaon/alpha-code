@@ -131,10 +131,6 @@ impl PackagesLedgerStore {
         }
     }
 
-    pub const fn is_not_created(&self) -> bool {
-        matches!(self.ledger, Ledger::NotCreated)
-    }
-
     pub const fn is_unreadable(&self) -> bool {
         matches!(self.ledger, Ledger::Unavailable(_))
     }

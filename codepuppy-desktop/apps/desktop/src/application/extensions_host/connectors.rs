@@ -69,11 +69,7 @@ impl ConnectionTest {
             let runtime = lock(host).let_start(&connector);
             let tested = runtime.and_then(|runtime| {
                 let tested = runtime.test(&connector, window);
-                if !runtime.lets(&connector.key) {
-                    lock(host).came_late(&connector);
-                    return None;
-                }
-                Some(tested)
+                runtime.lets(&connector.key).then_some(tested)
             });
             let (verdict, by) = tested.unwrap_or((Verdict::Unknown, None));
             let revision = setup_of(&connector.launch.package, connector.launch.entry()?);
@@ -139,13 +135,6 @@ impl ExtensionsHost {
         let runtime = self.runtime.clone().filter(|_| self.now_in_use().holds(&connector.begun))?;
         lock(&runtime.launches).insert(connector.key.clone(), Arc::clone(connector));
         Some(runtime)
-    }
-
-    /// Ends what came up of `connector` after a change had taken it out of use, and has whoever runs it told once more
-    /// how it is now.
-    fn came_late(&mut self, connector: &LaunchedConnector) {
-        self.runtime.iter().for_each(|runtime| runtime.end(&connector.key));
-        connector.launch.turned_on().into_iter().for_each(|was| self.turns.came_late(was));
     }
 
     /// Ends the instances of the connectors that are not on any more as they were started, drops what was found of

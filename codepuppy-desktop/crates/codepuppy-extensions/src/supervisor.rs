@@ -2,8 +2,9 @@
 //! sleep/wake grace window, mirroring `packages/ui-mac/src/main/host-code-supervisor.ts`.
 //!
 //! The supervisor owns every checkpoint; no timer inside a plugin is trusted. It is a pure state
-//! machine over [`ClockPort`]: callers feed it engine and attempt events and act on the returned
-//! [`SupervisorEvent`]s (stop a failed engine generation) and record its [`Trip`]s. Rules:
+//! machine over [`ClockPort`]: callers feed it engine and attempt events, act on the returned
+//! [`SupervisorEvent`]s (stop a failed engine generation) and [record](HostCodeSupervisor::record) what became of
+//! the attempts. Rules:
 //!
 //! * A crash while an attempt is still importing is attributed to that package with certainty
 //!   and quarantines it at once, as does an explicit [`TripReason::ImportCrash`].
@@ -17,7 +18,8 @@
 //!   re-enables it or a new version replaces it. What the old version does after that, in an engine that still has
 //!   it, is not held against the new one. Installed for two it is two packages ([`PackageKey`]), as it is in the
 //!   ledger: what the code of one did is not held against the other, nor does what lets one off let off the other.
-//! * A trip waits here until it is recorded, and what ends the quarantine before that ends the trip as well.
+//! * How an attempt went and what was tripped waits here until it is recorded, and counts from the start: only a host
+//!   that goes before that finds the attempt under way. What ends a quarantine before that ends its trip as well.
 //! * Code that does not return holds up everything of its engine, which gives no sign of life any more.
 //!   Whoever looks after the engine ends it for that, and it counts here like a crash of the engine
 //!   ([`TripReason::HeartbeatStall`]).
@@ -129,6 +131,10 @@ pub struct AttemptRecord {
     pub active_since: Option<UtcTimestamp>,
     /// Another version took the place of the one it loaded, which stays in its engine until that ends.
     pub is_replaced: bool,
+    /// Its package was removed.
+    is_removed: bool,
+    /// The phase that is on record.
+    recorded: AttemptPhase,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,6 +155,14 @@ pub struct Trip {
     pub attempts: Vec<HostCodeAttemptId>,
 }
 
+/// What the ledger does not have yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unrecorded<'a> {
+    Trip(&'a Trip),
+    /// An attempt that was begun is in this phase now.
+    Attempt(&'a HostCodeAttemptId, AttemptPhase),
+}
+
 /// What the caller must act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SupervisorEvent {
@@ -160,7 +174,7 @@ pub enum SupervisorEvent {
     AttemptHealthy {
         attempt: HostCodeAttemptId,
     },
-    /// The next runtime snapshot must exclude the package ([`HostCodeSupervisor::record_trips`]).
+    /// The next runtime snapshot must exclude the package ([`HostCodeSupervisor::record`]).
     PackageQuarantined {
         package: PackageKey,
         state: QuarantineState,
@@ -255,17 +269,26 @@ impl HostCodeSupervisor {
         self.quarantine.keys().cloned().collect()
     }
 
-    /// Has `record` keep the trips that are not on record yet, up to one it refuses: that one and those after it are
-    /// told again with the next call. Returns whether it took any.
-    pub fn record_trips(&mut self, mut record: impl FnMut(&Trip) -> bool) -> bool {
-        let taken = self.unrecorded.iter().take_while(|trip| record(trip)).count();
-        self.unrecorded.drain(..taken);
-        taken > 0
+    /// Has `keep` record what is not on record yet, up to what it refuses: that and all after it is told again with the
+    /// next call. The trips come first: with an attempt on record as failed and not the trip it led to, the next run of
+    /// the host would load that code again. Returns whether a trip was recorded.
+    pub fn record(&mut self, mut keep: impl FnMut(Unrecorded<'_>) -> bool) -> bool {
+        let kept = self.unrecorded.iter().take_while(|trip| keep(Unrecorded::Trip(trip))).count();
+        self.unrecorded.drain(..kept);
+        if self.unrecorded.is_empty() {
+            for (id, attempt) in self.attempts.iter_mut().filter(|(_, attempt)| attempt.phase != attempt.recorded) {
+                if !keep(Unrecorded::Attempt(id, attempt.phase)) {
+                    break;
+                }
+                attempt.recorded = attempt.phase;
+            }
+        }
+        kept > 0
     }
 
-    /// Whether every trip is on record.
-    pub const fn is_recorded(&self) -> bool {
-        self.unrecorded.is_empty()
+    /// Whether everything is on record.
+    pub fn is_recorded(&self) -> bool {
+        self.unrecorded.is_empty() && self.attempts.values().all(|attempt| attempt.phase == attempt.recorded)
     }
 
     /// Whether the engine of `generation` has code of a package in it, or is loading some.
@@ -278,33 +301,35 @@ impl HostCodeSupervisor {
         self.generations.entry(generation).or_insert(GenerationRecord { runs: true, ..GenerationRecord::default() });
     }
 
+    /// Begins an attempt that is on record as importing. One that is refused ends as planned.
     pub fn begin_attempt(&mut self, command: BeginAttempt) -> Result<(), SupervisorError> {
-        if self.quarantine.contains_key(&command.package) {
-            return Err(SupervisorError::Quarantined);
-        }
         if self.attempts.contains_key(&command.attempt_id) {
             return Err(SupervisorError::DuplicateAttempt);
         }
-        let generation = self.generations.entry(command.generation).or_default();
-        if generation.planned || generation.failed {
-            return Err(SupervisorError::GenerationUnavailable);
-        }
-        self.import(command);
-        Ok(())
+        let begun = if self.quarantine.contains_key(&command.package) {
+            Err(SupervisorError::Quarantined)
+        } else {
+            let generation = self.generations.entry(command.generation).or_default();
+            if generation.planned || generation.failed { Err(SupervisorError::GenerationUnavailable) } else { Ok(()) }
+        };
+        self.import(command, if begun.is_ok() { AttemptPhase::Importing } else { AttemptPhase::PlannedStop });
+        begun
     }
 
-    fn import(&mut self, command: BeginAttempt) {
+    fn import(&mut self, command: BeginAttempt, phase: AttemptPhase) {
         let import_deadline = after(command.started_at, self.policy.handshake_timeout_ms);
         self.attempts.insert(
             command.attempt_id,
             AttemptRecord {
                 package: command.package,
                 generation: command.generation,
-                phase: AttemptPhase::Importing,
+                phase,
                 started_at: command.started_at,
                 import_deadline,
                 active_since: None,
                 is_replaced: false,
+                is_removed: false,
+                recorded: AttemptPhase::Importing,
             },
         );
     }
@@ -320,13 +345,14 @@ impl HostCodeSupervisor {
         let mut events = Vec::new();
         for left in attempts {
             let attempt = left.attempt_id.clone();
-            self.import(left);
+            self.import(left, AttemptPhase::Importing);
             self.fail_attempt(attempt, TripReason::IncompleteStart, now, &mut events);
         }
         events
     }
 
-    /// The plugin finished importing and setting up: `Importing → Active`.
+    /// The plugin finished importing and setting up: `Importing → Active`. Refused, it is not to stay in its engine:
+    /// so is one whose package is gone, which ends as planned.
     pub fn import_settled(
         &mut self,
         attempt: &HostCodeAttemptId,
@@ -334,6 +360,10 @@ impl HostCodeSupervisor {
     ) -> Result<(), SupervisorError> {
         let record = self.attempts.get_mut(attempt).ok_or(SupervisorError::UnknownAttempt)?;
         if record.phase != AttemptPhase::Importing {
+            return Err(SupervisorError::InvalidTransition);
+        }
+        if record.is_removed {
+            record.phase = AttemptPhase::PlannedStop;
             return Err(SupervisorError::InvalidTransition);
         }
         record.phase = AttemptPhase::Active;
@@ -476,6 +506,15 @@ impl HostCodeSupervisor {
         self.forget_crashes(package);
         for record in self.attempts.values_mut().filter(|record| record.package == *package) {
             record.is_replaced = true;
+        }
+    }
+
+    /// The package was removed. What its code still does in an engine that has it is held against nothing that is
+    /// installed after that.
+    pub fn package_removed(&mut self, package: &PackageKey) {
+        self.package_upgraded(package);
+        for record in self.attempts.values_mut().filter(|record| record.package == *package) {
+            record.is_removed = true;
         }
     }
 

@@ -255,6 +255,31 @@ fn a_waiter_times_out_on_its_own_and_the_last_one_takes_the_start_with_it() {
 }
 
 #[test]
+fn a_start_that_is_ended_is_waited_for_by_nobody_and_what_comes_of_it_is_stopped() {
+    let bench = bench();
+    let key = engine_key(1);
+    let waiter = bench.waiting(&key, window(1));
+    let generation = bench.registry.view(&key).unwrap().generation;
+    assert!(!bench.registry.retire(&key, generation), "it is not ready");
+    assert_eq!(bench.registry.poll(waiter), WaiterPoll::Pending);
+    assert!(bench.registry.end_generation(&key, generation));
+    assert_eq!(bench.registry.poll(waiter), WaiterPoll::Failed(AcquireError::Invalidated));
+    assert_eq!(bench.state(&key), RuntimeState::Stopping);
+    bench.executor.run_all();
+    assert_eq!((bench.state(&key), bench.driver.stopped.load(Ordering::SeqCst)), (RuntimeState::Dormant, 1));
+
+    let next = bench.waiting(&key, window(1));
+    assert!(!bench.registry.end_generation(&key, generation), "it is another one");
+    bench.executor.run_all();
+    assert_eq!(bench.leased(next).handle, 2);
+    assert!(
+        bench.registry.end_generation(&key, bench.registry.view(&key).unwrap().generation),
+        "also while it is used"
+    );
+    assert_eq!(bench.state(&key), RuntimeState::Stopping);
+}
+
+#[test]
 fn each_blocker_keeps_a_released_instance_until_it_is_let_go() {
     let bench = bench();
     let key = engine_key(1);

@@ -204,10 +204,12 @@ pub struct CommandOutcome {
     pub closed: Vec<WorkspaceId>,
 }
 
-/// The folder the next start opens again.
+/// Where windows begin: the new ones of this run, and those of the next start.
 #[derive(Debug, Default)]
-struct LastFolder {
-    /// What is still to be stored of it: a folder, or that there is none.
+struct FirstFolder {
+    /// The folder of new windows, and whether it was named in this run. Else it is the one of the last run.
+    now: Option<(CanonicalDirectory, bool)>,
+    /// What is still to be stored of the one the next start opens again: a folder, or that there is none.
     unstored: Option<Option<CanonicalDirectory>>,
     /// Nobody opens the stored one again in this run.
     settled: bool,
@@ -243,7 +245,7 @@ pub struct WorkspaceService<P> {
     /// Monotonic workspace-wide terminal instance counter, never reused.
     terminal_generations: AtomicU64,
     work: Mutex<Work>,
-    last: Mutex<LastFolder>,
+    first: Mutex<FirstFolder>,
 }
 
 impl<P> std::fmt::Debug for WorkspaceService<P> {
@@ -274,8 +276,15 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             terminals,
             terminal_generations: AtomicU64::new(1),
             work,
-            last: Mutex::default(),
+            first: Mutex::default(),
         }
+    }
+
+    /// The start named `folder`, if any: new windows begin there.
+    #[must_use]
+    pub fn starting_in(mut self, folder: Option<CanonicalDirectory>) -> Self {
+        self.first.get_mut().unwrap_or_else(PoisonError::into_inner).now = folder.map(|folder| (folder, true));
+        self
     }
 
     /// Mints a workspace-wide terminal instance number, never used twice.
@@ -320,30 +329,55 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.terminals().get(&lease).map(|terminal| terminal.shown())
     }
 
-    fn last(&self) -> MutexGuard<'_, LastFolder> {
-        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    fn first(&self) -> MutexGuard<'_, FirstFolder> {
+        self.first.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The user went to `folder`, or closed the last one they had open: the next start does as they
-    /// did, and this run opens no earlier folder by itself any more.
-    pub fn last_folder_is(&self, folder: Option<CanonicalDirectory>) {
-        *self.last() = LastFolder { unstored: Some(folder), settled: true };
+    /// Where a new window begins, and whether that was named in this run.
+    pub fn first_folder(&self) -> Option<(CanonicalDirectory, bool)> {
+        self.first().now.clone()
+    }
+
+    /// The user chose `folder`: new windows begin there from now on.
+    pub fn folder_chosen(&self, folder: CanonicalDirectory) {
+        self.first().now = Some((folder, true));
+    }
+
+    /// `folder`, the one of the last run, is open again. New windows begin there as well, unless another one was
+    /// named by now.
+    pub fn folder_restored(&self, folder: &CanonicalDirectory) {
+        self.first().now.get_or_insert_with(|| (folder.clone(), false));
+    }
+
+    /// The user closed `folder` and no window has it any more: neither a new window nor the next start begins there.
+    pub fn folder_closed(&self, folder: &CanonicalDirectory) {
+        let mut first = self.first();
+        first.now.take_if(|(now, _)| now == folder);
+        first.unstored = Some(first.now.as_ref().map(|(now, _)| now.clone()));
+        first.settled = true;
+    }
+
+    /// A window went to `folder`: the next start opens it again, and this run opens no earlier one by itself any more.
+    pub fn last_folder_is(&self, folder: CanonicalDirectory) {
+        let mut first = self.first();
+        (first.unstored, first.settled) = (Some(Some(folder)), true);
     }
 
     /// What is to be stored as the last folder, once for each change.
     pub fn take_unstored_folder(&self) -> Option<Option<CanonicalDirectory>> {
-        self.last().unstored.take()
+        self.first().unstored.take()
     }
 
     /// `folder` could not be handed over to be stored; a later one is not overwritten.
     pub fn keep_unstored_folder(&self, folder: Option<CanonicalDirectory>) {
-        self.last().unstored.get_or_insert(folder);
+        self.first().unstored.get_or_insert(folder);
     }
 
-    /// Whether the stored folder is to be opened again now. True once, and never after a folder was
-    /// opened another way.
+    /// Whether the stored folder is to be opened again now. True once, and never when the start named one or a folder
+    /// was opened another way.
     pub fn start_restoring(&self) -> bool {
-        !std::mem::replace(&mut self.last().settled, true)
+        let mut first = self.first();
+        !std::mem::replace(&mut first.settled, true) && first.now.is_none()
     }
 
     fn work(&self) -> MutexGuard<'_, Work> {
@@ -1827,22 +1861,48 @@ mod tests {
     #[test]
     fn the_last_folder_is_stored_once_per_change_and_restored_only_before_another_one() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
-        let folder = |path: &str| Some(CanonicalDirectory::new(path).unwrap());
+        let folder = CanonicalDirectory::new("/repo").unwrap();
+        let stored = Some(folder.clone());
         assert_eq!(service.take_unstored_folder(), None);
         assert!(service.start_restoring() && !service.start_restoring());
 
-        service.last_folder_is(folder("/repo"));
-        assert_eq!((service.take_unstored_folder(), service.take_unstored_folder()), (Some(folder("/repo")), None));
+        service.last_folder_is(folder.clone());
+        assert_eq!((service.take_unstored_folder(), service.take_unstored_folder()), (Some(stored.clone()), None));
         // It could not be written yet, and meanwhile the user closed it.
-        service.last_folder_is(None);
-        service.keep_unstored_folder(folder("/repo"));
+        service.folder_closed(&folder);
+        service.keep_unstored_folder(stored);
         assert_eq!(service.take_unstored_folder(), Some(None));
         service.keep_unstored_folder(None);
         assert_eq!(service.take_unstored_folder(), Some(None));
 
         let opened = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
-        opened.last_folder_is(folder("/repo"));
+        opened.last_folder_is(folder);
         assert!(!opened.start_restoring(), "what the user opened is not replaced by an earlier folder");
+    }
+
+    #[test]
+    fn a_new_window_begins_where_the_start_or_the_user_said_and_else_where_the_last_run_was() {
+        let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+        let start = |named| WorkspaceService::new(Adapter::default(), IdentityOptions::default()).starting_in(named);
+        let named = start(Some(folder("/named")));
+        assert_eq!(named.first_folder(), Some((folder("/named"), true)));
+        assert!(!named.start_restoring(), "nobody asked for the one of the last run");
+
+        let service = start(None);
+        assert!(service.start_restoring());
+        assert_eq!(service.first_folder(), None);
+        service.folder_restored(&folder("/last"));
+        assert_eq!(service.first_folder(), Some((folder("/last"), false)), "which nobody named in this run");
+        service.folder_chosen(folder("/chosen"));
+        service.folder_restored(&folder("/last"));
+        assert_eq!(service.first_folder(), Some((folder("/chosen"), true)));
+
+        // Another folder is closed, and then that one.
+        service.folder_closed(&folder("/last"));
+        assert_eq!(service.first_folder(), Some((folder("/chosen"), true)));
+        assert_eq!(service.take_unstored_folder(), Some(Some(folder("/chosen"))));
+        service.folder_closed(&folder("/chosen"));
+        assert_eq!((service.first_folder(), service.take_unstored_folder()), (None, Some(None)));
     }
 
     #[test]

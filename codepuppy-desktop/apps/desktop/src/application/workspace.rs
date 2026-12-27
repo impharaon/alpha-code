@@ -80,11 +80,6 @@ pub(super) struct WorkspaceScope {
     service: Arc<DesktopWorkspaces>,
     /// Shared with the preview authority and the approval check.
     roots: WorkspaceRoots,
-    /// The workspace a new window composes in: the one the start named, or without a default folder the one
-    /// chosen last. `None` until there is one. Never the data root.
-    default_directory: Option<CanonicalDirectory>,
-    /// It is the one of the last run, which nobody named in this one.
-    is_default_restored: bool,
     /// The files and the git of the open folders. Off the frame only.
     disk: codepuppy_workspace::FolderDisk,
     facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
@@ -363,10 +358,10 @@ impl WorkspaceScope {
         }
         let folders = HostWorkspaces { folders, pty: pty.clone() };
         Self {
-            service: Arc::new(WorkspaceService::new(folders, IdentityOptions::default())),
+            service: Arc::new(
+                WorkspaceService::new(folders, IdentityOptions::default()).starting_in(default_directory),
+            ),
             roots,
-            default_directory,
-            is_default_restored: false,
             disk,
             facts: BTreeMap::new(),
             leases: LeaseBook::default(),
@@ -412,7 +407,7 @@ impl WorkspaceScope {
 
     /// Where a new window starts, and whether the user named that.
     pub(super) fn first_folder(&self) -> Option<(CanonicalDirectory, bool)> {
-        self.default_directory.clone().map(|folder| (folder, !self.is_default_restored))
+        self.service.first_folder()
     }
 
     pub(super) const fn terminals(&self) -> Option<&Arc<dyn PtySupervisor>> {
@@ -779,7 +774,7 @@ impl HostCore {
         let attached = opened(attached, by_user.then_some(&self.workspace.projects));
         self.workspace.sync_roots();
         if let Ok((_, folder)) = &attached {
-            self.workspace.service.last_folder_is(Some(folder.clone()));
+            self.workspace.service.last_folder_is(folder.clone());
         }
         attached
     }
@@ -867,8 +862,9 @@ impl HostCore {
         if windows.is_empty() || !self.workspace.service.start_restoring() {
             return;
         }
-        let asked = self.workspace.default_directory.is_some() || self.links.pending() > 0;
-        if asked || self.windows.values().any(|state| state.chat.is_some() || !state.opening.is_empty()) {
+        if self.links.pending() > 0
+            || self.windows.values().any(|state| state.chat.is_some() || !state.opening.is_empty())
+        {
             return;
         }
         let (store, service) = (self.workspace.app_state.clone(), Arc::clone(&self.workspace.service));
@@ -901,10 +897,7 @@ impl HostCore {
             };
             match &state.chat {
                 None => {
-                    if self.workspace.default_directory.is_none() {
-                        self.workspace.default_directory = Some(directory.clone());
-                        self.workspace.is_default_restored = true;
-                    }
+                    self.workspace.service.folder_restored(&directory);
                     self.enter_chat(window, workspace, directory, None);
                 }
                 Some(chat) if chat.workspace != workspace && state.opening.is_empty() => {
@@ -1394,7 +1387,7 @@ impl HostCore {
         let previewed = self.file_shown_in(window).map(|key| key.path);
         // A file that is edited keeps what was typed in it, for when the window is back in its folder.
         self.own::<WorkspaceScope>().type_for_page(window);
-        self.workspace.service.last_folder_is(Some(directory.clone()));
+        self.workspace.service.last_folder_is(directory.clone());
         self.store_last_folder();
         self.workspace.show_only(window, workspace.clone());
         let Some(state) = self.windows.get_mut(&window) else { return };
@@ -1528,10 +1521,9 @@ impl HostCore {
             self.workspace.leave(window);
             return Ok(());
         };
-        // New windows start in the folder chosen last where there is no default one.
+        // Where there is no default folder new windows begin in the one chosen last.
         if self.workspace.folders.default_folder().is_none() {
-            self.workspace.default_directory = Some(directory.clone());
-            self.workspace.is_default_restored = false;
+            self.workspace.service.folder_chosen(directory.clone());
         }
         if then.is_some() || state.chat.as_ref().is_none_or(|chat| chat.workspace != workspace) {
             self.take_folder(window, workspace, directory);
@@ -1557,12 +1549,8 @@ impl HostCore {
         self.workspace.forget_released(&outcome);
         self.workspace.drop_terminals(window, Some(&closed));
         self.workspace.sync_roots();
-        // A folder closed everywhere is not where the next window should start, nor the next run.
         if !outcome.closed.is_empty() {
-            if self.workspace.default_directory.as_ref() == Some(&chat.directory) {
-                self.workspace.default_directory = None;
-            }
-            self.workspace.service.last_folder_is(self.workspace.default_directory.clone());
+            self.workspace.service.folder_closed(&chat.directory);
             self.store_last_folder();
         }
         if !self.workspace.service.is_attached(&closed) {

@@ -11,10 +11,10 @@ pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
-pub mod fence_handover;
 pub mod helpers;
 pub mod media_prefetch;
 pub mod on_its_way;
+pub mod outgoing;
 pub mod projects;
 pub mod prompt;
 pub mod record;
@@ -38,6 +38,7 @@ use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, ElicitationPrompt, ElicitationResolution, PromptAdmission,
     PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
+use serde::{Deserialize, Serialize};
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::{ReviewComment, said};
@@ -45,13 +46,16 @@ pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
-pub use fence_handover::{KeptQueuedSubmission, QueuedMoveEvent, QueuedMovePhase, QueuedMoveStep, QueuedProbe};
 pub use helpers::Helper;
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
 pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
+pub use outgoing::{
+    ActiveStep, EnginePresence, LeavingStep, LiveEngine, MAX_BACKOFF_MS, OutgoingPlace, OutgoingRecord, OutgoingStep,
+    OutgoingWish, OutgoingWorld, QueuedProbe, UnknownFence, backoff_ms, plan_outgoing_steps,
+};
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -67,34 +71,45 @@ pub use unsent::UnsentTexts;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DraftKey {
     pub window: WindowId,
     pub workspace: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
 }
 
 /// A file attached to a draft, by reference.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AttachmentRef {
     pub mime: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
 }
 
 /// Editable content of one draft. The default value is "no draft".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Draft {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
     /// The agent the user picked. A tier with an agent of its own goes before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<EngineModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<ReasoningVariantId>,
     /// What was picked from the list for the text, the last pick at the end. It goes along where the text says it,
     /// so what the user takes out and brings back goes along again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<composer::Mention>,
     /// Content revisions of attachments in this draft, by attachment URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) revisions: BTreeMap<String, Sha256Digest>,
 }
 
@@ -182,16 +197,16 @@ pub struct SubmissionRecord {
     pub(crate) prior_unconfirmed_tier: Option<PermissionTier>,
     /// The command that may have run, to be looked for.
     pub command: Option<SentCommand>,
+    /// The comments on lines that went along.
+    pub(crate) comments: comments::Claim,
     /// The messages that came back whose words it repeats.
-    repeats: Vec<on_its_way::Repeated>,
+    pub(crate) repeats: Vec<on_its_way::Repeated>,
     /// Those of them nobody knew the outcome of as it was sent.
-    unclear: Vec<on_its_way::Unclear>,
+    pub(crate) unclear: Vec<on_its_way::Unclear>,
     /// It was made of an old message, whose edit is over once the engine has it.
-    ends_edit: bool,
+    pub(crate) ends_edit: bool,
     /// The user stopped it while it was on its way.
     pub is_stopped: bool,
-    /// The comments on lines that went along.
-    comments: comments::Claim,
 }
 
 impl SubmissionRecord {
@@ -309,23 +324,18 @@ pub struct Snapshot {
     pub unsent: UnsentTexts,
     /// The drafts whose place the text of an old message took.
     aside: BTreeMap<DraftKey, unsent::Aside>,
-    /// The messages that were sent and are not handed to the engine yet.
-    waiting: BTreeMap<MessageId, on_its_way::WaitingMessage>,
-    /// Returned messages of chats that had no open window when they came back; restored when opened again.
-    pub(crate) closed_chat_drafts: BTreeMap<SessionId, on_its_way::ClosedChatDraft>,
+    /// One record per outgoing message from press until it ends (`Delivered`, back in draft, or dropped).
+    pub outgoing: BTreeMap<MessageId, OutgoingRecord>,
+    /// Engine generations whose directory fence had a folder taken back.
+    pub(crate) retiring_fences: BTreeSet<EngineGeneration>,
+    /// Returned messages of chats (`None` = new chat) that had no open window when they came back.
+    pub(crate) closed_chat_drafts: BTreeMap<Option<SessionId>, on_its_way::ClosedChatDraft>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
-    /// Full fixed submissions kept in memory from admission until delivered or cancelled, so a queued
-    /// prompt can move intact off a retiring engine fence (EP, I-41).
-    pub(crate) kept_queued: BTreeMap<MessageId, KeptQueuedSubmission>,
-    /// Queued prompts currently being withdrawn/probed to move off a retiring engine fence.
-    pub(crate) queued_moves: BTreeMap<(SessionId, InboxItemId), fence_handover::QueuedMove>,
-    /// Queued prompts with no kept submission that stay in the retiring engine generation.
-    pub(crate) stays_in_old_fence: BTreeMap<(SessionId, InboxItemId), EngineGeneration>,
     /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
     /// the engine makes messages of its own of them.
     commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
@@ -397,32 +407,37 @@ impl Snapshot {
         self.admitted_in(message_id).is_some()
     }
 
-    /// Whether `item` in `session` has no kept submission and therefore remains in a retiring engine fence.
+    /// Engine generations whose directory fence had a folder taken back.
+    pub fn retiring_fences_set(&self) -> &BTreeSet<EngineGeneration> {
+        &self.retiring_fences
+    }
+
+    /// Whether `generation`'s directory fence had a folder taken back.
+    pub fn is_fence_retiring(&self, generation: EngineGeneration) -> bool {
+        self.retiring_fences.contains(&generation)
+    }
+
+    /// Whether `item` in `session` remains in a retiring engine fence (either because it entered without a
+    /// local submission record, or because a withdrawal attempt failed and is still being retried).
     pub fn stays_in_old_fence(&self, session: &SessionId, item: &InboxItemId) -> bool {
-        self.stays_in_old_fence.contains_key(&(session.clone(), item.clone()))
-    }
-
-    /// Number of queued items currently marked as staying in a retiring engine fence.
-    pub fn stays_in_old_fence_count(&self) -> usize {
-        self.stays_in_old_fence.len()
-    }
-
-    /// Whether any chat has a queued item not yet tracked in `queued_moves` or `stays_in_old_fence`.
-    pub fn has_untracked_queued(&self) -> bool {
-        self.timelines.iter().any(|(session, timeline)| {
-            timeline.dock().queue().iter().any(|queued| {
-                let key = (session.clone(), queued.id.clone());
-                !self.queued_moves.contains_key(&key) && !self.stays_in_old_fence.contains_key(&key)
-            })
-        })
-    }
-
-    /// The retiring engine generation whose queued items wait for the unsent store to commit before `Withdraw`.
-    pub fn saving_unsent_generation(&self) -> Option<EngineGeneration> {
-        self.queued_moves
-            .values()
-            .find(|moving| moving.phase == QueuedMovePhase::SavingUnsent)
-            .map(|moving| moving.generation)
+        let Some(timeline) = self.timelines.get(session) else { return false };
+        let Some(generation) = timeline.generation().filter(|g| self.retiring_fences.contains(g)) else {
+            return false;
+        };
+        if !timeline.dock().queue().iter().any(|q| &q.id == item) {
+            return false;
+        }
+        let Ok(id) = MessageId::new(item.as_str()) else { return true };
+        match self.outgoing.get(&id) {
+            None => !self.submissions.contains_key(&id),
+            Some(rec) => {
+                rec.failures > 0
+                    && matches!(
+                        rec.place,
+                        OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw } if engine == generation
+                    )
+            }
+        }
     }
 
     /// The session that admitted `message_id`.
@@ -719,8 +734,6 @@ pub enum Command {
         field: usize,
         edit: ElicitationEdit,
     },
-    /// Advances queued-message handover off a retiring engine fence (withdraw -> probe-absent -> resend intact).
-    AdvanceQueuedHandover(QueuedMoveEvent),
     /// What became of a reply of [`SessionService::settle_elicitation`].
     ElicitationReplied {
         reply: ElicitationReply,

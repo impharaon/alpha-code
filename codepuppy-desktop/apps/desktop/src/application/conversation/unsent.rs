@@ -1,5 +1,7 @@
 //! What was typed in the chats and not sent, as [`crate::application::kept`] has it on this computer.
 
+use std::sync::mpsc::{self, Receiver};
+
 use codepuppy_storage::UnsentTextsFileStore;
 
 use super::*;
@@ -11,14 +13,8 @@ pub(super) struct KeptTexts {
 }
 
 impl KeptTexts {
-    /// The data root may have been emptied or not: what is known is written again.
     pub(super) fn is_uncertain(&mut self) {
         self.texts.is_uncertain();
-    }
-
-    /// Whether `texts` is confirmed on disk.
-    pub(super) fn has_stored(&self, texts: &UnsentTexts) -> bool {
-        self.texts.has_stored(texts)
     }
 }
 
@@ -30,7 +26,7 @@ impl ConversationScope {
             kept,
             trusted: None,
             controls: Vec::new(),
-            waiting: Vec::new(),
+            host_sends: BTreeMap::new(),
             offers: BTreeMap::new(),
             usages: ChatUsages::default(),
             unsent: BTreeMap::new(),
@@ -44,10 +40,8 @@ impl ConversationScope {
         scope
     }
 
-    /// `texts` are what this computer keeps now.
     pub(super) fn unsent_known(&mut self, texts: UnsentTexts) {
         self.kept.texts.known(texts.clone());
-        // Hearing of them cannot fail.
         self.session.apply(codepuppy_session::Command::UnsentRead { texts }).ok();
     }
 
@@ -57,73 +51,74 @@ impl ConversationScope {
 }
 
 impl HostCore {
-    /// Reads on the host lane what earlier runs kept.
     pub(in crate::application) fn read_unsent(&mut self) -> Result<(), TaskSubmitError> {
         let store = self.conversation.kept.store.clone();
-        let read = move || -> Settle<ConversationScope> {
+        let read = Job::on(LaneName::Host, move || -> Settle<ConversationScope> {
             let texts = store.read();
-            Box::new(move |_, _, effects| {
-                effects.raise(ConversationEffect::UnsentRead(texts));
+            Box::new(move |_, _, ef| {
+                ef.raise(ConversationEffect::UnsentRead(texts));
                 None
             })
-        };
-        let read = Job::on(LaneName::Host, read).within(&[]).lost_untold();
-        self.queue(read.if_lost(|_, _, effects| effects.raise(ConversationEffect::UnsentRead(UnsentTexts::default()))))
+        })
+        .within(&[])
+        .lost_untold();
+        self.queue(read.if_lost(|_, _, ef| ef.raise(ConversationEffect::UnsentRead(UnsentTexts::default()))))
     }
 
-    /// Every window goes on with what was typed in its chat before.
     pub(super) fn unsent_texts_read(&mut self, texts: UnsentTexts) {
         self.conversation.unsent_known(texts);
-        for window in self.windows.ids() {
-            self.show_unsent(window);
-        }
-        if let Some(generation) = self.conversation.snapshot().saving_unsent_generation() {
-            self.advance_retiring_fence(QueuedMoveEvent::FenceRetiring { generation });
-        }
+        self.windows.ids().into_iter().for_each(|w| self.show_unsent(w));
+        self.follow_waiting_sends();
         self.kernel.redraw();
     }
 
-    /// `window` shows its chat: what was typed there and not sent is there again, the first time.
     pub(in crate::application) fn show_unsent(&mut self, window: WindowId) {
         if let Some(key) = self.draft_key(window) {
-            // Showing a chat cannot fail.
             self.conversation.session.apply(codepuppy_session::Command::ChatShown { key }).ok();
         }
     }
 
-    /// [`Self::store_kept`] for the texts.
     pub(in crate::application) fn store_unsent(&mut self) -> bool {
+        self.commit_unsent_on_host(None).is_ok_and(|(_, queued)| queued)
+    }
+
+    /// Single writer for `UnsentTextsFileStore` on `LaneName::Host`.
+    pub(super) fn commit_unsent_on_host(
+        &mut self,
+        step: Option<(MessageId, Option<EngineGeneration>, u64)>,
+    ) -> Result<(Option<Receiver<bool>>, bool), ()> {
         let now = self.kernel.clock.monotonic();
-        let ConversationScope { session, kept, .. } = &mut self.conversation;
-        let texts = &session.snapshot().unsent;
-        if !kept.texts.is_to_write(now, |stored| stored == texts) {
-            return false;
+        let texts = &self.conversation.session.snapshot().unsent;
+        if step.is_some() && self.conversation.kept.texts.has_stored(texts)
+            || step.is_none() && !self.conversation.kept.texts.is_to_write(now, |s| s == texts)
+        {
+            return Ok((None, false));
         }
-        let (store, texts) = (kept.store.clone(), texts.clone());
-        let write = move || -> Settle<ConversationScope> {
-            let is_written = store.commit(&texts).is_ok();
-            Box::new(move |own, _, effects| {
-                own.kept.texts.ended(now, is_written.then_some(texts));
-                if let Some(generation) = own.session.snapshot().saving_unsent_generation() {
-                    let event = if is_written && own.kept.has_stored(&own.session.snapshot().unsent) {
-                        QueuedMoveEvent::UnsentPersisted { generation, saved: true }
-                    } else if !is_written {
-                        QueuedMoveEvent::UnsentPersisted { generation, saved: false }
-                    } else {
-                        QueuedMoveEvent::FenceRetiring { generation }
-                    };
-                    effects.raise(ConversationEffect::QueuedHandover(event));
-                }
+        let (store, texts) = (self.conversation.kept.store.clone(), texts.clone());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx_l, s_ok, s_l) = (tx.clone(), step.clone(), step.clone());
+        let job = Job::on(LaneName::Host, move || -> Settle<ConversationScope> {
+            let ok = store.commit(&texts).is_ok();
+            let _ = tx.send(ok);
+            Box::new(move |own, _, ef| {
+                own.kept.texts.ended(now, ok.then_some(texts));
+                s_ok.into_iter().for_each(|(id, t, ms)| own.session.settle_outgoing_save(&id, t, ok, ms));
+                ok.then(|| own.session.wake_outgoing_backoff());
+                (ok || step.is_some()).then(|| ef.look_again(ConversationEffect::PumpOutgoing));
                 None
             })
-        };
-        // No window shows that it is kept.
-        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold().draws_what_it_says().by_itself();
-        // One the lane has no room for is offered with the next poll.
-        if self.queue(write.if_lost(|own, _, _| own.kept.texts.not_begun())).is_err() {
-            return false;
-        }
+        })
+        .within(&[])
+        .lost_untold()
+        .draws_what_it_says()
+        .by_itself()
+        .if_lost(move |own, _, _| {
+            let _ = tx_l.send(false);
+            own.kept.texts.not_begun();
+            s_l.into_iter().for_each(|(id, t, ms)| own.session.settle_outgoing_save(&id, t, false, ms));
+        });
+        self.queue(job).map_err(|_| ())?;
         self.conversation.kept.texts.begins();
-        true
+        Ok((Some(rx), true))
     }
 }

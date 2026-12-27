@@ -198,6 +198,24 @@ fn the_same_words_typed_again_outlive_the_message_that_had_them() {
         assert_ne!(message, submission.message_id);
         sessions.begin_prompt_submission(next);
         sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
+        // Rule 1: `OutgoingRecord` remains persisted on disk until seen as a user message of the chat.
+        assert_eq!((sessions.snapshot().drafts.get(&chat), kept(&sessions).of(chat.session.as_ref())), (None, None));
+        assert!(kept(&sessions).has_outgoing(&message), "persisted until seen as user message");
+        let chat_ses = chat.session.clone().unwrap();
+        for (seq, id) in [(1, submission.message_id), (2, message)] {
+            sessions.apply_live_event(
+                chat_ses.clone(),
+                crate::LiveEvent {
+                    generation: codepuppy_contracts::entities::EngineGeneration::new(1),
+                    seq: crate::timeline::EventSeq::new(seq),
+                    event: crate::timeline::TimelineEvent::MessageStarted {
+                        message_id: id,
+                        role: crate::timeline::MessageRole::User,
+                        turn_id: None,
+                    },
+                },
+            );
+        }
         assert_eq!((sessions.snapshot().drafts.get(&chat), &kept(&sessions)), (None, &UnsentTexts::default()));
     }
 }
@@ -240,7 +258,25 @@ fn a_new_chat_that_starts_takes_its_text_along() {
     let slot = key(1, None);
     let mut sessions = run_with(UnsentTexts::default());
     write(&mut sessions, &slot, "first");
-    sessions.submit_prompt(&slot, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let SubmitOutcome::Admitted { session_id: Some(first_ses), message_id: first_id } =
+        sessions.submit_prompt(&slot, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+    else {
+        panic!("expected admitted");
+    };
+    assert_eq!(sessions.snapshot().unsent.of(None), None);
+    assert!(sessions.snapshot().unsent.has_outgoing(&first_id), "Rule 1: persisted until seen in chat");
+    sessions.apply_live_event(
+        first_ses,
+        crate::LiveEvent {
+            generation: codepuppy_contracts::entities::EngineGeneration::new(1),
+            seq: crate::timeline::EventSeq::new(1),
+            event: crate::timeline::TimelineEvent::MessageStarted {
+                message_id: first_id,
+                role: crate::timeline::MessageRole::User,
+                turn_id: None,
+            },
+        },
+    );
     assert_eq!(sessions.snapshot().unsent, UnsentTexts::default());
 
     write(&mut sessions, &slot, "second");
@@ -348,14 +384,15 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
     for damaged in [
         &b""[..],
         b"[]",
-        b"{\"v\":2,\"newChat\":",
-        b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
-        b"{\"v\":2,\"newChat\":3}",
+        b"{\"v\":3,\"newChat\":",
+        b"{\"v\":2,\"newChat\":{\"text\":\"x\"}}",
+        b"{\"v\":4,\"newChat\":{\"text\":\"x\"}}",
+        b"{\"v\":3,\"newChat\":3}",
     ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
     let read =
-        UnsentTexts::decode(br#"{"v":2,"newChat":{"text":"x"},"chats":{"ses_1":{"text":""},"ses_2":{"text":"y"}}}"#);
+        UnsentTexts::decode(br#"{"v":3,"newChat":{"text":"x"},"chats":{"ses_1":{"text":""},"ses_2":{"text":"y"}}}"#);
     assert_eq!((read.of(None), read.of(Some(&session("ses_1")))), (Some("x"), None));
     assert_eq!(UnsentTexts::decode(&read.encode()), read);
 }

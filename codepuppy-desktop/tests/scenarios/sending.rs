@@ -698,6 +698,8 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
 
     let gen1 = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
     assert_eq!(outside.engine.submitted_by_generation.lock().unwrap()[1].0, gen1);
+    let run_a = outside.engine.prompts.submitted()[0].message_id.clone();
+    let run_b = outside.engine.prompts.submitted()[1].message_id.clone();
 
     let report = |session: &SessionId, directory: &CanonicalDirectory, seq: u64, event: TimelineEvent| {
         outside.engine.live.report(EngineLiveNotification::SessionEvent {
@@ -706,8 +708,11 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             event: LiveEvent { generation: gen1, seq: EventSeq::new(seq), event },
         });
     };
-    report(&ses_a, &dir_a, 1, TimelineEvent::ExecutionStarted { turn_id: None });
-    report(&ses_b, &dir_b, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    let user_role = codepuppy_session::timeline::MessageRole::User;
+    report(&ses_a, &dir_a, 1, TimelineEvent::MessageStarted { message_id: run_a, role: user_role, turn_id: None });
+    report(&ses_b, &dir_b, 1, TimelineEvent::MessageStarted { message_id: run_b, role: user_role, turn_id: None });
+    report(&ses_a, &dir_a, 2, TimelineEvent::ExecutionStarted { turn_id: None });
+    report(&ses_b, &dir_b, 2, TimelineEvent::ExecutionStarted { turn_id: None });
     host.flush_background();
 
     // Queue one message with its own file, model and tier in each chat while their turns run on gen 1.
@@ -732,7 +737,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
     report(
         &ses_a,
         &dir_a,
-        2,
+        3,
         TimelineEvent::Inbox(InboxEvent::Enqueued {
             item: QueuedPrompt {
                 id: item_a.clone(),
@@ -744,7 +749,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
     report(
         &ses_a,
         &dir_a,
-        3,
+        4,
         TimelineEvent::Inbox(InboxEvent::Enqueued {
             item: QueuedPrompt {
                 id: item_ext.clone(),
@@ -756,7 +761,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
     report(
         &ses_b,
         &dir_b,
-        2,
+        3,
         TimelineEvent::Inbox(InboxEvent::Enqueued {
             item: QueuedPrompt {
                 id: item_b.clone(),
@@ -807,17 +812,19 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
     assert!(!cancelled_items.contains(&item_ext), "unknown queued item must stay in place");
     rt1.invalidate();
     rt1.frame(0.1);
+    let expected_stays =
+        codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs).text(Message::ConversationQueuedStays);
     let shown: Vec<String> = rt1.elements().into_iter().filter_map(|info| info.text).collect();
     assert!(
-        shown.iter().any(|text| text.contains("留在原引擎中等待") || text.contains("Stays in the previous engine")),
+        shown.iter().any(|text| text.contains(expected_stays)),
         "page must tell user the external queued item stays in the previous engine: {shown:?}"
     );
 
     // End the running turns on gen 1 so gen 2 can start with the new fence.
-    report(&ses_a, &dir_a, 4, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item_a }));
-    report(&ses_b, &dir_b, 3, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item_b }));
-    report(&ses_a, &dir_a, 5, TimelineEvent::ExecutionIdle);
-    report(&ses_b, &dir_b, 4, TimelineEvent::ExecutionIdle);
+    report(&ses_a, &dir_a, 5, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item_a }));
+    report(&ses_b, &dir_b, 4, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item_b }));
+    report(&ses_a, &dir_a, 6, TimelineEvent::ExecutionIdle);
+    report(&ses_b, &dir_b, 5, TimelineEvent::ExecutionIdle);
 
     // Both messages must be sent ONCE each to gen 2 with exact original identity, folder, file, model, tier & agent.
     poll_until(&host, "both queued messages sent on gen 2", |_| {
@@ -948,6 +955,8 @@ impl RetiringSetup {
         let ses_b = host.chat(w2).unwrap().session.expect("ses_b");
 
         let gen1 = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
+        let run_a = outside.engine.prompts.submitted()[0].message_id.clone();
+        let run_b = outside.engine.prompts.submitted()[1].message_id.clone();
         let report = |session: &SessionId, directory: &CanonicalDirectory, seq: u64, event: TimelineEvent| {
             outside.engine.live.report(EngineLiveNotification::SessionEvent {
                 session: session.clone(),
@@ -955,8 +964,11 @@ impl RetiringSetup {
                 event: LiveEvent { generation: gen1, seq: EventSeq::new(seq), event },
             });
         };
-        report(&ses_a, &dir_a, 1, TimelineEvent::ExecutionStarted { turn_id: None });
-        report(&ses_b, &dir_b, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+        let user_role = codepuppy_session::timeline::MessageRole::User;
+        report(&ses_a, &dir_a, 1, TimelineEvent::MessageStarted { message_id: run_a, role: user_role, turn_id: None });
+        report(&ses_b, &dir_b, 1, TimelineEvent::MessageStarted { message_id: run_b, role: user_role, turn_id: None });
+        report(&ses_a, &dir_a, 2, TimelineEvent::ExecutionStarted { turn_id: None });
+        report(&ses_b, &dir_b, 2, TimelineEvent::ExecutionStarted { turn_id: None });
         host.flush_background();
 
         attach(w1, Path::new(dir_a.as_str()), "spec_a.md");
@@ -978,7 +990,7 @@ impl RetiringSetup {
         report(
             &ses_a,
             &dir_a,
-            2,
+            3,
             TimelineEvent::Inbox(InboxEvent::Enqueued {
                 item: QueuedPrompt {
                     id: item_a.clone(),
@@ -990,7 +1002,7 @@ impl RetiringSetup {
         report(
             &ses_b,
             &dir_b,
-            2,
+            3,
             TimelineEvent::Inbox(InboxEvent::Enqueued {
                 item: QueuedPrompt {
                     id: item_b.clone(),
@@ -1024,7 +1036,7 @@ impl RetiringSetup {
         self.outside.engine.live.report(EngineLiveNotification::SessionEvent {
             session: session.clone(),
             directory: Ok(dir.clone()),
-            event: LiveEvent { generation: self.gen1, seq: EventSeq::new(seq), event },
+            event: LiveEvent { generation: self.gen1, seq: EventSeq::new(seq + 1), event },
         });
     }
 
@@ -1072,8 +1084,9 @@ fn relocated_queued_message_comes_back_on_next_engine_failure_and_windowless_reo
     let starts_before = setup.outside.engine.start_count();
     setup.outside.engine.take_folder_back();
 
-    poll_until(&setup.host, "probed absent on gen 1", |_| {
+    poll_until(&setup.host, "probed absent on gen 1", |host| {
         setup.outside.engine.probed_by_generation.lock().unwrap().len() == 2
+            && host.session_snapshot().outgoing.values().filter(|r| r.place.is_here()).count() == 2
     });
     setup.report_gen1(
         &setup.ses_a,
@@ -1123,8 +1136,9 @@ fn relocated_queued_message_comes_back_on_next_engine_failure_and_windowless_reo
     setup.end();
 }
 
-/// I-41 + EP: when the prompt lane refuses the relocated job (QueueFull), the message comes back to its
-/// chat's draft intact with the plain reason why.
+/// I-41 + Unit 1 Rule 3 (Finding 659+687): when `LaneName::Prompt` refuses a relocation step (`Ask` or
+/// `Send`) with `QueueFull`, only that step ends (`outgoing_step_not_begun`), and as soon as the queue
+/// drains (`wake_outgoing_backoff`), the driver resumes immediately and delivers both messages to `gen2`.
 #[test]
 fn relocated_queued_message_comes_back_when_prompt_lane_refuses_job() {
     use codepuppy_session::ReconcileOutcome;
@@ -1134,15 +1148,18 @@ fn relocated_queued_message_comes_back_when_prompt_lane_refuses_job() {
     let root = TempRoot::new("send-relocate-lane-full", BuildChannel::Dev);
     let setup = RetiringSetup::start(&root, true, false);
     setup.outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
-    setup.outside.engine.take_folder_back();
-    poll_until(&setup.host, "withdrawn and probed absent", |host| {
-        setup.outside.engine.probed_by_generation.lock().unwrap().len() == 2
-            && host.page(setup.w1).unwrap().find(HELD).is_some()
-    });
 
-    // Hold gen 2 start and end gen 1's turns first so gen 1 is reclaimed and gen 2 blocks at starts_gate.
-    let starts_gate = setup.outside.engine.hold_starts();
-    let _open_starts = OpenOnDrop(Arc::clone(&starts_gate));
+    // Block controls so we can fill all 64 slots of LaneName::Prompt BEFORE Withdraw finishes into Ask!
+    let controls_gate = setup.outside.engine.controls.hold();
+    let _open_controls = OpenOnDrop(Arc::clone(&controls_gate));
+    for _ in 0..64 {
+        setup.host.conversation_action(setup.w1, ConversationAction::Compact).unwrap();
+    }
+    setup.outside.engine.take_folder_back();
+    setup.host.poll_background();
+
+    // Release controls so the queue drains -> wake_outgoing_backoff resumes Withdraw -> Ask -> Send!
+    controls_gate.open();
     setup.report_gen1(
         &setup.ses_a,
         &setup.dir_a,
@@ -1157,24 +1174,11 @@ fn relocated_queued_message_comes_back_when_prompt_lane_refuses_job() {
     );
     setup.report_gen1(&setup.ses_a, &setup.dir_a, 4, TimelineEvent::ExecutionIdle);
     setup.report_gen1(&setup.ses_b, &setup.dir_b, 4, TimelineEvent::ExecutionIdle);
-    poll_until(&setup.host, "gen 2 start entered", |_| starts_gate.entered() >= 1);
 
-    // Gen 1 is gone; block controls on gen 2 and fill all 64 slots of LaneName::Prompt with Compact jobs.
-    let controls_gate = setup.outside.engine.controls.hold();
-    let _open_controls = OpenOnDrop(Arc::clone(&controls_gate));
-    for _ in 0..64 {
-        setup.host.conversation_action(setup.w1, ConversationAction::Compact).unwrap();
-    }
-    starts_gate.open();
-
-    poll_until(&setup.host, "gen 2 ready and lane refused relocated send", |host| {
-        controls_gate.entered() >= 1 && host.page(setup.w1).unwrap().find(HELD).is_none()
+    poll_until(&setup.host, "queue drained and gen 2 received both relocated messages", |_| {
+        setup.outside.engine.submitted_by_generation.lock().unwrap().iter().filter(|(g, _)| *g != setup.gen1).count()
+            == 2
     });
-    assert_eq!(setup.host.draft(setup.w1), "queued for a", "lane refusal returns message to draft");
-    assert_eq!(draft_attachment_names(&setup.host, setup.w1), ["spec_a.md"]);
-    assert!(tells_notice(&setup.host, setup.w1, Message::AppBusy), "open chat says lane was busy");
-
-    controls_gate.open();
     setup.host.flush_background();
     setup.end();
 }
@@ -1253,6 +1257,13 @@ fn verify_restart_unsent(
         }
     }
     let outside2 = computer(&[CHAT, REASONER]);
+    outside2
+        .engine
+        .prompts
+        .probes
+        .lock()
+        .unwrap()
+        .extend([codepuppy_session::ReconcileOutcome::Absent, codepuppy_session::ReconcileOutcome::Absent]);
     let host2 = outside2.compose(root, CompositionProfile::Production).unwrap().desktop_host(config(&outside2));
     let shell_a = host2.open_window_in(dir_a.clone());
     let wa = shell_a.window();
@@ -1267,6 +1278,7 @@ fn verify_restart_unsent(
             && host.chat(wb).is_some()
             && host.schedule_l2_restore()
             && host.pending_background_jobs() == 0
+            && host.session_snapshot().outgoing.is_empty()
     });
     host2.open_chat_session(wa, Some(ses_a.clone())).unwrap();
     host2.open_chat_session(wb, Some(ses_b.clone())).unwrap();
@@ -1297,15 +1309,15 @@ fn relocated_queued_message_is_persisted_before_withdraw_and_survives_kill_at_al
         poll_until(&setup.host, "withdraw entered", |_| cancel_gate.entered() >= 1);
 
         let on_disk = root.compose().unsent_texts.read();
-        assert_eq!(
-            on_disk.of(Some(&setup.ses_a)),
-            Some("queued for a"),
-            "must be persisted in unsent store BEFORE withdraw leaves"
+        let msg_a = codepuppy_contracts::entities::MessageId::new(setup.item_a.as_str()).unwrap();
+        let msg_b = codepuppy_contracts::entities::MessageId::new(setup.item_b.as_str()).unwrap();
+        assert!(
+            on_disk.has_outgoing(&msg_a),
+            "must be persisted as OutgoingRecord in unsent store BEFORE withdraw leaves"
         );
-        assert_eq!(
-            on_disk.of(Some(&setup.ses_b)),
-            Some("queued for b"),
-            "windowless chat must also be persisted BEFORE withdraw leaves"
+        assert!(
+            on_disk.has_outgoing(&msg_b),
+            "windowless chat must also be persisted as OutgoingRecord BEFORE withdraw leaves"
         );
         let kill_bytes = std::fs::read(&store_path).ok();
         let (dir_a, dir_b, ses_a, ses_b) =
@@ -1393,6 +1405,43 @@ fn relocated_queued_message_is_persisted_before_withdraw_and_survives_kill_at_al
                 == 2
         });
         setup.host.flush_background();
+        // Rule 1 (Finding 778): while admitted into gen 2's inbox (before delivered as user message), still on disk!
+        let msg_a = codepuppy_contracts::entities::MessageId::new(setup.item_a.as_str()).unwrap();
+        let msg_b = codepuppy_contracts::entities::MessageId::new(setup.item_b.as_str()).unwrap();
+        let before_delivered = root.compose().unsent_texts.read();
+        assert!(before_delivered.has_outgoing(&msg_a) && before_delivered.has_outgoing(&msg_b));
+
+        // Once delivered as user messages of their chats, they leave the unsent store on disk.
+        let gen2 = setup.outside.engine.started().into_iter().map(|s| s.generation).find(|g| *g > setup.gen1).unwrap();
+        for (ses, id) in [(&setup.ses_a, msg_a.clone()), (&setup.ses_b, msg_b.clone())] {
+            setup
+                .host
+                .session_history(
+                    ses.clone(),
+                    HistorySnapshot {
+                        generation: gen2,
+                        seq: EventSeq::new(10),
+                        messages: vec![codepuppy_session::timeline::HistoryMessage {
+                            id,
+                            role: codepuppy_session::timeline::MessageRole::User,
+                            turn_id: None,
+                            facts: codepuppy_session::timeline::MessageFacts::default(),
+                            parts: Vec::new(),
+                        }],
+                        execution: HistoryExecution::Idle,
+                        inbox: Vec::new(),
+                        checkpoint: None,
+                        last_agent: None,
+                        last_model: None,
+                    },
+                )
+                .unwrap();
+        }
+        setup.host.flush_background();
+        poll_until(&setup.host, "delivered messages cleared from unsent store on disk", |_| {
+            let d = root.compose().unsent_texts.read();
+            !d.has_outgoing(&msg_a) && !d.has_outgoing(&msg_b)
+        });
         let after_gen2_bytes = std::fs::read(&store_path).ok();
         let (dir_a, dir_b, ses_a, ses_b) =
             (setup.dir_a.clone(), setup.dir_b.clone(), setup.ses_a.clone(), setup.ses_b.clone());
@@ -1415,17 +1464,18 @@ fn relocated_queued_message_is_persisted_before_withdraw_and_survives_kill_at_al
     }
 }
 
-/// I-41 + EP: when the retiring engine's probe reports the item is STILL in the inbox (withdraw failed),
-/// the host withdraws ONCE more; if still in the inbox, it stays there and the page says so (not silent).
+/// I-41 + Unit 1 Rule 4 (Finding 222 + OBS 1472): when the retiring engine's probe reports the item is
+/// STILL in the inbox (withdraw failed), the page says so via `Message::ConversationQueuedStays` while
+/// `Withdraw` keeps retrying with exponential backoff for as long as that engine lives.
 #[test]
 fn relocated_queued_message_still_in_inbox_retries_withdraw_once_then_stays_in_old_fence() {
+    use codepuppy_session::QueuedProbe;
     use codepuppy_session::dock::InboxEvent;
     use codepuppy_session::timeline::TimelineEvent;
-    use codepuppy_session::{EngineControl, QueuedProbe};
+    use codepuppy_ui::{I18nCatalog, Locale};
 
     let root = TempRoot::new("send-still-queued-retry", BuildChannel::Dev);
     let mut setup = RetiringSetup::start(&root, true, false);
-    // Mark ses_b delivered first so only ses_a is in the retiring inbox (100% deterministic probe order).
     setup.report_gen1(
         &setup.ses_b,
         &setup.dir_b,
@@ -1434,31 +1484,16 @@ fn relocated_queued_message_still_in_inbox_retries_withdraw_once_then_stays_in_o
     );
     setup.host.flush_background();
 
-    // ses_a stays in inbox after attempt #1 and #2 -> withdraws twice, then marks stays_in_old_fence.
-    setup
-        .outside
-        .engine
-        .prompts
-        .queued_probes
-        .lock()
-        .unwrap()
-        .extend([QueuedProbe::StillQueued, QueuedProbe::StillQueued]);
+    // First two probes report StillQueued, third reports Absent once withdraw finally takes effect.
+    setup.outside.engine.prompts.queued_probes.lock().unwrap().extend([
+        QueuedProbe::StillQueued,
+        QueuedProbe::StillQueued,
+        QueuedProbe::Absent,
+    ]);
     setup.outside.engine.take_folder_back();
 
-    poll_until(&setup.host, "two withdraws for ses_a then stays_in_old_fence", |host| {
-        let cancels_a = setup
-            .outside
-            .engine
-            .controls_by_generation
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(g, c)| {
-                *g == setup.gen1 && matches!(c, EngineControl::CancelQueued { session, .. } if session == &setup.ses_a)
-            })
-            .count();
-        cancels_a == 2
-            && setup.outside.engine.probed_by_generation.lock().unwrap().len() == 2
+    poll_until(&setup.host, "first withdraw failed -> stays_in_old_fence shown", |host| {
+        setup.outside.engine.probed_by_generation.lock().unwrap().len() == 1
             && host.session_snapshot().stays_in_old_fence(&setup.ses_a, &setup.item_a)
     });
     assert!(
@@ -1467,11 +1502,23 @@ fn relocated_queued_message_still_in_inbox_retries_withdraw_once_then_stays_in_o
     );
     setup.rt1.invalidate();
     setup.rt1.frame(0.1);
+    let expected_stays_label = I18nCatalog::new(Locale::EnUs).text(Message::ConversationQueuedStays);
     let shown: Vec<String> = setup.rt1.elements().into_iter().filter_map(|info| info.text).collect();
     assert!(
-        shown.iter().any(|text| text.contains("留在原引擎中等待") || text.contains("Stays in the previous engine")),
-        "page must say item still in old inbox stays in previous engine: {shown:?}"
+        shown.iter().any(|text| text.contains(expected_stays_label)),
+        "page must display Message::ConversationQueuedStays ({expected_stays_label}): {shown:?}"
     );
+
+    // Advance manual clock across backoff (500ms -> 2nd withdraw, 1000ms -> 3rd withdraw succeeds!).
+    setup.outside.clock.advance_millis(500);
+    poll_until(&setup.host, "second withdraw tried after 500ms backoff", |_| {
+        setup.outside.engine.probed_by_generation.lock().unwrap().len() == 2
+    });
+    setup.outside.clock.advance_millis(1_000);
+    poll_until(&setup.host, "third withdraw confirmed Absent and cleared stays_in_old_fence", |host| {
+        setup.outside.engine.probed_by_generation.lock().unwrap().len() == 3
+            && !host.session_snapshot().stays_in_old_fence(&setup.ses_a, &setup.item_a)
+    });
     setup.end();
 }
 

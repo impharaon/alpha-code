@@ -164,9 +164,12 @@ impl DesktopHost {
             }
         }
         let mut changed = core.absorb_settings();
-        for lane in LaneName::ALL {
-            let ended = core.kernel.lane(lane).drain();
-            changed |= core.absorb_jobs(ended);
+        if LaneName::ALL.into_iter().fold(false, |d, l| {
+            let jobs = core.kernel.lane(l).drain();
+            d | core.absorb_jobs(jobs)
+        }) {
+            core.conversation.wake_outgoing_backoff(true);
+            changed = true;
         }
         core.begin_look_ups();
         let may_begin = core.may_begin().is_ok();

@@ -860,7 +860,8 @@ fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &S
 /// The application was started without the path of a terminal, and a chat has it all the same.
 fn the_chat_finds_what_a_terminal_finds(run: &mut Run, shared: &Shared) {
     let command = json!({ "command": "command -v brew", "description": "look for the package manager" });
-    let found = run.uses(("call_which", "shell", command), "answer about the brew");
+    let reply = format!("answer about the brew {}", run.prompts().len());
+    let found = run.uses(("call_which", "shell", command), &reply);
     assert_eq!(found, format!("{}\n", shared.homebrew().join("bin/brew").display()), "never the one of this computer");
 }
 
@@ -969,7 +970,9 @@ fn package_managers_of_two_projects(run: &mut Run, shared: &Shared) -> Option<u3
     };
     run.wait("the open folder", |rt| of_it(rt).is_some());
     let at = of_it(&run.rt).unwrap();
-    press(&mut run.rt, &list_item_key(ALLOWED, at));
+    let remove = list_item_key(ALLOWED, at);
+    scroll_to(&mut run.rt, &remove);
+    press(&mut run.rt, &remove);
     run.wait("the end of the open folder", |rt| of_it(rt).is_none());
     go(&mut run.rt, Surface::Conversation);
     // The next turn is one of an engine that does not have the folder, so it waits for what the first one runs.

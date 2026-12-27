@@ -133,11 +133,11 @@ pub(crate) fn rules(view: &AllowedView) -> Node {
         parts.push(failed("settings/allowed-failed", *why, again));
     }
     let columns = vec![
-        DataColumn::new(Message::SettingsAllowedKind).muted(),
+        DataColumn::new(Message::SettingsAllowedKind).muted().wide(76),
         DataColumn::new(Message::SettingsAllowedContent),
         DataColumn::new(Message::SettingsAllowedScope),
-        DataColumn::new(Message::SettingsAllowedAdded).sortable().muted().digits(),
-        DataColumn::new(String::new()).end(),
+        DataColumn::new(Message::SettingsAllowedAdded).sortable().muted().digits().wide(104),
+        DataColumn::new(String::new()).end().wide(84),
     ];
     let shown = table("settings/allowed", Message::SettingsAllowedTitle, Some(view.rules.len()), columns);
     let shown = view.rules.iter().enumerate().fold(shown, |shown, (at, row)| {
@@ -171,9 +171,9 @@ pub(crate) fn sites(view: &SitesView) -> Node {
     };
     let columns = vec![
         DataColumn::new(Message::SettingsNetworkSite),
-        DataColumn::new(Message::SettingsNetworkState),
-        DataColumn::new(Message::SettingsNetworkTime).sortable().muted().digits(),
-        DataColumn::new(String::new()).end(),
+        DataColumn::new(Message::SettingsNetworkState).wide(124),
+        DataColumn::new(Message::SettingsNetworkTime).sortable().muted().digits().wide(148),
+        DataColumn::new(String::new()).end().wide(84),
     ];
     let shown = table("settings/sites", Message::SettingsNetworkSites, Some(view.sites.len()), columns);
     let shown = view.sites.iter().enumerate().fold(shown, |shown, (at, row)| {
@@ -199,9 +199,9 @@ pub(crate) fn sites(view: &SitesView) -> Node {
     if !view.passes.is_empty() {
         let columns = vec![
             DataColumn::new(Message::SettingsNetworkSite),
-            DataColumn::new(Message::SettingsNetworkPassCount).end().sortable(),
-            DataColumn::new(Message::SettingsNetworkFirstPass).sortable().muted().digits(),
-            DataColumn::new(Message::SettingsNetworkLastPass).sortable().muted().digits(),
+            DataColumn::new(Message::SettingsNetworkPassCount).end().sortable().wide(96),
+            DataColumn::new(Message::SettingsNetworkFirstPass).sortable().muted().digits().wide(148),
+            DataColumn::new(Message::SettingsNetworkLastPass).sortable().muted().digits().wide(148),
         ];
         let shown = table("settings/passes", Message::SettingsNetworkPasses, None, columns);
         let shown = view.passes.iter().enumerate().fold(shown, |shown, (at, row)| {

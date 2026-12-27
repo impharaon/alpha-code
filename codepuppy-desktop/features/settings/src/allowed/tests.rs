@@ -1,3 +1,6 @@
+use codepuppy_ui::host::{Cx, El, Env, Runtime};
+use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, render_node};
+
 use super::*;
 
 fn allowed(action: &str, resource: &str, is_everywhere: bool) -> AllowedRule {
@@ -84,4 +87,138 @@ fn a_site_says_how_long_it_is_allowed_and_is_taken_back() {
     let seen = Moment::default();
     view.passes = vec![PassRow { site: "c.test:443".to_owned(), count: 2, first: seen.clone(), last: seen }];
     assert!(is_whole(sites(&view)).find("settings/passes").is_some());
+}
+
+struct TableWindow {
+    node: Node,
+    locale: Locale,
+    font_size: u32,
+    intents: Vec<UiIntent>,
+}
+
+fn table_view(window: &TableWindow, cx: &mut Cx<TableWindow>) -> El {
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), window.font_size);
+    let catalog = I18nCatalog::new(window.locale);
+    theme.dress(cx);
+    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut TableWindow, intent| {
+        w.intents.push(intent);
+    })
+}
+
+#[test]
+fn every_remove_button_lies_inside_578_with_a_long_folder_or_site_and_keeps_the_whole_text() {
+    let folder = "/Users/Shared/cp-t05-very-long-workspace-folder-path/projects/outside/opened/deeply/nested/directory";
+    let project = "cp-t05-75553-2-t22-project-with-a-long-folder-name";
+    let allowed_view = AllowedView {
+        rules: vec![
+            AllowedRule {
+                rule: SavedRuleView {
+                    action: FOLDER_RULE.to_owned(),
+                    resource: format!("{folder}/*"),
+                    is_everywhere: false,
+                },
+                kind: Message::SettingsAllowedFolder,
+                content: folder.to_owned(),
+                scope: ChoiceLabel::from(project.to_owned()),
+                added: Moment { words: "2026/12/26".to_owned(), millis: 2 },
+                is_going: false,
+            },
+            allowed("shell", "cargo test --workspace --locked --offline -- --nocapture", true),
+        ],
+        ..AllowedView::default()
+    };
+    let when = Moment { words: "2026/12/26 23:45:12".to_owned(), millis: 3 };
+    let sites_view = SitesView {
+        sites: vec![
+            SiteRow {
+                id: "domain:very-long-subdomain-and-gateway-host.internal.corporate.example.com".to_owned(),
+                site: "very-long-subdomain-and-gateway-host.internal.corporate.example.com".to_owned(),
+                is_domain: true,
+                term: SiteTerm::Always,
+                allowed: when.clone(),
+                is_going: false,
+            },
+            SiteRow {
+                id: "run:7".to_owned(),
+                site: "artifacts-mirror-cdn-us-west-2.storage.googleapis.example.com:8443".to_owned(),
+                is_domain: false,
+                term: SiteTerm::ThisRun,
+                allowed: when.clone(),
+                is_going: false,
+            },
+        ],
+        passes: vec![PassRow {
+            site: "packages-registry-mirror-cdn-edge.internal.corporate.example.com:443".to_owned(),
+            count: 12,
+            first: when.clone(),
+            last: when,
+        }],
+        ..SitesView::default()
+    };
+    for locale in Locale::ALL {
+        for font_size in [14, 17] {
+            let node = codepuppy_ui::components::Stack::column("test/settings")
+                .gap(16)
+                .children(nodes![rules(&allowed_view), sites(&sites_view)])
+                .into();
+            let window = TableWindow { node, locale, font_size, intents: Vec::new() };
+            let mut rt = Runtime::new(window, table_view, (578.0, 900.0), Env::new(false, 2.0));
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let rect = |rt: &Runtime<TableWindow>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|info| info.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{locale:?}@{font_size}: {key} not drawn"))
+                    .rect
+            };
+            for (table_key, button_list, count) in
+                [("settings/allowed", ALLOWED, 2usize), ("settings/sites", SITES, 2usize)]
+            {
+                let [table_x, _, table_w, _] = rect(&rt, table_key);
+                assert!(table_w <= 578.5, "{locale:?}@{font_size}: {table_key} wider than 578: {table_w}");
+                for at in 0..count {
+                    let button_key = format!("{button_list}#{at}");
+                    let [bx, by, bw, bh] = rect(&rt, &button_key);
+                    assert!(
+                        bx >= table_x - 0.5 && bx + bw <= table_x + table_w + 0.5,
+                        "{locale:?}@{font_size}: {button_key} at {bx} + {bw} lies outside {table_key} ({table_x} + {table_w})"
+                    );
+                    let [_, _, _, row_h] = rect(&rt, &format!("{table_key}#{at}"));
+                    assert!(row_h < 48.0, "{locale:?}@{font_size}: {table_key}#{at} wrapped to {row_h}");
+                    let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+                    rt.pointer_move(cx, cy);
+                    rt.pointer_down(cx, cy);
+                    rt.pointer_up(cx, cy);
+                    rt.frame(1.0 / 60.0);
+                    assert_eq!(
+                        rt.state.intents.last(),
+                        Some(&UiIntent::Choose { listbox: button_list, index: at }),
+                        "{locale:?}@{font_size}: {button_key} could not be pressed"
+                    );
+                }
+            }
+            if font_size == 14 {
+                let [px, _, pw, _] = rect(&rt, "settings/passes");
+                let [lx, _, lw, _] = rect(&rt, "settings/passes#0:cell3");
+                assert!(
+                    lx + lw <= px + pw + 0.5,
+                    "{locale:?}@{font_size}: settings/passes last column at {lx} + {lw} > {px} + {pw}"
+                );
+            }
+
+            let [fx, fy, fw, fh] = rect(&rt, "settings/allowed-content#0");
+            rt.pointer_move(fx + fw.min(40.0) / 2.0, fy + fh / 2.0);
+            for _ in 0..90 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                rt.help_tooltip().map(|(words, _)| words),
+                Some(folder),
+                "{locale:?}@{font_size}: full folder stays in tooltip"
+            );
+        }
+    }
 }

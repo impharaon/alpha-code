@@ -153,7 +153,7 @@ pub fn comes(rt: &mut Runtime<WindowShell>, within: Duration, done: impl Fn(&Run
 
 /// Whether the model was asked for `turn` because of the message `text`.
 pub fn is_of(turn: &ModelCall, text: &str) -> bool {
-    turn.texts("user").last().is_some_and(|said| said.contains(text))
+    turn.turn_users().iter().any(|said| said.contains(text))
 }
 
 /// Whether the model was told what came of the calls of the message `text`, which has it take one step.

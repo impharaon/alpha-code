@@ -28,7 +28,7 @@ use codepuppy_permissions::tool_policy::{ToolPolicyPartition, tool_policy_docume
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
+use feature_conversation::{APPROVAL, ApprovalAnswer, COMPOSER, FeatureAction};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -440,6 +440,7 @@ pub fn brought(name: &str, prefix: &Path) -> bool {
         return true;
     };
     copied(package, &prefix.join("lib/node_modules").join(name));
+    let _ = std::fs::remove_file(prefix.join("lib/node_modules").join(name).join("npmrc"));
     std::fs::create_dir_all(prefix.join("bin")).unwrap();
     let within = program.strip_prefix(package).unwrap().display();
     symlink(format!("../lib/node_modules/{name}/{within}"), at).unwrap();
@@ -526,6 +527,7 @@ pub fn on_a_computer_again_and_again(name: &str, sets_up: impl FnOnce(&Computer,
     };
     write(&computer.project().join("notes.txt"), b"notes\n");
     std::fs::create_dir_all(computer.home().join("Library")).unwrap();
+    computer.shells_start_with(&[], "");
     sets_up(&computer, runtime);
 
     let mut program = Command::new(std::env::current_exe().unwrap());
@@ -614,7 +616,7 @@ impl Run<'_> {
         let host = self.host.clone();
         self.wait("the start", |_| host.pending_background_jobs() == 0);
         match account_of(&self.host) {
-            Some(known) if known == subject => return go(&mut self.rt, Surface::Conversation),
+            Some(known) if known == subject => return go_to_chat_alone(&mut self.rt),
             Some(_) => sign_out_by_menu(&mut self.rt),
             None => {}
         }
@@ -631,7 +633,7 @@ impl Run<'_> {
             press(&mut self.rt, "workspace/open-folder");
         }
         self.wait("the folder", |rt| rail::lists(rt, "notes.txt"));
-        go(&mut self.rt, Surface::Conversation);
+        go_to_chat_alone(&mut self.rt);
         self.choose_tier(PermissionTier::Auto);
     }
 
@@ -804,8 +806,7 @@ impl Run<'_> {
 
     /// What the card on the screen shows.
     fn card(&self) -> String {
-        let shown = drawn(&self.rt).into_iter().filter(|(key, _)| key.contains("approval"));
-        shown.map(|(_, text)| text).collect::<Vec<_>>().join("\n")
+        reads(&self.rt, APPROVAL).unwrap_or_default()
     }
 
     /// Runs `command`, whose card two windows show. The first allows it once, and before that has got through the

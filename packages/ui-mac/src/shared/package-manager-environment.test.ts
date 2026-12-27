@@ -24,6 +24,47 @@ test("the programs of earlier installs are found behind those of the user", () =
   } finally { installPackageManagerEnvironment({}) }
 })
 
+test("install home defaults fill in omitted variables without overriding an isolated connector target", () => {
+  installPackageManagerEnvironment({
+    UV_CACHE_DIR: "/app/cache/uv",
+    UV_PYTHON_INSTALL_DIR: "/app/cache/uv/python",
+    UV_TOOL_DIR: "/home/.local/share/uv/tools",
+    UV_TOOL_BIN_DIR: "/home/.local/bin",
+    BUN_INSTALL: "/home/.bun",
+    PNPM_HOME: "/home/Library/pnpm",
+    YARN_GLOBAL_FOLDER: "/home/.config/yarn/global",
+    MISE_DATA_DIR: "/home/.local/share/mise",
+    PIPX_HOME: "/home/Library/Application Support/pipx",
+    GOBIN: "/home/go/bin",
+  })
+  try {
+    expect(projectPackageManagerEnvironment({ PATH: "/usr/bin" })).toMatchObject({
+      UV_CACHE_DIR: "/app/cache/uv",
+      UV_TOOL_DIR: "/home/.local/share/uv/tools",
+      UV_TOOL_BIN_DIR: "/home/.local/bin",
+      BUN_INSTALL: "/home/.bun",
+      PNPM_HOME: "/home/Library/pnpm",
+      GOBIN: "/home/go/bin",
+    })
+    expect(
+      projectPackageManagerEnvironment({
+        UV_CACHE_DIR: "/caller/cache",
+        UV_PYTHON_INSTALL_DIR: "/caller/python",
+        UV_TOOL_DIR: "/app/connector-runtime/prepared/1be5a0/uv/tools",
+        UV_TOOL_BIN_DIR: "/app/connector-runtime/prepared/1be5a0/uv/bin",
+        PATH: "/app/uv:/usr/bin",
+      }),
+    ).toMatchObject({
+      UV_CACHE_DIR: "/app/cache/uv",
+      UV_PYTHON_INSTALL_DIR: "/app/cache/uv/python",
+      UV_TOOL_DIR: "/app/connector-runtime/prepared/1be5a0/uv/tools",
+      UV_TOOL_BIN_DIR: "/app/connector-runtime/prepared/1be5a0/uv/bin",
+    })
+  } finally {
+    installPackageManagerEnvironment({})
+  }
+})
+
 test("Go environment retries unresolved queries before composition and retains a resolved projection", async () => {
   const initial = { GOCACHE: "/app/build" }
   const final = { ...initial, GOPATH: "/app/gopath", GOBIN: "/original/bin" }

@@ -81,14 +81,25 @@ pub struct ModelCall {
 }
 
 impl ModelCall {
+    fn text_of(message: &Value) -> String {
+        match &message["content"] {
+            Value::String(text) => text.clone(),
+            parts => parts.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect(),
+        }
+    }
+
     /// Everything the messages of `role` say, one text for each.
     pub fn texts(&self, role: &str) -> Vec<String> {
         let messages = self.body["messages"].as_array().cloned().unwrap_or_default();
-        let text = |message: &Value| match &message["content"] {
-            Value::String(text) => text.clone(),
-            parts => parts.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect(),
-        };
-        messages.iter().filter(|message| message["role"] == role).map(text).collect()
+        messages.iter().filter(|message| message["role"] == role).map(Self::text_of).collect()
+    }
+
+    /// What the user and any synthetic engine notes said at the start of this turn, after the previous reply.
+    pub fn turn_users(&self) -> Vec<String> {
+        let Some(messages) = self.body["messages"].as_array() else { return Vec::new() };
+        let Some(last) = messages.iter().rposition(|message| message["role"] == "user") else { return Vec::new() };
+        let first = (0..=last).rev().take_while(|&at| messages[at]["role"] == "user").last().unwrap_or(last);
+        messages[first..=last].iter().map(Self::text_of).collect()
     }
 
     /// What a prompt tells the model to do (`tools_of`), step by step: the calls of the step that is due now, by its
@@ -96,12 +107,14 @@ impl ModelCall {
     fn is_told_to_do(&self) -> Option<(usize, Vec<Value>)> {
         let messages = self.body["messages"].as_array()?;
         let asked = messages.iter().rposition(|message| message["role"] == "user")?;
-        let mut said = self.texts("user");
-        let Some((_, steps)) =
-            said.pop()?.split_once(DOES).map(|(before, steps)| (before.to_owned(), steps.to_owned()))
+        let Some(steps) = self
+            .turn_users()
+            .into_iter()
+            .rev()
+            .find_map(|said| said.split_once(DOES).map(|(_, steps)| steps.to_owned()))
         else {
             // The engine tells a chat by a message of its own what became of a subagent.
-            return said.iter().any(|text| text.contains(DOES)).then(|| (0, Vec::new()));
+            return self.texts("user").iter().any(|text| text.contains(DOES)).then(|| (0, Vec::new()));
         };
         let steps = serde_json::Deserializer::from_str(&steps).into_iter::<Vec<Vec<Value>>>().next()?.ok()?;
         let done = messages[asked..].iter().filter(|message| message["role"] == "assistant").count();

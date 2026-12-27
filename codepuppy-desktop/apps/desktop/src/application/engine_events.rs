@@ -624,7 +624,13 @@ impl HostCore {
                 self.workspace.service().folder_changed(&FolderChange { event, directory, file });
             }
             EngineLiveNotification::ModelsChanged => self.server.news.models.want(()),
-            EngineLiveNotification::ConnectorsChanged => self.connectors_changed(),
+            EngineLiveNotification::ConnectorsChanged => {
+                self.connectors_changed();
+                // What is left of a rule about a tool that was not there can be taken back now.
+                if self.approvals.view().snapshot.has_leftovers() {
+                    self.settle_leftovers();
+                }
+            }
             EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
             EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
             EngineLiveNotification::ChatGone { session, is_deleted } => self.chat_gone(session, is_deleted),
@@ -1351,11 +1357,17 @@ mod tests {
     use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_engine::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
-    use codepuppy_engine::{DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure};
+    use codepuppy_engine::{
+        DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure, ToolRulesError, ToolRulesOf,
+    };
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_permissions::rules::AccountPartition;
+    use codepuppy_permissions::tool_inventory::ToolInventory;
+    use codepuppy_permissions::tool_policy::{
+        EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState,
+    };
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, TextPart,
         TimelineEvent,
@@ -1434,6 +1446,8 @@ mod tests {
         tool_policy_dir: Mutex<Option<PathBuf>>,
         /// Which of its generations was told to keep a rule about a tool.
         tool_rules: Mutex<Vec<u64>>,
+        /// The connector of [`ISSUES`] runs.
+        lists_issues: AtomicBool,
         /// What happens while it is told what to do with a chat.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -1451,6 +1465,9 @@ mod tests {
         let handle = connections.open(ConnectionSpec::new(identity, None)).unwrap();
         (connections, handle)
     }
+
+    /// A tool of a connector.
+    const ISSUES: &str = "mcp:github:create_issue";
 
     /// The engine as each of its ports.
     struct Handle(Arc<Engine>);
@@ -1638,36 +1655,45 @@ mod tests {
             DirectoryOpened::Opened
         }
 
+        fn tool_inventory(
+            &self,
+            directory: Option<&CanonicalDirectory>,
+            of: ToolRulesOf,
+        ) -> Result<ToolInventory, ToolRulesError> {
+            let (_, partition, records) = self.tool_records(directory, of)?;
+            let about = ToolPolicySelector::Tool { canonical: String::from(ISSUES) };
+            let record = records.iter().find(|record| *record.selector() == about);
+            let (nobody, digest) =
+                (serde_json::json!({ "kind": "not-asserted" }), format!("sha256:{}", "a".repeat(64)));
+            let service = serde_json::json!({
+                "source": "mcp", "origin": "github", "class": "third-party-mcp", "authority": nobody,
+                "bindingDigest": digest, "tools": [{
+                    "canonical": ISSUES, "identity": { "source": "mcp", "origin": "github", "name": "create_issue" },
+                    "technicalId": "github_create_issue", "authority": nobody, "bindingDigest": digest, "record": record,
+                    "effective": { "state": "ask", "reason": { "kind": "default", "class": "third-party-mcp" } },
+                    "newlyDiscovered": false,
+                }],
+            });
+            let services: Vec<_> = self.0.lists_issues.load(Ordering::SeqCst).then_some(service).into_iter().collect();
+            let inventory = serde_json::json!({
+                "version": 1, "partition": partition, "user": { "status": "ok" }, "managed": { "status": "ok" },
+                "classRecords": [], "services": services, "invalid": { "count": 0, "entries": [] },
+            });
+            Ok(serde_json::from_value(inventory).unwrap())
+        }
+
         fn set_tool_rule(
             &self,
             directory: Option<&CanonicalDirectory>,
-            of: codepuppy_engine::ToolRulesOf,
-            rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
-        ) -> Result<(), codepuppy_engine::ToolRulesError> {
+            of: ToolRulesOf,
+            rule: &ToolPolicyRecord,
+        ) -> Result<(), ToolRulesError> {
             use codepuppy_contracts::primitives::UtcTimestamp;
-            use codepuppy_contracts::storage::RawReadOutcome;
             use codepuppy_engine::managed::write_tool_policy;
             use codepuppy_engine::sidecar_wire::{ToolPolicyWriteReply, ToolPolicyWriteRequest};
-            use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord};
 
             self.0.tool_rules.lock().unwrap().extend(self.0.generation.lock().unwrap().map(|told| told.get()));
-            let Some(folder) = self.0.tool_policy_dir.lock().unwrap().clone() else {
-                return Err(codepuppy_engine::ToolRulesError::Starting);
-            };
-            let workspace = match (of, directory) {
-                (codepuppy_engine::ToolRulesOf::Everywhere, _) | (_, None) => EVERYWHERE.to_owned(),
-                (codepuppy_engine::ToolRulesOf::Folder, Some(dir)) => dir.as_str().to_owned(),
-            };
-            let partition = ToolPolicyPartition::new("anonymous", workspace)
-                .map_err(|_| codepuppy_engine::ToolRulesError::InvalidRule)?;
-            let path = folder.join(partition.file_name());
-            let mut records: Vec<ToolPolicyRecord> = match codepuppy_storage::read_raw(&path) {
-                Ok(RawReadOutcome::Bytes(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .and_then(|doc| serde_json::from_value(doc.get("records")?.clone()).ok())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
+            let (folder, partition, mut records) = self.tool_records(directory, of)?;
             records.retain(|existing| existing.selector() != rule.selector());
             records.push(rule.clone());
             let reply = write_tool_policy(
@@ -1678,8 +1704,35 @@ mod tests {
             );
             match reply {
                 ToolPolicyWriteReply::Written { .. } => Ok(()),
-                ToolPolicyWriteReply::Failed { .. } => Err(codepuppy_engine::ToolRulesError::NotWritten),
+                ToolPolicyWriteReply::Failed { .. } => Err(ToolRulesError::NotWritten),
             }
+        }
+    }
+
+    impl Handle {
+        /// The rules of the tools that are kept for this place, and where.
+        fn tool_records(
+            &self,
+            directory: Option<&CanonicalDirectory>,
+            of: ToolRulesOf,
+        ) -> Result<(PathBuf, ToolPolicyPartition, Vec<ToolPolicyRecord>), ToolRulesError> {
+            use codepuppy_contracts::storage::RawReadOutcome;
+
+            let folder = self.0.tool_policy_dir.lock().unwrap().clone().ok_or(ToolRulesError::Starting)?;
+            let workspace = match (of, directory) {
+                (ToolRulesOf::Everywhere, _) | (_, None) => EVERYWHERE,
+                (ToolRulesOf::Folder, Some(directory)) => directory.as_str(),
+            };
+            let partition =
+                ToolPolicyPartition::new("anonymous", workspace).map_err(|_| ToolRulesError::InvalidRule)?;
+            let records = match codepuppy_storage::read_raw(&folder.join(partition.file_name())) {
+                Ok(RawReadOutcome::Bytes(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|doc| serde_json::from_value(doc.get("records")?.clone()).ok())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Ok((folder, partition, records))
         }
     }
 
@@ -2781,9 +2834,9 @@ mod tests {
                 let asks = |what| ask_from(&host, &engine, ("ses_1", &here), "per_1", what, None);
                 match kind {
                     "tool" => {
-                        let mut says = gate("mcp:github:create_issue", "policy");
+                        let mut says = gate(ISSUES, "policy");
                         says["policy"]["bindingDigest"] = format!("sha256:{}", "a".repeat(64)).into();
-                        asks(("mcp:github:create_issue", &["call:1"], says));
+                        asks((ISSUES, &["call:1"], says));
                     }
                     "command" => asks(("shell", &["ls"], serde_json::Value::Null)),
                     _ => {
@@ -2828,6 +2881,49 @@ mod tests {
             ((kind, next), (Vec::new(), Vec::new(), 1 + usize::from(is_followed)), (Vec::new(), true, said))
         };
         assert_eq!(seen, ways.map(nothing).collect::<Vec<_>>());
+    }
+
+    /// An engine runs before its connectors do. What an answer wrote about a tool of one that the engine before did not
+    /// take is taken back as soon as the tool is there, and not only when something else is decided.
+    #[test]
+    fn the_rule_of_a_tool_is_taken_back_once_the_next_engine_has_the_tool() {
+        let (host, engine, window) = chat("tool-later");
+        let (work, handle) = (CanonicalDirectory::new("/work").unwrap(), Handle(Arc::clone(&engine)));
+        let about = ToolPolicySelector::Tool { canonical: String::from(ISSUES) };
+        let before = ToolPolicyRecord::new(about, ToolPolicyState::Ask, None).unwrap();
+        handle.set_tool_rule(Some(&work), ToolRulesOf::Folder, &before).unwrap();
+        let state = || {
+            let (_, _, records) = handle.tool_records(Some(&work), ToolRulesOf::Folder).unwrap();
+            records.iter().map(ToolPolicyRecord::state).collect::<Vec<_>>()
+        };
+        engine.lists_issues.store(true, Ordering::SeqCst);
+        engine.is_silent.store(true, Ordering::SeqCst);
+        let here = host.chat(window).unwrap().directory;
+        let mut says = gate(ISSUES, "policy");
+        says["policy"]["bindingDigest"] = format!("sha256:{}", "a".repeat(64)).into();
+        ask_from(&host, &engine, ("ses_1", &here), "per_1", (ISSUES, &["call:1"], says), None);
+        settle(&host);
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        let mut seen = vec![("nobody knows whether it was taken", state())];
+
+        engine.lists_issues.store(false, Ordering::SeqCst);
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        lazy.end_running(EngineDemand::user("test"));
+        lazy.give_back(lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap());
+        settle(&host);
+        seen.push(("its connector does not run yet", state()));
+
+        engine.lists_issues.store(true, Ordering::SeqCst);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ConnectorsChanged);
+        settle(&host);
+        seen.push(("the tool is there", state()));
+        let ought = [
+            ("nobody knows whether it was taken", vec![ToolPolicyState::Enabled]),
+            ("its connector does not run yet", vec![ToolPolicyState::Enabled]),
+            ("the tool is there", vec![ToolPolicyState::Ask]),
+        ];
+        assert_eq!(seen, ought);
     }
 
     /// Has the engine do something with the chat of `window`.

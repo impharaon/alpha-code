@@ -84,6 +84,11 @@ impl Snapshot {
         let mut sent = self.awaiting.keys().chain(self.awaiting_rejections.keys());
         sent.any(|request| self.pending.contains_key(request))
     }
+
+    /// Whether something is to be taken back that was changed for a request nobody waits for any more.
+    pub fn has_leftovers(&self) -> bool {
+        self.changes.values().any(press::PressChange::is_over)
+    }
 }
 
 /// Why an answer for good could not be written down. Of an unconfirmed write, `delta` is what may stand all the same.

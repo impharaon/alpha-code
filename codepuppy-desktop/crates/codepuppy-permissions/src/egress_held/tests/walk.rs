@@ -84,6 +84,13 @@ fn api() -> EgressDestination {
     dest("api.example.com", 443)
 }
 
+/// The sites as they are on disk once the user allowed this one for good.
+fn with_site(clock: &ManualClock) -> EgressSitesDocument {
+    let mut sites = EgressSitesDocument::default();
+    sites.remember(EgressSite::of(api().host()).unwrap(), SavedAt::from_utc(clock.now_utc()));
+    sites
+}
+
 fn basis(chat: u8) -> EgressPassBasis {
     let directory = CanonicalDirectory::new("/work").unwrap();
     let session = SessionId::new(format!("ses_{chat}")).unwrap();
@@ -296,13 +303,12 @@ impl Moment {
 
     fn allows(&mut self, card: usize, is_for_good: bool) {
         let (clock, engine) = (self.clock(), self.engine);
+        let request = self.cards[card].request.clone();
         if is_for_good {
-            let mut sites = EgressSitesDocument::default();
-            sites.remember(EgressSite::of(api().host()).unwrap(), SavedAt::from_utc(clock.now_utc()));
-            let said = self.state.adopt(sites, &clock, &[engine]);
+            let said = self.state.allow_for_good(&request, with_site(&clock), &clock, &[engine]);
+            assert!(!self.state.has_unsaved_sites(), "the user sees the card he answers");
             self.hear(said);
         }
-        let request = self.cards[card].request.clone();
         let (is_done, said) = self.state.allow(&request, &api(), dec("dec_1"), &clock, &[engine]);
         assert!(is_done, "the user sees the card he answers");
         self.hear(said);
@@ -380,6 +386,15 @@ impl Moment {
         assert_eq!(self.state.waiting_count(), self.connections.iter().filter(waits).count(), "{way:?}");
         let unwritten = self.state.unlogged().map(|(lines, _)| lines).unwrap_or_default();
         assert_eq!([&self.disk[..], &unwritten[..]].concat(), self.log, "what the settings list {way:?}");
+        // An answer for good that comes when nobody waits for it lets nothing through, and is not taken.
+        if self.allowed.is_none()
+            && let Some(over) = self.cards.iter().rev().find(|card| !self.is_open(card))
+        {
+            let (mut late, clock, request) = (self.state.clone(), self.clock(), &over.request);
+            assert_eq!(late.allow_for_good(request, with_site(&clock), &clock, &[self.engine]), [], "{way:?}");
+            assert_eq!((late.sites(), late.has_unsaved_sites()), (self.state.sites(), true), "{way:?}");
+            assert_eq!(late.allow(request, &api(), dec("dec_1"), &clock, &[self.engine]), (false, vec![]), "{way:?}");
+        }
     }
 }
 

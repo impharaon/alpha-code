@@ -630,7 +630,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         match remember_plan(&card.facts, card.remember.as_ref(), saved_at.clone()) {
             Some(RememberPlan::EgressSite) => {
                 let (egress, destination, _) = self.held().ok_or(REFUSED)?;
-                let sites = egress.remember_added(destination, saved_at.clone())?;
+                let sites = egress.remember_added(&card.request, destination, saved_at.clone())?;
                 Ok(PolicyWriteDelta { sites, ..PolicyWriteDelta::default() })
             }
             Some(RememberPlan::ToolPolicy { directory, record }) => {
@@ -693,12 +693,14 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
     }
 
     fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
-        let Some(stores) = self.stores else { return Err(MutationFailure::definite(StorageFailure::Other)) };
-        if let Some(egress) = self.egress.filter(|_| !delta.sites.is_empty()) {
-            egress.rollback_added_site(&delta.sites)?;
+        // What nobody takes back stays on record.
+        const NOBODY: MutationFailure<StorageFailure> = MutationFailure::definite(StorageFailure::Other);
+        let stores = self.stores.ok_or(NOBODY)?;
+        if !delta.sites.is_empty() {
+            self.egress.ok_or(NOBODY)?.rollback_added_site(&delta.sites)?;
         }
-        if let Some(tools) = stores.tools {
-            delta.tool_rules.take_back(tools)?;
+        if !delta.tool_rules.is_empty() {
+            delta.tool_rules.take_back(stores.tools.ok_or(NOBODY)?)?;
         }
         stores.policy.rollback_added_rules(&delta.capability_rules)
     }
@@ -982,15 +984,20 @@ impl EgressDesk {
         self.save_sites(&sites)
     }
 
-    /// Remembers the site of `destination` on every port: on disk first, then in force. Says what the answer needs of it.
+    /// Remembers the site of `destination` on every port for as long as somebody waits for the answer to `request`: on
+    /// disk first, then in force. Says what the answer needs of it.
     fn remember_added(
         &self,
+        request: &ApprovalRequestId,
         destination: &EgressDestination,
         at: SavedAt,
     ) -> Result<Needed<EgressGrantRecord>, PersistPolicyFailure> {
-        let site =
-            EgressSite::of(destination.host()).map_err(|_| PersistPolicyFailure::Definite(StorageFailure::Other))?;
+        const REFUSED: PersistPolicyFailure = PersistPolicyFailure::Definite(StorageFailure::Other);
+        let site = EgressSite::of(destination.host()).map_err(|_| REFUSED)?;
         let _writing = lock(&self.writing);
+        if !self.is_held(request) {
+            return Err(REFUSED);
+        }
         let mut document = self.read_sites().map_err(PersistPolicyFailure::Definite)?;
         let sites = document.remember_added(site, at);
         match self.save_sites(&document) {
@@ -1001,7 +1008,10 @@ impl EgressDesk {
                 return Err(PersistPolicyFailure::Unconfirmed { failure, delta });
             }
         }
-        self.adopt(document);
+        let mut state = lock(&self.state);
+        let open = state.open_fences();
+        let notices = state.policy.allow_for_good(request, document, self.clock.as_ref(), &open);
+        state.deliver(notices);
         self.changed.notify_all();
         Ok(sites)
     }
@@ -1654,8 +1664,10 @@ mod tests {
     fn a_site_that_the_disk_did_not_let_go_of_is_taken_off_it_by_the_next_try() {
         let egress = Egress::new();
         let (site, at) = (EgressDestination::new("registry.example", 443).unwrap(), egress.clock.now_utc());
-        let added = egress.desk.remember_added(&site, SavedAt::from_utc(at)).unwrap();
-        assert_eq!(egress.decide(&to("registry.example", 443)), ALLOWED);
+        let connection = egress.connect(&to("registry.example", 443));
+        let request = &egress.held(1)[0].request;
+        let added = egress.desk.remember_added(request, &site, SavedAt::from_utc(at)).unwrap();
+        assert_eq!((connection.join().unwrap(), egress.decide(&to("registry.example", 443))), (ALLOWED, ALLOWED));
         let documents = &egress.desk.documents;
         let folder = documents.path(PolicyDocument::EgressSites).parent().unwrap().to_string_lossy().into_owned();
         let may = |mode: &str| run_tool("/bin/chmod", &[mode, &folder], &std::env::temp_dir());

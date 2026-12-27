@@ -10,7 +10,9 @@
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
 use serde::Deserialize;
 
-use crate::tool_policy::{ToolClass, ToolPolicyPartition, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
+use crate::tool_policy::{
+    KnownRule, ToolClass, ToolPolicyPartition, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState,
+};
 
 /// Whether the user's document can be gone by.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -305,7 +307,12 @@ impl ToolInventory {
 
     /// The user's own choice about `selector`, if there is one.
     pub fn record_of(&self, selector: &ToolPolicySelector) -> Option<&ToolPolicyRecord> {
-        match selector {
+        self.listed(selector).flatten()
+    }
+
+    /// The same, or `None` around it for a tool or a service that is not there now, which may have one that nobody lists.
+    fn listed(&self, selector: &ToolPolicySelector) -> Option<Option<&ToolPolicyRecord>> {
+        let record = match selector {
             ToolPolicySelector::Class { class } => self.class_record(*class),
             ToolPolicySelector::Service { .. } => {
                 self.services.iter().find(|service| service.selector() == *selector)?.record.as_ref()
@@ -314,6 +321,17 @@ impl ToolInventory {
                 let mut tools = self.services.iter().flat_map(|service| &service.tools);
                 tools.find(|tool| tool.canonical == *canonical)?.record.as_ref()
             }
+        };
+        Some(record)
+    }
+
+    /// What can be said of the user's own choice about `selector`. In a damaged document it is nothing.
+    pub fn known_rule(&self, selector: &ToolPolicySelector) -> KnownRule {
+        let is_damaged = matches!(self.user, ToolRulesFile::Quarantined { .. });
+        match self.listed(selector).filter(|_| !is_damaged) {
+            Some(Some(rule)) => KnownRule::Is(rule.clone()),
+            Some(None) => KnownRule::Nothing,
+            None => KnownRule::Unlisted,
         }
     }
 
@@ -492,6 +510,44 @@ mod tests {
         for (part, status) in [("user", "quarantined"), ("managed", "unreadable")] {
             let held = answer(|answer| answer[part] = json!({ "status": status, "reason": "damaged" })).unwrap();
             assert!(!held.can_be_set(), "{part}");
+        }
+    }
+
+    /// Only of what is there can be said that the user chose nothing: the extension names a tool while it is registered,
+    /// and keeps the choice about it all the same.
+    #[test]
+    fn of_a_tool_that_is_not_there_nobody_can_say_whether_there_is_a_rule() {
+        let known = |rule: &str, change: fn(&mut Value)| {
+            answer(change).unwrap().known_rule(&ToolPolicySelector::of_rule(rule).unwrap())
+        };
+        let ask = |rule: &str| {
+            let about = ToolPolicySelector::of_rule(rule).unwrap();
+            KnownRule::Is(ToolPolicyRecord::new(about, ToolPolicyState::Ask, None).unwrap())
+        };
+        let (tool, service, class) = ("tool:mcp:notes:read", "service:mcp:notes", "class:plugin");
+        let chosen: fn(&mut Value) = |answer| {
+            let notes = &mut answer["services"][0];
+            notes["record"] =
+                json!({ "selector": { "level": "service", "source": "mcp", "origin": "notes" }, "state": "ask" });
+            notes["tools"][0]["record"] =
+                json!({ "selector": { "level": "tool", "canonical": "mcp:notes:read" }, "state": "ask" });
+        };
+        let gone: fn(&mut Value) = |answer| answer["services"] = json!([]);
+        let damaged: fn(&mut Value) = |answer| answer["user"] = json!({ "status": "quarantined", "reason": "damaged" });
+        for (rule, change, said) in [
+            (tool, chosen, ask(tool)),
+            (service, chosen, ask(service)),
+            (class, chosen, ask(class)),
+            (tool, |_| {}, KnownRule::Nothing),
+            (service, |_| {}, KnownRule::Nothing),
+            ("class:builtin", |_| {}, KnownRule::Nothing),
+            (tool, gone, KnownRule::Unlisted),
+            (service, gone, KnownRule::Unlisted),
+            (class, gone, ask(class)),
+            (tool, damaged, KnownRule::Unlisted),
+            (class, damaged, KnownRule::Unlisted),
+        ] {
+            assert_eq!(known(rule, change), said, "{rule}");
         }
     }
 

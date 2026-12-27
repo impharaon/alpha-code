@@ -199,7 +199,7 @@ pub struct EgressState {
     unlogged: Vec<EgressLogRecord>,
     /// Where the whole lines of the pass log end; `None` until it was read.
     log_end: Option<usize>,
-    /// The last change of the sites did not reach the disk.
+    /// The disk may hold other sites than [`Self::sites`]: the last change did not reach it, or was not to count.
     has_unsaved_sites: bool,
     approvals: u64,
     /// Counts changes of what the settings page lists.
@@ -353,6 +353,28 @@ impl EgressState {
         notices
     }
 
+    /// Adopts `sites`, which are on disk, as the answer that allows for good what `request` asks about. Once nobody waits
+    /// for that answer any more they are not to count, and stay on disk only until that is written again.
+    pub fn allow_for_good(
+        &mut self,
+        request: &ApprovalRequestId,
+        sites: EgressSitesDocument,
+        clock: &dyn ClockPort,
+        open_fences: &[EgressProxyIdentity],
+    ) -> Vec<EgressNotice> {
+        if self.asked(request, open_fences).is_none() {
+            self.sites_saved(false);
+            return Vec::new();
+        }
+        self.adopt(sites, clock, open_fences)
+    }
+
+    /// The question of `request`, for as long as it can be answered.
+    fn asked(&self, request: &ApprovalRequestId, open_fences: &[EgressProxyIdentity]) -> Option<&Question> {
+        let mut asked = self.questions.iter().filter(|question| &question.held.request == request);
+        asked.find(|question| self.is_open(question, open_fences))
+    }
+
     /// Open questions waiting for the user under `open_fences`, oldest first.
     pub fn held(&self, open_fences: &[EgressProxyIdentity]) -> Vec<HeldConnection> {
         let idle = !self.has_running_work;
@@ -387,9 +409,8 @@ impl EgressState {
         let now = clock.monotonic();
         let site = self.policy.as_ref().and_then(|policy| policy.effective_effect(destination));
         if site != Some(RuleEffect::Allow) {
-            let mut asked = self.questions.iter().filter(|question| &question.held.request == request);
-            let open = asked.find(|question| self.is_open(question, open_fences));
-            let Some((proxy, fence)) = open.map(|question| (question.proxy, question.fence)) else {
+            let asked = self.asked(request, open_fences);
+            let Some((proxy, fence)) = asked.map(|question| (question.proxy, question.fence)) else {
                 return (false, Vec::new());
             };
             self.approvals += 1;

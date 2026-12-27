@@ -190,6 +190,14 @@ pub trait EngineLivePort: Send + Sync {
     fn close_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
         DirectoryOpened::NoFence
     }
+    /// The tools the engine has for `directory`, each with the user's rule about it. Never on the UI thread.
+    fn tool_inventory(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        of: codepuppy_engine::ToolRulesOf,
+    ) -> Result<codepuppy_permissions::tool_inventory::ToolInventory, codepuppy_engine::ToolRulesError> {
+        self.connection().ok_or(codepuppy_engine::ToolRulesError::Starting)?.tool_inventory(directory, of)
+    }
     /// Saves `rule` in the engine's tool policy store (`setRecord` RPC). Never on the UI thread.
     fn set_tool_rule(
         &self,

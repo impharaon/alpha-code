@@ -320,10 +320,7 @@ impl DesktopHost {
             }
             ProvidersAction::Edit(provider) => core.own::<ModelsScope>().edit_custom_form(window, &provider)?,
             ProvidersAction::Switch { id, is_on } => core.toggle_custom(Some(window), id, is_on)?,
-            ProvidersAction::RemoveKey(provider) => core.edit_provider_key(
-                KeyEdit { window, provider: provider.clone(), save: None },
-                codepuppy_account::Command::RemoveByokKey { provider },
-            )?,
+            ProvidersAction::RemoveKey(provider) => core.remove_provider_key(window, provider)?,
             ProvidersAction::Remove(provider) => {
                 core.submit_custom_edit(Some(window), CustomProviderEdit::Remove(provider))?;
             }

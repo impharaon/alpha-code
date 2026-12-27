@@ -59,7 +59,7 @@ const fn endpoint_field(field: CustomProviderField) -> EndpointField {
 }
 
 pub(super) struct ModelsScope {
-    pub(super) service: ModelsService,
+    service: ModelsService,
     registration: Arc<dyn RegistrationSource>,
     catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
     start_account: AccountFacts,
@@ -550,14 +550,18 @@ impl Own<'_, ModelsScope> {
     }
 
     fn refuse_form(&mut self, window: WindowId, field: CustomProviderField) -> HostError {
-        if let Some(form) = self.form(window) {
+        if let Some(form) = self.form_mut(window) {
             form.problem = Some(FormProblem::Refused(field));
             self.redraw(window);
         }
         HostError::OperationRefused(Message::SettingsErrorInvalidInput)
     }
 
-    pub(super) fn form(&mut self, window: WindowId) -> Option<&mut CustomProviderForm> {
+    pub(super) fn form(&mut self, window: WindowId) -> Option<&CustomProviderForm> {
+        self.window(window)?.form.as_ref()
+    }
+
+    fn form_mut(&mut self, window: WindowId) -> Option<&mut CustomProviderForm> {
         self.window(window)?.form.as_mut()
     }
 }
@@ -820,7 +824,8 @@ impl HostCore {
         let choice = match self.draft_key(window) {
             Some(key) => self.chat_choice(&key, settings),
             None => {
-                let early = self.windows.get(&window).and_then(|state| state.parts.models().early_pick.clone());
+                let early: Option<ModelPick> =
+                    self.windows.get(&window).and_then(|state| state.parts.models().early_pick.clone());
                 ChatChoice {
                     explicit: early.as_ref().map(|pick| pick.model.clone()),
                     variant: early.and_then(|pick| pick.variant),
@@ -919,17 +924,20 @@ impl HostCore {
             KeyEdit { window, provider: provider.clone(), save: Some(seq) },
             codepuppy_account::Command::SetByokKey { provider, api_key },
         )?;
-        if let Some(form) = self.own::<ModelsScope>().form(window) {
+        if let Some(form) = self.own::<ModelsScope>().form_mut(window) {
             (form.saving, form.problem) = (Some(seq), None);
         }
         Ok(())
     }
 
-    pub(super) fn edit_provider_key(
-        &mut self,
-        edit: KeyEdit,
-        command: codepuppy_account::Command,
-    ) -> Result<(), HostError> {
+    pub(super) fn remove_provider_key(&mut self, window: WindowId, provider: ProviderId) -> Result<(), HostError> {
+        self.edit_provider_key(
+            KeyEdit { window, provider: provider.clone(), save: None },
+            codepuppy_account::Command::RemoveByokKey { provider },
+        )
+    }
+
+    fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
         let service = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, unheard) = (edit.window, edit.clone());
         let store = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
@@ -1064,7 +1072,7 @@ impl HostCore {
         };
         let seq = self.kernel.submitted;
         form.editing = Some(service.provider.clone());
-        if let Some(open) = self.own::<ModelsScope>().form(window) {
+        if let Some(open) = self.own::<ModelsScope>().form_mut(window) {
             open.editing.clone_from(&form.editing);
             (open.saving, open.problem) = (Some(seq), None);
         }
@@ -3444,50 +3452,48 @@ mod tests {
                                 );
                             }
                             Scenario::StoreFailed => {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();
-                                    host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
-                                    host.core.borrow_mut().type_in_form(
-                                        p1.window,
-                                        CustomProviderField::BaseUrl,
-                                        NEW_URL.to_owned(),
-                                    );
-                                    host.core.borrow_mut().type_in_form(
-                                        p1.window,
-                                        CustomProviderField::ApiKey,
-                                        NEW_KEY.to_owned(),
-                                    );
-                                    let dir = root.document_path().parent().unwrap().to_path_buf();
-                                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-                                    let held = matches!(order, AnswerOrder::Interleaved)
-                                        .then(|| host.core.borrow_mut().hold_lane(LaneName::Host));
-                                    host.providers_action(p1.window, ProvidersAction::Save).unwrap();
-                                    drop(held);
-                                    host.flush_background();
-                                    host.poll_background();
-                                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                                host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();
+                                host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
+                                host.core.borrow_mut().type_in_form(
+                                    p1.window,
+                                    CustomProviderField::BaseUrl,
+                                    NEW_URL.to_owned(),
+                                );
+                                host.core.borrow_mut().type_in_form(
+                                    p1.window,
+                                    CustomProviderField::ApiKey,
+                                    NEW_KEY.to_owned(),
+                                );
+                                host.core.borrow().models.endpoint_store().set_aside().unwrap();
+                                write(&root.document_path().join("in-the-way"), b"");
+                                let held = matches!(order, AnswerOrder::Interleaved)
+                                    .then(|| hold_quiet(&host, LaneName::Host));
+                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                drop(held);
+                                host.flush_background();
+                                host.poll_background();
 
-                                    assert_eq!(
-                                        engine_keys(&host),
-                                        vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
-                                        "engine rolled back {order:?} {scenario:?}"
-                                    );
-                                    assert_eq!(root.stored()[0]["baseURL"], serde_json::json!(OLD_URL));
-                                    let f1 = window_form(&host, p1.window).unwrap();
-                                    assert_eq!(
-                                        (f1.base_url.as_str(), f1.api_key.expose_secret().as_str(), f1.problem),
-                                        (NEW_URL, NEW_KEY, Some(FormProblem::NotSaved(Message::AppDataNoPermission))),
-                                        "form1 {order:?} {scenario:?}"
-                                    );
-                                    assert_eq!(window_form(&host, w2).unwrap().base_url, OLD_URL);
-                                    drop((p1, rt2, rt3, host));
-                                    assert_eq!(
-                                        disk_keys(&root, &sealer),
-                                        vec![(String::from("my-lab"), OLD_URL.to_owned())]
-                                    );
-                                }
+                                assert_eq!(
+                                    engine_keys(&host),
+                                    vec![(String::from("my-lab"), OLD_URL.to_owned(), API_KEY.to_owned())],
+                                    "engine rolled back {order:?} {scenario:?}"
+                                );
+                                assert_eq!(
+                                    host.models_snapshot().custom_providers.unwrap().entries()[0].base_url,
+                                    OLD_URL
+                                );
+                                let f1 = window_form(&host, p1.window).unwrap();
+                                assert_eq!(
+                                    (f1.base_url.as_str(), f1.api_key.expose_secret().as_str(), f1.problem),
+                                    (NEW_URL, NEW_KEY, Some(FormProblem::NotSaved(Message::AppDataBlocked))),
+                                    "form1 {order:?} {scenario:?}"
+                                );
+                                assert_eq!(window_form(&host, w2).unwrap().base_url, OLD_URL);
+                                drop((p1, rt2, rt3, host));
+                                assert_eq!(
+                                    disk_keys(&root, &sealer),
+                                    vec![(String::from("my-lab"), OLD_URL.to_owned())]
+                                );
                             }
                             Scenario::KeyStoreLocked => {
                                 host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();

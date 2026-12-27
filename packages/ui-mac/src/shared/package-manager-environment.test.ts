@@ -32,10 +32,11 @@ test("install home defaults fill in omitted variables without overriding an isol
     UV_TOOL_BIN_DIR: "/home/.local/bin",
     BUN_INSTALL: "/home/.bun",
     PNPM_HOME: "/home/Library/pnpm",
-    YARN_GLOBAL_FOLDER: "/home/.config/yarn/global",
+    YARN_GLOBAL_FOLDER: "/app/package-managers/yarn/berry",
     MISE_DATA_DIR: "/home/.local/share/mise",
     PIPX_HOME: "/home/Library/Application Support/pipx",
     GOBIN: "/home/go/bin",
+    GOPATH: "/app/cache/go/gopath",
   })
   try {
     expect(projectPackageManagerEnvironment({ PATH: "/usr/bin" })).toMatchObject({
@@ -45,6 +46,21 @@ test("install home defaults fill in omitted variables without overriding an isol
       BUN_INSTALL: "/home/.bun",
       PNPM_HOME: "/home/Library/pnpm",
       GOBIN: "/home/go/bin",
+      YARN_GLOBAL_FOLDER: "/app/package-managers/yarn/berry",
+    })
+    expect(
+      projectPackageManagerEnvironment({
+        PATH: "/usr/bin:/bin",
+        PNPM_HOME: "",
+        GOBIN: "",
+        YARN_GLOBAL_FOLDER: "/home/u/.yarn/berry",
+      }),
+    ).toMatchObject({
+      PNPM_HOME: "/home/Library/pnpm",
+      GOBIN: "/home/go/bin",
+      GOPATH: "/app/cache/go/gopath",
+      YARN_GLOBAL_FOLDER: "/app/package-managers/yarn/berry",
+      PATH: "/usr/bin:/bin:/home/Library/pnpm:/home/Library/pnpm/bin",
     })
     expect(
       projectPackageManagerEnvironment({
@@ -63,6 +79,10 @@ test("install home defaults fill in omitted variables without overriding an isol
   } finally {
     installPackageManagerEnvironment({})
   }
+  expect(projectPackageManagerEnvironment({ PATH: "/usr/bin:/bin", PNPM_HOME: "" })).toEqual({
+    PATH: "/usr/bin:/bin",
+    PNPM_HOME: "",
+  })
 })
 
 test("Go environment retries unresolved queries before composition and retains a resolved projection", async () => {

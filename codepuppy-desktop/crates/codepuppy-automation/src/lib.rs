@@ -38,13 +38,14 @@ pub use plan::{
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
     AutomationService, AutomationTask, BeginCloudWish, BeginOutcome, CLOUD_JOB_POLL_EVERY, CLOUD_SCHEDULE_LOOK_EVERY,
-    CLOUD_SCHEDULE_LOOK_SELDOM, CloudAnswer, CloudCreateReply, CloudCreateWish, CloudJobState, CloudJobSteps,
-    CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudScheduleSpec, CloudTaskWish,
+    CLOUD_SCHEDULE_LOOK_SELDOM, CloudAnswer, CloudCreateReply, CloudJobState, CloudJobSteps, CloudLedgerRecord,
+    CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudRunTarget, CloudScheduleSpec, CloudTaskWish,
     CloudTurn, CloudWish, CloudWishAnswer, CreatedOrphan, CreatedSchedulePurpose, DueWork, EndedRun, GONE,
-    InFlightCloudWishes, LinkedCloudJob, MAX_LIMIT_MINUTES, OpenCloudWish, OpenCloudWishAction, OrphanRemaining,
-    PendingCloudSchedule, RecordedCloudTask, RecoveredRun, RunFailureReason, RunPhase, RunRecord,
-    SCHEDULE_FOLLOW_EVERY, SCHEDULE_RETRY_AFTER, ScheduleCadence, SchedulePollStep, SettledCloudWish, TaskEdit,
-    TaskOptions, TaskWishSnapshot, TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY, run_id_for,
+    InFlightCloudWishSet, InFlightCloudWishes, InFlightWishTag, LinkedCloudJob, MAX_LIMIT_MINUTES, OpenCloudWish,
+    OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, RecoveredRun, RunFailureReason,
+    RunPhase, RunRecord, SCHEDULE_FOLLOW_EVERY, SCHEDULE_RETRY_AFTER, ScheduleCadence, SchedulePollStep,
+    SettledCloudWish, TaskEdit, TaskOptions, TaskWishSnapshot, TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY,
+    run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};

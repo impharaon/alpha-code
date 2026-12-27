@@ -11,7 +11,8 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationService, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, SchedulePollStep, StartFacts,
+    AutomationService, InFlightCloudWishSet, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, SchedulePollStep,
+    StartFacts,
 };
 use codepuppy_cloud::{CloudJobService, JobStatus};
 use codepuppy_contracts::entities::{AccountId, AutomationId, CloudJobId, EnginePurpose, StagedPromptRef};
@@ -184,13 +185,8 @@ pub(super) struct AutomationScope {
     ending: Vec<StagedPromptRef>,
     /// What the user changes of them, one at a time for each.
     changes: Changes,
-    /// Cloud schedule creations currently in flight on `LaneName::Cloud`, excluded from background tidy-up
-    /// until they settle or are lost.
-    in_flight_cloud_makes: Vec<(AccountId, AutomationId)>,
-    /// Per-task cloud removal or bring-home wishes currently in flight from a direct press.
-    in_flight_task_wishes: Vec<AutomationId>,
-    /// Whether a direct pause-all press is currently in flight on `LaneName::Cloud`.
-    in_flight_pause: bool,
+    /// Open cloud wishes currently executing on a direct user press, excluded from concurrent background looks.
+    in_flight_wishes: InFlightCloudWishSet,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -273,25 +269,9 @@ impl AutomationScope {
             login: None,
             ending: Vec::new(),
             changes: Changes::default(),
-            in_flight_cloud_makes: Vec::new(),
-            in_flight_task_wishes: Vec::new(),
-            in_flight_pause: false,
+            in_flight_wishes: InFlightCloudWishSet::default(),
             ids,
             clock,
-        }
-    }
-
-    pub(super) fn finish_cloud_make(&mut self, entry: Option<&(AccountId, AutomationId)>) {
-        if let Some(entry) = entry
-            && let Some(pos) = self.in_flight_cloud_makes.iter().position(|kept| kept == entry)
-        {
-            self.in_flight_cloud_makes.remove(pos);
-        }
-    }
-
-    pub(super) fn finish_task_wish(&mut self, id: &AutomationId) {
-        if let Some(pos) = self.in_flight_task_wishes.iter().position(|kept| kept == id) {
-            self.in_flight_task_wishes.remove(pos);
         }
     }
 
@@ -654,22 +634,6 @@ impl HostCore {
             self.switch_surface(window, Surface::Workspace);
         }
         Ok(())
-    }
-
-    /// Removes the automation `id` from the ledger. No window shows it afterwards.
-    pub(super) fn delete_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
-        let gone = id.clone();
-        self.automation_job(AutomationJob {
-            window: Some(window),
-            press: Some(Press::Remove(id.clone())),
-            change: Box::new(move |host, ids, clock| host.delete(&id, ids, clock)),
-            settled: Box::new(move |own, _, result| {
-                if result.is_ok() {
-                    own.left_by_all(&gone);
-                }
-                failure_of(result)
-            }),
-        })
     }
 
     /// What the automations have to do by themselves. What may not begin now stays due.
@@ -1772,6 +1736,14 @@ mod tests {
         /// Optional gate + scripted outcome for `ScheduleChange` (`PATCH /v1/cloud/schedules/:id`).
         schedule_change: Mutex<Option<ScheduleChangeGate>>,
         schedule_changes: AtomicUsize,
+        schedule_change_ambiguous: AtomicBool,
+        schedule_makes: AtomicUsize,
+        schedule_deletes: AtomicUsize,
+        schedules_override: Mutex<Option<Result<Vec<serde_json::Value>, bool>>>,
+        fired_override: Mutex<Option<Result<Vec<(String, String, i64)>, bool>>>,
+        on_schedule_make: Mutex<Option<Box<dyn Fn() + Send>>>,
+        on_schedule_end: Mutex<Option<Box<dyn Fn() + Send>>>,
+        schedule_end_gate: Mutex<Option<(Gate, Mutex<std::sync::mpsc::Receiver<()>>)>>,
     }
 
     type ScheduleChangeGate = (Gate, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
@@ -1787,6 +1759,14 @@ mod tests {
                 status_asked: AtomicUsize::new(0),
                 schedule_change: Mutex::default(),
                 schedule_changes: AtomicUsize::new(0),
+                schedule_change_ambiguous: AtomicBool::new(false),
+                schedule_makes: AtomicUsize::new(0),
+                schedule_deletes: AtomicUsize::new(0),
+                schedules_override: Mutex::default(),
+                fired_override: Mutex::default(),
+                on_schedule_make: Mutex::default(),
+                on_schedule_end: Mutex::default(),
+                schedule_end_gate: Mutex::default(),
             }
         }
     }
@@ -1812,6 +1792,13 @@ mod tests {
             let entered = Arc::new((Mutex::new(false), Condvar::new()));
             let (tx, rx) = std::sync::mpsc::channel();
             *self.schedule_change.lock().unwrap() = Some((Arc::clone(&entered), Mutex::new(rx)));
+            (entered, tx)
+        }
+
+        fn hold_next_schedule_end(&self) -> (Gate, std::sync::mpsc::Sender<()>) {
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            *self.schedule_end_gate.lock().unwrap() = Some((Arc::clone(&entered), Mutex::new(rx)));
             (entered, tx)
         }
     }
@@ -1863,6 +1850,18 @@ mod tests {
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
                 }
                 CloudRoute::Schedules => {
+                    if let Some(scripted) = self.schedules_override.lock().unwrap().clone() {
+                        return match scripted {
+                            Ok(list) => {
+                                Ok(CloudAnswer::Body(serde_json::json!({ "schedules": list }).to_string().into_bytes()))
+                            }
+                            Err(true) => Err(MutationFailure::definite(CloudFailure::Forbidden)),
+                            Err(false) => Err(MutationFailure::Ambiguous {
+                                correlation_id: String::from("schedules"),
+                                cause: AmbiguousCause::Transport,
+                            }),
+                        };
+                    }
                     let view = serde_json::json!({
                         "schedules": [{
                             "id": "sch_1", "name": "云端计划", "cron": "0 9 * * *", "tz": "Asia/Shanghai",
@@ -1874,9 +1873,77 @@ mod tests {
                     });
                     Ok(CloudAnswer::Body(view.to_string().into_bytes()))
                 }
-                CloudRoute::FiredJobs => Ok(CloudAnswer::Body(br#"{"jobs":[]}"#.to_vec())),
+                CloudRoute::FiredJobs => {
+                    if let Some(scripted) = self.fired_override.lock().unwrap().clone() {
+                        return match scripted {
+                            Ok(list) => {
+                                let jobs: Vec<_> = list
+                                    .into_iter()
+                                    .map(|(sid, jid, at)| serde_json::json!({ "schedule_id": sid, "job_id": jid, "fired_at": at }))
+                                    .collect();
+                                Ok(CloudAnswer::Body(serde_json::json!({ "jobs": jobs }).to_string().into_bytes()))
+                            }
+                            Err(true) => Err(MutationFailure::definite(CloudFailure::Forbidden)),
+                            Err(false) => Err(MutationFailure::Ambiguous {
+                                correlation_id: String::from("fired"),
+                                cause: AmbiguousCause::Transport,
+                            }),
+                        };
+                    }
+                    Ok(CloudAnswer::Body(br#"{"jobs":[]}"#.to_vec()))
+                }
+                CloudRoute::ScheduleMake => {
+                    let n = self.schedule_makes.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(hook) = self.on_schedule_make.lock().unwrap().as_ref() {
+                        hook();
+                    }
+                    let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
+                    let view = serde_json::json!({
+                        "id": format!("sch_made_{n}"),
+                        "name": body.get("name").cloned().unwrap_or_else(|| serde_json::json!("云端计划")),
+                        "cron": body.get("cron").cloned().unwrap_or_else(|| serde_json::json!("0 9 * * *")),
+                        "tz": body.get("tz").cloned().unwrap_or_else(|| serde_json::json!("UTC+08:00")),
+                        "envelope": body.get("envelope").cloned().unwrap_or_default(),
+                        "enabled": body.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true),
+                        "next_fire_at": 1_784_700_000_000_i64,
+                        "last_job_id": null,
+                        "consecutive_failures": 0,
+                        "disabled_reason": null,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    });
+                    if let Some(Ok(list)) = self.schedules_override.lock().unwrap().as_mut() {
+                        list.push(view.clone());
+                    }
+                    Ok(CloudAnswer::Body(view.to_string().into_bytes()))
+                }
+                CloudRoute::ScheduleEnd => {
+                    self.schedule_deletes.fetch_add(1, Ordering::SeqCst);
+                    let id = request.schedule().unwrap().as_str().to_owned();
+                    if let Some(hook) = self.on_schedule_end.lock().unwrap().as_ref() {
+                        hook();
+                    }
+                    if let Some((entered, rx)) = self.schedule_end_gate.lock().unwrap().take() {
+                        *entered.0.lock().unwrap() = true;
+                        entered.1.notify_all();
+                        rx.lock().unwrap().recv_timeout(PATIENCE).expect("schedule end gate timed out");
+                    }
+                    if let Some(Ok(fired)) = self.fired_override.lock().unwrap().as_mut() {
+                        fired.retain(|(sid, _, _)| sid != &id);
+                    }
+                    if let Some(Ok(list)) = self.schedules_override.lock().unwrap().as_mut() {
+                        list.retain(|item| item.get("id").and_then(serde_json::Value::as_str) != Some(id.as_str()));
+                    }
+                    Ok(CloudAnswer::Body(br#"{"deleted":true}"#.to_vec()))
+                }
                 CloudRoute::ScheduleChange => {
                     self.schedule_changes.fetch_add(1, Ordering::SeqCst);
+                    if self.schedule_change_ambiguous.load(Ordering::SeqCst) {
+                        return Err(MutationFailure::Ambiguous {
+                            correlation_id: String::from("patch"),
+                            cause: AmbiguousCause::Transport,
+                        });
+                    }
                     let id = request.schedule().unwrap().as_str();
                     let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
                     let enabled = body.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -1960,6 +2027,8 @@ mod tests {
         automations: File,
         /// It takes nothing more.
         is_full: Arc<AtomicBool>,
+        /// Fails exactly the next write, then clears itself.
+        fail_next_write: Arc<AtomicBool>,
         cloud: Arc<[File; 2]>,
         hold_pending_stage: HeldStage,
     }
@@ -1983,7 +2052,7 @@ mod tests {
         }
 
         fn write(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-            if self.is_full.load(Ordering::SeqCst) {
+            if self.is_full.load(Ordering::SeqCst) || self.fail_next_write.swap(false, Ordering::SeqCst) {
                 return Err(MutationFailure::definite(StorageFailure::StorageFull));
             }
             let is_pending_stage = std::str::from_utf8(bytes)
@@ -5998,5 +6067,99 @@ mod tests {
         world.pass(FOLLOW_EVERY);
         drive(&host, "run settled", has_ended);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+    }
+
+    fn hold_automation_lane(host: &DesktopHost) -> std::sync::mpsc::Sender<()> {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_in = Arc::clone(&entered);
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.core
+            .borrow_mut()
+            .automation_job(AutomationJob::unasked(move |_, _, _| {
+                *entered_in.0.lock().unwrap() = true;
+                entered_in.1.notify_all();
+                rx.recv_timeout(PATIENCE).expect("automation lane hold timed out");
+                Ok(())
+            }))
+            .unwrap();
+        let (lock, cvar) = &*entered;
+        let guard = lock.lock().unwrap();
+        let (_guard, waited) = cvar.wait_timeout_while(guard, PATIENCE, |in_lane| !*in_lane).unwrap();
+        assert!(!waited.timed_out(), "automation lane hold never started");
+        tx
+    }
+
+    fn seed_cloud_task(host: &DesktopHost, id: &AutomationId, schedule_id: &str, account: &str, enabled: bool) {
+        use codepuppy_automation::{CloudOwner, CloudPlace};
+        use codepuppy_contracts::entities::CloudScheduleId;
+
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        host.upsert_automation(AutomationTask {
+            id: id.clone(),
+            name: String::from("云端项"),
+            prompt: String::from("检查"),
+            enabled,
+            schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+            catch_up: CatchUpPolicy::default(),
+            anchor,
+            next_due: None,
+        })
+        .unwrap();
+        host.core
+            .borrow_mut()
+            .automation_inline(|h, ids, clock| {
+                h.in_ledger(ids, clock, |service, ctx| {
+                    service.move_task(
+                        id,
+                        Some(CloudPlace {
+                            schedule: CloudScheduleId::new(schedule_id).unwrap(),
+                            owner: CloudOwner { account: AccountId::new(account).unwrap(), name: account.to_owned() },
+                            enabled,
+                            next_due: None,
+                            stopped_by: None,
+                            was_due: false,
+                            wish: None,
+                        }),
+                        ctx,
+                    )
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn b_1_turning_on_plan_marked_gone_in_ledger_before_view_sync_recreates_it_once() {
+        let world = World::new("b1-recreate-gone-single-decision");
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        seed_cloud_task(&host, &cloud_id, "sch_1", "acct_a", false);
+
+        // Background worker marks sch_1 GONE in live ledger BEFORE UI thread polls the receipt into AutomationView.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        host.core
+            .borrow_mut()
+            .automation_job(AutomationJob::unasked(move |h, ids, clock| {
+                h.in_ledger(ids, clock, |s, c| {
+                    s.cloud_has(&AccountId::new("acct_a").unwrap(), &[], c);
+                    Ok(())
+                })?;
+                done_tx.send(()).unwrap();
+                Ok(())
+            }))
+            .unwrap();
+        done_rx.recv_timeout(PATIENCE).unwrap();
+        assert!(!host.core.borrow().automations().service().unwrap().cloud_place(&cloud_id).unwrap().is_gone());
+
+        host.automation_action(window, AutomationAction::SetEnabled { id: cloud_id.clone(), enabled: true }).unwrap();
+        rest(&host);
+        assert_eq!(
+            (world.cloud.schedule_makes.load(Ordering::SeqCst), host.job_error(window).map(|e| format!("{e:?}"))),
+            (1, None)
+        );
+        host.shutdown(PATIENCE);
     }
 }

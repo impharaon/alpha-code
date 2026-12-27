@@ -255,8 +255,7 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
 #[test]
 fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and_queries_runs() {
     use crate::runner::{
-        BeginCloudWish, CloudCreateReply, CloudCreateWish, CloudScheduleSpec, CloudWish, CloudWishAnswer,
-        CreatedOrphan, CreatedSchedulePurpose, OpenCloudWishAction, TaskOptions,
+        BeginCloudWish, CloudCreateReply, CloudWish, CloudWishAnswer, CreatedOrphan, OpenCloudWishAction, TaskOptions,
     };
 
     let harness = Harness::at(START);
@@ -272,17 +271,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         anchor: at(START),
         next_due: None,
     };
-    let spec = CloudScheduleSpec::of_task(&task, None).unwrap();
-    let wish = CloudWish::Create(Box::new(CloudCreateWish {
-        id: id.clone(),
-        spec: spec.clone(),
-        task_enabled: true,
-        purpose: CreatedSchedulePurpose::Make {
-            task: Box::new(task.clone()),
-            project: None,
-            options: TaskOptions::default(),
-        },
-    }));
+    let wish = CloudWish::Make { task: Box::new(task), project: None, options: TaskOptions::default() };
 
     // 1. begin_cloud_wish persists PendingCloudSchedule BEFORE POST leaves; Unclear keeps it, CertainlyNotMade clears it.
     let BeginCloudWish::Open(open) =

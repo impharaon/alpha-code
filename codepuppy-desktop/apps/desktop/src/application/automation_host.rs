@@ -641,8 +641,13 @@ impl AutomationHost {
         if previous_zone.as_ref() != Some(&zone) {
             service.moved_to_zone(&ctx);
         }
+        let tasks_before = service.tasks().count();
         let done = act(service, &ctx);
+        let task_deleted = service.tasks().count() < tasks_before;
         self.watch.watched().ended.extend(service.take_ended());
+        if task_deleted {
+            self.watch.watched().cadence.follow_immediately(false);
+        }
         // Of a ledger nobody read yet nobody knows what is due.
         if self.is_read {
             self.plan_wakes();
@@ -671,26 +676,6 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, options, ctx))
-    }
-
-    /// Pauses all tasks or lets them go on.
-    pub(crate) fn set_paused(
-        &mut self,
-        paused: bool,
-        ids: &dyn IdMintPort,
-        clock: &dyn ClockPort,
-    ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.set_paused(paused, ctx))
-    }
-
-    pub fn set_enabled(
-        &mut self,
-        id: &AutomationId,
-        enabled: bool,
-        ids: &dyn IdMintPort,
-        clock: &dyn ClockPort,
-    ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.set_enabled(id, enabled, ctx).map(|_| ()))
     }
 
     /// Starts a run by hand. An engine that starts on demand is held by the caller already: one that
@@ -773,19 +758,6 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(false, ids, clock, |service, ctx| service.update_task(id, edit, ctx))
-    }
-
-    /// Removes a task from the ledger, which needs no engine. A run of it that has not ended is stopped
-    /// by the next turn of the schedule, which is due at once.
-    pub fn delete(
-        &mut self,
-        id: &AutomationId,
-        ids: &dyn IdMintPort,
-        clock: &dyn ClockPort,
-    ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.delete_task(id, ctx))?;
-        self.watch.watched().cadence.follow_immediately(false);
-        Ok(())
     }
 
     /// One turn of the schedule: looks up every unfinished run, so one that has ended no longer

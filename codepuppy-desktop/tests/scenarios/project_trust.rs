@@ -28,11 +28,13 @@ use codepuppy_contracts::entities::SessionId;
 use codepuppy_desktop::application::extensions_host::CustomizationError;
 use codepuppy_desktop::bindings::project_trust::{PROJECT_PLUGINS, PROJECT_TRUST};
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Place, Surface, WindowShell};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{ConsentDialog, Toasts};
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
+use feature_conversation::COMPOSER;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use serde_json::Value;
 use support::*;
@@ -127,6 +129,25 @@ fn switches(rt: &mut Runtime<WindowShell>, file: &str) {
 
 fn decided(folder: &Path, decision: &str) -> Vec<(PathBuf, String)> {
     vec![(std::fs::canonicalize(folder).unwrap(), decision.to_owned())]
+}
+
+/// What keeps the settings of `project` from being read, or lets them be.
+#[cfg(unix)]
+fn locks(project: &Path, is_locked: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(if is_locked { 0o000 } else { 0o644 });
+    std::fs::set_permissions(project.join(".codepuppy/codepuppy.jsonc"), mode).unwrap();
+}
+
+/// Whether the window says that the folder of its project cannot be read.
+fn is_unread(rt: &Runtime<WindowShell>) -> bool {
+    label_of(rt, WINDOW_ERROR_KEY) == Some(said(rt, Message::WorkspaceFilesFailed))
+}
+
+/// Some seconds pass, after which the window looks once more at what it could not read.
+fn looks_later(world: &World, rt: &mut Runtime<WindowShell>) {
+    world.clock.advance_millis(5_000);
+    looks(rt);
 }
 
 /// What the window says beside the page of something that went well.
@@ -305,33 +326,32 @@ fn no_is_kept_and_each_project_has_its_own_answer() {
     world.nothing_left_this_computer();
 }
 
-/// What cannot be read whole is not asked about, and nothing is decided: the next time the project is entered it is
-/// looked at again. A question whose project has gone from the window goes with it, unanswered.
+/// What cannot be read whole is not asked about, and nothing is decided. The user is told once, and asked as soon as it
+/// can be read. A question whose project has gone from the window goes with it, unanswered.
 #[test]
 #[cfg(unix)]
 fn a_project_that_cannot_be_read_is_asked_about_when_it_can() {
-    use std::os::unix::fs::PermissionsExt;
     let world = World::new("trust-later");
     brings_programs(&world.folder.path);
-    let settings = world.folder.path.join(".codepuppy/codepuppy.jsonc");
-    let allows = |mode| std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(mode)).unwrap();
-    allows(0o000);
+    locks(&world.folder.path, true);
     let host = world.start();
     let mut rt = window(&host);
     ready_to_chat(&world, &mut rt, "acct_t");
     let session = sent(&world, &mut rt, "what is this");
-    looks(&mut rt);
+    until(&mut rt, "that it cannot be read", is_unread);
     assert_eq!((asked(&rt), decisions(&world)), (None, Vec::new()));
+    fill(&mut rt, COMPOSER, "and this");
+    press(&mut rt, "conversation/send");
+    looks_later(&world, &mut rt);
+    assert!(!is_unread(&rt), "it is said once");
+    world.engine.end_turn(&session);
+    locks(&world.folder.path, false);
+    looks_later(&world, &mut rt);
+    until(&mut rt, "the question", |rt| asked(rt).is_some());
 
     let elsewhere = world.root.path.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    open(&mut rt, &elsewhere);
-    allows(0o644);
     let session = SessionId::new(session).unwrap();
-    open(&mut rt, &world.folder.path);
-    host.open_chat_session(id_of(&rt), Some(session.clone())).unwrap();
-    until(&mut rt, "the question", |rt| asked(rt).is_some());
-
     open(&mut rt, &elsewhere);
     looks(&mut rt);
     assert_eq!((asked(&rt), decisions(&world)), (None, Vec::new()));
@@ -349,6 +369,48 @@ fn a_project_that_cannot_be_read_is_asked_about_when_it_can() {
         dialog.component::<ConsentDialog>(PROJECT_TRUST).unwrap().error.is_some()
     });
     assert_eq!(decisions(&world), []);
+}
+
+/// An answer counts whatever can be read of the project after it. Nobody says then that all of it is on: the user hears
+/// that it cannot be read, and is asked about its code as soon as it can. Of one they said no to there is nothing to ask.
+#[test]
+#[cfg(unix)]
+fn what_comes_after_an_answer_is_asked_when_the_project_can_be_read() {
+    let world = World::new("trust-then-unread");
+    let project = &world.folder.path;
+    brings_programs(project);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_t");
+    sent(&world, &mut rt, "what is this");
+    until(&mut rt, "the question", |rt| asked(rt).is_some());
+    locks(project, true);
+    press(&mut rt, ALLOW);
+    until(&mut rt, "that it cannot be read", is_unread);
+    assert_eq!((asked(&rt), asked_to_run(&rt), toast(&rt)), (None, None, None));
+    assert_eq!(decisions(&world), decided(project, "trusted"));
+    locks(project, false);
+    looks_later(&world, &mut rt);
+    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+    answers(&mut rt, NOT_NOW);
+
+    // Its file is there, and nobody says that it is gone.
+    locks(project, true);
+    switches(&mut rt, "sync.js");
+    until(&mut rt, "why it stays off", |rt| label_of(rt, WINDOW_ERROR_KEY).is_some());
+    assert_eq!((is_unread(&rt), asked_to_run(&rt)), (true, None));
+
+    let another = world.root.path.join("another");
+    brings_programs(&another);
+    go(&mut rt, Surface::Conversation);
+    open(&mut rt, &another);
+    sent(&world, &mut rt, "another project");
+    until(&mut rt, "the question about the other project", |rt| asked(rt).is_some());
+    locks(&another, true);
+    press(&mut rt, TEXT_ONLY);
+    until(&mut rt, "the answer", |rt| asked(rt).is_none());
+    looks_later(&world, &mut rt);
+    assert!(!is_unread(&rt));
 }
 
 /// Says that it runs, and gives the model a tool.
@@ -374,7 +436,6 @@ mod with_the_engine_of_this_repository {
 
     use codepuppy_contracts::layout::LayoutKey;
     use codepuppy_ui::components::open_key;
-    use feature_conversation::COMPOSER;
     use serde_json::json;
 
     use super::candidate::{Machine, ModelCall, connector_program, runtime_of};

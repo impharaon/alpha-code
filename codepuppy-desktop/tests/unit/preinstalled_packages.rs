@@ -140,3 +140,28 @@ fn a_package_that_cannot_be_installed_keeps_no_other_from_it() {
     drop(host);
     assert_eq!(installed(&desk.start(SHIPPED)).len(), 5, "the next start tries again");
 }
+
+/// The list is a part of the app. One that is gone, was written half or is of another kind does not say that the app
+/// comes with nothing: the page says that it could not be read, and it is read again.
+#[test]
+fn an_app_whose_list_of_packages_cannot_be_read_does_not_come_with_none() {
+    let of_another_kind = r#"{"schema":"codepuppy.preinstall-seed.v0","packages":[]}"#;
+    for (name, damage) in [("gone", None), ("half", Some(r#"{"schema":"#)), ("other", Some(of_another_kind))] {
+        let desk = Desk::new(&format!("unread-{name}"));
+        let shipped = desk.ships(|_| {});
+        let list = shipped.join(MANIFEST);
+        let whole = fs::read(&list).unwrap();
+        match damage {
+            None => fs::remove_file(&list).unwrap(),
+            Some(text) => fs::write(&list, text).unwrap(),
+        }
+        let mut host = desk.start(&shipped);
+        let seen = |host: &ExtensionsHost| (installed(host).len(), host.view().is_unsure);
+        assert_eq!(seen(&host), (0, true), "{name}");
+        host.read_again(NOW);
+        assert_eq!(seen(&host), (0, true), "{name}: it is as it was");
+        fs::write(&list, whole).unwrap();
+        host.read_again(NOW);
+        assert_eq!(seen(&host), (5, false), "{name}");
+    }
+}

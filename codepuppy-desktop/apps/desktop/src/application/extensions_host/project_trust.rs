@@ -20,15 +20,14 @@ impl ExtensionsHost {
     pub fn project_question(
         &self,
         directory: &CanonicalDirectory,
-        mut found: ProjectExtensions,
+        found: Result<ProjectExtensions, Unread>,
         language: &str,
-    ) -> Option<Asks> {
-        let decided = match (&self.committed.snapshot, self.store.is_not_created()) {
-            (Some(snapshot), _) => &snapshot.project_trust[..],
-            // There is no ledger before the first thing that is kept in it.
-            (None, true) => &[],
-            // One that cannot be read tells nobody what the user decided.
-            (None, false) => return None,
+    ) -> Result<Option<Asks>, CustomizationError> {
+        let decided = match &self.committed.snapshot {
+            Some(snapshot) => &snapshot.project_trust[..],
+            // There is no ledger before the first thing that is kept in it. One that cannot be read tells nobody what
+            // the user decided.
+            None => self.existing().map(|_| &[][..])?,
         };
         let decided = decided.iter().find(|project| project.project_path == directory.as_str());
         let trust = match decided.map(|project| project.decision) {
@@ -41,8 +40,10 @@ impl ExtensionsHost {
             row.enabled && row.content.is_some() && row.components.iter().any(|part| part.kind.runs())
         };
         let own = self.committed.packages.iter().filter(|row| row.project_path.as_ref() == Some(directory));
-        found.packages = own.filter(runs).map(|row| self.texts(row, language).0).collect();
-        question(trust, Some(found), |plugin| self.is_decided(directory, plugin))
+        let packages = own.filter(runs).map(|row| self.texts(row, language).0).collect();
+        let found = found.map(|found| ProjectExtensions { packages, ..found });
+        question(trust, found, |plugin| self.is_decided(directory, plugin))
+            .map_err(|Unread| CustomizationError::ProjectUnread)
     }
 
     /// Records what the user decided about `project` in the folder `path`. An engine that runs works by it from the

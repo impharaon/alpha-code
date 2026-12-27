@@ -1192,10 +1192,18 @@ impl HostCore {
         }))
     }
 
-    /// Reads the installed packages again behind every change that is queued. Whether the lane took it.
-    pub(super) fn reread_extensions(&mut self) -> bool {
-        let read = self.extensions.view_job(|_| (), |_, ()| None);
-        self.submit(read).is_ok()
+    /// Shows the installed packages as they are behind every change that is queued, with what could not be read before.
+    pub(super) fn reread_extensions(&mut self) -> Result<(), TaskSubmitError> {
+        let clock = Arc::clone(&self.extensions.clock);
+        let read = move |host: &mut ExtensionsHost| host.read_again(clock.now_utc());
+        self.submit(self.extensions.view_job(read, |_, ()| None))
+    }
+
+    /// The user comes to where they see what could not be read, which is read again.
+    fn reread_unread(&mut self) {
+        if self.extensions.view.key_store_unavailable || self.extensions.view.is_unsure {
+            self.reread_extensions().ok();
+        }
     }
 
     /// The data root was emptied: `view` is what is installed there now.
@@ -1243,8 +1251,8 @@ impl HostCore {
         }
         let was_open = std::mem::replace(&mut self.extensions.is_open, window.is_some());
         let Some(window) = window.filter(|_| self.extensions.is_read) else { return };
-        if !was_open && self.extensions.view.key_store_unavailable {
-            self.reread_extensions();
+        if !was_open {
+            self.reread_unread();
         }
         if !self.extensions.asked.is_due(was_open, self.kernel.clock.monotonic()) || is_checking(&self.windows) {
             return;
@@ -1772,15 +1780,11 @@ impl DesktopHost {
                 page.channel = channel;
                 page.search.clear();
                 page.show(Shown::List);
-                if core.extensions.view.key_store_unavailable {
-                    core.reread_extensions();
-                }
+                core.reread_unread();
             }
             CustomizationAction::Show(shown) => {
                 page.show(shown);
-                if core.extensions.view.key_store_unavailable {
-                    core.reread_extensions();
-                }
+                core.reread_unread();
             }
             CustomizationAction::ShowTab(tab) => page.tab = tab,
             CustomizationAction::ClearSearch => page.search.clear(),
@@ -1814,15 +1818,17 @@ impl DesktopHost {
                     page.show(Shown::Package(item));
                 }
                 page.open(PageDialog::Options);
-                if core.extensions.view.key_store_unavailable {
-                    core.reread_extensions();
-                }
+                core.reread_unread();
             }
             CustomizationAction::CloseDialog => {
                 page.dialog = None;
                 page.option_drafts.clear();
             }
-            CustomizationAction::ReadAgain => core.retry_extensions()?,
+            CustomizationAction::ReadAgain => match core.extensions.reading() {
+                Reading::Failed => core.retry_extensions()?,
+                // An open ledger stays open: what it has under way goes on.
+                Reading::Known | Reading::Loading => core.reread_extensions()?,
+            },
             CustomizationAction::SwitchOption { key, on } => {
                 page.option_drafts.insert(key, Redacted::new(on.to_string()));
             }
@@ -2108,6 +2114,8 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::key::counts_in;
+    use codepuppy_extensions::project_extensions::{self, ProjectExtensions};
+    use codepuppy_extensions::project_plugin::ProjectPlugin;
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -2120,7 +2128,7 @@ mod tests {
         SystemClock, TransportFailure,
     };
     use codepuppy_storage::packages_db::{ConnectionRecord, TrustDecision};
-    use codepuppy_storage::{CredentialSealer, PackagesDb, SealError, TxOp, read_raw, write_durable};
+    use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
@@ -2870,8 +2878,11 @@ mod tests {
 
         /// An engine runs from now on that has loaded what `rt` has installed.
         fn runs_engine(&self, rt: &Runtime<WindowShell>) {
-            let engine = ReportingEngine::new(&self.root.with_extension("engine"), host(rt).sidecar_answers());
-            *self.launcher.engine.lock().unwrap() = Some(engine);
+            let mut engine = self.launcher.engine.lock().unwrap();
+            // One that ran before is gone first: they have the same folder.
+            *engine = None;
+            *engine = Some(ReportingEngine::new(&self.root.with_extension("engine"), host(rt).sidecar_answers()));
+            drop(engine);
             self.launcher.is_replaced();
         }
 
@@ -5558,6 +5569,18 @@ mod tests {
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
     }
 
+    /// The ledger cannot be opened: a folder is in its place, until what this hands back is called.
+    fn without_the_ledger(desk: &Desk) -> impl FnOnce() + use<> {
+        let ledger = desk.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+        let aside = desk.root.join("ledger-before");
+        codepuppy_platform::own_files::place_folder(&ledger, &aside).unwrap();
+        write_durable(&ledger.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        move || {
+            codepuppy_platform::own_files::remove_folder(&ledger).unwrap();
+            codepuppy_platform::own_files::place_folder(&aside, &ledger).unwrap();
+        }
+    }
+
     /// Only the ledger says whether the publication which was kept is taken back. A start that cannot read it offers
     /// nothing of it. Once the ledger is there again, what was not taken back is offered.
     #[test]
@@ -5575,16 +5598,12 @@ mod tests {
             drop(rt);
 
             desk.web.files.lock().unwrap().clear();
-            let ledger = desk.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
-            let aside = desk.root.join("ledger-before");
-            codepuppy_platform::own_files::place_folder(&ledger, &aside).unwrap();
-            write_durable(&ledger.join("held"), b"x", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+            let put_back = without_the_ledger(&desk);
             let mut rt = desk.start();
             let catalog = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions.view.catalog.len();
             let unread = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
 
-            codepuppy_platform::own_files::remove_folder(&ledger).unwrap();
-            codepuppy_platform::own_files::place_folder(&aside, &ledger).unwrap();
+            put_back();
             host(&rt).customization_action(rt.state.window(), CustomizationAction::ReadAgain).unwrap();
             settle(&mut rt);
             let read = (host(&rt).core.borrow().extensions.view.is_unreadable, catalog(&rt));
@@ -5592,6 +5611,105 @@ mod tests {
             press(&mut rt, "app/customize-packages");
             assert_eq!(offered(&rt).len(), offers);
         }
+    }
+
+    /// That nobody can read what the user changed about the abilities of the engine is not that they changed nothing.
+    /// What they may have hidden is offered to nobody, the page says that it could not read it, and nothing is written
+    /// over it. Once it can be read it counts again, for an engine that runs as well, and a plugin that one is loading
+    /// is not taken for one that went down with the application.
+    #[test]
+    fn what_the_user_hid_stays_hidden_while_nobody_can_read_what_they_changed() {
+        const DAMAGED: &str = r#"{"hidden":3}"#;
+        let desk = Desk::new("builtin-unread");
+        let mut rt = desk.start();
+        let hide = |agent: &str| BuiltinEdit::Hide { agent: agent.to_owned(), is_hidden: true };
+        let edits = |rt: &Runtime<WindowShell>, edit: &BuiltinEdit| {
+            host(rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(edit, clock.now_utc()))
+        };
+        let kept = || desk.ledger().builtin_policy().unwrap().unwrap();
+        let keep = |document: &str| {
+            let (ledger, at) = (desk.ledger(), desk.clock.now_utc());
+            ledger.recover_incomplete_transactions(at).unwrap();
+            ledger.save_builtin_policy_tx(document, at).unwrap();
+        };
+        // The agents that are hidden, and whether the page says that it could not read something.
+        let hidden = |rt: &Runtime<WindowShell>| {
+            let hidden = host(rt).core.borrow().extensions.view.builtin.hidden.clone();
+            (Vec::from_iter(hidden).join(" "), page(rt).find("customization/unread").is_some())
+        };
+        let known = (String::from("plan"), false);
+        edits(&rt, &hide("plan")).unwrap();
+        let whole = kept();
+        keep(DAMAGED);
+        install_for(&rt, LedgerScope::Global, superpowers());
+        settle(&mut rt);
+        assert_eq!(hidden(&rt), (known.0.clone(), true), "it was read before");
+        // It is read again as they come back to the page.
+        keep(&whole);
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Show(Shown::List)).unwrap();
+        settle(&mut rt);
+        assert_eq!(hidden(&rt), known);
+        keep(DAMAGED);
+        drop(rt);
+
+        let mut rt = desk.start();
+        let strictest = (String::from("explore general plan"), true);
+        assert_eq!(hidden(&rt), strictest);
+        let unread = CustomizationError::Ledger(PackagesDbError::Integrity);
+        assert_eq!((edits(&rt, &hide("explore")), kept().as_str()), (Err(unread), DAMAGED));
+        desk.runs_engine(&rt);
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        let load = SidecarInbound::HostCodeBegin(load_request(&desk, &key));
+        let engine = AskingEngine { generation: desk.launcher.present().unwrap(), ..engine() };
+        let admitted = host(&rt).sidecar_answers().answer(&engine, &load);
+        assert!(matches!(admitted, Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(_)))), "{admitted:?}");
+        keep(&whole);
+        press(&mut rt, "customization/unread:retry");
+        assert_eq!((hidden(&rt), state(&rt, &key)), (known.clone(), Some(PackageRuntimeState::Active)));
+        let told = || std::mem::take(&mut *desk.launcher.loads.lock().unwrap()).pop();
+        let hides_it = Some(json!({ "agents": { "plan": { "hidden": true } } }));
+        assert_eq!(told(), hides_it);
+        drop(rt);
+
+        // With a ledger that cannot be opened nobody knows it either.
+        let put_back = without_the_ledger(&desk);
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        assert_eq!((hidden(&rt), told()), (strictest.clone(), None));
+        put_back();
+        press(&mut rt, "customization/unread:retry");
+        assert_eq!((hidden(&rt), told()), (known, hides_it));
+        drop(rt);
+
+        // The user may begin anew without it.
+        keep(DAMAGED);
+        let mut rt = desk.start();
+        assert_eq!((hidden(&rt), edits(&rt, &BuiltinEdit::Reset)), (strictest, Ok(())));
+        settle(&mut rt);
+        assert_eq!(hidden(&rt), (String::new(), false));
+        assert_ne!(kept(), DAMAGED);
+    }
+
+    /// Before anything is kept there is no ledger, and the user decided nothing yet. One that cannot be read does not say
+    /// so: they may have answered.
+    #[test]
+    fn nobody_is_asked_about_a_project_while_what_they_decided_cannot_be_read() {
+        let desk = Desk::new("answered-before");
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
+        let plugins = vec![ProjectPlugin::new("a.js", "/tmp/cp-hub-a/.codepuppy/plugins/a.js")];
+        let brings = ProjectExtensions { plugins, ..ProjectExtensions::default() };
+        let asks = |rt: &Runtime<WindowShell>| {
+            host(rt).core.borrow().extensions.lock().project_question(&folder, Ok(brings.clone()), "en")
+        };
+        let rt = desk.start();
+        assert_eq!(asks(&rt), Ok(Some(project_extensions::Asks::ToLoad(brings.clone()))));
+        install_for(&rt, LedgerScope::Global, superpowers());
+        assert_eq!(asks(&rt), Ok(Some(project_extensions::Asks::ToLoad(brings.clone()))));
+        drop(rt);
+        let put_back = without_the_ledger(&desk);
+        assert!(matches!(asks(&desk.start()), Err(CustomizationError::LedgerUnavailable(_))));
+        put_back();
     }
 
     #[test]
@@ -5854,7 +5972,22 @@ mod tests {
 
         assert_eq!(consent(&rt, observe(b"one")), "unapproved");
         settle(&mut rt);
-        assert_eq!(prompt(&rt), ["写作 · Docs · 怎样写"]);
+        let asked = ["写作 · Docs · 怎样写"];
+        assert_eq!(prompt(&rt), asked);
+        // For a while nobody can read what they decided: it is not let through, and they are asked still.
+        install_for(&rt, LedgerScope::Global, superpowers());
+        let put_back = without_the_ledger(&desk);
+        host(&rt).core.borrow_mut().retry_extensions().unwrap();
+        settle(&mut rt);
+        let HostReply::SkillConsent(told) = ask(&rt, read()) else { panic!("another answer") };
+        assert_eq!(
+            (serde_json::to_value(told).unwrap()["reply"]["ok"].take(), prompt(&rt)),
+            (json!(false), asked.map(String::from).to_vec())
+        );
+        put_back();
+        host(&rt).core.borrow_mut().retry_extensions().unwrap();
+        settle(&mut rt);
+        assert_eq!(prompt(&rt), asked);
         // Put off: it stays unapproved, and the user is not asked again about the same content.
         press(&mut rt, "customization/skill0:later");
         assert_eq!(consent(&rt, observe(b"one")), "unapproved");

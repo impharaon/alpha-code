@@ -57,7 +57,7 @@ use codepuppy_platform::proxy::{
     DialFailure, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
     EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
 };
-use codepuppy_storage::{ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyJsonStores, UnresolvedDecisions};
+use codepuppy_storage::{ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyJsonStores};
 
 pub use codepuppy_permissions::egress_held::{HELD_CONNECTION_MILLIS, HeldConnection};
 pub use codepuppy_permissions::free_writes::WriteFence;
@@ -177,7 +177,7 @@ pub struct DecisionStores<'a> {
 pub struct ApprovalDesk {
     service: PermissionsService,
     pending: Vec<PendingApproval>,
-    journal: Arc<Mutex<UnresolvedDecisions>>,
+    journal: Option<ApprovalDecisionJournalStore>,
     /// What holds the connections of the egress proxies, once it serves this host.
     egress: Option<Arc<EgressDesk>>,
     computer_use: ComputerUse,
@@ -201,11 +201,14 @@ pub enum ApprovalError {
 impl ApprovalDesk {
     /// A desk under `fence`. The journal's unresolved decisions are read once here.
     pub fn new(fence: EpochFence, journal: Option<ApprovalDecisionJournalStore>) -> Self {
+        if let Some(journal) = &journal {
+            journal.open();
+        }
         Self {
             computer_use: ComputerUse::new(fence.clone()),
             service: PermissionsService::new(fence),
             pending: Vec::new(),
-            journal: Arc::new(Mutex::new(UnresolvedDecisions::open(journal))),
+            journal,
             egress: None,
         }
     }
@@ -230,7 +233,7 @@ impl ApprovalDesk {
 
     /// The unresolved decision journaled for `request`, from this run or an earlier one.
     pub fn journaled(&self, request: &ApprovalRequestId) -> Option<PersistedDecisionRecord> {
-        lock(&self.journal).of(request).cloned()
+        self.journal.as_ref()?.unresolved(request)
     }
 
     /// The pending request `request`.
@@ -473,7 +476,7 @@ impl ApprovalDesk {
             return Err(ComputerUseError::NoGrant.into());
         }
         let (fence, allows) = (target.fence.clone(), choice.allows());
-        let earlier = lock(&self.journal).under(&pending.request, &fence);
+        let earlier = self.journal.as_ref().and_then(|journal| journal.unresolved_under(&pending.request, &fence));
         let repeated = self.service.repeats(&pending.request, allows.as_ref(), earlier.as_ref())?;
         let decision = repeated.map_or_else(|| Self::mint_decision(ids), Ok)?;
         let ports = DeskPorts {
@@ -487,7 +490,7 @@ impl ApprovalDesk {
             account: context.account.clone(),
             saved_at: SavedAt::from_utc(clock.now_utc()),
             replies: stores.replies.cloned(),
-            journal: Arc::clone(&self.journal),
+            journal: self.journal.clone(),
             decision: decision.clone(),
             egress,
         };
@@ -548,10 +551,12 @@ impl ApprovalDesk {
     pub fn fence_advanced(&mut self, fence: EpochFence, clock: &dyn ClockPort) {
         // Advancing the fence cannot fail.
         self.service
-            .handle(PermissionsCommand::FenceAdvanced(fence.clone()), &JournalOnly(Some(&self.journal)), clock)
+            .handle(PermissionsCommand::FenceAdvanced(fence.clone()), &JournalOnly(self.journal.as_ref()), clock)
             .ok();
         self.computer_use.fence_changed(&fence);
-        lock(&self.journal).fence_advanced(&fence);
+        if let Some(journal) = &self.journal {
+            journal.fence_advanced(&fence);
+        }
         self.pending.clear();
     }
 }
@@ -573,7 +578,7 @@ struct DeskPorts<'a> {
     account: Option<AccountId>,
     saved_at: SavedAt,
     replies: Option<Arc<dyn ApprovalReplyPort>>,
-    journal: Arc<Mutex<UnresolvedDecisions>>,
+    journal: Option<ApprovalDecisionJournalStore>,
     /// The id of this decision, which a rejection is journaled under while its reply is unconfirmed.
     decision: DecisionId,
     /// Holds the connection this decision is about; the engine is not asked about it.
@@ -677,7 +682,8 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         request: &ApprovalRequestId,
         state: &DecisionState,
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        lock(&self.journal).record(request, state, Some(&self.decision))
+        let Some(journal) = &self.journal else { return Ok(()) };
+        journal.record_decision_state(request, state, Some(&self.decision))
     }
 
     fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
@@ -695,7 +701,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
 
 /// Ports of a command that reaches neither the policy nor the engine (asking, withdrawing, or
 /// clearing awaited decisions in the journal on a fence advance).
-struct JournalOnly<'a>(Option<&'a Mutex<UnresolvedDecisions>>);
+struct JournalOnly<'a>(Option<&'a ApprovalDecisionJournalStore>);
 
 impl codepuppy_permissions::Ports for JournalOnly<'_> {
     fn persist_policy(
@@ -722,8 +728,7 @@ impl codepuppy_permissions::Ports for JournalOnly<'_> {
         let Some(journal) = self.0 else {
             return Err(MutationFailure::definite(StorageFailure::Other));
         };
-        let mut journal = journal.lock().unwrap_or_else(PoisonError::into_inner);
-        journal.record(request, state, None)
+        journal.record_decision_state(request, state, None)
     }
 
     fn rollback_persisted_policy(&self, _: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {

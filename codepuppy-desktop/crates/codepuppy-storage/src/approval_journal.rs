@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, DecisionId, PermissionFingerprint};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
@@ -141,6 +141,15 @@ pub struct ApprovalDecisionJournalStore {
     path: PathBuf,
     hardening: Arc<dyn WriteHardening>,
     lock: Arc<Mutex<()>>,
+    run: Arc<Mutex<Run>>,
+}
+
+/// What this run knows of the decisions that are unresolved, shared by the clones too.
+#[derive(Default)]
+struct Run {
+    unresolved: BTreeMap<ApprovalRequestId, PersistedDecisionRecord>,
+    /// The document could not be read as the run began. It is never overwritten, and decisions are known here only.
+    is_unreadable: bool,
 }
 
 impl std::fmt::Debug for ApprovalDecisionJournalStore {
@@ -151,7 +160,8 @@ impl std::fmt::Debug for ApprovalDecisionJournalStore {
 
 impl ApprovalDecisionJournalStore {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { path: layout.path(LayoutKey::Fence).join(DECISIONS_FILE), hardening, lock: Arc::new(Mutex::new(())) }
+        let path = layout.path(LayoutKey::Fence).join(DECISIONS_FILE);
+        Self { path, hardening, lock: Arc::default(), run: Arc::default() }
     }
 
     pub fn path(&self) -> &Path {
@@ -209,80 +219,75 @@ impl ApprovalDecisionJournalStore {
     pub fn clear(&self, request: &ApprovalRequestId) -> Result<(), MutationFailure<StorageFailure>> {
         self.change(|decisions| decisions.remove(request).is_some())
     }
-}
 
-/// The unresolved decisions of one data root as their one writer knows them: in memory, and in the journal while a
-/// reply is unconfirmed, so that a decision keeps its id across a restart.
-#[derive(Debug, Default)]
-pub struct UnresolvedDecisions {
-    /// `None` without a journal, and when the one on disk cannot be read: that is never overwritten, and decisions are
-    /// kept in memory only.
-    journal: Option<ApprovalDecisionJournalStore>,
-    known: BTreeMap<ApprovalRequestId, PersistedDecisionRecord>,
-}
+    fn run(&self) -> MutexGuard<'_, Run> {
+        self.run.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-impl UnresolvedDecisions {
-    /// Reads `journal`, once.
-    pub fn open(journal: Option<ApprovalDecisionJournalStore>) -> Self {
-        let read = journal.map(|journal| (journal.load(), journal));
-        let Some((Ok(decisions), journal)) = read else { return Self::default() };
+    /// Reads the journal as a run begins: what an earlier one left unresolved is known from then on.
+    pub fn open(&self) {
+        let mut run = self.run();
+        let read = self.load();
+        run.is_unreadable = read.is_err();
         let is_open = |record: &PersistedDecisionRecord| record.state == PersistedDecisionState::AwaitingReconciliation;
-        let known = decisions.into_iter().filter(|(_, record)| is_open(record)).collect();
-        Self { journal: Some(journal), known }
+        run.unresolved = read.unwrap_or_default().into_iter().filter(|(_, record)| is_open(record)).collect();
     }
 
     /// The unresolved decision on `request`, of this run or an earlier one.
-    pub fn of(&self, request: &ApprovalRequestId) -> Option<&PersistedDecisionRecord> {
-        self.known.get(request)
+    pub fn unresolved(&self, request: &ApprovalRequestId) -> Option<PersistedDecisionRecord> {
+        self.run().unresolved.get(request).cloned()
     }
 
     /// The same as the permissions domain asks for it, if it was made under `fence`.
-    pub fn under(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Option<UnresolvedDecision> {
-        let record = self.known.get(request).filter(|record| &record.fence == fence)?;
-        let allows = match &record.kind {
-            PersistedDecisionKind::Allow { scope } => Some(scope.clone()),
+    pub fn unresolved_under(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Option<UnresolvedDecision> {
+        let record = self.unresolved(request).filter(|record| &record.fence == fence)?;
+        let allows = match record.kind {
+            PersistedDecisionKind::Allow { scope } => Some(scope),
             PersistedDecisionKind::Reject => None,
         };
-        Some(UnresolvedDecision { decision_id: record.decision_id.clone(), allows })
+        Some(UnresolvedDecision { decision_id: record.decision_id, allows })
     }
 
-    /// Records the permissions domain's `state` for `request` (`Ports::record_decision_state`): an unresolved decision
-    /// replaces any earlier entry, a settled or cleared one removes it. A rejection without the id it was decided
-    /// under is refused before anything is written.
-    pub fn record(
-        &mut self,
+    /// Records the permissions domain's `state` for `request` (`Ports::record_decision_state`), durably while its reply
+    /// is unconfirmed: an unresolved decision replaces any earlier entry, a settled or cleared one removes it. A
+    /// rejection without the id it was decided under is refused before anything is written.
+    pub fn record_decision_state(
+        &self,
         request: &ApprovalRequestId,
         state: &DecisionState,
         rejection: Option<&DecisionId>,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let owed = PersistedDecisionRecord::from_decision_state(state, rejection)
             .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        let written = match (&self.journal, &owed) {
-            (Some(journal), Some(record)) => journal.record(request, record),
-            (Some(journal), None) => journal.clear(request),
-            (None, _) => Ok(()),
+        let mut run = self.run();
+        let written = match &owed {
+            _ if run.is_unreadable => Ok(()),
+            Some(record) => self.record(request, record),
+            None => self.clear(request),
         };
         match owed {
             Some(record) if written.is_ok() => {
-                self.known.insert(request.clone(), record);
+                run.unresolved.insert(request.clone(), record);
             }
             // The reply is not sent then.
             Some(_) => {}
             // Forgotten here even when the disk still holds it: it would refuse every other answer.
             None => {
-                self.known.remove(request);
+                run.unresolved.remove(request);
             }
         }
         written
     }
 
     /// Forgets every decision made under another identity than `fence`. One that stays on the disk is never sent
-    /// again: [`Self::under`] does not name it.
-    pub fn fence_advanced(&mut self, fence: &EpochFence) {
-        let stale = self.known.iter().filter(|(_, record)| &record.fence != fence);
-        let stale: Vec<ApprovalRequestId> = stale.map(|(request, _)| request.clone()).collect();
+    /// again: [`Self::unresolved_under`] does not name it.
+    pub fn fence_advanced(&self, fence: &EpochFence) {
+        let of_others = |(request, record): (&ApprovalRequestId, &PersistedDecisionRecord)| {
+            (&record.fence != fence).then(|| request.clone())
+        };
+        let stale: Vec<ApprovalRequestId> = self.run().unresolved.iter().filter_map(of_others).collect();
         for request in stale {
-            self.record(&request, &DecisionState::Cleared, None).ok();
+            self.record_decision_state(&request, &DecisionState::Cleared, None).ok();
         }
     }
 }
@@ -378,9 +383,8 @@ mod tests {
         let reject_request = ApprovalRequestId::new("req-reject").unwrap();
         let reject_id = DecisionId::new("dec-reject").unwrap();
 
-        let mut decisions = UnresolvedDecisions::open(Some(journal.clone()));
-        decisions.record(&allow_request, &approval, None).unwrap();
-        decisions.record(&reject_request, &rejection, Some(&reject_id)).unwrap();
+        journal.record_decision_state(&allow_request, &approval, None).unwrap();
+        journal.record_decision_state(&reject_request, &rejection, Some(&reject_id)).unwrap();
 
         // After a restart each entry stands for exactly the state it was written from.
         let loaded = ApprovalDecisionJournalStore::new(&layout, hardening.clone()).load().unwrap();
@@ -393,47 +397,50 @@ mod tests {
         };
         assert_eq!(settled.awaiting_state(), None, "a settled entry replays nothing");
         journal.record(&ApprovalRequestId::new("req-settled").unwrap(), &settled).unwrap();
-        let mut restarted = UnresolvedDecisions::open(Some(journal.clone()));
-        assert_eq!(restarted.known.keys().collect::<Vec<_>>(), [&allow_request, &reject_request]);
-        let once_more = |allows| Some(UnresolvedDecision { decision_id: loaded[&allow_request].decision_id.clone(), allows });
-        assert_eq!(restarted.under(&allow_request, &fence()), once_more(Some(ApprovalScope::User)));
-        let refusal = UnresolvedDecision { decision_id: reject_id, allows: None };
-        assert_eq!(restarted.under(&reject_request, &fence()), Some(refusal));
+        let restarted = ApprovalDecisionJournalStore::new(&layout, hardening);
+        restarted.open();
+        assert_eq!(restarted.run().unresolved.keys().collect::<Vec<_>>(), [&allow_request, &reject_request]);
+        let allowed = loaded[&allow_request].decision_id.clone();
+        let allowed = UnresolvedDecision { decision_id: allowed, allows: Some(ApprovalScope::User) };
+        assert_eq!(restarted.unresolved_under(&allow_request, &fence()), Some(allowed));
+        let refused = UnresolvedDecision { decision_id: reject_id, allows: None };
+        assert_eq!(restarted.unresolved_under(&reject_request, &fence()), Some(refused));
 
         // A decision that ended leaves no entry, and one of another identity is not sent again.
-        decisions.record(&allow_request, &DecisionState::Cleared, None).unwrap();
+        restarted.record_decision_state(&allow_request, &DecisionState::Cleared, None).unwrap();
         assert!(!journal.load().unwrap().contains_key(&allow_request));
         let next = EpochFence { engine_generation: EngineGeneration::new(8), ..fence() };
-        assert_eq!(restarted.under(&reject_request, &next), None);
+        assert_eq!(restarted.unresolved_under(&reject_request, &next), None);
         restarted.fence_advanced(&next);
-        assert_eq!((restarted.of(&reject_request), journal.load().unwrap().contains_key(&reject_request)), (None, false));
+        assert_eq!(restarted.unresolved(&reject_request), None);
+        assert!(!journal.load().unwrap().contains_key(&reject_request));
     }
 
     /// The disk fails. A decision that is not on it is not made; one that ended holds up no other answer.
     #[test]
     fn what_the_disk_does_not_take_is_not_decided_and_what_ended_is_forgotten_all_the_same() {
         let (_root, layout, hardening) = root("decision-journal-fails");
-        let journal = ApprovalDecisionJournalStore::new(&layout, hardening);
+        let journal = ApprovalDecisionJournalStore::new(&layout, hardening.clone());
         let request = ApprovalRequestId::new("req-1").unwrap();
         let id = DecisionId::new("dec-1").unwrap();
         let rejection = DecisionState::RejectionAwaitingReconciliation(AwaitingRejection {
             fingerprint: PermissionFingerprint::new(Sha256Digest::from_bytes([1; 32])),
             fence: fence(),
         });
-        let mut decisions = UnresolvedDecisions::open(Some(journal.clone()));
-        decisions.record(&request, &rejection, Some(&id)).unwrap();
+        journal.record_decision_state(&request, &rejection, Some(&id)).unwrap();
         let unreadable = b"{not json";
         std::fs::write(journal.path(), unreadable).unwrap();
         let failed = Err(MutationFailure::definite(StorageFailure::Unreadable));
-        assert_eq!(decisions.record(&request, &DecisionState::Cleared, None), failed);
-        assert_eq!(decisions.of(&request), None);
-        assert_eq!(decisions.record(&request, &rejection, Some(&id)), failed);
-        assert_eq!(decisions.of(&request), None);
+        assert_eq!(journal.record_decision_state(&request, &DecisionState::Cleared, None), failed);
+        assert_eq!(journal.unresolved(&request), None);
+        assert_eq!(journal.record_decision_state(&request, &rejection, Some(&id)), failed);
+        assert_eq!(journal.unresolved(&request), None);
 
-        // Nor is a journal that cannot be read written over by the next run, which decides in memory.
-        let mut restarted = UnresolvedDecisions::open(Some(journal.clone()));
-        restarted.record(&request, &rejection, Some(&id)).unwrap();
-        assert!(restarted.under(&request, &fence()).is_some());
+        // The next run decides without it, and does not write it over either.
+        let restarted = ApprovalDecisionJournalStore::new(&layout, hardening);
+        restarted.open();
+        restarted.record_decision_state(&request, &rejection, Some(&id)).unwrap();
+        assert!(restarted.unresolved_under(&request, &fence()).is_some());
         assert_eq!(std::fs::read(journal.path()).unwrap(), unreadable);
     }
 
@@ -447,7 +454,7 @@ mod tests {
         assert_eq!(PersistedDecisionRecord::from_decision_state(&rejection, None), Err(MissingRejectionDecision));
         let request = ApprovalRequestId::new("req-1").unwrap();
         assert_eq!(
-            UnresolvedDecisions::open(Some(journal)).record(&request, &rejection, None),
+            journal.record_decision_state(&request, &rejection, None),
             Err(MutationFailure::definite(StorageFailure::Other))
         );
         assert!(!root.0.exists(), "nothing was written");

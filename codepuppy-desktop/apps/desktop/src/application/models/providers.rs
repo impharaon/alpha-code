@@ -103,8 +103,23 @@ impl Own<'_, ModelsScope> {
 
     pub(super) fn forget_tests(&mut self, provider: &ProviderId) {
         for window in self.windows() {
+            let mut changed = false;
             if let Some(part) = self.window(window) {
-                part.providers.tests.remove(provider);
+                changed |= part.providers.tests.remove(provider).is_some();
+                if let Some(form) = part.form.as_mut() {
+                    if form.built_in.as_ref() == Some(provider) {
+                        form.seen.key += 1;
+                        part.providers.dialog_changed();
+                        changed = true;
+                    } else if form.editing.as_ref() == Some(provider) && form.api_key.expose_secret().trim().is_empty()
+                    {
+                        part.providers.dialog_changed();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.redraw(window);
             }
         }
     }
@@ -212,8 +227,12 @@ impl HostCore {
         self.ask_service(window, Asked::Stored(provider), target, key)
     }
 
-    fn test_typed(&mut self, window: WindowId) -> Result<(), HostError> {
+    fn test_typed(&mut self, window: WindowId, seen: FormSeen) -> Result<(), HostError> {
         let Some(form) = self.own::<ModelsScope>().form(window).cloned() else { return Ok(()) };
+        if form.seen != seen {
+            self.windows.redraw(window);
+            return Ok(());
+        }
         let account = self.account.service();
         let asked = match &form.built_in {
             Some(provider) => self.models.service_of(account, provider),
@@ -339,11 +358,13 @@ impl DesktopHost {
                 core.own::<ModelsScope>().in_window(window, |p| p.set_protocol(protocol))
             }
             ProvidersAction::SetImages(on) => core.own::<ModelsScope>().in_window(window, |p| p.set_images(on)),
-            ProvidersAction::TestTyped => core.test_typed(window)?,
-            ProvidersAction::Save if core.own::<ModelsScope>().form(window).is_some_and(|f| f.built_in.is_some()) => {
-                core.save_provider_key(window)?;
+            ProvidersAction::TestTyped(seen) => core.test_typed(window, seen)?,
+            ProvidersAction::Save(seen)
+                if core.own::<ModelsScope>().form(window).is_some_and(|f| f.built_in.is_some()) =>
+            {
+                core.save_provider_key(window, Some(seen))?;
             }
-            ProvidersAction::Save => core.save_custom_form(window)?,
+            ProvidersAction::Save(seen) => core.save_custom_form(window, Some(seen))?,
             ProvidersAction::Close => core.own::<ModelsScope>().in_window(window, |p| p.open_form(None)),
         }
         Ok(())

@@ -11,7 +11,7 @@ use codepuppy_ui::components::{Mark, Phase};
 use codepuppy_ui::{ChoiceLabel, Command, IconName, Message, Node, Tone, UiIntent, nodes};
 
 use crate::FeatureAction;
-use crate::form::EndpointProtocol;
+use crate::form::{EndpointProtocol, FormSeen};
 
 mod dialog;
 mod platform;
@@ -268,9 +268,9 @@ pub enum ProvidersAction {
     SetProtocol(EndpointProtocol),
     /// Whether the models that were typed read images.
     SetImages(bool),
-    /// Asks the provider of the dialog with what was typed.
-    TestTyped,
-    Save,
+    /// Asks the provider of the dialog with what was typed and seen.
+    TestTyped(FormSeen),
+    Save(FormSeen),
     /// Closes the dialog and forgets what was typed into it.
     Close,
 }

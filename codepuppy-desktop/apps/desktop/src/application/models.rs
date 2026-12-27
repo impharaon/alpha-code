@@ -21,7 +21,7 @@ use codepuppy_platform::CatalogFetchError;
 use codepuppy_session::ModelPick;
 use codepuppy_storage::CustomProvidersInvalid;
 use codepuppy_ui::Message;
-use feature_models::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
+use feature_models::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem, FormSeen};
 
 use super::account::AccountEffect;
 use super::cloud::renewed;
@@ -221,10 +221,14 @@ impl ModelsWindow {
         }
         let changed = self.form.as_ref() != Some(&form);
         if changed {
+            let addr_changed = self.form.as_ref().is_some_and(|b| b.base_url != form.base_url);
             let probe_stale = self
                 .form
                 .as_ref()
                 .is_some_and(|b| (&b.base_url, b.protocol, &b.model) != (&form.base_url, form.protocol, &form.model));
+            if addr_changed {
+                form.seen.address += 1;
+            }
             self.form = Some(form);
             if probe_stale {
                 self.providers.dialog_changed();
@@ -529,9 +533,8 @@ impl Own<'_, ModelsScope> {
             {
                 let rev = part.revisions.current();
                 part.key_changed_at = Some(rev);
-                if !form.is_behind {
-                    form.is_behind = true;
-                }
+                form.is_behind = true;
+                form.seen.key += 1;
                 part.providers.dialog_changed();
                 self.redraw(window);
             }
@@ -921,10 +924,14 @@ impl HostCore {
         self.own::<ModelsScope>().redraw_viewers();
     }
 
-    pub(super) fn save_provider_key(&mut self, window: WindowId) -> Result<(), HostError> {
+    pub(super) fn save_provider_key(&mut self, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
         let Some(form) = self.own::<ModelsScope>().form(window).cloned().filter(|form| form.saving.is_none()) else {
             return Ok(());
         };
+        if seen.is_some_and(|seen| seen != form.seen) {
+            self.windows.redraw(window);
+            return Ok(());
+        }
         let Some(provider) = form.built_in.clone() else { return Ok(()) };
         let Some(api_key) = models_binding::typed_key(&form) else {
             return Err(self.own::<ModelsScope>().refuse_form(window, CustomProviderField::ApiKey));
@@ -1047,12 +1054,16 @@ impl HostCore {
         Ok(self.submit(repair.asked_in(window))?)
     }
 
-    pub(super) fn save_custom_form(&mut self, window: WindowId) -> Result<(), HostError> {
+    pub(super) fn save_custom_form(&mut self, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
         let known = self.models.latest_custom_list().unwrap_or_default();
         let taken = self.models.taken_provider_ids();
         let mut own = self.own::<ModelsScope>();
         let Some(part) = own.window(window) else { return Ok(()) };
         let Some(mut form) = part.form.clone().filter(|form| form.saving.is_none()) else { return Ok(()) };
+        if seen.is_some_and(|seen| seen != form.seen) {
+            own.redraw(window);
+            return Ok(());
+        }
         let read = part.read.clone();
         let typed = match models_binding::endpoint_in(&known, &taken, read.get().as_ref(), &form) {
             Ok(typed) => typed,
@@ -1202,8 +1213,13 @@ impl HostCore {
                 if form.is_saving(None, save.seq) {
                     if let HostError::Models(ModelsError::CustomProvider(CustomProviderError::Changed(clash))) = error {
                         part.read.put(clash.stored.as_ref());
+                        let mut seen = form.seen;
+                        if clash.typed.base_url != form.base_url {
+                            seen.address += 1;
+                        }
                         let (api_key, is_behind) = (std::mem::take(&mut form.api_key), form.is_behind);
-                        *form = CustomProviderForm { api_key, is_behind, ..models_binding::form_of(&clash.typed) };
+                        *form =
+                            CustomProviderForm { api_key, is_behind, seen, ..models_binding::form_of(&clash.typed) };
                     }
                     is_id_taken = form.id.trim().is_empty()
                         && matches!(
@@ -1220,7 +1236,7 @@ impl HostCore {
         }
         self.windows.redraw(save.window);
         if is_id_taken {
-            return self.save_custom_form(save.window);
+            return self.save_custom_form(save.window, None);
         }
         if ended.is_ok() {
             if save.changed_key {
@@ -1491,13 +1507,27 @@ impl DesktopHost {
     }
 
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let mut stale_picker_save = false;
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
             match state.pressed(|drawn| drawn.page.as_ref()) {
                 Some(PresentedPage::Providers(drawn)) => feature_models::providers::intent_action(drawn, intent),
-                Some(PresentedPage::Models(drawn)) => feature_models::intent_action(drawn, intent),
+                Some(PresentedPage::Models(drawn)) => {
+                    let act = feature_models::intent_action(drawn, intent);
+                    if matches!(
+                        act,
+                        Some(feature_models::FeatureAction::Picker(
+                            PickerAction::SaveCustomProvider | PickerAction::SaveByokKey
+                        ))
+                    ) {
+                        let drawn_seen = drawn.picker.as_ref().and_then(|p| p.form.as_ref()).map(|f| f.seen);
+                        let now_seen = state.parts.models().form().map(|f| f.seen);
+                        stale_picker_save = drawn_seen != now_seen;
+                    }
+                    act
+                }
                 _ if state.parts.models().shows_providers() => {
                     let models = core.window_models(window, &settings);
                     feature_models::providers::intent_action(&core.providers_props(state, &settings, &models), intent)
@@ -1508,6 +1538,10 @@ impl DesktopHost {
                 }
             }
         };
+        if stale_picker_save {
+            self.core.borrow_mut().windows.redraw(window);
+            return Ok(());
+        }
         if let Some(action) = action {
             return self.models_action(window, action);
         }
@@ -1552,7 +1586,7 @@ impl DesktopHost {
             PickerAction::SetCustomProviderProtocol(p) => {
                 core.own::<ModelsScope>().in_window(window, |w| w.set_protocol(p))
             }
-            PickerAction::SaveCustomProvider => core.save_custom_form(window)?,
+            PickerAction::SaveCustomProvider => core.save_custom_form(window, None)?,
             PickerAction::CancelCustomProvider => core.own::<ModelsScope>().in_window(window, |w| w.open_form(None)),
             PickerAction::RepairCustomProviders => core.repair_endpoints(window)?,
             PickerAction::EditByokKey(provider) => {
@@ -1562,7 +1596,7 @@ impl DesktopHost {
                     }
                 });
             }
-            PickerAction::SaveByokKey => core.save_provider_key(window)?,
+            PickerAction::SaveByokKey => core.save_provider_key(window, None)?,
             PickerAction::RemoveByokKey(provider) => core.edit_provider_key(
                 KeyEdit { window, provider: provider.clone(), save: None },
                 codepuppy_account::Command::RemoveByokKey { provider },
@@ -3141,7 +3175,7 @@ mod tests {
         host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();
         host.core.borrow_mut().type_in_form(w2, CustomProviderField::Name, String::from("别人的实验室"));
         host.core.borrow_mut().type_in_form(w2, CustomProviderField::Model, String::from("lab-large, lab-small"));
-        host.providers_action(w2, ProvidersAction::Save).unwrap();
+        host.providers_action(w2, ProvidersAction::Save(FormSeen::default())).unwrap();
         host.flush_background();
         host.poll_background();
 
@@ -3193,7 +3227,8 @@ mod tests {
         );
         host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, String::from("sk-moved-9999"));
         let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
-        host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+        let seen = p1.form().unwrap().seen;
+        host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while host.core.borrow().kernel.lanes.account.pending() > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -3446,7 +3481,8 @@ mod tests {
                                     host.core.borrow_mut().look_at_endpoints();
                                     host.core.borrow_mut().hold_lane(LaneName::Host)
                                 });
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 drop(held);
                                 host.flush_background();
                                 host.poll_background();
@@ -3505,7 +3541,8 @@ mod tests {
                                 write(&root.document_path().join("in-the-way"), b"");
                                 let held = matches!(order, AnswerOrder::Interleaved)
                                     .then(|| hold_quiet(&host, LaneName::Host));
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 drop(held);
                                 host.flush_background();
                                 host.poll_background();
@@ -3549,7 +3586,8 @@ mod tests {
                                 }
                                 // Note: in Interleaved, blank ApiKey moves the existing stored key and must ALSO fail atomically when locked!
                                 sealer.locked.store(true, Ordering::SeqCst);
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 host.flush_background();
                                 host.poll_background();
                                 sealer.locked.store(false, Ordering::SeqCst);
@@ -3586,7 +3624,8 @@ mod tests {
                                     NEW_KEY.to_owned(),
                                 );
                                 let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                                 while host.core.borrow().kernel.lanes.account.pending() > 0
                                     && std::time::Instant::now() < deadline
@@ -3657,7 +3696,7 @@ mod tests {
                                 );
                                 let held = matches!(order, AnswerOrder::Interleaved)
                                     .then(|| hold_quiet(&host, LaneName::Host));
-                                host.providers_action(w2, ProvidersAction::Save).unwrap();
+                                host.providers_action(w2, ProvidersAction::Save(FormSeen::default())).unwrap();
                                 drop(held);
                                 host.flush_background();
                                 host.poll_background();
@@ -3690,7 +3729,8 @@ mod tests {
                                     CustomProviderField::BaseUrl,
                                     String::from("https://third.example.com/v1"),
                                 );
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 host.flush_background();
                                 host.poll_background();
                                 assert_eq!(
@@ -3727,7 +3767,8 @@ mod tests {
 
                                 let held = matches!(order, AnswerOrder::Interleaved)
                                     .then(|| host.core.borrow_mut().hold_lane(LaneName::Host));
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 drop(held);
                                 host.flush_background();
                                 host.poll_background();
@@ -3788,7 +3829,8 @@ mod tests {
                                     CustomProviderField::ApiKey,
                                     NEW_KEY.to_owned(),
                                 );
-                                host.providers_action(p1.window, ProvidersAction::Save).unwrap();
+                                let seen = p1.form().unwrap().seen;
+                                host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
                                 drop(hold);
                                 host.flush_background();
                                 host.poll_background();
@@ -4223,6 +4265,105 @@ mod tests {
                 API_KEY,
                 (THIRD_URL, vec![(String::from("my-lab"), THIRD_URL.to_owned(), API_KEY.to_owned())]),
             )
+        );
+    }
+
+    #[test]
+    fn a6_repair_c_stale_drawn_press_blocks_and_every_key_change_voids_old_test() {
+        use feature_models::providers::ProvidersAction;
+
+        const NEW_URL: &str = "https://moved.example.com/v1";
+        const KEY_FOR_OLD: &str = "sk-typed-for-old";
+        const NEW_KEY: &str = "sk-moved-9999";
+
+        let root = Root::new();
+        let sealer = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+        let probe = ProbeRecorder::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start_probe_host(
+            &root,
+            &engine,
+            Arc::clone(&sealer),
+            Some(Arc::clone(&probe)),
+            account(false, false, true),
+            StartOrder::BeforeFirstFrame,
+        );
+        let lab = ProviderId::new("my-lab").unwrap();
+        let mut p1 = Page::open(&host);
+        p1.press("models/picker");
+        p1.press("models/custom-add");
+        p1.fill_in();
+        p1.press("models/custom-save");
+
+        let mut p2 = Page::open(&host);
+        host.core.borrow_mut().show_providers(p1.window);
+        host.core.borrow_mut().show_providers(p2.window);
+        p1.settle();
+        p2.settle();
+
+        // p1 opens Edit(lab) showing OLD_URL, types KEY_FOR_OLD, and draws that frame.
+        host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        p1.draw();
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, KEY_FOR_OLD.to_owned());
+        p1.draw();
+
+        // w2 saves (NEW_URL, NEW_KEY); receipt lands in host BEFORE p1 redraws!
+        host.providers_action(p2.window, ProvidersAction::Edit(lab.clone())).unwrap();
+        p2.draw();
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        p2.draw();
+        p2.press("models/provider-save");
+
+        // p1 clicks Test and Save on its STILL-OLD drawn frame (which showed OLD_URL): nothing may leave the machine!
+        let (tx, ty) = p1.rt.find("models/provider-test").unwrap();
+        p1.rt.pointer_down(tx, ty);
+        p1.rt.pointer_up(tx, ty);
+        host.flush_background();
+        host.poll_background();
+        let stale_probes = probe.take_asked();
+        p1.draw();
+        let shown_after = p1.form().map(|f| (f.base_url, f.api_key.expose_secret().clone()));
+
+        // OBS models.rs:524: second key change while form already has is_behind == true voids an in-flight test of the 1st key.
+        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, String::new());
+        p1.draw();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        *probe.gate.lock().unwrap() = Some(gate_rx);
+        p1.click("models/provider-test");
+
+        host.providers_action(p2.window, ProvidersAction::Edit(lab)).unwrap();
+        p2.draw();
+        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, String::from("sk-third-3333"));
+        p2.draw();
+        p2.click("models/provider-save");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while {
+            let core = host.core.borrow();
+            core.kernel.lanes.account.pending() > 0 || core.kernel.lanes.host.pending() > 0
+        } && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            host.poll_background();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        host.poll_background();
+
+        gate_tx.send(()).ok();
+        host.flush_background();
+        host.poll_background();
+        p1.draw();
+        let dialog_test_after_second_key_change = {
+            let core = host.core.borrow();
+            let state = core.windows.get(&p1.window).unwrap();
+            let settings = core.settings.shared_snapshot();
+            let models = core.window_models(p1.window, &settings);
+            core.providers_props(state, &settings, &models).dialog.unwrap().test
+        };
+
+        assert_eq!(
+            (stale_probes, shown_after, dialog_test_after_second_key_change),
+            (Vec::new(), Some((NEW_URL.to_owned(), KEY_FOR_OLD.to_owned())), None)
         );
     }
 }

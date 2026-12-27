@@ -139,6 +139,13 @@ impl FormProblem {
     }
 }
 
+/// Revision of the address and key shown when the form was drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FormSeen {
+    pub address: u64,
+    pub key: u64,
+}
+
 /// What a window typed into the open form and has not saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomProviderForm {
@@ -160,6 +167,8 @@ pub struct CustomProviderForm {
     pub api_key: Redacted<String>,
     /// The endpoint got another key since the form was opened. That one was not given for an address typed here.
     pub is_behind: bool,
+    /// The revision of address and key shown when this form was drawn.
+    pub seen: FormSeen,
     /// The save that has exactly this text on its way; none once the text changed since.
     pub saving: Option<u64>,
     pub problem: Option<FormProblem>,

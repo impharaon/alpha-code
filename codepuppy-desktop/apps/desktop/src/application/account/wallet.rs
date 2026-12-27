@@ -93,7 +93,7 @@ impl HostCore {
         let shown = WalletProps { page, epoch, trouble: None, has_page, needs_sign_in: false };
         let open = WalletWindow { id: window, locale, asked, shown, comes_forward: true, is_changed: true };
         self.account.wallet = Some(open);
-        self.account.reads.may_have_paid = true;
+        self.account.reads.wallet_opened();
         pages.await_wallet_page(window);
         let path = account_binding::web_path(page);
         let ask = move || -> Settle<AccountScope> {
@@ -150,6 +150,7 @@ impl HostCore {
                 wallet.shown = WalletProps { epoch, has_page: false, ..wallet.shown };
                 wallet.tell(WalletTrouble::SignInOver);
                 self.account.wallet = Some(wallet);
+                self.account.reads.wallet_opened();
             }
             AuthState::SignedIn if wallet.shown.needs_sign_in => {
                 let (page, locale) = (wallet.shown.page, wallet.locale);
@@ -228,6 +229,7 @@ impl DesktopHost {
         if core.account.wallet_in(window).is_some() {
             core.account.close_wallet_page();
             core.account.wallet = None;
+            core.account.reads.wallet_closed();
             core.look_at_account();
         }
     }

@@ -56,8 +56,6 @@ pub(super) struct AccountScope {
     published_epoch: AccountEpoch,
     published_account: Option<AccountId>,
     epoch_log: Vec<EpochPropagation>,
-    /// The epoch whose membership and balance are being read.
-    status_due: Option<AccountEpoch>,
     /// The credentials are being renewed ahead of their end.
     is_renewing: bool,
     /// What the account service said to the account of `published_epoch`.
@@ -145,7 +143,6 @@ impl AccountScope {
             published_epoch,
             published_account,
             epoch_log: Vec::new(),
-            status_due: None,
             is_renewing: false,
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
@@ -343,7 +340,9 @@ impl HostCore {
         match effect {
             AccountEffect::CredentialsUsed(held) => self.credentials_used(held),
             AccountEffect::StatusFound { epoch, found } => {
-                self.account.status_due.take_if(|due| *due == epoch);
+                if epoch == self.account.published_epoch {
+                    self.account.reads.end_status(found.is_ok());
+                }
                 if let Ok(status) = found {
                     self.account_status_arrived(epoch, status);
                 }
@@ -464,13 +463,13 @@ impl HostCore {
 
     fn ask_account_status(&mut self) -> Result<(), HostError> {
         self.read_account_status()?;
-        self.account.status_due = Some(self.account.published_epoch);
+        self.account.reads.begin_status();
         Ok(())
     }
 
     /// Whether the platform is being asked what the account has. Without the lane that asks nothing is.
     pub(super) fn is_reading_account_status(&self) -> bool {
-        self.account.status_due == Some(self.account.published_epoch) && self.kernel.lanes.cloud.pending() > 0
+        self.account.reads.is_reading_status() && self.kernel.lanes.cloud.pending() > 0
     }
 
     /// The account page of `window`.

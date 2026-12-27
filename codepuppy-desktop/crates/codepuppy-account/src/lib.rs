@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod environments;
 pub mod gateway;
 pub mod overview;
+pub mod reads;
 mod renewal;
 pub mod sealing;
 pub mod service;

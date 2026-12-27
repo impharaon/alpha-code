@@ -767,3 +767,7 @@ impl<R, D, X, Err> DataClearState<R, D, X, Err> {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests;

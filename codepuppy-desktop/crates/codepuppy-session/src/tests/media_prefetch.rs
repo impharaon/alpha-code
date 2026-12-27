@@ -7,7 +7,9 @@ use codepuppy_contracts::entities::{CloudJobId, EngineGeneration, MessageId, Wor
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
-use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1};
+use codepuppy_contracts::session::{
+    DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+};
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
 use crate::composer::{Mention, Mentioned, Picked, Then};
@@ -401,12 +403,7 @@ impl Windows {
         let sent = self.sessions.prepare_prompt_submission(key, dir(), PromptOrigin::Composer, &self.ids).unwrap();
         self.sessions.lower();
         let id = sent.submission().message_id.clone();
-        let says = |byte: &u8| {
-            let summary = format!("summary {byte}");
-            let is_it = |part: &PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { text, .. } if text.contains(&summary));
-            sent.submission().parts.iter().any(is_it)
-        };
-        let with = (1..9).filter(says).collect();
+        let with = heard_in(sent.submission());
         self.sessions.begin_prompt_submission(sent);
         (id, with)
     }
@@ -574,6 +571,79 @@ fn a_clip_that_may_be_another_one_goes_out_with_its_transcript() {
         let (again, heard) = has.sends(&chat);
         assert_eq!((again == said, heard), (is_it, with), "{says:x}, read: {is_read}");
     }
+}
+
+/// A transcript goes along with the clip it was made of. Once the system says something else of a clip it is read before its
+/// message goes out, and with something else in it that goes out as with a transcript that is not there yet: now, and as
+/// it is pressed again. One nobody can read may be the same.
+#[test]
+fn a_transcript_goes_along_only_with_what_it_was_made_of() {
+    let (chat, on) = (key(1, Some("ses_1")), EngineGeneration::new(1));
+    let mut wrong = Vec::new();
+    for (what, says, reads, with) in [
+        ("the same", 0x21, None, vec![0x03]),
+        ("touched", 0x22, Some(0x03), vec![0x03]),
+        ("edited", 0x22, Some(0x05), vec![]),
+        ("nobody can read it", 0x22, None, vec![0x03]),
+    ] {
+        for comes_back in [false, true] {
+            let mut has = Windows::new();
+            has.writes_with(&chat, "said", (audio(), 0x03));
+            has.sessions.apply(Command::AttachUnread { key: chat.clone(), attachment: audio() }).unwrap();
+            let content = version_of(0x21, 0x03).remove(&audio().url);
+            let read = Command::AttachmentRead { key: chat.clone(), url: audio().url, content };
+            has.sessions.apply(read).unwrap();
+            has.sessions.take_effects();
+            if comes_back {
+                has.sessions.look_at_files(&chat, &told(0x21));
+                let (said, _) = has.sends(&chat);
+                has.is_refused(&said);
+            }
+            has.sessions.look_at_files(&chat, &told(says));
+            let (said, _) = has.sends(&chat);
+            has.sessions.begin_outgoing_step(&OutgoingStep::Send { id: said.clone(), engine: on });
+            let mut prepared = has.sessions.snapshot().prepared(&said).unwrap();
+            let mut is_read = false;
+            let files = prepared.compares_files(|_| {
+                is_read = true;
+                reads.map(|read| version_of(says, read)).unwrap_or_default()
+            });
+            let went = heard_in(prepared.submission());
+            let refused = PromptReceipt { files, ..definite(DefiniteSendError::Conflict).into() };
+            has.sessions.end_outgoing_send(&said, Some(on), refused, true);
+            has.sessions.look_at_files(&chat, &told(says));
+            let (same, again) = has.sends(&chat);
+            // The system says something else of it once more, so it is another message.
+            has.is_refused(&same);
+            has.sessions.look_at_files(&chat, &told(0x23));
+            let (other, once_more) = has.sends(&chat);
+            assert_eq!((same == said, other == said), (true, false), "{what}");
+            let (left, right) =
+                ((is_read, went, again, once_more), (says != 0x21, with.clone(), with.clone(), with.clone()));
+            wrong.extend((left != right).then(|| format!("{what}, back: {comes_back}: left {left:?} right {right:?}")));
+            assert_eq!(has.sessions.take_effects(), [], "{what}: nothing new is asked for");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // It may be known before the message goes out as well.
+    let mut has = Windows::new();
+    has.writes_with(&chat, "said", (audio(), 0x03));
+    has.sessions.look_at_files(&chat, &told(0x22));
+    let (said, _) = has.sends(&chat);
+    has.sessions.note_files_read(&said, &version_of(0x22, 0x05));
+    let mut prepared = has.sessions.snapshot().prepared(&said).unwrap();
+    prepared.compares_files(|_| panic!("it was read"));
+    assert_eq!(heard_in(prepared.submission()), Vec::<u8>::new());
+}
+
+/// Which transcripts go out with `sent`.
+fn heard_in(sent: &PromptSubmissionSnapshot) -> Vec<u8> {
+    let says = |byte: &u8| {
+        let summary = format!("summary {byte}");
+        sent.parts.iter().any(|part| matches!(part, PromptPartSnapshotV1::Text { text } if text.contains(&summary)))
+    };
+    (1..9).filter(says).collect()
 }
 
 /// The clip as it was told the `told`. time, with `read` in it.

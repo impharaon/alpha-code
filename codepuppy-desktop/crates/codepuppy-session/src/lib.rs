@@ -151,10 +151,14 @@ impl Draft {
         self.prune_revisions();
     }
 
-    /// What was in its files is known now, as far as those are the ones it has.
-    fn files_read(&mut self, files: &BTreeMap<String, FileVersion>) {
+    /// What was in its files is known now, as far as those are the ones it has. `parts` are what goes out of it: what was
+    /// said in a clip before does not go along with one that is another by now.
+    fn files_read(&mut self, parts: &mut Vec<PromptPartSnapshotV1>, files: &BTreeMap<String, FileVersion>) {
         for (url, known) in &mut self.revisions {
             if let Some(read) = files.get(url).filter(|read| read.told == known.told) {
+                if !known.may_be_still(*read) {
+                    service::transcript_of(parts, url).map(|at| parts.remove(at));
+                }
                 *known = *read;
             }
         }

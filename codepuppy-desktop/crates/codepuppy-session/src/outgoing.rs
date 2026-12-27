@@ -990,10 +990,11 @@ impl SessionService {
         let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
         let of_record = outgoing.get_mut(id).map(|rec| {
             rec.disk_dirty = true;
-            &mut rec.confirmed
+            (&mut rec.confirmed, &mut rec.submission.parts)
         });
-        for draft in of_record.into_iter().chain(submissions.get_mut(id).map(|sent| &mut sent.confirmed)) {
-            draft.files_read(files);
+        let sent = submissions.get_mut(id).map(|sent| (&mut sent.confirmed, &mut sent.submission.parts));
+        for (draft, parts) in of_record.into_iter().chain(sent) {
+            draft.files_read(parts, files);
         }
         self.snapshot.sync_outgoing_to_unsent();
     }

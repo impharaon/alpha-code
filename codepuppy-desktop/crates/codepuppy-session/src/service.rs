@@ -101,13 +101,16 @@ pub struct PreparedPrompt {
 
 impl PreparedPrompt {
     /// `read` says what is in its files where a message it repeats may have arrived: what is the same is not sent again.
-    /// Returns that ([`PromptReceipt::files`]).
+    /// And what is in a clip that may be another one than its transcript is of. Returns that ([`PromptReceipt::files`]).
     pub fn compares_files(
         &mut self,
         read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
     ) -> BTreeMap<String, FileVersion> {
-        let files = if self.unclear.is_empty() { BTreeMap::new() } else { read(&self.confirmed.revisions) };
-        self.confirmed.files_read(&files);
+        let mut asked = self.confirmed.revisions.clone();
+        let is_heard = |url: &str| transcript_of(&self.submission.parts, url).is_some();
+        asked.retain(|url, file| file.read.is_none() && (!self.unclear.is_empty() || is_heard(url)));
+        let files = if asked.is_empty() { asked } else { read(&asked) };
+        self.confirmed.files_read(&mut self.submission.parts, &files);
         files
     }
 
@@ -247,6 +250,14 @@ impl PromptReceipt {
     pub const fn definitely_refused(&self) -> bool {
         matches!(self.admission, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
     }
+}
+
+/// Where `parts` have what is said in the attached clip `url`: right behind it.
+pub(crate) fn transcript_of(parts: &[PromptPartSnapshotV1], url: &str) -> Option<usize> {
+    let is_it = |part: &PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url: of, .. } if of == url);
+    let at = parts.iter().position(is_it)? + 1;
+    let part = parts.get(at)?;
+    (matches!(part, PromptPartSnapshotV1::Text { .. }) && !is_comments(part)).then_some(at)
 }
 
 /// Sends `submission` once and, only when the outcome is ambiguous, checks it read-only by its message id, or
@@ -1868,12 +1879,8 @@ impl SessionService {
         let before: Vec<_> = again.map_or_else(|| back.collect(), |sent| vec![sent]);
         let heard = |file: &AttachmentRef| {
             let of = |sent: &&SubmissionRecord| {
-                let is_it = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url, .. } if *url == file.url);
-                let mut parts = sent.submission.parts.iter().skip_while(|part| !is_it(part)).skip(1);
-                let is_transcript = |part: &&PromptPartSnapshotV1| {
-                    matches!(part, PromptPartSnapshotV1::Text { .. }) && !is_comments(part)
-                };
-                parts.next().filter(is_transcript).cloned()
+                let parts = &sent.submission.parts;
+                transcript_of(parts, &file.url).map(|at| parts[at].clone())
             };
             // One that may be another one by now keeps it: only who reads the file knows.
             let had = |sent: &&&SubmissionRecord| {
@@ -1887,7 +1894,11 @@ impl SessionService {
         for (attachment, file) in draft.attachments.iter().zip(files) {
             parts.push(file);
             let label = attachment.filename.as_deref().unwrap_or(&attachment.url);
-            let ready = || self.snapshot.media.binding(key, &attachment.url, label);
+            let ready = || {
+                let (of, _) = self.snapshot.media.held_by(key, &attachment.url)?;
+                let is_it = draft.revisions.get(&attachment.url)?.last_read() == Some(of.digest);
+                self.snapshot.media.binding(key, &attachment.url, label).filter(|_| is_it)
+            };
             let transcript = if again.is_none() { ready() } else { None };
             parts.extend(transcript.map(|binding| binding.prompt_part()).or_else(|| heard(attachment)));
         }

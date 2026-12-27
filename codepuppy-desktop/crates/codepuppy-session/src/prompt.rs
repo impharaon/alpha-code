@@ -84,9 +84,17 @@ impl FileVersion {
         is_one(self.told, now.told) || is_one(self.read, now.read)
     }
 
+    /// What was in it as somebody read it last. A transcript that goes along with it is of that.
+    pub(crate) fn last_read(self) -> Option<Sha256Digest> {
+        self.read.or(self.before)
+    }
+
     /// Whether nobody knows it to be another one `now`.
     pub(crate) fn may_be_still(self, now: Self) -> bool {
-        self.is_still(now) || is_one(self.read, now.before)
+        match (self.last_read(), now.last_read()) {
+            (Some(was), Some(now)) => was == now,
+            _ => self.is_still(now),
+        }
     }
 }
 

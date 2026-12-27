@@ -241,8 +241,9 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         url: format!("file://{}", clip.display()),
         filename: Some(String::from("会议.mp4")),
     };
-    host_of(&rt).attach_to_draft(window, video.clone(), Some(digest(0x33))).unwrap();
-    let prefetch = PrefetchKey { workspace: chat.workspace.clone(), digest: digest(0x33) };
+    let content = Sha256Digest::hash_bytes(b"a clip");
+    host_of(&rt).attach_to_draft(window, video.clone(), Some(content)).unwrap();
+    let prefetch = PrefetchKey { workspace: chat.workspace.clone(), digest: content };
     assert!(
         controls.sent().iter().any(|control| matches!(
             control,
@@ -882,4 +883,63 @@ fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_on
         "a swapped file shows nothing: {opened:?} {:?}",
         pane.status
     );
+}
+
+/// What is said in a clip goes along with that clip alone: once it was edited its message goes out as it does before a
+/// transcript is there, and nobody makes another one for it. One that was only written again is the same.
+#[test]
+fn what_was_said_in_a_clip_goes_along_with_that_clip_alone() {
+    let root = TempRoot::new("clip-edited", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let (transport, controls) =
+        (ScriptedTransport::new(Vec::new(), Vec::new()), Arc::new(RecordingControls::default()));
+    let mut given = environment(Some(transport.clone() as Arc<dyn codepuppy_session::Ports>));
+    given.engine_control = Some(controls.clone());
+    let mut rt =
+        runtime(composition.desktop_host(config(Locale::ZhCn), given).open_window(Surface::Conversation), false);
+    let window = rt.state.window();
+    let started = || {
+        let of = |control: EngineControl| match control {
+            EngineControl::StartTranscript { key, .. } => Some(key),
+            _ => None,
+        };
+        controls.sent().into_iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let mut wrong = Vec::new();
+    for (row, (now, is_heard)) in
+        [("as it was", true), ("written again", true), ("edited", false)].into_iter().enumerate()
+    {
+        let clip = root.path.join(format!("meeting{row}.mp4"));
+        std::fs::write(&clip, format!("clip {row}")).unwrap();
+        rt.drop_files(vec![clip.clone()], None);
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while started().len() == row && std::time::Instant::now() < by {
+            refresh(&mut rt);
+        }
+        assert_eq!(started().len(), row + 1, "{now}: its transcript is asked for");
+        let state = TranscriptPrefetchState::Ready { transcript_summary: format!("said in {row}"), segment_count: 1 };
+        host_of(&rt).transcript_progress(started().pop().unwrap(), state).unwrap();
+        match now {
+            "edited" => std::fs::write(&clip, "another clip").unwrap(),
+            "written again" => std::fs::write(&clip, format!("clip {row}")).unwrap(),
+            _ => {}
+        }
+        host_of(&rt)
+            .conversation_action(window, feature_conversation::FeatureAction::EditDraft(format!("listen {row}")))
+            .unwrap();
+        host_of(&rt).conversation_action(window, feature_conversation::FeatureAction::Send).unwrap();
+        refresh(&mut rt);
+        let sent = transport.submitted();
+        assert_eq!(
+            (sent.len(), started().len()),
+            (row + 1, row + 1),
+            "{now}: it goes out, and nothing new is asked for"
+        );
+        let is_said = |part: &PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { text } if text.contains(&format!("said in {row}")));
+        let is_clip = |part: &PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { url, .. } if url.ends_with(&format!("meeting{row}.mp4")));
+        let went = [sent[row].parts.iter().any(is_clip), sent[row].parts.iter().any(is_said)];
+        wrong.extend((went != [true, is_heard]).then(|| format!("{now}: left {went:?} right {:?}", [true, is_heard])));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

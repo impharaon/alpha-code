@@ -24,8 +24,10 @@
 
 pub mod activity;
 pub mod artifact;
+pub mod calls;
 pub mod delivery;
 pub mod envelope;
+pub mod follow;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
@@ -37,9 +39,11 @@ pub mod tools;
 pub mod video_archive;
 
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
-pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure};
+pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure, SavedImage};
+pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
+pub use follow::{Errand, Heard, TaskFollower};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DeliveryClaim, DispatchOutcome,
     LedgerExit, LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport,
@@ -52,7 +56,7 @@ pub use preflight::{Admission, AdmissionCache, AdmissionSaid, TaskAdmission, Ver
 pub use schedules::{
     FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };
-pub use tasks::{Lacks, PreparedTask, TaskControl, TaskField, TaskForm, TaskOrder};
+pub use tasks::{Lacks, PreparedTask, Retry, TaskControl, TaskField, TaskForm, TaskOrder};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
@@ -61,9 +65,10 @@ pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
     ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
     LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
-    ModerationVerdict, PendingArchive, PendingArchiveState, SourceRange, SpendSource, VideoAction, VideoAnswer,
-    VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript,
-    WalletSessionGrant, WalletTicketExchange, daily_spend, decode_ledger_page, spend_sources,
+    ModerationVerdict, NoTranscript, PendingArchive, PendingArchiveState, SourceRange, SpendSource, TranscriptNews,
+    TranscriptState, TranscriptWork, Transcripts, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure,
+    VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    daily_spend, decode_ledger_page, spend_sources,
 };
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};

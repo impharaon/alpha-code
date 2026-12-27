@@ -8,17 +8,17 @@ use codepuppy_contracts::storage::StorageFailure;
 use serde_json::{Value, json};
 
 use super::{Harness, account, epoch, job};
-use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
     Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec,
-    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunFolderPort, TrackedFile, decide_file_delivery,
-    deliver_answer, deliver_file,
+    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunDelivery, RunFolderPort, RunOpenError, TrackedFile,
+    decide_file_delivery, deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
+use crate::{CloudContext, DomainError, Hearer};
 
 fn order() -> TaskOrder {
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
@@ -136,21 +136,52 @@ fn files_that_were_not_to_be_had_are_fetched_again_when_the_user_says_so() {
     assert_eq!((service.activity(&account(1)).len(), service.hurry(&job("job_2"))), (1, false));
 }
 
+/// It was paid for: whoever asks about it, or wants it stopped, its row says that nothing of it is left, also after a
+/// restart, until the user puts it aside. Nobody asks for it again by himself.
 #[test]
-fn a_task_the_cloud_does_not_know_any_more_is_over() {
-    let h = Harness::new(1);
-    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
-    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
-    let call = CloudToolCall {
-        order: Some(order()),
-        ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
-    };
-    asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
-    service.lost(&job("job_1"), &h.ctx()).unwrap();
-    assert!(service.pollable(&account(1)).is_empty() && service.due(&account(1), h.clock.monotonic()).is_empty());
-    let shown = &service.activity(&account(1))[0];
-    assert_eq!((shown.phase, shown.delivery), (RunPhase::Job(JobPhase::Failed), Some(Delivery::Failed)));
-    assert_eq!(service.lost(&job("job_1"), &h.ctx()), Err(DomainError::UnknownJob));
+fn a_task_the_cloud_does_not_know_any_more_stays_until_it_is_put_aside() {
+    type Asks = fn(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>);
+    let about = |tool| CloudToolCall { job: Some(job("job_1")), ..CloudToolCall::new(tool, Vec::new()) };
+    let by: [(&str, Asks); 4] = [
+        ("a look", |jobs, planner, ctx| drop(jobs.look(&jobs.runs(), planner, ctx))),
+        ("the account's runs", |jobs, planner, ctx| drop(jobs.follow_account_runs(&account(1), planner, ctx))),
+        ("a stop", |jobs, planner, ctx| drop(jobs.stop(&job("job_1"), planner, ctx))),
+        ("a tool", |jobs, planner, ctx| {
+            let about = CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new());
+            let about = CloudToolCall { job: Some(job("job_1")), ..about };
+            drop(jobs.call(&about, Hearer::Engine, planner, ctx));
+        }),
+    ];
+    for (who, asks_for_it) in by {
+        let h = Harness::new(1);
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+        h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
+        let call = CloudToolCall {
+            order: Some(order()),
+            ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+        };
+        asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
+        h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
+        asks(|planner| asks_for_it(&service, planner, &h.ctx()));
+
+        let again = CloudJobService::load(h.storage.as_ref()).unwrap();
+        for service in [&service, &again] {
+            let [shown] = service.activity(&account(1)).try_into().unwrap();
+            let standing = (shown.phase, shown.delivery, shown.is_stopping, shown.may_put_aside());
+            let gone = (RunPhase::Job(JobPhase::Failed), Some(Delivery::Gone), false, true);
+            assert_eq!((standing, shown.allows_next_task()), (gone, true), "{who}");
+            assert!(service.pollable(&account(1)).is_empty() && service.unwanted(&account(1)).is_empty(), "{who}");
+            assert!(service.due(&account(1), h.clock.monotonic()).is_empty(), "{who}");
+        }
+        // The cloud has it after all: whoever asked for it heard so.
+        h.transport.answer(Ok(CloudAnswer::Body(status("running", &Value::Null))));
+        asks(|planner| again.call(&about(FirstPartyCloudTool::Status), Hearer::Engine, planner, &h.ctx())).unwrap();
+        assert_eq!(again.pollable(&account(1)).len(), 1, "{who}");
+
+        let row = service.runs().remove(0).request_id;
+        assert_eq!(service.put_aside(&row, &account(1), h.storage.as_ref()), Ok(true), "{who}");
+        assert!(CloudJobService::load(h.storage.as_ref()).unwrap().activity(&account(1)).is_empty(), "{who}");
+    }
 }
 
 #[test]
@@ -407,6 +438,8 @@ struct FakeFolder {
     manifest: std::collections::BTreeMap<String, (String, Sha256Digest, u64)>,
     marked_modified: Vec<String>,
     events: Vec<String>,
+    /// The steps for whoever does not hold the folder itself.
+    told: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     fail_occupied_once: bool,
     adopt_override: Option<FolderStep<String>>,
     write_failure: Option<DiskFailure>,
@@ -520,6 +553,7 @@ impl RunFolderPort for FakeFolder {
         if !may_publish() {
             return FolderStep::Frozen;
         }
+        self.told.borrow_mut().push(saved_path.to_owned());
         self.events.push(format!("place:{saved_path}"));
         if let Some(failure) = self.write_failure {
             return FolderStep::Io(LocalIoFailure::Write(failure));
@@ -574,6 +608,14 @@ impl RunFolderPort for FakeFolder {
         }
         self.marked_modified.push(id.to_owned());
         FolderStep::Done(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
+    }
+
+    fn keep_status(&mut self, said: &Value, may_publish: &dyn Fn() -> bool) -> FolderStep {
+        if !may_publish() {
+            return FolderStep::Frozen;
+        }
+        self.told.borrow_mut().push(format!("status {}", said["status"]));
+        FolderStep::Done(())
     }
 
     fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
@@ -1024,6 +1066,9 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
         fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> FolderStep<Option<String>> {
             self.inner.mark_modified(id, may_publish)
         }
+        fn keep_status(&mut self, said: &Value, may_publish: &dyn Fn() -> bool) -> FolderStep {
+            self.inner.keep_status(said, may_publish)
+        }
         fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
             self.inner.close(may_publish)
         }
@@ -1045,4 +1090,102 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
         FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_report-11-report.md")),
         "delivered path turned into directory must accept new plan and progress past >8 collisions"
     );
+}
+
+#[test]
+fn a_due_run_is_fetched_in_order_and_nothing_goes_on_without_its_folder_or_its_account() {
+    let asked = |h: &Harness| h.transport.sent_on(CloudRoute::JobStatus) + h.transport.sent_on(CloudRoute::JobFiles);
+    let said = status("completed", &json!({ "finalAnswer": "done" }));
+    let files = || Ok(CloudAnswer::Body(br#"{"artifacts":[]}"#.to_vec()));
+    let due_of = |service: &CloudJobService, h: &Harness| service.due(&account(1), h.clock.monotonic()).pop();
+
+    // Without its folder nothing is asked for, and the task says what it waits for.
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    let due = due_of(&service, &h).unwrap();
+    let no_folder = || Err::<FakeFolder, _>(RunOpenError::Disk(DiskFailure::PermissionDenied));
+    let blocked = LocalIoFailure::Read(DiskFailure::PermissionDenied);
+    let came = asks(|planner| service.deliver_due(&due, epoch(1), no_folder, planner, &h.ctx()));
+    assert_eq!((came, asked(&h)), (Attempt::LocalFailed(blocked), 0));
+    assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::LocalBlocked(blocked)));
+    assert!(due_of(&service, &h).is_none(), "it is tried again in a moment");
+
+    // What the cloud says of the end is kept first, then the files; then it is off the record.
+    h.clock.advance_millis(1_000);
+    h.transport.answer(Ok(CloudAnswer::Body(said.clone())));
+    h.transport.answer(files());
+    let folder = FakeFolder::default();
+    let steps = std::rc::Rc::clone(&folder.told);
+    let came = asks(|planner| service.deliver_due(&due, epoch(1), || Ok(folder), planner, &h.ctx()));
+    assert_eq!((came, asked(&h)), (Attempt::Saved, 2));
+    assert_eq!(*steps.borrow(), ["status \"completed\"", "artifacts/answer.md"]);
+    assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Saved));
+
+    // One that failed made nothing: what the cloud said is all there is.
+    let h = Harness::new(1);
+    let service = ended(&h, "failed", &Value::Null);
+    let due = due_of(&service, &h).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Body(status("failed", &Value::Null))));
+    let came = asks(|planner| service.deliver_due(&due, epoch(1), || Ok(FakeFolder::default()), planner, &h.ctx()));
+    assert_eq!((came, h.transport.sent_on(CloudRoute::JobFiles)), (Attempt::Saved, 0));
+
+    // The account leaves while its folder is opened, or while the cloud answers: nothing is asked for in the name of
+    // the next one, and its own next sign-in finds the task due as if nobody had tried.
+    for leaves_at_the_folder in [true, false] {
+        let h = Harness::new(1);
+        let service = ended(&h, "completed", &Value::Null);
+        let due = due_of(&service, &h).unwrap();
+        h.transport.answer(Ok(CloudAnswer::Body(said.clone())));
+        let open = || {
+            if leaves_at_the_folder {
+                h.account.switch_to(2);
+            } else {
+                h.transport.switch_account_during_next_send();
+            }
+            Ok(FakeFolder::default())
+        };
+        let came = asks(|planner| service.deliver_due(&due, epoch(1), open, planner, &h.ctx()));
+        assert_eq!((came, asked(&h)), (Attempt::Frozen, usize::from(!leaves_at_the_folder)));
+        assert_eq!(due_of(&service, &h), Some(due));
+    }
+}
+
+/// What the cloud says about another task is no answer about this one: nothing of it comes into this one's folder, and
+/// this one stays due.
+#[test]
+fn what_is_said_of_another_task_is_neither_saved_nor_the_end_of_this_one() {
+    let about = |id: &str, body: Vec<u8>| {
+        let mut said: Value = serde_json::from_slice(&body).unwrap();
+        said["job_id"] = json!(id);
+        serde_json::to_vec(&said).unwrap()
+    };
+    let said = || status("completed", &json!({ "finalAnswer": "done" }));
+    let listed = br#"{"artifacts":[{"name":"notes.md","id":"art_1"}]}"#.to_vec();
+    for (status_of, files_of, kept) in
+        [("job_2", "job_2", Vec::new()), ("job_1", "job_2", vec![String::from("status \"completed\"")])]
+    {
+        let h = Harness::new(1);
+        let service = ended(&h, "completed", &Value::Null);
+        let due = service.due(&account(1), h.clock.monotonic()).pop().unwrap();
+        h.transport.answer(Ok(CloudAnswer::Body(about(status_of, said()))));
+        h.transport.answer(Ok(CloudAnswer::Body(about(files_of, listed.clone()))));
+        let folder = FakeFolder::default();
+        let steps = std::rc::Rc::clone(&folder.told);
+        let came = asks(|planner| service.deliver_due(&due, epoch(1), || Ok(folder), planner, &h.ctx()));
+        assert_eq!((came, steps.borrow().clone()), (Attempt::Failed, kept), "{status_of} {files_of}");
+        assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Failed));
+        assert!(service.hurry(&job("job_1")), "it is still there to be fetched");
+    }
+}
+
+#[test]
+fn files_that_may_still_come_are_told_apart_from_those_that_will_not() {
+    let blocked = Attempt::LocalFailed(LocalIoFailure::Write(DiskFailure::NoSpace));
+    let told = |attempt| {
+        let done = RunDelivery { paths: Vec::new(), missing: 0, attempt };
+        (done.awaits(), done.is_local_blocked())
+    };
+    assert_eq!((told(Attempt::Unanswered), told(Attempt::Frozen)), ((true, false), (true, false)));
+    assert_eq!(told(blocked), (true, true));
+    assert_eq!((told(Attempt::Saved), told(Attempt::Failed)), ((false, false), (false, false)));
 }

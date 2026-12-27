@@ -19,22 +19,24 @@ use std::sync::{Condvar, Weak};
 use std::time::{Duration, Instant};
 
 use codepuppy_automation::{CloudJobState, LinkedCloudJob};
-use codepuppy_cloud::{CloudStoragePorts, CutClip, SourceRange, VideoFailure, VideoStanding, VideoState};
+use codepuppy_cloud::{
+    CallUnderWay, CloudStoragePorts, CutClip, EngineCall, JobNews, SourceRange, VideoFailure, VideoStanding, VideoState,
+};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallReply, CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-    JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
-    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
+    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
+    UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
-use codepuppy_engine::{HostReply, SidecarInbound};
+use codepuppy_engine::{HostReply, ReplyWritten, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
-use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
+use super::cloud::{EngineCloudCall, EngineVideoAnswer};
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
 use super::*;
@@ -465,72 +467,73 @@ impl SidecarAnswers {
         self.gate.admit()
     }
 
-    /// The answer to a question that arrives now; `None` when it waits for none, is not this host's to
-    /// answer, the host is gone or its data root is being cleared. A cloud tool is answered once the
-    /// cloud has.
+    /// The answer to a question that arrives now and is answered at once, for whoever hears it from the caller of this.
     pub fn answer(&self, engine: &AskingEngine, asked: &SidecarInbound) -> Option<HostReply> {
         self.answer_request(engine, 0, asked)
     }
 
-    /// [`Self::answer`] carrying the wire frame id `request_id` so an in-flight cloud call can be
-    /// cancelled by `(engine.generation, request_id)`.
+    /// [`Self::answer`] of an engine that asks as `request_id`.
     pub fn answer_request(&self, engine: &AskingEngine, request_id: u64, asked: &SidecarInbound) -> Option<HostReply> {
         if let SidecarInbound::CloudCallCancelled { request } = asked {
             self.cancel_cloud_call(engine.generation, *request);
             return None;
         }
-        self.answer_admitted_request(&self.admit()?, engine, request_id, asked)
-    }
-
-    /// [`Self::answer`] to a question that was admitted as it arrived.
-    pub fn answer_admitted(
-        &self,
-        admitted: &AdmittedAnswer,
-        engine: &AskingEngine,
-        asked: &SidecarInbound,
-    ) -> Option<HostReply> {
-        self.answer_admitted_request(admitted, engine, 0, asked)
-    }
-
-    /// [`Self::answer_admitted`] carrying the wire frame id `request_id`.
-    pub fn answer_admitted_request(
-        &self,
-        admitted: &AdmittedAnswer,
-        engine: &AskingEngine,
-        request_id: u64,
-        asked: &SidecarInbound,
-    ) -> Option<HostReply> {
-        let (reply, handover) = self.answer_admitted_pipe(admitted, engine, request_id, asked);
+        let admitted = self.admit()?;
+        let SidecarInbound::CloudCall(request) = asked else { return self.answer_admitted(&admitted, engine, asked) };
+        let under_way = self.accept_cloud_call(engine.generation, request_id, engine.account_epoch);
+        let (reply, handover) = self.answer_cloud_call(&admitted, &under_way, request);
         if let Some(id) = handover {
-            self.note_cloud_handed_over(admitted, &id);
+            self.cloud.note_handed_over(&id);
         }
-        reply
+        Some(reply)
     }
 
-    /// [`Self::answer_admitted_request`] for a real sidecar pipe caller, returning any paid cloud
-    /// request id whose removal from `PendingRuns` must wait until `SidecarReply::send` succeeds.
-    pub fn answer_admitted_pipe(
+    /// An engine of the account of `epoch` makes a cloud call as `request_id`. Told as its frame is read, before the one
+    /// that takes it back can be: from then on both that and the end of the engine stop it, whoever answers it when.
+    pub fn accept_cloud_call(
+        &self,
+        generation: EngineGeneration,
+        request_id: u64,
+        epoch: AccountEpoch,
+    ) -> CallUnderWay {
+        self.cloud.calls().accept(call_of(generation, request_id), epoch)
+    }
+
+    /// Answers the cloud call that is `under_way` once the cloud has, and says which paid request leaves the ledger only
+    /// when the engine has the reply ([`Self::note_cloud_handed_over`]).
+    pub fn answer_cloud_call(
         &self,
         admitted: &AdmittedAnswer,
-        engine: &AskingEngine,
-        request_id: u64,
-        asked: &SidecarInbound,
-    ) -> (Option<HostReply>, Option<RequestId>) {
-        if let SidecarInbound::CloudCall(request) = asked {
-            let (reply, handover) = self.cloud_call(admitted, engine, request_id, request);
-            return (Some(HostReply::CloudCall(reply)), handover);
+        under_way: &CallUnderWay,
+        request: &CloudCallRequest,
+    ) -> (HostReply, Option<RequestId>) {
+        // The cloud domain sends and records on this thread.
+        let EngineCloudCall { reply, news, credentials_moved, handover } =
+            admitted.answering(|| self.cloud.answer_call(under_way, request));
+        if let Some(news) = news
+            && admitted.is_current()
+        {
+            // Recorded before the engine hears of it: a run whose turn ends right after still waits
+            // for the job it started.
+            self.record_job(&request.call.session_id, news);
         }
-        (self.answer_admitted_non_cloud(admitted, engine, asked), None)
+        if credentials_moved {
+            self.notes.account.store(true, Ordering::SeqCst);
+        }
+        (HostReply::CloudCall(reply), handover)
     }
 
-    /// Marks a paid synchronous cloud answer as handed over once the engine pipe accepted the reply.
-    pub fn note_cloud_handed_over(&self, admitted: &AdmittedAnswer, request_id: &RequestId) {
+    /// The engine has the paid cloud answer to `request_id`: the reply with it is `written` into its pipe.
+    pub fn note_cloud_handed_over(&self, admitted: &AdmittedAnswer, request_id: &RequestId, _written: ReplyWritten) {
         if admitted.is_current() {
             admitted.answering(|| self.cloud.note_handed_over(request_id));
         }
     }
 
-    fn answer_admitted_non_cloud(
+    /// The answer to a question that was admitted as it arrived; `None` when it waits for none, is not this host's to
+    /// answer, the host is gone or its data root is being cleared. A cloud tool is answered once the cloud has
+    /// ([`Self::answer_cloud_call`]).
+    pub fn answer_admitted(
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
@@ -566,11 +569,6 @@ impl SidecarAnswers {
                 HostReply::PackageSource(self.extensions(admitted, |host| host.package_source())?)
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
-            SidecarInbound::CloudCall(_) => return None,
-            SidecarInbound::CloudCallCancelled { request } => {
-                self.cancel_cloud_call(engine.generation, *request);
-                return None;
-            }
             SidecarInbound::HubInstall(request) => {
                 HostReply::HubInstall(admitted.answering(|| self.delegated.install(engine, request))?)
             }
@@ -580,6 +578,8 @@ impl SidecarAnswers {
             SidecarInbound::VideoUnderstand(request) => {
                 HostReply::VideoUnderstand(admitted.answering(|| self.delegated.video(engine, request))?)
             }
+            // The one is answered by `answer_cloud_call`, the other stops that also while the data root is cleared.
+            SidecarInbound::CloudCall(_) | SidecarInbound::CloudCallCancelled { .. } => return None,
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
             | SidecarInbound::Document(_)
@@ -649,18 +649,18 @@ impl SidecarAnswers {
 
     /// Stops waiting on retries and look-ups for one in-flight cloud call identified by `(generation, request_id)`.
     pub fn cancel_cloud_call(&self, generation: EngineGeneration, request_id: u64) {
-        self.cloud.cancel_call(generation, request_id);
+        self.cloud.calls().stop(call_of(generation, request_id));
     }
 
     /// Stops waiting on retries and look-ups for every in-flight cloud call of `generation`.
     pub fn cancel_engine_cloud_calls(&self, generation: EngineGeneration) {
-        self.cloud.cancel_engine(generation);
+        self.cloud.calls().engine_ended(generation);
     }
 
     /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
     /// them is to blame.
     pub fn engine_let_go(&self, generation: EngineGeneration) {
-        self.cloud.cancel_engine(generation);
+        self.cloud.calls().engine_ended(generation);
         // A clear takes what is recorded about it along.
         if let Some(admitted) = self.admit() {
             self.extensions(&admitted, |host| host.host_code_let_go(generation));
@@ -670,7 +670,7 @@ impl SidecarAnswers {
     /// The engine of `generation` ended without being asked to, or nothing came from it any more. What it had loaded of
     /// the packages may have done that, and one that keeps doing so is not loaded again.
     pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
-        self.cloud.cancel_engine(generation);
+        self.cloud.calls().engine_ended(generation);
         // While the data root is cleared there is nothing of a package left to find.
         let Some(admitted) = self.admit() else { return };
         let report = CrashReport { generation, attempt: None, reason };
@@ -704,29 +704,6 @@ impl SidecarAnswers {
         if admitted.is_current() { self.packages.ask(ask) } else { None }
     }
 
-    fn cloud_call(
-        &self,
-        admitted: &AdmittedAnswer,
-        engine: &AskingEngine,
-        request_id: u64,
-        request: &CloudCallRequest,
-    ) -> (CloudCallReply, Option<RequestId>) {
-        // The cloud domain sends and records on this thread.
-        let EngineCloudCall { reply, news, credentials_moved, handover } =
-            admitted.answering(|| self.cloud.call_for(engine.generation, request_id, engine.account_epoch, request));
-        if let Some(news) = news
-            && admitted.is_current()
-        {
-            // Recorded before the engine hears of it: a run whose turn ends right after still waits
-            // for the job it started.
-            self.record_job(&request.call.session_id, news);
-        }
-        if credentials_moved {
-            self.notes.account.store(true, Ordering::SeqCst);
-        }
-        (reply, handover)
-    }
-
     fn record_job(&self, session: &str, news: JobNews) {
         let Some(host) = self.automations.upgrade() else { return };
         let (ids, clock) = (self.ids.as_ref(), self.clock.as_ref());
@@ -743,6 +720,11 @@ impl SidecarAnswers {
         }
         self.notes.automations.store(true, Ordering::SeqCst);
     }
+}
+
+/// The call an engine names `request_id` on its wire. Whoever asks without a frame says 0.
+fn call_of(generation: EngineGeneration, request_id: u64) -> EngineCall {
+    EngineCall { generation, frame: (request_id != 0).then_some(request_id) }
 }
 
 /// How far a cloud job is, as the automations keep it. The status names no steps.

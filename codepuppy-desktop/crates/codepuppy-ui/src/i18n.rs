@@ -1461,6 +1461,10 @@ messages! {
         zh: "任务失败或已取消，状态已保存到本地。请查看任务文件夹中的记录。",
         en: "The task failed or was canceled. Its status has been saved locally. See the records in the task folder."
     }
+    CloudTaskGone = "cloud.task.gone" {
+        zh: "云端已没有这个任务的结果",
+        en: "The cloud no longer has the result of this task"
+    }
     CloudTaskSaveFailed = "cloud.task.save-failed" {
         zh: "任务状态已返回，但结果未能保存到本机。请检查目标文件夹的写入权限和磁盘空间；不要因此重复发送同一任务。",
         en: "The task status was received, but its results could not be saved locally. Check write permissions for the destination folder and available disk space. Do not resend the same task because of this error."

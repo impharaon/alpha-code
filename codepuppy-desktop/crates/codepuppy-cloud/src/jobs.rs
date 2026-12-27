@@ -31,7 +31,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
-use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure};
+use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
 use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
 use crate::outcome::CloudCallFailure;
 use crate::tasks::TaskOrder;
@@ -209,7 +209,8 @@ pub struct PendingRun {
     /// Latest local filesystem failure while saving a paid generated image, kept across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_failure: Option<LocalIoFailure>,
-    /// Terminal artifact failure on the last save attempt of a paid generated image.
+    /// What was paid for is not to be had: the file of a generated image at the last attempt, or anything of a job the
+    /// cloud does not know any more ([`Self::is_lost`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_failed: bool,
 }
@@ -223,6 +224,11 @@ impl PendingRun {
     /// Whether nobody wants its job any more. It runs, and costs, until the cloud says that it ended.
     pub fn is_unwanted(&self) -> bool {
         self.stop_wanted || (!self.asked_by.is_empty() && self.asked_by.iter().all(|ask| ask.gave_up))
+    }
+
+    /// Whether the cloud does not know its job any more. It is not asked about again, and the user puts it aside.
+    pub const fn is_lost(&self) -> bool {
+        self.delivery_failed && self.job().is_some()
     }
 
     fn needs_image_fetch(&self) -> bool {
@@ -435,6 +441,8 @@ pub(crate) struct Ledger {
     /// The jobs whose end was on record when the ledger was read.
     ended_earlier: BTreeSet<CloudJobId>,
     /// Earliest monotonic instant each chat session's archive may retry after a 429 `Retry-After`.
+    /// Until when the cloud wants to hear nothing about a job.
+    waits: BTreeMap<CloudJobId, MonotonicInstant>,
     pub(crate) archive_wait_until: BTreeMap<SessionId, (AccountEpoch, MonotonicInstant)>,
     /// In-flight operations keyed by `request_id` so concurrent frames/turns share one operation.
     pub(crate) inflight: BTreeMap<RequestId, Arc<OperationFlight>>,
@@ -448,18 +456,12 @@ impl Ledger {
         }
     }
 
-    /// Takes the run of `job` out, whose files were not to be had.
-    pub(crate) fn take_undelivered(&mut self, job: &CloudJobId) -> Option<RunActivity> {
-        let is_it = |run: &RunActivity| run.job.as_ref() == Some(job) && run.delivery == Some(Delivery::Failed);
-        self.recent.iter().position(is_it).and_then(|at| self.recent.remove(at))
-    }
-
     /// Whether `run` is to end, and the cloud has said neither that it did nor that it does not stop it.
     fn is_stopping(&self, run: &PendingRun) -> bool {
         run.job().is_some_and(|job| match self.phases.get(job) {
             Some(JobPhase::Cancelling) => true,
             Some(phase) if phase.is_terminal() => false,
-            _ => run.is_unwanted() && !self.kept_on.contains(job),
+            _ => run.is_unwanted() && !run.is_lost() && !self.kept_on.contains(job),
         })
     }
 
@@ -471,7 +473,9 @@ impl Ledger {
     /// - Cross-turn in-flight `Vision` readings share by `(account, Vision, body_digest)`.
     /// - Scoped operations (`scope = Some(s)`) match any run of `(account, tool, body_digest)` that
     ///   has `s` (including `Answered` awaiting hand-over, `Accepted`, or `is_unheard()`).
-    /// - `Dispatch` also matches any `is_unheard()` run of the same `(account, body_digest, session)`.
+    ///
+    /// A call without a scope is a wish of its own, however equal it is to another: only its request id finds its
+    /// operation again ([`CloudJobService::send_again`]).
     fn find_existing_operation(
         &self,
         account: &AccountId,
@@ -504,19 +508,14 @@ impl Ledger {
         {
             return Some(idx);
         }
-        if call.tool == FirstPartyCloudTool::Dispatch && scope.is_none() {
-            let session = |order: &Option<TaskOrder>| order.as_ref().and_then(|order| order.session.clone());
-            return self.document.runs.iter().position(|run| {
-                run.caller.is_none()
-                    && (run.tool, &run.account, run.body_digest) == (call.tool, account, body)
-                    && (run.state.is_unheard() || self.inflight.contains_key(&run.request_id))
-                    && session(&run.order) == session(&call.order)
-            });
-        }
         None
     }
 
     pub(crate) fn activity_of_run(&self, run: &PendingRun) -> RunActivity {
+        if run.is_lost() {
+            let phase = RunPhase::Job(JobPhase::Failed);
+            return RunActivity { delivery: Some(Delivery::Gone), ..RunActivity::of(run, phase) };
+        }
         let phase = match &run.state {
             PendingState::Accepted { job, .. } => {
                 self.phases.get(job).copied().map_or(RunPhase::Accepted, RunPhase::Job)
@@ -669,6 +668,19 @@ impl Ledger {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether the paid answer `body` of `tool` is one: every tool answers with a JSON document. Whether that of an image
+/// can be used, its delivery finds out and keeps ([`CloudJobService::deliver_generated_image`]).
+fn is_readable(tool: FirstPartyCloudTool, body: &[u8]) -> bool {
+    tool == FirstPartyCloudTool::ImageGenerate
+        || serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(body)).is_ok()
+}
+
+/// Whether the cloud says in `body` how another job stands than the one `call` asks about: that is no answer to it, and
+/// neither job is changed by it.
+fn is_about_another(call: &CloudToolCall, body: &[u8]) -> bool {
+    call.job.as_ref().is_some_and(|asked| JobStatus::decode(body).is_ok_and(|status| status.job != *asked))
 }
 
 /// What every handle of one ledger shares.
@@ -1036,7 +1048,7 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
         open_place: impl FnOnce() -> Result<P, ImageSaveFailure>,
         write_file: impl FnOnce(P, &ArtifactRef, &[u8]) -> Result<(std::path::PathBuf, String), ImageSaveFailure>,
-    ) -> Result<String, CloudCallFailure> {
+    ) -> Result<SavedImage, CloudCallFailure> {
         let Some(_claim) = claim.or_else(|| self.try_claim_delivery(request_id)) else {
             return Err(CloudCallFailure::unknown(
                 "delivery-busy",
@@ -1178,7 +1190,8 @@ impl CloudJobService {
                     }
                 }
                 self.persist_best_effort(ctx.storage);
-                Ok(image.saved_document(&full_path, &bytes))
+                let document = image.saved_document(&full_path, &bytes);
+                Ok(SavedImage { request_id: request_id.clone(), document })
             }
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
@@ -1206,8 +1219,9 @@ impl CloudJobService {
 
     /// Sends one tool call. Billable calls are ledgered first; if the ledger cannot be
     /// written the call is not sent. A video question that is on record already, on its way or
-    /// answered, is refused. A task that was asked for before, and nobody knows whether that arrived, is
-    /// asked for under the key it had. What is billable is not sent while nobody is signed in to pay.
+    /// answered, is refused. What the same tool call asked for before is found again, under the key it had; a task
+    /// of a form is asked for again only by its request id ([`Self::send_again`]). What is billable is not sent while
+    /// nobody is signed in to pay.
     pub fn dispatch(
         &self,
         call: &CloudToolCall,
@@ -1217,29 +1231,18 @@ impl CloudJobService {
         self.send_new_inner(None, call, planner, false, false, ctx).map(|(o, _)| o)
     }
 
-    /// [`Self::dispatch`] where a paid answer stays marked as awaiting handover in `PendingRuns`
-    /// ("done, not handed over") until [`Self::note_handed_over`] confirms the caller side
-    /// actually received it (I-46).
-    pub fn dispatch_awaiting_handover(
+    /// [`Self::dispatch`] where what was paid for stays on record until [`Self::note_handed_over`] confirms that it
+    /// arrived, if it `is_awaited`. For one that `makes_file` the exclusive [`DeliveryClaim`] crosses the answer
+    /// without a gap, so nobody starts a second fetch while the caller's own delivery runs (I-46).
+    pub(crate) fn dispatch_kept(
         &self,
         call: &CloudToolCall,
-        planner: &CloudRequestPlanner<'_>,
-        ctx: &CloudContext<'_>,
-    ) -> Result<DispatchOutcome, DomainError> {
-        self.send_new_inner(None, call, planner, true, false, ctx).map(|(o, _)| o)
-    }
-
-    /// [`Self::dispatch_awaiting_handover`] for a call whose answer still requires local file
-    /// delivery (`ImageGenerate`): transfers the `busy` [`DeliveryClaim`] directly across the
-    /// answer transition with zero gap so no background tick can start a second fetch while the
-    /// caller's own delivery is running.
-    pub fn dispatch_awaiting_delivery(
-        &self,
-        call: &CloudToolCall,
+        is_awaited: bool,
+        makes_file: bool,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<(DispatchOutcome, Option<DeliveryClaim>), DomainError> {
-        self.send_new_inner(None, call, planner, true, true, ctx)
+        self.send_new_inner(None, call, planner, is_awaited, makes_file, ctx)
     }
 
     /// [`Self::dispatch`] for the tool call `caller` that waits for the answer to a video question.
@@ -1316,9 +1319,6 @@ impl CloudJobService {
                     return Ok((DispatchOutcome::Accepted { request_id, job }, None));
                 }
                 if let Some(flight) = ledger.inflight.get(&request_id).cloned() {
-                    if call.order.is_some() {
-                        ledger.document.runs[index].order.clone_from(&call.order);
-                    }
                     let newly_attached = scope.is_some_and(|s| ledger.document.runs[index].attach_caller(s));
                     let waiter = OperationWaiterGuard::enter(&flight);
                     drop(ledger);
@@ -1328,9 +1328,6 @@ impl CloudJobService {
                     return self
                         .wait_or_takeover_flight(flight, waiter, call, planner, await_handover, epoch, ctx)
                         .map(with_claim);
-                }
-                if call.order.is_some() {
-                    ledger.document.runs[index].order.clone_from(&call.order);
                 }
                 let state = ledger.document.runs[index].state.clone();
                 drop(ledger);
@@ -1463,7 +1460,13 @@ impl CloudJobService {
                 let final_out = settled
                     .as_ref()
                     .map(|outcome| heard(outcome.clone(), request.request_id(), request.epoch(), ctx))
-                    .map_err(Clone::clone);
+                    .map_err(Clone::clone)
+                    .and_then(|outcome| match &outcome {
+                        DispatchOutcome::Answered { body, .. } if is_about_another(call, body) => {
+                            Err(DomainError::ContractIncompatible)
+                        }
+                        _ => Ok(outcome),
+                    });
                 let dclaim = if keep_delivery_claim && matches!(final_out, Ok(DispatchOutcome::Answered { .. })) {
                     Some(claim.into_delivery_claim())
                 } else {
@@ -1703,9 +1706,9 @@ impl CloudJobService {
             if let Some(index) = ledger.position(request_id) {
                 ledger.document.runs[index].state = PendingState::PreCommitted;
                 ledger.document.runs[index].attempts = prior_attempts.saturating_add(1);
-                if call.order.is_some() {
-                    ledger.document.runs[index].order.clone_from(&call.order);
-                }
+                // Where its files go was decided as it was asked for first, unless nobody did.
+                let order = &mut ledger.document.runs[index].order;
+                *order = order.take().or_else(|| call.order.clone());
             }
         }
         if let Err(error) = self.persist(ctx.storage) {
@@ -1974,7 +1977,12 @@ impl CloudJobService {
         }
         let is_known_by_key = request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
         if !is_known_by_key {
-            let obs = ctx.transport.send_observed(request);
+            let send = || {
+                let said = ctx.transport.send_observed(request);
+                self.note_wait(request, said.retry_after_s, ctx);
+                said
+            };
+            let obs = send();
             let mut paid = prior_attempts;
             if obs.never_sent {
                 if is_billable {
@@ -2000,7 +2008,7 @@ impl CloudJobService {
                     }
                     return BudgetOutcome::Attempted(obs.answer);
                 }
-                let obs2 = ctx.transport.send_observed(request);
+                let obs2 = send();
                 if obs2.never_sent {
                     if is_billable {
                         self.set_attempts(request_id, prior_attempts);
@@ -2159,6 +2167,22 @@ impl CloudJobService {
         }
     }
 
+    /// The cloud answered a question about a job, and wants to hear nothing more about it for so many seconds.
+    fn note_wait(&self, request: &DirectCloudHttpRequest, seconds: Option<u64>, ctx: &CloudContext<'_>) {
+        let Some(job) = request.job() else { return };
+        let mut ledger = self.ledger();
+        ledger.waits.remove(job);
+        if let Some(seconds) = seconds {
+            let until = ctx.clock.monotonic().nanos().saturating_add(seconds.saturating_mul(1_000_000_000));
+            ledger.waits.insert(job.clone(), MonotonicInstant::from_nanos(until));
+        }
+    }
+
+    /// Until when the cloud wants to hear nothing about `job`, as far as it said so.
+    pub(crate) fn waits_until(&self, job: &CloudJobId) -> Option<MonotonicInstant> {
+        self.ledger().waits.get(job).copied()
+    }
+
     fn persist_attempts_before_send(
         &self,
         request_id: &RequestId,
@@ -2229,13 +2253,13 @@ impl CloudJobService {
             .collect()
     }
 
-    /// Accepted runs of `account`, the only ones that may be polled.
+    /// Accepted runs of `account` the cloud still knows, the only ones that may be polled.
     pub fn pollable(&self, account: &AccountId) -> Vec<PendingRun> {
         self.ledger()
             .document
             .runs
             .iter()
-            .filter(|run| run.account == *account && matches!(run.state, PendingState::Accepted { .. }))
+            .filter(|run| run.account == *account && run.job().is_some() && !run.is_lost())
             .cloned()
             .collect()
     }
@@ -2254,23 +2278,45 @@ impl CloudJobService {
     }
 
     /// `account` wants `job` to end, which is on record before the cloud is told: until that has said what
-    /// became of it, [`Self::unwanted`] has it, also after a restart.
+    /// became of it, [`Self::unwanted`] has it, also after a restart. One that is not on record has ended meanwhile, or
+    /// only the cloud knows it: there is nothing to put down then.
     pub fn want_stop(
         &self,
         job: &CloudJobId,
         account: &AccountId,
         storage: &dyn CloudStoragePorts,
     ) -> Result<(), DomainError> {
+        self.want_no_more(job, |_| true, account, storage)
+    }
+
+    /// [`Self::want_stop`] of the application alone, which asked for itself. A tool call that asked the same goes on
+    /// waiting, and the job with it.
+    pub fn leave(
+        &self,
+        job: &CloudJobId,
+        account: &AccountId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
+        self.want_no_more(job, |ask| ask.caller.is_none(), account, storage)
+    }
+
+    fn want_no_more(
+        &self,
+        job: &CloudJobId,
+        leaves: impl Fn(&VideoAsk) -> bool,
+        account: &AccountId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
         {
             let mut ledger = self.ledger();
             let runs = &mut ledger.document.runs;
-            let run = runs.iter_mut().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
+            let Some(run) = runs.iter_mut().find(|run| run.job() == Some(job)) else { return Ok(()) };
             if run.account != *account {
                 return Err(DomainError::StaleEpoch);
             }
             let was_unwanted = run.is_unwanted();
             run.stop_wanted = run.asked_by.is_empty();
-            run.asked_by.iter_mut().for_each(|ask| ask.gave_up = true);
+            run.asked_by.iter_mut().filter(|ask| leaves(ask)).for_each(|ask| ask.gave_up = true);
             ledger.kept_on.remove(job);
             if was_unwanted && !ledger.unsaved {
                 return Ok(());
@@ -2297,7 +2343,13 @@ impl CloudJobService {
         }
         // Shown until the run leaves the ledger, so a finished job whose result cannot be read yet
         // still says that it finished.
-        self.ledger().phases.insert(status.job.clone(), status.phase);
+        {
+            let mut ledger = self.ledger();
+            ledger.phases.insert(status.job.clone(), status.phase);
+            // The cloud has it after all.
+            let of_job = ledger.document.runs.iter_mut().filter(|run| run.job() == Some(&status.job));
+            of_job.for_each(|run| run.delivery_failed = false);
+        }
         if !status.phase.is_terminal() {
             return Ok(status);
         }
@@ -2375,23 +2427,29 @@ impl CloudJobService {
             CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new()) };
         match self.dispatch(&call, planner, ctx)? {
             DispatchOutcome::Answered { body, .. } => self.record_status(&body, ctx),
-            DispatchOutcome::Refused { failure, .. } => Err(DomainError::Refused(failure)),
+            DispatchOutcome::Refused { failure, .. } => {
+                self.refused_about(job, &failure, ctx);
+                Err(DomainError::Refused(failure))
+            }
             DispatchOutcome::DiscardedStaleEpoch { .. } => Err(DomainError::StaleEpoch),
             _ => Err(DomainError::Unreachable),
         }
     }
 
-    /// The cloud does not know `job` any more: the run is over, and what it made is not to be had.
-    pub fn lost(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<(), DomainError> {
-        let known = self.runs().into_iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
-        self.settle(job, None, None, ctx)?;
-        let ended = RunActivity {
-            ended_at: Some(ctx.clock.now_utc()),
-            delivery: Some(Delivery::Failed),
-            ..RunActivity::of(&known, RunPhase::Job(JobPhase::Failed))
-        };
-        self.ledger().keep_recent(ended);
-        Ok(())
+    /// The cloud answered a question about `job` with `failure`. One it does not know any more was paid for, and
+    /// nothing of it is to be had: its run says so from now on, until the user puts it aside.
+    pub(crate) fn refused_about(&self, job: &CloudJobId, failure: &CloudFailure, ctx: &CloudContext<'_>) {
+        if *failure != CloudFailure::NotFound {
+            return;
+        }
+        {
+            let (now, mut ledger) = (ctx.account.current(), self.ledger());
+            let mut runs = ledger.document.runs.iter_mut();
+            let Some(run) = runs.find(|run| run.job() == Some(job) && now.is(&run.account)) else { return };
+            run.delivery_failed = true;
+            ledger.phases.remove(job);
+        }
+        self.persist_best_effort(ctx.storage);
     }
 
     /// Stops `job`, which is on record first ([`Self::want_stop`]), and takes in what the cloud says about it.
@@ -2405,44 +2463,39 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         if let Some(account) = ctx.account.current().id {
-            match self.want_stop(job, &account, ctx.storage) {
-                // None of the runs here: only the cloud knows it.
-                Ok(()) | Err(DomainError::UnknownJob) => {}
-                Err(error) => return Err(error),
-            }
+            self.want_stop(job, &account, ctx.storage)?;
         }
         let about = |tool| CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(tool, Vec::new()) };
-        let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx)?;
+        let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx);
         let settled = match &stopped {
-            DispatchOutcome::Answered { body, .. } => self.record_status(body, ctx).is_ok(),
-            DispatchOutcome::Unconfirmed { .. } | DispatchOutcome::Refused { failure: CloudFailure::Conflict, .. } => {
-                false
-            }
-            DispatchOutcome::Refused { failure, .. } => {
+            Ok(DispatchOutcome::Answered { body, .. }) => self.record_status(body, ctx).is_ok(),
+            Ok(
+                DispatchOutcome::Unconfirmed { .. } | DispatchOutcome::Refused { failure: CloudFailure::Conflict, .. },
+            )
+            | Err(DomainError::ContractIncompatible) => false,
+            Ok(DispatchOutcome::Refused { failure, .. }) => {
                 self.stop_refused(job, failure, ctx);
                 true
             }
             _ => true,
         };
         if settled {
-            return Ok(stopped);
+            return stopped;
         }
         match self.dispatch(&about(FirstPartyCloudTool::Status), planner, ctx) {
             Ok(DispatchOutcome::Answered { request_id, body }) => {
                 self.record_status(&body, ctx).ok();
                 Ok(DispatchOutcome::Answered { request_id, body })
             }
-            _ => Ok(stopped),
+            _ => stopped,
         }
     }
 
-    /// The cloud refused to stop `job`: one it does not know is over. Where it did not look at the job at all it is
+    /// The cloud refused to stop `job`: nothing is left of one it does not know. Where it did not look at the job at all it is
     /// told again.
     fn stop_refused(&self, job: &CloudJobId, failure: &CloudFailure, ctx: &CloudContext<'_>) {
         match failure {
-            CloudFailure::NotFound => {
-                self.lost(job, ctx).ok();
-            }
+            CloudFailure::NotFound => self.refused_about(job, failure, ctx),
             CloudFailure::Unauthorized | CloudFailure::RateLimited => {}
             _ => {
                 self.ledger().kept_on.insert(job.clone());
@@ -2565,7 +2618,11 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
             Ok(CloudAnswer::Body(body)) => {
-                if await_handover && self.run(&request_id).is_some() {
+                let paid = self.run(&request_id);
+                if paid.as_ref().is_some_and(|run| !is_readable(run.tool, &body)) {
+                    return self.result_lost(request_id, ctx);
+                }
+                if await_handover && paid.is_some() {
                     self.set_state(&request_id, PendingState::Answered { body: body.clone() }, ctx.storage)?;
                 } else {
                     {
@@ -2625,11 +2682,7 @@ impl CloudJobService {
                 self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
-            ReconcileFinding::Received { job: None } => {
-                self.ledger().move_to_lost_results(&request_id)?;
-                self.persist_best_effort(ctx.storage);
-                Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
-            }
+            ReconcileFinding::Received { job: None } => self.result_lost(request_id, ctx),
             ReconcileFinding::NotReceived => {
                 // Proven never received by the server: does not count as a paid attempt (I-46).
                 self.set_attempts(&request_id, 0);
@@ -2641,6 +2694,14 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Unconfirmed { request_id, cause })
             }
         }
+    }
+
+    /// The cloud ran `request_id` and was paid for it, and nobody has its answer: that is kept, so the same call never
+    /// pays for it again.
+    fn result_lost(&self, request_id: RequestId, ctx: &CloudContext<'_>) -> Result<DispatchOutcome, DomainError> {
+        self.ledger().move_to_lost_results(&request_id)?;
+        self.persist_best_effort(ctx.storage);
+        Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
     }
 
     fn set_state(

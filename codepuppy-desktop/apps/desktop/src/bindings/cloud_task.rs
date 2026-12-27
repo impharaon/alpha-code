@@ -272,6 +272,7 @@ fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (Clou
         }
         (RunPhase::Answered, None) => (ended(), None),
         (RunPhase::Job(JobPhase::Completed), _) => running(Message::CloudTaskCompleted, CloudTaskCancel::Over),
+        (_, Some(Delivery::Gone)) => (CloudTaskStep::Open, failed(Message::CloudTaskGone)),
         (RunPhase::Job(JobPhase::Failed | JobPhase::Cancelled), _) => (
             CloudTaskStep::Open,
             run.failure.as_deref().and_then(trouble_of).or_else(|| failed(Message::CloudTaskRunFailed)),

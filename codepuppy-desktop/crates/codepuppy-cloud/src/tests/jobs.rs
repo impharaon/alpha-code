@@ -145,7 +145,7 @@ fn a_request_the_cloud_never_received_is_resent_only_on_request_with_the_same_ke
     );
 }
 
-/// Nobody can say whether the task is there, and whoever wants it presses again: the same task keeps its key
+/// Nobody can say whether the task is there, and the tool call that wants it comes again: its task keeps its key
 /// until the cloud has answered for it, so that it is started once.
 #[test]
 fn a_task_nobody_knows_about_is_asked_for_under_its_key_until_the_cloud_answers_for_it() {
@@ -153,12 +153,16 @@ fn a_task_nobody_knows_about_is_asked_for_under_its_key_until_the_cloud_answers_
     let fixture = Fixture::new();
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     let ask = |service: &CloudJobService, call: &CloudToolCall| service.dispatch(call, &fixture.planner(), &h.ctx());
+    let mine = CloudToolCall {
+        caller: Some(crate::caller_of("/work", "ses_1", "build", "call_1", "msg_1")),
+        ..dispatch_call()
+    };
     let lost = || {
         h.transport.answer(ambiguous(AmbiguousCause::Timeout));
         h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
     };
     lost();
-    ask(&service, &dispatch_call()).unwrap();
+    ask(&service, &mine).unwrap();
     let first = h.transport.sent(0);
 
     // Also after a restart, and a refusal to talk says nothing about the task that may be there.
@@ -166,37 +170,34 @@ fn a_task_nobody_knows_about_is_asked_for_under_its_key_until_the_cloud_answers_
     for failure in [CloudFailure::Unauthorized, CloudFailure::Forbidden, CloudFailure::RateLimited] {
         h.transport.answer(Err(MutationFailure::definite(failure.clone())));
         let request_id = first.request_id().clone();
-        assert_eq!(
-            ask(&service, &dispatch_call()),
-            Ok(DispatchOutcome::Refused { request_id, failure, prior_unconfirmed: true })
-        );
+        assert_eq!(ask(&service, &mine), Ok(DispatchOutcome::Refused { request_id, failure, prior_unconfirmed: true }));
         assert!(matches!(service.runs()[0].state, PendingState::Unconfirmed { .. }), "{:?}", service.runs());
     }
 
-    // Another task is another one, and so is the same one for another chat.
+    // Another task is another one, and so is an equal one of a form or of another chat.
     let mut other = dispatch_call();
     other.body = br#"{"kind":"doc-gen"}"#.to_vec();
     let mut chat = dispatch_call();
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
     chat.order = Some(TaskOrder { kind: None, folder, session: Some(SessionId::new("ses_1").unwrap()) });
-    for call in [&other, &chat] {
+    for call in [&other, &dispatch_call(), &chat] {
         lost();
         ask(&service, call).unwrap();
     }
-    assert_eq!(service.runs().len(), 3);
+    assert_eq!(service.runs().len(), 4);
 
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_7") }));
     let request_id = first.request_id().clone();
-    assert_eq!(ask(&service, &dispatch_call()), Ok(DispatchOutcome::Accepted { request_id, job: job("job_7") }));
+    assert_eq!(ask(&service, &mine), Ok(DispatchOutcome::Accepted { request_id, job: job("job_7") }));
     let keys: Vec<_> =
         (0..h.transport.send_count()).map(|at| h.transport.sent(at).idempotency_key().cloned()).collect();
     let is_first = |key: &&Option<IdempotencyKey>| **key == first.idempotency_key().cloned();
-    assert_eq!((keys.len(), keys.iter().filter(is_first).count()), (7, 5));
+    assert_eq!((keys.len(), keys.iter().filter(is_first).count()), (8, 5));
 
     // It is known now. Whoever asks for it once more wants another one.
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_8") }));
-    ask(&service, &dispatch_call()).unwrap();
-    assert_eq!(service.runs().len(), 4);
+    ask(&service, &mine).unwrap();
+    assert_eq!(service.runs().len(), 5);
 }
 
 #[test]
@@ -579,7 +580,7 @@ fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
         // The cloud does not know it any more: there is nothing to stop.
         h.transport.answer(Err(MutationFailure::Definite { error: CloudFailure::NotFound }));
         service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
-        assert!(service.runs().is_empty() && service.unwanted(&account(1)).is_empty());
+        assert_eq!((service.runs().len(), service.unwanted(&account(1))), (1, Vec::new()));
     }
 }
 
@@ -906,9 +907,11 @@ fn i46_image_delivery_claim_blocks_due_and_hurry_and_releases_on_panic() {
     h.transport.answer(Ok(CloudAnswer::Body(body.clone())));
     let mut call = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, br#"{"prompt":"cat"}"#.to_vec());
     call.order = Some(TaskOrder { kind: None, folder: CanonicalDirectory::new("/tmp").unwrap(), session: None });
-    let (outcome, claim) = service.dispatch_awaiting_delivery(&call, &fixture.planner(), &h.ctx()).unwrap();
-    let DispatchOutcome::Answered { request_id, .. } = outcome else { panic!("expected Answered") };
-    assert!(claim.is_some(), "dispatch_awaiting_delivery must hold busy claim seamlessly");
+    let answered = service.call(&call, crate::Hearer::Engine, &fixture.planner(), &h.ctx()).unwrap();
+    let crate::CallAnswer { outcome: DispatchOutcome::Answered { request_id, .. }, claim, .. } = answered else {
+        panic!("expected Answered")
+    };
+    assert!(claim.is_some(), "the call that paid for a file holds the claim on it without a gap");
     assert!(
         service.due_images(&account(1), h.clock.monotonic()).is_empty(),
         "busy image must not appear in due_images"

@@ -77,7 +77,12 @@ impl Question {
         Self::of(&account, call).ok_or(DomainError::InvalidCall)
     }
 
+    /// Whether `run` asks it and may still have an answer.
     pub fn is_run(&self, run: &PendingRun) -> bool {
+        !run.is_lost() && self.is_asked_by(run)
+    }
+
+    fn is_asked_by(&self, run: &PendingRun) -> bool {
         (&run.account, run.video, run.body_digest) == (&self.account, Some(self.video), self.body_digest)
     }
 
@@ -298,6 +303,13 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
         let question = Question::now(call, ctx)?;
+        let is_lost_to = |run: &PendingRun| {
+            run.is_lost() && question.is_asked_by(run) && run.asked_by.iter().any(|ask| ask.caller == Some(caller))
+        };
+        if let Some(lost) = self.runs().into_iter().find(is_lost_to) {
+            // This very call paid for it, and does not pay a second time.
+            return self.video_standing(caller, &lost.request_id, ctx);
+        }
         match self.ask(Some(caller), call, clip, planner, ctx) {
             Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
                 return Err(DomainError::Refused(failure));
@@ -486,6 +498,9 @@ impl CloudJobService {
                 }
                 return standing(match &run.state {
                     _ if gave_up => VideoState::Cancelled,
+                    _ if run.is_lost() => {
+                        VideoState::Failed { code: VideoFailure::from(CloudFailure::NotFound).code().to_owned() }
+                    }
                     PendingState::Accepted { job, .. } => {
                         VideoState::Running { job: job.clone(), phase: ledger.phases.get(job).copied() }
                     }

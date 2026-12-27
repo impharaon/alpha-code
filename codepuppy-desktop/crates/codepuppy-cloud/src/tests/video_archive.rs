@@ -14,12 +14,12 @@ use crate::tools::{
     UploadIntent,
 };
 use crate::video_archive::{
-    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
-    ChatArchiveCoordinator, ChatArchiveTurn, ContentBlockSource, CursorStep, KeywordHit, LedgerAmount, LedgerCursor,
-    LedgerKind, LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationRefresh, ModerationVerdict,
-    SourceRange, SpendSource, VideoCloudRecovery, VideoPlan, VideoSource, WalletTicketExchange,
-    classify_archive_response, classify_content, daily_spend, decode_keywords_response, decode_ledger_page,
-    match_keywords, spend_sources,
+    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchivePass, ArchiveQueue,
+    ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveTurn, ContentBlockSource, CursorStep,
+    KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerTransaction, ModerationKeyword, ModerationKeywordStore,
+    ModerationRefresh, ModerationVerdict, QueuedTurn, SourceRange, SpendSource, VideoCloudRecovery, VideoPlan,
+    VideoSource, WalletTicketExchange, classify_archive_response, classify_content, daily_spend,
+    decode_keywords_response, decode_ledger_page, match_keywords, spend_sources,
 };
 
 /// `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/result.json` (`value`).
@@ -912,4 +912,55 @@ fn one_question_is_sent_once_however_many_callers_ask_it() {
     // As a second caller would that looked before the first one was on record.
     assert_eq!(jobs.dispatch(&call, &planner, &h.ctx()), Err(DomainError::InvalidState));
     assert_eq!((h.transport.send_count(), jobs.runs().len()), (1, 1));
+}
+
+#[test]
+fn a_turn_the_archive_did_not_take_waits_with_its_chat_and_no_other() {
+    let retry = Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }));
+    let stop = Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::StopUntilIdle));
+    let took = Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived));
+    let never = Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Terminal { status: 413 }));
+    let queue = || {
+        let mut queue = ArchiveQueue::default();
+        for (session, assistant) in [("a", "1"), ("a", "2"), ("b", "3"), ("b", "4")] {
+            let session = SessionId::new(session).unwrap();
+            let assistant = MessageId::new(assistant).unwrap();
+            queue.push(QueuedTurn { epoch: epoch(1), session, assistant, turn: () });
+        }
+        queue
+    };
+    /// Offers what is due until nothing is, and returns the turns in the order they were offered.
+    fn pass(queue: &mut ArchiveQueue<()>, said: impl Fn(&str) -> Result<ArchiveTurnOutcome, DomainError>) -> String {
+        let (mut pass, mut offered) = (ArchivePass::default(), String::new());
+        while let Some(turn) = queue.next(epoch(1), &pass) {
+            offered.push_str(turn.assistant.as_str());
+            if !queue.offered(&turn, &said(turn.assistant.as_str()), &mut pass) {
+                break;
+            }
+        }
+        offered
+    }
+    for waits in [retry, stop, Err(DomainError::Unreachable), Err(DomainError::ContractIncompatible)] {
+        let mut queue = queue();
+        let said = |turn: &str| if turn == "1" { waits.clone() } else { took.clone() };
+        assert_eq!(pass(&mut queue, said), "134", "{waits:?}: its chat waits, the other goes on");
+        assert_eq!(pass(&mut queue, |_| took.clone()), "12", "nothing was dropped, and in the order it was said");
+        assert_eq!(pass(&mut queue, |_| took.clone()), "");
+    }
+    for ends in [
+        never,
+        Ok(ArchiveTurnOutcome::NotDue),
+        Err(DomainError::Payload(PayloadRejection::PayloadTooLarge { limit: 1, actual: 2 })),
+    ] {
+        assert_eq!(pass(&mut queue(), |_| ends.clone()), "1234", "{ends:?}: what is never taken blocks nothing");
+    }
+
+    // The account leaves: nothing more is offered, and nothing of it to whoever comes.
+    let mut left = queue();
+    assert_eq!(pass(&mut left, |_| Err(DomainError::StaleEpoch)), "1");
+    assert_eq!(pass(&mut left, |_| took.clone()), "1234");
+    let mut left = queue();
+    assert!(left.next(epoch(2), &ArchivePass::default()).is_none());
+    left.account_is(epoch(2));
+    assert_eq!(pass(&mut left, |_| took.clone()), "");
 }

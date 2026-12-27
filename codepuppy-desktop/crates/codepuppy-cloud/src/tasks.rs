@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::activity::{RunActivity, RunPhase};
-use crate::tools::{CloudToolCall, FirstPartyCloudTool};
+use crate::calls::Hearer;
+use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome};
+use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool};
 use crate::{AccountNow, DomainError};
 
 /// The ability that checks changes of code; it takes them from a project and not from a field.
@@ -308,10 +310,6 @@ impl PreparedTask {
         &self.kind
     }
 
-    pub const fn resend_of(&self) -> Option<&RequestId> {
-        self.resend_of.as_ref()
-    }
-
     /// Verifies that the exact sign-in (`AccountEpoch` and `AccountId`) that started this task is
     /// still active.
     pub fn check_current(&self, current: &AccountNow) -> Result<(), DomainError> {
@@ -332,6 +330,47 @@ impl PreparedTask {
         let order = TaskOrder { kind: Some(self.kind), folder, session: None };
         let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task) };
         Ok((self.account, call))
+    }
+}
+
+/// What is done when the user presses to try an entry of the cloud work list again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// The cloud never said whether it has the task of this request: it is asked again as it was
+    /// ([`CloudJobService::resend_persisted`]).
+    AskAgain(RequestId),
+    /// What was made is fetched now.
+    Fetch,
+    /// It is on its way, or there is nothing to be had.
+    Nothing,
+}
+
+impl CloudJobService {
+    /// Sends `prepared`, whose results belong in `folder`, for the exact sign-in it was composed for. One the cloud
+    /// said nothing about keeps the identity it was first sent with; any other is a task of its own.
+    pub fn send_task(
+        &self,
+        prepared: PreparedTask,
+        folder: CanonicalDirectory,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
+        let resend_of = prepared.resend_of.clone();
+        let (_, call) = prepared.authorize(&ctx.account.current(), folder)?;
+        match resend_of {
+            Some(first) => self.send_again(&first, &call, planner, ctx),
+            None => self.call(&call, Hearer::Caller, planner, ctx).map(|answer| answer.outcome),
+        }
+    }
+
+    /// The user wants `run` tried again. Nothing that was paid for is paid for a second time: what the cloud has is
+    /// fetched, and only a task it never answered for is asked for again.
+    pub fn retry(&self, run: &RunActivity) -> Retry {
+        if run.phase == RunPhase::Unconfirmed && run.request_body.is_some() {
+            return Retry::AskAgain(run.request_id.clone());
+        }
+        let is_due = run.job.as_ref().is_some_and(|job| self.hurry(job)) || self.hurry_request(&run.request_id);
+        if is_due { Retry::Fetch } else { Retry::Nothing }
     }
 }
 

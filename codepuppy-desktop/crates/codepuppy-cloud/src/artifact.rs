@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use codepuppy_contracts::entities::RequestId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
@@ -147,6 +148,21 @@ impl GeneratedImage {
             "sha256": Sha256Digest::hash_bytes(bytes).to_hex(),
         })
         .to_string()
+    }
+}
+
+/// A generated image that lies where it belongs now. Only the delivery that put it there gives one
+/// ([`crate::CloudJobService::deliver_generated_image`]), so it is the proof for the answer that goes with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedImage {
+    pub(crate) request_id: RequestId,
+    /// `ImageGenerationResult`, which says where it is.
+    pub(crate) document: String,
+}
+
+impl SavedImage {
+    pub fn document(&self) -> &str {
+        &self.document
     }
 }
 

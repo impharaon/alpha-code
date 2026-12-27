@@ -589,7 +589,7 @@ impl HostCore {
             if self.windows.values().any(|state| state.summary.picker_open || state.summary.composer_picker_open) {
                 self.models.ask_again();
             }
-            self.cloud_follows(snapshot.epoch);
+            self.cloud.account_is(snapshot.epoch);
             let _ = self.extensions_effect(ExtensionsEffect::AccountChanged {
                 epoch: snapshot.epoch,
                 previous: previous_account,

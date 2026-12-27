@@ -136,14 +136,6 @@ struct Question {
     decided_at: Option<MonotonicInstant>,
 }
 
-/// One proxy slot's seen identity and account-scoped policy.
-struct ServedProxy {
-    /// Latest `(account_epoch, engine_generation)` accepted on this proxy (rejects stale engines).
-    seen_fence: EgressProxyIdentity,
-    /// Site rules and "for this run" leases; scoped to `account_epoch` so leases outlive engine restarts.
-    policy: EgressPolicy,
-}
-
 /// Which running engine hears side-notices about unapproved connections on its proxy, and what runs in it.
 struct Hearer {
     engine: EngineGeneration,
@@ -166,7 +158,11 @@ impl Hearer {
 /// Pure state machine of held outbound connections, proxy policies, site rules and engine notices.
 #[derive(Default)]
 pub struct EgressState {
-    served: Vec<ServedProxy>,
+    /// The latest identity seen on each proxy that is served: an engine that is gone never comes back.
+    served: Vec<EgressProxyIdentity>,
+    /// The site rules and what was allowed for this run, for every proxy alike (BR-04, BR-14). It is the account's, so
+    /// it outlives an engine. `None` until a proxy is served.
+    policy: Option<EgressPolicy>,
     hearer: Option<Hearer>,
     /// `None` until the sites document was read, and while it cannot be.
     sites: Option<EgressSitesDocument>,
@@ -204,14 +200,15 @@ impl EgressState {
         self.questions.iter().map(|question| question.waiting).sum()
     }
 
-    /// Registers a new served proxy slot under `fence`, seeded with any adopted site rules.
+    /// Registers a new served proxy slot under `fence`. What is allowed already is allowed there too.
     pub fn register_proxy(&mut self, fence: EgressProxyIdentity) -> Result<usize, EgressError> {
-        let rules: Vec<_> =
-            self.sites.iter().flat_map(|sites| sites.sites()).filter_map(|record| record.site.rule().ok()).collect();
-        let policy = EgressPolicy::new(fence.account_fence(), rules, u32::MAX)?;
-        let index = self.served.len();
-        self.served.push(ServedProxy { seen_fence: fence, policy });
-        Ok(index)
+        if self.policy.is_none() {
+            let rules = self.sites.iter().flat_map(|sites| sites.sites());
+            let rules = rules.filter_map(|record| record.site.rule().ok());
+            self.policy = Some(EgressPolicy::new(fence.account_fence(), rules, u32::MAX)?);
+        }
+        self.served.push(fence);
+        Ok(self.served.len() - 1)
     }
 
     /// What the policy says about `destination` for a lease of `fence`, without asking anybody.
@@ -226,23 +223,21 @@ impl EgressState {
         is_known: bool,
     ) -> HeldGateVerdict {
         let vouched = self.basis.is_some();
-        let Some(served) = self.served.get_mut(proxy) else {
+        let Some((seen, policy)) = self.served.get_mut(proxy).zip(self.policy.as_mut()) else {
             return HeldGateVerdict::DenyUnregistered;
         };
-        if fence > served.seen_fence {
-            served.seen_fence = fence;
+        *seen = fence.max(*seen);
+        if fence.account_epoch > policy.fence().account_epoch {
+            policy.advance_fence(fence.account_fence());
         }
-        if served.seen_fence != fence {
+        // Its engine is gone, or its account: a proxy that was not told yet still names that one.
+        if *seen != fence || fence.account_epoch != policy.fence().account_epoch {
             return HeldGateVerdict::DenyUnregistered;
         }
-        let run_fence = fence.account_fence();
-        if run_fence.account_epoch > served.policy.fence().account_epoch {
-            served.policy.advance_fence(run_fence);
-        }
-        match served.policy.effective_effect(destination) {
+        match policy.effective_effect(destination) {
             Some(RuleEffect::Allow) => HeldGateVerdict::Approved,
             Some(RuleEffect::Deny) => HeldGateVerdict::DenyUser,
-            Some(RuleEffect::Ask) | None if served.policy.is_approved(destination) || is_known => {
+            Some(RuleEffect::Ask) | None if policy.is_approved(destination) || is_known => {
                 HeldGateVerdict::Approved
             }
             Some(RuleEffect::Ask) | None if vouched => HeldGateVerdict::AllowPublic,
@@ -282,19 +277,16 @@ impl EgressState {
     }
 
     fn settle_allowed(&mut self, now: MonotonicInstant, open_fences: &[EgressProxyIdentity]) -> Vec<EgressNotice> {
+        let Self { policy: Some(policy), questions, .. } = self else { return Vec::new() };
         let mut waiterless = Vec::new();
-        for question in &mut self.questions {
-            if question.allowed.is_some() {
-                continue;
-            }
-            let Some(served) = self.served.get(question.proxy) else { continue };
-            if open_fences.get(question.proxy).copied() != Some(question.fence) {
-                continue;
-            }
+        for question in questions {
+            let is_open = question.allowed.is_none()
+                && question.fence.account_epoch == policy.fence().account_epoch
+                && open_fences.get(question.proxy).copied() == Some(question.fence);
             let destination = &question.held.destination;
-            let allowed = served.policy.effective_effect(destination) == Some(RuleEffect::Allow)
-                || served.policy.is_approved(destination);
-            if allowed {
+            if is_open
+                && (policy.effective_effect(destination) == Some(RuleEffect::Allow) || policy.is_approved(destination))
+            {
                 question.allowed = Some(true);
                 question.decided_at.get_or_insert(now);
                 if question.waiting == 0 {
@@ -321,13 +313,12 @@ impl EgressState {
         let now = clock.monotonic();
         let known = self.sites.iter().flat_map(|known| known.sites());
         let gone = known.filter(|known| !sites.sites().iter().any(|kept| kept.site == known.site));
-        let gone: Vec<_> = gone.filter_map(|record| record.site.rule().ok()).collect();
-        for served in &mut self.served {
-            for site in &gone {
-                served.policy.withdraw_site(site);
+        if let Some(policy) = &mut self.policy {
+            for site in gone.filter_map(|record| record.site.rule().ok()) {
+                policy.withdraw_site(&site);
             }
             for rule in sites.sites().iter().filter_map(|record| record.site.rule().ok()) {
-                served.policy.set_rule(rule);
+                policy.set_rule(rule);
             }
         }
         self.sites = Some(sites);
@@ -368,7 +359,8 @@ impl EgressState {
         open_fences: &[EgressProxyIdentity],
     ) -> (bool, Vec<EgressNotice>) {
         let now = clock.monotonic();
-        if self.served.iter().any(|served| served.policy.effective_effect(destination) == Some(RuleEffect::Allow)) {
+        let site = self.policy.as_ref().and_then(|policy| policy.effective_effect(destination));
+        if site == Some(RuleEffect::Allow) {
             for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
                 question.allowed = Some(true);
                 question.decided_at.get_or_insert(now);
@@ -387,9 +379,8 @@ impl EgressState {
         self.approvals += 1;
         let lease = LeaseId::new(self.approvals);
         self.judge(proxy, fence, destination, false);
-        let approved = self.served.get_mut(proxy).is_some_and(|served| {
-            let run_fence = fence.account_fence();
-            served.policy.approve_once(lease, destination, decision, &run_fence, clock).is_ok()
+        let approved = self.policy.as_mut().is_some_and(|policy| {
+            policy.approve_once(lease, destination, decision, &fence.account_fence(), clock).is_ok()
         });
         if approved && let Some(question) = self.questions.get_mut(index) {
             question.allowed = Some(true);
@@ -414,18 +405,18 @@ impl EgressState {
         self.revision += 1;
     }
 
-    /// Withdraws a single "for this run" approval lease across served proxies.
+    /// Withdraws a single "for this run" approval lease.
     pub fn withdraw_lease(&mut self, lease: LeaseId) {
-        for served in &mut self.served {
-            served.policy.release(lease);
+        if let Some(policy) = &mut self.policy {
+            policy.release(lease);
         }
         self.revision += 1;
     }
 
     /// Clears every in-memory "for this run" egress pass and open question (data clear).
     pub fn clear_this_run(&mut self) {
-        for served in &mut self.served {
-            served.policy.clear_passes();
+        if let Some(policy) = &mut self.policy {
+            policy.clear_passes();
         }
         self.questions.clear();
         self.basis = None;
@@ -434,14 +425,12 @@ impl EgressState {
         self.revision += 1;
     }
 
-    /// Advances every served proxy's policy fence to `account_epoch`, revoking all "for this run"
-    /// passes and open questions of the previous account across engine and terminal proxies alike.
+    /// Moves on to `account_epoch`: what was allowed for this run under the previous account ends, and so do its open
+    /// questions, of the engine and the terminals alike.
     pub fn account_changed(&mut self, account_epoch: AccountEpoch) {
-        let fence = EpochFence { account_epoch, engine_generation: EngineGeneration::new(0), workspace_id: None };
-        for served in &mut self.served {
-            if account_epoch > served.policy.fence().account_epoch {
-                served.policy.advance_fence(fence.clone());
-            }
+        let next = EgressProxyIdentity { account_epoch, engine_generation: EngineGeneration::new(0) };
+        if let Some(policy) = self.policy.as_mut().filter(|policy| account_epoch > policy.fence().account_epoch) {
+            policy.advance_fence(next.account_fence());
         }
         self.questions.retain(|question| question.fence.account_epoch >= account_epoch);
         self.basis = None;
@@ -651,17 +640,12 @@ impl EgressState {
         Some((self.passes, EgressLogRecord::Pass(record)))
     }
 
-    /// Active "for this run" approval grants matching each served proxy's current account epoch.
+    /// What is allowed for this run, while a proxy works for the account that allowed it.
     pub fn this_run_grants(&self, open_fences: &[EgressProxyIdentity]) -> Vec<RunGrant> {
-        self.served
-            .iter()
-            .enumerate()
-            .filter(|(index, served)| {
-                open_fences
-                    .get(*index)
-                    .is_some_and(|current| served.policy.fence().account_epoch == current.account_epoch)
-            })
-            .flat_map(|(_, served)| served.policy.passes())
+        let works_for = |account| open_fences.iter().any(|open| open.account_epoch == account);
+        let policy = self.policy.iter().filter(|policy| works_for(policy.fence().account_epoch));
+        policy
+            .flat_map(EgressPolicy::passes)
             .filter(|pass| matches!(pass.basis, PassBasis::Approval { .. }))
             .map(|pass| RunGrant { lease: pass.lease, destination: pass.destination.clone(), at: pass.issued_at })
             .collect()
@@ -894,6 +878,60 @@ mod tests {
         state.set_pass_basis(F1.engine_generation, vouched(), &clock);
         assert_eq!(state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open), through);
         assert_eq!(state.held(&open), [], "nothing waits, and nothing was left unanswered");
+    }
+
+    /// What the user allows until the application quits he allows for the address (BR-04), whoever asked: the engine and
+    /// the terminals leave through a proxy each.
+    #[test]
+    fn an_address_allowed_until_quit_is_allowed_on_every_proxy_asked_about_once_and_listed_once() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        assert_eq!((state.register_proxy(F1), state.register_proxy(F1)), (Ok(0), Ok(1)));
+        let (open, api) = ([F1, F1], dest("api.example.com", 443));
+        let (engine, at, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+        let (terminal, then, _) = state.begin_hold(1, F1, &api, &clock, &open, || Some(req("net_2"))).unwrap();
+        assert_eq!(state.held_for(true, &open).len(), 2);
+
+        assert!(state.allow(&engine, &api, dec("dec_1"), &clock, &open).0);
+        assert_eq!(state.held(&open), [], "the one answer is the answer to both");
+        for (proxy, request, started) in [(0, &engine, at), (1, &terminal, then)] {
+            assert_eq!(
+                state.poll_hold(request, proxy, F1, &api, started, &clock, true, &open),
+                Some((HeldGateVerdict::Approved, Vec::new())),
+                "proxy {proxy}"
+            );
+        }
+        assert_eq!(state.register_proxy(F1), Ok(2));
+        assert_eq!(state.judge(2, F1, &api, false), HeldGateVerdict::Approved, "one that is served later");
+
+        let open = [F1, F1, F1];
+        let [grant] = &state.this_run_grants(&open)[..] else { panic!("the page lists what was allowed, once") };
+        let lease = grant.lease;
+        state.withdraw_lease(lease);
+        for proxy in 0..open.len() {
+            let judged = state.judge(proxy, F1, &api, false);
+            assert!(matches!(judged, HeldGateVerdict::NeedsApproval { .. }), "taken back on proxy {proxy}: {judged:?}");
+        }
+    }
+
+    /// What one account allowed never lets a connection of another through, whichever proxy moves on first.
+    #[test]
+    fn an_allowance_ends_with_its_account_on_the_proxies_that_have_not_moved_yet() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        assert_eq!((state.register_proxy(F1), state.register_proxy(F1)), (Ok(0), Ok(1)));
+        let (open, api) = ([F1, F1], dest("api.example.com", 443));
+        let (card, _, _) = state.begin_hold(1, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+        assert!(state.allow(&card, &api, dec("dec_1"), &clock, &open).0);
+
+        // The engine of the next account asks before the terminals were told of it.
+        let next = state.judge(0, ACCT2, &api, false);
+        assert!(matches!(next, HeldGateVerdict::NeedsApproval { .. }), "{next:?}");
+        let open = [ACCT2, F1];
+        let (card, _, _) = state.begin_hold(0, ACCT2, &api, &clock, &open, || Some(req("net_2"))).unwrap();
+        assert!(state.allow(&card, &api, dec("dec_2"), &clock, &open).0);
+        assert_eq!(state.judge(1, F1, &api, false), HeldGateVerdict::DenyUnregistered, "its account is gone");
+        assert_eq!(state.this_run_grants(&open).len(), 1);
     }
 
     #[test]

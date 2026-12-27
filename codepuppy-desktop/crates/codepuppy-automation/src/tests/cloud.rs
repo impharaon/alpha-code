@@ -251,3 +251,117 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     service.delete_task(&id, &harness.ctx()).unwrap();
     assert_eq!(service.cloud_run(&done.job), None);
 }
+
+#[test]
+fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and_queries_runs() {
+    use crate::runner::{
+        BeginCloudWish, CloudCreateReply, CloudCreateWish, CloudScheduleSpec, CloudWish, CloudWishAnswer,
+        CreatedOrphan, CreatedSchedulePurpose, OpenCloudWishAction, TaskOptions,
+    };
+
+    let harness = Harness::at(START);
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let id = automation("auto_make");
+    let task = AutomationTask {
+        id: id.clone(),
+        name: String::from("每日早报"),
+        prompt: String::from("总结"),
+        enabled: true,
+        schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+        catch_up: CatchUpPolicy::default(),
+        anchor: at(START),
+        next_due: None,
+    };
+    let spec = CloudScheduleSpec::of_task(&task, None).unwrap();
+    let wish = CloudWish::Create(Box::new(CloudCreateWish {
+        id: id.clone(),
+        spec: spec.clone(),
+        task_enabled: true,
+        purpose: CreatedSchedulePurpose::Make {
+            task: Box::new(task.clone()),
+            project: None,
+            options: TaskOptions::default(),
+        },
+    }));
+
+    // 1. begin_cloud_wish persists PendingCloudSchedule BEFORE POST leaves; Unclear keeps it, CertainlyNotMade clears it.
+    let BeginCloudWish::Open(open) =
+        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+    else {
+        panic!("expected Open");
+    };
+    assert_eq!(service.pending_cloud_schedules().len(), 1);
+    let OpenCloudWishAction::CreateSchedule { on, purpose, .. } = open.action else {
+        panic!("expected CreateSchedule")
+    };
+    assert!(on);
+
+    let (res, orphan) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose: purpose.clone(),
+            reply: CloudCreateReply::Unclear,
+        },
+        true,
+        &harness.ctx(),
+    );
+    assert!(res.is_ok() && orphan.is_none());
+    assert_eq!(service.pending_cloud_schedules().len(), 1, "Unclear reply keeps pending entry on disk");
+
+    let (res, _) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose: purpose.clone(),
+            reply: CloudCreateReply::CertainlyNotMade,
+        },
+        true,
+        &harness.ctx(),
+    );
+    assert!(res.is_ok() && service.pending_cloud_schedules().is_empty(), "definite refusal clears pending entry");
+
+    // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
+    service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap();
+    let (res, orphan) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose: purpose.clone(),
+            reply: CloudCreateReply::Made(Box::new(place("sch_9"))),
+        },
+        false,
+        &harness.ctx(),
+    );
+    assert!(res.unwrap().stale_epoch && orphan.is_none() && service.task(&id).is_none());
+    assert_eq!(service.pending_cloud_schedules()[0].schedule, Some(CloudScheduleId::new("sch_9").unwrap()));
+
+    // 3. Made arriving under current epoch when storage fails returns CreatedOrphan for immediate teardown.
+    harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    let (res, orphan) = service.settle_cloud_wish(
+        CloudWishAnswer::Created {
+            account: account("acct_a"),
+            id: id.clone(),
+            purpose,
+            reply: CloudCreateReply::Made(Box::new(place("sch_10"))),
+        },
+        true,
+        &harness.ctx(),
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        orphan,
+        Some(CreatedOrphan {
+            account: account("acct_a"),
+            automation: id,
+            schedule: CloudScheduleId::new("sch_10").unwrap(),
+        })
+    );
+
+    // 4. CloudRun::with_queried_state maps 404 -> Failed, transient -> kept, terminal -> never regresses.
+    let active = run("job_q", START, CloudJobState::Running);
+    assert_eq!(active.clone().with_queried_state(Err(false)).state, CloudJobState::Running);
+    assert_eq!(active.with_queried_state(Err(true)).state, CloudJobState::Failed);
+    let ended = run("job_done", START, CloudJobState::Completed);
+    assert_eq!(ended.with_queried_state(Ok(CloudJobState::Running)).state, CloudJobState::Completed);
+}

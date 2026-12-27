@@ -5,18 +5,16 @@
 use std::path::Path;
 
 use codepuppy_automation::{
-    AutomationContext, AutomationService, AutomationTask, BeginCloudWish, CloudJobState, CloudLedgerRecord,
-    CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudScheduleSpec, CloudTurn, CloudWish,
-    CloudWishAnswer, CreatedOrphan, DomainError as LedgerError, InFlightCloudWishes, OpenCloudWish,
-    OpenCloudWishAction, OrphanRemaining, SettledCloudWish, TaskEdit, TaskOptions,
+    AutomationContext, AutomationService, AutomationTask, BeginCloudWish, CloudCreateReply, CloudCreateWish,
+    CloudJobState, CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudScheduleSpec,
+    CloudTurn, CloudWish, CloudWishAnswer, CreatedOrphan, CreatedSchedulePurpose, DomainError as LedgerError,
+    InFlightCloudWishes, OpenCloudWish, OpenCloudWishAction, OrphanRemaining, SettledCloudWish, TaskEdit, TaskOptions,
 };
 use codepuppy_cloud::schedules::{
     KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
-use codepuppy_contracts::entities::{
-    AccountId, ArtifactId, AutomationId, CloudJobId, CloudScheduleId, PreviewResourceRef,
-};
+use codepuppy_contracts::entities::{AccountId, ArtifactId, AutomationId, CloudJobId, PreviewResourceRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
@@ -29,6 +27,7 @@ use crate::bindings::account::account_name;
 use crate::bindings::automation::cloud_schedule_refusal as refusal;
 
 type Said<T> = Result<T, CloudError>;
+type Answered = Arc<dyn Fn(&mut Own<'_, AutomationScope>, Result<(), HostError>) -> Option<HostError> + Send + Sync>;
 
 fn of_another(name: String) -> HostError {
     AutomationError::Domain(LedgerError::OfAnotherAccount(name)).into()
@@ -177,46 +176,6 @@ fn save_made(desk: &CloudDesk, run: CloudRun, says: Option<String>) -> CloudRun 
     run.with_saved_files(listed.len(), paths, missing, awaits, local_blocked)
 }
 
-enum CloudOutcome<T> {
-    Done(T),
-    CertainlyNotMade(CloudError),
-    Failed(CloudError),
-}
-
-impl<T> From<Said<T>> for CloudOutcome<T> {
-    fn from(result: Said<T>) -> Self {
-        result.map_or_else(Self::Failed, Self::Done)
-    }
-}
-
-impl From<ScheduleCreation> for CloudOutcome<KeptSchedule> {
-    fn from(creation: ScheduleCreation) -> Self {
-        match creation {
-            ScheduleCreation::Made(kept) => Self::Done(kept),
-            ScheduleCreation::CertainlyNotMade(error) => Self::CertainlyNotMade(error),
-            ScheduleCreation::Unclear(error) => Self::Failed(error),
-        }
-    }
-}
-
-type AskCloud<T> = Box<dyn FnOnce(&CloudDesk) -> CloudOutcome<T> + Send>;
-type Answered = Arc<dyn Fn(&mut Own<'_, AutomationScope>, Result<(), HostError>) -> Option<HostError> + Send + Sync>;
-
-/// One press that the cloud answers first.
-struct Asked<T> {
-    window: WindowId,
-    press: Press,
-    makes: Option<AutomationId>,
-    work: AskCloud<T>,
-    record: Box<dyn FnOnce(T, CloudOwner) -> LedgerChange + Send>,
-    undo: fn(&T) -> Option<CloudScheduleId>,
-    settled: Answered,
-}
-
-const fn stays<T>(_: &T) -> Option<CloudScheduleId> {
-    None
-}
-
 fn in_ledger_change(
     act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<(), LedgerError> + Send + 'static,
 ) -> LedgerChange {
@@ -233,6 +192,27 @@ fn save_unasked(
 
 fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAnswer, Option<CloudError>)> {
     match wish.action {
+        OpenCloudWishAction::CreateSchedule { id, spec, on, purpose } => {
+            let form = schedule_form(&spec);
+            let (reply, err) = match desk.run(|jobs, plan, ctx| Ok(jobs.create_schedule(&id, &form, on, plan, ctx))) {
+                Ok(ScheduleCreation::Made(kept)) => {
+                    (CloudCreateReply::Made(Box::new(place_of(&kept, &wish.owner))), None)
+                }
+                Ok(ScheduleCreation::CertainlyNotMade(err)) => (CloudCreateReply::CertainlyNotMade, Some(err)),
+                Ok(ScheduleCreation::Unclear(err)) | Err(err) => (CloudCreateReply::Unclear, Some(err)),
+            };
+            Ok((CloudWishAnswer::Created { account: wish.owner.account, id, purpose, reply }, err))
+        }
+        OpenCloudWishAction::ChangeSchedule { id, schedule, spec, edit } => {
+            let form = schedule_form(&spec);
+            let kept =
+                desk.run(|jobs, plan, ctx| jobs.change_schedule(&schedule, &form, spec.timed_anew, plan, ctx))?;
+            Ok((CloudWishAnswer::Changed { id, edit, place: Box::new(place_of(&kept, &wish.owner)) }, None))
+        }
+        OpenCloudWishAction::TurnSchedule { id, schedule, on, enabled } => {
+            let kept = desk.run(|jobs, plan, ctx| jobs.turn_schedule(&schedule, on, plan, ctx))?;
+            Ok((CloudWishAnswer::Turned { id, enabled, place: Box::new(place_of(&kept, &wish.owner)) }, None))
+        }
         OpenCloudWishAction::PauseAll { paused, turns } => {
             let pairs: Vec<_> = turns.into_iter().map(|CloudTurn { id, schedule, on }| (id, schedule, on)).collect();
             let (stand, turned) =
@@ -300,123 +280,6 @@ impl HostCore {
         Ok(place.map_err(AutomationError::Domain)?.cloned())
     }
 
-    fn ask_cloud<T: Send + 'static>(&mut self, asked: Asked<T>) -> Result<(), HostError> {
-        let Asked { window, press, makes, work, record, undo, settled } = asked;
-        let epoch = self.automation.changes.asked_under(window, &press).unwrap_or(self.account.epoch());
-        let desk = Arc::new(self.free_cloud_desk_of(epoch)?);
-        let owner = cloud_owner(&self.account);
-        let makes = owner.as_ref().map(|owner| owner.account.clone()).zip(makes);
-        let (cloud_lost_press, cloud_lost_makes) = (press.clone(), makes.clone());
-        let (cloud_makes, cloud_settled, cloud_press) = (makes.clone(), Arc::clone(&settled), press.clone());
-        let cloud_work = move || -> Settle<AutomationScope> {
-            let outcome = work(&desk);
-            Box::new(move |own, _, effects| {
-                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
-                let fail_with = |own: &mut Own<'_, AutomationScope>, err: CloudError| {
-                    own.finish_cloud_make(cloud_makes.as_ref());
-                    let failure = cloud_settled(own, Err(refusal(err)));
-                    own.end_press(Some(window), Some(&cloud_press));
-                    failure
-                };
-                let (said, owner, made_id) = match (outcome, owner) {
-                    (CloudOutcome::Done(said), Some(owner)) => {
-                        let made_id = undo(&said);
-                        if made_id.is_none() || desk.is_current() {
-                            (said, owner, made_id)
-                        } else {
-                            if let (Some((acc, auto_id)), Some(sch)) = (cloud_makes.clone(), made_id) {
-                                save_unasked(own, effects, move |s, c| {
-                                    s.update_pending_cloud_schedule(&acc, &auto_id, Some(sch), Vec::new(), c)
-                                });
-                            }
-                            return fail_with(own, CloudError::StaleEpoch);
-                        }
-                    }
-                    (CloudOutcome::CertainlyNotMade(error), _) => {
-                        if desk.is_current()
-                            && let Some((acc, auto_id)) = cloud_makes.clone()
-                        {
-                            save_unasked(own, effects, move |s, c| s.clear_pending_cloud_schedule(&acc, &auto_id, c));
-                        }
-                        return fail_with(own, if desk.is_current() { error } else { CloudError::StaleEpoch });
-                    }
-                    (CloudOutcome::Failed(error), _) => {
-                        return fail_with(own, if desk.is_current() { error } else { CloudError::StaleEpoch });
-                    }
-                    (CloudOutcome::Done(_), None) => return fail_with(own, CloudError::StaleEpoch),
-                };
-                let within: &[Scope] = if made_id.is_some() { &[Scope::Account] } else { &[] };
-                let (recorded_makes, lost_makes) = (cloud_makes.clone(), cloud_makes);
-                let (unwritten_desk, lost_desk) = (Arc::clone(&desk), Arc::clone(&desk));
-                let (unwritten_id, lost_id, ended) = (made_id.clone(), made_id, cloud_press.clone());
-                let says = Arc::clone(&cloud_settled);
-                let job = AutomationJob {
-                    window: Some(window),
-                    press: Some(cloud_press),
-                    change: record(said, owner),
-                    settled: Box::new(move |own, effects, result| {
-                        own.finish_cloud_make(recorded_makes.as_ref());
-                        if result.is_err()
-                            && let (Some((acc, auto_id)), Some(sch)) = (recorded_makes, unwritten_id)
-                        {
-                            let orphan = CreatedOrphan { account: acc, automation: auto_id, schedule: sch };
-                            reconcile_orphan_now(effects, unwritten_desk, orphan);
-                        }
-                        cloud_settled(own, result.map_err(HostError::from))
-                    }),
-                };
-                let job = own.job(job, None).within(within).if_lost(move |own, standing, effects| {
-                    own.finish_cloud_make(lost_makes.as_ref());
-                    if !standing.is_current() {
-                        if let (Some((acc, auto_id)), Some(sch)) = (lost_makes, lost_id) {
-                            save_unasked(own, effects, move |s, c| {
-                                s.update_pending_cloud_schedule(&acc, &auto_id, Some(sch), Vec::new(), c)
-                            });
-                        }
-                        says(own, Err(CloudError::StaleEpoch.into()));
-                    } else if let (Some((acc, auto_id)), Some(sch)) = (lost_makes, lost_id) {
-                        let orphan = CreatedOrphan { account: acc, automation: auto_id, schedule: sch };
-                        reconcile_orphan_now(effects, lost_desk, orphan);
-                    }
-                    own.end_press(Some(window), Some(&ended));
-                    effects.look_again(AutomationEffect::ReadBack);
-                });
-                effects.go_on(job);
-                None
-            })
-        };
-        let cloud_job = Job::on(LaneName::Cloud, cloud_work).asked_in(window).within(&[]).if_lost(move |own, _, _| {
-            own.finish_cloud_make(cloud_lost_makes.as_ref());
-            own.end_press(Some(window), Some(&cloud_lost_press));
-        });
-        let Some(entry) = makes else { return Ok(self.submit(cloud_job)?) };
-        let (acc, auto_id) = entry.clone();
-        let (fail_press, pre_lost_press) = (press.clone(), press);
-        let pre_write = AutomationJob {
-            window: Some(window),
-            press: None,
-            change: Box::new(move |host, ids, clock| {
-                host.in_ledger(ids, clock, |service, ctx| service.note_pending_cloud_schedule(acc, auto_id, ctx))
-            }),
-            settled: Box::new(move |own, effects, pre_result| {
-                if let Err(error) = pre_result {
-                    let failure = settled(own, Err(error.into()));
-                    own.end_press(Some(window), Some(&fail_press));
-                    return failure;
-                }
-                own.in_flight_cloud_makes.push(entry);
-                effects.go_on(cloud_job);
-                None
-            }),
-        };
-        self.sync_automation_context();
-        let pre_write = self.automation.job(pre_write, None).if_lost(move |own, _, effects| {
-            own.end_press(Some(window), Some(&pre_lost_press));
-            effects.look_again(AutomationEffect::ReadBack);
-        });
-        Ok(self.submit(pre_write)?)
-    }
-
     /// Makes `task` in the cloud, and then here.
     pub(super) fn make_in_cloud(
         &mut self,
@@ -425,46 +288,27 @@ impl HostCore {
         project: Option<CanonicalDirectory>,
         options: TaskOptions,
     ) -> Result<(), HostError> {
-        let form = schedule_form(&require_spec(CloudScheduleSpec::of_task(&task, None))?);
-        let on = self.automations().service().map_or(task.enabled, |s| s.cloud_schedule_enabled(task.enabled));
-        let (id, made) = (task.id.clone(), task.id.clone());
-        self.ask_cloud(Asked {
-            window,
-            press: Press::Make,
-            makes: Some(id.clone()),
-            work: Box::new(move |desk| {
-                desk.run(|jobs, plan, ctx| Ok(jobs.create_schedule(&id, &form, on, plan, ctx)))
-                    .map_or_else(CloudOutcome::Failed, CloudOutcome::from)
-            }),
-            record: Box::new(move |kept, owner| {
-                in_ledger_change(move |s, c| s.add_in_cloud(task, project, options, place_of(&kept, &owner), c))
-            }),
-            undo: |kept| Some(kept.id.clone()),
-            settled: Arc::new(move |own, result| own.made(window, made.clone(), result)),
-        })
+        let spec = require_spec(CloudScheduleSpec::of_task(&task, None))?;
+        let (id, made, task_enabled) = (task.id.clone(), task.id.clone(), task.enabled);
+        let purpose = CreatedSchedulePurpose::Make { task: Box::new(task), project, options };
+        let wish = CloudWish::Create(Box::new(CloudCreateWish { id, spec, task_enabled, purpose }));
+        let settled: Answered = Arc::new(move |own, result| own.made(window, made.clone(), result));
+        self.run_cloud_wish(window, Press::Make, wish, settled)
     }
 
     /// Has the cloud start the automation `id` from now on.
     pub(super) fn move_to_cloud(&mut self, window: WindowId, id: AutomationId, ticket: u64) -> Result<(), HostError> {
         let service = self.automations().service().ok_or(AutomationError::Domain(LedgerError::UnknownAutomation))?;
-        let form =
-            schedule_form(&require_spec(service.cloud_schedule_spec(&id, None).map_err(AutomationError::Domain)?)?);
-        let enabled = service.task(&id).is_some_and(|task| task.enabled);
-        let (moved, on) = (id.clone(), service.cloud_schedule_enabled(enabled));
-        self.ask_cloud(Asked {
-            window,
-            press: Press::Save(ticket),
-            makes: Some(id.clone()),
-            work: Box::new(move |desk| {
-                desk.run(|jobs, plan, ctx| Ok(jobs.create_schedule(&moved, &form, on, plan, ctx)))
-                    .map_or_else(CloudOutcome::Failed, CloudOutcome::from)
-            }),
-            record: Box::new(move |kept, owner| {
-                in_ledger_change(move |s, c| s.move_task(&id, Some(place_of(&kept, &owner)), c))
-            }),
-            undo: |kept| Some(kept.id.clone()),
-            settled: Arc::new(move |own, result| own.saved(window, ticket, result)),
-        })
+        let spec = require_spec(service.cloud_schedule_spec(&id, None).map_err(AutomationError::Domain)?)?;
+        let task_enabled = service.task(&id).is_some_and(|task| task.enabled);
+        let wish = CloudWish::Create(Box::new(CloudCreateWish {
+            id,
+            spec,
+            task_enabled,
+            purpose: CreatedSchedulePurpose::MoveToCloud,
+        }));
+        let settled: Answered = Arc::new(move |own, result| own.saved(window, ticket, result));
+        self.run_cloud_wish(window, Press::Save(ticket), wish, settled)
     }
 
     /// Has this computer start the automation `id` again, persisting the bring-home wish first and gathering
@@ -485,25 +329,9 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let service = self.automations().service().ok_or(AutomationError::Domain(LedgerError::UnknownAutomation))?;
         let spec = require_spec(service.cloud_schedule_spec(&id, Some(&edit)).map_err(AutomationError::Domain)?)?;
-        let (form, timed_anew) = (schedule_form(&spec), spec.timed_anew);
-        self.ask_cloud(Asked {
-            window,
-            press: Press::Save(ticket),
-            makes: None,
-            work: Box::new(move |desk| {
-                CloudOutcome::from(
-                    desk.run(|jobs, plan, ctx| jobs.change_schedule(&place.schedule, &form, timed_anew, plan, ctx)),
-                )
-            }),
-            record: Box::new(move |kept, owner| {
-                in_ledger_change(move |s, c| {
-                    s.update_task(&id, edit, c)?;
-                    s.move_task(&id, Some(place_of(&kept, &owner)), c)
-                })
-            }),
-            undo: stays,
-            settled: Arc::new(move |own, result| own.saved(window, ticket, result)),
-        })
+        let wish = CloudWish::Change { id, schedule: place.schedule, edit: Box::new(edit), spec };
+        let settled: Answered = Arc::new(move |own, result| own.saved(window, ticket, result));
+        self.run_cloud_wish(window, Press::Save(ticket), wish, settled)
     }
 
     /// Switches the automation `id` on or off, where it is kept. One the cloud does not have any more is made
@@ -524,47 +352,20 @@ impl HostCore {
         enabled: bool,
     ) -> Result<(), HostError> {
         let press = Press::Enable(id.clone());
-        let on = self.automations().service().map_or(enabled, |s| s.cloud_schedule_enabled(enabled));
+        let on = self.automations().service().map_or(enabled, |service| service.cloud_schedule_enabled(enabled));
         let Some(place) = self.cloud_place_now(&id)?.filter(|place| on || !place.is_gone()) else {
             return self.automation_job(AutomationJob::pressed(window, press, move |host, ids, clock| {
                 host.set_enabled(&id, enabled, ids, clock)
             }));
         };
-        let anew = if place.is_gone() {
+        let recreate = if place.is_gone() {
             let service =
                 self.automations().service().ok_or(AutomationError::Domain(LedgerError::UnknownAutomation))?;
-            Some(schedule_form(&require_spec(
-                service.cloud_schedule_spec(&id, None).map_err(AutomationError::Domain)?,
-            )?))
+            Some(require_spec(service.cloud_schedule_spec(&id, None).map_err(AutomationError::Domain)?)?)
         } else {
             None
         };
-        let turned = id.clone();
-        self.ask_cloud(Asked {
-            window,
-            press,
-            makes: anew.is_some().then(|| id.clone()),
-            work: Box::new(move |desk| match &anew {
-                Some(form) => {
-                    match desk.run(|jobs, plan, ctx| Ok(jobs.create_schedule(&turned, form, on, plan, ctx))) {
-                        Ok(ScheduleCreation::Made(kept)) => CloudOutcome::Done((kept, true)),
-                        Ok(ScheduleCreation::CertainlyNotMade(err)) => CloudOutcome::CertainlyNotMade(err),
-                        Ok(ScheduleCreation::Unclear(err)) | Err(err) => CloudOutcome::Failed(err),
-                    }
-                }
-                None => CloudOutcome::from(desk.run(|jobs, plan, ctx| {
-                    jobs.turn_schedule(&place.schedule, on, plan, ctx).map(|kept| (kept, false))
-                })),
-            }),
-            record: Box::new(move |(kept, _), owner| {
-                in_ledger_change(move |s, c| {
-                    s.set_enabled(&id, enabled, c)?;
-                    s.move_task(&id, Some(place_of(&kept, &owner)), c)
-                })
-            }),
-            undo: |(kept, is_new)| is_new.then(|| kept.id.clone()),
-            settled: Arc::new(|_, result| result.err()),
-        })
+        self.run_cloud_wish(window, press, CloudWish::Turn { id, enabled, recreate }, Arc::new(|_, r| r.err()))
     }
 
     /// Pauses all automations, or lets them go on. A second press waits for the first.
@@ -625,23 +426,25 @@ impl HostCore {
         let (asker, owner) = (self.account.signed_in(), cloud_owner(&self.account));
         let slot: Arc<Mutex<Option<BeginCloudWish>>> = Arc::default();
         let pre_slot = Arc::clone(&slot);
-        let release = |own: &mut Own<'_, AutomationScope>, w: &CloudWish| match w.task() {
-            Some(id) => own.finish_task_wish(id),
-            None => own.in_flight_pause = false,
-        };
-        let abort_in_ledger = |own: &mut Own<'_, AutomationScope>, effects: &mut Effects, w: CloudWish| {
-            if matches!(w, CloudWish::PauseAll(_)) {
-                save_unasked(own, effects, move |s, c| s.abort_cloud_wish(&w, c));
+        let release = |own: &mut Own<'_, AutomationScope>,
+                       make: Option<&(AccountId, AutomationId)>,
+                       task: Option<&AutomationId>,
+                       pause: bool| {
+            own.finish_cloud_make(make);
+            if let Some(id) = task {
+                own.finish_task_wish(id);
+            }
+            if pause {
+                own.in_flight_pause = false;
             }
         };
-        let (pre_wish, cloud_wish, lost_wish) = (wish.clone(), wish.clone(), wish);
         let (fail_press, cloud_press, lost_press) = (press.clone(), press.clone(), press);
         let pre_write = AutomationJob {
             window: Some(window),
             press: None,
             change: in_ledger_change(move |s, ctx| {
                 *pre_slot.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(s.begin_cloud_wish(pre_wish, owner, asker.as_ref(), ctx)?);
+                    Some(s.begin_cloud_wish(wish, owner, asker.as_ref(), ctx)?);
                 Ok(())
             }),
             settled: Box::new(move |own, effects, pre_result| {
@@ -666,64 +469,111 @@ impl HostCore {
                         return failure;
                     }
                 };
-                match cloud_wish.task() {
-                    Some(id) => own.in_flight_task_wishes.push(id.clone()),
-                    None => own.in_flight_pause = true,
+                let in_flight_make = open_wish.in_flight_make();
+                let in_flight_task = open_wish.in_flight_task();
+                let pause_want = open_wish.pause_want();
+                let in_flight_pause = pause_want.is_some();
+                let counts_as_look = open_wish.counts_as_schedule_look();
+                if let Some(entry) = &in_flight_make {
+                    own.in_flight_cloud_makes.push(entry.clone());
                 }
-                let (lost_c_wish, lost_c_press) = (cloud_wish.clone(), cloud_press.clone());
+                if let Some(id) = &in_flight_task {
+                    own.in_flight_task_wishes.push(id.clone());
+                }
+                if in_flight_pause {
+                    own.in_flight_pause = true;
+                }
+                let (lost_c_make, lost_c_task, lost_c_press) =
+                    (in_flight_make.clone(), in_flight_task.clone(), cloud_press.clone());
                 let cloud_settled = Arc::clone(&settled);
                 let cloud_work = move || -> Settle<AutomationScope> {
                     let outcome = execute_open_wish(&desk, open_wish);
                     Box::new(move |own, _, effects| {
                         effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
-                        if !desk.is_current() {
-                            release(own, &cloud_wish);
-                            abort_in_ledger(own, effects, cloud_wish);
-                            own.view.note_schedule_attempt(own.clock.as_ref(), epoch);
-                            let failure = cloud_settled(own, Err(CloudError::StaleEpoch.into()));
-                            own.end_press(Some(window), Some(&cloud_press));
-                            return failure;
-                        }
+                        let is_current = desk.is_current();
                         let (answer, cloud_err) = match outcome {
                             Ok(out) => out,
                             Err(err) => {
-                                release(own, &cloud_wish);
-                                own.view.note_schedule_attempt(own.clock.as_ref(), epoch);
-                                let failure = cloud_settled(own, Err(refusal(err)));
+                                release(own, in_flight_make.as_ref(), in_flight_task.as_ref(), in_flight_pause);
+                                if counts_as_look {
+                                    own.view.note_schedule_attempt(own.clock.as_ref(), epoch);
+                                }
+                                let err = if is_current { refusal(err) } else { CloudError::StaleEpoch.into() };
+                                let failure = cloud_settled(own, Err(err));
                                 own.end_press(Some(window), Some(&cloud_press));
                                 return failure;
                             }
                         };
-                        let res_slot: Arc<Mutex<SettledCloudWish>> = Arc::default();
+                        let lost_orphan = answer.created_orphan();
+                        let within: &[Scope] = if lost_orphan.is_some() { &[Scope::Account] } else { &[] };
+                        let res_slot: Arc<Mutex<(SettledCloudWish, Option<CreatedOrphan>)>> = Arc::default();
                         let res_out = Arc::clone(&res_slot);
-                        let (done_wish, lost_f_wish, lost_f_press) =
-                            (cloud_wish.clone(), cloud_wish, cloud_press.clone());
+                        let (done_make, lost_f_make) = (in_flight_make.clone(), in_flight_make);
+                        let (done_task, lost_f_task) = (in_flight_task.clone(), in_flight_task);
+                        let (unwritten_desk, lost_desk) = (Arc::clone(&desk), Arc::clone(&desk));
+                        let (says_lost, lost_f_press) = (Arc::clone(&cloud_settled), cloud_press.clone());
                         let finish = AutomationJob {
                             window: Some(window),
                             press: Some(cloud_press),
                             change: in_ledger_change(move |s, c| {
-                                *res_slot.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    s.settle_cloud_wish(answer, c)?;
-                                Ok(())
+                                let (settled_res, orphan) = s.settle_cloud_wish(answer, is_current, c);
+                                match settled_res {
+                                    Ok(done) => {
+                                        *res_slot.lock().unwrap_or_else(PoisonError::into_inner) = (done, orphan);
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        *res_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                            (SettledCloudWish::default(), orphan);
+                                        Err(err)
+                                    }
+                                }
                             }),
-                            settled: Box::new(move |own, _, res| {
-                                release(own, &done_wish);
-                                own.view.note_schedule_attempt(own.clock.as_ref(), epoch);
-                                let done = std::mem::take(&mut *res_out.lock().unwrap_or_else(PoisonError::into_inner));
+                            settled: Box::new(move |own, effects, res| {
+                                release(own, done_make.as_ref(), done_task.as_ref(), in_flight_pause);
+                                if counts_as_look {
+                                    own.view.note_schedule_attempt(own.clock.as_ref(), epoch);
+                                }
+                                let (done, orphan) =
+                                    std::mem::take(&mut *res_out.lock().unwrap_or_else(PoisonError::into_inner));
+                                if let Some(orphan) = orphan {
+                                    reconcile_orphan_now(effects, unwritten_desk, orphan);
+                                }
                                 if let Some(id) = &done.deleted {
                                     own.left_by_all(id);
                                 }
-                                let outcome = match (cloud_err, res) {
-                                    (Some(err), _) => Err(refusal(err)),
-                                    (None, Ok(())) => Ok(()),
-                                    (None, Err(err)) => Err(err.into()),
+                                let outcome = if done.stale_epoch {
+                                    Err(CloudError::StaleEpoch.into())
+                                } else if let Some(err) = cloud_err {
+                                    Err(if is_current { refusal(err) } else { CloudError::StaleEpoch.into() })
+                                } else {
+                                    res.map_err(HostError::from)
                                 };
                                 cloud_settled(own, outcome).or_else(|| done.elsewhere.map(of_another))
                             }),
                         };
-                        let finish = own.job(finish, None).if_lost(move |own, _, effects| {
-                            release(own, &lost_f_wish);
-                            abort_in_ledger(own, effects, lost_f_wish);
+                        let finish = own.job(finish, None).within(within).if_lost(move |own, standing, effects| {
+                            release(own, lost_f_make.as_ref(), lost_f_task.as_ref(), in_flight_pause);
+                            if let Some(want) = pause_want {
+                                save_unasked(own, effects, move |s, c| s.finish_pause_wish(want, false, c));
+                            }
+                            if let Some(orphan) = lost_orphan {
+                                if !standing.is_current() {
+                                    let CreatedOrphan { account, automation, schedule } = orphan;
+                                    save_unasked(own, effects, move |s, c| {
+                                        s.update_pending_cloud_schedule(
+                                            &account,
+                                            &automation,
+                                            Some(schedule),
+                                            Vec::new(),
+                                            c,
+                                        )
+                                    });
+                                    says_lost(own, Err(CloudError::StaleEpoch.into()));
+                                } else {
+                                    reconcile_orphan_now(effects, lost_desk, orphan);
+                                }
+                            }
                             own.end_press(Some(window), Some(&lost_f_press));
                             effects.look_again(AutomationEffect::ReadBack);
                         });
@@ -733,8 +583,10 @@ impl HostCore {
                 };
                 let cloud_job = Job::on(LaneName::Cloud, cloud_work).asked_in(Some(window)).within(&[]).if_lost(
                     move |own, _, effects| {
-                        release(own, &lost_c_wish);
-                        abort_in_ledger(own, effects, lost_c_wish);
+                        release(own, lost_c_make.as_ref(), lost_c_task.as_ref(), in_flight_pause);
+                        if let Some(want) = pause_want {
+                            save_unasked(own, effects, move |s, c| s.finish_pause_wish(want, false, c));
+                        }
                         own.end_press(Some(window), Some(&lost_c_press));
                     },
                 );
@@ -744,7 +596,6 @@ impl HostCore {
         };
         self.sync_automation_context();
         let pre_write = self.automation.job(pre_write, None).if_lost(move |own, _, effects| {
-            release(own, &lost_wish);
             own.end_press(Some(window), Some(&lost_press));
             effects.look_again(AutomationEffect::ReadBack);
         });

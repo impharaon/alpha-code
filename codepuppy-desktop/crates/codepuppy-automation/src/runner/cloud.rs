@@ -362,6 +362,75 @@ pub struct CloudCreateWish {
     pub purpose: CreatedSchedulePurpose,
 }
 
+/// A user wish on cloud-hosted automations persisted or validated in the ledger before contacting the cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudWish {
+    Create(Box<CloudCreateWish>),
+    Change { id: AutomationId, schedule: CloudScheduleId, edit: Box<TaskEdit>, spec: CloudScheduleSpec },
+    Turn { id: AutomationId, enabled: bool, recreate: Option<CloudScheduleSpec> },
+    PauseAll(bool),
+    Remove(AutomationId),
+    BringHome(AutomationId),
+}
+
+/// What the cloud must be asked to carry out for an open wish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenCloudWish {
+    pub owner: CloudOwner,
+    pub elsewhere: Option<String>,
+    pub action: OpenCloudWishAction,
+}
+
+impl OpenCloudWish {
+    pub fn in_flight_make(&self) -> Option<(AccountId, AutomationId)> {
+        match &self.action {
+            OpenCloudWishAction::CreateSchedule { id, .. } => Some((self.owner.account.clone(), id.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn in_flight_task(&self) -> Option<AutomationId> {
+        match &self.action {
+            OpenCloudWishAction::Remove(snap) | OpenCloudWishAction::BringHome(snap) => Some(snap.id.clone()),
+            _ => None,
+        }
+    }
+
+    pub const fn pause_want(&self) -> Option<bool> {
+        match self.action {
+            OpenCloudWishAction::PauseAll { paused, .. } => Some(paused),
+            _ => None,
+        }
+    }
+
+    /// Whether executing this wish already queries or turns the account's cloud schedules and therefore
+    /// resets the background schedule-look timer.
+    pub const fn counts_as_schedule_look(&self) -> bool {
+        matches!(
+            self.action,
+            OpenCloudWishAction::Remove(_) | OpenCloudWishAction::BringHome(_) | OpenCloudWishAction::PauseAll { .. }
+        )
+    }
+}
+
+/// Which cloud operation [`OpenCloudWish`] carries out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenCloudWishAction {
+    CreateSchedule { id: AutomationId, spec: CloudScheduleSpec, on: bool, purpose: CreatedSchedulePurpose },
+    ChangeSchedule { id: AutomationId, schedule: CloudScheduleId, spec: CloudScheduleSpec, edit: Box<TaskEdit> },
+    TurnSchedule { id: AutomationId, schedule: CloudScheduleId, on: bool, enabled: bool },
+    PauseAll { paused: bool, turns: Vec<CloudTurn> },
+    Remove(Box<TaskWishSnapshot>),
+    BringHome(Box<TaskWishSnapshot>),
+}
+
+/// Outcome of persisting or validating a [`CloudWish`] before talking to the cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeginCloudWish {
+    Open(Box<OpenCloudWish>),
+    Settled(SettledCloudWish),
+}
+
 /// Domain classification of a schedule-creation response from the cloud.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudCreateReply {
@@ -378,52 +447,29 @@ pub struct CreatedOrphan {
     pub schedule: CloudScheduleId,
 }
 
-/// A user wish on cloud-hosted automations persisted on disk until the cloud confirms all of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CloudWish {
-    PauseAll(bool),
-    Remove(AutomationId),
-    BringHome(AutomationId),
-}
-
-impl CloudWish {
-    pub const fn task(&self) -> Option<&AutomationId> {
-        match self {
-            Self::PauseAll(_) => None,
-            Self::Remove(id) | Self::BringHome(id) => Some(id),
-        }
-    }
-}
-
-/// What the cloud must be asked to carry out for an open wish persisted in the ledger.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenCloudWish {
-    pub owner: CloudOwner,
-    pub elsewhere: Option<String>,
-    pub action: OpenCloudWishAction,
-}
-
-/// Which persisted cloud operation [`OpenCloudWish`] carries out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpenCloudWishAction {
-    PauseAll { paused: bool, turns: Vec<CloudTurn> },
-    Remove(Box<TaskWishSnapshot>),
-    BringHome(Box<TaskWishSnapshot>),
-}
-
-/// Outcome of persisting a [`CloudWish`] before talking to the cloud.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BeginCloudWish {
-    Open(Box<OpenCloudWish>),
-    Settled(SettledCloudWish),
-}
-
 /// What the cloud answered for an [`OpenCloudWish`], ready for the ledger to settle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudWishAnswer {
+    Created { account: AccountId, id: AutomationId, purpose: CreatedSchedulePurpose, reply: CloudCreateReply },
+    Changed { id: AutomationId, edit: Box<TaskEdit>, place: Box<CloudPlace> },
+    Turned { id: AutomationId, enabled: bool, place: Box<CloudPlace> },
     PauseAll { paused: bool, places: Vec<(AutomationId, CloudPlace)>, succeeded: bool, elsewhere: Option<String> },
     Remove { id: AutomationId, remaining: OrphanRemaining, runs: Vec<CloudRun> },
     BringHome { id: AutomationId, runs: Vec<CloudRun> },
+}
+
+impl CloudWishAnswer {
+    /// Returns the created schedule info when this answer carries a `Made` schedule (for `if_lost` orphan handling).
+    pub fn created_orphan(&self) -> Option<CreatedOrphan> {
+        match self {
+            Self::Created { account, id, reply: CloudCreateReply::Made(place), .. } => Some(CreatedOrphan {
+                account: account.clone(),
+                automation: id.clone(),
+                schedule: place.schedule.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Ledger settlement summary after a [`CloudWish`] completes.
@@ -431,6 +477,7 @@ pub enum CloudWishAnswer {
 pub struct SettledCloudWish {
     pub deleted: Option<AutomationId>,
     pub elsewhere: Option<String>,
+    pub stale_epoch: bool,
 }
 
 /// What a run found out, in words.
@@ -879,11 +926,55 @@ impl AutomationService {
     ) -> Result<BeginCloudWish, DomainError> {
         let owner = owner.ok_or(DomainError::InvalidState)?;
         match wish {
+            CloudWish::Create(create) => {
+                let CloudCreateWish { id, spec, task_enabled, purpose } = *create;
+                if matches!(purpose, CreatedSchedulePurpose::MoveToCloud) && self.task(&id).is_none() {
+                    return Err(DomainError::UnknownAutomation);
+                }
+                let on = self.cloud_schedule_enabled(task_enabled);
+                self.note_pending_cloud_schedule(owner.account.clone(), id.clone(), ctx)?;
+                Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
+                    owner,
+                    elsewhere: None,
+                    action: OpenCloudWishAction::CreateSchedule { id, spec, on, purpose },
+                })))
+            }
+            CloudWish::Change { id, schedule, edit, spec } => Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
+                owner,
+                elsewhere: None,
+                action: OpenCloudWishAction::ChangeSchedule { id, schedule, spec, edit },
+            }))),
+            CloudWish::Turn { id, enabled, recreate } => {
+                let on = self.cloud_schedule_enabled(enabled);
+                let Some(place) = self.cloud_place_for(&id, asker)?.cloned().filter(|p| on || !p.is_gone()) else {
+                    self.set_enabled(&id, enabled, ctx)?;
+                    return Ok(BeginCloudWish::Settled(SettledCloudWish::default()));
+                };
+                if place.is_gone() {
+                    let spec = recreate.ok_or(DomainError::InvalidSchedule)?;
+                    self.note_pending_cloud_schedule(owner.account.clone(), id.clone(), ctx)?;
+                    return Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
+                        owner,
+                        elsewhere: None,
+                        action: OpenCloudWishAction::CreateSchedule {
+                            id,
+                            spec,
+                            on,
+                            purpose: CreatedSchedulePurpose::RecreateGone { enabled },
+                        },
+                    })));
+                }
+                Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
+                    owner,
+                    elsewhere: None,
+                    action: OpenCloudWishAction::TurnSchedule { id, schedule: place.schedule, on, enabled },
+                })))
+            }
             CloudWish::PauseAll(paused) => {
                 let (turns, elsewhere) = self.turns_in_cloud(paused, Some(&owner.account));
                 if turns.is_empty() {
                     self.set_paused(paused, ctx)?;
-                    return Ok(BeginCloudWish::Settled(SettledCloudWish { deleted: None, elsewhere }));
+                    return Ok(BeginCloudWish::Settled(SettledCloudWish { elsewhere, ..SettledCloudWish::default() }));
                 }
                 self.begin_pause_wish(paused, ctx)?;
                 Ok(BeginCloudWish::Open(Box::new(OpenCloudWish {
@@ -900,7 +991,7 @@ impl AutomationService {
                 }))),
                 None => Ok(BeginCloudWish::Settled(SettledCloudWish {
                     deleted: self.task(&id).is_none().then_some(id),
-                    elsewhere: None,
+                    ..SettledCloudWish::default()
                 })),
             },
             CloudWish::BringHome(id) => match self.begin_bring_home_wish(&id, owner.clone(), asker, ctx)? {
@@ -914,37 +1005,92 @@ impl AutomationService {
         }
     }
 
-    /// Commits or rolls back a persisted [`CloudWish`] in the ledger from what the cloud answered.
+    /// Commits or rolls back a [`CloudWishAnswer`] in the ledger, returning `(outcome, created_orphan_if_unwritten)`.
     pub fn settle_cloud_wish(
         &mut self,
         answer: CloudWishAnswer,
+        is_current: bool,
         ctx: &AutomationContext<'_>,
-    ) -> Result<SettledCloudWish, DomainError> {
+    ) -> (Result<SettledCloudWish, DomainError>, Option<CreatedOrphan>) {
         match answer {
-            CloudWishAnswer::PauseAll { paused, places, succeeded, elsewhere } => {
-                for (id, place) in places {
-                    self.move_task(&id, Some(place), ctx)?;
+            CloudWishAnswer::Created { account, id, purpose, reply } => match (reply, is_current) {
+                (CloudCreateReply::Made(place), false) => (
+                    self.update_pending_cloud_schedule(&account, &id, Some(place.schedule), Vec::new(), ctx)
+                        .map(|()| SettledCloudWish { stale_epoch: true, ..SettledCloudWish::default() }),
+                    None,
+                ),
+                (CloudCreateReply::CertainlyNotMade, true) => {
+                    (self.clear_pending_cloud_schedule(&account, &id, ctx).map(|()| SettledCloudWish::default()), None)
                 }
-                self.finish_pause_wish(paused, succeeded, ctx)?;
-                Ok(SettledCloudWish { deleted: None, elsewhere: succeeded.then_some(elsewhere).flatten() })
+                (CloudCreateReply::CertainlyNotMade, false) | (CloudCreateReply::Unclear, _) => {
+                    (Ok(SettledCloudWish { stale_epoch: !is_current, ..SettledCloudWish::default() }), None)
+                }
+                (CloudCreateReply::Made(place), true) => {
+                    let schedule = place.schedule.clone();
+                    let res = match purpose {
+                        CreatedSchedulePurpose::Make { task, project, options } => {
+                            self.add_in_cloud(*task, project, options, *place, ctx)
+                        }
+                        CreatedSchedulePurpose::MoveToCloud => self.move_task(&id, Some(*place), ctx),
+                        CreatedSchedulePurpose::RecreateGone { enabled } => {
+                            self.set_enabled(&id, enabled, ctx).and_then(|()| self.move_task(&id, Some(*place), ctx))
+                        }
+                    };
+                    let orphan = res.is_err().then_some(CreatedOrphan { account, automation: id, schedule });
+                    (res.map(|()| SettledCloudWish::default()), orphan)
+                }
+            },
+            CloudWishAnswer::Changed { id, edit, place } => (
+                self.update_task(&id, *edit, ctx)
+                    .and_then(|()| self.move_task(&id, Some(*place), ctx))
+                    .map(|()| SettledCloudWish::default()),
+                None,
+            ),
+            CloudWishAnswer::Turned { id, enabled, place } => (
+                self.set_enabled(&id, enabled, ctx)
+                    .and_then(|()| self.move_task(&id, Some(*place), ctx))
+                    .map(|()| SettledCloudWish::default()),
+                None,
+            ),
+            CloudWishAnswer::PauseAll { paused, places, succeeded, elsewhere } => {
+                if !is_current {
+                    return (
+                        self.finish_pause_wish(paused, false, ctx)
+                            .map(|()| SettledCloudWish { stale_epoch: true, ..SettledCloudWish::default() }),
+                        None,
+                    );
+                }
+                for (id, place) in places {
+                    if let Err(err) = self.move_task(&id, Some(place), ctx) {
+                        return (Err(err), None);
+                    }
+                }
+                (
+                    self.finish_pause_wish(paused, succeeded, ctx).map(|()| SettledCloudWish {
+                        elsewhere: succeeded.then_some(elsewhere).flatten(),
+                        ..SettledCloudWish::default()
+                    }),
+                    None,
+                )
             }
             CloudWishAnswer::Remove { id, remaining, runs } => {
-                let deleted = self.settle_remove_task(&id, remaining, runs, ctx)?;
-                Ok(SettledCloudWish { deleted: deleted.then_some(id), elsewhere: None })
+                if !is_current {
+                    return (Ok(SettledCloudWish { stale_epoch: true, ..SettledCloudWish::default() }), None);
+                }
+                (
+                    self.settle_remove_task(&id, remaining, runs, ctx).map(|deleted| SettledCloudWish {
+                        deleted: deleted.then_some(id),
+                        ..SettledCloudWish::default()
+                    }),
+                    None,
+                )
             }
             CloudWishAnswer::BringHome { id, runs } => {
-                self.settle_bring_home(&id, runs, ctx)?;
-                Ok(SettledCloudWish::default())
+                if !is_current {
+                    return (Ok(SettledCloudWish { stale_epoch: true, ..SettledCloudWish::default() }), None);
+                }
+                (self.settle_bring_home(&id, runs, ctx).map(|()| SettledCloudWish::default()), None)
             }
-        }
-    }
-
-    /// Releases a `PauseAll` wish whose background job ended or changed epoch before cloud settlement;
-    /// per-task `Remove` and `BringHome` wishes remain on disk for their owner account's reconciliation.
-    pub fn abort_cloud_wish(&mut self, wish: &CloudWish, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        match wish {
-            CloudWish::PauseAll(paused) => self.finish_pause_wish(*paused, false, ctx),
-            CloudWish::Remove(_) | CloudWish::BringHome(_) => Ok(()),
         }
     }
 

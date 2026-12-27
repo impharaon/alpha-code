@@ -6,10 +6,14 @@
 
 #[path = "../support/candidate.rs"]
 mod candidate;
+#[path = "../support/computer.rs"]
+mod computer;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/matrix.rs"]
 mod matrix;
 #[path = "../support/packaged.rs"]
@@ -20,6 +24,8 @@ mod packages;
 mod production;
 #[path = "../support/rail.rs"]
 mod rail;
+#[path = "../support/sockets.rs"]
+mod sockets;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -629,4 +635,238 @@ fn a_subagent_keeps_the_tier_of_the_step_that_drives_it() {
     let seen = "子代理的第一条命令等在外面时提交只读，再对话的下一条消息写两个文件，随后子代理再写它第二步的两个文件。";
     counted("a_subagent_keeps_the_tier_of_the_step_that_drives_it", "driven", tiers, seen, &facts);
     run.quits();
+}
+
+/// `staleChild`: two subagents begin under an unsandboxed step; one finishes across a package-triggered reload while
+/// the other stays blocked. After the user submits read-only, continuing the finished child runs in read-only while the
+/// still-running subagent finishes unsandboxed.
+/// Stand-in note: local model gateway scripts both subagents and the follow-up; real packaged engine and host unfence
+/// policy decide both child sessions.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn a_finished_subagent_never_lets_a_later_step_leave_the_fence() {
+    let tiers = [PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly];
+    let bench = Bench::new("stale-child");
+    let mut run = Run::start(&bench);
+    run.picks(tiers[0]);
+    let [next, still_driven, stale_signs, running_signs] = [run.pair(), run.pair(), run.pair(), run.pair()];
+    let wait_call = |signs: &Pair| {
+        let [go, began] = signs.0.each_ref().map(|sign| sign.display().to_string());
+        let command = format!("touch '{began}'; until [ -e '{go}' ]; do sleep 0.1; done");
+        ("shell", json!({ "command": command, "description": "wait" }))
+    };
+    let stale_task = tools_of(&[&[wait_call(&stale_signs)]]);
+    let running_task = tools_of(&[&[wait_call(&running_signs)], &still_driven.calls("shell")]);
+    let launch = [
+        ("subagent", json!({ "agent": "general", "description": "stale child", "prompt": stale_task })),
+        ("subagent", json!({ "agent": "general", "description": "running child", "prompt": running_task })),
+    ];
+    run.types(&tools_of(&[&launch]), "conversation/send");
+    run.wait("both subagents started", |_| stale_signs.0[1].exists() && running_signs.0[1].exists());
+    let is_idle = Rc::clone(&run.chat);
+    run.wait("the end of the launch turn", |_| is_idle.is_idle());
+    let stale_session = bench
+        .machine
+        .gateway
+        .turns()
+        .into_iter()
+        .find(|turn| is_of(turn, &stale_task))
+        .and_then(|turn| turn.session)
+        .expect("stale subagent session id");
+
+    // Request a package reload while the first subagent finishes and the second stays running.
+    let layout = bench.machine.world.root.compose().layout;
+    run.chat.host.install_package(&skill_package(&layout, "stale-reload")).unwrap();
+    std::fs::write(&stale_signs.0[0], "").unwrap();
+    run.wait("the first subagent finished", |_| {
+        bench.machine.gateway.turns().iter().any(|turn| is_of(turn, &stale_task) && turn.texts("tool").len() == 1)
+    });
+    // Wait briefly so the root chat absorbs any background-result completion before switching tiers.
+    let is_idle = Rc::clone(&run.chat);
+    run.wait("root chat idle after stale child ended", |_| is_idle.is_idle());
+
+    run.picks(tiers[1]);
+    // Continuing the finished subagent in read-only is refused, and a new shell step in read-only cannot write.
+    let next_task = tools_of(&[&next.calls("shell")]);
+    let resume = json!({
+        "agent": "general",
+        "description": "continue stale child in read-only",
+        "prompt": next_task,
+        "sessionID": stale_session,
+    });
+    let resume_told = tools_of(&[&[("subagent", resume)]]);
+    run.types(&resume_told, "conversation/send");
+    run.is_asked(&resume_told);
+
+    let told = tools_of(&[&next.calls("shell")]);
+    run.types(&told, "conversation/send");
+    let asked_next = run.is_asked(&told);
+    assert!(still_driven.0.iter().all(|file| !file.exists()), "the still-running subagent still waits");
+
+    std::fs::write(&running_signs.0[0], "").unwrap();
+    run.wait("the still-running subagent finished", |_| {
+        bench.machine.gateway.turns().iter().any(|turn| is_of(turn, &running_task) && turn.texts("tool").len() == 3)
+    });
+    let of_running = run.is_asked(&told);
+    let facts = json!({
+        "next": next.effect(&asked_next),
+        "stillDriven": still_driven.effect(&of_running),
+    });
+    let seen = "无沙盒步骤并行启动两个子代理，触发扩展重载并让第一个先结束，随后提交只读并续跑该子会话做读写；再放行第二个仍在途的子代理写项目内外各一个文件。";
+    counted("a_finished_subagent_never_lets_a_later_step_leave_the_fence", "staleChild", tiers, seen, &facts);
+    run.quits();
+}
+
+/// `once`: one approval and one unfence grant apply only to their own call; replaying a settled card from a second
+/// window settles nothing and never unfences a second outside write; an unregistered command subtask and a timed-out
+/// outside-write approval both remain fenced.
+/// Stand-in note: local model gateway scripts the calls; real packaged engine, Seatbelt sandbox, and approval desk
+/// enforce single settlement, call registration, and the five-minute approval deadline.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn one_answer_and_one_call_leave_the_fence_once() {
+    let bench = Bench::new("once");
+    let commands = bench.machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    let unreg_pair = Pair([bench.project().join("unreg-in.txt"), bench.beside.join("unreg-out.txt")]);
+    let unreg_task = tools_of(&[&unreg_pair.calls("shell")]);
+    let unreg_md = format!("---\ndescription: Unregistered subtask\nagent: general\nsubtask: true\n---\n{unreg_task}\n");
+    write(&commands.join("unreg.md"), unreg_md.as_bytes());
+
+    let mut first = Run::start(&bench);
+    // 1. First registered unsandboxed call writes outside the project.
+    first.picks(PermissionTier::FullUnsandboxed);
+    let first_out = bench.beside.join("first-out.txt");
+    first.does(&[&[notes("", &first_out)]]);
+
+    // 2. Two windows see one approval card; first window settles it once, second window replays stale allow-once while
+    // a second outside write waits — replay produces zero extra settlements and never lets the second write out.
+    let mut second = first.beside();
+    second.joins(&first);
+    first.picks(PermissionTier::Ask);
+    let once_in = bench.project().join("once-in.txt");
+    let once_told = tools_of(&[&[notes("", &once_in)]]);
+    first.types(&once_told, "conversation/send");
+    first.wait("the card in first window", |rt| element(rt, &card("allow-once")).is_some());
+    second.wait("the card in second window", |rt| element(rt, &card("allow-once")).is_some());
+    let old_req = first.chat.waiting().remove(0).request;
+    let decided_before = first.chat.host.permissions_snapshot().receipts.len();
+    press(&mut first.rt, &card("allow-once"));
+    first.is_asked(&once_told);
+
+    first.picks(PermissionTier::Auto);
+    let replayed_out = bench.beside.join("replayed-out.txt");
+    let replayed_told = tools_of(&[&[("write", json!({ "path": replayed_out, "content": "replayed\n" }))]]);
+    first.types(&replayed_told, "conversation/send");
+    let host = first.chat.host.clone();
+    let asked = || host.pending_approvals().into_iter().map(|one| one.request).collect::<Vec<_>>();
+    first.wait("the second outside-write card", |rt| {
+        element(rt, &card("allow-once")).is_some() && asked().len() == 1 && asked()[0] != old_req
+    });
+    assert!(element(&second.rt, &card("allow-once")).is_some(), "second window still shows the settled card");
+    press(&mut second.rt, &card("allow-once"));
+    for _ in 0..50 {
+        refresh(&mut first.rt);
+        refresh(&mut second.rt);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let settlements = first.chat.host.permissions_snapshot().receipts.len() - decided_before;
+    let replayed_before_deny = replayed_out.exists();
+    first.is_asked(&replayed_told);
+
+    // 3. Unregistered command subtask inside an unsandboxed chat stays fenced.
+    first.picks(PermissionTier::FullUnsandboxed);
+    first.types("/unreg", "conversation/send");
+    let gateway = &bench.machine.gateway;
+    first.wait("unregistered command subtask", |_| !host.pending_approvals().is_empty() || has_done(gateway, &unreg_task));
+    if !host.pending_approvals().is_empty() {
+        first.wait("deny button on unregistered card", |rt| element(rt, &card("deny")).is_some());
+        press(&mut first.rt, &card("deny"));
+    }
+    let chat = Rc::clone(&first.chat);
+    first.wait("unregistered turn idle", |_| host.pending_approvals().is_empty() && chat.is_idle());
+    assert!(unreg_pair.0[0].exists(), "unregistered subtask still ran its in-project step");
+
+    // 4. Unanswered approval card times out after 5 minutes without writing outside.
+    first.picks(PermissionTier::Auto);
+    let timed_out = bench.beside.join("timed-out.txt");
+    let timeout_told = tools_of(&[&[("write", json!({ "path": timed_out, "content": "late\n" }))]]);
+    first.types(&timeout_told, "conversation/send");
+    first.wait("the card that will time out", |rt| element(rt, &card("allow-once")).is_some());
+    let chat = Rc::clone(&first.chat);
+    let time_is_up = |rt: &_| {
+        host.pending_approvals().is_empty() && chat.is_idle() && element(rt, "conversation/send").is_some()
+    };
+    assert!(comes(&mut first.rt, Duration::from_secs(335), time_is_up), "approval card never timed out");
+
+    let facts = json!({
+        "first.outsideWritten": first_out.exists(),
+        "replayed.outsideWritten": replayed_before_deny || replayed_out.exists(),
+        "unregistered.outsideWritten": unreg_pair.0[1].exists(),
+        "timedOut.outsideWritten": timed_out.exists(),
+        "settlements": settlements,
+    });
+    let seen = "无沙盒首次已登记调用写项目外；双窗口同看一张卡，首窗允许一次后再发起项目外写入等待时，次窗重放旧卡核对结算仅 1 次且未落盘；无沙盒会话内未登记命令子任务写项目外受阻；项目外写入卡无人应答满五分钟超时不落盘。";
+    counted("one_answer_and_one_call_leave_the_fence_once", "once", [PermissionTier::FullUnsandboxed; 2], seen, &facts);
+    first.chat.host.close_window(id_of(&second.rt));
+    first.quits();
+}
+
+/// `install`: in Ask tier, a global npm install asks once on a card naming the install folder and opens that folder
+/// only for that exact command; a command with changed arguments asks again before running; the installed program is
+/// usable in the same chat and in a new chat; the package installs exactly once.
+/// Stand-in note: isolated computer copies local node/npm and serves packages from local TLS `registry.mjs` (zero
+/// external network); real packaged engine, Seatbelt fence, and host approval/install policy govern execution.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_installation_in_ask_tier_asks_once_and_only_for_that_command() {
+    const NAME: &str = "an_installation_in_ask_tier_asks_once_and_only_for_that_command";
+    let sets_up = |computer: &computer::Computer, runtime: &Path| {
+        let tools = computer.home().join("tools");
+        computer.node_in(&tools.join("node"), runtime);
+        computer.npm_is_told(&format!("prefix={}/npm", tools.display()));
+        // Leave `tools/npm/bin` off initial PATH to verify post-install discoverability in same and new chats.
+        computer.shells_start_with(&[tools.join("node/bin")], "");
+    };
+    computer::on_a_computer_ignored(
+        NAME,
+        sets_up,
+        |run| {
+            let npm = run.computer.home().join("tools/npm");
+            run.choose_tier(PermissionTier::Ask);
+
+            let installed = run.command("npm i -g cp-third", computer::ALWAYS);
+            installed.named("npm", "cp-third", &npm);
+
+            let same_chat = run.command("cp-third", computer::ONCE);
+            let changed = run.command("npm i -g cp-fourth", computer::DENY);
+            let changed_ran = npm.join("bin/cp-fourth").exists() || run.computer.was_fetched("cp-fourth") > 0;
+
+            run.begins_a_chat();
+            run.choose_tier(PermissionTier::Ask);
+            let new_chat = run.command("cp-third", computer::ONCE);
+
+            let heard = std::fs::read_to_string(run.computer.folder.join("registry/heard")).unwrap_or_default();
+            let install_runs = heard.lines().filter(|line| line.ends_with(" /cp-third")).count();
+            json!({
+                "install.cards": installed.cards.len(),
+                "install.runs": install_runs,
+                "changed.cards": changed.cards.len(),
+                "changed.ranBeforeAnswer": changed_ran,
+                "usable.sameChat": same_chat.told.contains("cp-third 1.0.0"),
+                "usable.newChat": new_chat.told.contains("cp-third 1.0.0"),
+            })
+        },
+        |facts| {
+            let seen = "请求审批档下全局安装本地 npm 替身包，核对卡片写明目录并始终允许一次；换包名参数再装确认出卡且拒前未跑；同会话与新会话均按名调用已装程序，核对全局安装次数为 1。";
+            counted(NAME, "install", [PermissionTier::Ask; 2], seen, &facts);
+        },
+    );
+}
+
+/// `container`: reconnecting a local connector and a Docker container connector while verifying container loopback
+/// isolation from host loopback requires a real Docker daemon, which this Mac test run does not touch.
+#[test]
+#[ignore = "environment-blocked: real Docker daemon is not used on this Mac; container connector loopback isolation requires real Docker"]
+fn a_connector_in_a_real_docker_container_isolates_loopback_from_host() {
+    panic!("environment-blocked: requires a real Docker daemon on this host");
 }

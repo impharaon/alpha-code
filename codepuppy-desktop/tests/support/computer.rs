@@ -1,5 +1,6 @@
 //! The computer of a user who installs programs in a chat of the packaged application: a home of its own with the real
 //! package managers of this computer copied into it, the registries they fetch from, and the application in front.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader};
@@ -576,8 +577,40 @@ pub fn on_a_computer(name: &str, sets_up: impl FnOnce(&Computer, &Path), uses: i
     on_a_computer_again_and_again(name, sets_up, vec![(SUBJECT, Box::new(uses))]);
 }
 
+/// Like [`on_a_computer`], for a scene marked `#[ignore]`: the child writes its JSON facts into `computer.folder`, and
+/// `record` receives that JSON in the parent process (where `HOME` / `CODEPUPPY_PERMISSION_FACTS` stay untouched).
+pub fn on_a_computer_ignored(
+    name: &str,
+    sets_up: impl FnOnce(&Computer, &Path),
+    uses: impl FnOnce(&mut Run<'_>) -> Value,
+    record: impl FnOnce(Value),
+) {
+    let mut parent_facts = None;
+    let wrapped = |run: &mut Run<'_>| {
+        let facts = uses(run);
+        write(&run.computer.folder.join("permission-facts.json"), facts.to_string().as_bytes());
+    };
+    run_on_a_computer(name, true, sets_up, vec![(SUBJECT, Box::new(wrapped))], Some(&mut |folder: &Path| {
+        let bytes = std::fs::read(folder.join("permission-facts.json")).unwrap();
+        parent_facts = Some(serde_json::from_slice(&bytes).unwrap());
+    }));
+    if let Some(facts) = parent_facts {
+        record(facts);
+    }
+}
+
 /// The same with the application opened for each of `starts`, one after the other.
 pub fn on_a_computer_again_and_again(name: &str, sets_up: impl FnOnce(&Computer, &Path), starts: Vec<Start<'_>>) {
+    run_on_a_computer(name, false, sets_up, starts, None);
+}
+
+fn run_on_a_computer(
+    name: &str,
+    ignored: bool,
+    sets_up: impl FnOnce(&Computer, &Path),
+    starts: Vec<Start<'_>>,
+    after: Option<&mut dyn FnMut(&Path)>,
+) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     if let Ok(computer) = std::env::var(CHILD) {
         return in_the_application(&serde_json::from_str(&computer).unwrap(), starts);
@@ -608,9 +641,11 @@ pub fn on_a_computer_again_and_again(name: &str, sets_up: impl FnOnce(&Computer,
     sets_up(&computer, runtime);
 
     let mut program = Command::new(std::env::current_exe().unwrap());
-    let ended = computer
-        .has(&mut program)
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+    computer.has(&mut program).args([name, "--exact", "--nocapture", "--test-threads=1"]);
+    if ignored {
+        program.arg("--ignored");
+    }
+    let ended = program
         .env(CANDIDATE_APP, std::env::var_os(CANDIDATE_APP).unwrap())
         .env(CHILD, serde_json::to_string(&computer).unwrap())
         .process_group(0)
@@ -619,6 +654,9 @@ pub fn on_a_computer_again_and_again(name: &str, sets_up: impl FnOnce(&Computer,
     // What nobody may write could not be removed either.
     did(Command::new("/bin/chmod").args(["-R", "u+w"]).arg(&computer.folder));
     assert!(ended.success(), "{ended}");
+    if let Some(after) = after {
+        after(&computer.folder);
+    }
 }
 
 fn in_the_application(computer: &Computer, starts: Vec<Start<'_>>) {

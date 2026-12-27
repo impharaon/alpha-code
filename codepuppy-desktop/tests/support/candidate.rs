@@ -27,7 +27,7 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::composition::own_tools::own_tools;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
-use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
+use codepuppy_platform::proxy::{EgressDialer, EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
 use codepuppy_ui::Locale;
 use codepuppy_ui::system::ScreenAccess;
@@ -95,9 +95,15 @@ impl ModelCall {
     }
 
     /// What the user and any synthetic engine notes said at the start of this turn, after the previous reply.
+    /// Skips trailing standalone `<system-update>` notes injected mid-turn (for example, by a skill reload).
     pub fn turn_users(&self) -> Vec<String> {
         let Some(messages) = self.body["messages"].as_array() else { return Vec::new() };
-        let Some(last) = messages.iter().rposition(|message| message["role"] == "user") else { return Vec::new() };
+        let is_system_update = |message: &Value| Self::text_of(message).trim_start().starts_with("<system-update>");
+        let last = messages
+            .iter()
+            .rposition(|message| message["role"] == "user" && !is_system_update(message))
+            .or_else(|| messages.iter().rposition(|message| message["role"] == "user"));
+        let Some(last) = last else { return Vec::new() };
         let first = (0..=last).rev().take_while(|&at| messages[at]["role"] == "user").last().unwrap_or(last);
         messages[first..=last].iter().map(Self::text_of).collect()
     }
@@ -106,7 +112,11 @@ impl ModelCall {
     /// place, and nothing once all of them are done. No prompt that says so is no such request.
     fn is_told_to_do(&self) -> Option<(usize, Vec<Value>)> {
         let messages = self.body["messages"].as_array()?;
-        let asked = messages.iter().rposition(|message| message["role"] == "user")?;
+        let is_system_update = |message: &Value| Self::text_of(message).trim_start().starts_with("<system-update>");
+        let asked = messages
+            .iter()
+            .rposition(|message| message["role"] == "user" && !is_system_update(message))
+            .or_else(|| messages.iter().rposition(|message| message["role"] == "user"))?;
         let Some(steps) = self
             .turn_users()
             .into_iter()
@@ -712,6 +722,8 @@ pub struct Machine {
     pub driver: OnceLock<(PathBuf, HearsAccess)>,
     /// The Docker and the applications of this computer. Unset: neither.
     pub around: OnceLock<Around>,
+    /// Optional egress dialer override for scenarios that test DNS/proxy/addressing rules locally.
+    pub egress_dialer: OnceLock<Arc<dyn EgressDialer>>,
 }
 
 /// What the connectors of the application find on a computer beside it.
@@ -754,6 +766,7 @@ impl Machine {
             world,
             driver: OnceLock::new(),
             around: OnceLock::new(),
+            egress_dialer: OnceLock::new(),
         }
     }
 
@@ -812,7 +825,9 @@ impl Machine {
             None => activator,
         });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
-        let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
+        let dialer: Arc<dyn EgressDialer> =
+            self.egress_dialer.get().cloned().unwrap_or_else(|| world.upstream.clone());
+        let desk = EgressDesk::new(world.root.compose().policy, clock, ids, dialer, [7; 16]);
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {

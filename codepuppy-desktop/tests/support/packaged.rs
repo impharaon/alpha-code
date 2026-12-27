@@ -68,6 +68,13 @@ impl Bench {
         Self::among(name, ToUpstream::start())
     }
 
+    /// The same, using `dialer` for the application's egress proxy so DNS, proxy, and addressing rules run locally.
+    pub fn dialing(name: &str, dialer: Arc<dyn codepuppy_platform::proxy::EgressDialer>) -> Self {
+        let bench = Self::new(name);
+        bench.machine.egress_dialer.set(dialer).ok().unwrap();
+        bench
+    }
+
     /// The same, where every connection that is let through ends at `upstream`.
     pub fn among(name: &str, upstream: Arc<ToUpstream>) -> Self {
         let data = TempRoot::new(name, BuildChannel::Dev);

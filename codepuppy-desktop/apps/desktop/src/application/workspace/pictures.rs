@@ -47,7 +47,7 @@ impl HostCore {
                 None
             })
         };
-        Ok(self.submit(Job::on(LaneName::Files, encode).asked_in(window))?)
+        Ok(self.submit(Job::on(LaneName::Files, encode).asked_in(window).within(&[]))?)
     }
 }
 

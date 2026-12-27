@@ -22,26 +22,26 @@ fn chat_read<T: PartialEq + Send + 'static>(
     session: SessionId,
     read: impl FnOnce(&SessionId) -> Option<ChatFound<T>> + Send + 'static,
 ) -> Job<WorkspaceScope> {
-    let unread = session.clone();
+    // Whoever answers for it now is asked anew once the one that was to be asked has gone.
+    let end = move |own: &mut Own<'_, WorkspaceScope>, is_there: bool, session: &SessionId, found| {
+        if !is_there {
+            kept(own).start_over(session);
+        } else if !kept(own).ended(session, found) {
+            return;
+        }
+        own.redraw_chat(session);
+    };
+    let (unread, unasked) = (session.clone(), session.clone());
     let read = move || -> Settle<WorkspaceScope> {
         let found = read(&session);
         Box::new(move |own, standing, _| {
-            if !standing.is_current() {
-                // Whoever answers for it now is asked anew.
-                kept(own).start_over(&session);
-            } else if !kept(own).ended(&session, found) {
-                return None;
-            }
-            own.redraw_chat(&session);
+            end(own, standing.is_current(), &session, found);
             None
         })
     };
-    let lost = move |own: &mut Own<'_, WorkspaceScope>, _, _: &mut Effects| {
-        if kept(own).ended(&unread, None) {
-            own.redraw_chat(&unread);
-        }
-    };
-    Job::on(LaneName::Files, read).lost_untold().if_lost(lost).draws_what_it_says()
+    let read = Job::on(LaneName::Files, read).lost_untold().draws_what_it_says();
+    let read = read.if_lost(move |own, standing, _| end(own, standing.is_current(), &unread, None));
+    read.if_not_begun(move |own, _, _| end(own, false, &unasked, None))
 }
 
 impl HostCore {
@@ -169,5 +169,14 @@ mod tests {
         assert_eq!(hears(Some(ChatFound::Is(None))), [false; 3], "it is what it was");
         assert_eq!(hears(None), [false; 3], "what the engine said before still holds");
         assert_eq!(hears(Some(ChatFound::Failed)), shown);
+
+        // The account it is asked for goes first: that is no word on the chat, which whoever is there then is asked for.
+        let release = host.core.borrow_mut().hold_lane(LaneName::Files);
+        let read = chat_read(|own| &mut own.reviews, session("ses_1"), |_| Some(ChatFound::Is(None)));
+        host.core.borrow_mut().submit(read).unwrap();
+        host.account_service().unwrap().forget_all_credentials();
+        drop(release);
+        host.flush_background();
+        assert_ne!(host.core.borrow().workspace.reviews.of(&session("ses_1")), Some(&ChatFound::Failed));
     }
 }

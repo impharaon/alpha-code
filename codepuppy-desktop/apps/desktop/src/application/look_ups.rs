@@ -51,7 +51,7 @@ impl HostCore {
         if self.kernel.is_over {
             return Err(TaskSubmitError::Superseded);
         }
-        let (ticket, work) = self.ticketed(job.into(), false);
+        let (ticket, work) = self.ticketed(job.into());
         self.kernel.look_ups.waiting.push_back(Waiting { of, ticket, work });
         self.begin_look_ups();
         Ok(())

@@ -434,6 +434,7 @@ impl ModelsScope {
                 None
             })
         })
+        .within(&[])
     }
 }
 
@@ -692,7 +693,7 @@ impl HostCore {
                 None
             })
         });
-        self.queue(read.if_lost(|_, _, effects| effects.look_again(ModelsEffect::RestoreLost)))
+        self.queue(read.within(&[]).if_lost(|_, _, effects| effects.look_again(ModelsEffect::RestoreLost)))
     }
 
     pub(super) fn look_up_registration(&mut self) {
@@ -922,7 +923,7 @@ impl HostCore {
         .if_lost(move |_, _, effects| {
             effects.look_again(ModelsEffect::KeyEdited { edit: unheard, stored: Err(HostError::Interrupted) });
         });
-        Ok(self.submit(store.for_its_account())?)
+        Ok(self.submit(store)?)
     }
 
     fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Result<(), HostError> {
@@ -982,6 +983,7 @@ impl HostCore {
             })
         })
         .asked_in(window)
+        .within(&[])
         .lost_untold()
         .if_lost(move |_, _, effects| {
             effects.look_again(ModelsEffect::ListSaved { removed: unheard_of, written: unheard() });
@@ -1004,7 +1006,7 @@ impl HostCore {
                 aside.err().map(|e| HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(e))))
             })
         });
-        Ok(self.submit(repair.asked_in(window))?)
+        Ok(self.submit(repair.asked_in(window).within(&[]))?)
     }
 
     pub(super) fn save_custom_form(&mut self, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
@@ -1073,7 +1075,6 @@ impl HostCore {
         })
         .asked_in(window)
         .within(&[Scope::Account])
-        .for_its_account()
         .if_lost(move |_, _, effects| {
             effects.settle(ModelsEffect::FormKeyed { save: lost, stored: Err(HostError::Interrupted) });
         });
@@ -1138,11 +1139,11 @@ impl HostCore {
     fn abort_staged_op(&mut self, settlement: ServiceKeySettlement) {
         let ServiceKeySettlement::Abort { op } = settlement else { return };
         let Some(account) = self.account.service().cloned() else { return };
-        self.submit(models_job(LaneName::Account, move || -> Settle<ModelsScope> {
+        let abort = models_job(LaneName::Account, move || -> Settle<ModelsScope> {
             account.apply(codepuppy_account::Command::AbortStagedServiceKey { op }).ok();
             nothing()
-        }))
-        .ok();
+        });
+        self.submit(abort.within(&[])).ok();
     }
 
     fn custom_form_ended(&mut self, save: &FormSave, ended: Result<(), HostError>) -> Result<(), HostError> {
@@ -1220,6 +1221,7 @@ impl HostCore {
             })
         })
         .asked_in(window)
+        .within(&[])
         .if_lost(|_, _, effects| effects.look_again(ModelsEffect::KeysChanged { changed: false, register: true }));
         if let (Err(error), Some(window)) = (self.submit(forget), window) {
             self.windows.tell(window, error.into());
@@ -1333,7 +1335,7 @@ impl HostCore {
                 None
             })
         });
-        if self.queue(read).is_err() {
+        if self.queue(read.within(&[])).is_err() {
             let now = self.kernel.clock.monotonic();
             self.apply_models_event(ModelsEvent::BeginProviderList { now });
         }

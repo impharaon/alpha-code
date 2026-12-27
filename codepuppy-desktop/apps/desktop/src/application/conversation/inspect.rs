@@ -284,7 +284,8 @@ impl HostCore {
                 (!is_written).then_some(HostError::OperationRefused(Message::ChatExportFailed))
             })
         };
-        let write = Job::on(LaneName::Files, write).asked_in(window);
+        // The text was read, and the user said where it goes.
+        let write = Job::on(LaneName::Files, write).asked_in(window).within(&[]);
         self.submit(write.if_lost(move |own, _, _| lost(own, None))).map_err(|busy| {
             unasked(&mut self.own::<ConversationScope>(), None);
             busy.into()
@@ -308,5 +309,38 @@ impl HostCore {
             exporting: info.is_exporting,
             exported: info.exported_to.as_ref().map(|path| catalog.exported_to(&path.to_string_lossy())),
         });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_platform::own_files;
+
+    use super::*;
+
+    /// The user named the file, and what goes into it was read before that.
+    #[test]
+    fn a_chat_is_written_where_the_user_wants_it_whatever_becomes_of_the_account() {
+        let nonce = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let root = own_files::real(&std::env::temp_dir()).unwrap().join(format!("cp-export-{}", nonce.as_str()));
+        own_files::make_folder(&root).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.join("data")).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let window = host.open_window(Surface::Conversation).window();
+        let release = host.core.borrow_mut().hold_lane(LaneName::Files);
+        let (directory, name) = (root.clone(), String::from("chat.md"));
+        let content = String::from("# A chat\n");
+        let export = Export { session: SessionId::new("ses_1").unwrap(), directory, name, content };
+        host.export_placed(window, export, Ok(Some(root.join("chat.md"))));
+        host.account_service().unwrap().forget_all_credentials();
+        host.account_changed();
+        drop(release);
+        host.flush_background();
+        let written = own_files::read(&root.join("chat.md")).ok();
+        own_files::remove_folder(&root).unwrap();
+        assert_eq!((written.as_deref(), host.job_error(window)), (Some("# A chat\n".as_bytes()), None));
     }
 }

@@ -113,7 +113,7 @@ impl HostCore {
             }
             Box::new(|_, _, _| None)
         };
-        self.submit(Job::on(LaneName::Host, tell)).is_ok()
+        self.submit(Job::on(LaneName::Host, tell).within(&[])).is_ok()
     }
 
     /// Whether a focused window currently shows (or queues right behind its open card) the approval request `request`

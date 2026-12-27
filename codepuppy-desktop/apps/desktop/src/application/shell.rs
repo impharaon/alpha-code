@@ -338,7 +338,8 @@ impl HostCore {
                 None
             })
         };
-        let read = Job::on(LaneName::Host, read).lost_untold().if_lost(|own, _, _| own.is_reading = false);
+        let read = Job::on(LaneName::Host, read).within(&[]).lost_untold();
+        let read = read.if_lost(|own, _, _| own.is_reading = false);
         self.queue(read)?;
         self.shell.is_reading = true;
         Ok(())

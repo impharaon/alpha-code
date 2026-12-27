@@ -122,7 +122,7 @@ impl HostCore {
                 None
             })
         };
-        let look = Job::on(LaneName::Automation, look).within(&[]);
+        let look = Job::on(LaneName::Automation, look).within(&[Scope::Account]);
         let look = look.if_lost(move |own, _, _| own.model_answered(window, &lost, Answer::Unheard));
         if self.submit(look).is_err() {
             // The lane is full. It is looked up again when that is due.

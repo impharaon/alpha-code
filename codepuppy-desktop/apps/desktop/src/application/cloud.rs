@@ -1018,13 +1018,14 @@ impl HostCore {
     /// first they stay unread, and a dispatch says that the cloud is not available.
     pub(super) fn read_cloud_runs(&mut self) -> Result<(), TaskSubmitError> {
         let restore = self.cloud.host.restore(self.account.epoch());
-        self.queue(Job::on(LaneName::Cloud, move || -> Settle<CloudScope> {
+        let read = Job::on(LaneName::Cloud, move || -> Settle<CloudScope> {
             let runs = Box::new(restore());
             Box::new(move |_, _, effects| {
                 effects.look_again(CloudEffect::Restored(runs));
                 None
             })
-        }))
+        });
+        self.queue(read.within(&[]))
     }
 
     pub(super) fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
@@ -1354,8 +1355,8 @@ impl DesktopHost {
             let found = work(desk);
             answer.give(found.map_err(HostError::Cloud));
         };
-        // A lane that does not take it drops the work, and the answer says so.
-        core.submit_cloud::<CloudScope, _>(window, desk, worked, |_, _, ()| None).ok();
+        // A lane that does not take it drops the work, and the answer says so. That the account has gone the desk says.
+        core.submit(cloud_job::<CloudScope, _>(window, desk, worked, |_, _, ()| None).within(&[])).ok();
     }
 
     /// Sends one first-party cloud tool call away from the frame. A billable call is ledgered before

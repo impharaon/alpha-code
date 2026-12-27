@@ -125,16 +125,18 @@ impl DeskStores {
     }
 }
 
-/// What the approval desk held after its last change.
-#[derive(Clone, Debug, Default)]
+/// What the approval desk held after its last change, and under which fence it was then.
+#[derive(Clone, Debug)]
 pub(in crate::application) struct ApprovalsView {
+    fence: EpochFence,
     pub(super) pending: Vec<PendingApproval>,
     pub(super) snapshot: codepuppy_permissions::Snapshot,
 }
 
 impl ApprovalsView {
     pub(super) fn of(desk: &ApprovalDesk) -> Self {
-        Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
+        let service = desk.service();
+        Self { fence: service.fence().clone(), pending: desk.pending().to_vec(), snapshot: service.snapshot().clone() }
     }
 
     /// The requests the engine asked for in `session`, or in any.
@@ -452,10 +454,13 @@ impl ApprovalHost {
         self.show(view);
     }
 
-    /// Shows what the desk held. A card whose answer is on its way stays away.
+    /// Shows what the desk held. A card whose answer is on its way stays away. Until the desk itself is under the current
+    /// fence, nothing it says is the current identity's.
     fn show(&mut self, mut view: ApprovalsView) {
-        view.pending.retain(|pending| !self.answered.contains(&pending.request));
-        self.view = view;
+        if view.fence == self.fence {
+            view.pending.retain(|pending| !self.answered.contains(&pending.request));
+            self.view = view;
+        }
     }
 
     /// `work` on the desk with its `stores` for the decision lane, asked for in `window`; what ended is settled after it.
@@ -484,9 +489,7 @@ impl ApprovalHost {
                 if let Some(request) = ended {
                     own.answered.remove(&request);
                 }
-                // Until the desk itself is under the current fence, nothing it says is the current
-                // identity's.
-                if !standing.is_current() || own.fence_due {
+                if !standing.is_current() {
                     return None;
                 }
                 own.show(*view);
@@ -504,7 +507,7 @@ impl ApprovalHost {
             if let Some(request) = request {
                 own.answered.remove(&request);
             }
-            if standing.is_current() && !own.fence_due {
+            if standing.is_current() {
                 own.view.pending.extend(card.flatten());
                 effects.look_again(ApprovalsEffect::ReadDesk);
             }
@@ -647,10 +650,10 @@ impl HostCore {
         }
     }
 
-    /// Has the desk do `work`, after every decision queued before it.
+    /// Has the desk do `work`, after every decision queued before it and whoever is signed in by then.
     pub(super) fn submit_desk_work(&mut self, work: DeskWork) -> Result<(), TaskSubmitError> {
         let work = move |desk: &mut ApprovalDesk, _: &DeskStores| work(desk).map(|()| None);
-        self.submit(self.approvals.desk_job(self.desk_stores(), None, None, false, work))
+        self.submit(self.approvals.desk_job(self.desk_stores(), None, None, false, work).within(&[]))
     }
 
     /// Advances the desk's fence on the decision lane, after every decision queued before it, and has the
@@ -694,21 +697,19 @@ impl HostCore {
         let work = move || -> Settle<ApprovalHost> {
             let (view, is_settled) = advance();
             let view = Box::new(view);
-            Box::new(move |own, standing, effects| {
+            Box::new(move |own, _, effects| {
                 if is_settled {
                     effects.look_again(ApprovalsEffect::RulesChanged);
                 }
-                if standing.is_current() && !own.fence_due {
-                    // Every decision queued before it has landed, so this holds what receipts of the
-                    // earlier fence were not allowed to publish.
-                    own.show(*view);
-                }
+                // Every decision queued before it has landed, so this holds what receipts of the
+                // earlier fence were not allowed to publish.
+                own.show(*view);
                 None
             })
         };
         // A desk that did not move on still has to; the next poll or off-frame caller sees to it.
-        let work = Job::on(LaneName::Decision, work).if_lost(|own, _, _| own.fence_due = true).lost_untold();
-        if self.submit(work).is_ok() {
+        let work = Job::on(LaneName::Decision, work).within(&[]).if_lost(|own, _, _| own.fence_due = true);
+        if self.submit(work.lost_untold()).is_ok() {
             self.approvals.fence_due = false;
         }
     }
@@ -902,7 +903,9 @@ impl HostCore {
                 None
             })
         };
-        let work = Job::on(LaneName::Decision, work).asked_in(window).within(RULES).lost_untold();
+        // It is taken back whoever is signed in by then.
+        let of = &[Scope::Window, Scope::Workspace];
+        let work = Job::on(LaneName::Decision, work).asked_in(window).within(of).lost_untold();
         let work = work.if_lost(move |own, _, effects| {
             effects.look_again(ApprovalsEffect::RulesChanged);
             if let Some(part) = own.window(window) {

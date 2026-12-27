@@ -144,14 +144,19 @@ struct Hearer {
 }
 
 impl Hearer {
-    fn hear(
-        &self,
-        proxy: usize,
-        fence: EgressProxyIdentity,
-        told: &mut EgressTold,
-        word: EgressWord,
-    ) -> Option<EgressNotice> {
-        ((proxy, fence.engine_generation) == (self.proxy, self.engine)).then(|| told.say(word, &self.running)).flatten()
+    fn hears(&self, proxy: usize, fence: EgressProxyIdentity) -> bool {
+        (proxy, fence.engine_generation) == (self.proxy, self.engine)
+    }
+
+    fn hear(&self, question: &mut Question, word: EgressWord) -> Option<EgressNotice> {
+        self.hears(question.proxy, question.fence).then(|| question.told.say(word, &self.running)).flatten()
+    }
+}
+
+impl Question {
+    fn answered(&mut self, is_allowed: bool, now: MonotonicInstant) {
+        self.allowed = Some(is_allowed);
+        self.decided_at = Some(now);
     }
 }
 
@@ -256,7 +261,7 @@ impl EgressState {
         questions
             .iter_mut()
             .filter(|question| &question.held.request == request)
-            .filter_map(|question| hearer.hear(question.proxy, question.fence, &mut question.told, word))
+            .filter_map(|question| hearer.hear(question, word))
             .collect()
     }
 
@@ -276,10 +281,11 @@ impl EgressState {
         });
     }
 
+    /// Answers every open question about what is allowed now, and tells it.
     fn settle_allowed(&mut self, now: MonotonicInstant, open_fences: &[EgressProxyIdentity]) -> Vec<EgressNotice> {
-        let Self { policy: Some(policy), questions, .. } = self else { return Vec::new() };
-        let mut waiterless = Vec::new();
-        for question in questions {
+        let Self { policy: Some(policy), questions, hearer, .. } = self else { return Vec::new() };
+        let mut notices = Vec::new();
+        for question in questions.iter_mut() {
             let is_open = question.allowed.is_none()
                 && question.fence.account_epoch == policy.fence().account_epoch
                 && open_fences.get(question.proxy).copied() == Some(question.fence);
@@ -287,18 +293,11 @@ impl EgressState {
             if is_open
                 && (policy.effective_effect(destination) == Some(RuleEffect::Allow) || policy.is_approved(destination))
             {
-                question.allowed = Some(true);
-                question.decided_at.get_or_insert(now);
-                if question.waiting == 0 {
-                    waiterless.push(question.held.request.clone());
-                }
+                question.answered(true, now);
+                notices.extend(hearer.as_ref().and_then(|hearer| hearer.hear(question, EgressWord::Allowed)));
             }
         }
-        let mut notices = Vec::new();
-        for request in waiterless {
-            notices.extend(self.say(&request, EgressWord::Allowed));
-        }
-        self.questions.retain(|question| question.waiting > 0 || (question.seen && question.allowed.is_none()));
+        questions.retain(|question| question.waiting > 0 || (question.seen && question.allowed.is_none()));
         notices
     }
 
@@ -360,49 +359,41 @@ impl EgressState {
     ) -> (bool, Vec<EgressNotice>) {
         let now = clock.monotonic();
         let site = self.policy.as_ref().and_then(|policy| policy.effective_effect(destination));
-        if site == Some(RuleEffect::Allow) {
-            for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
-                question.allowed = Some(true);
-                question.decided_at.get_or_insert(now);
+        if site != Some(RuleEffect::Allow) {
+            let mut asked = self.questions.iter().filter(|question| &question.held.request == request);
+            let open = asked.find(|question| self.is_open(question, open_fences));
+            let Some((proxy, fence)) = open.map(|question| (question.proxy, question.fence)) else {
+                return (false, Vec::new());
+            };
+            self.approvals += 1;
+            let lease = LeaseId::new(self.approvals);
+            self.judge(proxy, fence, destination, false);
+            let approved = self.policy.as_mut().is_some_and(|policy| {
+                policy.approve_once(lease, destination, decision, &fence.account_fence(), clock).is_ok()
+            });
+            if !approved {
+                return (false, Vec::new());
             }
-            let notices = self.settle_allowed(now, open_fences);
-            self.revision += 1;
-            return (true, notices);
         }
-        let held = self.questions.iter().position(|question| &question.held.request == request);
-        let open = held.filter(|index| self.questions.get(*index).is_some_and(|held| self.is_open(held, open_fences)));
-        let Some((index, proxy, fence)) =
-            open.and_then(|index| self.questions.get(index).map(|held| (index, held.proxy, held.fence)))
-        else {
-            return (false, Vec::new());
-        };
-        self.approvals += 1;
-        let lease = LeaseId::new(self.approvals);
-        self.judge(proxy, fence, destination, false);
-        let approved = self.policy.as_mut().is_some_and(|policy| {
-            policy.approve_once(lease, destination, decision, &fence.account_fence(), clock).is_ok()
-        });
-        if approved && let Some(question) = self.questions.get_mut(index) {
-            question.allowed = Some(true);
-            question.decided_at.get_or_insert(now);
-            let notices = self.settle_allowed(now, open_fences);
-            self.revision += 1;
-            return (true, notices);
-        }
-        (approved, Vec::new())
+        let notices = self.settle_allowed(now, open_fences);
+        self.revision += 1;
+        (true, notices)
     }
 
     /// Refuses the connections of `request`. Subsequent connections to the destination ask again.
-    pub fn deny(&mut self, request: &ApprovalRequestId, clock: &dyn ClockPort) {
+    pub fn deny(&mut self, request: &ApprovalRequestId, clock: &dyn ClockPort) -> Vec<EgressNotice> {
         let now = clock.monotonic();
-        for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
-            if question.allowed.is_none() {
-                question.allowed = Some(false);
-                question.decided_at = Some(now);
-            }
-        }
+        let mut asked = self.questions.iter_mut().filter(|question| &question.held.request == request);
+        let refused = asked.find(|question| question.allowed.is_none());
+        let notices = if let Some(question) = refused {
+            question.answered(false, now);
+            self.say(request, EgressWord::UserDenied)
+        } else {
+            Vec::new()
+        };
         self.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
         self.revision += 1;
+        notices
     }
 
     /// Withdraws a single "for this run" approval lease.
@@ -567,25 +558,28 @@ impl EgressState {
     ) -> Option<(HeldGateVerdict, Vec<EgressNotice>)> {
         let now = clock.monotonic();
         let deadline_nanos = HELD_CONNECTION_MILLIS * 1_000_000;
-        let question = self.questions.iter().find(|question| &question.held.request == request);
         let expired = now.saturating_elapsed_since(started) >= deadline_nanos;
+        let Some(question) = self.questions.iter().find(|question| &question.held.request == request) else {
+            // The question was taken away, by a data clear or with its account. The user refused nothing.
+            let verdict = match (wanted, expired) {
+                (false, _) => HeldGateVerdict::DenyUnregistered,
+                (true, true) => HeldGateVerdict::DenyTimeout,
+                (true, false) => HeldGateVerdict::DenyUnavailable,
+            };
+            return Some((verdict, Vec::new()));
+        };
         let within_deadline = |at: Option<MonotonicInstant>| match at {
             Some(at) => at.saturating_elapsed_since(started) < deadline_nanos,
             None => !expired,
         };
-        let has_question = question.is_some();
-        let decided_at = question.and_then(|question| question.decided_at);
-        let answer = question.map_or(Some(false), |question| question.allowed);
-        let is_last = question.is_none_or(|question| question.waiting == 1);
+        let (answer, decided_at, is_last) = (question.allowed, question.decided_at, question.waiting == 1);
         let judged = self.judge(proxy, fence, destination, false);
         let verdict = match (answer, judged) {
             _ if !wanted => Some(HeldGateVerdict::DenyUnregistered),
-            (Some(false), _) => Some(if has_question && within_deadline(decided_at) {
+            (Some(false), _) => Some(if within_deadline(decided_at) {
                 HeldGateVerdict::DenyUser
-            } else if expired {
-                HeldGateVerdict::DenyTimeout
             } else {
-                HeldGateVerdict::DenyUser
+                HeldGateVerdict::DenyTimeout
             }),
             (_, HeldGateVerdict::NeedsApproval { .. }) => expired.then_some(HeldGateVerdict::DenyTimeout),
             (_, HeldGateVerdict::AllowPublic) => Some(if within_deadline(self.basis_at) {
@@ -595,17 +589,19 @@ impl EgressState {
             }),
             (_, decided) => Some(if within_deadline(decided_at) { decided } else { HeldGateVerdict::DenyTimeout }),
         }?;
-        let notices = match verdict {
-            // It gave up by itself. Others may still wait for the answer.
-            HeldGateVerdict::DenyUnregistered if !is_last => Vec::new(),
-            HeldGateVerdict::DenyUser => self.say(request, EgressWord::UserDenied),
-            HeldGateVerdict::DenyUnregistered | HeldGateVerdict::DenyTimeout | HeldGateVerdict::DenyUnavailable => {
-                self.say(request, EgressWord::TimedOut)
-            }
+        let word = match verdict {
+            // What the user said was told as he said it.
+            _ if answer.is_some() => None,
             HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic | HeldGateVerdict::NeedsApproval { .. } => {
-                self.say(request, EgressWord::Allowed)
+                Some(EgressWord::Allowed)
+            }
+            HeldGateVerdict::DenyUser => Some(EgressWord::UserDenied),
+            // Others may still wait for the answer.
+            HeldGateVerdict::DenyUnregistered | HeldGateVerdict::DenyTimeout | HeldGateVerdict::DenyUnavailable => {
+                is_last.then_some(EgressWord::TimedOut)
             }
         };
+        let notices = word.map(|word| self.say(request, word)).unwrap_or_default();
         let is_through = matches!(verdict, HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic);
         self.leave(request, is_through, open_fences);
         Some((verdict, notices))
@@ -621,7 +617,8 @@ impl EgressState {
         is_this_computer: bool,
     ) -> Option<EgressNotice> {
         let word = if is_this_computer { EgressWord::ThisComputer } else { EgressWord::NonPublic };
-        self.hearer.as_ref()?.hear(proxy, fence, &mut EgressTold::new(request, destination), word)
+        let hearer = self.hearer.as_ref().filter(|hearer| hearer.hears(proxy, fence))?;
+        EgressTold::new(request, destination).say(word, &hearer.running)
     }
 
     /// Mints the numbered pass log record for a connection vouched by the active session permission basis.
@@ -880,6 +877,64 @@ mod tests {
         assert_eq!(state.held(&open), [], "nothing waits, and nothing was left unanswered");
     }
 
+    /// The card stays after its connection ran out. Whoever heard then that nobody decided hears what the user says
+    /// after all (BR-09, AC-18), and that a try is worth it again.
+    #[test]
+    fn what_the_user_says_is_told_as_he_says_it_also_when_nothing_waits_for_it_any_more() {
+        let clock = clock();
+        let words = |notices: &[EgressNotice]| notices.iter().map(|notice| notice.word).collect::<Vec<_>>();
+        let (open, api) = ([F1], dest("api.example.com", 443));
+        for (is_allowed, word) in [(true, EgressWord::Allowed), (false, EgressWord::UserDenied)] {
+            for waits in [true, false] {
+                let mut state = EgressState::default();
+                state.register_proxy(F1).unwrap();
+                state.hear_on(0, F1.engine_generation);
+                state.set_running(F1.engine_generation, vec![work("w1")], &open);
+                let (card, first, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+                clock.advance_millis(45_000);
+                let (_, second, _) = state.begin_hold(0, F1, &api, &clock, &open, || None).unwrap();
+                state.held_for(true, &open);
+                // The first runs out while the second still waits for the same answer: nothing is decided yet.
+                let (verdict, said) = state.poll_hold(&card, 0, F1, &api, first, &clock, true, &open).unwrap();
+                assert_eq!((verdict, words(&said)), (HeldGateVerdict::DenyTimeout, Vec::new()));
+                if !waits {
+                    let (_, said) = state.poll_hold(&card, 0, F1, &api, second, &clock, false, &open).unwrap();
+                    assert_eq!(words(&said), [EgressWord::TimedOut]);
+                }
+                let said = if is_allowed {
+                    state.allow(&card, &api, dec("dec_1"), &clock, &open).1
+                } else {
+                    state.deny(&card, &clock)
+                };
+                assert_eq!(words(&said), [word], "waits: {waits}");
+                if waits {
+                    let (_, said) = state.poll_hold(&card, 0, F1, &api, second, &clock, true, &open).unwrap();
+                    assert_eq!(said, [], "it is no news as the connection ends");
+                }
+                assert_eq!(state.held(&open), []);
+            }
+        }
+    }
+
+    /// The user cleared his data, or signed in as somebody else, while a connection waited. He refused nothing.
+    #[test]
+    fn a_connection_whose_question_was_taken_away_is_not_said_to_be_refused_by_the_user() {
+        let clock = clock();
+        let (open, api) = ([F1], dest("api.example.com", 443));
+        let takes_away: [fn(&mut EgressState); 2] =
+            [EgressState::clear_this_run, |state| state.account_changed(ACCT2.account_epoch)];
+        for take_away in takes_away {
+            let mut state = EgressState::default();
+            state.register_proxy(F1).unwrap();
+            let (card, at, _) = state.begin_hold(0, F1, &api, &clock, &open, || Some(req("net_1"))).unwrap();
+            take_away(&mut state);
+            assert_eq!(
+                state.poll_hold(&card, 0, F1, &api, at, &clock, true, &open),
+                Some((HeldGateVerdict::DenyUnavailable, Vec::new()))
+            );
+        }
+    }
+
     /// What the user allows until the application quits he allows for the address (BR-04), whoever asked: the engine and
     /// the terminals leave through a proxy each.
     #[test]
@@ -963,11 +1018,11 @@ mod tests {
         assert!(state.set_running(F2.engine_generation, vec![work("w2")], &open2).is_empty());
         let (r1, t1, _) = state.begin_hold(0, F2, &api, &clock, &open2, || Some(req("net_d1"))).unwrap();
         state.held_for(true, &open2);
-        state.deny(&r1, &clock);
-        let (verdict, notices) = state.poll_hold(&r1, 0, F2, &api, t1, &clock, true, &open2).unwrap();
-        assert_eq!(verdict, HeldGateVerdict::DenyUser);
+        let notices = state.deny(&r1, &clock);
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].word, EgressWord::UserDenied);
+        let ended = state.poll_hold(&r1, 0, F2, &api, t1, &clock, true, &open2);
+        assert_eq!(ended, Some((HeldGateVerdict::DenyUser, Vec::new())));
         assert!(state.held(&open2).is_empty());
 
         // Next try to the refused destination asks again as a brand-new question.

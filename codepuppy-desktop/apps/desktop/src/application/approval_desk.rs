@@ -1261,7 +1261,9 @@ impl EgressDesk {
     }
 
     fn deny(&self, request: &ApprovalRequestId) {
-        lock(&self.state).policy.deny(request, self.clock.as_ref());
+        let mut state = lock(&self.state);
+        let notices = state.policy.deny(request, self.clock.as_ref());
+        state.deliver(notices);
         self.changed.notify_all();
     }
 

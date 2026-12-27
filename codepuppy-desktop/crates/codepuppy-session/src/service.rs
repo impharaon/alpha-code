@@ -338,6 +338,8 @@ pub struct SessionService {
     turns: BTreeMap<MessageId, Turn>,
     /// The engines that ended by themselves.
     pub(crate) lost_engines: BTreeSet<EngineGeneration>,
+    /// What was on its way [then](Self::nothing_goes_on_by_itself), until the user goes on in its chat.
+    pub(crate) outlived: BTreeSet<MessageId>,
     pub(crate) shown: ShownChats,
     pub(crate) typed: TypedTexts,
     /// The windows that were closed.
@@ -409,7 +411,10 @@ impl SessionService {
                 self.snapshot.picked_models.insert(key, pick);
             }
             Command::WindowClosed { window } => self.window_closed(window),
-            Command::UnsentRead { texts } => self.unsent_read(texts),
+            Command::UnsentRead { texts } => {
+                self.unsent_read(texts);
+                self.nothing_goes_on_by_itself();
+            }
             Command::ChatShown { key } => {
                 if let Some((text, aside)) = self.snapshot.unsent_for(&key, &mut self.shown) {
                     self.apply_restored_unsent(&key, text);
@@ -536,14 +541,19 @@ impl SessionService {
                 self.snapshot.moving.clear();
                 let ids: Vec<MessageId> = self.snapshot.outgoing.keys().cloned().collect();
                 for id in ids {
-                    let Some(rec) = self.snapshot.outgoing.get(&id) else { continue };
-                    if rec.is_looked_for(&self.lost_engines) || rec.place.is_here() {
+                    // One that is taken back is not sent: that goes on with the next engine.
+                    let is_sent = |rec: &&OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
+                    let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_sent) else { continue };
+                    let is_gone =
+                        |engine| self.lost_engines.contains(&engine) || self.snapshot.retiring_fences.contains(&engine);
+                    if rec.is_looked_for(is_gone) || rec.place.is_here() {
                         self.returned_queued.push(rec.key.clone());
                         self.finish_outgoing_return_to_draft(&id);
                     } else if matches!(rec.place, OutgoingPlace::There { .. }) {
                         self.snapshot.outgoing.remove(&id);
                     }
                 }
+                self.nothing_goes_on_by_itself();
                 self.snapshot.retiring_fences.clear();
                 self.snapshot.timelines.clear();
                 self.snapshot.pending_send_now_seq.clear();
@@ -795,10 +805,13 @@ impl SessionService {
     /// The message with the content of `draft` that was sent from there, came back and did not arrive,
     /// as far as anybody knows. Decided purely by comparing content at send press, never by keystroke history.
     fn sent_before(&self, key: &DraftKey, directory: &CanonicalDirectory, draft: &Draft) -> Option<&SubmissionRecord> {
+        // Its window can be another one by now: the draft says which messages it has.
+        let back = self.back.get(key).map(Vec::as_slice).unwrap_or_default();
+        let is_there = |sent: &SubmissionRecord| back.iter().any(|back| back.message == sent.submission.message_id);
         self.snapshot.submissions.values().rev().find(|sent| {
             let had = &sent.confirmed;
             self.snapshot.came_back(sent)
-                && sent.key == *key
+                && (sent.key == *key || is_there(sent))
                 && sent.submission.directory == *directory
                 && same_revisions(&had.revisions, &draft.revisions)
                 && (&had.text, &had.attachments, &had.agent, &had.model, &had.variant)

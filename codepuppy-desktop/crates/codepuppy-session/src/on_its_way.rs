@@ -332,19 +332,21 @@ impl SessionService {
         self.pressed(&submission.message_id);
         let previous = self.snapshot.outgoing.get(&submission.message_id);
         let prior_engine = previous.and_then(|previous| previous.place.engine());
-        // A write that is on its way ends for the message all the same, but it does not have what goes out now.
-        let is_written = previous.is_some_and(|previous| matches!(previous.active_step, Some(ActiveStep::Save { .. })));
+        let left = previous.map(|previous| previous.key.clone()).filter(|left| left != key);
         let mut record = OutgoingRecord::from_prepared(prepared);
-        record.active_step = is_written.then_some(ActiveStep::Save { for_engine: None });
+        // What is under way for it ends first. A write does not have what goes out now.
+        record.active_step = previous.and_then(|previous| previous.active_step).map(|step| match step {
+            ActiveStep::Save { .. } => ActiveStep::Save { for_engine: None },
+            step => step,
+        });
         if let Some(old) = prior_engine {
             record.place = OutgoingPlace::Here { prior_engine: Some(old) };
             record.is_unclear = true;
         }
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
-        // The user goes on in this chat, and so does what rested there.
-        for rests in self.snapshot.outgoing.values_mut().filter(|rec| rec.waits_for_user() && rec.belongs_to_chat(key))
-        {
-            rests.retry_at_ms = None;
+        self.goes_on(key);
+        if let Some(left) = left {
+            self.let_go(&left);
         }
         self.snapshot.drafts.remove(key);
         self.back.remove(key);
@@ -360,6 +362,16 @@ impl SessionService {
         }
         self.snapshot.keep_unsent(key, &mut self.typed);
         self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// The user goes on in the chat of `key`, and so does what rested there since an engine was lost.
+    pub(crate) fn goes_on(&mut self, key: &DraftKey) {
+        for (id, record) in self.snapshot.outgoing.iter_mut().filter(|(_, record)| record.belongs_to_chat(key)) {
+            self.outlived.remove(id);
+            if record.waits_for_user() {
+                record.retry_at_ms = None;
+            }
+        }
     }
 
     /// Moves `Here` new-chat outgoing records across a data clear when `written_since` is true, returning

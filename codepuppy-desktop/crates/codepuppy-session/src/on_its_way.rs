@@ -472,7 +472,9 @@ impl SessionService {
         if &to != key {
             self.snapshot.media.rebind(key, &to);
         }
-        if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {
+        if let Some(PreparedPrompt { confirmed, comments, repeats, unclear, .. }) = left {
+            // One that is known by this message alone is asked for before the next one of it as well.
+            unclear.into_iter().for_each(|earlier| self.is_unknown_still(to.clone(), earlier));
             let sent = (&prepared.submission, prepared.pressed, key);
             let draft = self.is_a_draft_again(sent, (confirmed, comments, repeats), &to);
             // An edit that was sent comes back while it is one still.

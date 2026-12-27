@@ -17,7 +17,7 @@ use super::timeline::live;
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
-use crate::outgoing::OutgoingStep;
+use crate::outgoing::{OutgoingStep, OutgoingWish};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome};
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
@@ -572,6 +572,23 @@ fn what_nobody_knows_of_is_asked_for_before_it_is_said_again() {
 }
 
 /// What is left of a message says where it mentions somebody by its own text, and fails with that text alone.
+/// Deleted with the later one and forgotten here, the first is known by the later one alone. That goes out after all,
+/// comes back and is sent once more: the first is asked for then as well.
+#[test]
+fn what_only_the_later_message_knows_of_is_asked_for_too() {
+    let (mut sessions, engine, ids, first) = unclear(true);
+    let later = press(&mut sessions, &key(1, Some("ses_1")), &ids).submission().message_id.clone();
+    sessions.set_outgoing_wish(&later, OutgoingWish::Drop);
+    sessions.begin_outgoing_step(&OutgoingStep::DropLocal { id: first });
+    for wish in [OutgoingWish::Now, OutgoingWish::BackToDraft] {
+        sessions.set_outgoing_wish(&later, wish);
+    }
+    sessions.finish_outgoing_return_to_draft(&later);
+    send(&mut sessions, &engine, &ids);
+    let sent = engine.sent.lock().unwrap();
+    assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+}
+
 #[test]
 fn what_is_left_of_a_message_is_a_message_of_its_own() {
     let (chat, reviewer) = (key(1, Some("ses_1")), Mentioned::Subagent { name: String::from("reviewer") });

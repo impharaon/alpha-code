@@ -154,11 +154,17 @@ struct DiskDigest {
     has_any_text: bool,
     /// Each message by its number, and whether it is as it was sent.
     outgoing: [Option<(OutgoingPlace, OutgoingWish, bool)>; MAX_IDS as usize],
+    /// Those a later one says, which are none of the user's any more.
+    is_replaced: [bool; MAX_IDS as usize],
 }
 
 impl DiskDigest {
     fn last(&self) -> Option<(OutgoingPlace, OutgoingWish, bool)> {
-        self.outgoing.iter().flatten().next_back().copied()
+        self.outgoing
+            .iter()
+            .zip(self.is_replaced)
+            .rev()
+            .find_map(|(message, is_replaced)| message.filter(|_| !is_replaced))
     }
 }
 
@@ -191,20 +197,21 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
         return (Arc::clone(doc), *digest);
     }
     let decoded = UnsentTexts::decode(&unsent.encode());
-    let mut outgoing = [None; MAX_IDS as usize];
+    let (mut outgoing, mut is_replaced) = ([None; MAX_IDS as usize], [false; MAX_IDS as usize]);
     for (id, p) in &decoded.outgoing {
         let intact = p.confirmed.text == MSG_TEXT
             && p.confirmed.attachments.len() == 1
             && p.confirmed.model.as_ref() == Some(&fx.model)
             && p.submission.tier == Some(PermissionTier::Ask);
-        outgoing[usize::from(fx.number(id.as_str())) - 1] = Some((p.place, p.wish, intact));
+        let number = usize::from(fx.number(id.as_str())) - 1;
+        (outgoing[number], is_replaced[number]) = (Some((p.place, p.wish, intact)), p.is_replaced);
     }
     let mut probe_svc = SessionService::new();
     probe_svc.apply(Command::UnsentRead { texts: decoded.clone() }).unwrap();
     probe_svc.apply(Command::ChatShown { key: fx.probe_key_99.clone() }).unwrap();
     let has_intact_draft = fx.draft_matches_intact(&probe_svc, &fx.probe_key_99);
     let has_any_text = decoded.of(Some(&fx.session_id)).is_some();
-    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing };
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced };
     let arc = Arc::new(decoded);
     alike.push((unsent.clone(), Arc::clone(&arc), digest));
     (arc, digest)
@@ -982,7 +989,7 @@ impl World {
             // One of its queue and what it delivered is none.
             let there = self.queue + self.delivered;
             let is_followed = |id: u8| next.sessions.snapshot().outgoing.contains_key(fx.id(id));
-            next.given_over = there > 0 && !is_followed(there) && !is_in_a_draft;
+            next.given_over |= there > 0 && !is_followed(there) && !is_in_a_draft;
             next.rests = next.record().is_some();
             next.flush(fx, cache);
             out.push((Event::OtherAccount, false, next));
@@ -1040,6 +1047,7 @@ impl Walked for World {
         // Which number the last one has says nothing of what comes next.
         let seen_on_disk = |mut disk: DiskDigest| {
             disk.outgoing[..usize::from(self.minted)].reverse();
+            disk.is_replaced[..usize::from(self.minted)].reverse();
             disk
         };
         let digest = |job: &Job| {

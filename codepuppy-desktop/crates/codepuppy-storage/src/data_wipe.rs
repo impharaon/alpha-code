@@ -151,8 +151,19 @@ impl DataRootWiper {
 
     /// Whether a stored sign-in is still there, or may be.
     fn holds_sign_in(&self) -> bool {
-        let found = fs::symlink_metadata(self.root.join(relative_path(LayoutKey::Auth)));
+        self.may_be_there(Path::new(relative_path(LayoutKey::Auth)))
+    }
+
+    fn may_be_there(&self, relative: &Path) -> bool {
+        let found = fs::symlink_metadata(self.root.join(relative));
         !found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Whether what stayed at `left` has something of `whole`: it is in it, is one of the logs a database has beside
+    /// it, or is a folder that `whole` may still be in.
+    fn may_have(&self, left: &Path, whole: &Path) -> bool {
+        let [stayed, name] = [left, whole].map(|path| path.as_os_str().as_encoded_bytes());
+        stayed.starts_with(name) || (whole.starts_with(left) && self.may_be_there(whole))
     }
 
     /// Removes `relative` from the folder of the credentials. Where a link stands in the place of that folder, the
@@ -185,7 +196,7 @@ impl DataRootWiper {
     }
 
     /// Removes every entry inside the root and classifies any remaining entries between connector
-    /// credentials (`credentials/packages`, `opencode.db`) and general app data. The note that a stored
+    /// credentials (`credentials/packages`, the database of the engine) and general app data. The note that a stored
     /// sign-in is over goes no sooner than that sign-in.
     pub fn wipe_classified(
         &self,
@@ -211,8 +222,8 @@ impl DataRootWiper {
             RootWipeOutcome::Wiped { removed, remaining } => (removed, remaining),
         };
         let _ = self.hardening.sync_directory(&self.root);
-        let connectors_stayed =
-            remaining.iter().any(|rel| rel.starts_with(&self.package_keys_rel) || rel == Path::new("opencode.db"));
+        let mut sign_ins = [Some(&self.package_keys_rel), self.engine_database.as_ref()].into_iter().flatten();
+        let connectors_stayed = sign_ins.any(|of| remaining.iter().any(|left| self.may_have(left, of)));
         let data_stayed = remaining.iter().any(|rel| !rel.starts_with(&self.package_keys_rel));
         Ok((WipeReport { removed, data_stayed, connectors_stayed }, remaining))
     }
@@ -369,6 +380,43 @@ mod tests {
         assert_eq!(fs::read(neighbour.join("keep.txt")).unwrap(), b"keep");
         assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), Ok(0), "an empty root is already clear");
         fs::remove_dir_all(&neighbour).unwrap();
+    }
+
+    /// The engine keeps what the connectors signed in with in its database, and in the logs beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_of_the_engine_that_stays_keeps_the_connectors_signed_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, layout, hardening) = root("wipe-engine");
+        let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
+        let input = crate::EngineStorageInput { layout: &layout, roots: &roots, database_override: None };
+        let database = crate::resolve_engine_storage_paths(&input).unwrap().database;
+        let wiper = DataRootWiper::new(&layout, hardening).with_engine_database(&database);
+        let folder = database.parent().unwrap();
+        for (file, held, connectors_stayed) in [
+            (database.clone(), folder, true),
+            (folder.join("opencode.db-wal"), folder, true),
+            (folder.join("log/engine.log"), folder.join("log").as_path(), false),
+            // The database itself went, and only its folder is still there.
+            (database.clone(), folder.parent().unwrap(), false),
+        ] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"").unwrap();
+            let hold = |mode| fs::set_permissions(held, fs::Permissions::from_mode(mode)).unwrap();
+            hold(0o500);
+            let (report, _) = wiper.wipe_classified(&authorize(ClearLevel::Data)).unwrap();
+            hold(0o700);
+            assert_eq!((report.connectors_stayed, report.data_stayed), (connectors_stayed, true), "{file:?} {held:?}");
+            wiper.wipe(&authorize(ClearLevel::Data)).unwrap();
+        }
+        // Nobody can look into it: what it has is not known to be gone.
+        fs::create_dir_all(folder).unwrap();
+        fs::write(&database, b"").unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let (report, _) = wiper.wipe_classified(&authorize(ClearLevel::Data)).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(report.connectors_stayed && report.data_stayed);
     }
 
     /// A sign-in that cannot be removed is over only as long as the note says so: that one goes behind it.

@@ -203,6 +203,30 @@ fn carried_out<R>(mut step: WipeStep<R>, mut other: impl FnMut(PassStep) -> Opti
     StepEnded::Passed { end: step.pass.end(), shown }
 }
 
+/// The thread is lost before it signed the connectors out, and nobody does it in its place: they are named beside the
+/// loss. So is whatever the files of the data root were not all gone for.
+#[test]
+fn what_a_clear_that_lost_its_thread_left_is_said_beside_the_loss() {
+    let connectors = ClearLeftBehind { connectors: true, ..ClearLeftBehind::default() };
+    let both = ClearLeftBehind { data: true, ..connectors };
+    for (level, report, left) in [
+        (ClearLevel::Credentials, WipeReport::default(), connectors),
+        (ClearLevel::Data, WipeReport { removed: 1, data_stayed: true, connectors_stayed: true }, both),
+    ] {
+        let mut clearing = Clearing::new();
+        let ticket = clearing.press_for(level);
+        clearing.settle(ticket, quiesced([]));
+        let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(LOST)));
+        let Some(ClearEffect::WipeHere(step)) = effects.pop() else { panic!("the clear goes on") };
+        let removed = PassFact::Removed(Ok(report));
+        let ended = carried_out(step, |step| (step == PassStep::RemoveFiles).then(|| removed.clone()));
+        let effects = clearing.settle(ticket, ended);
+        let told = ClearFailure::StayedAfter(Box::new(ClearFailure::Other(LOST)), left);
+        assert_eq!(clearing.take_told(&effects), Some(told), "{level:?}");
+        assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
+    }
+}
+
 /// The application ends while the thread that removes is at it: nobody waits for that one, and nobody says how the
 /// clear ended.
 #[test]

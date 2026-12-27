@@ -70,6 +70,7 @@ pub(super) fn failure_to_host(failure: DesktopClearFailure) -> HostError {
         ClearFailure::ForeignRoot => HostError::OperationRefused(codepuppy_ui::Message::AppDataBlocked),
         ClearFailure::NotStopped(writers) => HostError::ClearNotStopped(writers),
         ClearFailure::Stayed(left) => HostError::ClearStayed(left),
+        ClearFailure::StayedAfter(why, left) => HostError::ClearStayedAfter(Box::new(failure_to_host(*why)), left),
         ClearFailure::StoppedAt(reason) => HostError::OperationRefused(clear_error(&reason)),
         ClearFailure::Other(error) => error,
     }

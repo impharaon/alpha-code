@@ -67,6 +67,20 @@ pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> Choic
             return ChoiceLabel::Text(catalog.filled(Message::SettingsClearPartsStay, &joined));
         }
     }
+    if let HostError::ClearStayedAfter(why, stayed) = failure {
+        let said =
+            [failure_words(why, catalog), failure_words(&HostError::ClearStayed(*stayed), catalog)].map(|said| {
+                match said {
+                    ChoiceLabel::Message(key) => catalog.text_or_key(key).to_owned(),
+                    ChoiceLabel::Text(text) => text,
+                }
+            });
+        let gap = match catalog.locale() {
+            codepuppy_ui::Locale::ZhCn => "；",
+            codepuppy_ui::Locale::EnUs => " ",
+        };
+        return ChoiceLabel::Text(said.join(gap));
+    }
     let message = window_error(failure);
     let name = if let HostError::FileRefused(file) = failure {
         &file.name
@@ -142,6 +156,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
             }
         }
         HostError::ClearStayed(_) => Message::SettingsClearPartsStay,
+        HostError::ClearStayedAfter(why, _) => window_error(why),
         HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline

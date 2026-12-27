@@ -35,6 +35,23 @@ fn a_window_says_every_part_that_stayed_by_its_name() {
     }
 }
 
+/// A clear that lost its thread says so, and what is left in the same breath.
+#[test]
+fn a_window_says_what_stayed_beside_why_the_clear_did_not_end() {
+    use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
+
+    let left = ClearLeftBehind { connectors: true, ..ClearLeftBehind::default() };
+    let told = failure_to_host(ClearFailure::StayedAfter(Box::new(ClearFailure::Other(HostError::Interrupted)), left));
+    for locale in [Locale::ZhCn, Locale::EnUs] {
+        let say = I18nCatalog::new(locale);
+        let ChoiceLabel::Text(words) = crate::bindings::status::failure_words(&told, &say) else {
+            panic!("expected both sentences");
+        };
+        let stays = say.filled(Message::SettingsClearPartsStay, say.text(Message::SettingsClearPartConnectors));
+        assert!(words.starts_with(say.text(Message::AppOperationUnconfirmed)) && words.ends_with(&stays), "{words}");
+    }
+}
+
 #[test]
 fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};

@@ -284,6 +284,8 @@ pub enum ClearFailure<Err> {
     NotStopped(BTreeSet<ClearWriterKind>),
     /// Deletion ran, and these parts stayed behind on this computer.
     Stayed(ClearLeftBehind),
+    /// The same after a failure that is told in any case.
+    StayedAfter(Box<Self>, ClearLeftBehind),
     /// Coordinator aborted without specific writers or parts named.
     StoppedAt(ClearAbortReason),
     /// Worker or submission failure outside the clear itself.
@@ -736,8 +738,12 @@ impl<R, D, Err> DataClearState<R, D, Err> {
         let is_finished = self.finish(&held, done) && is_done;
         effects.push(ClearEffect::Show { shown, running });
         if !is_finished {
-            let stays = (!stayed.is_empty()).then_some(ClearFailure::Stayed(stayed));
-            let failure = lost.or(stays).unwrap_or_else(|| self.phase_failure());
+            let failure = match lost {
+                Some(why) if stayed.is_empty() => why,
+                Some(why) => ClearFailure::StayedAfter(Box::new(why), stayed),
+                None if stayed.is_empty() => self.phase_failure(),
+                None => ClearFailure::Stayed(stayed),
+            };
             self.tell(ticket, failure, effects);
         }
     }

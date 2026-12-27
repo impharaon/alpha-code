@@ -254,6 +254,8 @@ pub enum HostError {
     ClearNotStopped(BTreeSet<ClearWriterKind>),
     #[error("some cleared parts stayed on this computer: {0:?}")]
     ClearStayed(ClearLeftBehind),
+    #[error("{0}; some cleared parts stayed on this computer: {1:?}")]
+    ClearStayedAfter(Box<Self>, ClearLeftBehind),
     #[error("the window has no chat workspace")]
     NoWorkspace,
     #[error(transparent)]

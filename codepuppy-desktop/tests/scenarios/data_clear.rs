@@ -1278,6 +1278,28 @@ fn a_data_clear_names_connector_credentials_that_could_not_be_deleted() {
     );
 }
 
+/// What the connectors signed in with is in the database of the engine: when that cannot be deleted, they are named
+/// beside the data it holds as well.
+#[cfg(unix)]
+#[test]
+fn a_data_clear_names_the_sign_ins_of_the_engine_that_could_not_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempRoot::new("clear-engine-database-stays", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+    let folder = root.path.join("opencode/data/opencode");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("opencode.db"), b"").unwrap();
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    let ended = clear(&host, window);
+    allow(0o700);
+    assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
+    let both = ClearLeftBehind { data: true, connectors: true, ..ClearLeftBehind::default() };
+    assert_eq!(host.job_error(window), Some(HostError::ClearStayed(both)));
+}
+
 /// The system takes its time to remove the pages of the wallet when the user quits: the application ends in the time
 /// it has, and what the clear came to is not confirmed.
 #[test]

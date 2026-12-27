@@ -1445,6 +1445,54 @@ impl AutomationService {
         Some(CloudLedgerRecord { owner, since, tasks, local_tasks, runs, orphans, pause_wish })
     }
 
+    /// Clears an ended open `PendingCloudSchedule` orphan and, when it held an open `MoveToCloud` wish
+    /// (`moving_to_cloud`), settles any scheduled slot that fell due by `now` in the same commit so the
+    /// slot is never executed a second time here (unknown outcome counts as served via [`CloudPass`]).
+    fn settle_ended_open_move(
+        &mut self,
+        account: &AccountId,
+        automation: &AutomationId,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let before = self.document.clone();
+        let was_moving = self.is_moving_to_cloud(automation);
+        self.document.pending_cloud_schedules.retain(|item| &item.account != account || &item.automation != automation);
+        let ended_move = was_moving && !self.is_moving_to_cloud(automation);
+        if ended_move {
+            let now = ctx.clock.now_utc();
+            let paused = self.document.paused;
+            let due_settlement = self
+                .entry(automation)
+                .filter(|entry| entry.cloud.is_none())
+                .and_then(|entry| entry.task.next_due)
+                .filter(|due| *due <= now)
+                .map(|due| {
+                    let recorded =
+                        self.document.cloud_runs.iter().any(|run| &run.automation == automation && run.at >= due)
+                            || self.cloud_passes(automation).iter().any(|pass| pass.at >= due);
+                    (due, recorded)
+                });
+            if let Some((due, recorded)) = due_settlement
+                && let Some(entry) = self.entry_mut(automation)
+            {
+                let (_, latest) = entry.task.schedule.slots_within(due, now, entry.task.anchor, ctx.zone);
+                let served_slot = latest.unwrap_or(due);
+                entry.task.next_due = entry.next_from(now, ctx.zone, paused);
+                if !recorded {
+                    entry.cloud_passes.push(CloudPass { at: served_slot, reason: String::from("unknown") });
+                    entry.cloud_passes.sort_by_key(|pass| pass.at);
+                    entry.cloud_passes.dedup_by_key(|pass| pass.at);
+                    let excess = entry.cloud_passes.len().saturating_sub(MAX_HISTORY_PER_AUTOMATION);
+                    entry.cloud_passes.drain(..excess);
+                }
+            }
+        }
+        if self.document == before {
+            return Ok(());
+        }
+        self.persist_or_restore(before, ctx)
+    }
+
     /// Applies one orphan reconciliation step (`None` = gone, `Some((schedule, jobs))` = remaining).
     pub fn apply_orphan_outcome(
         &mut self,
@@ -1454,7 +1502,7 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         match remaining {
-            None => self.clear_pending_cloud_schedule(account, automation, ctx),
+            None => self.settle_ended_open_move(account, automation, ctx),
             Some((schedule, jobs)) => self.update_pending_cloud_schedule(account, automation, schedule, jobs, ctx),
         }
     }
@@ -1477,11 +1525,11 @@ impl AutomationService {
             has_deferred_wishes: _,
         } = update;
         self.cloud_has(account, &places, ctx);
-        for (automation, remaining) in orphans {
-            self.apply_orphan_outcome(account, &automation, remaining, ctx).ok();
-        }
         self.record_cloud_passes(passes, ctx)?;
         self.record_cloud_runs(runs, ctx)?;
+        for (automation, remaining) in orphans {
+            self.apply_orphan_outcome(account, &automation, remaining, ctx)?;
+        }
         for id in brought_home {
             if self.cloud_place(&id).and_then(|place| place.wish.as_ref()) == Some(&CloudTaskWish::BringHome) {
                 self.move_task(&id, None, ctx)?;
@@ -1533,7 +1581,16 @@ impl AutomationService {
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
         let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
         let last = runs().map(|run| run.at).max();
-        open.or(last).unwrap_or(back)
+        let orphan_due = self
+            .document
+            .pending_cloud_schedules
+            .iter()
+            .filter(|item| &item.account == account)
+            .filter_map(|item| self.task(&item.automation)?.next_due)
+            .filter(|due| *due >= back)
+            .min();
+        let base = open.or(last).unwrap_or(back);
+        orphan_due.map_or(base, |due| base.min(due))
     }
 
     /// The runs the cloud made for `account`, oldest first, also of tasks that have left it since.

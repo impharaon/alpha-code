@@ -1742,7 +1742,10 @@ mod tests {
         schedule_change: Mutex<Option<ScheduleChangeGate>>,
         schedule_changes: AtomicUsize,
         schedule_change_ambiguous: AtomicBool,
+        on_schedule_change: Mutex<Option<Box<dyn Fn(&str, bool) + Send>>>,
         schedule_makes: AtomicUsize,
+        schedule_make_ambiguous: AtomicBool,
+        fail_next_schedules: AtomicUsize,
         schedule_deletes: AtomicUsize,
         schedules_override: Mutex<Option<Result<Vec<serde_json::Value>, bool>>>,
         fired_override: Mutex<Option<FiredOverride>>,
@@ -1767,7 +1770,10 @@ mod tests {
                 schedule_change: Mutex::default(),
                 schedule_changes: AtomicUsize::new(0),
                 schedule_change_ambiguous: AtomicBool::new(false),
+                on_schedule_change: Mutex::default(),
                 schedule_makes: AtomicUsize::new(0),
+                schedule_make_ambiguous: AtomicBool::new(false),
+                fail_next_schedules: AtomicUsize::new(0),
                 schedule_deletes: AtomicUsize::new(0),
                 schedules_override: Mutex::default(),
                 fired_override: Mutex::default(),
@@ -1858,6 +1864,16 @@ mod tests {
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
                 }
                 CloudRoute::Schedules => {
+                    if self
+                        .fail_next_schedules
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1))
+                        .is_ok()
+                    {
+                        return Err(MutationFailure::Ambiguous {
+                            correlation_id: String::from("schedules"),
+                            cause: AmbiguousCause::Transport,
+                        });
+                    }
                     if let Some(scripted) = self.schedules_override.lock().unwrap().clone() {
                         return match scripted {
                             Ok(list) => {
@@ -1923,6 +1939,12 @@ mod tests {
                     if let Some(Ok(list)) = self.schedules_override.lock().unwrap().as_mut() {
                         list.push(view.clone());
                     }
+                    if self.schedule_make_ambiguous.load(Ordering::SeqCst) {
+                        return Err(MutationFailure::Ambiguous {
+                            correlation_id: String::from("make"),
+                            cause: AmbiguousCause::Transport,
+                        });
+                    }
                     Ok(CloudAnswer::Body(view.to_string().into_bytes()))
                 }
                 CloudRoute::ScheduleEnd => {
@@ -1952,15 +1974,18 @@ mod tests {
                 }
                 CloudRoute::ScheduleChange => {
                     self.schedule_changes.fetch_add(1, Ordering::SeqCst);
+                    let id = request.schedule().unwrap().as_str();
+                    let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
+                    let enabled = body.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    if let Some(hook) = self.on_schedule_change.lock().unwrap().as_ref() {
+                        hook(id, enabled);
+                    }
                     if self.schedule_change_ambiguous.load(Ordering::SeqCst) {
                         return Err(MutationFailure::Ambiguous {
                             correlation_id: String::from("patch"),
                             cause: AmbiguousCause::Transport,
                         });
                     }
-                    let id = request.schedule().unwrap().as_str();
-                    let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
-                    let enabled = body.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
                     let gate = self.schedule_change.lock().unwrap().take();
                     if let Some((entered, rx)) = gate {
                         *entered.0.lock().unwrap() = true;
@@ -1979,6 +2004,7 @@ mod tests {
                     });
                     Ok(CloudAnswer::Body(view.to_string().into_bytes()))
                 }
+                CloudRoute::JobFiles => Ok(CloudAnswer::Body(br#"{"artifacts":[]}"#.to_vec())),
                 CloudRoute::AccountOverview | CloudRoute::ArchiveKeywords => Err(MutationFailure::Ambiguous {
                     correlation_id: String::from("unused"),
                     cause: AmbiguousCause::Transport,
@@ -6678,4 +6704,102 @@ mod tests {
         );
         host.shutdown(PATIENCE);
     }
+
+    #[test]
+    fn plan_5_ended_open_move_settles_served_and_unknown_slots_once_and_page_says_so() {
+        let world = World::new("plan-5-ended-open-move-slot");
+        let served_id = AutomationId::new("auto_served").unwrap();
+        let unknown_id = AutomationId::new("auto_unknown").unwrap();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let anchor = host.core.borrow().kernel.clock.now_utc();
+        for (id, name) in [(&served_id, "云端已跑晨报"), (&unknown_id, "结果未知晨报")] {
+            host.upsert_automation(AutomationTask {
+                id: id.clone(),
+                name: String::from(name),
+                prompt: String::from("汇总"),
+                enabled: true,
+                schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+                catch_up: CatchUpPolicy::RunOnceOnWake,
+                anchor,
+                next_due: None,
+            })
+            .unwrap();
+        }
+
+        // Advance to 08:59:50 (10s before 09:00:00).
+        world.clock.advance_millis(69_190_000);
+        let slot_0900 = host.core.borrow().kernel.clock.now_utc().epoch_millis() + 10_000;
+
+        // 1. `served_id` moves to cloud: POST creates `sch_made_1` on server, while the HTTP response + all
+        // follow-up `schedules()` calls stay unreachable until 09:01 so both open moves span across 09:00.
+        *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
+        world.cloud.schedule_make_ambiguous.store(true, Ordering::SeqCst);
+        let cloud = Arc::clone(&world.cloud);
+        *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
+            cloud.fail_next_schedules.store(usize::MAX, Ordering::SeqCst);
+        }));
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(served_id.clone()), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+
+        // 2. `unknown_id` moves to cloud: answer is lost (`Unclear`) and server has no schedule/job record for it,
+        // so whether 09:00 ran in the cloud is unknown when `look()` later clears the open move.
+        host.automation_action(
+            window,
+            AutomationAction::Set { id: Some(unknown_id.clone()), setting: feature_automation::Setting::InCloud(true) },
+        )
+        .unwrap();
+        rest(&host);
+        let loaded_before_nine = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        assert!(
+            loaded_before_nine.is_moving_to_cloud(&served_id) && loaded_before_nine.is_moving_to_cloud(&unknown_id)
+        );
+
+        // At 09:00:00 `sch_made_1` fires `job_cloud_9` and completes in the cloud; at 09:01:00 `look()` recovers and reconciles both orphans.
+        *world.cloud.fired_override.lock().unwrap() =
+            Some(Ok(vec![(String::from("sch_made_1"), String::from("job_cloud_9"), slot_0900)]));
+        world.cloud.moves(job("job_cloud_9"), "completed");
+        world.clock.advance_millis(70_000);
+        world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
+        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow_mut().follow_cloud_schedules();
+        rest(&host);
+
+        // Advance past 09:01:05 so local schedule polling ticks: neither 09:00 slot may start locally!
+        world.clock.advance_millis(5_000);
+        rest(&host);
+
+        host.core.borrow_mut().select_automation(window, Some(served_id));
+        rest(&host);
+        let served_page = (drawn(&mut rt, "automation/next-run"), drawn(&mut rt, "automation/run-0-status"));
+
+        host.core.borrow_mut().select_automation(window, Some(unknown_id));
+        rest(&host);
+        let unknown_page = (
+            drawn(&mut rt, "automation/next-run"),
+            drawn(&mut rt, "automation/run-0-status"),
+            drawn(&mut rt, "automation/run-0-result"),
+        );
+
+        assert_eq!(
+            (world.inbox().counts().0, served_page, unknown_page),
+            (
+                0,
+                (Some(String::from("明天 09:00")), Some(String::from("已完成"))),
+                (
+                    Some(String::from("明天 09:00")),
+                    Some(String::from("已跳过")),
+                    Some(String::from("云端跳过了这次运行")),
+                ),
+            )
+        );
+        host.shutdown(PATIENCE);
+    }
+
 }

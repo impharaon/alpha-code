@@ -1103,7 +1103,11 @@ fn packages_and_their_sign_ins_are_there_again_once_the_data_root_is_back_after_
         std::fs::rename(&aside, &root).unwrap();
 
         if clears_at_once {
-            assert_eq!(clear_and_hear(&host, id_of(&rt), ClearLevel::Credentials), None);
+            // What the window heard of the first clear is still there: only how this one ended counts.
+            host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+            ends_clearing(&host);
+            let ended = host.clear_phase();
+            assert!(matches!(ended, ClearPhase::Completed { .. }), "{ended:?}");
             assert!(!is_noted(), "it says that all of them went: {}", world.agreed());
         } else {
             until(&mut rt, "what is installed", |rt| state(host_of(rt)) == before);

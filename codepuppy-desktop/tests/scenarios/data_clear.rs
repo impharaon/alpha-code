@@ -150,7 +150,8 @@ impl AccountEpochSink for WalletPages {
     }
 
     fn wipe_ended_epochs(&self) -> EpochWipeReport {
-        if let Some(told) = self.waits.lock().unwrap().take() {
+        let told = self.waits.lock().unwrap().take();
+        if let Some(told) = told {
             told.recv().ok();
         }
         let mut stored = self.stored.lock().unwrap();

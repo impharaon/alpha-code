@@ -42,6 +42,7 @@ use codepuppy_engine::life::{Fact as LifeFact, Life, Need as LifeNeed, Next as L
 use codepuppy_platform::system::notifications::NotificationTarget;
 use codepuppy_session::timeline::{HistorySnapshot, MessageRole, PartPayload};
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::host::Env;
 use entrypoints::*;
 use feature_conversation::{COMPACT, CONTEXT_BUTTON, CUT_OFF, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP};
 use packaged::*;
@@ -228,6 +229,20 @@ fn one_notice_tells_of_a_turn_that_is_cut_off_without_a_window() {
     let [notice] = notices.as_slice() else { panic!("{notices:?}") };
     assert!(matches!(&notice.target, NotificationTarget::Chat { session: of, .. } if *of == session), "{notice:?}");
     clicks.on(&notice.target);
+    // Open a headless window on another surface so consuming the queued notice click must navigate back to `session`.
+    let mut reopened = opened(chat.host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+    assert!(
+        comes(&mut reopened, ENGINE_PATIENCE, |rt| {
+            bench.time_passes();
+            host_of(rt).shows(id_of(rt), Surface::Conversation)
+                && host_of(rt).chat(id_of(rt)).and_then(|c| c.session) == Some(session.clone())
+                && node(rt, CUT_OFF).is_some()
+        }),
+        "clicking the cut-off notice did not reopen chat {session}; surface={:?}, chat={:?}",
+        chat.host.window(id_of(&reopened)).map(|w| w.surface),
+        chat.host.chat(id_of(&reopened)),
+    );
+    drop(reopened);
     let report = chat.host.shutdown(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
 }

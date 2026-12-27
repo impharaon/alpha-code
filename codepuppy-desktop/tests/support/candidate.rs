@@ -95,9 +95,15 @@ impl ModelCall {
     }
 
     /// What the user and any synthetic engine notes said at the start of this turn, after the previous reply.
+    /// Skips trailing standalone `<system-update>` notes injected mid-turn (for example, by a skill reload).
     pub fn turn_users(&self) -> Vec<String> {
         let Some(messages) = self.body["messages"].as_array() else { return Vec::new() };
-        let Some(last) = messages.iter().rposition(|message| message["role"] == "user") else { return Vec::new() };
+        let is_system_update = |message: &Value| Self::text_of(message).trim_start().starts_with("<system-update>");
+        let last = messages
+            .iter()
+            .rposition(|message| message["role"] == "user" && !is_system_update(message))
+            .or_else(|| messages.iter().rposition(|message| message["role"] == "user"));
+        let Some(last) = last else { return Vec::new() };
         let first = (0..=last).rev().take_while(|&at| messages[at]["role"] == "user").last().unwrap_or(last);
         messages[first..=last].iter().map(Self::text_of).collect()
     }
@@ -106,7 +112,11 @@ impl ModelCall {
     /// place, and nothing once all of them are done. No prompt that says so is no such request.
     fn is_told_to_do(&self) -> Option<(usize, Vec<Value>)> {
         let messages = self.body["messages"].as_array()?;
-        let asked = messages.iter().rposition(|message| message["role"] == "user")?;
+        let is_system_update = |message: &Value| Self::text_of(message).trim_start().starts_with("<system-update>");
+        let asked = messages
+            .iter()
+            .rposition(|message| message["role"] == "user" && !is_system_update(message))
+            .or_else(|| messages.iter().rposition(|message| message["role"] == "user"))?;
         let Some(steps) = self
             .turn_users()
             .into_iter()

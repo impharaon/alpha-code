@@ -285,7 +285,7 @@ impl ApprovalDesk {
         let before = cards(&self.pending);
         for (request, _, _) in &before {
             if !held.iter().any(|connection| &connection.request == request) {
-                self.service.withdraw(request);
+                self.service.withdraw(request, None);
             }
         }
         self.pending.retain(|pending| !card(pending) || shown.contains(&pending.session));
@@ -345,8 +345,9 @@ impl ApprovalDesk {
     }
 
     /// The engine no longer waits for `request`: it was answered, here or by another client, or nobody did in time.
-    pub fn settled_by_engine(&mut self, request: &ApprovalRequestId) {
-        self.service.withdraw(request);
+    /// `is_allowed` is what it says of the call.
+    pub fn settled_by_engine(&mut self, request: &ApprovalRequestId, is_allowed: Option<bool>) {
+        self.service.withdraw(request, is_allowed);
         self.drop_ended();
     }
 
@@ -356,7 +357,8 @@ impl ApprovalDesk {
         let waits = |card: &PendingApproval| service.snapshot().pending.contains_key(&card.request);
         let (waiting, over) = std::mem::take(&mut self.pending).into_iter().partition(waits);
         self.pending = waiting;
-        self.gone.extend(over.into_iter().filter(|card: &PendingApproval| service.is_in_doubt(&card.request)));
+        self.gone.extend(over);
+        self.gone.retain(|card| service.is_in_doubt(&card.request));
     }
 
     /// Finds out whether the engine took the answers nobody confirmed: `was_carried_out` says what became of the call
@@ -463,7 +465,7 @@ impl ApprovalDesk {
         if pending.asker == ApprovalAsker::Egress && !self.egress.as_deref().is_some_and(is_held) {
             // Its deadline passed or its client left. Nothing may be remembered for a connection that
             // was refused, so the card goes and the policy stays as it is.
-            self.settled_by_engine(&pending.request);
+            self.settled_by_engine(&pending.request, None);
             if self.get(&pending.request).is_none() {
                 return Err(ApprovalError::Unknown);
             }

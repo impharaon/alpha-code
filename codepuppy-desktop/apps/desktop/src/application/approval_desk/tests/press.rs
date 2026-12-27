@@ -211,7 +211,7 @@ impl World {
         assert_eq!(self.press(card, choice), Err(PermissionsError::ReplyUnconfirmed.into()));
         assert_eq!(self.desk.pending().len(), 1, "the answer can be given again");
         self.replies.is_silent.store(false, Ordering::SeqCst);
-        self.desk.settled_by_engine(&card.request);
+        self.desk.settled_by_engine(&card.request, None);
         assert_eq!((self.settles(), self.desk.pending()), (false, &[][..]), "nobody knows yet whether it took it");
         assert!(!self.desk.look_up_answers(|_| None));
     }
@@ -261,7 +261,7 @@ fn a_command_allowed_for_good_is_asked_about_again_when_nobody_took_the_answer()
     world.journal.fills();
     assert_eq!((world.press(&card, always()), world.commands()), (failed(), Vec::new()));
     // The engine refuses it at its deadline.
-    world.desk.settled_by_engine(&card.request);
+    world.desk.settled_by_engine(&card.request, None);
     assert_eq!((world.settles(), world.desk.pending()), (false, &[][..]));
     world.journal.recovers();
 
@@ -269,7 +269,7 @@ fn a_command_allowed_for_good_is_asked_about_again_when_nobody_took_the_answer()
     let card = world.asks_command("per_unseen");
     world.rules.is_unseen.store(true, Ordering::SeqCst);
     assert_eq!(world.press(&card, always()), failed());
-    world.desk.settled_by_engine(&card.request);
+    world.desk.settled_by_engine(&card.request, None);
     assert_eq!((world.settles(), world.desk.pending().len()), (false, 1));
     assert_eq!(world.press(&card, always()), Err(PermissionsError::ReplyRefused.into()));
     world.rules.recovers();

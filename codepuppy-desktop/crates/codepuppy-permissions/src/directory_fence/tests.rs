@@ -365,7 +365,7 @@ fn a_directory_decision_ends_as_its_card_can_say() {
 
     let world = World::new(&shown_target());
     let mut service = asked(&shown, &world);
-    service.withdraw(&request("per_1"));
+    service.withdraw(&request("per_1"), None);
     assert_eq!(Ended::of(&decide(&mut service, &world, &shown, &project(), "dec_1")), Ended::Expired);
     assert!(world.calls().is_empty(), "nothing is granted for a request nobody waits for");
 }

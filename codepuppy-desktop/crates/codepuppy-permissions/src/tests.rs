@@ -385,7 +385,7 @@ fn what_another_answer_confirmed_or_may_still_confirm_is_not_taken_back_with_thi
         assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::ReplyUnconfirmed));
         assert_eq!(service.handle(second("dec_2"), &ports, &clock), Err(DomainError::ReplyUnconfirmed));
         for (over, was_taken) in [(request("per_1"), false), (request("per_2"), was_taken)] {
-            service.withdraw(&over);
+            service.withdraw(&over, None);
             assert!(service.is_in_doubt(&over) && ports.remembers(&project()), "nothing is known of it yet");
             service.looked_up(&over, was_taken);
             service.settle_ended(&ports, &NoFolders);
@@ -586,7 +586,7 @@ fn a_card_whose_rule_still_stands_goes_only_when_that_is_taken_back() {
     let (ports, clock) = (Recorder::with(Fault::PersistAmbiguousAndStuck), clock());
     let mut service = shown(&ports, &clock);
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::SaveFailed));
-    service.withdraw(&request("per_1"));
+    service.withdraw(&request("per_1"), None);
     assert!(!service.settle_ended(&ports, &NoFolders));
     assert!(service.snapshot().pending.contains_key(&request("per_1")), "the card still says so");
     // Any press on it does that and nothing else: the engine is not told of a request that is over.
@@ -645,7 +645,7 @@ fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_unti
 fn a_withdrawn_request_can_no_longer_be_decided_and_nothing_is_replied() {
     let (ports, clock) = (Recorder::default(), clock());
     let mut service = shown(&ports, &clock);
-    service.withdraw(&request("per_1"));
+    service.withdraw(&request("per_1"), None);
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::UnknownRequest));
     let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
     assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::UnknownRequest));

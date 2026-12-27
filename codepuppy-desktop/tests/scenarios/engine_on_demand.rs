@@ -1045,6 +1045,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
     let settled = |name: &str| EngineLiveNotification::ApprovalSettled {
         request: ApprovalRequestId::new(name).unwrap(),
         session: session.clone(),
+        is_allowed: Some(true),
     };
 
     // Another client answers one of two: only its card leaves.

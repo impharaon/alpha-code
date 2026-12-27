@@ -78,6 +78,14 @@ pub struct Snapshot {
     pub changes: BTreeMap<ApprovalRequestId, press::PressChange>,
 }
 
+impl Snapshot {
+    /// Whether a card waits for the answer again that the engine may have had.
+    pub fn waits_for_the_same_answer(&self) -> bool {
+        let mut sent = self.awaiting.keys().chain(self.awaiting_rejections.keys());
+        sent.any(|request| self.pending.contains_key(request))
+    }
+}
+
 /// Why an answer for good could not be written down. Of an unconfirmed write, `delta` is what may stand all the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersistPolicyFailure {
@@ -508,7 +516,7 @@ impl PermissionsService {
             }
         }
         self.snapshot.awaiting_rejections.remove(request);
-        self.withdraw(request);
+        self.withdraw(request, None);
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
         Ok(())
     }

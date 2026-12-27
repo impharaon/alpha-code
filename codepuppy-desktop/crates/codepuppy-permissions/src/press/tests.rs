@@ -65,8 +65,10 @@ enum Trouble {
 #[derive(Clone, Copy, Debug)]
 enum Act {
     Press(usize, Answer, Trouble),
-    /// The deadline passed, which the engine says.
+    /// The deadline passed, and all that is known is that nobody waits.
     TimeOut(usize),
+    /// The engine says that nobody waits, and whether the call goes on: it took an answer, or the deadline passed.
+    Word(usize),
     /// The call was stopped, which it does not say.
     Stop(usize),
     /// Somebody looks what became of the calls.
@@ -81,7 +83,7 @@ enum Act {
 
 impl Act {
     fn is_on(self, card: usize) -> bool {
-        matches!(self, Self::Press(at, ..) | Self::TimeOut(at) | Self::Stop(at) if at == card)
+        matches!(self, Self::Press(at, ..) | Self::TimeOut(at) | Self::Word(at) | Self::Stop(at) if at == card)
     }
 }
 
@@ -535,7 +537,16 @@ impl Moment {
             Act::Press(at, answer, trouble) => drop(self.press(at, answer, trouble)),
             Act::TimeOut(at) => {
                 self.world.facts().calls[at].is_over = true;
-                self.service.withdraw(&card(at));
+                self.service.withdraw(&card(at), None);
+            }
+            Act::Word(at) => {
+                let took = {
+                    let call = &mut self.world.facts().calls[at];
+                    (call.is_over, call.is_heard) = (true, true);
+                    call.took
+                };
+                self.service.withdraw(&card(at), Some(matches!(took, Some(Answer::Once | Answer::Always))));
+                assert!(!self.service.is_in_doubt(&card(at)), "{took:?}: the engine said it");
             }
             Act::Stop(at) => self.world.facts().calls[at].is_over = true,
             Act::LookUp => {
@@ -654,7 +665,7 @@ fn acts(kind: Kind) -> Vec<Act> {
     let mut acts = vec![Act::LookUp, Act::ByHand, Act::EngineGone, Act::Clear];
     acts.extend([Nothing, WriteStuck].iter().chain(fence).map(|trouble| Act::Settle(*trouble)));
     for at in [0, 1] {
-        acts.extend([Act::TimeOut(at), Act::Stop(at)]);
+        acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at)]);
         for (answer, troubles) in [
             (Answer::Once, &[Nothing, Journal, WriteStuck, Refused, ReplyUnseen, ReplyLost][..]),
             (Answer::Always, &[Nothing, Journal, Write, WriteUnseen, WriteStuck, Refused, ReplyUnseen, ReplyLost]),

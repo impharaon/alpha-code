@@ -147,7 +147,8 @@ pub(super) struct EngineNews {
 
 enum ApprovalNews {
     Asked(Box<EngineApproval>, LookedUp),
-    Settled(ApprovalRequestId),
+    /// Nobody waits for the answer any more, and whether the call goes on, as far as the engine said.
+    Settled(ApprovalRequestId, Option<bool>),
     /// The user stopped computer use: no answer before this one allows it any more.
     ComputerStopped,
 }
@@ -335,7 +336,7 @@ impl HostCore {
                 let timeline = self.conversation.snapshot().timeline(&session);
                 if !timeline.is_some_and(SessionTimeline::is_running) {
                     for request in self.approvals.view().asked_by_engine(Some(&session)) {
-                        self.approval_over(request);
+                        self.approval_over(request, None);
                     }
                 }
                 self.server.news.histories.want(session);
@@ -488,7 +489,7 @@ impl HostCore {
         if is_lost || is_gone {
             self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
-                self.approval_over(request);
+                self.approval_over(request, None);
             }
             let questions: Vec<_> = self.server.news.questions.keys().cloned().collect();
             questions.into_iter().for_each(|id| self.question_over(id));
@@ -593,7 +594,9 @@ impl HostCore {
                 self.place(&asked.session);
                 self.look_up_request(asked);
             }
-            EngineLiveNotification::ApprovalSettled { request, .. } => self.approval_over(request),
+            EngineLiveNotification::ApprovalSettled { request, is_allowed, .. } => {
+                self.approval_over(request, is_allowed);
+            }
             EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
             EngineLiveNotification::ElicitationsRequired { directory } => {
@@ -614,10 +617,10 @@ impl HostCore {
         }
     }
 
-    /// The engine does not wait for the answer to `request` any more.
-    fn approval_over(&mut self, request: ApprovalRequestId) {
+    /// The engine does not wait for the answer to `request` any more; `is_allowed` is what it said of the call.
+    fn approval_over(&mut self, request: ApprovalRequestId, is_allowed: Option<bool>) {
         self.server.news.settled.insert(request.clone());
-        self.server.news.approvals.push_back(ApprovalNews::Settled(request));
+        self.server.news.approvals.push_back(ApprovalNews::Settled(request, is_allowed));
     }
 
     /// The folders of the chats the windows show.
@@ -915,7 +918,7 @@ impl HostCore {
         let Ok(approvals) = approvals else { return };
         // Nobody waits any more for those the engine does not name.
         for request in known.into_iter().filter(|request| approvals.iter().all(|asked| &asked.request != request)) {
-            self.approval_over(request);
+            self.approval_over(request, None);
         }
         for asked in approvals {
             if !self.approvals.has(&asked.request) && !self.server.news.settled.contains(&asked.request) {
@@ -981,10 +984,10 @@ impl HostCore {
             let Some(news) = self.server.news.approvals.pop_front() else { return };
             let work = match &news {
                 ApprovalNews::Asked(asked, looked_up) => self.ask_desk(asked, looked_up),
-                ApprovalNews::Settled(request) => {
-                    let request = request.clone();
+                ApprovalNews::Settled(request, is_allowed) => {
+                    let (request, is_allowed) = (request.clone(), *is_allowed);
                     Some(Box::new(move |desk: &mut ApprovalDesk| {
-                        desk.settled_by_engine(&request);
+                        desk.settled_by_engine(&request, is_allowed);
                         Ok(())
                     }) as DeskWork)
                 }
@@ -1379,6 +1382,8 @@ mod tests {
         says: Mutex<VecDeque<EngineLiveNotification>>,
         /// The requests it got an answer to, and whether they were allowed.
         answers: Mutex<Vec<(String, bool)>>,
+        /// It says nothing to the answers it gets.
+        is_silent: AtomicBool,
         /// The prompts it was sent.
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// Which engine generation each prompt was submitted to.
@@ -1506,7 +1511,7 @@ mod tests {
     impl ApprovalReplyPort for Handle {
         fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
             self.0.answers.lock().unwrap().push((request.as_str().to_owned(), true));
-            Ok(())
+            if self.0.is_silent.load(Ordering::SeqCst) { Err(unanswered()) } else { Ok(()) }
         }
 
         fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
@@ -4071,6 +4076,45 @@ mod tests {
     fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
         let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
         (engine.answers.lock().unwrap().clone(), waiting)
+    }
+
+    /// What became of a call is not what became of the answer: one that was let through can fail, and a program goes
+    /// on after one of its calls was refused. The engine says which it was, and the user is not asked twice.
+    #[test]
+    fn an_answer_nobody_confirmed_stands_or_falls_with_the_engines_own_word() {
+        let (host, engine, window) = chat("own-word");
+        let shell = ("builtin:opencode:shell", ToolOrigin::Builtin);
+        let generation = host.core.borrow().server.generation();
+        let started = TimelineEvent::ExecutionStarted { turn_id: None };
+        host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(2), event: started });
+        for (seq, command, is_allowed, status) in
+            [(3, "cargo bench", true, ToolCallStatus::Error), (5, "cargo doc", false, ToolCallStatus::Completed)]
+        {
+            report(&host, seq, command, reported(shell));
+            engine.is_silent.store(true, Ordering::SeqCst);
+            ask_for(&host, &engine, command, ("shell", &[command]), Some(command));
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            settle(&host);
+            let unconfirmed = ApprovalError::Permissions(Refusal::ReplyUnconfirmed);
+            assert_eq!(host.job_error(window), Some(unconfirmed.into()), "{command}");
+            engine.is_silent.store(false, Ordering::SeqCst);
+
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalSettled {
+                request: ApprovalRequestId::new(command).unwrap(),
+                session: session("ses_1"),
+                is_allowed: Some(is_allowed),
+            });
+            settle(&host);
+            assert_eq!(host.job_error(window), None, "{command}: no card is left to give the same answer to");
+            report(&host, seq + 1, command, ReportedToolCall { status, ..reported(shell) });
+            settle(&host);
+
+            engine.answers.lock().unwrap().clear();
+            ask_for(&host, &engine, "per_next", ("shell", &[command]), None);
+            let next = String::from("per_next");
+            let answered = if is_allowed { (vec![(next, true)], vec![]) } else { (vec![], vec![next]) };
+            assert_eq!(answered_and_waiting(&host, &engine), answered, "{command}");
+        }
     }
 
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all

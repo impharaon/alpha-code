@@ -4,7 +4,8 @@
 //! all of that: the rule of commands, of a tool or of a folder as it was before and as it was written, the site, and
 //! what was opened. It ends in one of two ways. The engine took an answer: everything stays, whatever becomes of
 //! another card. Nobody took one: exactly this is taken back, and only then the card goes. A reply whose outcome is not
-//! known is neither: whoever follows the call finds out what became of it ([`PermissionsService::looked_up`]).
+//! known is neither: the engine says what became of the request ([`PermissionsService::withdraw`]), or whoever follows
+//! the call finds out what became of that ([`PermissionsService::looked_up`]).
 
 use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, CanonicalDirectory};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
@@ -159,8 +160,9 @@ impl PressChange {
 impl PermissionsService {
     /// Nobody waits for `request` any more: it was answered, here or elsewhere, or its deadline passed. It can no
     /// longer be decided, and nothing is replied. What was changed for it and never answered has to be taken back before
-    /// its card goes ([`Self::settle_ended`]); what the engine may have taken is looked up.
-    pub fn withdraw(&mut self, request: &ApprovalRequestId) {
+    /// its card goes ([`Self::settle_ended`]). An answer the engine may have taken stands or falls with its own word of
+    /// whether the call goes on (`is_allowed`); without one that is looked up ([`Self::looked_up`]).
+    pub fn withdraw(&mut self, request: &ApprovalRequestId, is_allowed: Option<bool>) {
         match self.snapshot.changes.get_mut(request) {
             Some(change) if change.sent.is_some() => {
                 if change.standing == Standing::Open {
@@ -176,6 +178,9 @@ impl PermissionsService {
             }
         }
         self.forget_card(request);
+        if let Some(is_allowed) = is_allowed {
+            self.looked_up(request, is_allowed);
+        }
     }
 
     fn forget_card(&mut self, request: &ApprovalRequestId) {
@@ -358,7 +363,7 @@ impl PermissionsService {
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
         let is_over = *error == DomainError::UnknownRequest;
         if is_over {
-            self.withdraw(request);
+            self.withdraw(request, None);
         }
         if self.undo(request, ports, folders) && is_over {
             DomainError::UnknownRequest

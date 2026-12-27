@@ -699,8 +699,9 @@ impl HostCore {
     }
 
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
-    /// of those that no longer wait, finds out what became of the answers nobody confirmed, and answers what the user
-    /// allowed for longer already. While a decision is on its way the desk is its own: the next poll looks again.
+    /// of those that no longer wait, finds out what became of the answers nobody confirmed, asks for none of them again
+    /// that has no card any more, and answers what the user allowed for longer already. While a decision is on its way
+    /// the desk is its own: the next poll looks again.
     fn follow_desk(&mut self) {
         if self.kernel.lanes.decision.pending() > 0 {
             return;
@@ -723,6 +724,12 @@ impl HostCore {
         if changed {
             self.approvals.publish();
             self.kernel.redraw();
+        }
+        if !self.approvals.view.snapshot.waits_for_the_same_answer() {
+            let told = ApprovalError::Permissions(codepuppy_permissions::DomainError::ReplyUnconfirmed);
+            for window in self.windows.ids() {
+                self.windows.take_back(window, Some(told.clone().into()));
+            }
         }
         if let Some((target, choice)) = answered {
             // A lane that cannot take it now leaves the card, and the next poll tries again.
@@ -1761,7 +1768,7 @@ pub(super) mod tests {
                 "it can be sent again"
             );
             let over = move |desk: &mut ApprovalDesk| {
-                desk.settled_by_engine(&request);
+                desk.settled_by_engine(&request, None);
                 Ok(())
             };
             host.core.borrow_mut().submit_desk_work(Box::new(over)).unwrap();

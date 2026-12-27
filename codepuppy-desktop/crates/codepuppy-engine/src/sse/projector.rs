@@ -243,7 +243,12 @@ impl EventProjector {
                 let session = text(data, "sessionID").and_then(|id| SessionId::new(id).ok());
                 let (Some(request), Some(session)) = (request, session) else { return Vec::new() };
                 self.approval_settled(&request);
-                vec![EngineLiveNotification::ApprovalSettled { request, session }]
+                let is_allowed = text(data, "reply").and_then(|reply| match reply {
+                    "once" | "always" => Some(true),
+                    "reject" => Some(false),
+                    _ => None,
+                });
+                vec![EngineLiveNotification::ApprovalSettled { request, session, is_allowed }]
             }
             "form.created" => {
                 let asked = data.get("form").and_then(|form| self.adopt_elicitation(form, stated));

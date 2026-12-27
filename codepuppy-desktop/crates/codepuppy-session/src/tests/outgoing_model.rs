@@ -6,9 +6,16 @@
 //! the user's three wishes `Drop`, `BackToDraft`, `Now`), checking all five invariants after
 //! EVERY transition over the pure production state machine with zero test switches in product code.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::thread;
 
-use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
@@ -27,6 +34,99 @@ use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
 use crate::{AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SubmissionState, UnsentTexts};
 
 const MAX_GENS: usize = 4;
+const PDF_URL: &str = "file:///Users/a/project/report.pdf";
+const MSG_TEXT: &str = "check report";
+
+/// What every state is built and compared with, made once.
+struct Fixture {
+    msg_id: MessageId,
+    item_id: InboxItemId,
+    session_id: SessionId,
+    some_session: Option<SessionId>,
+    workspace_id: WorkspaceId,
+    directory: CanonicalDirectory,
+    model: EngineModelRef,
+    variant: ReasoningVariantId,
+    pdf: AttachmentRef,
+    pdf_digest: Sha256Digest,
+    queued_prompt: QueuedPrompt,
+    probe_key_98: DraftKey,
+    probe_key_99: DraftKey,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let msg_id = MessageId::new("msg_000000000001").unwrap();
+        let item_id = InboxItemId::new(msg_id.as_str()).unwrap();
+        let session_id = SessionId::new("ses_1").unwrap();
+        let workspace_id = WorkspaceId::new("ws_1").unwrap();
+        let mk_key = |w| DraftKey {
+            window: WindowId::new(w),
+            workspace: workspace_id.clone(),
+            session: Some(session_id.clone()),
+        };
+        Self {
+            queued_prompt: QueuedPrompt {
+                id: item_id.clone(),
+                text: String::from(MSG_TEXT),
+                delivery: PromptDelivery::Queue,
+            },
+            probe_key_98: mk_key(98),
+            probe_key_99: mk_key(99),
+            some_session: Some(session_id.clone()),
+            msg_id,
+            item_id,
+            session_id,
+            workspace_id,
+            directory: dir(),
+            model: EngineModelRef {
+                provider_id: ProviderId::new("byok").unwrap(),
+                model_id: ModelId::new("deepseek-chat").unwrap(),
+            },
+            variant: ReasoningVariantId::new("high").unwrap(),
+            pdf: AttachmentRef {
+                mime: String::from("application/pdf"),
+                url: String::from(PDF_URL),
+                filename: Some(String::from("report.pdf")),
+            },
+            pdf_digest: Sha256Digest::hash_bytes(b"%PDF-1.7-v1"),
+        }
+    }
+
+    fn key_for(&self, window: u64) -> DraftKey {
+        DraftKey {
+            window: WindowId::new(window),
+            workspace: self.workspace_id.clone(),
+            session: self.some_session.clone(),
+        }
+    }
+
+    fn draft_matches_intact(&self, svc: &SessionService, key: &DraftKey) -> bool {
+        let Some(draft) = svc.snapshot().drafts.get(key) else { return false };
+        draft.text == MSG_TEXT
+            && draft.attachments.len() == 1
+            && draft.attachments[0] == self.pdf
+            && draft.revisions.get(PDF_URL) == Some(&self.pdf_digest)
+            && draft.model.as_ref() == Some(&self.model)
+            && draft.variant.as_ref() == Some(&self.variant)
+            && svc.snapshot().comments_of(key).len() == 1
+            && svc.snapshot().tier(key) == Some(PermissionTier::Ask)
+    }
+}
+
+/// What each document says once it was written and read again, so that each is encoded once only. Documents that
+/// [`tell_apart`] does not tell apart are compared.
+type DiskCache = HashMap<u64, Vec<(UnsentTexts, Arc<UnsentTexts>, DiskDigest)>>;
+
+/// What usually differs between two documents.
+fn tell_apart(unsent: &UnsentTexts, fx: &Fixture) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    unsent.of(Some(&fx.session_id)).map(str::len).hash(&mut hasher);
+    for kept in unsent.outgoing.values() {
+        (kept.place, kept.wish, kept.key.window, kept.is_unclear).hash(&mut hasher);
+    }
+    hasher.finish()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct StandInEngine {
@@ -37,7 +137,7 @@ struct StandInEngine {
     delivered: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct RecordDigest {
     place: OutgoingPlace,
     wish: OutgoingWish,
@@ -49,14 +149,24 @@ struct RecordDigest {
     backing_off: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct DiskDigest {
     has_intact_draft: bool,
     has_any_text: bool,
     outgoing: Option<(OutgoingPlace, OutgoingWish, bool)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// What of the message is in the draft that is open, or in the one a closed window left. As it was after the last
+/// command that touches a draft.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct DraftFlags {
+    open_intact: bool,
+    open_any: bool,
+    parked_intact: bool,
+    parked_any: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct StateKey {
     pressed: bool,
     restarted: bool,
@@ -71,22 +181,17 @@ struct StateKey {
     revocations: u8,
     engines: [StandInEngine; MAX_GENS],
     record: Option<RecordDigest>,
-    open_draft_intact: bool,
-    open_draft_any: bool,
-    parked_draft_intact: bool,
-    parked_draft_any: bool,
+    drafts: DraftFlags,
     has_unconfirmed_sub: bool,
     timeline_delivered: bool,
     timeline_queued: bool,
-    retiring_fences: BTreeSet<u8>,
+    retiring_fences_mask: u8,
     disk: DiskDigest,
 }
 
 #[derive(Clone)]
 struct World {
     sessions: SessionService,
-    msg_id: MessageId,
-    session_id: SessionId,
     open_window: u64,
     window_open: bool,
     pressed: bool,
@@ -95,7 +200,9 @@ struct World {
     queue_full: bool,
     job_in_flight: bool,
     disk_full: bool,
-    disk_bytes: Vec<u8>,
+    disk_doc: Arc<UnsentTexts>,
+    disk_digest: DiskDigest,
+    drafts: DraftFlags,
     now_ms: u64,
     seq: u64,
     active_gen: Option<u8>,
@@ -134,7 +241,7 @@ enum Event {
 
 impl Event {
     /// Whether this event represents normal progress / recovery once transient faults stop (used for I5 liveness).
-    fn is_recovery_progress_from(self, world: &World) -> bool {
+    fn is_recovery_progress_from(self, world: &World, fx: &Fixture) -> bool {
         let target_dead = |g: u8| !world.engines[(g - 1) as usize].running;
         match self {
             Self::Press
@@ -155,7 +262,7 @@ impl Event {
                 .sessions
                 .snapshot()
                 .outgoing
-                .get(&world.msg_id)
+                .get(&fx.msg_id)
                 .and_then(|r| r.active_step)
                 .is_some_and(|s| matches!(s, ActiveStep::Send { engine } if target_dead(engine.get() as u8))),
             Self::FinishWithdraw { generation, worked: true, ok: false }
@@ -163,25 +270,6 @@ impl Event {
             _ => false,
         }
     }
-}
-
-fn model_ref() -> EngineModelRef {
-    EngineModelRef { provider_id: ProviderId::new("byok").unwrap(), model_id: ModelId::new("deepseek-chat").unwrap() }
-}
-
-fn variant_id() -> ReasoningVariantId {
-    ReasoningVariantId::new("high").unwrap()
-}
-
-fn pdf_attachment() -> (AttachmentRef, Sha256Digest) {
-    (
-        AttachmentRef {
-            mime: String::from("application/pdf"),
-            url: String::from("file:///Users/a/project/report.pdf"),
-            filename: Some(String::from("report.pdf")),
-        },
-        Sha256Digest::hash_bytes(b"%PDF-1.7-v1"),
-    )
 }
 
 fn sample_comment_line() -> CommentedLine {
@@ -197,35 +285,75 @@ fn sample_comment_line() -> CommentedLine {
     }
 }
 
-fn key_for(window: u64, ses: &SessionId) -> DraftKey {
-    DraftKey { window: WindowId::new(window), workspace: WorkspaceId::new("ws_1").unwrap(), session: Some(ses.clone()) }
+fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) -> (Arc<UnsentTexts>, DiskDigest) {
+    let alike = cache.entry(tell_apart(unsent, fx)).or_default();
+    if let Some((_, doc, digest)) = alike.iter().find(|(known, ..)| known == unsent) {
+        return (Arc::clone(doc), *digest);
+    }
+    let decoded = UnsentTexts::decode(&unsent.encode());
+    let outgoing = decoded.outgoing.get(&fx.msg_id).map(|p| {
+        let intact = p.confirmed.text == MSG_TEXT
+            && p.confirmed.attachments.len() == 1
+            && p.confirmed.model.as_ref() == Some(&fx.model)
+            && p.submission.tier == Some(PermissionTier::Ask);
+        (p.place, p.wish, intact)
+    });
+    let mut probe_svc = SessionService::new();
+    probe_svc.apply(Command::UnsentRead { texts: decoded.clone() }).unwrap();
+    probe_svc.apply(Command::ChatShown { key: fx.probe_key_99.clone() }).unwrap();
+    let has_intact_draft = fx.draft_matches_intact(&probe_svc, &fx.probe_key_99);
+    let has_any_text = decoded.of(Some(&fx.session_id)).is_some();
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing };
+    let arc = Arc::new(decoded);
+    alike.push((unsent.clone(), Arc::clone(&arc), digest));
+    (arc, digest)
+}
+
+fn describe_key(key: &StateKey) -> String {
+    format!(
+        "place={:?}, wish={:?}, step={:?}, engines={:?}, win_open={}, q_full={}, d_full={}, restarted={}",
+        key.record.as_ref().map(|r| r.place),
+        key.record.as_ref().map(|r| r.wish),
+        key.record.as_ref().and_then(|r| r.active_step),
+        key.engines.map(|e| (e.running, e.fence_taken_back, e.in_inbox, e.delivered)),
+        key.window_open,
+        key.queue_full,
+        key.disk_full,
+        key.restarted,
+    )
 }
 
 impl World {
-    fn initial() -> Self {
-        let session_id = SessionId::new("ses_1").unwrap();
+    fn initial(fx: &Fixture, cache: &mut DiskCache) -> Self {
         let mut sessions = SessionService::new();
         let open_window = 1;
-        let key = key_for(open_window, &session_id);
-        let (pdf, digest) = pdf_attachment();
+        let key = fx.key_for(open_window);
         sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
         sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
         sessions.apply(Command::SelectTier { key: key.clone(), tier: PermissionTier::Ask }).unwrap();
         sessions
-            .apply(Command::SetDraftModel { key: key.clone(), model: Some(model_ref()), variant: Some(variant_id()) })
+            .apply(Command::SetDraftModel {
+                key: key.clone(),
+                model: Some(fx.model.clone()),
+                variant: Some(fx.variant.clone()),
+            })
             .unwrap();
-        sessions.apply(Command::EditDraft { key: key.clone(), text: String::from("check report") }).unwrap();
-        sessions.apply(Command::AttachToDraft { key: key.clone(), attachment: pdf, content: Some(digest) }).unwrap();
+        sessions.apply(Command::EditDraft { key: key.clone(), text: String::from(MSG_TEXT) }).unwrap();
+        sessions
+            .apply(Command::AttachToDraft {
+                key: key.clone(),
+                attachment: fx.pdf.clone(),
+                content: Some(fx.pdf_digest.clone()),
+            })
+            .unwrap();
         sessions.comment(&key, sample_comment_line(), String::from("verify edge case"));
 
         let mut engines = [StandInEngine::default(); MAX_GENS];
         engines[0] = StandInEngine { started: true, running: true, ..StandInEngine::default() };
 
-        let disk_bytes = sessions.snapshot().unsent.encode();
-        Self {
+        let (disk_doc, disk_digest) = encode_and_digest(&sessions.snapshot().unsent, fx, cache);
+        let mut world = Self {
             sessions,
-            msg_id: MessageId::new("msg_000000000001").unwrap(),
-            session_id,
             open_window,
             window_open: true,
             pressed: false,
@@ -234,120 +362,77 @@ impl World {
             queue_full: false,
             job_in_flight: false,
             disk_full: false,
-            disk_bytes,
+            disk_doc,
+            disk_digest,
+            drafts: DraftFlags::default(),
             now_ms: 0,
             seq: 1,
             active_gen: Some(1),
             max_gen: 1,
             revocations: 0,
             engines,
-        }
+        };
+        world.refresh_drafts(fx);
+        world
     }
 
-    fn current_key(&self) -> DraftKey {
-        key_for(self.open_window, &self.session_id)
-    }
-
-    fn open_draft_intact(&self) -> bool {
-        if !self.window_open {
-            return false;
-        }
-        let key = self.current_key();
-        let (pdf, digest) = pdf_attachment();
-        let Some(draft) = self.sessions.snapshot().drafts.get(&key) else { return false };
-        draft.text == "check report"
-            && draft.attachments == [pdf]
-            && draft.revisions.get("file:///Users/a/project/report.pdf") == Some(&digest)
-            && draft.model.as_ref() == Some(&model_ref())
-            && draft.variant.as_ref() == Some(&variant_id())
-            && self.sessions.snapshot().comments_of(&key).len() == 1
-            && self.sessions.snapshot().tier(&key) == Some(PermissionTier::Ask)
-    }
-
-    fn open_draft_any(&self) -> bool {
-        if !self.window_open {
-            return false;
-        }
-        let key = self.current_key();
-        self.sessions.snapshot().drafts.get(&key).is_some_and(|d| !d.is_blank())
-            || !self.sessions.snapshot().comments_of(&key).is_empty()
-    }
-
-    fn windowless_draft_intact(&self) -> bool {
+    fn refresh_drafts(&mut self, fx: &Fixture) {
         if self.window_open {
-            return false;
+            let key = fx.key_for(self.open_window);
+            let open_intact = fx.draft_matches_intact(&self.sessions, &key);
+            let open_any = self.sessions.snapshot().drafts.get(&key).is_some_and(|d| !d.is_blank())
+                || !self.sessions.snapshot().comments_of(&key).is_empty();
+            self.drafts = DraftFlags { open_intact, open_any, parked_intact: false, parked_any: false };
+        } else {
+            let has_closed_entry = self.sessions.snapshot().closed_chat_drafts.contains_key(&fx.some_session);
+            let has_unsent_entry = self.sessions.snapshot().unsent.of(Some(&fx.session_id)).is_some();
+            if !has_closed_entry && !has_unsent_entry {
+                self.drafts = DraftFlags::default();
+                return;
+            }
+            let mut probe_svc = self.sessions.clone();
+            probe_svc.apply(Command::ChatShown { key: fx.probe_key_98.clone() }).unwrap();
+            let parked_intact = fx.draft_matches_intact(&probe_svc, &fx.probe_key_98);
+            let parked_any = has_closed_entry
+                || probe_svc.snapshot().drafts.get(&fx.probe_key_98).is_some_and(|d| !d.is_blank())
+                || !probe_svc.snapshot().comments_of(&fx.probe_key_98).is_empty();
+            self.drafts = DraftFlags { open_intact: false, open_any: false, parked_intact, parked_any };
         }
-        let mut probe_svc = self.sessions.clone();
-        let probe_key = key_for(98, &self.session_id);
-        probe_svc.apply(Command::ChatShown { key: probe_key.clone() }).unwrap();
-        let (pdf, digest) = pdf_attachment();
-        probe_svc.snapshot().drafts.get(&probe_key).is_some_and(|d| {
-            d.text == "check report"
-                && d.attachments == [pdf]
-                && d.revisions.get("file:///Users/a/project/report.pdf") == Some(&digest)
-                && d.model.as_ref() == Some(&model_ref())
-                && d.variant.as_ref() == Some(&variant_id())
-        }) && probe_svc.snapshot().comments_of(&probe_key).len() == 1
-            && probe_svc.snapshot().tier(&probe_key) == Some(PermissionTier::Ask)
     }
 
-    fn windowless_draft_any(&self) -> bool {
-        if self.window_open {
-            return false;
+    fn commit_disk(&mut self, fx: &Fixture, cache: &mut DiskCache) {
+        if self.sessions.snapshot().unsent != *self.disk_doc {
+            let (doc, digest) = encode_and_digest(&self.sessions.snapshot().unsent, fx, cache);
+            self.disk_doc = doc;
+            self.disk_digest = digest;
         }
-        if self.sessions.snapshot().closed_chat_drafts.contains_key(&Some(self.session_id.clone())) {
-            return true;
-        }
-        let mut probe_svc = self.sessions.clone();
-        let probe_key = key_for(98, &self.session_id);
-        probe_svc.apply(Command::ChatShown { key: probe_key.clone() }).unwrap();
-        probe_svc.snapshot().drafts.get(&probe_key).is_some_and(|d| !d.is_blank())
-            || !probe_svc.snapshot().comments_of(&probe_key).is_empty()
     }
 
-    fn timeline_delivered(&self) -> bool {
-        self.sessions.snapshot().timeline(&self.session_id).is_some_and(|t| t.message(&self.msg_id).is_some())
+    fn flush_disk_if_able(&mut self, fx: &Fixture, cache: &mut DiskCache) {
+        self.sessions.snapshot.sync_outgoing_to_unsent();
+        if !self.disk_full {
+            self.commit_disk(fx, cache);
+        }
     }
 
-    fn timeline_queued(&self) -> bool {
+    fn timeline_delivered(&self, fx: &Fixture) -> bool {
+        self.sessions.snapshot().timeline(&fx.session_id).is_some_and(|t| t.message(&fx.msg_id).is_some())
+    }
+
+    fn timeline_queued(&self, fx: &Fixture) -> bool {
         self.sessions
             .snapshot()
-            .timeline(&self.session_id)
-            .is_some_and(|t| t.dock().queue().iter().any(|q| q.id.as_str() == self.msg_id.as_str()))
+            .timeline(&fx.session_id)
+            .is_some_and(|t| t.dock().queue().iter().any(|q| q.id == fx.item_id))
     }
 
     fn any_engine_delivered(&self) -> bool {
         self.engines.iter().any(|e| e.delivered)
     }
 
-    fn disk_digest(&self) -> DiskDigest {
-        let decoded = UnsentTexts::decode(&self.disk_bytes);
-        let outgoing = decoded.outgoing.get(&self.msg_id).map(|p| {
-            let intact = p.confirmed.text == "check report"
-                && p.confirmed.attachments.len() == 1
-                && p.confirmed.model.as_ref() == Some(&model_ref())
-                && p.submission.tier == Some(PermissionTier::Ask);
-            (p.place, p.wish, intact)
-        });
-        let mut probe_svc = SessionService::new();
-        probe_svc.apply(Command::UnsentRead { texts: decoded.clone() }).unwrap();
-        let probe_key = key_for(99, &self.session_id);
-        probe_svc.apply(Command::ChatShown { key: probe_key.clone() }).unwrap();
-        let (pdf, digest) = pdf_attachment();
-        let has_intact_draft = probe_svc.snapshot().drafts.get(&probe_key).is_some_and(|d| {
-            d.text == "check report"
-                && d.attachments == [pdf]
-                && d.revisions.get("file:///Users/a/project/report.pdf") == Some(&digest)
-                && d.model.as_ref() == Some(&model_ref())
-                && d.variant.as_ref() == Some(&variant_id())
-        }) && probe_svc.snapshot().comments_of(&probe_key).len() == 1
-            && probe_svc.snapshot().tier(&probe_key) == Some(PermissionTier::Ask);
-        let has_any_text = decoded.of(Some(&self.session_id)).is_some();
-        DiskDigest { has_intact_draft, has_any_text, outgoing }
-    }
-
-    fn state_key(&self) -> StateKey {
-        let record = self.sessions.snapshot().outgoing.get(&self.msg_id).map(|r| RecordDigest {
+    fn state_key(&self, fx: &Fixture) -> StateKey {
+        let snap = self.sessions.snapshot();
+        let record = snap.outgoing.get(&fx.msg_id).map(|r| RecordDigest {
             place: r.place,
             wish: r.wish,
             from_restart: r.from_restart,
@@ -357,13 +442,9 @@ impl World {
             active_step: r.active_step,
             backing_off: r.retry_at_ms.is_some_and(|w| self.now_ms < w.due_ms()),
         });
-        let has_unconfirmed_sub = self
-            .sessions
-            .snapshot()
-            .submissions
-            .get(&self.msg_id)
-            .is_some_and(|s| matches!(s.state, SubmissionState::Unconfirmed { .. }));
-        let retiring_fences = self.sessions.snapshot().retiring_fences.iter().map(|g| g.get() as u8).collect();
+        let has_unconfirmed_sub =
+            snap.submissions.get(&fx.msg_id).is_some_and(|s| matches!(s.state, SubmissionState::Unconfirmed { .. }));
+        let retiring_fences_mask = snap.retiring_fences.iter().fold(0u8, |m, g| m | (1u8 << (g.get() - 1)));
         StateKey {
             pressed: self.pressed,
             restarted: self.restarted,
@@ -378,22 +459,12 @@ impl World {
             revocations: self.revocations,
             engines: self.engines,
             record,
-            open_draft_intact: self.open_draft_intact(),
-            open_draft_any: self.open_draft_any(),
-            parked_draft_intact: self.windowless_draft_intact(),
-            parked_draft_any: self.windowless_draft_any(),
+            drafts: self.drafts,
             has_unconfirmed_sub,
-            timeline_delivered: self.timeline_delivered(),
-            timeline_queued: self.timeline_queued(),
-            retiring_fences,
-            disk: self.disk_digest(),
-        }
-    }
-
-    fn flush_disk_if_able(&mut self) {
-        self.sessions.snapshot.sync_outgoing_to_unsent();
-        if !self.disk_full {
-            self.disk_bytes = self.sessions.snapshot().unsent.encode();
+            timeline_delivered: self.timeline_delivered(fx),
+            timeline_queued: self.timeline_queued(fx),
+            retiring_fences_mask,
+            disk: self.disk_digest,
         }
     }
 
@@ -421,7 +492,7 @@ impl World {
         EventSeq::new(self.seq)
     }
 
-    fn sync_timeline_generation(&mut self, g: u8) {
+    fn sync_timeline_generation(&mut self, g: u8, fx: &Fixture) {
         let seq = self.next_seq();
         let snapshot = crate::timeline::HistorySnapshot {
             generation: EngineGeneration::new(u64::from(g)),
@@ -433,10 +504,10 @@ impl World {
             last_agent: None,
             last_model: None,
         };
-        let _ = self.sessions.apply(Command::ApplyHistory { session: self.session_id.clone(), snapshot });
+        let _ = self.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot });
     }
 
-    fn start_or_advance_engine(&mut self) -> bool {
+    fn start_or_advance_engine(&mut self, fx: &Fixture) -> bool {
         if let Some(cur) = self.active_gen {
             let slot = self.engines[(cur - 1) as usize];
             if slot.running && !slot.fence_taken_back {
@@ -452,7 +523,7 @@ impl World {
         {
             let g = (idx + 1) as u8;
             self.active_gen = Some(g);
-            self.sync_timeline_generation(g);
+            self.sync_timeline_generation(g, fx);
             return true;
         }
         if usize::from(self.max_gen) < MAX_GENS {
@@ -460,14 +531,14 @@ impl World {
             let idx = usize::from(self.max_gen - 1);
             self.engines[idx] = StandInEngine { started: true, running: true, ..StandInEngine::default() };
             self.active_gen = Some(self.max_gen);
-            self.sync_timeline_generation(self.max_gen);
+            self.sync_timeline_generation(self.max_gen, fx);
             return true;
         }
         false
     }
 
     /// Checks whether this world is a valid terminal "ended" state for I5 liveness.
-    fn is_ended(&self) -> bool {
+    fn is_ended(&self, fx: &Fixture) -> bool {
         if !self.pressed {
             return true;
         }
@@ -478,17 +549,17 @@ impl World {
             return false;
         }
         if self.drop_wished {
-            return !self.engines.iter().any(|e| e.in_inbox) && !self.open_draft_any() && !self.windowless_draft_any();
+            return !self.engines.iter().any(|e| e.in_inbox) && !self.drafts.open_any && !self.drafts.parked_any;
         }
-        if self.any_engine_delivered() || self.timeline_delivered() {
-            return !self.open_draft_any() && !self.windowless_draft_any();
+        if self.any_engine_delivered() || self.timeline_delivered(fx) {
+            return !self.drafts.open_any && !self.drafts.parked_any;
         }
-        let in_draft = if self.window_open { self.open_draft_intact() } else { self.windowless_draft_intact() };
+        let in_draft = if self.window_open { self.drafts.open_intact } else { self.drafts.parked_intact };
         in_draft && !self.engines.iter().any(|e| e.in_inbox)
     }
 
     /// Checks safety invariants I1..I4 on this world; returns `Err(description)` on the first violation.
-    fn check_safety(&self, action: &str) -> Result<(), String> {
+    fn check_safety(&self, action: impl fmt::Display, fx: &Fixture) -> Result<(), String> {
         let holders = self.engines.iter().filter(|e| e.in_inbox || e.delivered).count();
         if holders > 1 {
             return Err(format!("I1 (two engines have it) after {action}: engines={:?}", self.engines));
@@ -496,45 +567,43 @@ impl World {
         if !self.pressed {
             return Ok(());
         }
-        if (self.any_engine_delivered() || self.timeline_delivered())
-            && (self.open_draft_any() || self.windowless_draft_any())
-        {
+        let delivered = self.any_engine_delivered() || self.timeline_delivered(fx);
+        if delivered && (self.drafts.open_any || self.drafts.parked_any) {
             return Err(format!(
                 "I2/F581 (delivered message still present in open or parked draft) after {action}: open={}, parked={}",
-                self.open_draft_any(),
-                self.windowless_draft_any()
+                self.drafts.open_any, self.drafts.parked_any
             ));
         }
         if !self.drop_wished {
-            let in_outgoing = self.sessions.snapshot().outgoing.contains_key(&self.msg_id);
-            let delivered = self.any_engine_delivered() || self.timeline_delivered();
-            let intact_draft = self.open_draft_intact() || self.windowless_draft_intact();
-            if !in_outgoing && !delivered && !intact_draft {
-                let key = self.current_key();
+            let snap = self.sessions.snapshot();
+            let rec = snap.outgoing.get(&fx.msg_id);
+            let intact_draft = self.drafts.open_intact || self.drafts.parked_intact;
+            if rec.is_none() && !delivered && !intact_draft {
+                let key = fx.key_for(self.open_window);
                 return Err(format!(
                     "I2 (message is nowhere or lost attachment/comment/model/tier) after {action}: open_any={}, parked_any={}, restarted={}, draft={:?}, comments={}, tier={:?}",
-                    self.open_draft_any(),
-                    self.windowless_draft_any(),
+                    self.drafts.open_any,
+                    self.drafts.parked_any,
                     self.restarted,
-                    self.sessions.snapshot().drafts.get(&key),
-                    self.sessions.snapshot().comments_of(&key).len(),
-                    self.sessions.snapshot().tier(&key),
+                    snap.drafts.get(&key),
+                    snap.comments_of(&key).len(),
+                    snap.tier(&key),
                 ));
             }
-            let left_for_engine = self.sessions.snapshot().outgoing.get(&self.msg_id).is_some_and(|rec| {
-                matches!(rec.active_step, Some(ActiveStep::Send { .. }))
+            let left_for_engine = rec.is_some_and(|r| {
+                matches!(r.active_step, Some(ActiveStep::Send { .. }))
                     || matches!(
-                        rec.place,
+                        r.place,
                         OutgoingPlace::Going { .. } | OutgoingPlace::There { .. } | OutgoingPlace::Leaving { .. }
                     )
             });
             if left_for_engine && !delivered {
-                let disk = self.disk_digest();
+                let disk = self.disk_digest;
                 let on_disk_intact = disk.outgoing.is_some_and(|(_, _, intact)| intact) || disk.has_intact_draft;
                 if !on_disk_intact {
                     return Err(format!(
                         "Rule 1 / I2 (not intact on disk while in flight/queued on engine) after {action}: disk={disk:?}, rec={:?}",
-                        self.sessions.snapshot().outgoing.get(&self.msg_id).map(|r| (r.place, r.active_step))
+                        rec.map(|r| (r.place, r.active_step))
                     ));
                 }
             }
@@ -543,25 +612,29 @@ impl World {
     }
 
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    fn successors(&self) -> Result<Vec<(Event, Self)>, String> {
+    fn successors(&self, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<(Event, Self)>, String> {
         let mut out = Vec::new();
-        let rec = self.sessions.snapshot().outgoing.get(&self.msg_id).cloned();
+        let rec = self.sessions.snapshot().outgoing.get(&fx.msg_id).cloned();
 
         // 1. Press (initial press, or user retry from `Unknown` / returned draft when window is open).
         let can_press = self.window_open
             && !self.drop_wished
             && !self.any_engine_delivered()
-            && !self.timeline_delivered()
-            && self.open_draft_intact()
+            && !self.timeline_delivered(fx)
+            && self.drafts.open_intact
             && rec.as_ref().is_none_or(|r| r.is_in_draft() && r.active_step.is_none());
         if can_press {
             let mut next = self.clone();
             let ids = SequentialIdMint::default();
-            let key = next.current_key();
-            let prepared = next.sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
-            assert_eq!(prepared.submission().message_id, next.msg_id, "message identity must stay constant");
+            let key = fx.key_for(next.open_window);
+            let prepared = next
+                .sessions
+                .prepare_prompt_submission(&key, fx.directory.clone(), PromptOrigin::Composer, &ids)
+                .unwrap();
+            assert_eq!(prepared.submission().message_id, fx.msg_id, "message identity must stay constant");
             next.pressed = true;
-            next.flush_disk_if_able();
+            next.flush_disk_if_able(fx, cache);
+            next.refresh_drafts(fx);
             out.push((Event::Press, next));
         }
 
@@ -571,19 +644,22 @@ impl World {
             && r.retry_at_ms.is_none_or(|w| self.now_ms >= w.due_ms())
         {
             let cur = self.live_engine();
-            let retiring = self.sessions.snapshot().retiring_fences.clone();
             let presence = |g| self.presence_of(g);
             let blocked = |_: &MessageId, _: &_| false;
-            let world = OutgoingWorld {
-                now_ms: self.now_ms,
-                current_engine: cur,
-                retiring_fences: &retiring,
-                engine_of: &presence,
-                blocked_by_call: &blocked,
+            let steps = {
+                let snap = self.sessions.snapshot();
+                let world = OutgoingWorld {
+                    now_ms: self.now_ms,
+                    current_engine: cur,
+                    retiring_fences: &snap.retiring_fences,
+                    engine_of: &presence,
+                    blocked_by_call: &blocked,
+                };
+                plan_outgoing_steps(&snap.outgoing, &world)
             };
-            let steps = plan_outgoing_steps(&self.sessions.snapshot().outgoing, &world);
             if let Some(step) = steps.into_iter().next() {
                 let mut next = self.clone();
+                let mut touched_drafts = false;
                 match &step {
                     OutgoingStep::Send { engine, .. } => {
                         if next.drop_wished {
@@ -595,32 +671,35 @@ impl World {
                         }
                         next.sessions.begin_outgoing_step(&step);
                         if next.queue_full {
-                            let id = next.msg_id.clone();
-                            next.sessions.outgoing_step_not_begun(&id, next.now_ms);
+                            next.sessions.outgoing_step_not_begun(&fx.msg_id, next.now_ms);
                         } else {
                             next.job_in_flight = true;
                         }
+                        touched_drafts = true;
                     }
                     OutgoingStep::Save { .. } | OutgoingStep::Withdraw { .. } | OutgoingStep::Ask { .. } => {
                         next.sessions.begin_outgoing_step(&step);
                         if next.queue_full {
-                            let id = next.msg_id.clone();
-                            next.sessions.outgoing_step_not_begun(&id, next.now_ms);
+                            next.sessions.outgoing_step_not_begun(&fx.msg_id, next.now_ms);
                         } else {
                             next.job_in_flight = true;
                         }
                     }
                     OutgoingStep::PrepareEngine { .. } => {
-                        next.start_or_advance_engine();
+                        next.start_or_advance_engine(fx);
                     }
                     OutgoingStep::DropLocal { .. }
                     | OutgoingStep::ReturnToDraft { .. }
                     | OutgoingStep::ResetToHere { .. } => {
                         next.sessions.begin_outgoing_step(&step);
-                        next.flush_disk_if_able();
+                        next.flush_disk_if_able(fx, cache);
+                        touched_drafts = true;
                     }
                 }
-                if next.state_key() != self.state_key() {
+                if touched_drafts {
+                    next.refresh_drafts(fx);
+                }
+                if next.state_key(fx) != self.state_key(fx) {
                     out.push((Event::Pump, next));
                 }
             }
@@ -637,10 +716,9 @@ impl World {
                     let saved = !next.disk_full;
                     next.sessions.snapshot.sync_outgoing_to_unsent();
                     if saved {
-                        next.disk_bytes = next.sessions.snapshot().unsent.encode();
+                        next.commit_disk(fx, cache);
                     }
-                    let id = next.msg_id.clone();
-                    next.sessions.settle_outgoing_save(&id, for_engine, saved, next.now_ms);
+                    next.sessions.settle_outgoing_save(&fx.msg_id, for_engine, saved, next.now_ms);
                     next.sessions.snapshot.sync_outgoing_to_unsent();
                     out.push((Event::FinishSave, next));
                 }
@@ -666,9 +744,9 @@ impl World {
                         } else {
                             PromptReceipt::from(PromptAdmission::Admitted)
                         };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
+                        next.sessions.settle_prompt_submission(&fx.msg_id, receipt).unwrap();
                         next.sessions.snapshot.sync_outgoing_to_unsent();
+                        next.refresh_drafts(fx);
                         out.push((Event::FinishSendAdmitted, next));
                     }
                     // 3b. Answer lost AFTER engine admitted it into its inbox (`Unconfirmed`).
@@ -680,9 +758,9 @@ impl World {
                             probed: Some(ReconcileOutcome::StillUnknown),
                             ..PromptReceipt::from(ambiguous(AmbiguousCause::Timeout))
                         };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.flush_disk_if_able();
+                        next.sessions.settle_prompt_submission(&fx.msg_id, receipt).unwrap();
+                        next.flush_disk_if_able(fx, cache);
+                        next.refresh_drafts(fx);
                         out.push((Event::FinishSendLostAdmitted, next));
                     }
                     // 3c. Answer lost BEFORE reaching engine (`Unconfirmed`).
@@ -693,9 +771,9 @@ impl World {
                             probed: Some(ReconcileOutcome::StillUnknown),
                             ..PromptReceipt::from(ambiguous(AmbiguousCause::Transport))
                         };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.flush_disk_if_able();
+                        next.sessions.settle_prompt_submission(&fx.msg_id, receipt).unwrap();
+                        next.flush_disk_if_able(fx, cache);
+                        next.refresh_drafts(fx);
                         out.push((Event::FinishSendLostAbsent, next));
                     }
                     // 3d. Definite refusal (`Rejected`).
@@ -703,39 +781,32 @@ impl World {
                         let mut next = self.clone();
                         next.job_in_flight = false;
                         let receipt = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_prompt_submission(&id, receipt).unwrap();
-                        next.flush_disk_if_able();
+                        next.sessions.settle_prompt_submission(&fx.msg_id, receipt).unwrap();
+                        next.flush_disk_if_able(fx, cache);
+                        next.refresh_drafts(fx);
                         out.push((Event::FinishSendRefused, next));
                     }
                     // 3e. SSE `InboxEnqueued` arrives BEFORE HTTP `Send` returns!
                     if !already_on_engine && slot.running && !slot.in_inbox && !slot.delivered {
                         let mut next = self.clone();
                         next.engines[idx].in_inbox = true;
-                        let item = InboxItemId::new(next.msg_id.as_str()).unwrap();
                         let seq = next.next_seq();
-                        let ses = next.session_id.clone();
                         next.sessions.apply_live_event(
-                            ses,
+                            fx.session_id.clone(),
                             LiveEvent {
                                 generation: engine,
                                 seq,
-                                event: TimelineEvent::Inbox(InboxEvent::Enqueued {
-                                    item: QueuedPrompt {
-                                        id: item,
-                                        text: String::from("check report"),
-                                        delivery: PromptDelivery::Queue,
-                                    },
-                                }),
+                                event: TimelineEvent::Inbox(InboxEvent::Enqueued { item: fx.queued_prompt.clone() }),
                             },
                         );
                         next.job_in_flight = next
                             .sessions
                             .snapshot()
                             .outgoing
-                            .get(&next.msg_id)
+                            .get(&fx.msg_id)
                             .is_some_and(|rec| rec.active_step.is_some());
                         next.sessions.snapshot.sync_outgoing_to_unsent();
+                        next.refresh_drafts(fx);
                         out.push((Event::EngineEnqueue(g), next));
                     }
                 }
@@ -752,8 +823,7 @@ impl World {
                             next.engines[idx].in_inbox = false;
                         }
                         let res = if ok { Ok(()) } else { Err(ControlFailure::Unconfirmed) };
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_outgoing_withdraw(&id, engine, res);
+                        next.sessions.settle_outgoing_withdraw(&fx.msg_id, engine, res);
                         next.sessions.snapshot.sync_outgoing_to_unsent();
                         out.push((Event::FinishWithdraw { generation: g, worked, ok }, next));
                     }
@@ -776,9 +846,9 @@ impl World {
                         };
                         let revoked =
                             slot.fence_taken_back || next.sessions.snapshot().retiring_fences.contains(&engine);
-                        let id = next.msg_id.clone();
-                        next.sessions.settle_outgoing_ask(&id, engine, probe, revoked, next.now_ms);
-                        next.flush_disk_if_able();
+                        next.sessions.settle_outgoing_ask(&fx.msg_id, engine, probe, revoked, next.now_ms);
+                        next.flush_disk_if_able(fx, cache);
+                        next.refresh_drafts(fx);
                         out.push((Event::FinishAsk { generation: g, known }, next));
                     }
                 }
@@ -787,66 +857,62 @@ impl World {
         }
 
         // 4. Engine SSE events (`Enqueued`, `Delivered`, `Cancelled`).
+        let timeline_queued = self.timeline_queued(fx);
         for g in 1..=(self.max_gen) {
             let idx = (g - 1) as usize;
             let engine = EngineGeneration::new(u64::from(g));
             if !self.engines[idx].running {
                 continue;
             }
-            if self.engines[idx].in_inbox && !self.timeline_queued() {
+            if self.engines[idx].in_inbox && !timeline_queued {
                 let mut next = self.clone();
                 let seq = next.next_seq();
-                let item = InboxItemId::new(next.msg_id.as_str()).unwrap();
-                let ses = next.session_id.clone();
                 next.sessions.apply_live_event(
-                    ses,
+                    fx.session_id.clone(),
                     LiveEvent {
                         generation: engine,
                         seq,
-                        event: TimelineEvent::Inbox(InboxEvent::Enqueued {
-                            item: QueuedPrompt {
-                                id: item,
-                                text: String::from("check report"),
-                                delivery: PromptDelivery::Queue,
-                            },
-                        }),
+                        event: TimelineEvent::Inbox(InboxEvent::Enqueued { item: fx.queued_prompt.clone() }),
                     },
                 );
                 next.sessions.snapshot.sync_outgoing_to_unsent();
+                next.refresh_drafts(fx);
                 out.push((Event::EngineEnqueue(g), next));
             }
             if self.engines[idx].in_inbox {
                 let mut next = self.clone();
                 next.engines[idx].in_inbox = false;
                 next.engines[idx].delivered = true;
-                let id = next.msg_id.clone();
                 let seq = next.next_seq();
-                let ses = next.session_id.clone();
                 next.sessions.apply_live_event(
-                    ses,
+                    fx.session_id.clone(),
                     LiveEvent {
                         generation: engine,
                         seq,
-                        event: TimelineEvent::MessageStarted { message_id: id, role: MessageRole::User, turn_id: None },
+                        event: TimelineEvent::MessageStarted {
+                            message_id: fx.msg_id.clone(),
+                            role: MessageRole::User,
+                            turn_id: None,
+                        },
                     },
                 );
-                next.flush_disk_if_able();
+                next.flush_disk_if_able(fx, cache);
+                next.refresh_drafts(fx);
                 out.push((Event::EngineDeliver(g), next));
             }
-            if !self.engines[idx].in_inbox && self.timeline_queued() {
+            if !self.engines[idx].in_inbox && timeline_queued {
                 let mut next = self.clone();
                 let seq = next.next_seq();
-                let item = InboxItemId::new(next.msg_id.as_str()).unwrap();
-                let ses = next.session_id.clone();
                 next.sessions.apply_live_event(
-                    ses,
+                    fx.session_id.clone(),
                     LiveEvent {
                         generation: engine,
                         seq,
-                        event: TimelineEvent::Inbox(InboxEvent::Cancelled { id: item }),
+                        event: TimelineEvent::Inbox(InboxEvent::Cancelled { id: fx.item_id.clone() }),
                     },
                 );
                 next.sessions.snapshot.sync_outgoing_to_unsent();
+                next.refresh_drafts(fx);
                 out.push((Event::EngineCancel(g), next));
             }
         }
@@ -905,7 +971,7 @@ impl World {
                 let mut next = self.clone();
                 next.disk_full = false;
                 next.sessions.wake_outgoing_backoff();
-                next.flush_disk_if_able();
+                next.flush_disk_if_able(fx, cache);
                 out.push((Event::DiskBack, next));
             }
         }
@@ -916,28 +982,26 @@ impl World {
                 let win = WindowId::new(next.open_window);
                 next.sessions.apply(Command::WindowClosed { window: win }).unwrap();
                 next.window_open = false;
-                next.flush_disk_if_able();
+                next.flush_disk_if_able(fx, cache);
+                next.refresh_drafts(fx);
                 out.push((Event::WindowClose, next));
             } else {
                 let mut next = self.clone();
                 next.open_window += 1;
                 next.window_open = true;
-                let key = next.current_key();
+                let key = fx.key_for(next.open_window);
                 next.sessions.apply(Command::ChatShown { key }).unwrap();
-                next.flush_disk_if_able();
+                next.flush_disk_if_able(fx, cache);
+                next.refresh_drafts(fx);
                 out.push((Event::WindowOpen, next));
             }
         }
 
         // 8. Restart = `UnsentTexts::decode(&disk_bytes)` (once per trace).
-        let can_restart = self.pressed
-            && !self.restarted
-            && !self.disk_full
-            && !self.any_engine_delivered()
-            && rec.as_ref().is_none_or(|r| !r.place.is_here() || r.saved_for.is_some() || !self.disk_bytes.is_empty());
+        let can_restart = self.pressed && !self.restarted && !self.disk_full && !self.any_engine_delivered();
         if can_restart {
             let mut next = self.clone();
-            let decoded = UnsentTexts::decode(&next.disk_bytes);
+            let decoded = (*next.disk_doc).clone();
             let mut fresh = SessionService::new();
             for (i, slot) in next.engines.iter().enumerate() {
                 if slot.fence_taken_back {
@@ -947,16 +1011,17 @@ impl World {
             fresh.apply(Command::UnsentRead { texts: decoded }).unwrap();
             next.open_window += 1;
             if next.window_open {
-                let key = key_for(next.open_window, &next.session_id);
+                let key = fx.key_for(next.open_window);
                 fresh.apply(Command::ChatShown { key }).unwrap();
             }
             next.sessions = fresh;
             if let Some(g) = next.active_gen {
-                next.sync_timeline_generation(g);
+                next.sync_timeline_generation(g, fx);
             }
             next.restarted = true;
             next.queue_full = false;
             next.job_in_flight = false;
+            next.refresh_drafts(fx);
             out.push((Event::Restart, next));
         }
 
@@ -970,12 +1035,12 @@ impl World {
                     continue;
                 }
                 let mut next = self.clone();
-                let id = next.msg_id.clone();
-                next.sessions.set_outgoing_wish(&id, wish);
+                next.sessions.set_outgoing_wish(&fx.msg_id, wish);
                 if wish == OutgoingWish::Drop {
                     next.drop_wished = true;
                 }
-                next.flush_disk_if_able();
+                next.flush_disk_if_able(fx, cache);
+                next.refresh_drafts(fx);
                 out.push((Event::Wish(wish), next));
             }
         }
@@ -997,31 +1062,18 @@ impl World {
             .map(|r| r.place)
         {
             let idx = (engine.get() as usize) - 1;
-            if self.engines[idx].running {
-                let mut next = self.clone();
-                let outcome = if next.engines[idx].in_inbox || next.engines[idx].delivered {
-                    ReconcileOutcome::Accepted
-                } else {
-                    ReconcileOutcome::Absent
-                };
-                let id = next.msg_id.clone();
-                if outcome == ReconcileOutcome::Accepted {
-                    let _ = next.sessions.settle_reconcile_probe(&id, outcome);
-                    if next.engines[idx].delivered {
-                        next.sessions.settle_outgoing_delivered(&id);
-                    }
-                } else {
-                    next.sessions.finish_outgoing_return_to_draft(&id);
+            let mut next = self.clone();
+            if self.engines[idx].running && (next.engines[idx].in_inbox || next.engines[idx].delivered) {
+                let _ = next.sessions.settle_reconcile_probe(&fx.msg_id, ReconcileOutcome::Accepted);
+                if next.engines[idx].delivered {
+                    next.sessions.settle_outgoing_delivered(&fx.msg_id);
                 }
-                next.flush_disk_if_able();
-                out.push((Event::ReconcileUnknown, next));
             } else {
-                let mut next = self.clone();
-                let id = next.msg_id.clone();
-                next.sessions.finish_outgoing_return_to_draft(&id);
-                next.flush_disk_if_able();
-                out.push((Event::ReconcileUnknown, next));
+                next.sessions.finish_outgoing_return_to_draft(&fx.msg_id);
             }
+            next.flush_disk_if_able(fx, cache);
+            next.refresh_drafts(fx);
+            out.push((Event::ReconcileUnknown, next));
         }
 
         Ok(out)
@@ -1053,42 +1105,102 @@ fn recovery_priority(ev: Event) -> Option<u8> {
     }
 }
 
-fn reaches_end_under_recovery(start: &World) -> bool {
+fn reaches_end_under_recovery(start: &World, fx: &Fixture, cache: &mut DiskCache) -> bool {
     let mut cur = start.clone();
     let mut visited = BTreeSet::new();
     for _ in 0..40 {
-        if cur.is_ended() {
+        if cur.is_ended(fx) {
             return true;
         }
-        if !visited.insert(cur.state_key()) {
+        if !visited.insert(cur.state_key(fx)) {
             return false;
         }
-        let Ok(nexts) = cur.successors() else { return false };
+        let Ok(nexts) = cur.successors(fx, cache) else { return false };
         let best = nexts
             .into_iter()
-            .filter(|(ev, _)| ev.is_recovery_progress_from(&cur))
+            .filter(|(ev, _)| ev.is_recovery_progress_from(&cur, fx))
             .filter_map(|(ev, nw)| Some((recovery_priority(ev)?, nw)))
             .min_by_key(|(prio, _)| *prio);
         let Some((_, next_world)) = best else { return false };
         cur = next_world;
     }
-    cur.is_ended()
+    cur.is_ended(fx)
+}
+
+/// How many walk at the same time, and how many states they share out at once.
+const WALKERS: usize = 4;
+const SHARE: usize = 1_024;
+
+/// What follows one state, as the walker that looked found it.
+struct Found {
+    event: Event,
+    is_recovery: bool,
+    is_ended: bool,
+    key: StateKey,
+    world: World,
+    violation: Option<String>,
+}
+
+fn look_around(world: &World, fx: &Fixture, cache: &mut DiskCache) -> Result<Vec<Found>, String> {
+    let found = |(event, next): (Event, World)| Found {
+        event,
+        is_recovery: event.is_recovery_progress_from(world, fx),
+        is_ended: next.is_ended(fx),
+        key: next.state_key(fx),
+        violation: next.check_safety(format_args!("{event:?}"), fx).err(),
+        world: next,
+    };
+    Ok(world.successors(fx, cache)?.into_iter().map(found).collect())
+}
+
+/// [`look_around`] from each of `batch`, in its order.
+fn look_around_each(
+    batch: &[(usize, usize)],
+    worlds: &[World],
+    fx: &Fixture,
+    caches: &mut [DiskCache],
+) -> Vec<Result<Vec<Found>, String>> {
+    let share = batch.len().div_ceil(caches.len());
+    thread::scope(|scope| {
+        let walkers: Vec<_> = batch
+            .chunks(share)
+            .zip(caches)
+            .map(|(part, cache)| {
+                scope.spawn(move || part.iter().map(|(id, _)| look_around(&worlds[*id], fx, cache)).collect::<Vec<_>>())
+            })
+            .collect();
+        walkers.into_iter().flat_map(|walker| walker.join().unwrap()).collect()
+    })
+}
+
+/// Marks in `can_end` whatever a recovery leads from to one of `ended`.
+fn leads_to(mut ended: Vec<usize>, reverse_recovery_edges: &[Vec<usize>], can_end: &mut [bool]) {
+    while let Some(target) = ended.pop() {
+        for &before in &reverse_recovery_edges[target] {
+            if !std::mem::replace(&mut can_end[before], true) {
+                ended.push(before);
+            }
+        }
+    }
 }
 
 fn run_bfs(max_states: usize) -> BfsOutcome {
-    let root = World::initial();
-    if let Err(err) = root.check_safety("initial") {
+    let fx = Fixture::new();
+    let mut caches = vec![DiskCache::new(); WALKERS];
+    let root = World::initial(&fx, &mut caches[0]);
+    if let Err(err) = root.check_safety("initial", &fx) {
         return BfsOutcome { states_walked: 1, max_depth: 0, failure: Some(err) };
     }
 
-    let root_key = root.state_key();
-    let mut index_of: HashMap<StateKey, usize> = HashMap::new();
+    let root_key = root.state_key(&fx);
+    let mut index_of: HashMap<StateKey, usize> = HashMap::with_capacity(max_states + 64);
     index_of.insert(root_key, 0);
 
-    let mut ended_flags: Vec<bool> = vec![root.is_ended()];
+    let mut ended_flags: Vec<bool> = Vec::with_capacity(max_states + 64);
+    ended_flags.push(root.is_ended(&fx));
     let mut reverse_recovery_edges: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut descriptions: Vec<String> = vec![String::from("initial")];
-    let mut worlds: Vec<World> = vec![root.clone()];
+    let mut keys: Vec<StateKey> = vec![root_key];
+    let mut worlds: Vec<World> = vec![root];
     let mut parents: Vec<Option<(usize, Event)>> = vec![None];
     let trace_of = |parents: &[Option<(usize, Event)>], mut cur: usize| -> String {
         let mut steps = Vec::new();
@@ -1099,87 +1211,83 @@ fn run_bfs(max_states: usize) -> BfsOutcome {
         steps.reverse();
         steps.join(" -> ")
     };
+    let describe = |id: usize, keys: &[StateKey]| -> String {
+        if id == 0 { String::from("initial") } else { describe_key(&keys[id]) }
+    };
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
     queue.push_back((0, 0));
     let mut max_depth = 0;
 
-    while ended_flags.len() < max_states {
-        let Some((u, depth)) = queue.pop_front() else { break };
-        max_depth = max_depth.max(depth);
-        let world = worlds[u].clone();
-        let nexts = match world.successors() {
-            Ok(list) => list,
-            Err(violation) => {
-                return BfsOutcome {
-                    states_walked: ended_flags.len(),
-                    max_depth,
-                    failure: Some(format!("[{}] {} -> {violation}", trace_of(&parents, u), descriptions[u])),
-                };
+    while ended_flags.len() < max_states && !queue.is_empty() {
+        let batch: Vec<(usize, usize)> = queue.drain(..queue.len().min(SHARE)).collect();
+        let around = look_around_each(&batch, &worlds, &fx, &mut caches);
+        for ((u, depth), nexts) in batch.into_iter().zip(around) {
+            if ended_flags.len() >= max_states {
+                break;
             }
-        };
-        for (ev, next_world) in nexts {
-            let label = format!("{ev:?}");
-            if let Err(violation) = next_world.check_safety(&label) {
-                return BfsOutcome {
-                    states_walked: ended_flags.len(),
-                    max_depth: max_depth.max(depth + 1),
-                    failure: Some(format!("[{}] {} -> {label}: {violation}", trace_of(&parents, u), descriptions[u])),
-                };
-            }
-            let key = next_world.state_key();
-            let v = if let Some(&existing) = index_of.get(&key) {
-                existing
-            } else {
-                let id = ended_flags.len();
-                index_of.insert(key.clone(), id);
-                ended_flags.push(next_world.is_ended());
-                reverse_recovery_edges.push(Vec::new());
-                parents.push(Some((u, ev)));
-                descriptions.push(format!(
-                    "place={:?}, wish={:?}, step={:?}, engines={:?}, win_open={}, q_full={}, d_full={}, restarted={}",
-                    key.record.as_ref().map(|r| r.place),
-                    key.record.as_ref().map(|r| r.wish),
-                    key.record.as_ref().and_then(|r| r.active_step),
-                    key.engines.map(|e| (e.running, e.fence_taken_back, e.in_inbox, e.delivered)),
-                    key.window_open,
-                    key.queue_full,
-                    key.disk_full,
-                    key.restarted,
-                ));
-                worlds.push(next_world);
-                queue.push_back((id, depth + 1));
-                id
+            max_depth = max_depth.max(depth);
+            let nexts = match nexts {
+                Ok(list) => list,
+                Err(violation) => {
+                    return BfsOutcome {
+                        states_walked: ended_flags.len(),
+                        max_depth,
+                        failure: Some(format!("[{}] {} -> {violation}", trace_of(&parents, u), describe(u, &keys))),
+                    };
+                }
             };
-            if ev.is_recovery_progress_from(&world) {
-                reverse_recovery_edges[v].push(u);
+            for Found { event: ev, is_recovery, is_ended, key, world, violation } in nexts {
+                if let Some(violation) = violation {
+                    return BfsOutcome {
+                        states_walked: ended_flags.len(),
+                        max_depth: max_depth.max(depth + 1),
+                        failure: Some(format!(
+                            "[{}] {} -> {ev:?}: {violation}",
+                            trace_of(&parents, u),
+                            describe(u, &keys)
+                        )),
+                    };
+                }
+                let v = if let Some(&existing) = index_of.get(&key) {
+                    existing
+                } else {
+                    let id = ended_flags.len();
+                    index_of.insert(key, id);
+                    ended_flags.push(is_ended);
+                    reverse_recovery_edges.push(Vec::new());
+                    parents.push(Some((u, ev)));
+                    keys.push(key);
+                    worlds.push(world);
+                    queue.push_back((id, depth + 1));
+                    id
+                };
+                if is_recovery {
+                    reverse_recovery_edges[v].push(u);
+                }
             }
         }
     }
 
     let mut can_end = ended_flags.clone();
-    let mut rev_q: VecDeque<usize> = can_end.iter().enumerate().filter_map(|(id, &ok)| ok.then_some(id)).collect();
-    while let Some(target) = rev_q.pop_front() {
-        for &pred in &reverse_recovery_edges[target] {
-            if !can_end[pred] {
-                can_end[pred] = true;
-                rev_q.push_back(pred);
-            }
-        }
-    }
-    for id in 0..can_end.len() {
-        if !can_end[id] && reaches_end_under_recovery(&worlds[id]) {
-            can_end[id] = true;
-            let mut rq = VecDeque::from([id]);
-            while let Some(t) = rq.pop_front() {
-                for &pred in &reverse_recovery_edges[t] {
-                    if !can_end[pred] {
-                        can_end[pred] = true;
-                        rq.push_back(pred);
-                    }
-                }
-            }
-        }
-    }
+    let ended = (0..can_end.len()).filter(|id| can_end[*id]).collect();
+    leads_to(ended, &reverse_recovery_edges, &mut can_end);
+    // From those nobody looked around at, and those that lead only to them, each walks on by itself.
+    let open: Vec<usize> = (0..can_end.len()).filter(|id| !can_end[*id]).collect();
+    let share = open.len().div_ceil(WALKERS).max(1);
+    let ended = thread::scope(|scope| {
+        let walkers: Vec<_> = open
+            .chunks(share)
+            .zip(&mut caches)
+            .map(|(part, cache)| {
+                let (worlds, fx) = (&worlds, &fx);
+                let ends = move |id: &&usize| reaches_end_under_recovery(&worlds[**id], fx, cache);
+                scope.spawn(move || part.iter().filter(ends).copied().collect::<Vec<_>>())
+            })
+            .collect();
+        walkers.into_iter().flat_map(|walker| walker.join().unwrap()).collect::<Vec<_>>()
+    });
+    ended.iter().for_each(|id| can_end[*id] = true);
+    leads_to(ended, &reverse_recovery_edges, &mut can_end);
     if let Some((stuck_id, _)) = can_end.iter().enumerate().find(|(_, ok)| !**ok) {
         return BfsOutcome {
             states_walked: ended_flags.len(),
@@ -1187,7 +1295,7 @@ fn run_bfs(max_states: usize) -> BfsOutcome {
             failure: Some(format!(
                 "I5 (state never ends when events come again): [{}] {}",
                 trace_of(&parents, stuck_id),
-                descriptions[stuck_id]
+                describe(stuck_id, &keys)
             )),
         };
     }
@@ -1200,5 +1308,6 @@ fn bfs_model_proves_all_five_invariants_across_two_engines_restarts_revocations_
     let outcome = run_bfs(45_000);
     eprintln!("[outgoing_model] states_walked={}, max_depth={}", outcome.states_walked, outcome.max_depth);
     assert_eq!(outcome.failure, None, "BFS model found violation: {:?}", outcome.failure);
-    assert!(outcome.states_walked > 500, "BFS model must walk a rich state space: {}", outcome.states_walked);
+    assert!(outcome.states_walked >= 45_000, "BFS model must walk all 45,000 states: {}", outcome.states_walked);
+    assert_eq!(outcome.max_depth, 9, "BFS model must reach depth 9");
 }

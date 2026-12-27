@@ -36,6 +36,7 @@ use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome};
 use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{Message, Node};
+use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_conversation::{FeatureAction as ConversationAction, HELD, STOP};
 use feature_models::FeatureAction as ModelsAction;
 use fixtures::endpoint;
@@ -503,8 +504,18 @@ fn a_message_that_is_looked_for_as_the_account_changes_is_in_its_draft_again() {
     let gate = outside.engine.prompts.hold_probes();
     let run = begin_held(&outside, &root, Surface::Conversation);
     poll_until(&run.host, "that it is asked for", |_| gate.entered() > 0);
-    sign_in(&run.host, &outside, run.window, "user-other");
+    give_balance(&outside);
+    run.host.account_action(run.window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
+    poll_until(&run.host, "the authorize page", |_| !outside.browser.opened().is_empty());
+    outside.http.answer(200, &token_response("user-other"));
+    run.host.ingest_deep_link(&callback_link(&outside, "code-1")).unwrap();
+    poll_until(&run.host, "that every domain heard of the other account", |host| {
+        let account = host.account_snapshot().unwrap();
+        account_of(host).as_deref() == Some("user-other") && host.models_snapshot().account_epoch == account.epoch
+    });
+    assert!(run.host.pending_background_jobs() > 0, "nothing was answered so far");
     gate.open();
+    poll_until(&run.host, "the sign-in", |host| published_account(host).as_deref() == Some("user-other"));
     run.host.flush_background();
     // It was to begin a chat.
     run.host.open_chat_session(run.window, None).unwrap();

@@ -467,6 +467,56 @@ fn a_failed_start_says_why_and_leaves_no_process() {
         spec.limits = quick;
     });
     assert_eq!(timed_out.cause, StartError::TimedOut);
+
+    let dies_on_events = bench.entry(
+        "import * as http from 'node:http'\n\
+         process.parentPort.on('message', ({ data: message }) => {\n\
+           if (message.type !== 'start') return\n\
+           const server = http.createServer((req, res) => {\n\
+             if (req.url === '/api/info') {\n\
+               res.writeHead(200, { 'content-type': 'application/json' })\n\
+               return res.end(JSON.stringify({ version: '2.2.5', channel: 'latest' }))\n\
+             }\n\
+             if (req.url?.startsWith('/api/experimental/job')) {\n\
+               res.writeHead(200, { 'content-type': 'application/json' })\n\
+               return res.end(JSON.stringify({ data: [] }))\n\
+             }\n\
+             if (req.url === '/api/event') process.kill(process.pid, 'SIGKILL')\n\
+           })\n\
+           server.listen(message.port, message.hostname, () => {\n\
+             process.parentPort.postMessage({ type: 'ready', prewarmOutcome: 'ready', prewarmMs: 1 })\n\
+           })\n\
+         })",
+    );
+    let began = Instant::now();
+    let event_exit = start(6, &|spec| {
+        spec.entry.clone_from(&dies_on_events);
+        spec.limits = ManagedLimits { start: Duration::from_secs(5), drain: quick.drain };
+    });
+    assert_eq!(event_exit.cause, StartError::Exited);
+    assert!(began.elapsed() < Duration::from_secs(2), "waited {:?} instead of seeing exit", began.elapsed());
+}
+
+#[test]
+fn a_connection_is_not_published_before_the_event_stream_makes_the_engine_ready() {
+    let bench = Bench::new("connection-after-events");
+    let mut spec = bench.spec();
+    let folder = bench.root.join("slow-events");
+    std::fs::create_dir_all(&folder).unwrap();
+    spec.bootstrap.paths.initial_directory = folder.to_str().unwrap().to_owned();
+    thread::scope(|scope| {
+        let starting = scope.spawn(|| bench.supervisor.start(&spec));
+        eventually("handshake served while events still wait", || {
+            bench
+                .supervisor
+                .process(EnginePurpose::Interactive)
+                .is_some_and(|process| process.output().iter().any(|line| line == "served GET /api/event"))
+        });
+        let process = bench.supervisor.process(EnginePurpose::Interactive).unwrap();
+        assert_eq!((process.state(), process.connection().is_some()), (RuntimeState::Starting, false));
+        let started = starting.join().unwrap().unwrap();
+        assert_eq!((started.process.state(), started.process.connection().is_some()), (RuntimeState::Ready, true));
+    });
 }
 
 #[test]

@@ -983,3 +983,272 @@ fn a_quarantined_engine_whose_stop_leaves_something_behind_counts_each_refusal_o
     host.shutdown(PATIENCE);
     world.nothing_left_this_computer();
 }
+
+/// Regression for p14a `packaged_recovery`: an idle engine killed the moment `process.connection()`
+/// becomes visible (or crashing while opening `/api/event`) must neither expose `connection()`
+/// before `RuntimeState::Ready` (which dropped the loss as `NotStarted` with `is_missed = false`)
+/// nor hang `bring_up` for the full `limits.start` inside `wait_connected`.
+#[test]
+fn an_idle_engine_killed_once_its_connection_appears_or_dying_on_events_recovers_without_hanging() {
+    use std::path::Path;
+    use std::process::Command;
+
+    use codepuppy_contracts::entities::EnginePurpose;
+    use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
+    use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+    use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+
+    struct CleanProcesses(std::path::PathBuf);
+    impl Drop for CleanProcesses {
+        fn drop(&mut self) {
+            let Ok(entries) = std::fs::read_dir(&self.0) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else { continue };
+                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+                for field in ["engine", "child"] {
+                    if let Some(pid) = value[field].as_u64() {
+                        #[cfg(unix)]
+                        {
+                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{pid}")]).output();
+                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &pid.to_string()]).output();
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+        }
+        #[cfg(windows)]
+        {
+            let filter = format!("PID eq {pid}");
+            let output = Command::new("tasklist").args(["/FI", &filter, "/NH"]).output().unwrap();
+            String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+        }
+    }
+
+    fn kill_signal(pid: u32) {
+        #[cfg(unix)]
+        assert!(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+        #[cfg(windows)]
+        assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap().success());
+    }
+
+    let world = World::new("idle-bring-up-loss");
+    std::fs::create_dir_all(&world.root.path).unwrap();
+    let app_dir = TempRoot::new("idle-bring-up-loss-app", BuildChannel::Dev);
+    std::fs::create_dir_all(app_dir.path.join("home")).unwrap();
+    let records = app_dir.path.join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let records = std::fs::canonicalize(&records).unwrap();
+    let _cleanup = CleanProcesses(records.clone());
+
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let base = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let modes_file = records.join("fail-modes.json");
+    let header = format!(
+        "import {{ existsSync, readFileSync, renameSync, writeFileSync }} from 'node:fs'\n\
+         const RECORDS_DIR = {records:?}\n\
+         const MODES_FILE = {modes_file:?}\n\
+         let startedGen = 0\n\
+         let failMode = null\n\
+         function popFailMode() {{\n\
+           if (!existsSync(MODES_FILE)) return null\n\
+           const list = JSON.parse(readFileSync(MODES_FILE, 'utf8'))\n\
+           const next = list.shift() ?? null\n\
+           const tmp = MODES_FILE + '.tmp.' + process.pid\n\
+           writeFileSync(tmp, JSON.stringify(list))\n\
+           renameSync(tmp, MODES_FILE)\n\
+           return next\n\
+         }}\n"
+    );
+    let patched = base
+        .replacen("const sessions = new Map()", &format!("const sessions = new Map()\n{header}"), 1)
+        .replacen(
+            "if (path[1] === \"event\") {",
+            "if (path[1] === \"info\" && failMode === 'slow-bring-up') await new Promise((done) => setTimeout(done, 600))\n\
+             if (path[1] === \"event\") {\n\
+               if (failMode === 'kill-on-event') { process.kill(process.pid, 'SIGKILL'); return }\n\
+               if (failMode === 'slow-bring-up') await new Promise((done) => setTimeout(done, 600))",
+            1,
+        )
+        .replacen(
+            "if (area === \"model\" && !id) return data([{ id: \"deepseek-chat\", providerID: \"deepseek-byok\" }])",
+            "if (area === \"model\" && !id) return data([\n\
+               { id: 'deepseek-v4-flash', providerID: 'codepuppy' },\n\
+               { id: 'deepseek-chat', providerID: 'deepseek-byok' },\n\
+             ])",
+            1,
+        )
+        .replacen(
+            "spawn(process.execPath, [\"--eval\", \"setTimeout(() => {}, 600000)\"], { stdio: \"ignore\" })",
+            "startedGen = Number(message.bootstrap?.sidecarGeneration ?? 0)\n\
+             failMode = message.bootstrap?.policy?.account ? popFailMode() : null\n\
+             const detached = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 600000)'], { detached: true, stdio: 'ignore' })\n\
+             detached.unref()\n\
+             const rec = `${RECORDS_DIR}/gen-${startedGen}.json`\n\
+             writeFileSync(rec + '.tmp', JSON.stringify({ engine: process.pid, child: detached.pid, mode: failMode, account: message.bootstrap?.policy?.account ?? null }))\n\
+             renameSync(rec + '.tmp', rec)",
+            1,
+        );
+
+    let entry = app_dir.path.join("engine.mjs");
+    std::fs::write(&entry, patched).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let node_bin = std::env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file()).unwrap();
+    let install = EngineInstall {
+        runtime: ManagedNodeRuntime::Node(node_bin),
+        fence_addon: entry.clone(),
+        office_manifest: entry.with_file_name("office-tools.json"),
+        ext_plugin: None,
+        entry,
+    };
+    let limits = ManagedLimits { start: Duration::from_secs(3), drain: Duration::from_millis(300) };
+    let config =
+        ManagedEngineConfig { install, home: Some(app_dir.path.join("home")), limits, memory_inject_disabled: false };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = world.root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
+    let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
+    let mut rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
+
+    let connected_pid = || {
+        let process = activator.process(EnginePurpose::Interactive)?;
+        process.connection().map(|_| process.pid())
+    };
+    let read_gen = |gen_num: u64| -> Option<(u32, u32, Option<String>)> {
+        let bytes = std::fs::read(records.join(format!("gen-{gen_num}.json"))).ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        Some((
+            value["engine"].as_u64()? as u32,
+            value["child"].as_u64()? as u32,
+            value["account"].as_str().map(str::to_owned),
+        ))
+    };
+    let started_gens = || -> Vec<u64> { (1..=16).filter(|&g| read_gen(g).is_some()).collect() };
+
+    // Start the signed-in engine without any turn (`is_missed == false`, nothing runs), and kill
+    // it from an observer the exact moment `process.connection()` (`Chat::pid()`) becomes `Some`.
+    std::fs::write(&modes_file, serde_json::to_vec(&json!(["slow-bring-up"])).unwrap()).unwrap();
+    let killed_rx = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let activator = Arc::clone(&activator);
+        let records = records.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + PATIENCE;
+            while Instant::now() < deadline {
+                if let Some(pid) = activator
+                    .process(EnginePurpose::Interactive)
+                    .and_then(|process| process.connection().map(|_| process.pid()))
+                {
+                    let signed_in = (1..=16_u64).any(|g| {
+                        std::fs::read(records.join(format!("gen-{g}.json")))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                            .is_some_and(|v| v["engine"].as_u64() == Some(u64::from(pid)) && v["account"].is_string())
+                    });
+                    if signed_in {
+                        kill_signal(pid);
+                        let _ = tx.send(pid);
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        rx
+    };
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Conversation);
+    let gone = loop {
+        if let Ok(pid) = killed_rx.try_recv() {
+            break pid;
+        }
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let deadline = Instant::now() + PATIENCE;
+    while activator.process(EnginePurpose::Interactive).is_some() {
+        assert!(Instant::now() < deadline, "killed idle engine never cleared");
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Advance the 1s recovery pause: the next engine must come back by itself even though no turn ran.
+    world.clock.advance_millis(1_000);
+    let recover_deadline = Instant::now() + Duration::from_millis(2_500);
+    let mut next_pid = None;
+    while Instant::now() < recover_deadline {
+        refresh(&mut rt);
+        if let Some(pid) = connected_pid().filter(|&pid| pid != gone) {
+            next_pid = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        (next_pid.is_some(), brought_back(&host)),
+        (true, 1),
+        "idle engine killed once connection() appeared did not recover: next_pid={next_pid:?}, started_gens={:?}",
+        started_gens()
+    );
+
+    // Also prove an engine dying by itself on `/api/event` during recovery settles promptly without
+    // waiting out `limits.start`, counts once, and recovers on the next pause (4s after losses 2 and 3).
+    let second_pid = next_pid.unwrap();
+    std::fs::write(&modes_file, serde_json::to_vec(&json!(["kill-on-event"])).unwrap()).unwrap();
+    kill_signal(second_pid);
+    until(&mut rt, "second engine cleared", |_| activator.process(EnginePurpose::Interactive).is_none());
+
+    let before_event_death = started_gens().len();
+    let event_attempt_at = Instant::now();
+    world.clock.advance_millis(2_000);
+    let deadline = Instant::now() + PATIENCE;
+    while started_gens().len() == before_event_death {
+        assert!(Instant::now() < deadline, "kill-on-event recovery never spawned");
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while activator.process(EnginePurpose::Interactive).is_some()
+        || host.resource_states(ResourceKind::Engine) == vec![RuntimeState::Starting]
+    {
+        assert!(Instant::now() < deadline, "kill-on-event recovery never settled");
+        refresh(&mut rt);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let event_death_ms = event_attempt_at.elapsed().as_millis();
+    assert_eq!(
+        (event_death_ms < 1_500, brought_back(&host)),
+        (true, 2),
+        "event-stream death took {event_death_ms}ms instead of aborting before {:?}",
+        limits.start
+    );
+
+    world.clock.advance_millis(4_000);
+    until(&mut rt, "recovered after event-stream death", |_| connected_pid().is_some_and(|pid| pid != second_pid));
+
+    let report = host.shutdown(PATIENCE);
+    drop((rt, host));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+    for g in started_gens() {
+        let (eng_pid, child_pid, _) = read_gen(g).unwrap();
+        assert!(!pid_alive(eng_pid) && !pid_alive(child_pid), "gen {g} leaked ({eng_pid}, {child_pid})");
+    }
+    world.nothing_left_this_computer();
+}

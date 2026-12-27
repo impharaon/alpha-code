@@ -329,6 +329,29 @@ impl Running {
         }
     }
 
+    fn wait_events(&self, connection: &EngineConnectionHandle, deadline: MonotonicInstant) -> Result<(), StartError> {
+        loop {
+            let left = self.left(deadline);
+            if connection.subscription().wait_connected(left.min(EXIT_POLL)) {
+                return Ok(());
+            }
+            if *lock(&self.state) != RuntimeState::Starting {
+                return Err(StartError::Cancelled);
+            }
+            if self.link.has_ended() {
+                return Err(StartError::Exited);
+            }
+            if self.has_exited() {
+                self.link.wait_ended(LAST_FRAMES);
+                self.link.end();
+                return Err(StartError::Exited);
+            }
+            if left.is_zero() {
+                return Err(StartError::NoEvents);
+            }
+        }
+    }
+
     fn bring_up(&self, spec: ConnectionSpec) -> Result<Up, StartError> {
         let deadline = self.after(self.limits.start);
         let listening = self.wait_ready(deadline)?;
@@ -338,22 +361,29 @@ impl Running {
             return Err(StartError::OtherAddress);
         }
         let connection = self.connections.open(spec)?;
-        let _ = self.connection.set(connection.clone());
-        let info = connection.handshake()?;
-        connection.look_for_left_work();
-        let events = connection.subscribe();
-        if !connection.subscription().wait_connected(self.left(deadline)) {
-            return Err(StartError::NoEvents);
+        let connected = (|| {
+            let info = connection.handshake()?;
+            connection.look_for_left_work();
+            let events = connection.subscribe();
+            self.wait_events(&connection, deadline)?;
+            // With the lock, a stop or a closed pipe is either seen here or sees a ready engine.
+            let _stopping = lock(&self.stopped);
+            if self.link.has_ended() || self.has_exited() {
+                return Err(StartError::Exited);
+            }
+            if !self.step(RuntimeEvent::Started { generation_matches_and_demand: true }) {
+                return Err(StartError::Cancelled);
+            }
+            let _ = self.connection.set(connection.clone());
+            Ok((info, events))
+        })();
+        match connected {
+            Ok((info, events)) => Ok(Up { connection, info, events, ready_at }),
+            Err(cause) => {
+                self.connections.disconnect(&connection, Duration::ZERO);
+                Err(cause)
+            }
         }
-        // With the lock, a stop or a closed pipe is either seen here or sees a ready engine.
-        let _stopping = lock(&self.stopped);
-        if self.link.has_ended() {
-            return Err(StartError::Exited);
-        }
-        if !self.step(RuntimeEvent::Started { generation_matches_and_demand: true }) {
-            return Err(StartError::Cancelled);
-        }
-        Ok(Up { connection, info, events, ready_at })
     }
 
     fn stop(&self) -> StopReport {

@@ -114,16 +114,16 @@ impl DirectoryApprovalPorts for World {
         &self,
         _scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    ) -> Result<crate::partitions::AddedCapabilityRules, crate::partitions::PersistRulesFailure> {
         let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
         self.log(format!("folder-rule:{selectors:?}"));
         if matches!(
             *self.fault.lock().unwrap(),
             DirFault::PersistFolder | DirFault::PersistAndRevoke | DirFault::PersistAndRefuseRevoke
         ) {
-            return Err(MutationFailure::definite(StorageFailure::StorageFull));
+            return Err(crate::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull));
         }
-        Ok(())
+        Ok(crate::partitions::AddedCapabilityRules::default())
     }
 }
 

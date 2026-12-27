@@ -155,6 +155,24 @@ impl EgressSitesDocument {
         self.sites.push(EgressGrantRecord { site, at });
     }
 
+    /// Remembers `site` without overwriting an already-remembered entry, returning the newly added
+    /// grant record (`None` when `site` was already allowed before this decision).
+    pub fn remember_added(&mut self, site: EgressSite, at: SavedAt) -> Option<EgressGrantRecord> {
+        if self.sites.iter().any(|record| record.site == site) {
+            return None;
+        }
+        let added = EgressGrantRecord { site, at };
+        self.sites.push(added.clone());
+        Some(added)
+    }
+
+    /// Rolls back `added` only when that exact record still stands in the document.
+    pub fn rollback_added(&mut self, added: &EgressGrantRecord) -> bool {
+        let before = self.sites.len();
+        self.sites.retain(|record| record != added);
+        self.sites.len() < before
+    }
+
     /// Whether `site` was remembered.
     pub fn forget(&mut self, site: &EgressSite) -> bool {
         let before = self.sites.len();

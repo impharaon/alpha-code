@@ -2989,8 +2989,9 @@ pub(crate) mod tests {
                 &self,
                 _: &ApprovalScope,
                 _: &codepuppy_contracts::entities::PermissionFingerprint,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                Ok(())
+            ) -> Result<codepuppy_permissions::PolicyWriteDelta, codepuppy_permissions::PersistPolicyFailure>
+            {
+                Ok(codepuppy_permissions::PolicyWriteDelta::default())
             }
             fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
                 Ok(())
@@ -3063,8 +3064,11 @@ pub(crate) mod tests {
                 &self,
                 _: &ApprovalScope,
                 _: &[CapabilityRule],
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                Err(MutationFailure::definite(StorageFailure::StorageFull))
+            ) -> Result<
+                codepuppy_permissions::partitions::AddedCapabilityRules,
+                codepuppy_permissions::partitions::PersistRulesFailure,
+            > {
+                Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
             }
         }
 
@@ -3181,8 +3185,9 @@ pub(crate) mod tests {
                 &self,
                 _: &ApprovalScope,
                 _: &codepuppy_contracts::entities::PermissionFingerprint,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                Ok(())
+            ) -> Result<codepuppy_permissions::PolicyWriteDelta, codepuppy_permissions::PersistPolicyFailure>
+            {
+                Ok(codepuppy_permissions::PolicyWriteDelta::default())
             }
             fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
                 Ok(())
@@ -3259,8 +3264,11 @@ pub(crate) mod tests {
                 &self,
                 _: &ApprovalScope,
                 _: &[CapabilityRule],
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                Err(MutationFailure::definite(StorageFailure::StorageFull))
+            ) -> Result<
+                codepuppy_permissions::partitions::AddedCapabilityRules,
+                codepuppy_permissions::partitions::PersistRulesFailure,
+            > {
+                Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
             }
         }
 

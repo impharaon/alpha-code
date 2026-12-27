@@ -486,20 +486,18 @@ impl DirectoryApprovalPorts for LookedAt<'_> {
         &self,
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    ) -> Result<
+        codepuppy_permissions::partitions::AddedCapabilityRules,
+        codepuppy_permissions::partitions::PersistRulesFailure,
+    > {
         self.project.persist_folder_rules(scope, rules)
-    }
-
-    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
-        self.project.folder_rules_are_persisted(scope, rules)
     }
 
     fn rollback_folder_rules(
         &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
+        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.project.rollback_folder_rules(scope, rules)
+        self.project.rollback_folder_rules(added)
     }
 }
 

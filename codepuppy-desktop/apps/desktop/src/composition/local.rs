@@ -404,26 +404,20 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         &self,
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let partition =
-            partition_of(scope, self.account.as_ref()).ok_or(MutationFailure::definite(StorageFailure::Other))?;
-        self.stores.save_rules(std::slice::from_ref(&partition), rules)
-    }
-
-    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
-        let partition = partition_of(scope, self.account.as_ref())?;
-        self.stores.has_rules_in(std::slice::from_ref(&partition), rules)
+    ) -> Result<
+        codepuppy_permissions::partitions::AddedCapabilityRules,
+        codepuppy_permissions::partitions::PersistRulesFailure,
+    > {
+        let partition = partition_of(scope, self.account.as_ref())
+            .ok_or(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::Other))?;
+        self.stores.save_added_rules(std::slice::from_ref(&partition), rules)
     }
 
     fn rollback_folder_rules(
         &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
+        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let Some(partition) = partition_of(scope, self.account.as_ref()) else {
-            return Ok(());
-        };
-        self.stores.rollback_rules_in(std::slice::from_ref(&partition), rules)
+        self.stores.rollback_added_rules(added)
     }
 }
 
@@ -492,26 +486,22 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         &self,
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    ) -> Result<
+        codepuppy_permissions::partitions::AddedCapabilityRules,
+        codepuppy_permissions::partitions::PersistRulesFailure,
+    > {
         let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
         if partitions.is_empty() {
-            return Err(MutationFailure::definite(StorageFailure::Other));
+            return Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::Other));
         }
-        self.local.stores.save_rules(&partitions, rules)
-    }
-
-    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
-        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
-        self.local.stores.has_rules_in(&partitions, rules)
+        self.local.stores.save_added_rules(&partitions, rules)
     }
 
     fn rollback_folder_rules(
         &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
+        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
     ) -> Result<(), MutationFailure<StorageFailure>> {
-        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
-        self.local.stores.rollback_rules_in(&partitions, rules)
+        self.local.stores.rollback_added_rules(added)
     }
 }
 

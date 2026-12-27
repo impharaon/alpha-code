@@ -18,6 +18,7 @@ use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
+use crate::partitions::{AddedCapabilityRules, PersistRulesFailure};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
 use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
@@ -166,25 +167,17 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         directories: &[CanonicalDirectory],
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>>;
-    /// Saves the folder rules in the partition of a persistent scope, in one write.
+    /// Saves the folder rules in the partition of a persistent scope, in one write, returning the
+    /// exact newly added entries (excluding grants that were already present beforehand).
     fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
         rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>>;
+    ) -> Result<AddedCapabilityRules, PersistRulesFailure>;
 
-    /// Reads back whether `rules` for `scope` actually landed on disk after an ambiguous write.
-    fn folder_rules_are_persisted(&self, _scope: &ApprovalScope, _rules: &[CapabilityRule]) -> Option<bool> {
-        None
-    }
-
-    /// Takes back `rules` for `scope` that may have landed on disk during an earlier unconfirmed write
-    /// before settling a subsequent rejection.
-    fn rollback_folder_rules(
-        &self,
-        _scope: &ApprovalScope,
-        _rules: &[CapabilityRule],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    /// Takes back only the folder-rule additions in `added` from an earlier unsettled write before
+    /// settling a narrower choice or rejection.
+    fn rollback_folder_rules(&self, _added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
         Ok(())
     }
 
@@ -204,6 +197,8 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         rule: &CapabilityRule,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         self.persist_folder_rules(scope, std::slice::from_ref(rule))
+            .map(|_| ())
+            .map_err(PersistRulesFailure::into_mutation_failure)
     }
 }
 
@@ -629,6 +624,14 @@ impl PermissionsService {
         shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
         let (candidate, replaying) = candidate;
         if !replaying {
+            if let Some((prev_scope, prev_added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
+                && (!is_persistent(decision.scope) || &prev_scope != decision.scope)
+            {
+                if !prev_added.is_empty() {
+                    directory.rollback_folder_rules(&prev_added).map_err(|_| DomainError::SaveFailed)?;
+                }
+                self.snapshot.unsettled_folder_rules.remove(decision.request);
+            }
             // Write-ahead: the decision is durable before the fence opens or rules are saved.
             if ports
                 .record_decision_state(decision.request, &DecisionState::AwaitingReconciliation(candidate.clone()))
@@ -677,49 +680,48 @@ impl PermissionsService {
             if is_persistent(decision.scope) {
                 let saved_at = SavedAt::from_utc(clock.now_utc());
                 let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
-                let saved = match directory.persist_folder_rules(decision.scope, &rules) {
-                    Ok(()) => Ok(()),
-                    Err(MutationFailure::Ambiguous { .. })
-                        if directory.folder_rules_are_persisted(decision.scope, &rules) == Some(true) =>
-                    {
-                        Ok(())
+                match directory.persist_folder_rules(decision.scope, &rules) {
+                    Ok(added) => {
+                        self.record_unsettled_folder_rules(decision.request, decision.scope.clone(), added);
                     }
-                    Err(failure) => Err(failure),
-                };
-                if let Err(failure) = saved {
-                    if matches!(failure, MutationFailure::Ambiguous { .. }) {
-                        self.snapshot
-                            .unsettled_folder_rules
-                            .insert(decision.request.clone(), (decision.scope.clone(), rules));
-                    }
-                    // Close the opened folder in the live fence before clearing the decision record so the
-                    // answer that counts and the fence that stands remain the same.
-                    match directory.revoke_fence_directories(&directories, decision.fence) {
-                        Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
-                            self.snapshot.open_unsettled_fences.remove(decision.request);
-                            ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
+                    Err(failure) => {
+                        if let PersistRulesFailure::Unconfirmed { added, .. } = failure {
+                            self.record_unsettled_folder_rules(decision.request, decision.scope.clone(), added);
                         }
-                        Err(_) => {
-                            self.snapshot
-                                .open_unsettled_fences
-                                .insert(decision.request.clone(), UnsettledFence::Held(directories));
+                        // Close the opened folder in the live fence before clearing the decision record so the
+                        // answer that counts and the fence that stands remain the same.
+                        match directory.revoke_fence_directories(&directories, decision.fence) {
+                            Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
+                                self.snapshot.open_unsettled_fences.remove(decision.request);
+                                ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
+                            }
+                            Err(_) => {
+                                self.snapshot
+                                    .open_unsettled_fences
+                                    .insert(decision.request.clone(), UnsettledFence::Held(directories));
+                            }
                         }
+                        return Err(DomainError::SaveFailed);
                     }
-                    return Err(DomainError::SaveFailed);
                 }
-                self.snapshot.unsettled_folder_rules.remove(decision.request);
             }
         }
         let settled = self.reply_and_settle(decision.request, candidate, true, ports, clock);
-        if matches!(settled, Err(DomainError::ReplyRefused))
-            && let Some(UnsettledFence::Held(opened)) =
+        if matches!(settled, Err(DomainError::ReplyRefused)) {
+            if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(decision.request).cloned()
+                && (added.is_empty() || directory.rollback_folder_rules(&added).is_ok())
+            {
+                self.snapshot.unsettled_folder_rules.remove(decision.request);
+            }
+            if let Some(UnsettledFence::Held(opened)) =
                 self.snapshot.open_unsettled_fences.get(decision.request).cloned()
-            && matches!(
-                directory.revoke_fence_directories(&opened, decision.fence),
-                Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence })
-            )
-        {
-            self.snapshot.open_unsettled_fences.remove(decision.request);
+                && matches!(
+                    directory.revoke_fence_directories(&opened, decision.fence),
+                    Ok(()) | Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence })
+                )
+            {
+                self.snapshot.open_unsettled_fences.remove(decision.request);
+            }
         }
         settled
     }
@@ -752,8 +754,10 @@ impl PermissionsService {
                 }
             }
         }
-        if let Some((scope, rules)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
-            directory.rollback_folder_rules(&scope, &rules).map_err(|_| DomainError::SaveFailed)?;
+        if let Some((_, added)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
+            if !added.is_empty() {
+                directory.rollback_folder_rules(&added).map_err(|_| DomainError::SaveFailed)?;
+            }
             self.snapshot.unsettled_folder_rules.remove(request);
         }
         self.reject(request, fence, ports)

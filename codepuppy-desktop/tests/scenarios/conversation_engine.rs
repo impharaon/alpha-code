@@ -46,6 +46,7 @@ use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_desktop::bindings::sidebar::chat_key;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -61,7 +62,7 @@ use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
-use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime, Tx};
 use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
 use entrypoints::*;
 use feature_conversation::{
@@ -543,6 +544,156 @@ fn a_stopped_answer_ends_and_the_chat_goes_on() {
     run.asks("shorter", "the end");
     let turns = told(&machine);
     assert_eq!((turns.len(), turns[1].last().map(String::as_str)), (2, Some("shorter")));
+    run.quits();
+}
+
+/// Another window of the application, with what the system calls as that window goes.
+struct Beside {
+    rt: Runtime<WindowShell>,
+    closed: fn(&mut WindowShell, &mut Tx),
+}
+
+impl Beside {
+    /// On a new chat of the project `run` is in, where the user is asked before anything is done.
+    fn opens(run: &Run<'_>) -> Self {
+        let app = run.host.open_window_in(run.machine.world.directory()).app("Code Puppy (test)");
+        let closed = app.on_close.expect("the host never hears that a window has gone");
+        let mut rt = opened(app.headless_runtime(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Conversation);
+        choose_tier(&mut rt, PermissionTier::Ask);
+        Self { rt, closed }
+    }
+
+    /// The same, and the user goes to `chat` in the list, which has `row` last.
+    fn opens_at(run: &Run<'_>, chat: &SessionId, row: &str) -> Self {
+        let mut beside = Self::opens(run);
+        beside.wait("the chat in the list", |rt| element(rt, &chat_key(chat)).is_some());
+        press(&mut beside.rt, &chat_key(chat));
+        beside.wait("the chat", |rt| rows(rt).last().is_some_and(|last| last == row));
+        beside
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+        until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
+    }
+
+    fn session(&self) -> SessionId {
+        host_of(&self.rt).chat(id_of(&self.rt)).unwrap().session.expect("the chat has its session")
+    }
+
+    /// The user closes it.
+    fn closes(mut self) {
+        self.rt.update(self.closed);
+    }
+}
+
+/// What the card on the screen of `rt` asks for, and the name of the chat it is of when that is not the one on the page.
+fn asks_for(rt: &Runtime<WindowShell>) -> Option<(String, Option<String>)> {
+    let target = node(rt, &card("target"))?;
+    let target = <&ApprovalTarget>::try_from(&target).ok()?.target.clone()?;
+    Some((target, reads(rt, &card("source"))))
+}
+
+/// AC-06 (`close`): a window that goes takes nothing along that was not its own, and what runs in its chat goes on. A
+/// turn that waits for the user stays with its card in the window it was asked in while two others go, one on the same
+/// chat and one on another. The turn of a window that goes itself is stopped by nobody, neither as it waits for the user
+/// nor as it answers: another window of the project says whose card that is and has nothing else of it, and the next
+/// window on that chat has the card, what was said meanwhile and the whole answer. Each command runs once, on the one
+/// answer to its own card.
+#[test]
+fn a_window_that_is_closed_ends_no_turn_and_its_chat_is_whole_in_the_next_one() {
+    let machine = machine("chat-windows");
+    let folder = PathBuf::from(machine.world.directory().as_str());
+    let writes = |name: &str| format!("echo ran >> {name}.txt");
+    let ran = |name: &str| std::fs::read_to_string(folder.join(format!("{name}.txt"))).unwrap_or_default();
+    let will_write = |name: &str| {
+        let input = json!({ "command": writes(name), "description": "write it down" });
+        machine.gateway.calls_next(&format!("call_{name}"), "shell", &input);
+    };
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    run.asks("hello", "hello yourself");
+    let first = run.session();
+
+    // Two other windows go while the turn of this one waits for the user.
+    let mut same = Beside::opens_at(&run, &first, "hello yourself");
+    let mut own = Beside::opens(&run);
+    machine.gateway.says_next("an aside");
+    fill(&mut own.rt, COMPOSER, "by the way");
+    press(&mut own.rt, SEND);
+    own.wait("the aside", |rt| shows(rt, "an aside") && !is_at_work(rt));
+    will_write("first");
+    run.send("the first", SEND);
+    let (here, elsewhere) =
+        (|name: &str| Some((writes(name), None)), |name| Some((writes(name), Some(TITLE.to_owned()))));
+    run.wait("the card", |rt| asks_for(rt) == here("first"));
+    same.wait("the card on the same chat", |rt| asks_for(rt) == here("first"));
+    own.wait("whose card it is", |rt| asks_for(rt) == elsewhere("first"));
+    assert!(!is_at_work(&own.rt));
+    let of_first = run.host.pending_approvals();
+    own.closes();
+    same.closes();
+    refresh(&mut run.rt);
+    assert_eq!((asks_for(&run.rt), run.host.pending_approvals()), (here("first"), of_first.clone()));
+    assert!(is_at_work(&run.rt) && ran("first").is_empty());
+    machine.gateway.says_next("the first is done");
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("the first is done");
+    let of_the_first = ["hello", "hello yourself", "the first", "the first is done"];
+    assert_eq!((rows(&run.rt), ran("first").as_str()), (of_the_first.map(String::from).to_vec(), "ran\n"));
+
+    // The window of the turn goes while that waits for the user.
+    let mut own = Beside::opens(&run);
+    will_write("second");
+    fill(&mut own.rt, COMPOSER, "the second");
+    press(&mut own.rt, SEND);
+    own.wait("the card", |rt| asks_for(rt) == here("second"));
+    let second = own.session();
+    let of_second = run.host.pending_approvals();
+    own.closes();
+    run.wait("whose card it is", |rt| asks_for(rt) == elsewhere("second"));
+    assert!(rows(&run.rt) == of_the_first && !is_at_work(&run.rt));
+    let mut own = Beside::opens_at(&run, &second, "the second");
+    own.wait("the card again", |rt| asks_for(rt) == here("second"));
+    assert_eq!((run.host.pending_approvals(), ran("second").as_str()), (of_second.clone(), ""));
+
+    // And once more while it answers.
+    let (held, asked) = (machine.gateway.holds_next(), told(&machine).len());
+    press(&mut own.rt, &card("allow-once"));
+    own.wait("the model is asked", |_| told(&machine).len() > asked);
+    held.say("so far");
+    own.wait("so far", |rt| shows(rt, "so far") && is_at_work(rt));
+    own.closes();
+    assert!(!held.hung_up(), "somebody stopped it");
+    held.say(" and to the end");
+    held.end();
+    let is_idle = |host: &DesktopHost| {
+        host.session_snapshot().timeline(&second).is_some_and(|chat| *chat.status() == ExecutionStatus::Idle)
+    };
+    poll_until(&run.host, "the end of a turn nobody looks at", is_idle);
+    let own = Beside::opens_at(&run, &second, "so far and to the end");
+    assert_eq!(rows(&own.rt), ["the second", "so far and to the end"]);
+    assert!(!is_at_work(&own.rt) && asks_for(&own.rt).is_none() && element(&own.rt, WINDOW_ERROR_KEY).is_none());
+    assert_eq!(ran("second"), "ran\n");
+    own.closes();
+
+    refresh(&mut run.rt);
+    assert_eq!(rows(&run.rt), of_the_first);
+    let (of_first, of_second) = (&of_first[0], &of_second[0]);
+    assert_eq!((&of_first.session, &of_second.session), (&first, &second));
+    let receipts = run.host.permissions_snapshot().receipts;
+    let receipts: Vec<_> = receipts.into_iter().map(|receipt| (receipt.request_id, receipt.scope)).collect();
+    assert_eq!(receipts, [of_first, of_second].map(|asked| (asked.request.clone(), ApprovalScope::Once)));
+    let of_the_model: [&[&str]; 6] = [
+        &["hello"],
+        &["by the way"],
+        &["hello", "the first"],
+        &["hello", "the first"],
+        &["the second"],
+        &["the second"],
+    ];
+    assert_eq!(told(&machine), of_the_model);
     run.quits();
 }
 

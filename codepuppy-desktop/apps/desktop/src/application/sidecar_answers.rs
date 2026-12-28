@@ -508,12 +508,13 @@ impl SidecarAnswers {
         under_way: &CallUnderWay,
         request: &CloudCallRequest,
     ) -> (HostReply, Option<RequestId>) {
-        // A run is over with its tasks: nobody goes on in its chat by the time their files are here.
-        let chat = SessionId::new(&*request.call.session_id).ok().filter(|session| !self.is_unattended(session));
+        let chat = SessionId::new(&*request.call.session_id).ok();
+        // Whose it is shows as it is sent: a run can be over by the answer, and the user go on in its chat.
+        let is_of_a_run = chat.as_ref().is_some_and(|session| self.is_unattended(session));
         // The cloud domain sends and records on this thread.
         let EngineCloudCall { reply, news, credentials_moved, handover } =
             admitted.answering(|| self.cloud.answer_call(under_way, request, chat));
-        if let Some(news) = news
+        if let Some(news) = news.filter(|news| is_of_a_run || !matches!(news, JobNews::Accepted(_)))
             && admitted.is_current()
         {
             // Recorded before the engine hears of it: a run whose turn ends right after still waits

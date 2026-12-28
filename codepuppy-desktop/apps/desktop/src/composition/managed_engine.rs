@@ -508,6 +508,10 @@ struct CameBack {
     open: BTreeSet<String>,
     /// Those whose chat did not say yet that it goes on, and whether it was told.
     tasks: Vec<(RunReturn, bool)>,
+    /// The chats among them of runs nobody attends, and those the engine was told of as such: before that it would ask
+    /// somebody.
+    of_runs: BTreeSet<SessionId>,
+    unattended: BTreeSet<SessionId>,
 }
 
 /// The tables an engine was handed since its start.
@@ -549,8 +553,9 @@ impl KnownEngine {
     fn go_on_with_tasks(&self) {
         let Some((process, connection)) = self.running.get() else { return };
         let mut came_back = lock(&self.came_back);
-        let CameBack { open, tasks } = &mut *came_back;
-        for (back, is_told) in tasks.iter_mut().filter(|(_, is_told)| !is_told) {
+        let CameBack { open, tasks, of_runs, unattended } = &mut *came_back;
+        let is_ready = |of: &SessionId| !of_runs.contains(of) || unattended.contains(of);
+        for (back, is_told) in tasks.iter_mut().filter(|(back, is_told)| !is_told && is_ready(&back.session)) {
             let named = connection.directories().to_engine(&back.folder).ok();
             let Some(directory) = named.filter(|named| open.contains(named)) else { continue };
             let run = CloudRunReady {
@@ -2298,9 +2303,14 @@ impl EngineLivePort for LiveConnection {
     fn publish_unattended(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
         // Before the engine hears of it: from then on none of them leaves the fence.
         let ids = sessions.iter().filter_map(|session| SessionId::new(session.session_id.as_str()).ok());
-        lock(&self.known.sessions).set_unattended(ids);
+        let ids: BTreeSet<_> = ids.collect();
+        lock(&self.known.sessions).set_unattended(ids.iter().cloned());
         self.known.vouch();
         let published = self.process.publish_unattended(sessions);
+        if published.is_ok() {
+            lock(&self.known.came_back).unattended = ids;
+            self.known.go_on_with_tasks();
+        }
         published.map_or(UnattendedDelivery::NotDelivered, |published| published.wait(limit))
     }
 
@@ -2347,8 +2357,11 @@ impl EngineLivePort for LiveConnection {
         self.process.notify(&HostNotice::PackageLanguageOpen(open)).is_ok()
     }
 
-    fn tasks_came_back(&self, back: &[RunReturn]) {
-        lock(&self.known.came_back).tasks.extend(back.iter().map(|back| (back.clone(), false)));
+    fn tasks_came_back(&self, back: &[RunReturn], of_runs: &BTreeSet<SessionId>) {
+        let mut came_back = lock(&self.known.came_back);
+        came_back.tasks.extend(back.iter().map(|back| (back.clone(), false)));
+        came_back.of_runs.extend(of_runs.iter().cloned());
+        drop(came_back);
         self.known.go_on_with_tasks();
     }
 }

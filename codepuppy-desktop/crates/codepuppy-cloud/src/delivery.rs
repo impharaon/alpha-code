@@ -1016,7 +1016,18 @@ impl CloudJobService {
         self.ledger().document.returns.iter().filter(|back| back.account == *account).cloned().collect()
     }
 
-    /// The chat of `job` goes on with it, or is gone.
+    /// The jobs whoever started them still waits for, and whose they are: those that go on, and those whose files are on
+    /// their way to a chat that is to go on with them. Files that are not to be had are on no way.
+    pub fn not_back(&self) -> Vec<(CloudJobId, AccountId)> {
+        let ledger = self.ledger();
+        let running = ledger.document.runs.iter().filter_map(|run| Some((run.job()?, &run.account)));
+        let comes = |due: &&DueRun| due.order.session.is_some() && !due.delivery_failed;
+        let due = ledger.document.due.iter().filter(comes).map(|due| (&due.job, &due.account));
+        let back = ledger.document.returns.iter().map(|back| (&back.job, &back.account));
+        running.chain(due).chain(back).map(|(job, account)| (job.clone(), account.clone())).collect()
+    }
+
+    /// The chat of `job` goes on with it, or is gone, or is not to go on with it.
     pub fn returned(&self, job: &CloudJobId, storage: &dyn CloudStoragePorts) {
         let mut ledger = self.ledger();
         let known = ledger.document.returns.len();

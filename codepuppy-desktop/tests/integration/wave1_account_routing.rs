@@ -1142,8 +1142,15 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
     ask(CloudCallTool::CloudStatus, "ses_chat", r#"{"job_id":"job_run"}"#);
     look();
     assert_eq!(run().cloud_jobs, [linked(CloudJobState::Completed)]);
+    look();
     assert_eq!(run().phase, RunPhase::Succeeded { report });
     assert_eq!(inbox.execution_count(), 1);
+
+    // The user goes on in its chat: what is started there is no part of a run that is over.
+    website.cloud.answer(CloudRoute::JobDispatch, accepted("job_by_hand"));
+    ask(CloudCallTool::CloudDispatch, staged.session_id.as_str(), r#"{"kind":"research"}"#);
+    look();
+    assert_eq!(run().cloud_jobs, [linked(CloudJobState::Completed)]);
 }
 
 #[test]

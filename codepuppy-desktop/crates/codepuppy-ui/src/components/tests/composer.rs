@@ -288,13 +288,12 @@ fn the_list_of_a_typed_sign_is_read_from_the_text_and_follows_its_mark() {
 
 #[test]
 fn the_round_button_says_what_it_does_and_only_then_does_it() {
-    let states = [SendState::Empty, SendState::Ready, SendState::Checking, SendState::Running, SendState::Stopping];
-    for (state, works, is_busy) in states
-        .into_iter()
-        .zip([false, true, false, true, false])
-        .zip([false, false, true, false, true])
-        .map(|((state, works), is_busy)| (state, works, is_busy))
-    {
+    for (state, works, is_busy) in [
+        (SendState::Empty, false, false),
+        (SendState::Ready, true, false),
+        (SendState::Running, true, false),
+        (SendState::Stopping, false, true),
+    ] {
         let mut rt = window(nodes![SendButton::new("test/send", text("发送"), state).press(GO)]);
         let button = read(&rt, "test/send");
         assert_eq!((button.role(), button.label()), (A11yRole::Button, Some("发送")), "{state:?}");

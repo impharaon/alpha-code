@@ -40,9 +40,9 @@ use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{DesktopHost, EngineActivatorPort, NoticeClicks, Notices, Place, Surface, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
-use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{Component, menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::{I18nCatalog, Locale, Message};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use entrypoints::*;
 use feature_conversation::FeatureAction as ConversationAction;
 use feature_conversation::{
@@ -1077,6 +1077,87 @@ fn a_message_on_its_way_as_the_engine_ends_goes_out_once() {
         assert_eq!(talk.world.engine.prompts_of(sent), 1, "{sent}");
     }
     talk.quits();
+}
+
+/// The engine ended before it said whether it has a message. The page says that nobody knows, with the way to have it
+/// looked up, and looks no busier than anybody is. That keeps nobody from sending, also after a look that found nothing
+/// out, and after an edit. As it is the message goes out again under its own id, unless the next engine says that it has
+/// it. What was written in its place is another message, which comes after it. No engine is started to look for it before
+/// the user asks for that.
+#[test]
+fn a_message_nobody_knows_the_outcome_of_keeps_nobody_from_sending() {
+    const SENT: &str = "and the plan?";
+    for (name, is_there, instead) in [
+        ("lost-unclear", false, None),
+        ("lost-unclear-there", true, None),
+        ("lost-unclear-edited", false, Some("and the plan, please?")),
+        ("lost-unclear-other", true, Some("go on")),
+    ] {
+        let mut talk = Talk::begun(name);
+        talk.world.engine.end_turn(&talk.session);
+        until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+        {
+            let mut state = talk.world.engine.state();
+            (state.lose_next_answer, state.tells_nothing) = (true, true);
+        }
+        fill(&mut talk.rt, COMPOSER, SENT);
+        press(&mut talk.rt, SEND);
+        until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of(SENT) == 1);
+        let asked_for = engine_asked_for(&talk.host).len();
+        talk.world.engine.crash();
+        if !is_there {
+            let mut state = talk.world.engine.state();
+            let chat = state.chats.get_mut(&talk.session).unwrap();
+            chat.messages.retain(|message| message["text"] != SENT);
+            chat.running = false;
+        }
+        until(&mut talk.rt, "that nobody knows of it", |rt| node(rt, RECONCILING).is_some());
+        let page = |talk: &Talk| {
+            let notice = match node(&talk.rt, RECONCILING) {
+                Some(Node::Component(Component::ComposerNotice(notice))) => notice.is_busy,
+                other => panic!("{name}: {other:?}"),
+            };
+            (value(&talk.rt, COMPOSER), notice, element(&talk.rt, SEND).is_none_or(|send| send.disabled))
+        };
+        let mut seen = vec![page(&talk)];
+        talk.waits(60);
+        refresh(&mut talk.rt);
+        seen.push(page(&talk));
+        let since = engine_asked_for(&talk.host).split_off(asked_for);
+        assert!(since.iter().all(|reason| *reason == ActivationReason::Recovery), "{name}: {since:?}");
+        press(&mut talk.rt, "conversation/reconcile");
+        talk.waits(60);
+        refresh(&mut talk.rt);
+        seen.push(page(&talk));
+        if let Some(instead) = instead {
+            empty(&mut talk.rt, COMPOSER);
+            fill(&mut talk.rt, COMPOSER, instead);
+        }
+        seen.push(page(&talk));
+        let is_open = [SENT, SENT, SENT, instead.unwrap_or(SENT)].map(|text| (text.to_owned(), false, false));
+        assert_eq!(seen, is_open, "{name}");
+
+        talk.world.engine.state().tells_nothing = false;
+        press(&mut talk.rt, SEND);
+        // With the first attempt, and after the message the chat began with.
+        let again = (instead.is_none() && !is_there).then_some(SENT);
+        let sent: Vec<_> = [SENT].into_iter().chain(again).chain(instead).collect();
+        until(&mut talk.rt, "what became of both", |rt| {
+            let is_settled = value(rt, COMPOSER).is_empty() && node(rt, RECONCILING).is_none();
+            is_settled && talk.world.engine.prompts() > sent.len()
+        });
+        talk.waits(60);
+        refresh(&mut talk.rt);
+        let prompts = talk.world.engine.state().prompts.split_off(1);
+        assert_eq!(prompts.iter().map(|(_, _, text)| text.as_str()).collect::<Vec<_>>(), sent, "{name}");
+        let is_one = prompts.iter().all(|(_, id, _)| *id == prompts[0].1);
+        assert_eq!(is_one, instead.is_none(), "{name}: {prompts:?}");
+        let is_of_both = |row: &String| row == SENT || Some(row.as_str()) == instead;
+        let said: Vec<_> = rows(&talk.rt).into_iter().filter(is_of_both).collect();
+        let is_said = (is_there || instead.is_none()).then_some(SENT);
+        assert_eq!(said, is_said.into_iter().chain(instead).collect::<Vec<_>>(), "{name}: each once, in this order");
+        talk.quits();
+    }
 }
 
 // ── engines that are processes of their own ───────────────────────────────────────────────────

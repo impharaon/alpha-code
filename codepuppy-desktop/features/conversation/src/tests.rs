@@ -1272,14 +1272,18 @@ fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
 }
 
 #[test]
-fn an_unconfirmed_send_is_only_checked_while_the_draft_stays_editable() {
+fn an_unconfirmed_send_keeps_nobody_from_sending_and_is_looked_up_only_with_a_press() {
     let props = ViewProps { submission: SubmissionState::Reconciling, locale: Locale::EnUs, ..typed("hi") };
     let mut rt = runtime(&props);
     assert!(!element(&rt, COMPOSER).disabled && shows(&rt, "hi"), "the draft stays editable");
-    assert_eq!((label(&rt, SEND).as_str(), element(&rt, SEND).disabled), ("Checking", true));
+    assert_eq!((label(&rt, SEND).as_str(), element(&rt, SEND).disabled), ("Send", false));
     assert!(find(&rt, REJECTED).is_none(), "an unconfirmed send is not called refused");
-    assert!(find(&rt, RECONCILING).is_some());
-    assert_eq!(intent_action(&props, ENTER), None, "nothing is sent twice");
+    let page = view(&props);
+    let notice = page.component::<codepuppy_ui::components::ComposerNotice>(RECONCILING).unwrap();
+    assert!(!notice.is_busy, "nobody looks yet");
+    assert_eq!(does(&mut rt, &props, SEND), Some(FeatureAction::Send));
+    assert_eq!(intent_action(&props, ENTER), Some(FeatureAction::Send));
+    assert_eq!(intent_action(&ViewProps { draft: text(" "), ..props.clone() }, ENTER), None);
     assert_eq!(does(&mut rt, &props, "conversation/reconcile"), Some(FeatureAction::ReconcileNow));
     assert_eq!(intent_action(&typed("hi"), Command::ConversationReconcile.into()), None);
 }

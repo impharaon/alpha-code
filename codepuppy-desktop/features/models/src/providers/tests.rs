@@ -275,6 +275,13 @@ fn a_provider_shows_the_end_of_its_key_and_only_what_can_be_done_with_it() {
         let update = asks(&alert, &[&row("deepseek", "update-key")]);
         assert_eq!(update, Some(ProvidersAction::UpdateKey(id("deepseek"))));
     }
+    // A service of the user keeps its key with its address: the same button leads to the dialog that has both.
+    let refused = TestView::Failed(ChoiceLabel::Text(String::from("HTTP 401 · invalid key")));
+    for (key, test) in [(KeyView::Missing, None), (KeyView::Saved(String::from("0002")), Some(refused))] {
+        let alert = ProvidersProps { providers: vec![ProviderRow { key, ..own(true, test) }], ..props.clone() };
+        let update = asks(&alert, &[&row("gateway", "update-key")]);
+        assert_eq!(update, Some(ProvidersAction::Edit(id("gateway"))));
+    }
 
     let off = ProvidersProps { providers: vec![own(false, None)], ..props };
     let on = asks(&off, &[&more("gateway"), &entry("gateway", 1)]);

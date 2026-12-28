@@ -909,6 +909,69 @@ fn a_manager_installs_where_its_command_the_user_or_the_manager_itself_says() {
     assert!(writes.contains(&String::from("/own/tools/image/packages")) && writes.contains(&String::from("/own/bin")));
 }
 
+/// AC-14 (B-144). A folder nobody can look into, before an installation or after it, is not an empty one: what came of it
+/// is not said then, but that what it was asked for is there.
+#[test]
+fn what_came_of_an_installation_is_not_said_of_a_folder_nobody_can_look_into() {
+    let bench = Bench::new("unseen", TELLS);
+    program(&bench.folder.join("bin/cargo"), "#!/bin/sh");
+    let own = bench.folder.join("own");
+    let programs = own.join("bin");
+    let is = |mode: u32| fs::set_permissions(&programs, fs::Permissions::from_mode(mode)).unwrap();
+    let home = bench.folder.join("home").display().to_string();
+    let path = format!("{}:{}:/usr/bin:/bin", programs.display(), bench.folder.join("bin").display());
+    let engine = bench.engine_of(&[("PATH", &path), ("HOME", &home)], None);
+    let line = format!("cargo install --root {} x", own.display());
+    // The rights of the folder before and after it, and what the installation puts there beside a program that is old.
+    let came_of = |before: u32, new: &str, after: u32| {
+        fs::create_dir_all(&programs).unwrap();
+        is(0o755);
+        fs::remove_dir_all(&own).unwrap();
+        program(&programs.join("old"), "#!/bin/sh");
+        is(before);
+        let goes = engine.of_commands(std::slice::from_ref(&line), &bench.folder, || None);
+        let lease = engine.authorize(Vec::new(), goes).unwrap();
+        is(0o755);
+        if !new.is_empty() {
+            program(&programs.join(new), "#!/bin/sh");
+        }
+        is(after);
+        let landed = engine.finish(&lease.execution_id).pop();
+        landed.map(|of| of.programs.into_iter().map(|(name, _)| name).collect::<Vec<_>>().join(" "))
+    };
+    // One that is listed and says nothing of what is in it (0444) is not seen either.
+    let rows = [
+        (0o755, "x", 0o755, Some("x")),
+        (0o755, "y", 0o755, Some("y")),
+        (0o755, "", 0o755, Some("")),
+        (0o311, "x", 0o755, Some("x")),
+        (0o444, "x", 0o755, Some("x")),
+        (0o311, "y", 0o755, None),
+        (0o444, "y", 0o755, None),
+        (0o311, "", 0o755, None),
+        (0o755, "x", 0o311, None),
+        (0o755, "x", 0o444, None),
+        (0o311, "x", 0o311, None),
+    ];
+    let said = rows.map(|(before, new, after, _)| (before, new, after, came_of(before, new, after)));
+
+    // What stayed in the fence says so only where nothing came of it.
+    let prefix = bench.folder.join("prefix/bin");
+    let is = |mode: u32| fs::set_permissions(&prefix, fs::Permissions::from_mode(mode)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", prefix.display());
+    let engine = bench.engine_of(&[("PATH", &path), ("HOME", &home)], None);
+    let stayed = |after: u32| {
+        let goes = engine.of_commands(&["brew install jq".to_owned()], &bench.folder, || None);
+        let lease = engine.authorize(Vec::new(), goes).unwrap();
+        is(after);
+        let landed = engine.finish(&lease.execution_id).pop();
+        is(0o755);
+        landed.map(|of| of.is_kept)
+    };
+    let right = rows.map(|(before, new, after, said)| (before, new, after, said.map(str::to_owned)));
+    assert_eq!((said, [0o755, 0o311].map(stayed)), (right, [Some(true), None]));
+}
+
 /// AC-14 (13 of the reading of 2026-12-27). What an installation starts or loads of what is there already is told with
 /// where it goes: all it has in the first of its folders, and what the manager or the user adds, with every link on the
 /// way. Nobody can tell it where the command takes something of this computer, or may.

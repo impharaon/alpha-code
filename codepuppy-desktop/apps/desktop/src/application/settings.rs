@@ -46,6 +46,8 @@ pub(super) struct SettingsScope {
     memory_scope: MemoryScope,
     /// The language of the windows while none is picked: that of the system.
     system_language: Locale,
+    /// What was picked was read, or is picked since.
+    is_language_known: bool,
     /// The one a clear took, while it is not certain that it removes anything.
     left_language: Option<Locale>,
     /// The editors of this computer, as they were found last.
@@ -209,7 +211,7 @@ impl SettingsScope {
         store: Arc<DesktopSettings>,
         app_state: AppStateFileStore,
         memory: Arc<DesktopMemory>,
-        system_language: Locale,
+        (system_language, is_language_known): (Locale, bool),
         diagnostics: &RuntimeDiagnostics,
         writes: &Arc<WriteGate>,
     ) -> Self {
@@ -224,6 +226,7 @@ impl SettingsScope {
             memory,
             memory_scope: MemoryScope::UserPrivate,
             system_language,
+            is_language_known,
             left_language: None,
             editors: Vec::new(),
             memory_context_seq: 0,

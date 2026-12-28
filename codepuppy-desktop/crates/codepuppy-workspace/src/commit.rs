@@ -19,6 +19,8 @@ pub const COMMIT_TEMP_PREFIX: &str = ".codepuppy-";
 pub const COMMIT_STAGE_PREFIX: &str = ".codepuppy-stage-";
 pub const COMMIT_ASIDE_PREFIX: &str = ".codepuppy-aside-";
 pub const COMMIT_WINBAK_PREFIX: &str = ".codepuppy-winbak-";
+/// Stands before the staged name while that copy is being written: one that has its name is whole.
+pub const COMMIT_PART_PREFIX: &str = ".codepuppy-part-";
 
 const JOURNAL_VERSION: u32 = 1;
 
@@ -247,6 +249,9 @@ pub struct CommitRecord {
     /// unmounted mountpoint stub is recognized as unreachable rather than an empty folder.
     #[serde(default, skip_serializing_if = "is_false")]
     pub was_mountpoint: bool,
+    /// The commit is over ([`RecoveryVerdict::ConflictKept`]): the record says only what the copy beside the file is.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_over: bool,
 }
 
 impl CommitRecord {
@@ -340,6 +345,9 @@ pub enum RecoveryVerdict {
     AppliedCleaned,
     ConflictRecovered,
     NotAppliedCleaned,
+    /// The file stays as it was found. What somebody else wrote there meanwhile stays beside it, and so does the
+    /// record. Neither is waited for.
+    ConflictKept,
     LeftUncertain,
 }
 
@@ -694,10 +702,33 @@ fn commit_without_exchange(
     }
 }
 
+/// Ends `record` as `verdict` says without touching its target, and removes the copies nobody misses. Of one that holds
+/// neither what the commit replaced nor what it wrote, nor what the target holds, it is not known to be anywhere else:
+/// somebody else wrote it, and it stays.
+fn end_with(ops: &dyn CommitOps, record: &CommitRecord, verdict: RecoveryVerdict) -> RecoveryVerdict {
+    let target = ops.inspect(CommitSlot::Target, true).ok();
+    let mut is_kept = false;
+    for slot in [CommitSlot::Staged, CommitSlot::Aside] {
+        let is_missed = ops.inspect(slot, true).map_or(true, |copy| {
+            let is_in = |other: Option<&RevisionToken>| copy.digest().is_some() && copy.digest() == other;
+            let is_known = is_in(record.desired.as_ref()) || is_in(target.as_ref().and_then(TargetState::digest));
+            copy != TargetState::Absent && !is_known && compare_target(&record.expected, &copy).is_conflict()
+        });
+        if !is_missed {
+            ops.remove(slot);
+        }
+        is_kept |= is_missed;
+    }
+    if is_kept { RecoveryVerdict::ConflictKept } else { verdict }
+}
+
 /// THE single crash-recovery rule for one persisted [`CommitRecord`] from the data root.
 pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<RecoveryVerdict> {
     if !record.is_well_formed() {
         return None;
+    }
+    if record.is_over {
+        return Some(end_with(ops, record, RecoveryVerdict::ConflictRecovered));
     }
     let Some(desired) = record.desired.as_ref() else {
         ops.remove(CommitSlot::Staged);
@@ -745,10 +776,7 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
                         RecoveryVerdict::LeftUncertain
                     }
                 }
-                PlaceholderOutcome::Occupied => {
-                    ops.remove(CommitSlot::Aside);
-                    RecoveryVerdict::ConflictRecovered
-                }
+                PlaceholderOutcome::Occupied => end_with(ops, record, RecoveryVerdict::ConflictRecovered),
                 PlaceholderOutcome::Failed { .. } => RecoveryVerdict::LeftUncertain,
             });
         }
@@ -759,9 +787,7 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
         } else {
             RecoveryVerdict::ConflictRecovered
         };
-        ops.remove(CommitSlot::Staged);
-        ops.remove(CommitSlot::Aside);
-        return Some(verdict);
+        return Some(end_with(ops, record, verdict));
     }
 
     if matches!(staged, TargetState::Absent) {
@@ -801,16 +827,12 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
                         RecoveryVerdict::LeftUncertain
                     }
                 }
-                RollbackResult::Superseded => {
-                    ops.remove(CommitSlot::Staged);
-                    RecoveryVerdict::ConflictRecovered
-                }
+                RollbackResult::Superseded => end_with(ops, record, RecoveryVerdict::ConflictRecovered),
                 RollbackResult::Uncertain(_) => RecoveryVerdict::LeftUncertain,
             },
         );
     }
-    ops.remove(CommitSlot::Staged);
-    Some(RecoveryVerdict::NotAppliedCleaned)
+    Some(end_with(ops, record, RecoveryVerdict::NotAppliedCleaned))
 }
 
 #[cfg(test)]
@@ -1065,6 +1087,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(rev("one"), None),
             desired: Some(rev("mine")),
             was_mountpoint: false,
+            is_over: false,
         };
         let journal = CommitJournal::new(vec![rec.clone()]);
         assert_eq!(CommitJournal::decode(&journal.encode()), Some(journal));
@@ -1077,5 +1100,53 @@ mod tests {
         assert_eq!(*ops.target.borrow(), reg(2, "theirs"), "Aside must be put back over empty placeholder");
         assert_eq!(*ops.staged.borrow(), TargetState::Absent);
         assert_eq!(*ops.aside.borrow(), TargetState::Absent);
+    }
+
+    /// Whatever became of the file: only the copy that is known to be somewhere else goes.
+    #[test]
+    fn a_copy_goes_only_when_what_it_holds_is_somewhere_else() {
+        use RecoveryVerdict::{AppliedCleaned, ConflictKept, ConflictRecovered, NotAppliedCleaned};
+        let record = CommitRecord {
+            id: String::from("1"),
+            root: CanonicalDirectory::new("/repo").unwrap(),
+            path: String::from("a.txt"),
+            kind: CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-1"),
+            aside_name: String::from(".codepuppy-aside-1"),
+            expected: ExpectedTarget::present_digest(rev("one"), None),
+            desired: Some(rev("mine")),
+            was_mountpoint: false,
+            is_over: false,
+        };
+        // The file, the copy that was staged and the one that was moved aside; then the verdict and what is left.
+        let cases = [
+            (["mine2", "theirs", ""], ConflictKept, ["mine2", "theirs", ""]),
+            (["one", "theirs", ""], ConflictKept, ["one", "theirs", ""]),
+            (["", "theirs", ""], ConflictKept, ["", "theirs", ""]),
+            (["mine2", "mine", "theirs"], ConflictKept, ["mine2", "", "theirs"]),
+            (["mine", "", "theirs"], ConflictKept, ["mine", "", "theirs"]),
+            (["mine", "theirs", ""], ConflictRecovered, ["theirs", "", ""]),
+            (["", "mine", "theirs"], ConflictRecovered, ["theirs", "", ""]),
+            (["theirs", "theirs", ""], NotAppliedCleaned, ["theirs", "", ""]),
+            (["theirs", "mine", ""], NotAppliedCleaned, ["theirs", "", ""]),
+            (["mine2", "one", ""], NotAppliedCleaned, ["mine2", "", ""]),
+            (["mine2", "mine", "one"], ConflictRecovered, ["mine2", "", ""]),
+            (["mine", "one", ""], AppliedCleaned, ["mine", "", ""]),
+        ];
+        let state = |number, text: &str| if text.is_empty() { TargetState::Absent } else { reg(number, text) };
+        let says = |state: &RefCell<TargetState>| state.borrow().digest().cloned();
+        for (before, verdict, after) in cases {
+            let ops = MemOps::new(state(1, before[0]), state(2, before[1]), state(3, before[2]));
+            let after = after.map(|text| (!text.is_empty()).then(|| rev(text)));
+            assert_eq!(recover_commit(&ops, &record), Some(verdict), "{before:?}");
+            assert_eq!([says(&ops.target), says(&ops.staged), says(&ops.aside)], after, "{before:?}");
+            if verdict == ConflictKept {
+                let over = CommitRecord { is_over: true, ..record.clone() };
+                assert_eq!(recover_commit(&ops, &over), Some(ConflictKept), "{before:?}");
+                *ops.target.borrow_mut() = reg(4, "theirs");
+                assert_eq!(recover_commit(&ops, &over), Some(ConflictRecovered), "{before:?}: taken over");
+                assert_eq!((says(&ops.staged), says(&ops.aside)), (None, None));
+            }
+        }
     }
 }

@@ -2012,7 +2012,7 @@ mod tests {
     }
 
     fn account(logged_in: bool, account_usable: bool, verified: bool) -> AccountFacts {
-        AccountFacts { epoch: EPOCH, logged_in, account_usable, verified }
+        AccountFacts { epoch: EPOCH, account: None, logged_in, account_usable, verified }
     }
 
     fn config(root: &Root, account: AccountFacts, catalog: CatalogFacts) -> HostConfig {
@@ -2646,7 +2646,7 @@ mod tests {
         page.save_key("models/byok-missing#0", API_KEY);
         host.shutdown(std::time::Duration::from_secs(5));
         drop((page, host));
-        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        write(&root.catalog_path(), &kept_bytes(&["glm-5.3"]));
         write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
 
         for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
@@ -2897,6 +2897,11 @@ mod tests {
         catalog.to_string().into_bytes()
     }
 
+    /// The file that keeps it. The accounts of these hosts have no name.
+    fn kept_bytes(models: &[&str]) -> Vec<u8> {
+        codepuppy_models::KeptOffer::file(None, Some(&catalog_bytes(models))).unwrap()
+    }
+
     #[test]
     fn ac07_a_refresh_that_drops_the_chosen_model_keeps_the_choice_and_says_why_it_cannot_run() {
         let root = Root::new();
@@ -2976,7 +2981,7 @@ mod tests {
         let (choices, facts) = (page.models().choices, host.core.borrow().models.service.catalog_facts().clone());
         assert_eq!(choices.iter().filter(|choice| choice.key.source == ModelSource::Platform).count(), 3);
         assert!(choices.iter().any(|choice| choice.traits.is_some()));
-        assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&models));
+        assert_eq!(read(&root.catalog_path()).unwrap(), kept_bytes(&models));
         drop((page, host));
 
         for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
@@ -3008,10 +3013,11 @@ mod tests {
             assert_eq!(host.apply_platform_catalog_bytes(bytes), refused);
             host.flush_background();
             assert_eq!((host.core.borrow().models.service.catalog_facts().clone(), host.models_snapshot()), before);
-            assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&["glm-5.3"]));
+            assert_eq!(read(&root.catalog_path()).unwrap(), kept_bytes(&["glm-5.3"]));
         }
         drop(host);
 
+        let v3 = codepuppy_models::KeptOffer::file(None, Some(&v3)).unwrap();
         write(&root.catalog_path(), &v3);
         for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
             let host = start(&root, &engine, known.clone(), order);
@@ -3045,7 +3051,7 @@ mod tests {
     #[test]
     fn a_catalog_that_arrived_is_not_replaced_by_the_kept_one_read_late() {
         let root = Root::new();
-        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        write(&root.catalog_path(), &kept_bytes(&["glm-5.3"]));
         let engine = Engine::over(&root, &["glm-5.3"]);
         let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
         {
@@ -3256,7 +3262,7 @@ mod tests {
         let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
 
         // 1. Late stored platform catalog read started before an account change must not populate the new account.
-        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        write(&root.catalog_path(), &kept_bytes(&["glm-5.3"]));
         let hold = host.core.borrow_mut().hold_lane(LaneName::Host);
         let epoch2 = AccountEpoch::new(2);
         {
@@ -3268,6 +3274,7 @@ mod tests {
         host.core.borrow_mut().account.set_epoch(epoch2);
         host.account_facts_arrived(AccountFacts {
             epoch: epoch2,
+            account: None,
             logged_in: false,
             account_usable: false,
             verified: true,
@@ -3469,7 +3476,7 @@ mod tests {
         let another_account = |host: &DesktopHost, _: &TestLockableSealer| {
             let epoch = AccountEpoch::new(2);
             host.core.borrow_mut().account.set_epoch(epoch);
-            let facts = AccountFacts { epoch, logged_in: false, account_usable: false, verified: true };
+            let facts = AccountFacts { epoch, account: None, logged_in: false, account_usable: false, verified: true };
             host.account_facts_arrived(facts).unwrap();
         };
         let locked = |_: &DesktopHost, sealer: &TestLockableSealer| sealer.locked.store(true, Ordering::SeqCst);
@@ -3892,7 +3899,7 @@ mod tests {
     fn a6_repair_e_late_startup_stored_models_via_account_link_respects_epoch_and_order() {
         let root = Root::new();
         let sealer = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
-        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        write(&root.catalog_path(), &kept_bytes(&["glm-5.3"]));
         let engine = Engine::over(&root, &["glm-5.3"]);
         let host =
             start_probe_host(&root, &engine, sealer, None, account(true, true, true), StartOrder::AfterFirstFrame);
@@ -3915,6 +3922,7 @@ mod tests {
         host.account_changed();
         host.account_facts_arrived(AccountFacts {
             epoch: applied.snapshot.epoch,
+            account: None,
             logged_in: false,
             account_usable: false,
             verified: true,

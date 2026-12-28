@@ -41,11 +41,11 @@ pub use app_state::{
 };
 pub use chat_reads::{ChatEngine, ChatFound, ChatMark, ChatReads, ReadStep};
 pub use commit::{
-    COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX, CommitJournal, CommitKind,
-    CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget, FileVersion, HardLinkResult,
-    MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict,
-    TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target, compare_target, is_own_aside_name,
-    is_own_stage_name, recover_commit,
+    COMMIT_ASIDE_PREFIX, COMMIT_PART_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX,
+    CommitJournal, CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget,
+    FileVersion, HardLinkResult, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
+    PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target,
+    compare_target, is_own_aside_name, is_own_stage_name, recover_commit,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,

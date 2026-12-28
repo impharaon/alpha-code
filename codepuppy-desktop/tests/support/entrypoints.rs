@@ -1877,8 +1877,13 @@ impl World {
 
     /// What the binary starts with, in English.
     pub fn config(&self, workspace: Option<CanonicalDirectory>) -> HostConfig {
-        let account =
-            AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+        let account = AccountFacts {
+            epoch: AccountEpoch::new(1),
+            account: None,
+            logged_in: false,
+            account_usable: false,
+            verified: true,
+        };
         HostConfig { workspace, account, catalog: CatalogFacts::shipped(), locale: Locale::EnUs }
     }
 

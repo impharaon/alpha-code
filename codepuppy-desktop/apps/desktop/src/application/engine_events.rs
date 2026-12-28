@@ -1845,6 +1845,7 @@ mod tests {
             workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
             account: AccountFacts {
                 epoch: AccountEpoch::new(1),
+                account: None,
                 logged_in: true,
                 account_usable: true,
                 verified: true,
@@ -2666,6 +2667,7 @@ mod tests {
             workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
             account: AccountFacts {
                 epoch: AccountEpoch::new(1),
+                account: None,
                 logged_in: false,
                 account_usable: false,
                 verified: false,

@@ -65,7 +65,7 @@ impl ReviewPart {
     }
 
     /// Whether what the window opened is of `session`.
-    fn is_of(&self, session: &SessionId) -> bool {
+    pub(super) fn is_of(&self, session: &SessionId) -> bool {
         self.session.as_ref() == Some(session)
     }
 

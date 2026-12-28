@@ -22,10 +22,11 @@ const fn language_of(locale: Locale) -> InterfaceLanguage {
     }
 }
 
-/// The language that was picked, or `otherwise`. One that cannot be read is none.
-pub(in crate::application) fn picked_language(app_state: &AppStateFileStore, otherwise: Locale) -> Locale {
-    let picked = app_state.read().ok().and_then(|document| document.state().language);
-    picked.map_or(otherwise, locale_of)
+/// The language that was picked, or `otherwise`; and whether that could be read.
+pub(in crate::application) fn picked_language(app_state: &AppStateFileStore, otherwise: Locale) -> (Locale, bool) {
+    let stored = app_state.read();
+    let picked = stored.as_ref().ok().and_then(|document| document.state().language);
+    (picked.map_or(otherwise, locale_of), stored.is_ok())
 }
 
 impl SettingsScope {
@@ -89,8 +90,16 @@ impl HostCore {
         self.kernel.redraw();
     }
 
+    /// What was picked is `stored`. The windows speak it now if that could not be read as they opened.
+    pub(in crate::application) fn language_read(&mut self, stored: Option<InterfaceLanguage>) {
+        if !std::mem::replace(&mut self.settings.is_language_known, true) {
+            stored.map(locale_of).into_iter().for_each(|locale| self.speak(locale));
+        }
+    }
+
     /// `window` picks the language of every window. It holds at once; the row says whether the next start has it.
     pub(super) fn pick_language(&mut self, window: WindowId, locale: Locale) {
+        self.settings.is_language_known = true;
         self.speak(locale);
         let clock = Arc::clone(&self.kernel.clock);
         let now = clock.monotonic();

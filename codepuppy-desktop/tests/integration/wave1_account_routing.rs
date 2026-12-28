@@ -79,7 +79,8 @@ use codepuppy_engine::sidecar_wire::{
     CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
 };
 use codepuppy_engine::{HostReply, SidecarInbound, decode_inbound};
-use codepuppy_models::{Command as ModelsCommand, ModelsService, byok_adapter};
+use codepuppy_models::{Command as ModelsCommand, KeptOffer, ModelsService, byok_adapter};
+use codepuppy_permissions::partitions::policy_account;
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
@@ -1207,9 +1208,13 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     let mut rt = signed_in(&composition, &website, false);
     assert_eq!(offered(host_of(&rt)), [flash]);
     assert_eq!(*website.renewed.lock().unwrap(), Vec::<String>::new());
-    // It is kept as the platform sent it: one catalog of this generation, and nothing beside it.
+    // It is kept as the platform sent it, for that account, and nothing beside it.
     let kept = || fs::read(composition.layout.path(LayoutKey::LiveModels)).unwrap();
-    assert_eq!(kept(), platform_catalog(&[flash]));
+    let kept_for = |tag: &str, catalog: Option<&[&str]>| {
+        let account = policy_account(&grant(tag, Edition::Cn, None).identity.account_id).unwrap();
+        KeptOffer::file(Some(account.key()), catalog.map(platform_catalog).as_deref()).unwrap()
+    };
+    assert_eq!(kept(), kept_for("a", Some(&[flash])));
 
     // The next read is refused for its credential: it is renewed once and the read repeated.
     website
@@ -1222,7 +1227,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     look_at_account_again(&mut rt);
     assert_eq!(offered(host_of(&rt)), [flash, pro]);
     assert_eq!(*website.renewed.lock().unwrap(), vec![String::from("a-refresh")]);
-    assert_eq!(kept(), platform_catalog(&[flash, pro]));
+    assert_eq!(kept(), kept_for("a", Some(&[flash, pro])));
 
     // No answer, and one this build does not read, keep the catalog in use.
     for answer in [Err(CatalogFetchError::Unavailable), Ok(b"{}".to_vec())] {
@@ -1231,7 +1236,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
         look_at_account_again(&mut rt);
         assert_eq!(offered(host_of(&rt)), [flash, pro]);
         assert_eq!(notice(&rt), None);
-        assert_eq!(kept(), platform_catalog(&[flash, pro]), "only a catalog this build reads replaces the kept one");
+        assert_eq!(kept(), kept_for("a", Some(&[flash, pro])), "only a catalog this build reads replaces the kept one");
     }
 
     // The answer for account a that arrives after a switch to account b is dropped.
@@ -1256,8 +1261,57 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     gate.open();
     refresh(&mut rt);
     assert_eq!(offered(host_of(&rt)), Vec::<String>::new(), "nor is what account a was offered before");
-    assert_eq!(kept(), platform_catalog(&[flash, pro]), "nor is it kept");
+    host_of(&rt).flush_background();
+    assert_eq!(kept(), kept_for("b", None), "nor is either kept for the next start");
     assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
+}
+
+/// What the platform offered an account is there at the next start before the platform answered, for that account and
+/// for nobody else, whether it was signed in all along or comes back. While nobody is signed in it is there to look at.
+#[test]
+fn the_kept_catalog_is_that_of_the_account_it_was_sent_for_and_of_nobody_else() {
+    const OFFER: [&str; 2] = ["deepseek-v4-flash", "deepseek-v4-pro"];
+    let nothing = Vec::<String>::new();
+    let listed = |host: &DesktopHost| {
+        let models = host.models_snapshot().choices.into_iter();
+        let platform = models.filter(|choice| choice.key.source == ModelSource::Platform);
+        platform.map(|choice| choice.key.model_id.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    for next in ["a", "b"] {
+        let root = TempRoot::new("w1-kept-catalog", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let website = Arc::new(Website::default());
+        website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&OFFER)));
+        drop(signed_in(&composition, &website, false));
+        // From here on the platform does not answer.
+        let started = || {
+            let website = Arc::new(Website::default());
+            (connected(&composition, &website, StartOrder::BeforeFirstFrame, false), website)
+        };
+        let (host, _) = started();
+        assert_eq!(listed(&host), OFFER, "it stayed signed in");
+        let mut rt = runtime(host.open_window(Surface::Account), false);
+        sign_out_by_menu(&mut rt);
+        drop((rt, host));
+
+        let (host, website) = started();
+        assert_eq!(listed(&host), OFFER, "nobody is signed in");
+        let mut rt = runtime(host.open_window(Surface::Account), false);
+        website.browser.will_grant(grant(next, Edition::Cn, None));
+        website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
+        browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code");
+        let offer = if next == "a" { OFFER.map(str::to_owned).to_vec() } else { nothing.clone() };
+        assert_eq!(listed(&host), offer, "{next} signed in");
+        host.flush_background();
+        // The next start shows what is kept before it knows who is signed in.
+        let kept = fs::read_to_string(composition.layout.path(LayoutKey::LiveModels)).unwrap();
+        assert_eq!(OFFER.map(|model| kept.contains(model)), [next == "a"; 2], "{next}: {kept}");
+        assert!(!kept.contains("acct_"), "the id is personal");
+        drop((rt, host));
+        // Without a list it is what the engine registered.
+        let offer = if next == "a" { offer } else { vec![String::from("fable")] };
+        assert_eq!(listed(&started().0), offer, "{next} at the start after that");
+    }
 }
 
 /// Once the data root was emptied nothing says any more who was signed in: neither where the services of that
@@ -2145,7 +2199,8 @@ fn rt01_a_cold_start_has_the_stored_models_and_says_what_each_lacks_without_an_e
     };
     let judged = |stored: codepuppy_models::StoredModels, epoch, pick: &codepuppy_contracts::models::ModelKey| {
         let mut models = ModelsService::new(Box::new(Asleep), epoch);
-        let paid = codepuppy_models::AccountFacts { epoch, ..support::signed_in() };
+        let account = policy_account(&grant("a", Edition::Cn, None).identity.account_id).unwrap().key().to_owned();
+        let paid = codepuppy_models::AccountFacts { epoch, account: Some(account), ..support::signed_in() };
         models.apply(ModelsCommand::AccountFactsArrived(paid)).unwrap();
         models.apply(ModelsCommand::StoredModelsArrived(stored)).unwrap();
         models.snapshot_for(&codepuppy_models::ChatChoice { explicit: Some(pick.clone()), ..Default::default() })

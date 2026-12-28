@@ -294,6 +294,27 @@ fn a_language_that_is_not_written_down_holds_until_the_end_and_its_row_says_so()
     assert!(!world.root.compose().layout.path(LayoutKey::Settings).exists(), "the settings are not touched");
 }
 
+/// The picked language could not be read as the application started: the windows speak it as soon as it can be.
+#[test]
+fn a_picked_language_that_could_not_be_read_at_the_start_is_spoken_once_it_can_be() {
+    let world = World::new("rows-language-unread");
+    let host = start(&world, &Editors::of(&[]));
+    choose(&mut window(&host), "settings/language", 0);
+    drop(host);
+    let app = world.root.compose().layout.path(LayoutKey::App).to_path_buf();
+    allow(&app, 0o000);
+    let host = start(&world, &Editors::of(&[]));
+    allow(&app, 0o600);
+    let mut rt = window(&host);
+    refresh(&mut rt);
+    assert_eq!(host.window(id_of(&rt)).unwrap().locale, Locale::ZhCn);
+    assert_eq!(element(&rt, GENERAL).unwrap().label.as_deref(), Some("常规"));
+    // One that is picked since is not taken back by what was stored before.
+    choose(&mut rt, "settings/language", 1);
+    refresh(&mut rt);
+    assert_eq!(host.window(id_of(&rt)).unwrap().locale, Locale::EnUs);
+}
+
 /// Clearing all data forgets the language as well: the windows are in the one of the system again.
 #[test]
 fn a_clear_of_all_data_sets_the_language_back() {

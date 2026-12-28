@@ -1,6 +1,6 @@
 //! Shared scratch roots and a recording hardening for this crate's unit tests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
@@ -41,6 +41,15 @@ impl WriteHardening for Counting {
 std::thread_local! {
     /// After how many names each of the next lists of what is in a folder breaks off, on this thread.
     static BREAKS_OFF: RefCell<VecDeque<usize>> = const { RefCell::new(VecDeque::new()) };
+    /// Whether every one of them does, and how many did.
+    static UNLISTED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Until the answer is called nobody can say on this thread what is in any folder, while each file is read and written
+/// as ever. The answer says how often somebody asked.
+pub fn unlisted() -> impl FnOnce() -> usize {
+    UNLISTED.set(Some(0));
+    || UNLISTED.take().unwrap_or_default()
 }
 
 /// The next list of what is in a folder that this thread asks for breaks off after `names`.
@@ -50,7 +59,9 @@ pub fn next_list_breaks_off(names: usize) {
 
 /// `entries` of a folder as its disk hands them out, which [may fail on the way](next_list_breaks_off).
 pub fn breaking_off(entries: impl Iterator<Item = io::Result<OsString>>) -> impl Iterator<Item = io::Result<OsString>> {
-    let breaks_off = BREAKS_OFF.with(|all| all.borrow_mut().pop_front());
+    let unlisted = UNLISTED.get();
+    UNLISTED.set(unlisted.map(|asked| asked + 1));
+    let breaks_off = unlisted.map(|_| 0).or_else(|| BREAKS_OFF.with(|all| all.borrow_mut().pop_front()));
     let failure = breaks_off.map(|_| Err(io::Error::from(io::ErrorKind::Other)));
     entries.take(breaks_off.unwrap_or(usize::MAX)).chain(failure)
 }

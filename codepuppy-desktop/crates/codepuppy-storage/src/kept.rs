@@ -5,6 +5,7 @@
 //! The files are numbered, and the name of each says what is in it: `drafts.json` is the first, `drafts.2.json` has all
 //! that was in those before it, and `drafts.2.without.0.json` the same but for the first, which could not be read. So
 //! nothing is taken in twice, wherever the application ended while it made one of them, and the later one is right.
+//! `file-commits.7.apart.json` has nothing of the others: it was written while nobody could say which there are.
 
 use std::cmp::Reverse;
 use std::ffi::OsStr;
@@ -12,6 +13,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -26,12 +28,17 @@ use crate::io::{WriteHardening, classify, names_in};
 /// How long a document is left alone after a look or a write that went wrong.
 const AGAIN_NANOS: u64 = 5_000_000_000;
 
+/// How many names are tried for a file nobody has.
+const FREE_NAMES: u32 = 64;
+
 /// One of the files a document lies in. The one with the higher number was written later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Numbered {
     number: u32,
     /// Those before it that are not in it.
     without: Unread,
+    /// Nobody could say which there were: none is in it.
+    is_apart: bool,
 }
 
 impl Numbered {
@@ -40,9 +47,10 @@ impl Numbered {
         let said = name.to_str()?.strip_prefix(first.file_stem()?.to_str()?)?.strip_prefix('.')?;
         let mut parts = said.strip_suffix("json")?.split_terminator('.');
         let number = parts.next().map_or(Some(0), |number| number.parse().ok())?;
+        let is_apart = parts.clone().eq(["apart"]);
         let mut without = parts.skip(1).map(|number| number.parse().ok());
         let without = without.try_fold(Unread::default(), |without, number| Some(without.with(number?)))?;
-        Some(Self { number, without }).filter(|file| file.path(first).file_name() == Some(name))
+        Some(Self { number, without, is_apart }).filter(|file| file.path(first).file_name() == Some(name))
     }
 
     /// Where it is, beside the `first` one.
@@ -54,6 +62,9 @@ impl Numbered {
         if !self.without.is_none() {
             said.push(String::from("without"));
         }
+        if self.is_apart {
+            said.push(String::from("apart"));
+        }
         said.extend(self.without.numbers().map(|number| number.to_string()));
         first.with_extension(said.join(".") + ".json")
     }
@@ -62,12 +73,12 @@ impl Numbered {
     fn after(last: Option<&Self>, unread: &Unread) -> Result<Self, StorageFailure> {
         let last = last.map(|last| last.number).max(unread.numbers().next_back());
         let number = last.map_or(Some(0), |last| last.checked_add(1)).ok_or(StorageFailure::Other)?;
-        Ok(Self { number, without: unread.clone() })
+        Ok(Self { number, without: unread.clone(), is_apart: false })
     }
 
     /// Whether it has all that was in `earlier`.
     fn has(&self, earlier: &Self) -> bool {
-        earlier.number < self.number && !self.without.has(earlier.number)
+        !self.is_apart && earlier.number < self.number && !self.without.has(earlier.number)
     }
 }
 
@@ -143,12 +154,43 @@ impl WholeDocument {
     pub(crate) fn commit(&self, unread: &Unread, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         let files = files_of(&self.path).map_err(MutationFailure::definite)?;
         let last = files.first();
-        let goes_on = last.filter(|last| !unread.has(last.number) && last.without == *unread).cloned();
-        let next = goes_on.map_or_else(|| Numbered::after(last, unread), Ok).map_err(MutationFailure::definite)?;
+        let goes_on = last.filter(|last| !unread.has(last.number) && !last.is_apart && last.without == *unread);
+        let next = goes_on.cloned().map_or_else(|| Numbered::after(last, unread), Ok);
+        let next = next.map_err(MutationFailure::definite)?;
         DocumentFile::new(&next.path(&self.path), Arc::clone(&self.hardening)).commit(bytes)?;
         // One that stays is out of date, and the next write tries again.
         let _ = self.remove(files.iter().filter(|file| **file != next && !unread.has(file.number)));
         Ok(())
+    }
+
+    /// Reads `file` alone, while nobody can say which others there are.
+    pub(crate) fn read_apart(&self, file: &Numbered) -> Result<RawReadOutcome, StorageFailure> {
+        DocumentFile::new(&file.path(&self.path), Arc::clone(&self.hardening)).read()
+    }
+
+    /// Writes `bytes`, which have nothing of the files there may be, while nobody can say which those are: over the one
+    /// it wrote `before`, or else over nothing. Returns the one it wrote.
+    pub(crate) fn commit_apart(
+        &self,
+        before: Option<Numbered>,
+        bytes: &[u8],
+    ) -> Result<Numbered, MutationFailure<StorageFailure>> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let first = u32::try_from(now).unwrap_or(u32::MAX / 2).max(1);
+        let apart = |number| Numbered { number, without: Unread::default(), is_apart: true };
+        let is_free = |file: &Numbered| {
+            let there = fs::symlink_metadata(file.path(&self.path));
+            there.is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        };
+        let file = before.or_else(|| (first..first.saturating_add(FREE_NAMES)).map(apart).find(is_free));
+        let file = file.ok_or(MutationFailure::definite(StorageFailure::Other))?;
+        DocumentFile::new(&file.path(&self.path), Arc::clone(&self.hardening)).commit(bytes)?;
+        Ok(file)
+    }
+
+    /// Removes `file` alone.
+    pub(crate) fn remove_apart(&self, file: &Numbered) -> Result<(), MutationFailure<StorageFailure>> {
+        self.remove([file].into_iter())
     }
 
     /// Removes what was read of the document. What is `unread` stays.
@@ -697,19 +739,21 @@ mod tests {
         let file = |number, without: &[u32]| Numbered {
             number,
             without: without.iter().fold(Unread::default(), |all, one| all.with(*one)),
+            is_apart: false,
         };
         let named = [
             ("drafts.json", file(0, &[])),
             ("drafts.1.without.0.json", file(1, &[0])),
             ("drafts.12.json", file(12, &[])),
             ("drafts.12.without.0.11.json", file(12, &[11, 0])),
+            ("drafts.12.apart.json", Numbered { is_apart: true, ..file(12, &[]) }),
         ];
         for (name, file) in named {
             assert_eq!((file.path(first), called(name)), (first.with_file_name(name), Some(file)));
         }
         let others = "drafts.0.json drafts.02.json drafts.+2.json drafts.2.without.json drafts.2.without.1.0.json \
             drafts.2.with.0.json drafts.2.bak.json drafts.json.bak .drafts.json.tmp-7-0 drafts drafts. unsent.json \
-            drafts.4294967296.json drafts.2.without.0.0.json";
+            drafts.4294967296.json drafts.2.without.0.0.json drafts.02.apart.json drafts.0.apart.json drafts.2.apart.1.json";
         for name in others.split_whitespace() {
             assert_eq!(called(name), None, "{name}");
         }

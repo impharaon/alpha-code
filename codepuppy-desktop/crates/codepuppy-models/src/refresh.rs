@@ -388,6 +388,8 @@ mod tests {
             catalog["data"].as_array_mut().unwrap().retain(|model| models.contains(&model["id"].as_str().unwrap()));
             catalog.to_string().into_bytes()
         }
+        // What an earlier run kept of it.
+        let kept = |models: &[&str]| crate::KeptOffer::file(None, Some(&catalog_bytes(models)));
 
         let e1 = AccountEpoch::new(1);
         let e2 = AccountEpoch::new(2);
@@ -420,7 +422,7 @@ mod tests {
         let late_stored = service
             .handle(Event::StoredPlatformCatalogRead {
                 ticket: stored_e1,
-                bytes: Some(catalog_bytes(&["glm-5.3"])),
+                bytes: kept(&["glm-5.3"]),
                 written_at: Some(UtcTimestamp::from_epoch_millis(1_000)),
             })
             .unwrap();
@@ -429,7 +431,7 @@ mod tests {
         let late_stored_models = service
             .handle(Event::StoredModelsRead {
                 ticket: stored_models_e1,
-                stored: Some(Box::new(StoredModels::of_catalogs(Some(&catalog_bytes(&["glm-5.3"])), None))),
+                stored: Some(Box::new(StoredModels::of_catalogs(kept(&["glm-5.3"]).as_deref(), None))),
                 last_used: None,
             })
             .unwrap();
@@ -549,6 +551,8 @@ mod tests {
             catalog["data"].as_array_mut().unwrap().retain(|model| models.contains(&model["id"].as_str().unwrap()));
             catalog.to_string().into_bytes()
         }
+        // What an earlier run kept of it.
+        let kept = |models: &[&str]| crate::KeptOffer::file(None, Some(&catalog_bytes(models)));
 
         fn entry(name: &str, url: &str, models: &[(&str, bool)], has_credential: bool) -> CustomProviderEntryV1 {
             CustomProviderEntryV1 {
@@ -600,6 +604,7 @@ mod tests {
                 service
                     .apply(Command::AccountFactsArrived(AccountFacts {
                         epoch: e1,
+                        account: None,
                         logged_in: true,
                         account_usable: true,
                         verified: true,
@@ -959,6 +964,7 @@ mod tests {
                         service
                             .apply(Command::AccountFactsArrived(AccountFacts {
                                 epoch: e2,
+                                account: None,
                                 logged_in: true,
                                 account_usable: true,
                                 verified: true,
@@ -967,7 +973,7 @@ mod tests {
                         let applied = service
                             .handle(Event::PlatformCatalogApplied { bytes: catalog_bytes(&["qwen4-max"]) })
                             .unwrap();
-                        assert_eq!(applied.keep_platform_bytes, Some(catalog_bytes(&["qwen4-max"])));
+                        assert_eq!(applied.keep_platform_bytes, kept(&["qwen4-max"]));
 
                         let mut d1 = EndpointDraft::over(Some(initial.clone()));
                         d1.record(EndpointField::Part(EndpointPart::BaseUrl), true);
@@ -989,15 +995,12 @@ mod tests {
                         for late in [
                             Event::StoredPlatformCatalogRead {
                                 ticket: stale_stored_cat,
-                                bytes: Some(catalog_bytes(&["glm-5.3"])),
+                                bytes: kept(&["glm-5.3"]),
                                 written_at: Some(UtcTimestamp::from_epoch_millis(1_000)),
                             },
                             Event::StoredModelsRead {
                                 ticket: stale_stored_models,
-                                stored: Some(Box::new(StoredModels::of_catalogs(
-                                    Some(&catalog_bytes(&["glm-5.3"])),
-                                    None,
-                                ))),
+                                stored: Some(Box::new(StoredModels::of_catalogs(kept(&["glm-5.3"]).as_deref(), None))),
                                 last_used: None,
                             },
                             Event::PlatformCatalogFetched {

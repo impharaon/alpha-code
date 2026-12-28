@@ -1485,7 +1485,8 @@ fn failed_locked_deleted_interrupted_or_late_refresh_saves_keep_engine_and_disk_
             host_d.apply_platform_catalog_bytes(&newer_cat).unwrap();
             settle_host_idle(&host_d);
             let live_path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::LiveModels));
-            assert_eq!(std::fs::read(&live_path).unwrap(), newer_cat);
+            let kept: Value = serde_json::from_slice(&std::fs::read(&live_path).unwrap()).unwrap();
+            assert_eq!(kept["catalog"], serde_json::from_slice::<Value>(&newer_cat).unwrap());
 
             edits_gateway(&mut rtd1);
             retypes(&mut rtd1, "models/custom-model", "lab-next");

@@ -13,6 +13,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 
 use super::catalog_wire::{BYOK_PRODUCER, V4_PRODUCER, fixture_text};
 use super::{Chat, PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
+use crate::KeptOffer;
 use crate::catalog_wire::{ProviderProtocol, byok_adapter, decode_model_catalog_v4};
 use crate::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1, CustomProvidersV1};
 use crate::recovery::ModelRecoveryAction;
@@ -49,7 +50,7 @@ fn facts(generation: u64, models: Vec<EngineModelRef>) -> EngineModelsSnapshot {
 }
 
 fn account(epoch: u64, logged_in: bool, account_usable: bool, verified: bool) -> AccountFacts {
-    AccountFacts { epoch: AccountEpoch::new(epoch), logged_in, account_usable, verified }
+    AccountFacts { epoch: AccountEpoch::new(epoch), account: None, logged_in, account_usable, verified }
 }
 
 fn catalog_facts(configured: &[&str], local_keyed: &[&str]) -> CatalogFacts {
@@ -616,10 +617,8 @@ fn endpoints() -> CustomProvidersV1 {
 
 /// What an earlier run left: both catalogs as their producers write them, the endpoints and one key.
 fn stored() -> StoredModels {
-    let catalogs = StoredModels::of_catalogs(
-        Some(fixture_text(V4_PRODUCER).as_bytes()),
-        Some(fixture_text(BYOK_PRODUCER).as_bytes()),
-    );
+    let platform = KeptOffer::file(None, Some(fixture_text(V4_PRODUCER).as_bytes())).unwrap();
+    let catalogs = StoredModels::of_catalogs(Some(&platform), Some(fixture_text(BYOK_PRODUCER).as_bytes()));
     assert!(catalogs.platform.is_some() && catalogs.byok.is_some());
     let configured_byok = Some([pid("deepseek"), pid("my-openai")].into());
     StoredModels { custom: Some(endpoints()), configured_byok, ..catalogs }
@@ -686,17 +685,21 @@ fn ac07_damaged_stored_catalogs_stay_unknown_and_never_move_a_pick_to_the_platfo
         assert!(text.contains(from), "{from}");
         text.replacen(from, to, 1).into_bytes()
     };
+    let kept = |catalog: &[u8]| KeptOffer::file(Some("a"), Some(catalog)).unwrap();
     let mut damaged: Vec<(Vec<u8>, Vec<u8>)> = vec![
         (Vec::new(), Vec::new()),
         (b"{}".to_vec(), b"[]".to_vec()),
+        (kept(b"{}"), b"[]".to_vec()),
         (vec![0xff, 0xfe, 0x00], vec![0x80; 64]),
         // Another generation is none of this build's (ADR-039#catalog).
         (
-            other(platform, "\"schema_version\": 4", "\"schema_version\": 3"),
+            kept(&other(platform, "\"schema_version\": 4", "\"schema_version\": 3")),
             other(byok, "\"schema_version\": 2", "\"schema_version\": 1"),
         ),
-        (byok.as_bytes().to_vec(), platform.as_bytes().to_vec()),
+        (kept(byok.as_bytes()), platform.as_bytes().to_vec()),
     ];
+    let platform = &String::from_utf8(kept(platform.as_bytes())).unwrap();
+    assert!(StoredModels::of_catalogs(Some(platform.as_bytes()), None).platform.is_some());
     let cut = |text: &str, tenth: usize| text.as_bytes()[..text.len() * tenth / 10].to_vec();
     damaged.extend((1..10).map(|tenth| (cut(platform, tenth), cut(byok, tenth))));
 
@@ -1011,51 +1014,81 @@ fn platform_offer(chat: &Chat) -> (Vec<(String, bool)>, bool, Option<UtcTimestam
     (rows, chat.models.catalog_facts().platform_list.is_some(), chat.models.platform_at())
 }
 
-/// The models, prices and picker facts of the platform and the day they are of are those of whoever was signed in
-/// when they came. While nobody is signed in they stay to look at, and whoever signs in next starts without them.
+/// The models, prices and picker facts of the platform and the day they are of are those of the account they were sent
+/// for, whether they came in this run or an earlier one kept them. While nobody is signed in they stay to look at.
 #[test]
 fn what_the_platform_offered_one_account_is_never_shown_as_the_offer_of_the_next() {
-    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
-    chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
-    chat.apply(Command::AccountFactsArrived(account(1, false, false, false))).unwrap();
-    // The start reads the list an earlier run kept.
-    let day = UtcTimestamp::from_epoch_millis(1_000);
-    let read = Event::StoredPlatformCatalogRead {
-        ticket: chat.models.stored_catalog_ticket(),
-        bytes: Some(fixture_text(V4_PRODUCER).as_bytes().to_vec()),
-        written_at: Some(day),
+    let of = |epoch, who: Option<&str>| {
+        let facts = account(epoch, who.is_some(), who.is_some(), true);
+        Command::AccountFactsArrived(AccountFacts { account: who.map(str::to_owned), ..facts })
     };
-    chat.models.handle(read).unwrap();
-    chat.apply(keys(&["moonshot"])).unwrap();
-    let own = CustomProvidersV1::new(Vec::new()).unwrap();
-    chat.apply(Command::CustomProvidersChanged(own)).unwrap();
-    let offered = platform_offer(&chat);
+    let day = UtcTimestamp::from_epoch_millis(1_000);
+    let nothing = (Vec::new(), false, None);
+    let started = |kept_for: Option<&str>| {
+        let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+        chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+        chat.apply(Command::AccountFactsArrived(account(1, false, false, false))).unwrap();
+        chat.apply(keys(&["moonshot"])).unwrap();
+        chat.apply(Command::CustomProvidersChanged(CustomProvidersV1::new(Vec::new()).unwrap())).unwrap();
+        read_kept(&mut chat, kept_for, day);
+        chat
+    };
+    let offered = platform_offer(&started(Some("a")));
     assert!(!offered.0.is_empty() && offered.0.iter().all(|(_, has_facts)| *has_facts));
-    assert_eq!((offered.1, offered.2), (true, Some(day)));
+    assert_eq!((offered.1, offered.2), (true, Some(day)), "it is there before it is known who is signed in");
 
-    let mut then = |epoch, logged_in| {
-        chat.apply(Command::AccountFactsArrived(account(epoch, logged_in, logged_in, true))).unwrap();
+    let mut chat = started(Some("a"));
+    let mut then = |epoch, who| {
+        chat.apply(of(epoch, who)).unwrap();
         let direct = chat.snapshot().choices.iter().filter(|choice| choice.key.source == ModelSource::Byok).count();
         assert!(direct > 0, "what runs on a key of the user is there for every account");
         platform_offer(&chat)
     };
-    let nothing = (Vec::new(), false, None);
-    assert_eq!(then(3, false), offered, "it names nobody");
-    assert_eq!(then(4, true), offered, "so it is taken for that of whoever comes first");
-    assert_eq!(then(5, false), offered, "a sign-out takes nothing away");
-    assert_eq!(then(6, true), nothing, "the next account");
-    assert_eq!(then(7, false), nothing);
-    let of = |models: usize| {
-        let mut list = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
-        list.models.truncate(models);
-        list
-    };
-    chat.apply(Command::AccountFactsArrived(account(8, true, true, true))).unwrap();
-    chat.apply(Command::PlatformCatalogArrived(of(2))).unwrap();
-    chat.apply(Command::AccountFactsArrived(account(8, true, true, true))).unwrap();
+    assert_eq!(then(3, None), offered, "a sign-out takes nothing away");
+    assert_eq!(then(4, Some("a")), offered, "whoever comes back has it again");
+    assert_eq!(then(5, None), offered);
+    assert_eq!(then(6, Some("b")), nothing, "the next account");
+    assert_eq!(then(7, None), nothing);
+    // The next start shows the file before it knows who is signed in: it is not to find what `a` was offered.
+    let looks = |chat: &mut Chat| chat.models.handle(Event::EndPlatformList).unwrap().keep_platform_bytes;
+    let mut chat = started(Some("a"));
+    assert_eq!(looks(&mut chat), None);
+    chat.apply(of(2, Some("b"))).unwrap();
+    assert_eq!(looks(&mut chat), KeptOffer::file(Some("b"), None));
+    assert_eq!(looks(&mut chat), None, "once");
+
+    // The file is read, or read once more, when it is known who is signed in.
+    for (who, sees) in [("a", &offered), ("b", &nothing)] {
+        let mut chat = started(None);
+        chat.apply(of(2, Some(who))).unwrap();
+        assert_eq!(platform_offer(&chat), nothing, "a list that names nobody is of nobody");
+        read_kept(&mut chat, Some("a"), day);
+        assert_eq!(&platform_offer(&chat), sees, "{who}");
+        let kept = KeptOffer::file(Some("a"), Some(fixture_text(V4_PRODUCER).as_bytes())).unwrap();
+        let stored = StoredModels::of_catalogs(Some(&kept), None);
+        chat.apply(Command::StoredModelsArrived(stored)).unwrap();
+        assert_eq!(&platform_offer(&chat).0, &sees.0, "{who}");
+    }
+
+    let mut list = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+    list.models.truncate(2);
+    let mut chat = started(None);
+    chat.apply(of(8, Some("a"))).unwrap();
+    chat.apply(Command::PlatformCatalogArrived(list)).unwrap();
+    chat.apply(of(8, Some("a"))).unwrap();
     assert_eq!(platform_offer(&chat).0.len(), 2, "its own stays with it");
-    chat.apply(Command::AccountFactsArrived(account(9, true, true, true))).unwrap();
+    chat.apply(of(9, Some("b"))).unwrap();
     assert_eq!(platform_offer(&chat), nothing, "one account right after the other");
+}
+
+/// The start reads the file an earlier run kept for `account`, written on `day`.
+fn read_kept(chat: &mut Chat, account: Option<&str>, day: UtcTimestamp) {
+    let read = Event::StoredPlatformCatalogRead {
+        ticket: chat.models.stored_catalog_ticket(),
+        bytes: KeptOffer::file(account, Some(fixture_text(V4_PRODUCER).as_bytes())),
+        written_at: Some(day),
+    };
+    chat.models.handle(read).unwrap();
 }
 
 /// Until the list of the account that just signed in is there, nobody knows whether the automatic default is one of the
@@ -1080,7 +1113,8 @@ fn the_automatic_default_waits_for_the_list_of_who_signed_in() {
     let automatic = ChatChoice::default();
     assert_eq!(runs(&chat, &automatic), Some(Ok(Some(platform.clone()))));
 
-    chat.apply(Command::AccountFactsArrived(account(2, true, true, true))).unwrap();
+    let next = AccountFacts { account: Some(String::from("b")), ..account(2, true, true, true) };
+    chat.apply(Command::AccountFactsArrived(next)).unwrap();
     let at = |seconds: u64| MonotonicInstant::from_nanos(seconds * 1_000_000_000);
     let begun = Event::BeginPlatformList { epoch: AccountEpoch::new(2), now: at(1) };
     let ticket = chat.models.handle(begun).unwrap().fetch_platform.unwrap();

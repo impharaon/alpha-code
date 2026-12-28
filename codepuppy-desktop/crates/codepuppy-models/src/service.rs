@@ -38,7 +38,7 @@ use crate::resolve::{
 };
 use crate::variants::resolve_active_variant;
 use crate::{
-    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, MessageModel,
+    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, KeptOffer, MessageModel,
     RegistrationSource, SavedDefault, SessionBinding, Snapshot,
 };
 
@@ -46,6 +46,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountFacts {
     pub epoch: AccountEpoch,
+    /// Whose sign-in it is, by the name the rules of that account have: the id itself is personal.
+    pub account: Option<String>,
     pub logged_in: bool,
     /// The account can pay for the platform proxy.
     pub account_usable: bool,
@@ -127,7 +129,7 @@ impl CatalogFacts {
 /// not read: it stays unknown, which refuses nothing and never moves an explicit selection elsewhere.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredModels {
-    pub platform: Option<PlatformCatalogV4>,
+    pub platform: Option<KeptOffer>,
     pub byok: Option<ByokCatalogV2>,
     pub custom: Option<CustomProvidersV1>,
     /// The providers the key table holds a key of, by display id.
@@ -135,12 +137,12 @@ pub struct StoredModels {
 }
 
 impl StoredModels {
-    /// Reads the bytes of the two stored catalogs. Only the generations this build fetches are read
+    /// Reads the files of the two stored catalogs. Only the generations this build fetches are read
     /// (ADR-039#catalog).
     pub fn of_catalogs(platform: Option<&[u8]>, byok: Option<&[u8]>) -> Self {
         let text = |bytes| std::str::from_utf8(bytes).ok();
         Self {
-            platform: platform.and_then(text).and_then(|text| decode_model_catalog_v4(text).ok()),
+            platform: platform.and_then(KeptOffer::read),
             byok: byok.and_then(text).and_then(|text| decode_byok_catalog_v2(text).ok()),
             ..Self::default()
         }
@@ -163,9 +165,10 @@ pub struct ModelsService {
     platform_refresh: ListRefresh,
     platform_of: Option<AccountEpoch>,
     platform_at: Option<UtcTimestamp>,
-    /// Under which sign-in the platform's list in force came. `None` for one that came while nobody was signed in, as
-    /// the one an earlier run kept: it names no account, and is that of whoever signs in first.
-    offered_to: Option<AccountEpoch>,
+    /// Whom the platform sent its list in force for.
+    offered_to: Option<String>,
+    /// The kept list is of somebody else than who is signed in: it is not to be there at the next start.
+    keeps_anothers: bool,
     platform_seq: u64,
     active_platform_fetch: Option<PlatformFetchTicket>,
     platform_catalog_rev: u64,
@@ -201,6 +204,7 @@ impl ModelsService {
             platform_of: None,
             platform_at: None,
             offered_to: None,
+            keeps_anothers: false,
             platform_seq: 0,
             active_platform_fetch: None,
             platform_catalog_rev: 0,
@@ -720,7 +724,7 @@ impl ModelsService {
                             self.platform_catalog_rev += 1;
                             self.take_platform(&platform);
                             self.recompute();
-                            out.keep_platform_bytes = Some(bytes);
+                            out.keep_platform_bytes = KeptOffer::file(self.signed_in(), Some(&bytes));
                             out.changed = true;
                         }
                         None => {
@@ -740,15 +744,14 @@ impl ModelsService {
                 self.active_platform_fetch = None;
                 self.take_platform(&platform);
                 self.recompute();
-                out.keep_platform_bytes = Some(bytes);
+                out.keep_platform_bytes = KeptOffer::file(self.signed_in(), Some(&bytes));
                 out.changed = true;
             }
             Event::StoredPlatformCatalogRead { ticket, bytes, written_at } => {
                 if ticket.epoch != self.snapshot.account_epoch || ticket.revision != self.platform_catalog_rev {
                     return Ok(out);
                 }
-                if let Some(platform) = bytes.as_deref().and_then(decode_platform_bytes) {
-                    self.take_platform(&platform);
+                if bytes.as_deref().and_then(KeptOffer::read).is_some_and(|kept| self.take_kept(kept)) {
                     self.platform_at = written_at;
                     self.recompute();
                     out.changed = true;
@@ -833,9 +836,9 @@ impl ModelsService {
                     let byok_known = known.is_some_and(|c| !c.byok_providers.is_empty());
                     if ticket.epoch == self.snapshot.account_epoch
                         && ticket.platform_revision == self.platform_catalog_rev
-                        && let Some(platform) = stored.platform.filter(|_| !platform_known)
+                        && let Some(kept) = stored.platform.filter(|_| !platform_known)
                     {
-                        self.take_platform(&platform);
+                        self.take_kept(kept);
                     }
                     if ticket.provider_seq == self.provider_seq
                         && let Some(byok) = stored.byok.filter(|_| !byok_known || self.catalog.byok_list.is_some())
@@ -896,6 +899,9 @@ impl ModelsService {
                     out.changed = self.show_switches(shown);
                 }
             }
+        }
+        if std::mem::take(&mut self.keeps_anothers) && out.keep_platform_bytes.is_none() {
+            out.keep_platform_bytes = KeptOffer::file(self.signed_in(), None);
         }
         out.catalog_trouble_changed = self.without_catalog() != before_trouble;
         out.became_known = !was_known && self.is_known();
@@ -1012,7 +1018,7 @@ impl ModelsService {
             Command::AccountFactsArrived(facts) => {
                 self.advance_epoch(facts.epoch)?;
                 if facts.logged_in {
-                    self.offer_only_to(facts.epoch);
+                    self.offer_only_to(facts.account.as_deref());
                 }
                 self.account = Some(facts);
             }
@@ -1148,18 +1154,33 @@ impl ModelsService {
         Ok(())
     }
 
+    fn signed_in(&self) -> Option<&str> {
+        self.account.as_ref().filter(|account| account.logged_in)?.account.as_deref()
+    }
+
     /// Takes over what the platform offers whoever is signed in now.
     fn take_platform(&mut self, platform: &PlatformCatalogV4) {
         self.take_catalog(self.catalog.with_platform(platform));
-        self.offered_to = self.account.as_ref().filter(|account| account.logged_in).map(|account| account.epoch);
+        self.offered_to = self.signed_in().map(str::to_owned);
+    }
+
+    /// Takes over what an earlier run kept, unless that is of somebody else than who is signed in. Before it is known
+    /// who that is it is there already: it is that of who was signed in last. Returns whether it did.
+    fn take_kept(&mut self, kept: KeptOffer) -> bool {
+        self.keeps_anothers = self.account.as_ref().is_some_and(|now| now.logged_in && now.account != kept.account);
+        if !self.keeps_anothers {
+            self.take_catalog(self.catalog.with_platform(&kept.catalog));
+            self.offered_to = kept.account;
+        }
+        !self.keeps_anothers
     }
 
     /// `account` is signed in: another one than the platform's list came for has none yet.
-    fn offer_only_to(&mut self, account: AccountEpoch) {
-        let earlier = self.offered_to.replace(account);
-        if earlier.is_none_or(|earlier| earlier == account) || self.catalog.platform_list.is_none() {
+    fn offer_only_to(&mut self, account: Option<&str>) {
+        if self.offered_to.as_deref() == account || self.catalog.platform_list.is_none() {
             return;
         }
+        self.keeps_anothers = true;
         (self.catalog.platform_list, self.platform_at) = (None, None);
         if let Some(catalog) = &mut self.catalog.catalog {
             catalog.platform_models.clear();
@@ -1189,8 +1210,8 @@ impl ModelsService {
         let known = self.catalog.catalog.as_ref();
         let platform_known = known.is_some_and(|catalog| !catalog.platform_models.is_empty());
         let byok_known = known.is_some_and(|catalog| !catalog.byok_providers.is_empty());
-        if let Some(platform) = stored.platform.filter(|_| !platform_known) {
-            self.take_platform(&platform);
+        if let Some(kept) = stored.platform.filter(|_| !platform_known) {
+            self.take_kept(kept);
         }
         // The one this build comes with is known before anything was read, and may be the older of the two.
         if let Some(byok) = stored.byok.filter(|_| !byok_known || self.catalog.byok_list.is_some()) {

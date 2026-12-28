@@ -148,7 +148,7 @@ impl RegistrationSource for Registered {
 }
 
 fn signed_out() -> AccountFacts {
-    AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true }
+    AccountFacts { epoch: AccountEpoch::new(1), account: None, logged_in: false, account_usable: false, verified: true }
 }
 
 fn service(registered: Vec<EngineModelRef>, local_keyed: &[&str]) -> Chat {

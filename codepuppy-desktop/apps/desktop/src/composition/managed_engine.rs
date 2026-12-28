@@ -63,7 +63,7 @@ use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::published::PublishedList;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
-    applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
+    KeptOffer, applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, packaged_byok_catalog,
 };
 use codepuppy_permissions::directory_fence::{
     CloseFencePlan, FenceRevisionOutcome, OpenFencePlan, OpenedDirectories, directory_covers,
@@ -1532,8 +1532,10 @@ fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) 
 /// providers it takes those it was built with, which are the ones this application comes with.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AppliedCatalog<P> {
+struct AppliedCatalog<'a, P> {
     generation: u64,
+    /// Whose list `platform` is, by the name of their rules.
+    account: Option<&'a str>,
     platform: Option<P>,
     #[serde(skip_serializing_if = "Option::is_none")]
     byok: Option<Value>,
@@ -1848,9 +1850,9 @@ impl ManagedEngineActivator {
 
     /// Writes the platform's models and the direct providers as the engine of `generation` gets to know them.
     /// An engine reads them as it starts, from a copy of its own: the kept lists may be replaced by a fetch
-    /// meanwhile (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog it knows none of the
-    /// platform's. A list that is there and cannot be read is the one the engine before had.
-    fn pin_catalog(&self, generation: EngineGeneration) -> Result<(), StartFailure> {
+    /// meanwhile (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog of `account` it knows none
+    /// of the platform's. A list that is there and cannot be read is the one the engine before had for `account`.
+    fn pin_catalog(&self, generation: EngineGeneration, account: &AccountPartition) -> Result<(), StartFailure> {
         let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
         let unwritten = || StartFailure::clean("engine-catalog-unwritable");
         let before = |list: &str| match read_raw(path) {
@@ -1859,6 +1861,7 @@ impl ManagedEngineActivator {
             }
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
+        let account = (*account != AccountPartition::Anonymous).then(|| account.key());
         let kept = self.layout.path(LayoutKey::LiveModels);
         let platform = match read_raw(kept) {
             Ok(RawReadOutcome::Bytes(bytes)) => {
@@ -1867,12 +1870,12 @@ impl ManagedEngineActivator {
                 let fetched =
                     written.and_then(|at| i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok());
                 let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
-                let catalog = std::str::from_utf8(&bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok());
+                let catalog = KeptOffer::read(&bytes).and_then(|kept| kept.seen_by(account));
                 let applied = catalog.map(|catalog| serde_json::to_value(applied_platform_catalog(&catalog, &fetched)));
                 applied.transpose().map_err(|_| unwritten())?
             }
             Ok(RawReadOutcome::Missing) => None,
-            Err(_) => before("platform"),
+            Err(_) => before("account").filter(|of| of.as_str() == account).and_then(|_| before("platform")),
         };
         let byok = match read_raw(self.layout.path(LayoutKey::ByokCatalog)) {
             Ok(RawReadOutcome::Bytes(bytes)) => fetched_providers(&bytes),
@@ -1881,7 +1884,8 @@ impl ManagedEngineActivator {
             Err(_) => before("byok").and_then(|had| fetched_providers(had.to_string().as_bytes())),
         };
         let byok_source = byok.is_some().then_some("remote");
-        let applied = serde_json::to_vec(&AppliedCatalog { generation: generation.get(), platform, byok, byok_source });
+        let applied =
+            serde_json::to_vec(&AppliedCatalog { generation: generation.get(), account, platform, byok, byok_source });
         write_durable(path, &applied.map_err(|_| unwritten())?, Confidentiality::Ordinary, hardening)
             .map_err(|_| unwritten())
     }
@@ -2426,7 +2430,7 @@ impl ManagedEngineActivator {
             cloud_ready: self.desk.cloud_ready(&known.asking()),
             computer_use: has_computer_use(&packages),
         })?;
-        self.pin_catalog(start.generation)?;
+        self.pin_catalog(start.generation, &known.policy_account)?;
         let copied = self.chats.back_up_before_change(&self.config.install.migrations(), self.clock.now_utc());
         copied.map_err(|_| StartFailure::clean(CHATS_NOT_COPIED))?;
         rotate_engine_log(&engine_logs(&self.storage), self.clock.now_utc());
@@ -3006,6 +3010,9 @@ pub(crate) mod tests {
         let (platform, mut direct) = (of(PLATFORM), of(DIRECT));
         // It is newer than the one the application comes with.
         direct["catalog_version"] = serde_json::json!(1_000_000);
+        let account = |id: &str| account_partition(Some(&codepuppy_contracts::entities::AccountId::new(id).unwrap()));
+        let (own, other) = (account("acct_a"), account("acct_b"));
+        let platform = serde_json::json!({ "account": own.key(), "catalog": platform });
         let lists = [(LayoutKey::LiveModels, platform), (LayoutKey::ByokCatalog, direct)];
         let kept = |put: &dyn Fn(&Value) -> String| {
             for (key, list) in &lists {
@@ -3013,9 +3020,10 @@ pub(crate) mod tests {
                 sh(&format!("rm -rf \"$1\" && mkdir -p \"$(dirname \"$1\")\"\n{}", put(list)), at);
             }
         };
-        // The models of the platform and the version of the list of the direct providers the engine `number` knows.
-        let knows = |number: u64| {
-            activator.pin_catalog(EngineGeneration::new(number)).unwrap();
+        // The models of the platform and the version of the list of the direct providers the engine `number` knows that
+        // starts for `account`.
+        let knows_for = |number: u64, account: &AccountPartition| {
+            activator.pin_catalog(EngineGeneration::new(number), account).unwrap();
             let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(activator.layout.path(LayoutKey::AppliedCatalog)) else {
                 panic!("written")
             };
@@ -3024,11 +3032,19 @@ pub(crate) mod tests {
             let models = applied["platform"]["models"].as_array().map_or(0, Vec::len);
             (models, applied["byok"]["catalog_version"].as_u64(), applied["byokSource"].as_str().map(str::to_owned))
         };
+        let knows = |number: u64| knows_for(number, &own);
         let unread = |_: &Value| String::from("mkdir \"$1\"");
         kept(&|list| format!("cat > \"$1\" <<'EOF'\n{list}\nEOF"));
         let whole = knows(1);
+        let without_the_platform = (0, whole.1, whole.2.clone());
+        assert_eq!(knows_for(1, &other), without_the_platform, "the list of the platform is of somebody else");
+        assert_eq!(knows_for(1, &AccountPartition::Anonymous), whole, "nobody is signed in");
+        knows(1);
         kept(&unread);
         let while_unread = [knows(2), knows(3)];
+        assert_eq!(knows_for(3, &other), without_the_platform);
+        knows_for(3, &own);
+        kept(&unread);
         kept(&|_| String::new());
         let gone = knows(4);
         kept(&unread);

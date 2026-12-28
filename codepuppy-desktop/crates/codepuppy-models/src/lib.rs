@@ -15,6 +15,7 @@
 
 pub mod catalog_wire;
 pub mod custom_providers;
+mod kept_offer;
 pub mod payer;
 pub mod recovery;
 pub mod refresh;
@@ -42,6 +43,7 @@ pub use custom_providers::{
     CustomProviderProtocol, CustomProvidersV1, EndpointClash, EndpointDraft, EndpointField, EndpointPart,
     EndpointRevisions, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
 };
+pub use kept_offer::KeptOffer;
 pub use payer::{Payer, suggestion_counts};
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
 pub use refresh::{

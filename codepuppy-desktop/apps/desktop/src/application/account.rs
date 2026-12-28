@@ -1016,8 +1016,13 @@ mod tests {
             // The network of the catalog and of the account page is not this test's.
             environment.catalog_feed = None;
             environment.cloud_transport = cloud;
-            let account =
-                AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+            let account = AccountFacts {
+                epoch: AccountEpoch::new(1),
+                account: None,
+                logged_in: false,
+                account_usable: false,
+                verified: true,
+            };
             let config =
                 HostConfig { workspace: None, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn };
             let host = composition.desktop_host(config, environment);
@@ -1761,8 +1766,13 @@ mod tests {
             environment.catalog_feed = None;
             environment.cloud_transport = Some(Arc::new(ColdCloud));
             environment.engine = Some(Arc::clone(&lazy));
-            let account =
-                AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+            let account = AccountFacts {
+                epoch: AccountEpoch::new(1),
+                account: None,
+                logged_in: false,
+                account_usable: false,
+                verified: true,
+            };
             let config =
                 HostConfig { workspace: None, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn };
             let host = composition.desktop_host(config, environment);
@@ -1987,8 +1997,13 @@ mod tests {
             environment.gateway = website.clone();
             environment.catalog_feed = None;
             environment.cloud_transport = None;
-            let account =
-                AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+            let account = AccountFacts {
+                epoch: AccountEpoch::new(1),
+                account: None,
+                logged_in: false,
+                account_usable: false,
+                verified: true,
+            };
             let config =
                 HostConfig { workspace: None, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn };
             let host = composition.desktop_host(config, environment);

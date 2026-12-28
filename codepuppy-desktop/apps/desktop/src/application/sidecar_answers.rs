@@ -890,6 +890,7 @@ mod tests {
             workspace: None,
             account: AccountFacts {
                 epoch: AccountEpoch::new(1),
+                account: None,
                 logged_in: false,
                 account_usable: false,
                 verified: false,

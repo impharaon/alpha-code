@@ -20,7 +20,7 @@ use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_models::{RegisteredFor, StoredModels, applied_platform_catalog, byok_adapter};
+use codepuppy_models::{KeptOffer, RegisteredFor, StoredModels, applied_platform_catalog, byok_adapter};
 use codepuppy_permissions::partitions::{account_partition, policy_account};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::{
@@ -167,7 +167,7 @@ impl AccountLink {
             Ok(RawReadOutcome::Missing) | Err(_) => Vec::new(),
         };
         // The same offer may be written differently each time it is fetched.
-        let platform = StoredModels::of_catalogs(Some(&bytes(LayoutKey::LiveModels)), None).platform;
+        let platform = KeptOffer::read(&bytes(LayoutKey::LiveModels)).and_then(|kept| kept.seen_by(account.as_deref()));
         let platform = platform.and_then(|catalog| serde_json::to_vec(&applied_platform_catalog(&catalog, "")).ok());
         let address = self.route().map(|route| route.preferred.platform.to_string());
         let mut parts = vec![

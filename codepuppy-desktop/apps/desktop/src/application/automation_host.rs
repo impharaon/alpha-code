@@ -25,7 +25,7 @@ use codepuppy_automation::{
     AutomationStoragePort, AutomationTask, BeginOutcome, DisconnectedEngine, DomainError, DueWork, EndedRun,
     EngineRefusal, LinkedCloudJob, LocalZone, ModelPayer, Question, Ran, RecoveredRun, RunFailureReason, RunPhase,
     RunRecord, RunWaitReason, ScheduleCadence, SchedulePollStep, Snapshot, StageRequest, StagedProbe, StartFacts,
-    Summary, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort, UnattendedToldCache,
+    Summary, TaskEdit, TurnOutcome, UnattendedRun, UnattendedRunsPort, UnattendedToldCache,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef,
@@ -662,19 +662,6 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(false, ids, clock, |service, ctx| service.upsert_task(task, ctx))
-    }
-
-    /// Adds a task whose runs work in `project`, `None` for the engine's own folder, and are handled as
-    /// `options` say.
-    pub(crate) fn create(
-        &mut self,
-        task: AutomationTask,
-        project: Option<CanonicalDirectory>,
-        options: TaskOptions,
-        ids: &dyn IdMintPort,
-        clock: &dyn ClockPort,
-    ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, options, ctx))
     }
 
     /// Starts a run by hand. An engine that starts on demand is held by the caller already: one that

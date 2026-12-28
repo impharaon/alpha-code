@@ -1837,7 +1837,7 @@
         "make_automation",
         "pause_automations",
         "remove_automation",
-        "make_in_cloud",
+        "CreateSchedule",
         "start_at_login",
         "ask_model_when",
         "CREATE"

@@ -1550,7 +1550,15 @@ fn doubt_131_completed_paid_answer_survives_transient_read_failure_and_deep_pagi
     }
     let deletes_after_drop = count(&server, "DELETE /api/session/ses_1");
 
-    // Poll 2 at +36s: question is still waiting, re-reads `report_text` across 2 pages, populates schedule, then cleans up.
+    // Nobody hears of the engine for longer than a question without an answer waits. This one has its answer.
+    clock.advance_millis(35_000);
+    let silent = external(&LoopbackServer::start(|_| Reply::Drop));
+    let unheard = AutomationService::question_answer(Some(&*silent), &item);
+    assert_eq!(unheard, codepuppy_automation::QuestionAnswer::Unheard);
+    let after_silence = pending.as_mut().map(|q| q.on_answer(&mut draft, clock.monotonic(), unheard));
+    assert_eq!(after_silence, Some(None), "a finished answer is waited for however long the engine is silent");
+
+    // The next poll: question is still waiting, re-reads `report_text` across 2 pages, populates schedule, then cleans up.
     clock.advance_millis(1_000);
     let second_outcome = pending.as_mut().map(|q| {
         let ans = AutomationService::question_answer(Some(&*engine), &item);

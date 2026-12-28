@@ -1,11 +1,12 @@
 //! A schedule as the few choices a page offers: which days, and at what time.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, AutomationId, CanonicalDirectory, StagedPromptRef};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, StagedPromptRef};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
+use serde::{Deserialize, Serialize};
 
 use crate::cron::{Cron, CronDays, CronLimits};
 use crate::local_time::LocalZone;
@@ -14,7 +15,8 @@ use crate::words::{ModelSaid, derive_task_text, hear_schedule_sentence, parse_mo
 use crate::{AutomationTask, QuestionAnswer};
 
 /// How often something comes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Repeat {
     Daily,
     Workdays,
@@ -26,7 +28,8 @@ pub enum Repeat {
 }
 
 /// A schedule as the choices of a page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub repeat: Repeat,
     /// The hour and minute; `None` while one still has to be chosen.
@@ -281,91 +284,6 @@ impl NewTaskDraft {
     }
 }
 
-/// Sign-in identity and epoch under which a plan change was pressed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangeOrigin {
-    pub owner: Option<crate::CloudOwner>,
-    pub epoch: AccountEpoch,
-}
-
-impl ChangeOrigin {
-    pub fn account(&self) -> Option<&AccountId> {
-        self.owner.as_ref().map(|owner| &owner.account)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct QueuedChange<K> {
-    key: K,
-    target: Option<AutomationId>,
-    origin: ChangeOrigin,
-}
-
-impl<K> QueuedChange<K> {
-    fn conflicts(&self, other: &Self) -> bool {
-        self.target.is_none() || other.target.is_none() || self.target == other.target
-    }
-}
-
-/// Serializes per-automation mutations against one another and against global pause-all mutations (`oneAtATime`),
-/// preserving the originating account and epoch of every queued press.
-#[derive(Clone, Debug)]
-pub struct AutomationChangeQueue<K, W> {
-    begun: Vec<QueuedChange<K>>,
-    waiting: VecDeque<(QueuedChange<K>, W)>,
-}
-
-impl<K, W> Default for AutomationChangeQueue<K, W> {
-    fn default() -> Self {
-        Self { begun: Vec::new(), waiting: VecDeque::new() }
-    }
-}
-
-impl<K: PartialEq, W> AutomationChangeQueue<K, W> {
-    fn has_to_wait(&self, item: &QueuedChange<K>, before: usize) -> bool {
-        let earlier = self.waiting.iter().take(before).map(|(other, _)| other);
-        self.begun.iter().chain(earlier).any(|other| other.conflicts(item))
-    }
-
-    /// Either marks `key` as begun immediately (`Some`) or queues `wish` with its `origin` (`None`).
-    pub fn start_or_queue(
-        &mut self,
-        key: K,
-        target: Option<AutomationId>,
-        origin: ChangeOrigin,
-        wish: W,
-    ) -> Option<(ChangeOrigin, W)> {
-        let item = QueuedChange { key, target, origin: origin.clone() };
-        if self.has_to_wait(&item, self.waiting.len()) {
-            self.waiting.push_back((item, wish));
-            None
-        } else {
-            self.begun.push(item);
-            Some((origin, wish))
-        }
-    }
-
-    pub fn finish(&mut self, key: &K) {
-        self.begun.retain(|item| &item.key != key);
-    }
-
-    pub fn origin_of(&self, key: &K) -> Option<&ChangeOrigin> {
-        self.begun.iter().find(|item| &item.key == key).map(|item| &item.origin)
-    }
-
-    /// Promotes and returns the next waiting item with the account/epoch it was pressed under.
-    pub fn take_ready(&mut self) -> Option<(K, ChangeOrigin, W)>
-    where
-        K: Clone,
-    {
-        let idx = self.waiting.iter().enumerate().position(|(at, (item, _))| !self.has_to_wait(item, at))?;
-        let (item, wish) = self.waiting.remove(idx)?;
-        let (key, origin) = (item.key.clone(), item.origin.clone());
-        self.begun.push(item);
-        Some((key, origin, wish))
-    }
-}
-
 const ROW_SAVED_FOR: Duration = Duration::from_millis(1500);
 
 /// Lifecycle state of saving one row edit on an automation page.
@@ -466,7 +384,8 @@ impl<R: Copy + Ord, C, E: PartialEq> TaskPageEdits<R, C, E> {
 }
 
 /// One user setting change on an existing automation task.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TaskSettingChange {
     When(Plan),
     InCloud(bool),

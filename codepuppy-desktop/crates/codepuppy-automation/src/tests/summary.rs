@@ -1,18 +1,18 @@
 //! What the pages say of the tasks: one pass over the runs, one order of what is true, and equal times that keep theirs.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{
     AccountId, AutomationRunId, CanonicalDirectory, CloudJobId, CloudScheduleId, MessageId, PreviewResourceRef,
-    SessionId, StagedPromptRef, WorkspaceId,
+    RequestId, SessionId, StagedPromptRef, WorkspaceId,
 };
 
 use super::{Harness, StageScript, at, automation};
 use crate::runner::{AutomationsDocument, CloudJobState, CloudOwner, CloudPass, CloudPlace, CloudRun, TaskEntry};
 use crate::{
-    AutomationService, AutomationTask, CatchUpPolicy, Hindrance, Ran, RunCounts, RunFailureReason, RunPhase, RunRecord,
-    RunState, ScheduleSpec, Summary, TaskOptions, TaskStanding,
+    AcceptedChange, AutomationService, AutomationTask, CatchUpPolicy, CloudWish, Hindrance, Ran, RunCounts,
+    RunFailureReason, RunPhase, RunRecord, RunState, ScheduleSpec, Summary, TaskOptions, TaskStanding,
 };
 
 const START: i64 = 1_797_814_800_000;
@@ -74,6 +74,7 @@ fn run(of: &str, name: &str, minutes: i64, phase: RunPhase) -> RunRecord {
         updated_at: at(began + 2 * MINUTE),
         cloud_jobs: Vec::new(),
         summary: None,
+        is_answer_unread: false,
         was_sign_in_unreadable: false,
         account: None,
         from_other_clock: false,
@@ -287,6 +288,16 @@ fn a_run_was_accepted_when_an_engine_said_so() {
     }
 }
 
+fn pause_wanted(account: &AccountId, paused: bool) -> AcceptedChange {
+    AcceptedChange {
+        id: RequestId::new("request_pause").unwrap(),
+        account: Some(account.clone()),
+        wish: CloudWish::PauseAll(paused),
+        runs: BTreeSet::new(),
+        is_sent: true,
+    }
+}
+
 #[test]
 fn open_cloud_wishes_decide_what_the_summary_offers_once() {
     let mut home = in_cloud("home");
@@ -297,13 +308,13 @@ fn open_cloud_wishes_decide_what_the_summary_offers_once() {
         Some(crate::CloudTaskWish::Remove { jobs: vec![CloudJobId::new("job_1").unwrap()] });
     let entries = vec![home, removing, in_cloud("stays"), task("local")];
 
-    // 1. Open pause-all wish (`paused: false, pause_wishes[acct_a]: true`): shown as paused for acct_a, untouched for acct_b.
+    // 1. Open pause-all wish (`paused: false, PauseAll(true)` of acct_a): shown as paused for acct_a, untouched for acct_b.
     let acct_a = AccountId::new("acct_a").unwrap();
     let acct_b = AccountId::new("acct_b").unwrap();
     let harness = Harness::at(START);
     let doc = AutomationsDocument {
         paused: false,
-        pause_wishes: BTreeMap::from([(acct_a.clone(), true)]),
+        accepted: vec![pause_wanted(&acct_a, true)],
         tasks: entries.clone(),
         ..AutomationsDocument::default()
     };
@@ -329,7 +340,7 @@ fn open_cloud_wishes_decide_what_the_summary_offers_once() {
     let summary_b = service.summary_for(Some(&acct_b));
     assert!(!summary_b.is_paused && !summary_b.is_pausing && !summary_b.tasks[3].is_paused);
 
-    // 2. Open resume-all wish (`paused: true, pause_wishes[acct_a]: false`): execution still held, summary shows unpaused for acct_a.
+    // 2. Open resume-all wish (`paused: true, PauseAll(false)` of acct_a): execution still held, summary shows unpaused for acct_a.
     let mut paused_entries = entries;
     for entry in &mut paused_entries {
         if let Some(place) = &mut entry.cloud {
@@ -338,7 +349,7 @@ fn open_cloud_wishes_decide_what_the_summary_offers_once() {
     }
     let doc = AutomationsDocument {
         paused: true,
-        pause_wishes: BTreeMap::from([(acct_a.clone(), false)]),
+        accepted: vec![pause_wanted(&acct_a, false)],
         tasks: paused_entries,
         ..AutomationsDocument::default()
     };
@@ -402,11 +413,8 @@ fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_
     assert_eq!(summary.tasks[2].standing(), TaskStanding::Wish(PendingTaskWish::Removing));
 
     // Open pause-all (`Some(true)`) and resume-all (`Some(false)`) also hide any unkept next time for that account.
-    let doc_pausing = AutomationsDocument {
-        pause_wishes: BTreeMap::from([(acct.clone(), true)]),
-        tasks: vec![plain.clone()],
-        ..doc.clone()
-    };
+    let doc_pausing =
+        AutomationsDocument { accepted: vec![pause_wanted(&acct, true)], tasks: vec![plain.clone()], ..doc.clone() };
     harness.storage.put(&serde_json::to_vec(&doc_pausing).unwrap());
     let s_pausing = AutomationService::load(&harness.storage).unwrap().summary_for(Some(&acct));
     assert_eq!(
@@ -414,12 +422,8 @@ fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_
         (Some(PendingTaskWish::Pausing), None)
     );
 
-    let doc_resuming = AutomationsDocument {
-        paused: true,
-        pause_wishes: BTreeMap::from([(acct.clone(), false)]),
-        tasks: vec![plain],
-        ..doc
-    };
+    let doc_resuming =
+        AutomationsDocument { paused: true, accepted: vec![pause_wanted(&acct, false)], tasks: vec![plain], ..doc };
     harness.storage.put(&serde_json::to_vec(&doc_resuming).unwrap());
     let s_resuming = AutomationService::load(&harness.storage).unwrap().summary_for(Some(&acct));
     assert_eq!(

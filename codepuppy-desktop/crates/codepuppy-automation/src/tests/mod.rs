@@ -104,6 +104,8 @@ pub(crate) struct ModelEngine {
     /// Turns that actually started: the number of executions.
     pub executions: AtomicUsize,
     unreachable_probes: AtomicUsize,
+    /// How many of the next answers it does not hand over although their runs are over.
+    pub unread_answers: AtomicUsize,
     steer_ignored: AtomicBool,
     steer_receipt_lost: AtomicBool,
     cancel_lost: AtomicBool,
@@ -137,6 +139,7 @@ impl Default for ModelEngine {
             probes: AtomicUsize::default(),
             executions: AtomicUsize::default(),
             unreachable_probes: AtomicUsize::default(),
+            unread_answers: AtomicUsize::default(),
             steer_ignored: AtomicBool::default(),
             steer_receipt_lost: AtomicBool::default(),
             cancel_lost: AtomicBool::default(),
@@ -403,6 +406,10 @@ impl AutomationEnginePort for ModelEngine {
     }
 
     fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Result<Option<String>, AmbiguousCause> {
+        if self.unread_answers.load(Ordering::SeqCst) > 0 {
+            self.unread_answers.fetch_sub(1, Ordering::SeqCst);
+            return Err(AmbiguousCause::Transport);
+        }
         Ok(self.answer.lock().unwrap().clone())
     }
 }

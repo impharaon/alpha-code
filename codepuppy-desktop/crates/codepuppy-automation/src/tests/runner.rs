@@ -2408,3 +2408,102 @@ fn guard_2_staged_waiting_and_followed_run_executes_and_bills_only_owning_accoun
         (RunPhase::Staged, RunPhase::Staged, 0, true, true, true),
     );
 }
+
+/// Settling a pause of one account once ended a run another one had started by hand.
+#[test]
+fn the_pause_of_one_account_ends_no_run_of_another() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let (acct_a, acct_b) = (AccountId::new("acct_a").unwrap(), AccountId::new("acct_b").unwrap());
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_b.clone()));
+    let mut service = service_with(&harness, hourly("auto_at_work", CatchUpPolicy::SkipMissed));
+    for id in ["auto_b", "auto_a"] {
+        service.upsert_task(hourly(id, CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    }
+    service.run_now(&automation("auto_at_work"), &harness.ctx()).unwrap();
+    let of_b = started(&service.run_now(&automation("auto_b"), &harness.ctx()).unwrap()).0.clone();
+    harness.engine.set_account(Some(acct_a.clone()));
+    let of_a = started(&service.run_now(&automation("auto_a"), &harness.ctx()).unwrap()).0.clone();
+    let phases = |service: &AutomationService| [&of_a, &of_b].map(|run| service.run(run).unwrap().phase.clone());
+    assert_eq!(phases(&service), [RunPhase::Queued, RunPhase::Queued]);
+
+    service.set_paused_for(Some(&acct_a), true, &harness.ctx()).unwrap();
+    assert_eq!(
+        (phases(&service), phases(&AutomationService::load(&harness.storage).unwrap())),
+        ([RunPhase::Cancelled, RunPhase::Queued], [RunPhase::Cancelled, RunPhase::Queued]),
+    );
+}
+
+/// The application ended between the record of a run and its sending. Under another account nobody can say what
+/// became of it, and it kept the one place where work is done for ever.
+#[test]
+fn a_run_of_an_account_that_is_away_keeps_its_place_in_line_and_not_the_one_at_work() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let (acct_a, acct_b) = (AccountId::new("acct_a").unwrap(), AccountId::new("acct_b").unwrap());
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_a", CatchUpPolicy::SkipMissed));
+    service.upsert_task(hourly("auto_b", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    harness.engine.script_stage(StageScript::LoseReceiptNotAdmitted);
+    harness.engine.unreachable_for(1);
+    let of_a = started(&service.run_now(&automation("auto_a"), &harness.ctx()).unwrap()).0.clone();
+    assert_eq!(service.run(&of_a).unwrap().phase, RunPhase::PendingStage);
+
+    // The next start is one of another account, whose engine knows nothing of that run.
+    harness.engine.set_account(Some(acct_b.clone()));
+    harness.engine.restart();
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    service.recover_on_startup(&harness.ctx());
+    let looked = |service: &AutomationService| service.has_unfinished_for(Some(&acct_b), true);
+    let looks_on = looked(&service);
+    let of_b = started(&service.run_now(&automation("auto_b"), &harness.ctx()).unwrap()).0.clone();
+    let under_b = [&of_a, &of_b].map(|run| service.run(run).unwrap().phase.clone());
+    let again = service.run_now(&automation("auto_a"), &harness.ctx()).is_ok();
+    assert!(
+        matches!(&under_b, [RunPhase::PendingStage, RunPhase::Running { .. }]) && !looks_on && again,
+        "{under_b:?} looks_on={looks_on} again={again}"
+    );
+
+    // With its account it is looked up as any other: the engine has nothing of it, and it is not sent again.
+    harness.engine.set_account(Some(acct_a));
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!(service.run(&of_a).unwrap().phase, RunPhase::Failed { reason: RunFailureReason::NotAdmitted });
+    assert_eq!(harness.engine.stages.lock().unwrap().iter().filter(|sent| sent.staged.run_id == of_a).count(), 1);
+}
+
+/// What a run answered was paid for. That it could not be read as the run ended is not that there was nothing.
+#[test]
+fn an_answer_that_could_not_be_read_is_read_again_until_it_was() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_1", CatchUpPolicy::SkipMissed));
+    let run = started(&service.run_now(&automation("auto_1"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run).unwrap().staged.clone();
+    *harness.engine.answer.lock().unwrap() = Some(String::from("Paid answer\nmore"));
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    harness.engine.unread_answers.store(2, Ordering::SeqCst);
+    let mut seen = Vec::new();
+    let mut look = |service: &mut AutomationService| {
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        let summary = service.run(&run).unwrap().summary.clone();
+        seen.push((summary, service.has_unfinished_for(None, true)));
+    };
+    look(&mut service);
+    // Also after a restart, and through as many failures as there are.
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    look(&mut service);
+    look(&mut service);
+    let read = Some(String::from("Paid answer"));
+    assert_eq!(seen, [(None, true), (None, true), (read.clone(), false)]);
+    assert_eq!(AutomationService::load(&harness.storage).unwrap().run(&run).unwrap().summary, read);
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1), "nothing is paid again");
+
+    // One that says nothing is done with at once.
+    let run = started(&service.run_now(&automation("auto_1"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run).unwrap().staged.clone();
+    *harness.engine.answer.lock().unwrap() = None;
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!((&service.run(&run).unwrap().summary, service.has_unfinished_for(None, true)), (&None, false));
+}

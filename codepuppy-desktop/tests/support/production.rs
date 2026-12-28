@@ -779,8 +779,15 @@ pub fn open_drawn_in(
 }
 
 /// Polls `host` the way its windows do until `done`, for at most thirty seconds.
+#[track_caller]
 pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    poll_within(host, Duration::from_secs(30), what, done);
+}
+
+/// [`poll_until`] for what may take longer, like the start of a real engine.
+#[track_caller]
+pub fn poll_within(host: &DesktopHost, patience: Duration, what: &str, done: impl Fn(&DesktopHost) -> bool) {
+    let deadline = Instant::now() + patience;
     while !done(host) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         host.poll_background();

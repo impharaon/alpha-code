@@ -31,7 +31,8 @@ use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
-    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, ENGINE_START_WAIT_MS, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
+    EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -66,7 +67,7 @@ use serde_json::{Map, Value, json};
 
 use crate::fixtures::CountingSecrets;
 use crate::packages::repo;
-use crate::production::{CountingKeys, RecordingBrowser, account_of, poll_until};
+use crate::production::{CountingKeys, RecordingBrowser, account_of, poll_until, poll_within};
 use crate::support::*;
 
 /// 2026-12-22T04:00:00Z: inside the validity of the shipped signed catalog.
@@ -1947,10 +1948,16 @@ impl World {
     }
 }
 
-/// The window `rt` just opened, once what the start brings back is there.
+/// The window `rt` just opened, once what the start brings back is there and the engine it warms up. That may be a
+/// real one: it has as long to start as the application gives it.
 pub fn opened(mut rt: Runtime<WindowShell>) -> Runtime<WindowShell> {
     rt.frame(0.0);
-    poll_until(host_of(&rt), "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let host = host_of(&rt);
+    poll_until(host, "the restore", DesktopHost::schedule_l2_restore);
+    let start = Duration::from_millis(u64::from(ENGINE_START_WAIT_MS));
+    poll_within(host, start + PATIENCE, "what the start began", |host| {
+        host.schedule_l2_restore() && host.pending_background_jobs() == 0
+    });
     refresh(&mut rt);
     rt
 }

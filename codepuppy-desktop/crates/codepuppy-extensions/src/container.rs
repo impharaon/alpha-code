@@ -345,18 +345,18 @@ pub fn left_behind(made: Vec<Made>, presence: &dyn Fn(ContainerOwner) -> OwnerPr
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockerState {
     Answers,
-    /// It is here, and does not answer.
+    /// It is here, or nobody could say that it is not, and does not answer.
     Stopped,
     Missing,
 }
 
 impl DockerState {
     /// `answers` where it listens, `has_place` when something is at a place it listens at, `is_installed` when its
-    /// application is here.
-    pub fn of(answers: bool, has_place: bool, is_installed: impl FnOnce() -> bool) -> Self {
+    /// application is here, `None` when that could not be read.
+    pub fn of(answers: bool, has_place: bool, is_installed: impl FnOnce() -> Option<bool>) -> Self {
         if answers {
             Self::Answers
-        } else if has_place || is_installed() {
+        } else if has_place || is_installed() != Some(false) {
             Self::Stopped
         } else {
             Self::Missing
@@ -505,7 +505,9 @@ mod tests {
     fn docker_that_does_not_answer_is_told_from_docker_that_is_not_here() {
         assert_eq!(DockerState::of(true, true, || panic!("it answers")), DockerState::Answers);
         assert_eq!(DockerState::of(false, true, || panic!("it has been here")), DockerState::Stopped);
-        assert_eq!(DockerState::of(false, false, || true), DockerState::Stopped);
-        assert_eq!(DockerState::of(false, false, || false), DockerState::Missing);
+        for is_installed in [Some(true), None] {
+            assert_eq!(DockerState::of(false, false, || is_installed), DockerState::Stopped);
+        }
+        assert_eq!(DockerState::of(false, false, || Some(false)), DockerState::Missing);
     }
 }

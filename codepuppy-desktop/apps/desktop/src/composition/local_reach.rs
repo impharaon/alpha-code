@@ -21,24 +21,25 @@ impl LocalReach {
     }
 
     /// Where the application `identifier` listens as it runs now. Nothing of one does whose bundle the assistant
-    /// may write (`may_write`): anybody could be in it. `None` where this system does not say what runs.
+    /// may write (`may_write`): anybody could be in it. `None` where the system does not say what runs.
     pub fn listens(&self, identifier: &str, may_write: &dyn Fn(&Path) -> bool) -> Option<AppState> {
         let running = running_programs(|executable| bundle_of(executable).is_some()).ok()?;
-        Some(state_of(&running, &[], |bundle| self.is_it(bundle, identifier, may_write), || false))
+        state_of(&running, &[], |bundle| self.is_it(bundle, identifier, may_write), || Some(false))
     }
 
     /// How it is with the application a connector works in.
     pub fn app_state(&self, app: &NeededApp<'_>, may_write: &dyn Fn(&Path) -> bool) -> Option<AppState> {
         let NeededApp { identifier, name, ports: expected } = app;
         let matters = |executable: &str| !expected.is_empty() || bundle_of(executable).is_some();
-        let is_installed = || !self.applications.installed(identifier, name).is_empty();
+        let is_installed = || self.applications.is_installed(identifier, name, |_| true);
         let is_it = |bundle: &str| self.is_it(bundle, identifier, may_write);
-        Some(state_of(&running_programs(matters).ok()?, expected, is_it, is_installed))
+        state_of(&running_programs(matters).ok()?, expected, is_it, is_installed)
     }
 
-    fn is_it(&self, bundle: &str, identifier: &str, may_write: &dyn Fn(&Path) -> bool) -> bool {
+    fn is_it(&self, bundle: &str, identifier: &str, may_write: &dyn Fn(&Path) -> bool) -> Option<bool> {
         let bundle = Path::new(bundle);
-        self.applications.identifier(bundle).as_deref() == Some(identifier) && !may_write(bundle)
+        let is_named = self.applications.identifier(bundle).map(|named| named.as_deref() == Some(identifier)).ok();
+        is_named.map_or_else(|| may_write(bundle).then_some(false), |is_it| Some(is_it && !may_write(bundle)))
     }
 }
 

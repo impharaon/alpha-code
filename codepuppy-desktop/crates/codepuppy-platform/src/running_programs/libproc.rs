@@ -110,16 +110,22 @@ pub(super) fn executable(id: i32) -> Option<String> {
     String::from_utf8(taken(&buffer, written)).ok()
 }
 
-/// What `id` has open, eight bytes for each: its number, then its kind.
-pub(super) fn open_files(id: i32) -> Vec<u8> {
+/// What `id` has open, eight bytes for each: its number, then its kind. `None` when the system does not say.
+pub(super) fn open_files(id: i32) -> Option<Vec<u8>> {
     // SAFETY: without a buffer it only says how many bytes there are.
     let counted = unsafe { proc_pidinfo(id, OPEN_FILES, 0, std::ptr::null_mut(), 0) };
-    let Some(counted) = usize::try_from(counted).ok().filter(|bytes| *bytes > 0) else { return Vec::new() };
-    let mut buffer = room(counted + MORE);
-    let (place, bytes) = given(&mut buffer);
-    // SAFETY: the rule of this module.
-    let written = unsafe { proc_pidinfo(id, OPEN_FILES, 0, place, bytes) };
-    taken(&buffer, usize::try_from(written).unwrap_or(0))
+    let mut wanted = usize::try_from(counted).ok().filter(|bytes| *bytes > 0)?;
+    loop {
+        let mut buffer = room(wanted + MORE);
+        let (place, bytes) = given(&mut buffer);
+        // SAFETY: the rule of this module.
+        let written = unsafe { proc_pidinfo(id, OPEN_FILES, 0, place, bytes) };
+        // A full buffer may be one that was too short.
+        if written < bytes {
+            return Some(taken(&buffer, usize::try_from(written).ok()?));
+        }
+        wanted = wanted.checked_mul(2)?;
+    }
 }
 
 /// `struct socket_fdinfo` of what `id` has open under the number `file`.

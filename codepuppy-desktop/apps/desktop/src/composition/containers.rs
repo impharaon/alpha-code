@@ -376,10 +376,7 @@ impl Containers {
             let why = "Docker listens where commands of the assistant may write";
             return Err(NotMade::unknown(format!("{why}: {}", place.display())));
         }
-        let is_installed = || {
-            let copies = self.plan.applications.installed(DOCKER_APP, DOCKER_NAME);
-            copies.iter().any(|bundle| !may_write(bundle))
-        };
+        let is_installed = || self.plan.applications.is_installed(DOCKER_APP, DOCKER_NAME, |bundle| !may_write(bundle));
         Ok((DockerState::of(docker.is_some(), !own.is_empty(), is_installed), docker))
     }
 

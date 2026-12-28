@@ -15,7 +15,7 @@ use codepuppy_workspace::{ClearLevel, WipeAuthorization};
 
 use crate::account_store::{key_of, over_note};
 use crate::io::{WriteHardening, is_gone};
-use crate::kept::places_of;
+use crate::kept::files_of;
 use crate::layout::relative_path;
 
 /// Outcome of an opened-root wipe performed by [`RootWipePort`].
@@ -143,11 +143,12 @@ impl DataRootWiper {
     /// Removes the file of the credential `slot`. A clear of either level may do it.
     pub fn wipe_credential(&self, _: &WipeAuthorization, slot: CredentialSlot) -> Persisted {
         let file = Path::new(relative_path(key_of(slot)));
-        // Keys lie beside their file while that cannot be read.
-        let beside = places_of(file).skip(1).filter(|_| slot == CredentialSlot::ByokKeys);
-        let beside = beside.filter(|place| self.may_be_there(place));
-        let files = std::iter::once(file.to_path_buf()).chain(beside);
-        let ended = files.map(|file| self.wipe_of_credentials(&file)).fold(Ok(()), Result::and);
+        let mut ended = self.wipe_of_credentials(file);
+        if slot == CredentialSlot::ByokKeys {
+            // Keys lie in further files as long as one of them cannot be read.
+            let files = files_of(&self.root.join(file)).map_err(MutationFailure::definite)?;
+            ended = files.iter().map(|one| self.wipe_of_credentials(&one.path(file))).fold(ended, Result::and);
+        }
         ended.map_err(|error| {
             MutationFailure::definite(match error {
                 DataWipeError::ForeignRoot => StorageFailure::OutsideDataRoot,

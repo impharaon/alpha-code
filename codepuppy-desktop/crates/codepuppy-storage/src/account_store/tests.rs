@@ -148,6 +148,9 @@ fn byok_keys_pkce_env_and_discovery_round_trip() {
         let service = ServiceAt { provider: ProviderId::new("relay").unwrap(), address: address.to_owned() };
         keys.set_service(service, Redacted::new(key.to_owned())).unwrap();
     }
+    let moved = ServiceAt { provider: ProviderId::new("relay").unwrap(), address: String::from("https://c.test/v1") };
+    keys.stage_service(1, moved.clone(), Sha256Digest::hash_bytes(b"moved"), Redacted::new(String::from("sk-c")))
+        .unwrap();
     store.store(CredentialRecord::ByokKeys(&keys)).unwrap();
     let pending = PkceChallengeState::new(
         String::from("nonce-1"),
@@ -172,7 +175,13 @@ fn byok_keys_pkce_env_and_discovery_round_trip() {
     assert_eq!(cached["platform"], "https://p.test");
 
     let restored = store.read_restored().restored;
-    assert_eq!(restored.byok, keys);
+    assert!(restored.byok.active_eq(&keys) && restored.byok.unread().is_none());
+    let staged: Vec<_> = restored.byok.staged_services().map(|(_, staged)| staged.clone()).collect();
+    let key = |staged: &StagedServiceKey| staged.held.key.clone().unwrap().expose_secret().clone();
+    assert_eq!(
+        staged.iter().map(|staged| (&staged.service, key(staged))).collect::<Vec<_>>(),
+        [(&moved, "sk-c".into())]
+    );
     assert_eq!(restored.pending_sign_in, Some(pending));
     assert_eq!(restored.env_secrets, secrets);
     assert_eq!(restored.discovery, Some(discovery));

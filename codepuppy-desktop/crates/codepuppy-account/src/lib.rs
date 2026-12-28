@@ -37,7 +37,7 @@ pub use claims::{
 };
 pub use credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
-    CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
+    CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, HeldKey, IssuedCredentials, KeyMark, KeySource,
     PkceChallengeState, PlatformPurposeScope, ServiceAt, StagedServiceKey, TokenPurpose,
 };
 pub use environments::{

@@ -1,5 +1,8 @@
 //! Shared scratch roots and a recording hardening for this crate's unit tests.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,23 @@ impl WriteHardening for Counting {
         self.synced.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+std::thread_local! {
+    /// After how many names each of the next lists of what is in a folder breaks off, on this thread.
+    static BREAKS_OFF: RefCell<VecDeque<usize>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// The next list of what is in a folder that this thread asks for breaks off after `names`.
+pub fn next_list_breaks_off(names: usize) {
+    BREAKS_OFF.with(|all| all.borrow_mut().push_back(names));
+}
+
+/// `entries` of a folder as its disk hands them out, which [may fail on the way](next_list_breaks_off).
+pub fn breaking_off(entries: impl Iterator<Item = io::Result<OsString>>) -> impl Iterator<Item = io::Result<OsString>> {
+    let breaks_off = BREAKS_OFF.with(|all| all.borrow_mut().pop_front());
+    let failure = breaks_off.map(|_| Err(io::Error::from(io::ErrorKind::Other)));
+    entries.take(breaks_off.unwrap_or(usize::MAX)).chain(failure)
 }
 
 pub struct Root(pub PathBuf);

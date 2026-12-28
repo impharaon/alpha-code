@@ -1,7 +1,13 @@
 //! Documents that are always written whole. A look at one has three answers: what it holds, that there is none, or
 //! that it could not be read; and only what was read is ever written over. While something of it cannot be read, what
 //! is known is written to a further file beside that. Once it can be, the next write makes one of them.
+//!
+//! The files are numbered, and the name of each says what is in it: `drafts.json` is the first, `drafts.2.json` has all
+//! that was in those before it, and `drafts.2.without.0.json` the same but for the first, which could not be read. So
+//! nothing is taken in twice, wherever the application ended while it made one of them, and the later one is right.
 
+use std::cmp::Reverse;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,19 +21,62 @@ use codepuppy_session::UnsentTexts;
 use codepuppy_workspace::UnsavedFiles;
 
 use crate::domain_stores::DocumentFile;
-use crate::io::{WriteHardening, classify};
+use crate::io::{WriteHardening, classify, names_in};
 
 /// How long a document is left alone after a look or a write that went wrong.
 const AGAIN_NANOS: u64 = 5_000_000_000;
 
-/// `drafts.json`, then `drafts.1.json` and so on. Of two that were written the later one is the newer.
-fn place_of(path: &Path, place: u32) -> PathBuf {
-    if place == 0 { path.to_path_buf() } else { path.with_extension(format!("{place}.json")) }
+/// One of the files a document lies in. The one with the higher number was written later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Numbered {
+    number: u32,
+    /// Those before it that are not in it.
+    without: Unread,
 }
 
-/// Every place the document at `path` may lie in, the file it has first.
-pub(crate) fn places_of(path: &Path) -> impl Iterator<Item = PathBuf> {
-    Unread::ALL.places().map(|place| place_of(path, place))
+impl Numbered {
+    /// The file `name` of the document that has the `first` one; `None` when it is none of them.
+    fn called(name: &OsStr, first: &Path) -> Option<Self> {
+        let said = name.to_str()?.strip_prefix(first.file_stem()?.to_str()?)?.strip_prefix('.')?;
+        let mut parts = said.strip_suffix("json")?.split_terminator('.');
+        let number = parts.next().map_or(Some(0), |number| number.parse().ok())?;
+        let mut without = parts.skip(1).map(|number| number.parse().ok());
+        let without = without.try_fold(Unread::default(), |without, number| Some(without.with(number?)))?;
+        Some(Self { number, without }).filter(|file| file.path(first).file_name() == Some(name))
+    }
+
+    /// Where it is, beside the `first` one.
+    pub(crate) fn path(&self, first: &Path) -> PathBuf {
+        if self.number == 0 {
+            return first.to_path_buf();
+        }
+        let mut said = vec![self.number.to_string()];
+        if !self.without.is_none() {
+            said.push(String::from("without"));
+        }
+        said.extend(self.without.numbers().map(|number| number.to_string()));
+        first.with_extension(said.join(".") + ".json")
+    }
+
+    /// The next file after the `last` one, which has everything but what is `unread`.
+    fn after(last: Option<&Self>, unread: &Unread) -> Result<Self, StorageFailure> {
+        let last = last.map(|last| last.number).max(unread.numbers().next_back());
+        let number = last.map_or(Some(0), |last| last.checked_add(1)).ok_or(StorageFailure::Other)?;
+        Ok(Self { number, without: unread.clone() })
+    }
+
+    /// Whether it has all that was in `earlier`.
+    fn has(&self, earlier: &Self) -> bool {
+        earlier.number < self.number && !self.without.has(earlier.number)
+    }
+}
+
+/// The files of the document that has the `first` one, the newest first.
+pub(crate) fn files_of(first: &Path) -> Result<Vec<Numbered>, StorageFailure> {
+    let names = names_in(first.parent().ok_or(StorageFailure::NotAFile)?)?;
+    let mut files: Vec<_> = names.iter().filter_map(|name| Numbered::called(name, first)).collect();
+    files.sort_by_key(|file| Reverse(file.number));
+    Ok(files)
 }
 
 /// One owner-only document that is always written whole, in the file it has and in those beside it.
@@ -46,57 +95,80 @@ impl WholeDocument {
         &self.path
     }
 
-    /// Reads what lies in the places `of`. `open` makes a document of its bytes; [`StorageFailure::Unreadable`] from
-    /// it says that they are none, now or later.
-    pub(crate) fn look<D>(&self, of: Unread, open: impl Fn(&[u8]) -> Result<D, StorageFailure>) -> Found<D> {
-        let mut found = Found { documents: Vec::new(), unread: Unread::default(), closed: None };
-        for place in of.places().rev() {
-            let read = DocumentFile::new(&place_of(&self.path, place), Arc::clone(&self.hardening)).read();
+    /// Reads those `of` its files, or without that all there are. `open` makes a document of the bytes of one;
+    /// [`StorageFailure::Unreadable`] from it says that they are none, now or later.
+    ///
+    /// What was written before a file that is closed for now waits for that one, which may say something else by now.
+    pub(crate) fn look<D>(&self, of: Option<&Unread>, open: impl Fn(&[u8]) -> Result<D, StorageFailure>) -> Found<D> {
+        let files = match files_of(&self.path) {
+            Ok(files) => files,
+            Err(failure) => return Found { documents: Vec::new(), unread: None, closed: Some(failure) },
+        };
+        let (mut documents, mut unread, mut closed) = (Vec::new(), Unread::default(), None);
+        let mut known: Vec<Numbered> = Vec::new();
+        for file in files {
+            if known.iter().any(|later| later.has(&file)) {
+                continue;
+            }
+            if of.is_some_and(|of| !of.has(file.number)) {
+                known.push(file);
+                continue;
+            }
+            if closed.is_some() {
+                unread = unread.with(file.number);
+                continue;
+            }
+            let read = DocumentFile::new(&file.path(&self.path), Arc::clone(&self.hardening)).read();
             let opened = read.and_then(|read| match read {
                 RawReadOutcome::Missing => Ok(None),
                 RawReadOutcome::Bytes(bytes) => open(&bytes).map(Some),
             });
             match opened {
-                Ok(document) => found.documents.extend(document),
+                Ok(None) => {}
+                Ok(Some(document)) => {
+                    documents.push((file.number, document));
+                    known.push(file);
+                }
                 Err(failure) => {
-                    found.unread = found.unread.with(place);
-                    if failure != StorageFailure::Unreadable {
-                        found.closed = Some(failure);
-                    }
+                    unread = unread.with(file.number);
+                    closed = (failure != StorageFailure::Unreadable).then_some(failure);
                 }
             }
         }
-        found
+        Found { documents, unread: Some(unread), closed }
     }
 
-    /// Writes the whole document, which has all that was read of it: behind what is `unread`, so that nothing of that is
-    /// written over, and in the place of everything else.
-    pub(crate) fn commit(&self, unread: Unread, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-        let next = unread.places().next_back().map_or(0, |last| last + 1);
-        if !Unread::ALL.places().any(|place| place == next) {
-            return Err(MutationFailure::definite(StorageFailure::Other));
-        }
-        DocumentFile::new(&place_of(&self.path, next), Arc::clone(&self.hardening)).commit(bytes)?;
-        // Until these are gone the document is not written: what they still have would come back.
-        self.remove(|place| place != next && !unread.has(place))
+    /// Writes the whole document, which has all that was read of it: never over what is `unread`, and in the place of
+    /// everything else.
+    pub(crate) fn commit(&self, unread: &Unread, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        let files = files_of(&self.path).map_err(MutationFailure::definite)?;
+        let last = files.first();
+        let goes_on = last.filter(|last| !unread.has(last.number) && last.without == *unread).cloned();
+        let next = goes_on.map_or_else(|| Numbered::after(last, unread), Ok).map_err(MutationFailure::definite)?;
+        DocumentFile::new(&next.path(&self.path), Arc::clone(&self.hardening)).commit(bytes)?;
+        // One that stays is out of date, and the next write tries again.
+        let _ = self.remove(files.iter().filter(|file| **file != next && !unread.has(file.number)));
+        Ok(())
     }
 
     /// Removes the document, what could not be read of it too.
     pub(crate) fn remove_all(&self) -> Result<(), MutationFailure<StorageFailure>> {
-        self.remove(|_| true)
+        self.remove(files_of(&self.path).map_err(MutationFailure::definite)?.iter())
     }
 
-    fn remove(&self, which: impl Fn(u32) -> bool) -> Result<(), MutationFailure<StorageFailure>> {
-        let mut is_changed = false;
-        for place in Unread::ALL.places().filter(|place| which(*place)) {
-            match fs::remove_file(place_of(&self.path, place)) {
+    fn remove<'a>(&self, files: impl Iterator<Item = &'a Numbered>) -> Result<(), MutationFailure<StorageFailure>> {
+        let (mut is_changed, mut stayed) = (false, None);
+        for file in files {
+            match fs::remove_file(file.path(&self.path)) {
                 Ok(()) => is_changed = true,
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(MutationFailure::definite(classify(&error))),
+                Err(error) => stayed = Some(classify(&error)),
             }
         }
         let folder = self.path.parent().filter(|_| is_changed);
-        folder.map_or(Ok(()), |folder| self.hardening.sync_directory(folder)).map_err(|_| MutationFailure::Ambiguous {
+        let synced = folder.map_or(Ok(()), |folder| self.hardening.sync_directory(folder));
+        stayed.map_or(Ok(()), |failure| Err(MutationFailure::definite(failure)))?;
+        synced.map_err(|_| MutationFailure::Ambiguous {
             correlation_id: self.path.display().to_string(),
             cause: AmbiguousCause::DurabilityUnconfirmed,
         })
@@ -112,9 +184,10 @@ impl std::fmt::Debug for WholeDocument {
 /// What a look at a document found.
 #[derive(Debug)]
 pub struct Found<D> {
-    /// What could be read, the newest first.
-    pub(crate) documents: Vec<D>,
-    pub(crate) unread: Unread,
+    /// What could be read, each with the number of its file, the newest first.
+    pub(crate) documents: Vec<(u32, D)>,
+    /// What could not; `None` when nobody can say which files there are.
+    pub(crate) unread: Option<Unread>,
     /// Why something could not be read that another look may read.
     pub(crate) closed: Option<StorageFailure>,
 }
@@ -157,12 +230,13 @@ impl<D> WholeStore<D> {
 /// A look that is to be made. It reads files, so a worker [runs](Self::run) it.
 pub struct Look<D> {
     store: WholeStore<D>,
-    of: Unread,
+    of: Option<Unread>,
 }
 
 impl<D> Look<D> {
     pub fn run(self) -> Found<D> {
-        self.store.document.look(self.of, |bytes| (self.store.decode)(bytes).ok_or(StorageFailure::Unreadable))
+        let open = |bytes: &[u8]| (self.store.decode)(bytes).ok_or(StorageFailure::Unreadable);
+        self.store.document.look(self.of.as_ref(), open)
     }
 }
 
@@ -176,7 +250,7 @@ pub struct Write<D> {
 impl<D> Write<D> {
     /// Whether the disk has it now.
     pub fn run(&self) -> bool {
-        self.store.document.commit(self.unread, &(self.store.encode)(&self.document)).is_ok()
+        self.store.document.commit(&self.unread, &(self.store.encode)(&self.document)).is_ok()
     }
 }
 
@@ -224,10 +298,12 @@ pub struct Kept<D> {
     store: WholeStore<D>,
     /// What lies there for certain, in one piece; `None` while nobody knows, or while it lies there in more of them.
     stored: Option<D>,
-    /// What of it could not be read. `None` before the first look was taken in, and until then nothing is written.
+    /// What of it could not be read. `None` while nobody knows which files there are, and until then nothing is written.
     unread: Option<Unread>,
     /// Another look may read some of that.
     is_closed: bool,
+    /// Whether a look was taken in.
+    is_begun: bool,
     /// When the last look was handed over, and whether it is on its way.
     looked: Option<MonotonicInstant>,
     is_looking: bool,
@@ -241,15 +317,14 @@ pub(crate) fn rests(since: Option<MonotonicInstant>, now: MonotonicInstant) -> b
 
 impl<D: Clone + Default + PartialEq> Kept<D> {
     pub const fn new(store: WholeStore<D>) -> Self {
-        let (stored, unread, is_closed) = (None, None, false);
+        let (stored, unread, is_closed, is_begun) = (None, None, false, false);
         let pace = WritePace { writes: 0, failed: None };
-        Self { store, stored, unread, is_closed, looked: None, is_looking: false, pace }
+        Self { store, stored, unread, is_closed, is_begun, looked: None, is_looking: false, pace }
     }
 
     /// The first look, or one at what could not be read so far; `None` while one is on its way.
     pub fn look(&self) -> Option<Look<D>> {
-        let of = self.unread.unwrap_or(Unread::ALL);
-        (!self.is_looking).then(|| Look { store: self.store.clone(), of })
+        (!self.is_looking).then(|| Look { store: self.store.clone(), of: self.unread.clone() })
     }
 
     /// A look was handed over at `now`.
@@ -259,21 +334,26 @@ impl<D: Clone + Default + PartialEq> Kept<D> {
 
     /// Whether to look again at `now`: something may be readable by now, or the first look was lost.
     pub fn is_to_look(&self, now: MonotonicInstant) -> bool {
-        let is_due = if self.unread.is_some() { self.is_closed } else { self.looked.is_some() };
+        let is_due = self.is_closed || !self.is_begun && self.looked.is_some();
         is_due && !self.is_looking && self.pace.writes == 0 && !rests(self.looked, now)
     }
 
     /// Takes in what a look found. Returns what goes beneath what is in memory, the newest first: what no earlier look
     /// read. The first one has always something, be it that nothing is kept.
     pub fn found(&mut self, found: Found<D>) -> Vec<D> {
-        let Found { mut documents, unread, closed } = found;
-        let is_first = self.unread.is_none();
-        (self.unread, self.is_closed, self.is_looking) = (Some(unread), closed.is_some(), false);
-        if is_first && documents.is_empty() {
-            documents.push(D::default());
+        let mut documents: Vec<D> = found.documents.into_iter().map(|(_, document)| document).collect();
+        (self.is_closed, self.is_looking) = (found.closed.is_some(), false);
+        self.stored = match (&self.unread, &found.unread, &documents[..]) {
+            (None, Some(_), []) => Some(D::default()),
+            (None, Some(_), [all]) => Some(all.clone()),
+            (Some(_), _, []) => self.stored.take(),
+            _ => None,
+        };
+        if found.unread.is_some() {
+            self.unread = found.unread;
         }
-        if !documents.is_empty() {
-            self.stored = documents.first().filter(|_| is_first && documents.len() == 1).cloned();
+        if !std::mem::replace(&mut self.is_begun, true) && documents.is_empty() {
+            documents.push(D::default());
         }
         documents
     }
@@ -311,7 +391,7 @@ impl<D: Clone + Default + PartialEq> Kept<D> {
 
     /// The write of `document`; `None` before it is known what is there.
     pub fn write(&self, document: D) -> Option<Write<D>> {
-        self.unread.map(|unread| Write { store: self.store.clone(), document, unread })
+        self.unread.clone().map(|unread| Write { store: self.store.clone(), document, unread })
     }
 
     /// A write is on its way.
@@ -323,7 +403,8 @@ impl<D: Clone + Default + PartialEq> Kept<D> {
     pub fn ended(&mut self, begun: MonotonicInstant, written: Option<Write<D>>) {
         self.pace.ended(begun, written.is_some());
         // Something was read since: that is not in it.
-        self.stored = written.filter(|written| Some(written.unread) == self.unread).map(|written| written.document);
+        let written = written.filter(|written| Some(&written.unread) == self.unread.as_ref());
+        self.stored = written.map(|written| written.document);
     }
 
     /// The write never began.
@@ -338,7 +419,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::root;
+    use crate::test_support::{next_list_breaks_off, root};
 
     /// Seconds of a clock that only goes on.
     fn at(seconds: u64) -> MonotonicInstant {
@@ -389,6 +470,19 @@ mod tests {
         names
     }
 
+    /// The first file, and what was written while nobody could read that one.
+    const TWO: [&str; 2] = ["drafts.1.without.0.json", "drafts.json"];
+
+    /// Writes "since" while nobody can read "before", which lies in the first file.
+    fn in_two_files(root: &Path, store: &UnsentTextsFileStore) {
+        assert!(write(&mut begins(store).0, &typed("before")));
+        let aside = root.join("aside");
+        close(store.path(), &aside);
+        assert!(write(&mut begins(store).0, &typed("since")));
+        open(store.path(), &aside);
+        assert_eq!(names(store), TWO);
+    }
+
     #[test]
     fn a_document_is_kept_for_its_owner_and_a_look_makes_nothing() {
         let (root, layout, hardening) = root("kept-whole");
@@ -434,7 +528,7 @@ mod tests {
         assert_eq!(found, [UnsentTexts::default()]);
         for text in ["since", "since then"] {
             assert!(write(&mut kept, &typed(text)));
-            assert_eq!(names(&store), ["drafts.1.json", "drafts.json"]);
+            assert_eq!(names(&store), TWO);
         }
         // It opens while this run goes on. A write that began before that is no word on what is there now.
         let begun = kept.write(typed("since then and more")).unwrap();
@@ -460,7 +554,7 @@ mod tests {
         assert_eq!(found, [typed("the third run"), typed("before")], "the newest first");
         assert!(kept.is_to_write(at(0), |_| true), "it lies there in two files");
         assert!(write(&mut kept, &typed("all of it")));
-        assert_eq!((begins(&store).1, names(&store)), (vec![typed("all of it")], vec![String::from("drafts.json")]));
+        assert_eq!((begins(&store).1, names(&store)), (vec![typed("all of it")], vec![String::from("drafts.2.json")]));
     }
 
     /// What no build of now can read stays as it is, and nobody waits for it.
@@ -470,7 +564,8 @@ mod tests {
         let store = UnsentTextsFileStore::new(&layout, hardening);
         let first = store.path().to_path_buf();
         fs::create_dir_all(first.parent().unwrap()).unwrap();
-        for (at_place, name) in ["drafts.json", "drafts.1.json"].into_iter().enumerate() {
+        let files = [("drafts.json", "drafts.1.without.0.json"), ("drafts.1.json", "drafts.2.without.0.1.json")];
+        for (at_place, (name, beside)) in files.into_iter().enumerate() {
             fs::write(first.with_file_name(name), format!("{{ {at_place}")).unwrap();
             let (mut kept, found) = begins(&store);
             assert_eq!(found, [UnsentTexts::default()]);
@@ -481,7 +576,7 @@ mod tests {
             assert!(kept.has_stored(&found[0]));
             assert_eq!(fs::read_to_string(first.with_file_name(name)).unwrap(), format!("{{ {at_place}"));
             assert_eq!(names(&store).len(), at_place + 2);
-            fs::remove_file(first.with_file_name(format!("drafts.{}.json", at_place + 1))).unwrap();
+            fs::remove_file(first.with_file_name(beside)).unwrap();
         }
     }
 
@@ -504,25 +599,108 @@ mod tests {
         assert!(kept.write(typed("in time")).is_some() && !kept.is_to_look(at(120)));
     }
 
-    /// What an older file still has would come back with the next start, so the document is not written before it is gone.
+    /// The application ended while it made one document of several, or the disk did not let the others go. Whatever is
+    /// there of them says nothing any more: no text is back twice, and none of an earlier time.
     #[test]
-    fn a_document_is_written_once_no_other_file_has_it() {
-        let (root, layout, hardening) = root("kept-left-over");
+    fn a_document_made_of_several_counts_once_wherever_that_broke_off() {
+        let (root, layout, hardening) = root("kept-broken-off");
         let store = UnsentTextsFileStore::new(&layout, hardening);
-        assert!(write(&mut begins(&store).0, &typed("before")));
-        let aside = root.0.join("aside");
-        close(store.path(), &aside);
-        assert!(write(&mut begins(&store).0, &typed("since")));
-        open(store.path(), &aside);
+        in_two_files(&root.0, &store);
+        let two = TWO.map(|name| store.path().with_file_name(name)).map(|file| (fs::read(&file).unwrap(), file));
         let (mut kept, found) = begins(&store);
-        assert_eq!(found.len(), 2);
-        let beside = store.path().with_file_name("drafts.1.json");
-        close(&beside, &aside);
-        assert!(!write(&mut kept, &typed("all of it")));
-        assert!(!kept.is_to_write(at(4), |_| false) && kept.is_to_write(at(5), |_| false), "after a moment");
-        kept.is_due();
-        open(&beside, &aside);
+        assert_eq!(found, [typed("since"), typed("before")], "the newest first");
         assert!(write(&mut kept, &typed("all of it")));
-        assert_eq!(names(&store), ["drafts.json"]);
+        assert_eq!(names(&store), ["drafts.2.json"]);
+        for left in [&two[..], &two[..1], &two[1..]] {
+            left.iter().for_each(|(bytes, file)| fs::write(file, bytes).unwrap());
+            let (mut kept, found) = begins(&store);
+            assert_eq!(found, [typed("all of it")]);
+            assert!(kept.has_stored(&found[0]), "it is there in one piece");
+            // They go with the next write.
+            assert!(write(&mut kept, &typed("and more")) && write(&mut kept, &typed("all of it")));
+            assert_eq!(names(&store), ["drafts.2.json"]);
+        }
+
+        let (stays, aside) = (store.path().with_file_name("drafts.1.json"), root.0.join("aside"));
+        fs::write(&stays, &two[0].0).unwrap();
+        close(&stays, &aside);
+        assert!(write(&mut kept, &typed("and more")), "nobody waits for what does not go");
+        open(&stays, &aside);
+        assert_eq!((begins(&store).1, names(&store).len()), (vec![typed("and more")], 2));
+    }
+
+    /// The later of two files says what became of the text in the earlier one. While it cannot be read, that waits too.
+    #[test]
+    fn what_an_earlier_file_has_waits_for_a_later_one_that_is_closed() {
+        let (root, layout, hardening) = root("kept-later-closed");
+        let store = UnsentTextsFileStore::new(&layout, hardening);
+        in_two_files(&root.0, &store);
+        let (later, aside) = (store.path().with_file_name(TWO[0]), root.0.join("aside"));
+        close(&later, &aside);
+        let (mut kept, found) = begins(&store);
+        assert_eq!(found, [UnsentTexts::default()]);
+        assert!(write(&mut kept, &typed("the third")));
+        assert_eq!(names(&store), [TWO[0], "drafts.2.without.0.1.json", TWO[1]]);
+        assert!(!kept.is_to_look(at(4)) && kept.is_to_look(at(5)));
+        open(&later, &aside);
+        let look = kept.look().unwrap();
+        kept.looks(at(5));
+        assert_eq!(kept.found(look.run()), [typed("since"), typed("before")], "both, and what is in memory above them");
+        assert!(write(&mut kept, &typed("all of it")));
+        assert_eq!((begins(&store).1, names(&store)), (vec![typed("all of it")], vec![String::from("drafts.3.json")]));
+    }
+
+    /// A list of what is there that broke off is none, whatever it had named by then: a file it did not come to would be
+    /// taken for gone, and what it has would be written over or counted twice.
+    #[test]
+    fn a_list_of_the_files_that_broke_off_is_none() {
+        for told in 0..=TWO.len() {
+            let (root, layout, hardening) = root("kept-list");
+            let store = UnsentTextsFileStore::new(&layout, hardening);
+            in_two_files(&root.0, &store);
+            next_list_breaks_off(told);
+            let (mut kept, found) = begins(&store);
+            assert_eq!((found, kept.write(typed("too early")).is_none()), (vec![UnsentTexts::default()], true));
+            assert!(!kept.is_to_write(at(60), |_| false) && kept.is_to_look(at(5)));
+            let look = kept.look().unwrap();
+            kept.looks(at(5));
+            assert_eq!(kept.found(look.run()), [typed("since"), typed("before")], "{told}");
+
+            next_list_breaks_off(told);
+            assert!(!write(&mut kept, &typed("all of it")));
+            assert_eq!(names(&store), TWO, "nothing is written or removed by it");
+            assert!(!kept.is_to_write(at(4), |_| false) && kept.is_to_write(at(5), |_| false), "after a moment");
+            next_list_breaks_off(told);
+            assert!(store.document.remove_all().is_err());
+            kept.is_due();
+            assert!(write(&mut kept, &typed("all of it")));
+            assert_eq!(names(&store), ["drafts.2.json"]);
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_file_says_what_is_in_it() {
+        let first = Path::new("/state/drafts.json");
+        let called = |name: &str| Numbered::called(OsStr::new(name), first);
+        let file = |number, without: &[u32]| Numbered {
+            number,
+            without: without.iter().fold(Unread::default(), |all, one| all.with(*one)),
+        };
+        let named = [
+            ("drafts.json", file(0, &[])),
+            ("drafts.1.without.0.json", file(1, &[0])),
+            ("drafts.12.json", file(12, &[])),
+            ("drafts.12.without.0.11.json", file(12, &[11, 0])),
+        ];
+        for (name, file) in named {
+            assert_eq!((file.path(first), called(name)), (first.with_file_name(name), Some(file)));
+        }
+        let others = "drafts.0.json drafts.02.json drafts.+2.json drafts.2.without.json drafts.2.without.1.0.json \
+            drafts.2.with.0.json drafts.2.bak.json drafts.json.bak .drafts.json.tmp-7-0 drafts drafts. unsent.json \
+            drafts.4294967296.json drafts.2.without.0.0.json";
+        for name in others.split_whitespace() {
+            assert_eq!(called(name), None, "{name}");
+        }
+        assert_eq!(Numbered::after(Some(&file(u32::MAX, &[])), &Unread::default()), Err(StorageFailure::Other));
     }
 }

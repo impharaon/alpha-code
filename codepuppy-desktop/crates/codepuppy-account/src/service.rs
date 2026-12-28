@@ -325,10 +325,10 @@ impl State {
         }
     }
 
-    /// Takes in what is `stored` beneath the keys that are known: some of it could not be read before.
+    /// Takes in what is `stored` now: some of it could not be read before.
     fn take_more_keys(&mut self, stored: ByokKeyTable) {
         let before = self.byok.clone();
-        self.byok.takes_beneath(stored);
+        self.byok.takes(stored);
         if !self.byok.active_eq(&before) {
             self.revision = self.revision.next();
         }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Barrier};
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure, Unread};
 
@@ -777,10 +777,11 @@ std::thread_local! {
 #[test]
 fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can() {
     let [first, second, third] = ["deepseek", "minimax", "zhipuai"].map(|id| ProviderId::new(id).unwrap());
-    let table = |keys: &[(&ProviderId, &str)], unread: Unread| {
+    // What the store has in its table `number`.
+    let table = |number: u32, keys: &[(&ProviderId, &str)], unread: Unread| {
         let mut byok = ByokKeyTable::default();
         keys.iter().for_each(|(provider, key)| byok.set((*provider).clone(), secret(key)).unwrap());
-        byok.with_unread(unread)
+        ByokKeyTable::of_store(vec![(number, byok)], unread)
     };
     let look = |looks: KeyLook| KEY_LOOKS.with(|all| all.borrow_mut().push_back(looks));
     let set =
@@ -794,7 +795,7 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
     let known = || [&first, &second, &third].map(|of| h.service.byok_key(of).map(|key| key.expose_secret().clone()));
     let some = |key: &str| Some(String::from(key));
     h.service.restore_signed_in(RestoredAccount {
-        byok: table(&[(&second, "sk-raw-second")], closed),
+        byok: table(1, &[(&second, "sk-raw-second")], closed),
         ..RestoredAccount::default()
     });
 
@@ -804,7 +805,7 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
 
     // While one looks, the second key is removed.
     let (meanwhile, removes) = (Rc::clone(&h), Command::RemoveByokKey { provider: second.clone() });
-    let read = table(&[(&first, "sk-raw-first"), (&second, "sk-raw-second")], Unread::default());
+    let read = table(0, &[(&first, "sk-raw-first"), (&second, "sk-raw-second")], Unread::default());
     look(Box::new(move || {
         meanwhile.service.apply(removes).unwrap();
         Ok(read)
@@ -813,14 +814,69 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
     h.service.apply(set(&third, "sk-raw-third")).unwrap();
     assert_eq!(known(), [None, None, some("sk-raw-third")], "it was removed");
 
-    let read = table(&[(&first, "sk-raw-first"), (&third, "sk-raw-older")], Unread::default());
+    let older = [(&first, "sk-raw-first"), (&second, "sk-raw-second"), (&third, "sk-raw-older")];
+    let read = table(0, &older, Unread::default());
     look(Box::new(move || Ok(read)));
     let before = h.service.byok_status().revision;
-    h.service.apply(set(&second, "sk-raw-again")).unwrap();
-    assert_eq!(known(), [some("sk-raw-first"), some("sk-raw-again"), some("sk-raw-third")]);
+    h.service.apply(set(&third, "sk-raw-third")).unwrap();
+    assert_eq!(known(), [some("sk-raw-first"), None, some("sk-raw-third")], "what was removed stays so");
     assert!(h.service.byok_status().revision > before);
     // There is nothing left that nobody looked at.
     h.service.apply(set(&second, "sk-raw-second")).unwrap();
+}
+
+/// The store has several tables, as one of them could not be opened when a key was changed. Whichever is opened first,
+/// what was changed later is right: a key, the removal of one, and one that waits for its service to be stored.
+#[test]
+fn of_two_keys_of_one_service_the_one_that_was_changed_later_is_right() {
+    let [first, second] = ["deepseek", "minimax"].map(|id| ProviderId::new(id).unwrap());
+    let at = |address: &str| ServiceAt { provider: ProviderId::new("lab").unwrap(), address: String::from(address) };
+    let (kept, gone, waits) = (at("https://kept.test/v1"), at("https://gone.test/v1"), at("https://waits.test/v1"));
+    let print = Sha256Digest::hash_bytes(b"as it was stored");
+    let mut older = ByokKeyTable::default();
+    let mut later = ByokKeyTable::of_store(Vec::new(), Unread::default().with(0));
+    for (table, key) in [(&mut older, "sk-raw-older"), (&mut later, "sk-raw-later")] {
+        table.set(first.clone(), secret(key)).unwrap();
+        table.set(second.clone(), secret(key)).unwrap();
+        table.set_service(kept.clone(), secret(key)).unwrap();
+        table.set_service(gone.clone(), secret(key)).unwrap();
+    }
+    older.stage_service(1, waits.clone(), print, secret("sk-raw-older")).unwrap();
+    assert!(later.remove(&second));
+    later.keep_services(&[kept.clone()].into());
+    later.set_service(waits.clone(), secret("sk-raw-later")).unwrap();
+    // As the store hands them out, a table of a later run has what the one before knew.
+    let of = |tables: &[(u32, &ByokKeyTable)], unread: &[u32]| {
+        let unread = unread.iter().fold(Unread::default(), |all, one| all.with(*one));
+        ByokKeyTable::of_store(tables.iter().map(|(number, table)| (*number, table.as_stored())).collect(), unread)
+    };
+    let texts = |table: &ByokKeyTable| {
+        let services = [&kept, &gone, &waits].map(|service| table.service_key(service));
+        let keys = [table.key(&first), table.key(&second)].into_iter().chain(services);
+        keys.map(|key| key.map_or("", |key| key.expose_secret()).to_owned()).collect::<Vec<_>>()
+    };
+    let right = ["sk-raw-later", "", "sk-raw-later", "", "sk-raw-later"];
+    let both = of(&[(1, &later), (0, &older)], &[]);
+    assert_eq!(texts(&both), right);
+
+    // The later one cannot be opened at first, or not before the next run, which knows more by then.
+    let mut known = of(&[(0, &older)], &[1]);
+    assert_eq!(texts(&known), ["sk-raw-older", "sk-raw-older", "sk-raw-older", "sk-raw-older", ""]);
+    known.set_service(at("https://new.test/v1"), secret("sk-raw-new")).unwrap();
+    let next = of(&[(2, &known)], &[1]);
+    for mut known in [known, next] {
+        known.takes(both.clone());
+        known.reconcile_services(&[(kept.clone(), print), (waits.clone(), print), (gone.clone(), print)].into());
+        assert_eq!(texts(&known), right);
+        assert!(known.unread().is_none() && !known.has_staged());
+        assert_eq!(known.as_stored(), {
+            let mut plain = ByokKeyTable::default();
+            plain.set(first.clone(), secret("sk-raw-later")).unwrap();
+            plain.set_service(kept.clone(), secret("sk-raw-later")).unwrap();
+            plain.set_service(waits.clone(), secret("sk-raw-later")).unwrap();
+            plain
+        });
+    }
 }
 
 /// The registered authority gap `l1r-telemetry-credential`: "telemetry never carries the credential".

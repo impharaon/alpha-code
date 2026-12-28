@@ -22,15 +22,15 @@ use std::sync::Arc;
 use codepuppy_account::UnavailableSealer;
 use codepuppy_account::{
     AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
-    CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState,
-    PlatformPurposeScope, Ports, RestoredAccount, SealError, ServiceAt, StoredAuth, TokenPurpose,
+    CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, HeldKey, Persisted, PkceChallengeState,
+    PlatformPurposeScope, Ports, RestoredAccount, SealError, ServiceAt, StagedServiceKey, StoredAuth, TokenPurpose,
 };
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure, Unread};
+use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use serde_json::{Map, Value, json};
 
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
@@ -237,16 +237,14 @@ impl CredentialFileStore {
     /// key store, is waited for.
     pub fn read_keys(&self) -> Result<ByokKeyTable, StorageFailure> {
         // The key store is asked once all of them can be read.
-        if let Some(failure) = self.byok.look(Unread::ALL, |_| Ok(())).closed {
+        if let Some(failure) = self.byok.look(None, |_| Ok(())).closed {
             return Err(failure);
         }
-        let found = self.byok.look(Unread::ALL, |bytes| self.opened(bytes, decode_byok));
-        if let Some(failure) = found.closed {
-            return Err(failure);
+        let found = self.byok.look(None, |bytes| self.opened(bytes, decode_byok));
+        match found.closed {
+            Some(failure) => Err(failure),
+            None => Ok(ByokKeyTable::of_store(found.documents, found.unread.unwrap_or_default())),
         }
-        let mut keys = ByokKeyTable::default();
-        found.documents.into_iter().for_each(|older| keys.takes_beneath(older));
-        Ok(keys.with_unread(found.unread))
     }
 
     /// Reads every credential file once. Nothing is created, renamed, repaired or deleted.
@@ -357,7 +355,7 @@ impl Ports for CredentialFileStore {
                 self.sealed_with(Some(epoch), &encode_auth(epoch, identity, edition, table))?
             }
             CredentialRecord::ByokKeys(keys) => {
-                return self.byok.commit(keys.unread(), &self.sealed(&encode_byok(keys))?);
+                return self.byok.commit(keys.unread(), &self.sealed(&encode_byok(&keys.as_stored()))?);
             }
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
         };
@@ -563,55 +561,61 @@ fn decode_over(bytes: &[u8]) -> Option<OverNote> {
     Some(OverNote { epoch, auth_sha256, unreadable })
 }
 
+/// What `held` is, with what is `said` of whose it is.
+fn encode_key(mut said: Map<String, Value>, held: &HeldKey) -> Value {
+    said.insert(String::from("key"), held.key.as_ref().map(|key| key.expose_secret().clone()).into());
+    if let Some(of) = held.of {
+        said.insert(String::from("of"), of.into());
+    }
+    Value::Object(said)
+}
+
+fn decode_key(value: &Value) -> Option<HeldKey> {
+    let key = match value.get("key")? {
+        Value::Null => None,
+        key => Some(Redacted::new(key.as_str()?.to_owned())),
+    };
+    let of = match value.get("of") {
+        None => None,
+        Some(of) => Some(u32::try_from(of.as_u64()?).ok()?),
+    };
+    Some(HeldKey { key, of })
+}
+
+fn encode_service(service: &ServiceAt) -> Map<String, Value> {
+    let said = [("id", service.provider.as_str()), ("address", service.address.as_str())];
+    said.map(|(field, text)| (field.to_owned(), text.into())).into_iter().collect()
+}
+
 fn encode_byok(keys: &ByokKeyTable) -> Value {
-    let mut map = Map::new();
-    for provider in keys.configured_providers() {
-        if let Some(key) = keys.key(&provider) {
-            map.insert(provider.as_str().to_owned(), Value::String(key.expose_secret().clone()));
-        }
-    }
-    let services = keys.services().map(|(service, key)| {
-        json!({ "id": service.provider.as_str(), "address": service.address, "key": key.expose_secret() })
-    });
-    if !keys.has_staged() {
-        return json!({ "keys": Value::Object(map), "services": services.collect::<Vec<_>>() });
-    }
-    let staged = keys.staged_services().map(|(op, entry)| {
-        json!({
-            "op": op,
-            "id": entry.service.provider.as_str(),
-            "address": entry.service.address,
-            "fingerprint": entry.fingerprint.to_hex(),
-            "key": entry.api_key.expose_secret(),
-        })
+    let provider = |provider: &ProviderId| Map::from_iter([(String::from("id"), provider.as_str().into())]);
+    let providers = keys.held_providers().map(|(of, held)| encode_key(provider(of), held));
+    let services = keys.held_services().map(|(of, held)| encode_key(encode_service(of), held));
+    let staged = keys.staged_services().map(|(_, staged)| {
+        let mut said = encode_service(&staged.service);
+        said.insert(String::from("fingerprint"), staged.fingerprint.to_hex().into());
+        encode_key(said, &staged.held)
     });
     json!({
-        "keys": Value::Object(map),
+        "keys": providers.collect::<Vec<_>>(),
         "services": services.collect::<Vec<_>>(),
         "staged": staged.collect::<Vec<_>>(),
     })
 }
 
 fn decode_byok(value: &Value) -> Option<ByokKeyTable> {
-    let mut keys = ByokKeyTable::default();
-    for (provider, key) in value.get("keys")?.as_object()? {
-        keys.set(ProviderId::new(provider.as_str()).ok()?, Redacted::new(key.as_str()?.to_owned())).ok()?;
-    }
-    for service in value.get("services")?.as_array()? {
-        let text = |name: &str| Some(service.get(name)?.as_str()?.to_owned());
-        let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
-        keys.set_service(at, Redacted::new(text("key")?)).ok()?;
-    }
-    if let Some(staged) = value.get("staged") {
-        for entry in staged.as_array()? {
-            let text = |name: &str| Some(entry.get(name)?.as_str()?.to_owned());
-            let op = entry.get("op")?.as_u64()?;
-            let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
-            let fingerprint = Sha256Digest::parse_hex(&text("fingerprint")?).ok()?;
-            keys.stage_service(op, at, fingerprint, Redacted::new(text("key")?)).ok()?;
-        }
-    }
-    Some(keys)
+    let text = |value: &Value, name: &str| Some(value.get(name)?.as_str()?.to_owned());
+    let provider = |value: &Value| ProviderId::new(text(value, "id")?).ok();
+    let service = |value: &Value| Some(ServiceAt { provider: provider(value)?, address: text(value, "address")? });
+    let all = |name: &str| value.get(name)?.as_array();
+    let providers = all("keys")?.iter().map(|value| Some((provider(value)?, decode_key(value)?)));
+    let services = all("services")?.iter().map(|value| Some((service(value)?, decode_key(value)?)));
+    let staged = all("staged")?.iter().map(|value| {
+        let fingerprint = Sha256Digest::parse_hex(&text(value, "fingerprint")?).ok()?;
+        Some(StagedServiceKey { service: service(value)?, fingerprint, held: decode_key(value)? })
+    });
+    let (providers, services) = (providers.collect::<Option<_>>()?, services.collect::<Option<_>>()?);
+    ByokKeyTable::from_stored(providers, services, staged.collect::<Option<Vec<_>>>()?).ok()
 }
 
 fn encode_pkce(pending: &PkceChallengeState) -> Vec<u8> {

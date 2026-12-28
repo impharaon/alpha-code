@@ -1805,6 +1805,73 @@ fn a_key_saved_after_the_stored_ones_could_not_be_opened_costs_no_other() {
     }
 }
 
+/// A key store that says of whatever has one of these texts in it what it says of what is damaged.
+#[derive(Default)]
+struct OpensAllBut(Mutex<Vec<&'static str>>);
+
+impl CredentialSealer for OpensAllBut {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        ReversibleSealer.seal(plaintext)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        let opened = ReversibleSealer.open(sealed)?;
+        let text = String::from_utf8_lossy(&opened);
+        let is_closed = self.0.lock().unwrap().iter().any(|closed| text.contains(closed));
+        if is_closed { Err(SealError::Unreadable) } else { Ok(opened) }
+    }
+}
+
+/// The stored keys could not be opened as the user replaced one of them and removed another, and at the next start only
+/// what was written then cannot be. Whichever is opened first, and wherever the making of one table of both broke off:
+/// the key that was saved later is right, and the one that was removed stays so.
+#[test]
+fn a_key_that_was_replaced_or_removed_does_not_come_back_from_an_older_table() {
+    let (older, later) = (("deepseek", "sk-w1-older"), ("deepseek", "sk-w1-later"));
+    let (gone, last) = (("zhipuai", "sk-w1-gone"), ("minimax", "sk-w1-last"));
+    let root = TempRoot::new("w1-byok-two-tables", BuildChannel::Dev);
+    let table = sealed_composition(&root).layout.path(LayoutKey::ByokKeys).to_path_buf();
+    let sealer = Arc::new(OpensAllBut::default());
+    let start = |closed: &[&'static str]| {
+        *sealer.0.lock().unwrap() = closed.to_vec();
+        let composition =
+            compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer.clone()).unwrap();
+        let link = Arc::new(AccountLink::default());
+        let host = linked(&composition.with_package_sealer(sealer.clone()), &link);
+        (link, host)
+    };
+    let save = |link: &AccountLink, (id, key): (&str, &str)| {
+        link.save_byok_key(provider(id), secret(key)).unwrap();
+    };
+    let (link, host) = start(&[]);
+    [older, gone].into_iter().for_each(|key| save(&link, key));
+    drop(host);
+
+    let (link, host) = start(&[older.1]);
+    [later, gone].into_iter().for_each(|key| save(&link, key));
+    link.remove_byok_key(provider(gone.0)).unwrap();
+    assert_eq!(given(&link, &host), keys(&[later]));
+    drop(host);
+
+    let (link, host) = start(&[later.1]);
+    assert_eq!(given(&link, &host), keys(&[older, gone]), "nobody can say better");
+    let tables: Vec<(std::path::PathBuf, Vec<u8>)> = fs::read_dir(table.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with("byok-keys"))
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    sealer.0.lock().unwrap().clear();
+    save(&link, last);
+    assert_eq!(given(&link, &host), keys(&[later, last]));
+    drop(host);
+    // As if the application had ended before the others were gone.
+    let gone = tables.iter().filter(|(path, _)| !path.exists());
+    assert!(gone.map(|(path, bytes)| fs::write(path, bytes).unwrap()).count() > 0);
+    let (link, host) = start(&[]);
+    assert_eq!(given(&link, &host), keys(&[later, last]));
+}
+
 /// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would
 /// cost every other.
 #[cfg(unix)]

@@ -826,10 +826,15 @@ pub const ELSEWHERE: [(&str, &str); 6] = [
     ("https://next.example.com/", "/service/next.example.com/"),
 ];
 
+/// Where a service has the list of the platform's models.
+pub const MODELS_PATH: &str = "/v1/models";
+
 /// The network of Production: its own client, except that this computer is all there is.
 pub struct ThisComputer {
     pub client: SystemHttpClient,
     pub platform: String,
+    /// Another service that has the list of the platform's models, once a test puts one in the place of the platform.
+    pub models_from: Mutex<Option<String>>,
     /// Addresses elsewhere that were asked for.
     pub refused: Mutex<Vec<String>>,
 }
@@ -837,6 +842,12 @@ pub struct ThisComputer {
 impl HttpExchangePort for ThisComputer {
     fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
         let url = request.url();
+        let source = self.models_from.lock().unwrap().clone();
+        if let Some(source) = source.filter(|_| url.as_str().ends_with(MODELS_PATH)) {
+            return self
+                .client
+                .exchange(&request.answered_at(HttpUrl::parse(&format!("{source}{MODELS_PATH}")).unwrap()));
+        }
         if url.is_loopback() && !url.is_https() {
             return self.client.exchange(request);
         }
@@ -1853,6 +1864,7 @@ impl World {
         let network = ThisComputer {
             client: SystemHttpClient::default(),
             platform: platform.url.clone(),
+            models_from: Mutex::default(),
             refused: Mutex::default(),
         };
         World {

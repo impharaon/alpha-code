@@ -33,7 +33,7 @@ use codepuppy_ui::Locale;
 use codepuppy_ui::system::ScreenAccess;
 use serde_json::{Value, json};
 
-use crate::entrypoints::{Asked, NOW, Platform, PlatformState, Reply, World, exchange, serve};
+use crate::entrypoints::{Asked, MODELS_PATH, NOW, Platform, PlatformState, Reply, World, exchange, serve};
 use crate::fixtures::CountingSecrets;
 use crate::packages::{bare, dev_kit, file_node, install, repo, reseal, unprefixed};
 use crate::support::write;
@@ -689,6 +689,54 @@ impl FarEnd {
 }
 
 impl Drop for FarEnd {
+    fn drop(&mut self) {
+        self.program.kill().ok();
+        self.program.wait().ok();
+    }
+}
+
+/// Hands out the files of a folder to whoever reads them, and takes nothing. It speaks first, on its output, to say
+/// where it listens.
+const DIRECTORY: &str = r#"
+import { readFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import { join } from "node:path"
+
+const [folder] = process.argv.slice(2)
+const server = createServer(async (asked, answer) => {
+  if (asked.method !== "GET") return answer.writeHead(405, { Allow: "GET" }).end()
+  const file = await readFile(join(folder, new URL(asked.url, "http://directory").pathname)).catch(() => undefined)
+  if (!file) return answer.writeHead(404).end()
+  answer.writeHead(200, { "Content-Type": "application/json" }).end(file)
+})
+server.listen(0, "127.0.0.1", () => console.log(server.address().port))
+"#;
+
+/// A directory of the platform's models that is a service of its own: a program that only reads.
+pub struct Directory {
+    program: Child,
+    folder: PathBuf,
+    pub url: String,
+}
+
+impl Directory {
+    pub fn start(place: &Path, runtime: &Path) -> Self {
+        let (script, folder) = (place.join("directory.mjs"), place.join("directory"));
+        write(&script, DIRECTORY.as_bytes());
+        let mut program = Command::new(runtime);
+        let mut program = program.arg(script).arg(&folder).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        BufReader::new(program.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        Self { program, folder, url: format!("http://127.0.0.1:{}", said.trim()) }
+    }
+
+    /// What it has where the list of the models is read from now on.
+    pub fn has(&self, list: &str) {
+        write(&self.folder.join(MODELS_PATH.trim_start_matches('/')), list.as_bytes());
+    }
+}
+
+impl Drop for Directory {
     fn drop(&mut self) {
         self.program.kill().ok();
         self.program.wait().ok();

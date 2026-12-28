@@ -2073,6 +2073,84 @@ fn a_model_that_cannot_run_reaches_no_engine_and_costs_nobody_anything() {
     });
 }
 
+// ── where the models come from ───────────────────────────────────────────────────────────────
+
+/// The list of the platform's models comes from another service from now on, while the engine runs: a program of its own
+/// that only hands out files. What it has is offered in place of what there was, and the next message of the same chat
+/// runs on what the user picks of it. When it hands out something else than a list, or is gone, the page says so, and
+/// what there was before goes on to be offered and used.
+#[test]
+fn the_models_of_another_directory_are_used_by_the_next_message_and_stay_when_it_fails() {
+    const LUNA: (&str, &str) = ("GPT-6 Luna", "gpt-6-luna");
+    let machine = machine("chat-models-source");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "good morning");
+    let session = run.session();
+    assert_eq!(machine.engine_processes().len(), 1, "the engine runs");
+
+    let list = |models: [&str; 2]| {
+        let mut catalog = sample(MODEL_CATALOG);
+        catalog["data"].as_array_mut().unwrap().retain(|model| models.contains(&model["id"].as_str().unwrap()));
+        assert_eq!(catalog["data"].as_array().unwrap().len(), models.len());
+        catalog.to_string()
+    };
+    let place = TempRoot::new("chat-models-directory", BuildChannel::Dev);
+    let directory = Directory::start(&place.path, runtime_of(&machine.install));
+    directory.has(&list([PLATFORM_MODEL, LUNA.1]));
+    *machine.world.network.models_from.lock().unwrap() = Some(directory.url.clone());
+    let offered = |run: &mut Run<'_>| {
+        go(&mut run.rt, Surface::Models);
+        press(&mut run.rt, "models/picker");
+        let names = ["DeepSeek V4 Flash", "DeepSeek V4 Pro", LUNA.0];
+        names.map(|name| offers(&run.rt, "models/picker-option-platform", name).is_some())
+    };
+    assert_eq!(offered(&mut run), [true, true, false], "what the platform has");
+    let lists = || machine.world.platform.count(&format!("GET {MODELS_PATH}"));
+    let asked = lists();
+    press(&mut run.rt, "models/picker");
+    // Whoever looks at the account has the list asked for again.
+    go(&mut run.rt, Surface::Account);
+    run.wait("the list of the directory", |rt| {
+        let known = host_of(rt).models_snapshot();
+        known.choices.iter().any(|choice| choice.key.model_id.as_str() == LUNA.1)
+    });
+    assert_eq!(offered(&mut run), [true, false, true], "what the directory has");
+    choose(&mut run.rt, "models/picker-option-platform", LUNA.0);
+    go(&mut run.rt, Surface::Conversation);
+    run.asks("and now?", "I am another one");
+
+    let has_failed = |rt: &Runtime<WindowShell>| {
+        let failed = I18nCatalog::new(Locale::EnUs).text(Message::ProvidersPlatformFailed);
+        rt.elements().iter().any(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == failed))
+    };
+    let is_told = |run: &mut Run<'_>, answer: &str| {
+        go(&mut run.rt, Surface::Account);
+        show_providers(&mut run.rt);
+        // It is tried a few times before the user hears of it.
+        run.wait("that the list did not come", |rt| {
+            machine.world.clock.advance_millis(500);
+            has_failed(rt)
+        });
+        assert_eq!(offered(run), [true, false, true], "{answer}: what there was stays");
+        press(&mut run.rt, "models/picker");
+        go(&mut run.rt, Surface::Conversation);
+        run.asks(&format!("{answer}?"), answer);
+    };
+    directory.has("{ \"data\": [");
+    is_told(&mut run, "it has no list");
+    directory.has(&list([PLATFORM_MODEL, LUNA.1]));
+    show_providers(&mut run.rt);
+    press(&mut run.rt, "models/platform-retry");
+    run.wait("the list once more", |rt| !has_failed(rt));
+    drop(directory);
+    is_told(&mut run, "it is gone");
+    let used = machine.gateway.turns().iter().map(|turn| turn.body["model"].clone()).collect::<Vec<_>>();
+    assert_eq!(used, [PLATFORM_MODEL, LUNA.1, LUNA.1, LUNA.1]);
+    assert_eq!((run.session(), lists()), (session, asked), "one chat, and the platform is not asked for its list");
+    run.quits();
+}
+
 /// I-41 (U-39, design 4.12): when the real engine admits a prompt but its answer is lost, changing only the
 /// permission tier to `Ask` and sending again keeps the same message id and carries the new tier's execution
 /// agent. Whether the read-only probe finds the message or a second HTTP post reaches the real engine, the

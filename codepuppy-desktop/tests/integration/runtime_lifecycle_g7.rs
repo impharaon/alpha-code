@@ -74,7 +74,7 @@ use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction};
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use fixtures::endpoint;
-use packages::{content, definition, file_node, host_code, install, pid, reseal};
+use packages::{content, definition, file_node, host_code, install, install_with_skills, pid, reseal};
 use processes::{ENDS_WITHIN, Started, open_application};
 use production::*;
 use serde_json::Value;
@@ -421,7 +421,8 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
     for count in [0, 10, 50, 100] {
         let filling = outside.start(&root);
         for index in installed..count {
-            filling.install_package(&install(&definition(&format!("idle-{index}")), false, false)).unwrap();
+            let package = install(&definition(&format!("idle-{index}")), false, false);
+            install_with_skills(&filling, &root.compose().layout, &package);
         }
         drop(filling);
         installed = count;
@@ -517,7 +518,7 @@ fn a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else() {
     poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
     let project = host.workspaces_snapshot().open[0].project.clone();
     for definition in [definition("kit"), definition("other"), host_code("guard")] {
-        host.install_package(&install(&definition, false, false)).unwrap();
+        install_with_skills(&host, &root.compose().layout, &install(&definition, false, false));
     }
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
 
@@ -552,7 +553,7 @@ fn a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else() {
 
     let changes: [Change; 7] = [
         ("packageDigest", &["acme:kit"], &|| {
-            host.install_package(&install(&with_a_file(definition("kit")), false, false)).unwrap();
+            install_with_skills(&host, &layout, &install(&with_a_file(definition("kit")), false, false));
         }),
         ("configRevision", &["engine"], &|| {
             host.edit_custom_providers(CustomProviderEdit::Add(endpoint("lab", "https://lab.example.test/v1")))
@@ -684,7 +685,7 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     host.flush_background();
 
     let kit = PackageKey { id: pid("acme:kit"), scope: InstallScope::Global };
-    host.install_package(&install(&definition("kit"), false, false)).unwrap();
+    install_with_skills(&host, &root.compose().layout, &install(&definition("kit"), false, false));
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
     let generation = outside.engine.started()[0].generation;
     let ended = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
@@ -1800,7 +1801,7 @@ fn a_run_whose_send_reads_every_manifest_is_refused() {
     let (window, _rt) = open_drawn(&host, Surface::Models);
     save_own_key(&host);
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
-    host.install_package(&install(&definition("kit"), false, false)).unwrap();
+    install_with_skills(&host, &root.compose().layout, &install(&definition("kit"), false, false));
     // What a change of the packages costs, between the press and the end of the send.
     let scans = host.manifest_scans();
     press_send(&host, window, "work");

@@ -234,7 +234,7 @@ impl AppStateFileStore {
     }
 
     fn recover_if_pending(&self) -> Result<(), StorageFailure> {
-        if !self.commits.record_file().exists() {
+        if !self.commits.has_records() {
             return Ok(());
         }
         let Some((state_root, _)) = self.state_root_and_name(false)? else {
@@ -421,7 +421,7 @@ mod tests {
     use codepuppy_workspace::{InterfaceLanguage, LayoutChange};
 
     use super::*;
-    use crate::test_support::root;
+    use crate::test_support::{out_of_reach, root};
 
     fn model(name: &str) -> ModelKey {
         ModelKey {
@@ -1144,6 +1144,20 @@ mod tests {
         assert_eq!(updated.sidebar.zoom, Some(110));
         let parent = layout.path(LayoutKey::App).parent().unwrap();
         assert_eq!(fs::read_dir(parent).unwrap().count(), 1, "only app.json remains after recovery and save");
+    }
+
+    /// The record says where the settings of the user are. While it cannot be read, their absence is no first start.
+    #[test]
+    fn an_app_state_whose_record_cannot_be_read_for_now_is_not_a_first_start() {
+        let (_root, layout, hardening, _, _) = interrupt_non_exchange_between_moves("app-closed-record");
+        let open = out_of_reach(&layout.path(LayoutKey::State).join("file-commits.json"));
+        let store = AppStateFileStore::new(&layout, hardening);
+        assert!(store.read().is_err(), "nobody can say what the user chose");
+        let refused = store.update(AppStateCommand::ChangeSidebar(LayoutChange::Zoom(110)));
+        assert!(matches!(refused, Err(AppStateWriteError::Read(_))), "{refused:?}");
+        open();
+        let state = store.update(AppStateCommand::ChangeSidebar(LayoutChange::Zoom(110))).unwrap();
+        assert_eq!((state.language, state.sidebar.zoom), (Some(InterfaceLanguage::English), Some(110)));
     }
 
     #[test]

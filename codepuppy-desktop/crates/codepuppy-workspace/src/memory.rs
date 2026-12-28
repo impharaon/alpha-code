@@ -791,6 +791,16 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
         self.ports.read_memory(scope).map(|raw| memory_revision(&raw)).map_err(MemoryError::ReadFailed)
     }
 
+    /// What an engine that runs is to be told of `scope`, with the revision it was made of. A file that is no text tells
+    /// nothing. `None` while nobody can look into it: that is no empty memory, so the engine keeps what it was told.
+    pub fn carried(&self, scope: &MemoryScope) -> Option<(Vec<MemoryEntry>, RevisionToken)> {
+        match self.read(scope) {
+            Ok(memory) => Some((memory.confirmed, memory.revision)),
+            Err(MemoryError::Unreadable { revision }) => Some((Vec::new(), revision)),
+            Err(_) => None,
+        }
+    }
+
     /// Applies the user's edited projection text against the revision it was read at.
     pub fn edit(
         &self,

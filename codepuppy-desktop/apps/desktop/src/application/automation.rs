@@ -576,7 +576,7 @@ impl HostCore {
             account_known: self.start.account_known() && !(is_unread && self.start.sign_in.may_sign_in_soon()),
             account: self.account.signed_in(),
             balance_known: self.account.service().is_none_or(|s| account_binding::facts(&s.snapshot()).verified),
-            models_known: self.models.is_known(),
+            models_known: self.models.is_known() && !self.models.awaits_platform_list(),
             saved_default: saved,
             default_model,
             engine_takes_runs,

@@ -1968,6 +1968,86 @@ mod tests {
         }
     }
 
+    /// A look at a memory file that goes wrong says nothing about the memory: the engine keeps what it was given.
+    #[test]
+    fn a_memory_that_cannot_be_read_for_a_moment_stays_with_the_running_engine() {
+        let root = Root::new("carried-closed-file");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        open_with_memory(&host, &root, window, "/work/open", "- [x] of the project\n");
+        root.0.memory.commit_memory(&MemoryScope::UserPrivate, None, b"- [x] of the user\n").unwrap();
+        host.refresh_memory();
+        host.flush_background();
+        let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
+        assert_eq!(carried_in(&root, "/work/open"), item("of the project"));
+
+        let project = MemoryScope::Project(host.workspaces_snapshot().open[0].project.clone());
+        let file = root.0.memory.path(&project);
+        let [file, aside] = [file.clone(), file.with_extension("aside")].map(|path| path.to_str().unwrap().to_owned());
+        let tool = |program, args: &[&str]| super::input::tests::run_tool(program, args, root.0.layout.root());
+        // Another thing is in its place, and what it says there now nobody can read.
+        tool("/bin/mv", &[&file, &aside]);
+        tool("/bin/mkdir", &[&file]);
+        host.settings_action(window, SettingsAction::SetMemoryMaxItems(7)).unwrap();
+        host.refresh_memory();
+        host.flush_background();
+        assert_eq!(carried_in(&root, "/work/open"), item("of the project"), "it is no empty memory");
+        // Off is off, whatever can be read.
+        for inject in [false, true] {
+            host.settings_action(window, SettingsAction::SetMemoryInject(inject)).unwrap();
+            host.flush_background();
+            assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
+        }
+        tool("/bin/rmdir", &[&file]);
+        tool("/bin/mv", &[&aside, &file]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while carried_in(&root, "/work/open") != item("of the project") {
+            assert!(Instant::now() < deadline, "it is looked at again by itself");
+            std::thread::sleep(Duration::from_millis(5));
+            host.poll_background();
+        }
+    }
+
+    /// The files of closed projects are known by what is in them alone. One that cannot be looked into may still tell a
+    /// memory that was turned off: that is said, and it is made good by itself.
+    #[test]
+    fn a_memory_that_may_still_be_carried_after_it_was_turned_off_is_said_and_taken_back() {
+        let root = Root::new("carried-closed-copy");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        open_with_memory(&host, &root, WindowId::new(900), "/work/closed", "- [x] of a chat still running\n");
+        host.flush_background();
+        host.core
+            .borrow()
+            .workspace
+            .service()
+            .handle(WorkspaceCommand::CloseWindow { window: WindowId::new(900) })
+            .unwrap();
+        host.flush_background();
+        let key =
+            codepuppy_workspace::MemoryContextKey::of_directory(&CanonicalDirectory::new("/work/closed").unwrap());
+        let copy = root.0.layout.root().join("memory-context").join(key.file_name());
+        let mode =
+            |mode| super::input::tests::run_tool("/bin/chmod", &[mode, copy.to_str().unwrap()], root.0.layout.root());
+        let row = || match node(&host, window, "settings/memory-inject:row") {
+            Some(Node::Component(codepuppy_ui::components::Component::SettingRow(row))) => row.status,
+            other => panic!("{other:?}"),
+        };
+        mode("000");
+        host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
+        host.flush_background();
+        let said = row();
+        mode("600");
+        assert_eq!(said, codepuppy_ui::components::SaveStatus::Error, "{:?}", carried_in(&root, "/work/closed"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while carried_in(&root, "/work/closed").as_deref() != Some("") || row() == said {
+            assert!(Instant::now() < deadline, "{:?} {:?}", carried_in(&root, "/work/closed"), row());
+            std::thread::sleep(Duration::from_millis(5));
+            host.poll_background();
+        }
+    }
+
     #[test]
     fn memory_that_was_turned_off_stays_off_while_the_settings_cannot_be_read() {
         let root = Root::new("carried-unread");

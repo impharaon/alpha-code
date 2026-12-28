@@ -8,12 +8,15 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, ModelSource, PreflightBlockReason, ResolvedModel,
     SelectedInvalidReason, SendBlockReason,
 };
+use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::primitives::UtcTimestamp;
 
 use super::catalog_wire::{BYOK_PRODUCER, V4_PRODUCER, fixture_text};
 use super::{Chat, PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
 use crate::catalog_wire::{ProviderProtocol, byok_adapter, decode_model_catalog_v4};
 use crate::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1, CustomProvidersV1};
 use crate::recovery::ModelRecoveryAction;
+use crate::refresh::{Event, FetchFailure, ListFailure};
 use crate::resolve::send_verdict;
 use crate::service::{AccountFacts, CatalogFacts, StoredModels};
 use crate::{
@@ -999,4 +1002,104 @@ fn message_model_keeps_what_the_press_had_and_never_changes_payer() {
     unread.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
     let gone = Some(Err(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
     assert_eq!(unread.message_model(&unchosen, Some((&reasoner, None))), ((Some(reasoner), None), gone));
+}
+
+/// The models of the platform with their picker facts, whether there is a list with their prices, and its day.
+fn platform_offer(chat: &Chat) -> (Vec<(String, bool)>, bool, Option<UtcTimestamp>) {
+    let rows = chat.models.snapshot().choices.iter().filter(|choice| choice.key.source == ModelSource::Platform);
+    let rows = rows.map(|choice| (choice.key.model_id.as_str().to_owned(), choice.traits.is_some())).collect();
+    (rows, chat.models.catalog_facts().platform_list.is_some(), chat.models.platform_at())
+}
+
+/// The models, prices and picker facts of the platform and the day they are of are those of whoever was signed in
+/// when they came. While nobody is signed in they stay to look at, and whoever signs in next starts without them.
+#[test]
+fn what_the_platform_offered_one_account_is_never_shown_as_the_offer_of_the_next() {
+    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+    chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, false, false, false))).unwrap();
+    // The start reads the list an earlier run kept.
+    let day = UtcTimestamp::from_epoch_millis(1_000);
+    let read = Event::StoredPlatformCatalogRead {
+        ticket: chat.models.stored_catalog_ticket(),
+        bytes: Some(fixture_text(V4_PRODUCER).as_bytes().to_vec()),
+        written_at: Some(day),
+    };
+    chat.models.handle(read).unwrap();
+    chat.apply(keys(&["moonshot"])).unwrap();
+    let own = CustomProvidersV1::new(Vec::new()).unwrap();
+    chat.apply(Command::CustomProvidersChanged(own)).unwrap();
+    let offered = platform_offer(&chat);
+    assert!(!offered.0.is_empty() && offered.0.iter().all(|(_, has_facts)| *has_facts));
+    assert_eq!((offered.1, offered.2), (true, Some(day)));
+
+    let mut then = |epoch, logged_in| {
+        chat.apply(Command::AccountFactsArrived(account(epoch, logged_in, logged_in, true))).unwrap();
+        let direct = chat.snapshot().choices.iter().filter(|choice| choice.key.source == ModelSource::Byok).count();
+        assert!(direct > 0, "what runs on a key of the user is there for every account");
+        platform_offer(&chat)
+    };
+    let nothing = (Vec::new(), false, None);
+    assert_eq!(then(3, false), offered, "it names nobody");
+    assert_eq!(then(4, true), offered, "so it is taken for that of whoever comes first");
+    assert_eq!(then(5, false), offered, "a sign-out takes nothing away");
+    assert_eq!(then(6, true), nothing, "the next account");
+    assert_eq!(then(7, false), nothing);
+    let of = |models: usize| {
+        let mut list = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+        list.models.truncate(models);
+        list
+    };
+    chat.apply(Command::AccountFactsArrived(account(8, true, true, true))).unwrap();
+    chat.apply(Command::PlatformCatalogArrived(of(2))).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(8, true, true, true))).unwrap();
+    assert_eq!(platform_offer(&chat).0.len(), 2, "its own stays with it");
+    chat.apply(Command::AccountFactsArrived(account(9, true, true, true))).unwrap();
+    assert_eq!(platform_offer(&chat), nothing, "one account right after the other");
+}
+
+/// Until the list of the account that just signed in is there, nobody knows whether the automatic default is one of the
+/// platform. It is not taken for no model, and not for one the user pays a provider for.
+#[test]
+fn the_automatic_default_waits_for_the_list_of_who_signed_in() {
+    let direct = mref("deepseek-byok", "deepseek-v4-pro");
+    let platform = mref(PLATFORM, crate::service::DEFAULT_PLATFORM_MODEL);
+    let (mut chat, _) = service(Ok(facts(1, vec![platform.clone(), direct.clone()])));
+    chat.models.configure_start(false, false, AccountEpoch::new(1));
+    chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+    chat.apply(Command::CustomProvidersChanged(CustomProvidersV1::new(Vec::new()).unwrap())).unwrap();
+    chat.apply(keys(&["deepseek"])).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let list = fixture_text(V4_PRODUCER).as_bytes().to_vec();
+    chat.apply(Command::PlatformCatalogArrived(decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap())).unwrap();
+    chat.refresh().unwrap();
+    let runs = |chat: &Chat, choice: &ChatChoice| {
+        let ((model, _), verdict) = chat.models.message_model(choice, None);
+        verdict.map(|verdict| verdict.map(|()| model))
+    };
+    let automatic = ChatChoice::default();
+    assert_eq!(runs(&chat, &automatic), Some(Ok(Some(platform.clone()))));
+
+    chat.apply(Command::AccountFactsArrived(account(2, true, true, true))).unwrap();
+    let at = |seconds: u64| MonotonicInstant::from_nanos(seconds * 1_000_000_000);
+    let begun = Event::BeginPlatformList { epoch: AccountEpoch::new(2), now: at(1) };
+    let ticket = chat.models.handle(begun).unwrap().fetch_platform.unwrap();
+    assert_eq!(runs(&chat, &automatic), None, "it waits");
+    let picked = ChatChoice { explicit: Some(key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-pro")), ..automatic };
+    assert_eq!(runs(&chat, &picked), Some(Ok(Some(direct.clone()))), "what was picked waits for nothing");
+    let saved = ChatChoice { saved: Some(Some(direct.clone())), ..ChatChoice::default() };
+    assert_eq!(runs(&chat, &saved), Some(Ok(Some(direct.clone()))), "nor does what was saved");
+    assert!(matches!(chat.models.snapshot_for(&saved).default, DefaultResolution::Model(_)));
+
+    let answer = |chat: &mut Chat, ticket, result| {
+        let now_utc = UtcTimestamp::from_epoch_millis(5_000);
+        chat.models.handle(Event::PlatformCatalogFetched { ticket, now: at(5), now_utc, result }).unwrap()
+    };
+    // It does not come: what else there is runs, as for an account that never had one.
+    let failed = Err(FetchFailure { failure: ListFailure::Server, is_passing: false });
+    assert!(answer(&mut chat, ticket, failed).changed);
+    assert_eq!(runs(&chat, &ChatChoice::default()), Some(Ok(Some(direct))));
+    let ticket = chat.models.ensure_platform_ticket(AccountEpoch::new(2));
+    answer(&mut chat, ticket, Ok(list));
+    assert_eq!(runs(&chat, &ChatChoice::default()), Some(Ok(Some(platform))));
 }

@@ -2013,7 +2013,7 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     run.send("build it", SEND);
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.loses_its_engine();
-    assert!(has_rendered_text(&run.rt, "This turn was cut off. Send a message to go on."), "{:?}", drawn(&run.rt));
+    assert!(has_rendered_text(&run.rt, "This turn was interrupted"), "{:?}", drawn(&run.rt));
     unfold_steps(&mut run.rt);
     let status = |run: &Run| label_of(&run.rt, "conversation/item-tool:call_cut");
     let unknown = Some(String::from("Run of the test Outcome unknown"));
@@ -2049,7 +2049,7 @@ fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.queues("keep it", &[]);
     run.loses_its_engine();
-    assert!(has_rendered_text(&run.rt, "This turn was cut off. Send a message to go on."), "{:?}", drawn(&run.rt));
+    assert!(has_rendered_text(&run.rt, "This turn was interrupted"), "{:?}", drawn(&run.rt));
     assert_command_ended_with_engine(&machine);
     let writes = json!({ "command": format!("echo kept >> '{}'", outside.display()), "description": "keep it" });
     machine.gateway.calls_next("call_outside", "shell", &writes);
@@ -2085,7 +2085,7 @@ fn what_waited_behind_the_sum_of_a_chat_goes_out_with_what_became_of_its_command
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.queues("and then", &[]);
     run.loses_its_engine();
-    assert!(has_rendered_text(&run.rt, "This turn was cut off. Send a message to go on."), "{:?}", drawn(&run.rt));
+    assert!(has_rendered_text(&run.rt, "This turn was interrupted"), "{:?}", drawn(&run.rt));
     assert_command_ended_with_engine(&machine);
     let before = told(&machine).len();
     machine.gateway.says_next("## Objective\nwhat was said so far");

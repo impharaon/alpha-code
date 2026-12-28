@@ -186,7 +186,8 @@ impl<P: Ports> SettingsService<P> {
         }
     }
 
-    /// The last published view; `Unread` until the first operation. Never waits for the queue.
+    /// The last published view; `Unread` until the first operation, and after one that could not read the document.
+    /// Never waits for the queue.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot::clone(&self.shared_snapshot())
     }
@@ -206,8 +207,10 @@ impl<P: Ports> SettingsService<P> {
         *self.published.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
     }
 
+    /// Reads the document and publishes it. One that cannot be read is published as unread, with what is known of it.
     fn load(&self, inner: &mut Inner) -> Result<Loaded, StorageFailure> {
-        let raw = self.ports.read_document()?;
+        let unread = |_: &StorageFailure| self.publish(Snapshot { state: DocumentState::Unread, ..self.snapshot() });
+        let raw = self.ports.read_document().inspect_err(unread)?;
         let document = decode_settings_document(&raw);
         self.publish(inner.observe(&document));
         Ok(Loaded { raw, document })

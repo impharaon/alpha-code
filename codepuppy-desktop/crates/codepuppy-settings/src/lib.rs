@@ -41,6 +41,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 /// Classification of the last document read. A read never repairs or renames the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentState {
+    /// The document was not read, or could not be the last time. What is known of it is what was read before.
     Unread,
     Missing,
     Valid,
@@ -56,7 +57,7 @@ pub enum DocumentState {
 pub struct Snapshot {
     pub state: DocumentState,
     pub ui: Option<SettingsAuthority>,
-    /// The manual endpoint pins as last read; `None` while the document is unread or corrupt.
+    /// The manual endpoint pins as last read; `None` while no document was read or it is corrupt.
     /// The account domain reads them for its endpoint precedence; it never writes them.
     pub endpoints: Option<EndpointOverridesV1>,
 }

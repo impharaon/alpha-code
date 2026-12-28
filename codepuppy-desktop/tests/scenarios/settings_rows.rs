@@ -487,7 +487,8 @@ fn settings_that_are_not_read_are_read_again_on_request() {
 }
 
 /// What another program writes into the settings counts once the user is back in the application, or looks at the
-/// settings, and a change they make then leaves it as it is.
+/// settings, and a change they make then leaves it as it is. While that cannot be read, the page says so of what it
+/// shows.
 #[test]
 fn what_another_program_wrote_into_the_settings_counts_when_the_user_looks() {
     let world = World::new("rows-elsewhere");
@@ -511,6 +512,16 @@ fn what_another_program_wrote_into_the_settings_counts_when_the_user_looks() {
     write(&path, br#"{"v":1,"ui":{"appearance":{"fontSize":18}}}"#);
     go(&mut rt, Surface::Settings);
     assert_eq!(size(&mut rt), "18");
+
+    go(&mut rt, Surface::Conversation);
+    write(&path, br#"{"v":1,"ui":{"appearance":{"fontSize":19}}}"#);
+    allow(&path, 0o000);
+    go(&mut rt, Surface::Settings);
+    let shown = (size(&mut rt), says(&rt, "settings/health"));
+    allow(&path, 0o600);
+    assert_eq!(shown, (String::from("18"), Some(Message::SettingsHealthUnread.key())));
+    press(&mut rt, "settings/reload");
+    assert_eq!((size(&mut rt).as_str(), says(&rt, "settings/health")), ("19", None));
 }
 
 // ── editors and sounds ──────────────────────────────────────────────────────────────────────

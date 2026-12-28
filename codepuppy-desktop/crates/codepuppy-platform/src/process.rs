@@ -49,6 +49,8 @@ pub use end_state::{EndState, Ends, LetGo};
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
+#[cfg(unix)]
+pub(crate) use unix_sys::listener_of;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use unix_sys::unsaid;
 

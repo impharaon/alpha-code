@@ -6,8 +6,10 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 
 use super::{ProcessBirth, ProcessStamp, TreeSignal};
 
@@ -18,6 +20,7 @@ const SIGKILL: c_int = 9;
 const ESRCH: i32 = 3;
 
 unsafe extern "C" {
+    fn getsockopt(of: c_int, level: c_int, name: c_int, value: *mut c_void, bytes: *mut u32) -> c_int;
     fn getpgid(pid: c_int) -> c_int;
     fn getpgrp() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
@@ -34,6 +37,20 @@ pub(super) struct UnixProcess {
     pub started_key: u64,
     /// True when the kernel records that PID 1 (`launchd`) forked this process directly.
     pub is_born_of_system: bool,
+}
+
+/// The process that listens at the other end of `stream`. `None` where the system does not say.
+pub(crate) fn listener_of(stream: &UnixStream) -> Option<u32> {
+    // `LOCAL_PEERPID` of `<sys/un.h>`, `SO_PEERCRED` of `<asm-generic/socket.h>`, whose first word is the number.
+    #[cfg(target_os = "macos")]
+    let (level, name) = (0, 2);
+    #[cfg(not(target_os = "macos"))]
+    let (level, name) = (1, 17);
+    let mut said = [0 as c_int; 3];
+    let mut bytes = u32::try_from(size_of_val(&said)).ok()?;
+    // SAFETY: the kernel writes no more than the `bytes` that `said` has.
+    let read = unsafe { getsockopt(stream.as_raw_fd(), level, name, said.as_mut_ptr().cast(), &raw mut bytes) };
+    u32::try_from(said[0]).ok().filter(|&process| read == 0 && process > 0)
 }
 
 /// Every process there is.

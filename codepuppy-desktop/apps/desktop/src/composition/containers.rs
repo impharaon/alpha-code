@@ -4,9 +4,9 @@
 //!
 //! A start is held from before anything is made for it until nothing of it is left. Whoever gives it back only
 //! says so: the thread that made its containers is the one that takes them away, once Docker answered the last
-//! request to make one, so that none appears behind its back. What Docker did not take away it is asked for again
-//! at the next occasion; what a process of this app could not have taken away any more is found by its labels the
-//! first time Docker answers the next one.
+//! request to make one, or did not in time. What appears behind its back then is looked for by the labels of the start
+//! for a while. What Docker did not take away it is asked for again at the next occasion; what a process of this app
+//! could not have taken away any more is found by its labels the first time Docker answers the next one.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,8 @@ use codepuppy_engine::sidecar_wire::{
     ConnectorLaunchFailure, ContainerStart, ContainerStarted, DockerFault, LaunchIdentity,
 };
 use codepuppy_extensions::container::{
-    ContainerOwner, ContainerRun, ContainerWords, DOCKER_APP, DOCKER_NAME, DockerCall, DockerState, Made, PinnedImage,
-    RELAY_HOST, RELAY_PORT, exit_code, left_behind, made, made_id, may_open, refused, relay_image, remove,
+    ContainerOwner, ContainerRun, ContainerWords, DOCKER_APP, DOCKER_NAME, DockerCall, DockerState, PinnedImage,
+    RELAY_HOST, RELAY_PORT, exit_code, left_behind, made_id, may_open, refused, relay_image,
 };
 use codepuppy_platform::applications::Applications;
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
@@ -46,6 +46,8 @@ const HEARS_WITHIN: Duration = Duration::from_millis(100);
 const ENDS_WITHIN: Duration = Duration::from_secs(10);
 /// How long this app stays for what it made.
 pub(super) const GONE_WITHIN: Duration = Duration::from_secs(5);
+/// How much of that Docker has left to say what came of its last request, once nobody wants that any more.
+const SAID_WITHIN: Duration = Duration::from_secs(2);
 /// How much of what a container complained of is told, as of any other connector.
 const TOLD_CHARACTERS: usize = 1_000;
 /// No message of a connector has this byte in it, so a line with it is the host's own.
@@ -134,6 +136,11 @@ impl Held {
         if let Some(input) = &*lock(&self.input) {
             input.cut();
         }
+    }
+
+    /// Whether Docker is waited for, which is to make something for it.
+    fn waits(&self) -> bool {
+        self.given_back.get().is_none_or(|since| since.elapsed() < SAID_WITHIN)
     }
 
     /// Notes where its container reads. `false` when it was given back before.
@@ -382,18 +389,19 @@ impl Containers {
         Ok((DockerState::of(docker.is_some(), !own.is_empty(), is_installed), docker))
     }
 
-    /// Takes away what was made for the start `held`, now or when Docker is asked the next time. The start is over then,
-    /// or once the Docker it ran in quit: what that keeps of it runs no more.
+    /// Takes away what was made for the start `held`, now or when Docker is asked again. The start is over then, or once
+    /// the Docker it ran in quit: what that keeps of it runs no more. What Docker makes after that of a request it did
+    /// not answer is looked for as well, and nobody starts it.
     fn take_away(self: &Arc<Self>, docker: DockerEngine, run: ContainerRun, held: Arc<Held>) {
         let of = Arc::clone(self);
-        let ends = move || {
-            let is_away = clear(&docker, &run.whats_left(), |made| made);
-            if is_away || docker.state() == EndState::Ended {
+        let ends = self.left.add(move || {
+            let (runs_no_more, state) = docker.take_away(&run.whats_left(), |made| made);
+            if runs_no_more {
                 of.is_gone(&held);
             }
-            if is_away { EndState::Ended } else { EndState::StillThere }
-        };
-        let _ = self.left.tell(&self.left.add(ends));
+            state
+        });
+        self.left.tell_for(ends, DockerEngine::LATE_WITHIN);
     }
 
     /// Takes away what could not be before, and what processes left behind that are gone, which is looked for
@@ -405,22 +413,11 @@ impl Containers {
         }
         let (of, docker) = (Arc::clone(self), docker.clone());
         thread::spawn(move || {
-            let is_done =
-                clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &owner_presence));
-            of.is_swept.store(is_done, Ordering::SeqCst);
+            let of_the_gone = |made| left_behind(made, &owner_presence);
+            let (_, state) = docker.take_away(&ContainerOwner::whats_left_of_all(), of_the_gone);
+            of.is_swept.store(state == EndState::Ended, Ordering::SeqCst);
         });
     }
-}
-
-/// Takes away what `chosen` picks of what the answers to `asked` list. `false` when Docker did not say or do it all.
-fn clear(docker: &DockerEngine, asked: &[DockerCall; 2], chosen: impl FnOnce(Vec<Made>) -> Vec<Made>) -> bool {
-    let ask = |call: &DockerCall| docker.ask(call, &|| true).ok();
-    let listed = asked.each_ref().map(ask);
-    let [Some(containers), Some(networks)] = listed else { return false };
-    let Some(made) = made(&containers.body, &networks.body) else { return false };
-    let is_gone = |call: DockerCall| ask(&call).is_some_and(|said| matches!(said.status, 200 | 204 | 404));
-    // All are tried, also behind one that did not go.
-    remove(chosen(made)).into_iter().map(is_gone).filter(|is_gone| !is_gone).count() == 0
 }
 
 /// One start while its containers are made.
@@ -437,9 +434,9 @@ impl Making<'_> {
         if self.held.is_wanted() { answer.map_err(broken) } else { Err(NotMade::GivenBack) }
     }
 
-    /// Has something made. The answer is waited for in any case: until then nobody knows what there is to take away.
+    /// Has something made. The answer is waited for also when nobody wants it any more: it says what has to go.
     fn make(&self, call: &DockerCall, what: &str, done: u16) -> Result<DockerAnswer, NotMade> {
-        let answer = self.docker.ask(call, &|| true).map_err(broken)?;
+        let answer = self.docker.ask(call, &|| self.held.waits()).map_err(broken)?;
         if answer.status != done {
             return Err(NotMade::unknown(format!("{what}: {}", refused(answer.status, &answer.body))));
         }

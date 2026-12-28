@@ -495,6 +495,63 @@ fn a_container_that_docker_does_not_take_away_is_there_until_it_has() {
     }
 }
 
+/// Docker takes in what it is to make and never says what came of it. The engine that asked is over all the same, with
+/// nothing of the start left, and what Docker makes of it later goes as well.
+#[test]
+fn a_start_docker_never_answers_is_over_with_its_engine_and_what_comes_of_it_later_goes_too() {
+    for (holds, makes) in [("/networks/create", 1), ("/containers/create", 2), ("/start", 2)] {
+        let bench = Bench::new("silent");
+        let docker = PlayedDocker::at(&bench.socket(), calendar);
+        docker.change(|state| {
+            has_image(state);
+            state.holds = Some(holds);
+        });
+        let launches = bench.launches(bench.reach(|| false));
+        thread::scope(|scope| {
+            let starting = scope.spawn(|| contain(&launches, "one", &Engine::new()));
+            docker.until(holds, |state| state.log.iter().any(|asked| asked.contains(holds)));
+            let (asked, ended) = (Instant::now(), launches.close());
+            let (waited, is_empty) = (asked.elapsed(), docker.is_empty());
+            let again = launches.close();
+            let until = Instant::now() + Duration::from_secs(2);
+            while !starting.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let is_answered = starting.is_finished();
+            docker.change(|state| state.holds = None);
+            assert_eq!(why(starting.join().unwrap())["kind"], "unknown", "{holds}");
+            assert_eq!((ended, again), (EndState::Ended, EndState::Ended), "{holds}");
+            assert!(is_empty && is_answered && waited < GONE_WITHIN, "{holds}: {waited:?}");
+        });
+        docker.until("it made it after all, and that is gone", |state| {
+            state.count == makes && state.containers.is_empty() && state.networks.is_empty()
+        });
+        assert!(!launches.contains("/work", "calendar"), "{holds}");
+    }
+}
+
+/// The place Docker listens at is gone for a while, and Docker is not. Nobody knows what became of the container then:
+/// it counts as there, and goes once Docker is within reach again.
+#[test]
+fn a_container_is_not_over_because_its_docker_is_out_of_reach() {
+    let bench = Bench::new("away");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let launches = bench.launches(bench.reach(|| false));
+    assert!(is_started(&contain(&launches, "one", &Engine::new())));
+    let aside = bench.folder.join("aside.sock");
+    fs::rename(bench.socket(), &aside).unwrap();
+    let away = (launches.close(), launches.close(), launches.contains("/work", "calendar"), docker.is_empty());
+    fs::rename(&aside, bench.socket()).unwrap();
+    assert_eq!(away, (EndState::StillThere, EndState::StillThere, true, false));
+    let until = Instant::now() + Duration::from_secs(20);
+    while launches.close() != EndState::Ended {
+        assert!(Instant::now() < until, "{:?}", docker.state().log);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(docker.is_empty() && !launches.contains("/work", "calendar"));
+}
+
 /// What the user did to Docker lasts. The first start that needs it opens it; once they closed it, a start the engine
 /// makes by itself does not, and the next use of the connector does.
 #[test]

@@ -326,6 +326,10 @@ name = "packaged_account"
 path = "../../tests/scenarios/packaged_account.rs"
 
 [[test]]
+name = "packaged_trust"
+path = "../../tests/scenarios/packaged_trust.rs"
+
+[[test]]
 name = "packaged_services"
 path = "../../tests/scenarios/packaged_services.rs"
 

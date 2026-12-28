@@ -249,12 +249,13 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             }),
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
-        connector_calls: Box::new([codepuppy_contracts::entities::ConnectorCallRef {
+        connector_calls: Some(Box::new(vec![codepuppy_contracts::entities::ConnectorCallRef {
             call_id: String::from("call_1"),
             connector: String::from("飞书"),
             tool: String::from("draw"),
             view: None,
-        }]),
+        }])),
+        readings: None,
     };
     let shown = |origin| {
         let mut chat = timeline();

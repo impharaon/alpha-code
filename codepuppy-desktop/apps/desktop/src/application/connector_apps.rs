@@ -63,7 +63,9 @@ fn viewed_calls<'a>(
         PartContent::ToolCall(step) => Some(&step.display.facts),
         _ => None,
     });
-    let of_step = |facts: &'a CallFacts| facts.connector_calls.iter().map(|call| (call, facts.time));
+    let of_step = |facts: &'a CallFacts| {
+        facts.connector_calls.iter().flat_map(|calls| calls.iter()).map(|call| (call, facts.time))
+    };
     steps.flat_map(of_step).filter(|(call, _)| call.view.is_some())
 }
 

@@ -350,7 +350,11 @@ pub fn catalog() -> CatalogFacts {
                 name: String::from("Fable"),
                 variants: Vec::new(),
             }],
-            byok_providers: vec![ByokCatalogProvider { id: ProviderId::new("deepseek").unwrap(), model_meta }],
+            byok_providers: vec![ByokCatalogProvider {
+                id: ProviderId::new("deepseek").unwrap(),
+                name: String::from("DeepSeek"),
+                model_meta,
+            }],
         }),
         configured_providers: Vec::new(),
         local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],

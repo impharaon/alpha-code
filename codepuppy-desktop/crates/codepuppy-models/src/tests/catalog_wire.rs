@@ -12,6 +12,7 @@ use crate::catalog_wire::{
     BYOK_ADAPTERS, CatalogWireError, MinPlan, Modality, ModelLimits, applied_platform_catalog, assemble_model_catalog,
     byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
 };
+use crate::custom_providers::CustomProvidersV1;
 use crate::service::{AccountFacts, CatalogFacts, ModelsService, StoredModels};
 use crate::variants::{ReasoningScalar, VariantError};
 use crate::{CatalogError, ChoiceSource, Command, EngineModelsSnapshot, RegistrationSource};
@@ -332,6 +333,52 @@ fn choices_carry_catalog_traits_for_badges() {
     assert!(traits.reasoning);
     assert_eq!(traits.limits.map(|limits| limits.max_output_tokens), Some(393_216));
     assert_eq!(snapshot.variant_choices, Vec::new(), "the default deepseek-v4-flash has no variants");
+}
+
+/// A model the user pays its supplier for goes by the names the user knows, not by those of the programs.
+#[test]
+fn a_model_with_a_key_of_the_user_names_itself_and_its_supplier() {
+    let mut document = byok();
+    let deepseek = &mut document["providers"].as_array_mut().unwrap()[0];
+    assert_eq!(deepseek["id"], json!("deepseek"));
+    let mut plain = deepseek["models"][0].clone();
+    (plain["id"], plain["name"]) = (json!("plain-id"), json!("plain-id"));
+    (deepseek["name"], deepseek["models"][0]["name"]) = (json!("深度求索"), json!("深度求索 Pro"));
+    let first = deepseek["models"][0]["id"].clone();
+    deepseek["models"].as_array_mut().unwrap().push(plain);
+    let byok = decode_byok(&document).unwrap();
+    let registered = vec![mref("deepseek-byok", "taken-off-the-list"), mref("elsewhere-byok", "x")];
+    let mut models = Chat::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
+    models.refresh().unwrap();
+    let facts = CatalogFacts {
+        catalog: Some(assemble_model_catalog(None, None, Some(&byok))),
+        local_keyed_byok_providers: vec![pid("deepseek-byok")],
+        ..CatalogFacts::default()
+    };
+    let own = super::custom_providers::entry("lab", &["qwen"]);
+    let lab = own.display_name.clone();
+    models.apply(Command::CustomProvidersChanged(CustomProvidersV1::new(vec![own]).unwrap())).unwrap();
+    let snapshot = models.apply(Command::CatalogChanged(facts)).unwrap();
+    let of = |id: &str| {
+        let choice = snapshot.choices.iter().find(|choice| choice.key.model_id == mid(id)).unwrap();
+        (choice.name.clone(), choice.supplier.clone())
+    };
+    let named = |name: &str, supplier: &str| (name.to_owned(), Some(supplier.to_owned()));
+    assert_eq!(of(first.as_str().unwrap()), named("深度求索 Pro", "深度求索"));
+    assert_eq!(of("plain-id"), named("plain-id", "深度求索"));
+    assert_eq!(of("taken-off-the-list"), named("taken-off-the-list", "深度求索"), "the engine still has it");
+    assert_eq!(of("qwen"), named("qwen", &lab), "as the user named it");
+    assert_eq!(of("x"), (String::from("x"), None), "nobody has a name for that one");
+    assert!(snapshot_for(&v4()).choices.iter().all(|choice| choice.supplier.is_none()), "the platform is no supplier");
+}
+
+#[test]
+fn a_price_is_written_with_one_place_and_measured_by_a_model_that_may_not_be_offered() {
+    let catalog = decode_v4(&v4()).unwrap();
+    assert_eq!(catalog.pricing.multipliers[&mid("deepseek-v4-pro")].figures(), ["4.4", "3.3"]);
+    let basis = catalog.model("deepseek-v4-flash").unwrap().display_name.clone();
+    assert_eq!(catalog.price_basis(), basis);
+    assert_eq!(v4_without("deepseek-v4-flash").price_basis(), "deepseek-v4-flash");
 }
 
 /// A signed-in host with the V4 catalog, the BYOK catalog and one keyed BYOK provider, all models

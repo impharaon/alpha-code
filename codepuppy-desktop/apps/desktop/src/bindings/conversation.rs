@@ -9,7 +9,7 @@ use codepuppy_contracts::entities::{
     CanonicalDirectory, ConnectorCallRef, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, ToolLocation,
     ToolOrigin,
 };
-use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
+use codepuppy_contracts::models::{EngineModelRef, ModelSource, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
@@ -17,7 +17,9 @@ use codepuppy_contracts::session::{
     InstallCall, PromptDelivery,
 };
 use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskStatus};
-use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
+use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
+use codepuppy_models::service::CatalogFacts;
+use codepuppy_models::{ListFailure, ModelChoice, Payer, PlatformAccess, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
@@ -35,28 +37,32 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
-    ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace, ScrollAnchor,
+    SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook, Picture};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use codepuppy_workspace::{HowMuch, TurnFile};
+use feature_account::{Loaded, OverviewView};
 use feature_conversation::{
-    AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
-    ConnectorCallView, ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl,
-    ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch,
-    HelperView, InlineApprovalView, InstallView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView,
-    OfferLineView, OffersView, ParentView, ProviderView, QueuedPromptView, RetryView, SendingView, SubagentModelView,
-    SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView,
-    TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps,
-    WaitsFor,
+    AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ConnectorCallView,
+    ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
+    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
+    InstallView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView,
+    ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState,
+    TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView,
+    ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
 use crate::bindings::wall_time::WallTime;
-use crate::bindings::{chat_installs, models as models_binding};
+use crate::bindings::{chat_installs, models as models_binding, providers as providers_binding};
+
+mod files;
+
+pub use files::{KnownFiles, large_picture, picture_route, show_files};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -475,14 +481,11 @@ fn timeline_item(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_wr
         PartContent::ToolCall(call) => {
             let model = row.message.facts.model.as_ref();
             let card = tool_card(&row.part.id, &call.display, model, calls);
-            let connector_calls = call.display.facts.connector_calls.iter().map(|call| connector_call(chat, call));
+            let connector_calls = call.display.facts.connector_calls.iter().flat_map(|calls| calls.iter());
+            let connector_calls = connector_calls.map(|call| connector_call(chat, call));
             TimelineItemView::ToolCard(ToolCardView { connector_calls: connector_calls.collect(), ..card })
         }
-        PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
-            url: attachment.url.clone(),
-            name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
-            status: ChipStatus::Plain,
-        }),
+        PartContent::Attachment(attachment) => TimelineItemView::Attachment(files::arrived(attachment, &row.part.id)),
         PartContent::CompactionSummary(summary) => {
             TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
         }
@@ -870,7 +873,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
         && let Some(draft) = session.drafts.get(key)
     {
         props.draft = draft.text.clone();
-        props.attachments = files_of(draft, |url| match session.media.held_by(key, url) {
+        props.attachments = files::of_draft(draft, |url| match session.media.held_by(key, url) {
             _ if session.media.is_reading(key, url) => ChipStatus::Reading,
             held => chip_status(held.map(|(_, entry)| &entry.state)),
         });
@@ -1018,20 +1021,11 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
     session.helpers_at_work(chat).map(view).collect()
 }
 
-/// The files of `draft`, each with what `status` says about the one at an address.
-fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<AttachmentChipView> {
-    let file = |file: &AttachmentRef| AttachmentChipView {
-        url: file.url.clone(),
-        name: file.filename.clone().unwrap_or_else(|| file.url.clone()),
-        status: status(&file.url),
-    };
-    draft.attachments.iter().map(file).collect()
-}
-
 /// The row of a message that was not sent, which says what it takes along when it says nothing else.
 fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<QueuedPromptView> {
     let (text, _) = codepuppy_session::said(&aside.said.text);
-    let names = || files_of(aside.said, |_| ChipStatus::Plain).into_iter().map(|file| file.name).collect::<Vec<_>>();
+    let name = |file: &AttachmentRef| file.filename.clone().unwrap_or_else(|| file.url.clone());
+    let names = || aside.said.attachments.iter().map(name).collect::<Vec<_>>();
     let says_nothing = text.trim().is_empty() && aside.comments == 0;
     Some(QueuedPromptView {
         id: InboxItemId::new(aside.message.as_str()).ok()?,
@@ -1050,7 +1044,7 @@ fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
     SendingView {
         message: message.clone(),
         text: text.to_owned(),
-        attachments: files_of(said, |_| ChipStatus::Plain),
+        attachments: files::on_their_way(said, message),
         waits,
         goes_on: said.only_goes_on(),
     }
@@ -1162,34 +1156,80 @@ fn model_view(choice: &ModelChoice) -> ModelView {
     ModelView {
         key: choice.key.clone(),
         name: choice.name.clone(),
+        supplier: choice.supplier.clone(),
         vendor: traits.and_then(|traits| traits.brand.as_deref()).map(vendor),
         thinks: traits.is_some_and(|traits| traits.reasoning),
+        price: None,
         unavailable: choice.unavailable,
     }
 }
 
-/// The open list with what `query` leaves of it. Of the `providers` those without a key stand where their models
-/// would. What needs an account is not listed without one: the page says so instead.
-pub fn models_list(
-    models: &ModelsSnapshot,
-    providers: &[ByokProviderRow],
-    query: &str,
-    catalog: &I18nCatalog,
-) -> ModelListView {
+/// What the models of the platform are paid from: why the account has no `access` to them, else what it `has`.
+pub fn purse_view(access: Option<PlatformAccess>, has: Loaded<OverviewView>, catalog: &I18nCatalog) -> PurseView {
+    match (access, has) {
+        (Some(PlatformAccess::NeedsLogin), _) => PurseView::SignedOut,
+        (Some(PlatformAccess::NeedsCredit), _) => PurseView::Empty,
+        (None, _) | (_, Loaded::Loading) => PurseView::Reading,
+        (_, Loaded::Failed(_)) => PurseView::Unread,
+        (_, Loaded::Ready(OverviewView { plan: Some(plan), .. })) => {
+            let plan_name = catalog.filled(Message::ModelsPursePlan, &plan.name);
+            PurseView::Plan([plan_name, plan.week.left, plan.week.reset].join(" · "))
+        }
+        (_, Loaded::Ready(OverviewView { balance, plan: None })) => {
+            PurseView::Balance(catalog.filled(Message::ModelsPurseBalance, &balance))
+        }
+    }
+}
+
+/// What the open list of the models is made of.
+pub struct ModelListFacts<'a> {
+    pub models: &'a ModelsSnapshot,
+    pub lists: &'a CatalogFacts,
+    pub providers: &'a [ByokProviderRow],
+    pub purse: PurseView,
+    /// Whose models could not be listed as they are now.
+    pub unlisted: Vec<ModelSource>,
+    /// From when the list of the platform is and why there is no newer one, where that is worth a word.
+    pub outdated: Option<(UtcTimestamp, ListFailure)>,
+    pub now: UtcTimestamp,
+    /// How many minutes the clock on the wall is ahead of UTC.
+    pub offset: i16,
+}
+
+/// The open list with what `query` leaves of it, and what each costs by the lists. Of the providers those without a key
+/// stand where their models would. What needs an account is not listed without one: the page says so instead.
+pub fn models_list(facts: ModelListFacts<'_>, query: &str, catalog: &I18nCatalog) -> ModelListView {
+    let ModelListFacts { models, lists, providers, purse, unlisted, outdated, now, offset } = facts;
+    let offered = lists.platform_list.as_deref();
+    let price = |choice: &ModelChoice| match offered?.pricing.multipliers.get(&choice.key.model_id) {
+        _ if choice.key.source != ModelSource::Platform => None,
+        Some(price) => {
+            let [input, output] = price.figures();
+            Some(catalog.multiples(&input, &output))
+        }
+        None => Some(catalog.text(Message::ModelsListNoPrice).to_owned()),
+    };
     let needs_login = |choice: &ModelChoice| choice.unavailable == Some(SelectedInvalidReason::NeedsLogin);
     let fitting = models.choices.iter().zip(models_binding::picker_props(models, query).rows);
     let fitting = fitting.filter(|(choice, row)| !needs_login(choice) && feature_models::matches_query(row, query));
     let needle = query.trim().to_lowercase();
     let key_missing = catalog.text(Message::ModelsListKeyMissing);
-    let keyless = providers.iter().filter(|provider| !provider.configured).map(|provider| ProviderView {
-        id: provider.provider_id.clone(),
-        name: provider.provider_id.as_str().to_owned(),
-        vendor: Some(vendor(provider.provider_id.as_str())),
-        model: None,
+    let keyless = providers.iter().filter(|provider| !provider.configured).map(|provider| {
+        let id = provider.provider_id.as_str();
+        let listed = lists.byok_list.as_deref().and_then(|list| list.provider(id));
+        ProviderView {
+            id: provider.provider_id.clone(),
+            name: listed.map_or(id, |listed| &listed.name).to_owned(),
+            vendor: Some(vendor(listed.map_or(id, |listed| &listed.brand))),
+            model: listed.and_then(ByokCatalogEntryV2::tested).map(|model| model.as_str().to_owned()),
+        }
     });
-    let keyless =
-        keyless.filter(|provider| format!("{} {key_missing}", provider.name).to_lowercase().contains(&needle));
-    let mut rows: Vec<ModelRowView> = fitting.map(|(choice, _)| ModelRowView::Model(model_view(choice))).collect();
+    let keyless = keyless.filter(|ProviderView { id, name, model, .. }| {
+        let known_by = [name, id.as_str(), model.as_deref().unwrap_or_default(), key_missing];
+        known_by.into_iter().any(|name| name.to_lowercase().contains(&needle))
+    });
+    let shown = |choice: &ModelChoice| ModelView { price: price(choice), ..model_view(choice) };
+    let mut rows: Vec<ModelRowView> = fitting.map(|(choice, _)| ModelRowView::Model(shown(choice))).collect();
     rows.extend(keyless.map(ModelRowView::NeedsKey));
     rows.sort_by_key(|row| {
         let id = match row {
@@ -1198,7 +1238,19 @@ pub fn models_list(
         };
         providers.iter().position(|provider| provider.provider_id.as_str() == id.strip_suffix("-byok").unwrap_or(id))
     });
-    ModelListView { query: query.to_owned(), rows, needs_login: models.choices.iter().any(needs_login) }
+    let outdated = outdated.map(|(since, why)| {
+        let since = providers_binding::kept_since(since, now, offset, catalog);
+        format!("{since} · {}", catalog.text(providers_binding::why_unlisted(why)))
+    });
+    ModelListView {
+        query: query.to_owned(),
+        rows,
+        price_basis: offered.map(|list| catalog.filled(Message::ModelsListBasis, list.price_basis())),
+        is_unfetched: offered.is_none() && purse != PurseView::SignedOut,
+        purse,
+        unlisted,
+        outdated,
+    }
 }
 
 /// The model of the chat, with the `list` of them while it is open.
@@ -1208,8 +1260,10 @@ pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> Mode
         known.unwrap_or_else(|| ModelView {
             key: key.clone(),
             name: key.model_id.as_str().to_owned(),
+            supplier: None,
             vendor: None,
             thinks: false,
+            price: None,
             unavailable: None,
         })
     });
@@ -1298,7 +1352,7 @@ pub fn figures_view(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId};
-    use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+    use codepuppy_contracts::models::{ModelId, ModelKey, ProviderId};
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
@@ -1309,6 +1363,7 @@ mod tests {
     use codepuppy_session::tool_display::TrustedBindingSet;
     use codepuppy_session::{InboxEvent, QueuedPrompt};
     use codepuppy_ui::{ChoiceLabel, Locale};
+    use feature_account::{PlanView, QuotaView};
     use serde_json::{Value, json};
 
     use super::*;
@@ -1319,6 +1374,31 @@ mod tests {
 
     const fn from(began: i64) -> Span {
         Span { began: Some(at(began)), ended: None }
+    }
+
+    /// A membership is told with what is left of it, not as if there were always enough.
+    #[test]
+    fn the_purse_says_what_stands_against_the_account_before_what_it_has() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let week = QuotaView {
+            used: 1_000,
+            limit: 1_000,
+            left: String::from("剩余 0 额度"),
+            reset: String::from("12 月 26 日重置"),
+        };
+        let pro = PlanView { name: String::from("Pro"), week };
+        let has = |plan| Loaded::Ready(OverviewView { balance: String::from("¥3.00"), plan });
+        let says = |access, has| purse_view(Some(access), has, &catalog);
+        let plan = String::from("Pro 会员 · 剩余 0 额度 · 12 月 26 日重置");
+        let balance = String::from("钱包余额 ¥3.00 · 按量扣费");
+        assert_eq!(says(PlatformAccess::Open, has(Some(pro))), PurseView::Plan(plan));
+        assert_eq!(says(PlatformAccess::Open, has(None)), PurseView::Balance(balance));
+        assert_eq!(says(PlatformAccess::NeedsCredit, has(None)), PurseView::Empty);
+        assert_eq!(says(PlatformAccess::NeedsLogin, Loaded::Loading), PurseView::SignedOut);
+        assert_eq!(says(PlatformAccess::Open, Loaded::Loading), PurseView::Reading);
+        let failed = Loaded::Failed(ChoiceLabel::Text(String::new()));
+        assert_eq!(says(PlatformAccess::Open, failed), PurseView::Unread);
+        assert_eq!(purse_view(None, has(None), &catalog), PurseView::Reading, "nobody knows yet who is signed in");
     }
 
     /// The chat `ses_1` with a message for each of `facts`, asked where nobody is said to have written it.
@@ -1390,6 +1470,7 @@ mod tests {
         let listed = ModelChoice {
             key: ModelKey { source: ModelSource::Platform, provider_id, model_id },
             name: String::from("DeepSeek V4 Flash"),
+            supplier: None,
             selectable: true,
             unavailable: None,
             traits: None,

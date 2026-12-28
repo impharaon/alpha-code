@@ -5282,7 +5282,7 @@ mod tests {
             let now = Some(host.core.borrow().kernel.clock.now_utc());
             let facts = CallFacts {
                 time: Span { began: now, ended: now },
-                connector_calls: Box::new([of_it]),
+                connector_calls: Some(Box::new(vec![of_it])),
                 ..CallFacts::default()
             };
             says(TimelineEvent::PartUpserted {

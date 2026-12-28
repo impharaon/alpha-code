@@ -66,10 +66,55 @@ pub struct PictureJob {
     pub cancel: CancellationToken,
 }
 
+/// The room a small picture is drawn in, in pixels. No side of it is zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureRoom {
+    /// All of the picture is seen in it.
+    Whole(u32, u32),
+    /// The picture covers it, and what stands out over it is not seen.
+    Covered(u32, u32),
+}
+
+impl PictureRoom {
+    /// How many pixels across and down become one, so that a picture of this size still has a pixel for each of the
+    /// room it is seen in.
+    fn step(self, width: u32, height: u32) -> usize {
+        let step = match self {
+            Self::Whole(across, down) => (width / across).max(height / down),
+            Self::Covered(across, down) => (width / across).min(height / down),
+        };
+        step.max(1) as usize
+    }
+}
+
+/// An image where it is only shown small.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmallPicture {
+    pub picture: Picture,
+    /// Width and height of the image itself.
+    pub size: (u32, u32),
+}
+
 /// The pixels of `source`, the verified bytes `job` names; `None` when they are no whole image of a type
 /// that is decoded, are too large, or the job was cancelled.
 pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
     pixels_of(source, &job.cancel)
+}
+
+/// The pixels of `source` with no more of them than the `rooms` need that it is seen in; `None` where
+/// [`decode_picture`] has none.
+pub fn decode_small(source: &[u8], rooms: &[PictureRoom]) -> Option<SmallPicture> {
+    let cancel = CancellationToken::default();
+    let (picture, size) = (pixels_of(source, &cancel)?, ImageSummary::of(source).size?);
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    let step = rooms.iter().map(|room| room.step(picture.width, picture.height)).min().unwrap_or(1);
+    if step == 1 {
+        return Some(SmallPicture { picture, size });
+    }
+    let sums = vec![[0; 4]; width.div_ceil(step)];
+    let mut canvas = Canvas { step, sums, ..Canvas::new(width, height, &cancel)? };
+    picture.rgba.chunks_exact(width * 4).try_for_each(|row| canvas.push(row))?;
+    Some(SmallPicture { picture: canvas.finish()?, size })
 }
 
 /// The same of any bytes.
@@ -660,6 +705,40 @@ pub(crate) mod tests {
         let (first, second) = picture.rgba.split_at(picture.width as usize * 4);
         assert!(first.chunks(4).all(|pixel| pixel == [200, 100, 0, 128]), "{:?}", &first[..4]);
         assert!(second.iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn a_small_picture_has_the_pixels_its_room_needs_and_says_how_large_the_image_is() {
+        let (sample, whole) = (include_bytes!("../samples/pillow-rgb.png"), PictureRoom::Whole);
+        let drawn_in = |rooms: &[PictureRoom]| {
+            let small = decode_small(sample, rooms).unwrap();
+            assert_eq!(small.size, (40, 24), "{rooms:?}");
+            (small.picture.width, small.picture.height)
+        };
+        let drawn = |room| drawn_in(&[room]);
+        // Never fewer pixels than the room has, and never more than the image.
+        for (room, expected) in [
+            (whole(80, 80), (40, 24)),
+            (whole(40, 24), (40, 24)),
+            (whole(20, 24), (20, 12)),
+            (whole(12, 12), (14, 8)),
+            (whole(1, 1), (1, 1)),
+            (PictureRoom::Covered(12, 12), (20, 12)),
+            (PictureRoom::Covered(12, 24), (40, 24)),
+            (PictureRoom::Covered(1, 1), (2, 1)),
+        ] {
+            assert_eq!(drawn(room), expected, "{room:?}");
+        }
+        assert_eq!(drawn_in(&[whole(1, 1), whole(20, 24)]), (20, 12), "there are enough for each of them");
+        // Four pixels of the image are one of it, in the middle of their colours.
+        let (large, small) = (decoded(sample).unwrap(), decode_small(sample, &[whole(20, 12)]).unwrap().picture);
+        let mean = |channel: usize| {
+            let of = |x: usize, y: usize| u32::from(large.rgba[(y * 40 + x) * 4 + channel]);
+            (of(0, 0) + of(1, 0) + of(0, 1) + of(1, 1) + 2) / 4
+        };
+        assert_eq!([0, 1, 2].map(|channel| u32::from(small.rgba[channel])), [0, 1, 2].map(mean));
+        assert_eq!(decode_small(&sample[..sample.len() / 2], &[whole(20, 12)]), None);
+        assert_eq!(decode_small(&bytes_of(GIF), &[whole(20, 12)]), None, "of a type that is not decoded");
     }
 
     #[test]

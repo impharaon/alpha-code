@@ -12,11 +12,10 @@ use codepuppy_ui::components::{
 use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, nodes};
 
 use crate::{
-    ADD, ADD_ROWS, ATTACHED_FILES, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER,
-    ExecutionView, FOLDER, FOLDERS, HELD, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH,
-    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING,
-    REJECTED, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, comments, models,
-    record, turns,
+    ADD, ADD_ROWS, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER, ExecutionView, FOLDER,
+    FOLDERS, HELD, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH, OffersView, PLAN, PLAN_COMMAND,
+    PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING, REJECTED, SEND, STOP,
+    SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, attachments, comments, models, record,
 };
 
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
@@ -307,11 +306,6 @@ pub(crate) fn node(props: &ViewProps, catalog: &I18nCatalog) -> Node {
         _ if props.plan.is_on => Message::ComposerPlaceholderPlan,
         _ => Message::ConversationComposerPlaceholder,
     };
-    let files = props.attachments.iter().enumerate().map(|(index, file)| {
-        let key = format!("{ATTACHED_FILES}#{index}");
-        let chip = turns::chip(key.clone(), file);
-        chip.remove(format!("{key}:remove"), Message::ConversationRemoveAttachment, (ATTACHED_FILES, index)).into()
-    });
     let wide = tier(props, is_first).into_iter().chain(plan(props, catalog)).collect();
     let tools = nodes![
         add(props, is_first),
@@ -331,12 +325,22 @@ pub(crate) fn node(props: &ViewProps, catalog: &I18nCatalog) -> Node {
         .placeholder(placeholder)
         .active(marked)
         .queue(queue(props, catalog).into_iter().collect())
-        .attachments(files.collect())
         .notice(notice(props).into_iter().map(Node::from).collect())
         .tools(tools)
         .tools_end(end.collect())
         .tray(nodes![tray(props, is_first)])
-        .list(list.into_iter().map(Node::from).chain([tier_ask()]).collect());
+        .list(list.into_iter().map(Node::from).chain([tier_ask()]).chain(attachments::large(props)).collect());
+    let composer = match props.attachments.len() {
+        0 => composer,
+        count => {
+            let label = catalog.filled(Message::ConversationAttachments, &count.to_string());
+            composer.attachments(label, attachments::attached(props, catalog))
+        }
+    };
+    let composer = match attachments::route(props, catalog) {
+        Some((route, words)) => composer.route(route, words),
+        None => composer,
+    };
     let composer = match props.comments.len() {
         0 => composer,
         count => {

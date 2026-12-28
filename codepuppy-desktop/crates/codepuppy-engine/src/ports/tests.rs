@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2426,6 +2426,62 @@ fn a_chat_says_how_full_it_is_and_gives_all_of_it_out() {
     assert_eq!((&document["session"], &document["messages"]), (&info, &messages));
     let gone = SessionId::new("ses_2").unwrap();
     assert_eq!(engine.chat_record(&gone), Err(EngineReadError::SessionNotFound));
+}
+
+/// A file that was sent by its path is there as the engine took it in, whatever became of the file since
+/// (`FileAttachment` of `packages/schema/src/session-message.ts`).
+#[test]
+fn a_file_that_went_out_is_given_back_as_it_was_sent() {
+    let files = json!([
+        { "data": "aGk=", "mime": "text/plain", "source": { "type": "uri", "uri": "file:///work/a.txt" } },
+        { "data": "cGljdHVyZQ==", "mime": "image/png", "source": { "type": "uri", "uri": "file:///work/b.png" } },
+        { "data": "", "mime": "image/png", "source": { "type": "uri", "uri": "file:///work/c.png" } },
+    ]);
+    let stored = json!({ "id": "msg_1", "type": "user", "text": "look", "files": files });
+    let server = LoopbackServer::start(move |request| match request.target.as_str() {
+        "/api/session/ses_1/message/msg_1" => ok(stored.clone()),
+        "/api/session/ses_1/message/msg_2" => error(404, "MessageNotFoundError"),
+        _ => error(404, "SessionNotFoundError"),
+    });
+    let engine = external(&server);
+    let sent = |session: &str, message: &str, part: &str, limit| {
+        let part = PartId::new(part).unwrap();
+        engine.sent_file(&SessionId::new(session).unwrap(), &MessageId::new(message).unwrap(), &part, limit)
+    };
+    assert_eq!(sent("ses_1", "msg_1", "msg_1:file:1", 7), Ok(Some(b"picture".to_vec())));
+    assert_eq!(sent("ses_1", "msg_1", "msg_1:file:1", 6), Ok(None), "it is larger");
+    for part in ["msg_1:file:2", "msg_1:file:3", "msg_1:text:0", "msg_0:file:1"] {
+        assert_eq!(sent("ses_1", "msg_1", part, 100), Ok(None), "{part}");
+    }
+    assert_eq!(sent("ses_1", "msg_2", "msg_2:file:0", 100), Err(EngineReadError::Refused));
+    assert_eq!(sent("ses_2", "msg_1", "msg_1:file:0", 100), Err(EngineReadError::SessionNotFound));
+}
+
+/// Whoever attached a document is told when nobody can read it here.
+#[test]
+fn an_engine_says_where_the_readers_of_files_stand() {
+    use codepuppy_session::timeline::ReaderState::{Gone, Runs, Starts};
+
+    let server = LoopbackServer::start(|_| {
+        ok(json!([
+            { "name": "codepuppy-word", "status": { "status": "connected" } },
+            { "name": "codepuppy-excel", "status": { "status": "pending" } },
+            { "name": "codepuppy-powerpoint", "status": { "status": "failed", "error": "exited" } },
+            { "name": "codepuppy-video", "status": { "status": "disabled" } },
+            { "name": "docs", "status": { "status": "connected" } },
+        ]))
+    });
+    let listed = external(&server).connectors(&CanonicalDirectory::new("/work/repo").unwrap()).unwrap();
+    let expected = [
+        ("codepuppy-excel", Starts),
+        ("codepuppy-pdf", Gone),
+        ("codepuppy-powerpoint", Gone),
+        ("codepuppy-video", Gone),
+        ("codepuppy-word", Runs),
+    ];
+    assert_eq!(crate::reader_states(&listed), BTreeMap::from(expected));
+    let without = listed.into_iter().filter(|(name, _)| name == "docs").collect();
+    assert_eq!(crate::reader_states(&without), BTreeMap::new(), "it is still opening the folder");
 }
 
 // ── what an engine that is gone left ────────────────────────────────────────────────────────

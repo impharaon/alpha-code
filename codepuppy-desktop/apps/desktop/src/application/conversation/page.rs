@@ -9,6 +9,7 @@ use feature_customization::ItemRef;
 
 use super::*;
 use crate::application::frame::WindowTitle;
+use crate::bindings::conversation::ModelListFacts;
 use crate::bindings::sidebar::package_key;
 use crate::shell::SystemAsk;
 
@@ -99,8 +100,20 @@ impl HostCore {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
         }
         let list = state.summary.composer_picker_open.then(|| {
-            let (query, keyed) = (state.parts.models().picker_query(), self.start.account_known());
-            conversation_binding::models_list(models, &self.models.byok_rows(keyed), query, &catalog)
+            let (is_known, now) = (self.start.account_known(), self.kernel.clock.now_utc());
+            let access = self.models.platform_access().filter(|_| is_known);
+            let purse = conversation_binding::purse_view(access, self.account.overview(catalog.locale()), &catalog);
+            let facts = ModelListFacts {
+                models,
+                lists: self.models.catalog_facts(),
+                providers: &self.models.byok_rows(is_known),
+                purse,
+                unlisted: self.models.unlisted(),
+                outdated: self.models.outdated_platform(now),
+                now,
+                offset: self.shell.offset_at(now),
+            };
+            conversation_binding::models_list(facts, state.parts.models().picker_query(), &catalog)
         });
         props.models = conversation_binding::models_view(models, list);
         if let Some(key) = self.draft_key(window) {
@@ -114,6 +127,7 @@ impl HostCore {
             let is_due = self.server.is_history_due(session);
             props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
         }
+        self.show_files(&mut props, state, models);
         props
     }
 
@@ -146,8 +160,9 @@ impl DesktopHost {
             }
             PageAction::OpenConfiguration => self.core.borrow_mut().open_configuration(window),
             PageAction::ToggleModels => {
-                // The list opens with all of them.
+                // The list opens with all of them, and with what there is now to pay them from.
                 self.picker_action(window, PickerAction::SetSearchQuery(String::new()))?;
+                self.core.borrow_mut().account_seen_again();
                 self.models_action(window, ModelsAction::TogglePicker)
             }
             PageAction::SelectModel(model) => self.picker_action(window, PickerAction::Select(model)),
@@ -159,10 +174,17 @@ impl DesktopHost {
                 self.picker_action(window, PickerAction::EditByokKey(provider))
             }
             PageAction::SignIn => self.run_command(window, Command::AccountSignIn),
-            PageAction::OpenAccount => self.run_command(window, Command::SurfaceAccount),
             PageAction::TopUp => self.core.borrow_mut().open_web(window, WebPage::TopUp),
             PageAction::PayOver => self.core.borrow_mut().open_web(window, WebPage::Account),
             PageAction::OpenSettings => self.run_command(window, Command::SurfaceSettings),
+            PageAction::ReadAccount => {
+                self.core.borrow_mut().look_at_account();
+                Ok(())
+            }
+            PageAction::ReadLists => {
+                self.core.borrow_mut().ask_for_lists();
+                Ok(())
+            }
             PageAction::TogglePlan => self.core.borrow_mut().turn_plan(window),
             PageAction::OpenFolder(folder) => {
                 self.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.as_str().to_owned() })

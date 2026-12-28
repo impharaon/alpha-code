@@ -31,18 +31,21 @@ use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_session::EngineControl;
 use codepuppy_ui::components::{
-    Component, TurnStep, TurnStepState, menu_item_key, offer_row_key, palette_row_key, queued_menu_key,
+    AttachedPicture, AttachmentChip, Component, PictureDialog, TurnStep, TurnStepState, menu_item_key, offer_row_key,
+    palette_row_key, queued_menu_key,
 };
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node};
+use codepuppy_ui::system::png_of;
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, Tone};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{
-    ADD, ADD_ROWS, APPROVAL, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES,
-    EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, GOES_BACK, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, QUEUE, REVERTED,
-    REVERTED_DETAIL, STOP, UNDO_EDIT, elicitation_page,
+    ADD, ADD_ROWS, APPROVAL, ATTACHED_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS,
+    CONTEXT_SOURCES, EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, GOES_BACK, HELD, INFO_BUTTON, INFO_FIGURES, LARGE_PICTURE,
+    OFFERS, PLAN, QUEUE, REVERTED, REVERTED_DETAIL, STOP, UNDO_EDIT, elicitation_page,
 };
 use production::poll_until;
 use serde_json::{Value, json};
@@ -1813,6 +1816,159 @@ fn files_come_from_the_dialog_and_from_the_clipboard() {
     assert_eq!(names, ["codepuppy-attachment.json", "pasted image.png", "notes.txt"]);
     assert!(files[1]["uri"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"), "{files}");
     assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+    quit(host, vec![rt]);
+}
+
+/// The files of the messages on screen, by the keys they are drawn at.
+fn sent_files(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let is_file = |key: &String| {
+        let at = key.strip_prefix("conversation/item-").and_then(|key| key.rsplit_once(":file:"));
+        at.is_some_and(|(_, at)| at.parse::<usize>().is_ok())
+    };
+    rt.elements().into_iter().filter_map(|info| info.key).filter(is_file).collect()
+}
+
+/// A picture that goes along is there to see: small over the text and in its message, large when it is pressed. Over the
+/// text it says how the chosen model gets it. In its message it is what was sent, whatever stands at its place since.
+#[test]
+fn a_picture_that_goes_along_is_seen_small_and_large() {
+    /// How wide and high the picture at `key` is, once it is there to see.
+    fn seen(rt: &Runtime<WindowShell>, key: &str) -> Option<(u32, u32)> {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        let shown = page.component::<AttachedPicture>(key)?;
+        shown.picture.as_ref().and(shown.size)
+    }
+    let world = World::new("chat-picture");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let path = PathBuf::from(world.directory().as_str()).join("page.png");
+    let draw = |width: u32, height: u32| {
+        let rgba = [200, 40, 60, 255].repeat((width * height) as usize);
+        std::fs::write(&path, png_of(width, height, &rgba).unwrap()).unwrap();
+    };
+    draw(1_000, 600);
+    attach(&mut rt, &path);
+    let over = format!("{ATTACHED_FILES}#0");
+    until(&mut rt, "the small picture", |rt| seen(rt, &over) == Some((1_000, 600)));
+    let told = said(&rt, Message::ConversationPicturesTold).replace("{}", "1");
+    assert!(rt.elements().iter().any(|info| info.text.as_ref() == Some(&told)), "{told}");
+
+    // How wide it is, and how many pixels there are for that.
+    let large = |rt: &Runtime<WindowShell>| {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        let large = page.component::<PictureDialog>(LARGE_PICTURE)?;
+        Some((large.size.0, large.picture.width))
+    };
+    press(&mut rt, &format!("{over}:open"));
+    until(&mut rt, "the large picture", |rt| large(rt) == Some((1_000, 1_000)));
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(large(&rt), None);
+    // It was painted over, and is attached once more. Another window has it in what is written there all the while.
+    let mut other = window(&host);
+    attach(&mut other, &path);
+    until(&mut other, "the small picture there", |rt| seen(rt, &over) == Some((1_000, 600)));
+    draw(40, 90);
+    rt.drop_files(vec![path.clone()], None);
+    until(&mut rt, "what it is now", |rt| seen(rt, &over) == Some((40, 90)));
+
+    let session = sent(&world, &mut rt, "look at this");
+    let [file] = <[String; 1]>::try_from(sent_files(&rt)).unwrap();
+    assert_eq!(seen(&rt, &file), Some((40, 90)), "it was there all the while");
+    draw(10, 10);
+    quit(host, vec![rt, other]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "the picture that was sent", |rt| seen(rt, &file) == Some((40, 90)));
+    press(&mut rt, &format!("{file}:open"));
+    assert_eq!(large(&rt), Some((40, 40)));
+    press(&mut rt, &format!("{LARGE_PICTURE}:close"));
+    assert_eq!(large(&rt), None);
+    quit(host, vec![rt]);
+}
+
+/// A document says what became of it: it waits for the assistant, was read, was left out as the turn ended, or cannot be
+/// read as nothing here does. A press asks for it in the composer, with the file and behind what is written there, and
+/// the user sends that.
+#[test]
+fn a_document_nobody_read_says_so_and_is_asked_for_again() {
+    /// What is said of the file at `key`, and the sign before it.
+    fn told(rt: &Runtime<WindowShell>, key: &str) -> Option<(&'static str, Option<Tone>)> {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        let chip = page.component::<AttachmentChip>(key)?;
+        let Some(ChoiceLabel::Message(words)) = chip.detail else { return None };
+        Some((words, chip.mark))
+    }
+    const READER: &str = "codepuppy-pdf";
+    let world = World::new("chat-document");
+    world.engine.offers_local(READER);
+    world.engine.state().connectors.insert(READER.to_owned(), "connected");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let plan = PathBuf::from(world.directory().as_str()).join("plan.pdf");
+    std::fs::write(&plan, b"%PDF-1.4 plan").unwrap();
+    attach(&mut rt, &plan);
+    let local = Some(Message::ConversationAttachmentLocal.key());
+    until(&mut rt, "that it is read here", |rt| said_of_file(rt, 0) == local);
+
+    let kept = Some((Message::ConversationAttachmentKept.key(), None));
+    let unread = Some((Message::ConversationAttachmentNotRead.key(), Some(Tone::Warning)));
+    let session = send(&world, &mut rt, "look at this");
+    let first = sent_files(&rt).remove(0);
+    until(&mut rt, "that it waits", |rt| told(rt, &first) == kept);
+    world.engine.end_turn(&session);
+    until(&mut rt, "that nobody read it", |rt| told(rt, &first) == unread);
+
+    fill(&mut rt, COMPOSER, "the third page first");
+    press(&mut rt, &format!("{first}:ask"));
+    let asks = said(&rt, Message::ConversationReadRequest).replace("{}", "plan.pdf");
+    let asks = format!("the third page first\n\n{asks}");
+    assert_eq!((value(&rt, COMPOSER), attached(&rt)), (asks.clone(), vec![String::from("plan.pdf")]));
+    press(&mut rt, &format!("{first}:ask"));
+    assert_eq!((value(&rt, COMPOSER), attached(&rt).len()), (asks.clone(), 1), "a second press asks for nothing else");
+    assert_eq!(world.engine.prompts(), 1, "the user sends it");
+    until(&mut rt, "the end of the look at it", |rt| said_of_file(rt, 0) == local);
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the request", |rt| world.engine.prompts_of(&asks) == 1 && sent_files(rt).len() == 2);
+    let second = sent_files(&rt).remove(1);
+    until(&mut rt, "that it waits", |rt| told(rt, &second) == kept);
+
+    // The assistant reads the copy that went with this message.
+    let record = last_prompt(&world)["files"][0]["uri"].as_str().unwrap().to_owned();
+    let record: Value = serde_json::from_slice(&attachment_bytes(&record, 4_096).unwrap()).unwrap();
+    let copy = format!("{}/.codepuppy/{}", world.directory().as_str(), record["path"].as_str().unwrap());
+    let display = json!({
+        "identity": { "source": "mcp", "origin": READER, "name": "read_pdf" }, "technicalId": "read_pdf",
+        "authority": { "kind": "not-asserted" }
+    });
+    let of = |more: Value| {
+        let mut data = json!({ "sessionID": session, "assistantMessageID": "msg_reads", "id": "call_1" });
+        data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        data
+    };
+    let mut engine = world.engine.state();
+    engine.publish("session.step.started", &of(json!({})), &session);
+    engine.publish("session.tool.input.started", &of(json!({ "name": "read_pdf" })), &session);
+    engine.publish("session.tool.called", &of(json!({ "input": { "path": copy } })), &session);
+    let answer = json!([{ "type": "text", "text": "{\"path\":\"/plan.pdf\",\"pages\":[\"friday\"]}" }]);
+    let success = json!({ "metadata": { "codepuppyDisplay": display }, "content": answer });
+    engine.publish("session.tool.success", &of(success), &session);
+    drop(engine);
+    let read = Some((Message::ConversationAttachmentRead.key(), Some(Tone::Success)));
+    until(&mut rt, "that it was read", |rt| told(rt, &second) == read);
+    assert_eq!(told(&rt, &first), unread, "the other one was not");
+
+    let mut engine = world.engine.state();
+    engine.connectors.insert(READER.to_owned(), "failed");
+    engine.publish("mcp.status.changed", &json!({ "server": READER }), &session);
+    drop(engine);
+    let gone = Some((Message::ConversationAttachmentNoReader.key(), Some(Tone::Danger)));
+    until(&mut rt, "that nothing reads it", |rt| told(rt, &first) == gone);
+    assert_eq!(told(&rt, &second), read, "what was read stays read");
+    world.engine.end_turn(&session);
     quit(host, vec![rt]);
 }
 

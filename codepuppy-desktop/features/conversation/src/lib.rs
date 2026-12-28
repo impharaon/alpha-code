@@ -6,6 +6,7 @@
 //! over the composer and never traps focus (#1478): the chat, the tabs and the composer stay usable.
 #![forbid(unsafe_code)]
 
+mod attachments;
 mod comments;
 mod composer;
 mod elicitation;
@@ -34,11 +35,12 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Picture, TaskList, Text, markdown_block, markdown_link,
+    OfferLook, Picture, PictureRoute, TaskList, Text, markdown_block, markdown_link,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
 
+pub use attachments::{AttachmentChipView, ChipStatus, FileNote, LARGE_PICTURE, LargePictureView, PictureView};
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SOURCE, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT,
@@ -49,7 +51,7 @@ pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use installs::{InstallHelp, InstallView};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
-    ProviderView,
+    ProviderView, PurseView,
 };
 pub use record::tools;
 pub use turns::{item_key, turn_key};
@@ -369,27 +371,6 @@ pub struct ToolCardView {
     pub connector_calls: Vec<ConnectorCallView>,
     /// The tasks these go on with.
     pub tasks: Vec<TaskView>,
-}
-
-/// What an attachment chip says about its file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChipStatus {
-    /// An ordinary file, nothing pending.
-    Plain,
-    Reading,
-    /// An audio or video transcript is being made (#233).
-    Transcribing,
-    TranscriptReady,
-    /// The transcript failed; the file is still sent as is.
-    TranscriptFailed,
-}
-
-/// One attached file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttachmentChipView {
-    pub url: String,
-    pub name: String,
-    pub status: ChipStatus,
 }
 
 /// One row of a chat: a part of one of its messages.
@@ -764,6 +745,10 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// How the model that is chosen gets the pictures among them.
+    pub picture_route: PictureRoute,
+    /// The picture that is looked at large, of a message or over the text.
+    pub looks_at: Option<LargePictureView>,
     /// What goes along about lines of the changes.
     pub comments: Vec<CommentChipView>,
     /// The list over the composer; `None` while it is closed.
@@ -833,6 +818,8 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            picture_route: PictureRoute::Unsure,
+            looks_at: None,
             comments: Vec::new(),
             offers: None,
             context: None,
@@ -973,8 +960,16 @@ pub enum FeatureAction {
     ToggleInfo,
     ExportMarkdown,
     ExportJson,
-    /// Take the attachment with this URL off the draft.
+    /// Take the attachment with this address off the draft.
     RemoveAttachment(String),
+    /// Look at the picture of this file large ([`AttachmentChipView::id`]).
+    OpenPicture(String),
+    ClosePicture,
+    /// Ask the assistant to read this file of a message, with the file once more: the user sends that.
+    AskToRead {
+        message: MessageId,
+        part: PartId,
+    },
     /// Go to the line this one of [`ViewProps::comments`] is about.
     ShowComment(CommentId),
     RemoveComment(CommentId),
@@ -1029,6 +1024,8 @@ impl FeatureAction {
             | Self::ExportMarkdown
             | Self::ExportJson
             | Self::RemoveAttachment(_)
+            | Self::OpenPicture(_)
+            | Self::AskToRead { .. }
             | Self::RemoveComment(_)
             | Self::SelectTier(_) => &[DrawnFor::Chat],
             Self::ReconcileNow
@@ -1036,6 +1033,7 @@ impl FeatureAction {
             | Self::OpenBlock { .. }
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
+            | Self::ClosePicture
             | Self::ToggleContext
             | Self::ToggleInfo
             | Self::ShowComment(_)
@@ -1068,12 +1066,15 @@ pub enum PageAction {
     /// Get the models that wait for that.
     SignIn,
     /// Get the models that wait for money.
-    OpenAccount,
     /// Pay something in, on the page of the platform for that.
     TopUp,
     /// Go on beyond what the plan gives, which is allowed on the page of the account.
     PayOver,
     OpenSettings,
+    /// Ask again what the account has.
+    ReadAccount,
+    /// Ask again which models there are.
+    ReadLists,
     TogglePlan,
     /// Begin the next chat in this folder.
     OpenFolder(CanonicalDirectory),
@@ -1115,10 +1116,11 @@ impl PageAction {
             | Self::AddProvider
             | Self::EnterKey(_)
             | Self::SignIn
-            | Self::OpenAccount
             | Self::TopUp
             | Self::PayOver
             | Self::OpenSettings
+            | Self::ReadAccount
+            | Self::ReadLists
             | Self::OpenFolder(_)
             | Self::ChooseFolder
             | Self::OpenPlugins
@@ -1273,6 +1275,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     if let Some(action) = page_action(props, intent) {
         return Some(FeatureAction::Page(action));
     }
+    if let Some(action) = attachments::intent_action(props, intent) {
+        return Some(action);
+    }
     match intent {
         UiIntent::Command(GO_ON_COMMAND) => ending::can_go_on(props).then_some(FeatureAction::GoOn),
         UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
@@ -1326,9 +1331,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: OFFERS, index } => {
             let mut lines = props.offers.as_ref()?.groups.iter().flat_map(|group| &group.lines);
             lines.nth(index).filter(|line| line.enabled).map(|_| FeatureAction::PickOffer(index))
-        }
-        UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
-            props.attachments.get(index).map(|file| FeatureAction::RemoveAttachment(file.url.clone()))
         }
         UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {

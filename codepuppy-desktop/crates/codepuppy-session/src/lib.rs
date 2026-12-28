@@ -888,6 +888,11 @@ pub enum Command {
         key: DraftKey,
         typed: String,
     },
+    /// This goes behind what the draft says, unless it ends with it already.
+    AddToDraft {
+        key: DraftKey,
+        words: String,
+    },
     /// The user took the last character away.
     DeleteBackward {
         key: DraftKey,

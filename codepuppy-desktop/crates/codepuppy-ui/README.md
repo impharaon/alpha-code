@@ -108,6 +108,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .padding(0) .place(..) .closes_on_press()`; a page that holds it open itself says `.open(is_open, toggle)`. |
 | `Tooltip::new(child, words)` | A few words about what has none. An `IconButton` and a blocked control have theirs already. |
 | `Dialog::new(key, title)` | Something to fill in or to read: `.size(DialogSize::Large) .description(..) .children(..) .footer(nodes![ghost, primary]) .close(..)`. |
+| `PictureDialog::new(key, name, pixels, size)` | A picture as large as it is and the window lets it be, always whole: `.caption(..) .close(..)`. |
 | `AlertDialog::new(key, title, description)` | Asks before what cannot be undone: `.danger() .confirm(label, intent) .cancel(intent) .busy(..) .error(..)`. |
 | `ConsentDialog::new(key, title, items)` | What someone else wants to be allowed, `ConsentItem` by `ConsentItem`: `.allow(..) .deny(..)`. |
 | `Sheet::new(key, title)` | Details from the right edge: `.children(..) .footer(..) .close(..)`. |
@@ -201,15 +202,17 @@ One block with the text, what goes along with it, and its controls. The page giv
 
 | Component | Use |
 | --- | --- |
-| `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(..) .comments(label, chips) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
+| `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(label, files) .route(PictureRoute::Seen, words) .comments(label, chips) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
 | `ComposerTray::new(key, children)` | The strip under it: `ComposerChip`s `.in_tray()`. |
 | `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus, `::ring(key, 40, label)` for how full something is. |
 | `SendButton::new(key, label, SendState::Ready)` | The round button that sends, or stops while an answer is written. |
 | `ComposerFold::wide(key, composer, children)`, `::narrow(..)` | What is there only while the composer is wide, or only while it is narrow. |
 | `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .under(is_first_page)`, as wide as `.least(360)` or more, or `.wide(340)` whatever is in it. `.marks_first()` when Return is to take the first row at once, `.open(is_open, toggle)` when the page keeps that itself. |
-| `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. One that cannot be chosen yet is `.muted(true)`, and its `.press(..)` helps to get it. |
+| `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`; `::Lacking(title, notice)` over rows that are not all there and `::Empty(title, words)` in place of rows still to come. A row `.asks(dialog)` opens an `AlertDialog` first. One that cannot be chosen yet is `.muted(true)`, and its `.press(..)` helps to get it. |
+| `PanelNotice::new(key, tone, words)` | A line in a panel with at most one button, `.action(key, label, press)`: how things stand, in its `.head(..)`, or what there is to know of the list, `.foot()`, in its `.foot(..)`. |
 | `OfferList::new(key, label, composer, groups, marked)` | What a `/` or an `@` offers: `OfferGroup::new(title, rows)`, `OfferRow::new(OfferIcon::File, name, OfferLook::Path).detail(..).tag(..)`. |
-| `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.press(key, intent)` when it opens something, `.sent()` in a message. `.small(icon)` is the low one of a comment on a line. |
+| `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .size(..) .detail(..) .remove(key, label, press)`; `.press(key, intent)` when it opens something. In a message it is `.sent()`, and says what became of it with a sign before the words, `.mark(Some(Tone::Success))`, and what helps after them, `.way(key, label, press)`. `.small(icon)` is the low one of a comment on a line. |
+| `AttachedPicture::new(key, name)` | A picture that goes along: `.picture(pixels, size)` as soon as it is read, `.place(PicturePlace::Alone)` in a message, `.route(..)` for how the model gets it, `.open(key, label, press) .remove(key, label, press)`. |
 | `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. `.clear(press)` takes all of it back, once there are two. |
 | `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
 | `QuestionCard::new(key, label, questions)` | What the assistant asks, over the composer: `QuestionPart::new(key, words, answers).kicker(..).help(..)` for each question. Its buttons `.submit(button)` and `.dismiss(button)` stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
@@ -224,7 +227,7 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 
 | Component | Use |
 | --- | --- |
-| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .comments(label, cards) .edit(key, label, press)`, and under it as what, with which model and when: `.meta(..) .dot(ModeDot::Tier(look))`. |
+| `QuestionBubble::new(key, text)` | What the user wrote: `.pictures(..) .files(..) .comments(label, cards) .edit(key, label, press)`, and under it as what, with which model and when: `.meta(..) .dot(ModeDot::Tier(look))`. |
 | `CommentCard::new(key, comment)` | A comment on a line of the changes that went with a message: its place, the line, all of what was written. |
 | `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..) .took(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status) .answering(is_answering) .since(began)`. |
 | `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .since(began) .end(..) .detail(vec![StepDetail::Command { line, wrote }]) .steps(..)`. |

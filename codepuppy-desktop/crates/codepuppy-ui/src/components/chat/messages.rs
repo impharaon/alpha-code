@@ -46,7 +46,7 @@ pub struct QuestionBubble {
     pub edit: Option<(NodeKey, ChoiceLabel, UiIntent)>,
     /// What the comments are called together.
     pub comments: Option<ChoiceLabel>,
-    pub places: Places<2>,
+    pub places: Places<3>,
 }
 
 impl QuestionBubble {
@@ -93,6 +93,8 @@ impl QuestionBubble {
     places! {
         /// The files that went with it: [`super::AttachmentChip`]s in the look of a message.
         fn files => 0;
+        /// The pictures that went with it, before the other files: [`super::AttachedPicture`]s.
+        fn pictures => 2;
     }
 }
 
@@ -124,10 +126,12 @@ impl Part for QuestionBubble {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let files = self.places.at(0);
-        let files = (!files.is_empty()).then(|| {
-            let files = draw.nodes(files);
-            row().flex_wrap().justify_end().gap(6.0).max_w_frac(WIDEST).children(files)
+        let files = [2, 0].map(|at| {
+            let files = self.places.at(at);
+            (!files.is_empty()).then(|| {
+                let files = draw.nodes(files);
+                row().role(Role::List.aria()).flex_wrap().justify_end().gap(6.0).max_w_frac(WIDEST).children(files)
+            })
         });
         let bubble = (!self.text.is_empty()).then(|| {
             let style = draw.style(TextSize::Body, Weight::Regular);
@@ -170,7 +174,7 @@ impl Part for QuestionBubble {
             .items_end()
             .gap(6.0)
             .hover_group()
-            .children(files)
+            .children(files.into_iter().flatten())
             .children(comments)
             .children(bubble)
             .child(line)

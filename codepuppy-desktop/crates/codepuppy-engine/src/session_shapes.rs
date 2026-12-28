@@ -16,6 +16,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_platform::network::cloud::attachment::decoded_size;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
@@ -30,6 +31,7 @@ use crate::attached;
 
 pub(crate) mod failure;
 mod installs;
+mod readings;
 mod results;
 mod writes;
 pub(crate) use writes::writes_of;
@@ -159,21 +161,40 @@ pub(crate) fn error_part_id(message: &str) -> String {
     format!("{message}:error")
 }
 
+fn file_part_id(message: &str, index: usize) -> String {
+    format!("{message}:file:{index}")
+}
+
+/// What the timeline calls the file at `index` among those that go out with `message`: they keep their order.
+pub fn file_part(message: &MessageId, index: usize) -> Option<PartId> {
+    PartId::new(file_part_id(message.as_str(), index)).ok()
+}
+
+/// The file of `message`, as the engine stores it, that the timeline has as `part`.
+pub(crate) fn file_of<'a>(message: &'a Value, part: &PartId) -> Option<&'a Value> {
+    let (id, files) = (text(message, "id")?, message.get("files")?.as_array()?);
+    files.iter().enumerate().find(|(index, _)| file_part_id(id, *index) == part.as_str()).map(|(_, file)| file)
+}
+
 fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
     let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let attachment = |(index, file): (usize, &Value)| {
         let recorded =
             text(file, "name").zip(text(file, "data")).and_then(|(name, data)| attached::recorded(name, data));
         if let Some(recorded) = recorded {
-            return part(format!("{message_id}:file:{index}"), PartPayload::Attachment(recorded));
+            return part(file_part_id(message_id, index), PartPayload::Attachment(recorded));
         }
         let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
+        let data = text(file, "data");
         let url = match file.get("source").and_then(|source| text(source, "uri")) {
             Some(uri) => uri.to_owned(),
-            None => format!("data:{mime};base64,{}", text(file, "data")?),
+            None => format!("data:{mime};base64,{}", data?),
         };
+        // Of a folder only what is in it went along.
+        let size = data.filter(|_| mime != "application/x-directory").and_then(decoded_size);
         let filename = text(file, "name").map(str::to_owned);
-        part(format!("{message_id}:file:{index}"), PartPayload::Attachment(AttachmentPart { mime, url, filename }))
+        let sent = AttachmentPart { mime, url, filename, size, reader: None };
+        part(file_part_id(message_id, index), PartPayload::Attachment(sent))
     };
     files.iter().enumerate().filter_map(attachment).collect()
 }
@@ -361,6 +382,7 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
+    let readings = readings::readings_of(&report);
     let ToolReport { name, display, input, metadata, content, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
     let words = error.and_then(|error| text(error, "message"));
@@ -389,6 +411,9 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             (facts.work_model.is_some() || facts.child_session.is_some()).then(|| Box::new(facts))
         })
         .flatten();
+    let calls: Vec<_> = connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect();
+    let connector_calls = Some(calls).filter(|calls| !calls.is_empty()).map(Box::new);
+    let readings = Some(readings).filter(|readings| !readings.is_empty()).map(Box::new);
     Some(PartPayload::ToolCall(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
@@ -408,7 +433,8 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             made,
             install,
             subagent,
-            connector_calls: connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect(),
+            connector_calls,
+            readings,
         },
     }))
 }

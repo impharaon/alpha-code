@@ -142,6 +142,12 @@ fn sent(rt: &mut Runtime<Window>) -> Vec<UiIntent> {
 
 const GO: UiIntent = UiIntent::Command("sample.go");
 
+/// A picture in one colour.
+fn picture(width: u32, height: u32) -> Picture {
+    let rgba = [40, 80, 200, 255].repeat((width * height) as usize).into();
+    Picture { width, height, rgba }
+}
+
 fn choose(listbox: &'static str, index: usize) -> UiIntent {
     UiIntent::Choose { listbox, index }
 }

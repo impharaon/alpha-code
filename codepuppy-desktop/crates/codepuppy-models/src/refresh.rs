@@ -15,6 +15,8 @@ use crate::{CatalogError, EngineModelsSnapshot, StoredModels};
 
 /// How long a list is good for.
 const EVERY: Duration = Duration::from_secs(30 * 60);
+/// A list that is this old may lack what there is by now.
+const OLD_AFTER_MILLIS: i64 = 24 * 60 * 60 * 1_000;
 /// How long after one another a list that did not come at the start is tried again.
 const RETRIES: [Duration; 3] = [Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(30)];
 
@@ -245,6 +247,8 @@ pub struct ListRefresh {
     failure: Option<ListFailure>,
     /// The failure is not the last word: it is tried again in a moment.
     is_retrying: bool,
+    /// The user asked for it, and hears what became of that.
+    is_by_hand: bool,
 }
 
 impl ListRefresh {
@@ -264,6 +268,7 @@ impl ListRefresh {
 
     /// The user wants it now.
     pub const fn ask(&mut self, now: MonotonicInstant) {
+        self.is_by_hand = true;
         if !self.is_asked {
             self.due = Some((now, Duration::ZERO));
             self.retries = 0;
@@ -280,12 +285,14 @@ impl ListRefresh {
             return false;
         }
         self.is_asked = true;
+        // What comes around by itself is no answer to the user.
+        self.is_by_hand &= self.due.is_some_and(|(_, after)| after != EVERY);
         true
     }
 
     /// It came.
-    pub const fn came(&mut self, now: MonotonicInstant) {
-        *self = Self { due: Some((now, EVERY)), retries: 0, is_asked: false, failure: None, is_retrying: false };
+    pub fn came(&mut self, now: MonotonicInstant) {
+        *self = Self { due: Some((now, EVERY)), ..Self::default() };
     }
 
     /// It did not come because of `why`; `is_passing` when that may be over in a moment.
@@ -306,6 +313,14 @@ impl ListRefresh {
     /// Why the user has no newer list, once nothing tries by itself any more; and whether it is asked for again.
     pub fn trouble(&self) -> Option<(ListFailure, bool)> {
         self.failure.filter(|_| !self.is_retrying).map(|why| (why, self.is_asked))
+    }
+
+    /// Why there is no newer list than the one of `since`, where that is worth a word: the user asked for one, this
+    /// build cannot read it, or the one there is has become old. Not while it is asked for again.
+    pub fn outdated(&self, since: UtcTimestamp, now: UtcTimestamp) -> Option<ListFailure> {
+        let (why, _) = self.trouble().filter(|(_, is_asking)| !is_asking)?;
+        let is_old = now.epoch_millis().saturating_sub(since.epoch_millis()) >= OLD_AFTER_MILLIS;
+        (self.is_by_hand || why == ListFailure::NeedsUpdate || is_old).then_some(why)
     }
 }
 
@@ -360,6 +375,30 @@ mod tests {
 
         list.end();
         assert_eq!((list.trouble(), list.is_due(at(9_999))), (None, false), "nobody is signed in any more");
+    }
+
+    #[test]
+    fn the_list_of_today_is_used_without_a_word_unless_the_user_asked_for_a_newer_one() {
+        let hour = |hour: i64| UtcTimestamp::from_epoch_millis(hour * 3_600_000);
+        let mut list = ListRefresh::default();
+        list.came(at(0));
+        assert!(list.is_due(at(1_800)));
+        list.failed(at(1_801), ListFailure::Network, true);
+        assert_eq!(list.outdated(hour(0), hour(23)), None);
+        assert_eq!(list.outdated(hour(0), hour(24)), Some(ListFailure::Network), "it is a day old");
+
+        list.ask(at(1_900));
+        assert!(list.is_due(at(1_900)));
+        assert_eq!(list.outdated(hour(0), hour(24)), None, "it is on its way");
+        list.failed(at(1_901), ListFailure::Server, true);
+        assert_eq!(list.outdated(hour(0), hour(1)), Some(ListFailure::Server), "who asked is told");
+        assert!(list.is_due(at(3_701)));
+        list.failed(at(3_702), ListFailure::Server, true);
+        assert_eq!(list.outdated(hour(0), hour(1)), None, "nobody asked for this one");
+
+        assert!(list.is_due(at(5_502)));
+        list.failed(at(5_503), ListFailure::NeedsUpdate, false);
+        assert_eq!(list.outdated(hour(0), hour(1)), Some(ListFailure::NeedsUpdate), "no waiting mends that");
     }
 
     #[test]

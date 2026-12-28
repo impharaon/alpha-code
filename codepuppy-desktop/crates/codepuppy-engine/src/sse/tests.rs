@@ -10,7 +10,8 @@ use codepuppy_contracts::session::{
     PlannedTask, StepResult, TaskState,
 };
 use codepuppy_session::timeline::{
-    HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
+    FileReading, HistorySnapshot, MessageRole, PartContent, PartPayload, ReadingOutcome, SessionTimeline, Span,
+    TimelineEvent, TokenCount, TurnPhase,
 };
 use codepuppy_session::tool_display::{CallFacts, ToolProvenance, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, InboxEvent, OwnTools};
@@ -532,6 +533,43 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
     assert_eq!(took.collect::<Vec<_>>(), [Some(2_000), None, Some(2_000)], "a call counts from when it ran");
     let turn = live.turn_facts(&asked.id);
     assert_eq!((turn.time.millis(), turn.agent.as_deref()), (Some(15_000), Some("build")), "until it broke off");
+}
+
+/// A page without a word is told by what the reader answered, which the stream says as the history does.
+#[test]
+fn a_document_without_words_is_told_on_the_live_stream_too() {
+    let copy = "attachments/0f0e0d0c-0b0a-0908-0706-050403020100/扫描件.pdf";
+    let shown = json!({ "codepuppyDisplay": {
+        "identity": { "source": "mcp", "origin": "codepuppy-pdf", "name": "read_pdf" },
+        "technicalId": "read_pdf", "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+    } });
+    let of = |mut data: Value| {
+        (data["assistantMessageID"], data["id"]) = (json!("msg_b"), json!("call_1"));
+        data
+    };
+    let path = format!("/Users/a/project/.codepuppy/{copy}");
+    let answer = json!({ "path": path, "pages": ["", ""] }).to_string();
+    let content = json!([{ "type": "text", "text": answer }]);
+    let mut events = vec![
+        event("evt_1", "session.execution.started", json!({})),
+        event("evt_2", "session.step.started", of(json!({ "agent": "build", "started": 1 }))),
+        event("evt_3", "session.tool.input.started", of(json!({ "name": "read_pdf" }))),
+        event("evt_4", "session.tool.called", of(json!({ "input": { "path": path }, "executed": false }))),
+        event("evt_5", "session.tool.progress", of(json!({ "metadata": shown }))),
+    ];
+    let readings = |events: &[Value]| {
+        let timeline = timeline_of(&mut projector(), events);
+        let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+        call.display.facts.readings.as_deref().cloned().unwrap_or_default()
+    };
+    let reading = |outcome| vec![FileReading { url: format!(".codepuppy/{copy}"), outcome }];
+    assert_eq!(readings(&events), reading(ReadingOutcome::AtWork));
+    events.push(event(
+        "evt_6",
+        "session.tool.success",
+        of(json!({ "content": content, "metadata": shown, "executed": false })),
+    ));
+    assert_eq!(readings(&events), reading(ReadingOutcome::Blank));
 }
 
 /// Whatever ends an answer, the time it ended is known: the engine says so in its history.

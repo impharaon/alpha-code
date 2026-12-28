@@ -2,8 +2,8 @@
 
 use codepuppy_contracts::models::{ModelKey, ModelSource, ProviderId, ReasoningVariantId, SelectedInvalidReason};
 use codepuppy_ui::components::{
-    Button, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, ComposerChip, ComposerIcon, ComposerPanel, InlineNotice,
-    Mark, PanelSide, SearchField,
+    ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, ComposerChip, ComposerIcon, ComposerPanel, Mark, PanelNotice,
+    PanelSide, SearchField,
 };
 use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, Message, Node, Tone, UiIntent, nodes};
 
@@ -18,6 +18,11 @@ pub const MODEL_SEARCH: &str = "models/search";
 /// The list. Its rows count through all the groups.
 pub const MODELS: &str = "conversation/models";
 const ADD_COMMAND: &str = "conversation.models.add";
+const TOP_UP_COMMAND: &str = "conversation.models.top-up";
+const READ_ACCOUNT_COMMAND: &str = "conversation.models.read-account";
+const READ_LISTS_COMMAND: &str = "conversation.models.read-lists";
+/// The line that says from when the list is.
+const OUTDATED: &str = "conversation/models-outdated";
 /// How much the model thinks, and the levels there are.
 pub const EFFORT: &str = "conversation/effort";
 pub const EFFORTS: &str = "conversation/efforts";
@@ -29,10 +34,14 @@ const SOURCES: [ModelSource; 3] = [ModelSource::Platform, ModelSource::Byok, Mod
 pub struct ModelView {
     pub key: ModelKey,
     pub name: String,
+    /// What its supplier is called, where the user brings the key.
+    pub supplier: Option<String>,
     /// The vendor whose mark it has.
     pub vendor: Option<String>,
     /// Whether it thinks before it answers.
     pub thinks: bool,
+    /// What it costs beside the others, in words, where the list says it.
+    pub price: Option<String>,
     /// Why it cannot be chosen now.
     pub unavailable: Option<SelectedInvalidReason>,
 }
@@ -85,14 +94,38 @@ pub struct ModelsView {
     pub list: Option<ModelListView>,
 }
 
+/// What the models of the platform are paid from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PurseView {
+    /// Nobody said yet.
+    #[default]
+    Reading,
+    /// The account service did not say.
+    Unread,
+    SignedOut,
+    /// There is not enough to pay with.
+    Empty,
+    /// A membership: which one, what is left of it and until when, in words.
+    Plan(String),
+    /// The money there is, in words.
+    Balance(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelListView {
     /// What was typed into the search.
     pub query: String,
     /// What fits it.
     pub rows: Vec<ModelRowView>,
-    /// Whether there are more once the user signs in.
-    pub needs_login: bool,
+    pub purse: PurseView,
+    /// What the prices are measured by, in words.
+    pub price_basis: Option<String>,
+    /// Whether the models of the platform are still to come.
+    pub is_unfetched: bool,
+    /// Whose models could not be listed as they are now.
+    pub unlisted: Vec<ModelSource>,
+    /// From when the list of the platform is and why there is no newer one, in words, where that is worth any.
+    pub outdated: Option<String>,
 }
 
 impl ModelListView {
@@ -115,9 +148,9 @@ const fn reason(reason: SelectedInvalidReason) -> Message {
     }
 }
 
-fn row(row: &ModelRowView) -> ChoiceRow {
+fn row(row: &ModelRowView, catalog: &I18nCatalog) -> ChoiceRow {
     match row {
-        ModelRowView::Model(model) => model_row(model),
+        ModelRowView::Model(model) => model_row(model, catalog),
         ModelRowView::NeedsKey(provider) => {
             let mark = Mark::Provider(provider.vendor.clone().unwrap_or_default());
             let row = ChoiceRow::new(provider.name.clone()).mark(ChoiceMark::Vendor(mark)).muted(true);
@@ -130,38 +163,87 @@ fn row(row: &ModelRowView) -> ChoiceRow {
     }
 }
 
-fn model_row(model: &ModelView) -> ChoiceRow {
+fn model_row(model: &ModelView, catalog: &I18nCatalog) -> ChoiceRow {
     let ModelKey { source, provider_id, model_id } = &model.key;
     let id = match source {
         ModelSource::Platform => model_id.as_str().to_owned(),
-        ModelSource::Byok | ModelSource::Custom => format!("{} · {}", model_id.as_str(), provider_id.as_str()),
+        ModelSource::Byok | ModelSource::Custom => {
+            format!("{} · {}", model_id.as_str(), model.supplier.as_deref().unwrap_or(provider_id.as_str()))
+        }
     };
     let row = ChoiceRow::new(model.name.clone()).mark(ChoiceMark::Vendor(model.mark())).id(id);
-    let row = row.dot(model.thinks.then_some(Message::ModelsBadgeReasoning)).aside(model.unavailable.map(reason));
+    // What it costs is there to compare also where it cannot be chosen now.
+    let aside = [model.unavailable.map(|why| catalog.text(reason(why)).to_owned()), model.price.clone()];
+    let aside: Vec<String> = aside.into_iter().flatten().collect();
+    let aside = (!aside.is_empty()).then(|| ChoiceLabel::Text(aside.join(" · ")));
+    let row = row.dot(model.thinks.then_some(Message::ModelsBadgeReasoning)).aside(aside);
     match model.unavailable {
         None => row,
         Some(SelectedInvalidReason::NeedsLogin) => row.muted(true).press(Command::AccountSignIn),
-        Some(SelectedInvalidReason::NeedsCredit) => row.muted(true).press(Command::SurfaceAccount),
+        Some(SelectedInvalidReason::NeedsCredit) => row.muted(true).press(TOP_UP_COMMAND),
         Some(SelectedInvalidReason::ProviderGone) => row.enabled(false),
     }
 }
 
-fn list(view: &ModelListView, chosen: Option<&ModelView>, is_loading: bool) -> ChoiceMenu {
-    let groups = SOURCES.into_iter().filter(|source| view.of(*source).next().is_some());
-    let entries: Vec<ChoiceEntry> = groups
-        .flat_map(|source| {
-            let title = ChoiceEntry::Title(Message::model_source(source).into(), None);
-            std::iter::once(title).chain(view.of(source).map(|shown| row(shown).into()))
-        })
-        .collect();
-    let none = if is_loading { Message::ModelsListLoading } else { Message::ModelsListNone };
-    let entries = if entries.is_empty() { vec![ChoiceEntry::Note(none.into())] } else { entries };
+/// `notice` with the button that asks for the lists again.
+fn asked_again(notice: PanelNotice) -> PanelNotice {
+    let key = format!("{}-again", notice.key);
+    notice.action(key, Message::CommonRetry, READ_LISTS_COMMAND)
+}
+
+/// The models of `source` under its name, with what there is to know where they are not all there.
+fn group(view: &ModelListView, source: ModelSource, catalog: &I18nCatalog) -> Vec<ChoiceEntry> {
+    let rows = view.of(source).map(|shown| row(shown, catalog).into());
+    let name = Message::model_source(source).into();
+    let of_platform = source == ModelSource::Platform;
+    let missing = (of_platform && view.is_unfetched)
+        .then(|| ChoiceEntry::Empty(Message::ModelsListUnfetched.into(), Message::ModelsListUnfetchedHint.into()));
+    let mut entries: Vec<ChoiceEntry> = missing.into_iter().chain(rows).collect();
+    if view.unlisted.contains(&source) {
+        let key = if of_platform { "conversation/models-platform" } else { "conversation/models-own" };
+        let notice = asked_again(PanelNotice::new(key, Tone::Neutral, Message::ModelsListUnlisted));
+        entries.insert(0, ChoiceEntry::Lacking(name, notice.into()));
+    } else if !entries.is_empty() {
+        let basis = view.price_basis.clone().filter(|_| of_platform);
+        entries.insert(0, ChoiceEntry::Title(name, basis.map(ChoiceLabel::Text)));
+    }
+    entries
+}
+
+fn list(view: &ModelListView, chosen: Option<&ModelView>, is_loading: bool, catalog: &I18nCatalog) -> ChoiceMenu {
+    let mut entries: Vec<ChoiceEntry> = SOURCES.into_iter().flat_map(|source| group(view, source, catalog)).collect();
+    if view.rows.is_empty() {
+        let none = if is_loading { Message::ModelsListLoading } else { Message::ModelsListNone };
+        entries.push(ChoiceEntry::Note(none.into()));
+    }
     let is_chosen = |row: &ModelRowView| match row {
         ModelRowView::Model(model) => chosen.is_some_and(|chosen| chosen.key == model.key),
         ModelRowView::NeedsKey(_) => false,
     };
     let chosen = view.in_order().position(is_chosen);
     ChoiceMenu::new(MODELS, Message::ModelsListLabel, entries, chosen)
+}
+
+/// What the models of the platform are paid from, and what helps where that is not enough.
+fn purse(view: &PurseView) -> PanelNotice {
+    let (tone, words): (_, ChoiceLabel) = match view {
+        PurseView::Reading => (Tone::Neutral, Message::ModelsPurseReading.into()),
+        PurseView::Unread => (Tone::Danger, Message::ModelsPurseUnread.into()),
+        PurseView::SignedOut => (Tone::Warning, Message::ModelsPreflightNeedsLogin.into()),
+        PurseView::Empty => (Tone::Warning, Message::ModelsPurseEmpty.into()),
+        PurseView::Plan(words) => (Tone::Success, words.clone().into()),
+        PurseView::Balance(words) => (Tone::Neutral, words.clone().into()),
+    };
+    let notice = PanelNotice::new("conversation/models-purse", tone, words);
+    match view {
+        PurseView::Unread => {
+            notice.action("conversation/models-read-account", Message::CommonRetry, READ_ACCOUNT_COMMAND)
+        }
+        PurseView::SignedOut => {
+            notice.action("conversation/models-sign-in", Command::AccountSignIn.label(), Command::AccountSignIn)
+        }
+        _ => notice,
+    }
 }
 
 /// The model of the next message with the list it opens.
@@ -178,19 +260,13 @@ pub(crate) fn chosen(view: &ModelsView, is_first: bool, catalog: &I18nCatalog) -
     let panel = panel.open(view.list.is_some(), TOGGLE_COMMAND);
     let Some(open) = &view.list else { return panel.into() };
     let search = SearchField::new(MODEL_SEARCH, Message::ModelsSearchLabel, open.query.clone()).in_panel();
-    let sign_in = open.needs_login.then(|| -> Node {
-        let button = Button::new("conversation/models-sign-in", Command::AccountSignIn.label());
-        let button = button.xs().press(Command::AccountSignIn);
-        let words = Message::ModelsPreflightNeedsLogin;
-        InlineNotice::new("conversation/models-locked", Tone::Warning, words).actions(nodes![button]).into()
-    });
     let add = ChoiceRow::action(Message::ModelsListAdd, ADD_COMMAND);
-    let head: Vec<Node> =
-        std::iter::once(search.placeholder(Message::ModelsListSearch).into()).chain(sign_in).collect();
+    let add = ChoiceMenu::new("conversation/models-more", Message::ModelsListAdd, [add], None);
+    let outdated = open.outdated.clone().map(|words| asked_again(PanelNotice::new(OUTDATED, Tone::Neutral, words)));
     panel
-        .head(head)
-        .children(nodes![list(open, view.chosen.as_ref(), view.is_loading)])
-        .foot(nodes![ChoiceMenu::new("conversation/models-more", Message::ModelsListAdd, [add], None)])
+        .head(nodes![search.placeholder(Message::ModelsListSearch), purse(&open.purse)])
+        .children(nodes![list(open, view.chosen.as_ref(), view.is_loading, catalog)])
+        .foot(std::iter::once(add.into()).chain(outdated.map(|line| line.foot().into())).collect())
         .into()
 }
 
@@ -246,11 +322,12 @@ pub(crate) fn intent_action(view: &ModelsView, intent: UiIntent) -> Option<PageA
     match intent {
         UiIntent::Command(TOGGLE_COMMAND) => Some(PageAction::ToggleModels),
         UiIntent::Command(ADD_COMMAND) => Some(PageAction::AddProvider),
-        UiIntent::Command(_) if view.list.is_some() => match intent.command()? {
-            Command::AccountSignIn => Some(PageAction::SignIn),
-            Command::SurfaceAccount => Some(PageAction::OpenAccount),
-            _ => None,
-        },
+        UiIntent::Command(TOP_UP_COMMAND) => Some(PageAction::TopUp),
+        UiIntent::Command(READ_ACCOUNT_COMMAND) => Some(PageAction::ReadAccount),
+        UiIntent::Command(READ_LISTS_COMMAND) => Some(PageAction::ReadLists),
+        UiIntent::Command(_) if view.list.is_some() => {
+            (intent.command()? == Command::AccountSignIn).then_some(PageAction::SignIn)
+        }
         UiIntent::Choose { listbox: MODELS, index } => match view.list.as_ref()?.in_order().nth(index)? {
             ModelRowView::Model(model) => {
                 model.unavailable.is_none().then(|| PageAction::SelectModel(model.key.clone()))

@@ -262,6 +262,11 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     world.nothing_left_this_computer();
 }
 
+/// Whether `words` stand anywhere in the window.
+fn reads(rt: &Runtime<WindowShell>, words: &str) -> bool {
+    rt.elements().iter().any(|info| info.text.as_deref() == Some(words))
+}
+
 /// What the open list of the composer offers: the words of each row.
 fn listed(rt: &Runtime<WindowShell>) -> Vec<String> {
     let row = |index: usize| element(rt, &format!("{MODELS}#{index}")).and_then(|info| info.label);
@@ -280,8 +285,17 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
     press(&mut rt, MODEL_BUTTON);
     let all = listed(&rt);
     let needs_key = I18nCatalog::new(Locale::EnUs).text(Message::ModelsListKeyMissing);
-    let without_key: Vec<String> = BYOK_ADAPTERS.iter().map(|adapter| format!("{},{needs_key}", adapter.id)).collect();
-    assert!(all[0].starts_with(FLASH_NAME) && all[1].starts_with(PRO_NAME), "{all:?}");
+    let providers = sample(PROVIDER_LIST)["providers"].take();
+    let names = BYOK_ADAPTERS.map(|adapter| {
+        let known = providers.as_array().unwrap().iter().find(|provider| provider["id"] == adapter.id).unwrap();
+        (known["name"].as_str().unwrap(), known["models"][0]["id"].as_str().unwrap())
+    });
+    let without_key = names.map(|(name, _)| format!("{name},{needs_key}"));
+    assert!(names.iter().all(|(name, first)| reads(&rt, &format!("{first} · {name}"))), "{names:?}");
+    // What each of the platform's costs is there to compare, and by which one that is counted.
+    assert!(all[0].starts_with(FLASH_NAME) && all[0].ends_with(",In 1.0× · Out 1.0×"), "{all:?}");
+    assert!(all[1].starts_with(PRO_NAME) && all[1].ends_with(",In 4.4× · Out 3.3×"), "{all:?}");
+    assert!(reads(&rt, &format!("Price multiples relative to {FLASH_NAME}")));
     assert_eq!(all[2..], without_key);
     // The list is searched as soon as it is open.
     type_text(&mut rt, "v4 pro");
@@ -292,7 +306,8 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
     assert_eq!(sent_on(&world, &mut rt, "on the one I chose here").1, PRO);
 
     press(&mut rt, MODEL_BUTTON);
-    type_text(&mut rt, "zhipuai");
+    type_text(&mut rt, "智谱");
+    assert_eq!(listed(&rt).len(), 1, "it is found by its name");
     press(&mut rt, &format!("{MODELS}#0"));
     assert_eq!(text_of(&rt, "models/byok-provider").as_deref(), Some("zhipuai"), "its form is open");
     go(&mut rt, Surface::Conversation);
@@ -308,6 +323,112 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
     sign_in(&world, &mut rt, "conversation/models-sign-in", "acct_a");
     until(&mut rt, "the platform's models", |rt| listed(rt).len() == all.len());
     assert_eq!(listed(&rt), all);
+    world.nothing_left_this_computer();
+}
+
+/// Over the models stands what those of the platform are paid from, as the account service says it when the list opens.
+/// Whoever has nothing to pay with comes from a model to the page where one pays.
+#[test]
+fn the_list_of_the_composer_says_what_pays_and_leads_to_where_one_pays() {
+    let world = World::new("choice-purse");
+    let summary = "GET /v1/account/summary";
+    world.platform.state().account_errors.insert(summary.to_owned(), 500);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    press(&mut rt, MODEL_BUTTON);
+    refresh(&mut rt);
+    assert!(reads(&rt, "Account status could not be read"));
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "conversation/models-read-account");
+    until(&mut rt, "the membership", |rt| reads(rt, "Pro member · 5,600 left · resets on 12-26"));
+    assert!(!reads(&rt, "Account status could not be read"));
+
+    // What is there now is asked for when the list opens, and not again within half a minute.
+    let reopened = |rt: &mut Runtime<WindowShell>| {
+        press(rt, MODEL_BUTTON);
+        assert!(listed(rt).is_empty());
+        world.clock.advance_millis(31_000);
+        press(rt, MODEL_BUTTON);
+    };
+    {
+        let mut state = world.platform.state();
+        state.summary["plan"] = json!({ "id": "none", "status": "none" });
+        state.wallets.insert("acct_a".into(), 90_000);
+    }
+    reopened(&mut rt);
+    until(&mut rt, "the balance", |rt| reads(rt, "Wallet balance ¥900.00 · usage based"));
+    let asked = world.platform.count(summary);
+    press(&mut rt, MODEL_BUTTON);
+    press(&mut rt, MODEL_BUTTON);
+    refresh(&mut rt);
+    assert_eq!(world.platform.count(summary), asked);
+
+    world.platform.state().without_credit.insert("acct_a".into());
+    reopened(&mut rt);
+    until(&mut rt, "the empty purse", |rt| reads(rt, "Insufficient balance · recharge to unlock proxy models"));
+    assert!(listed(&rt)[0].contains(",Insufficient balance · "), "{:?}", listed(&rt));
+    press(&mut rt, &format!("{MODELS}#0"));
+    let pays = format!("{}/wallet?tab=recharge", world.platform.url);
+    assert_eq!(host.epoch_log().pop().unwrap().wiped.wallet, Some(pays));
+    world.nothing_left_this_computer();
+}
+
+/// The models of the platform are missed where they would stand until their list comes. One that is a day old says so,
+/// with why there is no newer one; before that only whoever asked for one hears of it.
+#[test]
+fn the_list_of_the_composer_says_what_it_lacks_and_how_old_it_is() {
+    let world = World::new("choice-outdated");
+    let platform = "GET /v1/models";
+    let fails = |status| world.platform.state().account_errors.insert(platform.to_owned(), status);
+    let settled = |rt: &mut Runtime<WindowShell>, asked: usize| {
+        until(rt, "the answer", |rt| {
+            world.platform.count(platform) == asked && host_of(rt).pending_background_jobs() == 0
+        });
+        refresh(rt);
+    };
+    fails(0);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Conversation);
+    press(&mut rt, MODEL_BUTTON);
+    let again = "conversation/models-platform-again";
+    for (asked, wait) in [(1, 3_000), (2, 10_000), (3, 30_000)] {
+        settled(&mut rt, asked);
+        assert!(reads(&rt, "Platform models not loaded yet"));
+        assert!(element(&rt, again).is_none(), "it is tried again by itself");
+        world.clock.advance_millis(wait);
+    }
+    settled(&mut rt, 4);
+    assert!(reads(&rt, "Unavailable") && element(&rt, "conversation/models-own-again").is_none());
+    world.platform.state().account_errors.clear();
+    press(&mut rt, again);
+    until(&mut rt, "the models", |rt| listed(rt).first().is_some_and(|first| first.starts_with(FLASH_NAME)));
+    assert!(!reads(&rt, "Unavailable") && !reads(&rt, "Platform models not loaded yet"));
+
+    let outdated = |rt: &Runtime<WindowShell>| element(rt, "conversation/models-outdated").and_then(|info| info.label);
+    let mut asked = world.platform.count(platform);
+    fails(500);
+    for (hours, says) in
+        [(1, None), (24, Some("Using the list from 12/22 at 04:00 · The server had a problem".to_owned()))]
+    {
+        world.clock.advance_millis(hours * 60 * 60 * 1_000);
+        asked += 1;
+        settled(&mut rt, asked);
+        assert_eq!(outdated(&rt), says, "{hours}");
+    }
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "conversation/models-outdated-again");
+    until(&mut rt, "the newer list", |rt| outdated(rt).is_none() && host_of(rt).pending_background_jobs() == 0);
+    // It is new now. Whoever asks for a newer one all the same hears that there is none.
+    fails(0);
+    host.providers_action(id_of(&rt), ProvidersAction::ReadLists).unwrap();
+    until(&mut rt, "why there is none", |rt| {
+        outdated(rt)
+            .is_some_and(|words| words.starts_with("Using the list from today at ") && words.ends_with("No connection"))
+    });
     world.nothing_left_this_computer();
 }
 
@@ -419,7 +540,7 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     save_default(&mut rt, FLASH_NAME);
     show_providers(&mut rt);
     let refused = I18nCatalog::new(Locale::EnUs).text(Message::AppDataNoPermission);
-    until(&mut rt, "the refusal", |rt| rt.elements().iter().any(|info| info.text.as_deref() == Some(refused)));
+    until(&mut rt, "the refusal", |rt| reads(rt, refused));
     allow(0o700);
     go(&mut rt, Surface::Conversation);
     press(&mut rt, NEW_CHAT_KEY);

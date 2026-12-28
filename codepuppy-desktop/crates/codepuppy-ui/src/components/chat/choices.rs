@@ -3,13 +3,15 @@
 
 use rune::{Align, El, FocusGroupAxis, HasPopup, Key, KeyHandler, Mods, TxHandler, col, el, row};
 
+use super::super::button::Button;
 use super::super::draw::{Draw, Mark, outlined, popup_ground};
 use super::super::item::{Chosen, ListKey, item_key};
 use super::super::layout::{TextSize, Weight};
 use super::super::popup::{Hung, Place, popup_body, popup_key};
 use super::super::{ChoiceLabel, Fact, Gate, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width};
-use super::composer::{Anchor, ComposerChip, ComposerIcon, TierLook, composer_anchor};
+use super::composer::{Anchor, ComposerChip, ComposerIcon, TierLook, composer_anchor, words_button};
 use super::offers::OfferIcon;
+use crate::theme::Tone;
 use crate::tokens::{leading, radius};
 
 /// What stands before the words of a [`ChoiceRow`].
@@ -120,10 +122,14 @@ pub enum ChoiceEntry {
     Row(Box<ChoiceRow>),
     /// The name of the rows under it, and what is said about all of them.
     Title(ChoiceLabel, Option<ChoiceLabel>),
+    /// The name of rows that are not all there, and at its end what is said of that and what helps.
+    Lacking(ChoiceLabel, Box<PanelNotice>),
     /// A line between groups.
     Separator,
     /// What there is to know, in place of rows.
     Note(ChoiceLabel),
+    /// The place of rows that are still to come: that there are none yet, and what brings them.
+    Empty(ChoiceLabel, ChoiceLabel),
 }
 
 impl From<ChoiceRow> for ChoiceEntry {
@@ -316,7 +322,15 @@ impl Part for ChoiceMenu {
                     tell(Fact::Words(Some(title)));
                     tell(Fact::Words(more.as_ref()));
                 }
+                ChoiceEntry::Lacking(title, notice) => {
+                    tell(Fact::Words(Some(title)));
+                    notice.facts(tell);
+                }
                 ChoiceEntry::Note(words) => tell(Fact::Words(Some(words))),
+                ChoiceEntry::Empty(title, words) => {
+                    tell(Fact::Words(Some(title)));
+                    tell(Fact::Words(Some(words)));
+                }
                 ChoiceEntry::Row(_) | ChoiceEntry::Separator => {}
             }
         }
@@ -324,6 +338,7 @@ impl Part for ChoiceMenu {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
+        let titled = |title| draw.words(draw.say(title), TextSize::Caption, Weight::Medium, palette.text_muted);
         let mut index = 0;
         let entries: Vec<El> = self
             .entries
@@ -334,22 +349,115 @@ impl Part for ChoiceMenu {
                     self.row(draw, index - 1, choice)
                 }
                 ChoiceEntry::Title(title, more) => {
-                    let title = draw.words(draw.say(title), TextSize::Caption, Weight::Medium, palette.text_muted);
                     let more = more.as_ref().map(|words| {
                         let words = draw.words(draw.say(words), TextSize::Micro, Weight::Regular, palette.text_muted);
                         words.px(10.0).pb(6.0)
                     });
-                    col().w_full().child(title.pt(8.0).px(10.0).pb(4.0)).children(more)
+                    col().w_full().child(titled(title).pt(8.0).px(10.0).pb(4.0)).children(more)
+                }
+                ChoiceEntry::Lacking(title, notice) => {
+                    let line = row().w_full().flex_wrap().items_center().gaps(2.0, 8.0).pt(8.0).px(10.0).pb(4.0);
+                    line.child(titled(title).grow(1.0)).child(notice.at_the_end(draw))
                 }
                 ChoiceEntry::Separator => el().h(1.0).mx(4.0).my(6.0).fill(palette.hairline.color()),
                 ChoiceEntry::Note(words) => {
                     let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_secondary);
                     words.max_w(340.0).pt(2.0).px(10.0).pb(8.0).align(Align::Start)
                 }
+                ChoiceEntry::Empty(title, words) => {
+                    let title = draw.words(draw.say(title), TextSize::Small, Weight::Medium, palette.text_primary);
+                    let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_secondary);
+                    let place = col().mt(2.0).mx(6.0).mb(6.0).px(12.0).py(10.0).gap(2.0).radius(radius::MD);
+                    outlined(place, palette.border).border_dash(4.0, 3.0).child(title).child(words)
+                }
             })
             .collect();
         let menu = col().key(self.key.as_str()).role(Role::Menu.aria()).label(draw.say(&self.label)).w_full();
         menu.children(entries)
+    }
+}
+
+/// One line about all of what a [`ComposerPanel`] offers: over its rows how things stand, on the ground of its tone, or
+/// under them what there is to know of the list itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PanelNotice {
+    pub key: NodeKey,
+    pub tone: Tone,
+    pub words: ChoiceLabel,
+    pub is_foot: bool,
+    /// The button at its end: its key, its words and what it sends.
+    pub action: Option<(NodeKey, ChoiceLabel, UiIntent)>,
+}
+
+impl PanelNotice {
+    pub fn new(key: impl Into<NodeKey>, tone: Tone, words: impl Into<ChoiceLabel>) -> PanelNotice {
+        PanelNotice { key: key.into(), tone, words: words.into(), is_foot: false, action: None }
+    }
+
+    with! {
+        /// It stands under the rows.
+        fn foot() => is_foot = true;
+    }
+
+    /// The button at its end.
+    #[must_use]
+    pub fn action(
+        mut self,
+        key: impl Into<NodeKey>,
+        words: impl Into<ChoiceLabel>,
+        press: impl Into<UiIntent>,
+    ) -> PanelNotice {
+        self.action = Some((key.into(), words.into(), press.into()));
+        self
+    }
+
+    /// The words with the button as they stand at the end of the name of some rows.
+    fn at_the_end(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let words = draw.words(draw.say(&self.words), TextSize::Caption, Weight::Regular, palette.text_muted);
+        let link = self.action.as_ref().map(|action| words_button(draw, action, palette.accent));
+        row().key(&*self.key).role("none").max_w_full().items_center().gap(6.0).child(words).children(link)
+    }
+}
+
+impl Part for PanelNotice {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        if self.tone == Tone::Danger { Role::Alert } else { Role::Status }
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.words)));
+        if let Some((_, words, press)) = &self.action {
+            tell(Fact::Words(Some(words)));
+            tell(Fact::Sends(Some(*press)));
+        }
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let said = draw.say(&self.words);
+        let line = row().key(&*self.key).role(self.role().aria()).label(said.clone()).w_full().items_center();
+        let words = |ink| draw.words(said, TextSize::Caption, Weight::Regular, ink).a11y_hidden();
+        if self.is_foot {
+            let link = self.action.as_ref().map(|action| words_button(draw, action, palette.accent));
+            let line = line.flex_wrap().gaps(2.0, 8.0).px(12.0).py(6.0).fill(palette.subtle_background.color());
+            let line = line.border_sides([1.0, 0.0, 0.0, 0.0], palette.border_faint.color());
+            return line.child(words(palette.text_secondary)).children(link);
+        }
+        let ground = match self.tone {
+            Tone::Neutral => palette.muted_background,
+            tone => palette.tone(tone).surface,
+        };
+        let action = self.action.as_ref();
+        let button =
+            action.map(|(key, words, press)| Button::new(key.clone(), words.clone()).xs().press(*press).draw(draw));
+        let line = line.gap(8.0).px(10.0).py(8.0).radius(radius::MD).fill(ground.color());
+        line.child(words(palette.text_primary).grow(1.0)).children(button.map(|button| button.shrink_by(0.0)))
     }
 }
 
@@ -435,7 +543,7 @@ impl ComposerPanel {
     }
 
     places! {
-        /// What stays over the rows: the field they are searched with.
+        /// What stays over the rows: the field they are searched with, a [`PanelNotice`].
         fn head => 0;
         /// The rows, which scroll when there is not enough room for them.
         fn children => 1;

@@ -15,7 +15,7 @@ use codepuppy_cloud::{
     decode_ledger_page,
 };
 use codepuppy_contracts::primitives::{AmbiguousCause, CurrencyCode, UtcTimestamp};
-use feature_account::AccountRead;
+use feature_account::{AccountRead, Loaded, OverviewView};
 
 use super::*;
 use crate::application::cloud::{CloudDesk, cloud_job};
@@ -161,6 +161,13 @@ fn ask<T>(
     Ok(Said { what, at, clock })
 }
 
+impl AccountScope {
+    /// What the account has, for a page that says what is paid from it.
+    pub(in crate::application) fn overview(&self, locale: Locale) -> Loaded<OverviewView> {
+        account_binding::loaded_overview(&self.reads, self.live_epoch(), locale)
+    }
+}
+
 impl HostCore {
     /// Asks the account service for `what`, if somebody is signed in. What it answers shows wherever the account
     /// is shown; what it answered before stays there until then.
@@ -240,8 +247,8 @@ impl HostCore {
         self.read_account(AccountRead::Ledger);
     }
 
-    /// The user comes back to a window of the application.
-    fn account_seen_again(&mut self) {
+    /// The user comes back to a window of the application, or looks at what is paid from the account.
+    pub(in crate::application) fn account_seen_again(&mut self) {
         if self.account.reads.take_focus_refresh(self.kernel.clock.monotonic()) {
             self.look_at_account();
         }

@@ -40,6 +40,24 @@ fn shown(sessions: &SessionService, key: &DraftKey) -> String {
     sessions.snapshot().drafts.get(key).map(|draft| draft.text.clone()).unwrap_or_default()
 }
 
+/// What a press puts into the composer stands behind what was written there, and once.
+#[test]
+fn what_a_press_adds_keeps_what_was_written() {
+    let mut sessions = SessionService::new();
+    let key = key(3, None);
+    let adds = |sessions: &mut SessionService| {
+        let words = String::from("请读取附件「合同.pdf」");
+        sessions.apply(Command::AddToDraft { key: key.clone(), words }).unwrap();
+        shown(sessions, &key)
+    };
+    assert_eq!(adds(&mut sessions), "请读取附件「合同.pdf」");
+    assert_eq!(adds(&mut sessions), "请读取附件「合同.pdf」", "a second press asks for nothing else");
+    says(&mut sessions, &key, "先看第三条");
+    assert_eq!(adds(&mut sessions), "先看第三条\n\n请读取附件「合同.pdf」");
+    types(&mut sessions, &key, "\n");
+    assert_eq!(adds(&mut sessions), "先看第三条\n\n请读取附件「合同.pdf」\n");
+}
+
 fn attach(sessions: &mut SessionService, key: &DraftKey, name: &str) {
     let attachment = AttachmentRef { mime: String::new(), url: format!("file:///{name}"), filename: None };
     sessions.apply(Command::AttachToDraft { key: key.clone(), attachment, content: None }).unwrap();

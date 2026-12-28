@@ -23,7 +23,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{Excerpt, FailureCause, InstallCall, StepResult};
 use serde::Deserialize;
 
-use crate::timeline::Span;
+use crate::timeline::{FileReading, Span};
 
 /// Longest tool title a card shows, in characters.
 pub const MAX_TOOL_TITLE_CHARS: usize = 120;
@@ -269,7 +269,10 @@ pub struct CallFacts {
     pub subagent: Option<Box<SubagentFacts>>,
     /// The calls of connectors in it. They say who was called and nothing of what was said, so a card that hides that
     /// has them too.
-    pub connector_calls: Box<[ConnectorCallRef]>,
+    pub connector_calls: Option<Box<Vec<ConnectorCallRef>>>,
+    /// The files of messages it was to read. They hold also for a tool nobody vouches for: nothing of them is shown,
+    /// and a file is only looked up among them.
+    pub readings: Option<Box<Vec<FileReading>>>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -363,7 +366,8 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Box<str>| Some(said(&text).into_boxed_str()).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, cause, result, made, install, subagent, connector_calls } = report.facts;
+        let CallFacts { time, purpose, error, cause, result, made, install, subagent, connector_calls, readings } =
+            report.facts;
         let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
@@ -379,6 +383,7 @@ impl ToolDisplaySnapshotV1 {
             }),
             subagent: subagent.filter(|_| is_shown),
             connector_calls,
+            readings,
         };
         let summary = said(&report.summary);
         Self {
@@ -445,17 +450,15 @@ impl ToolDisplaySnapshotV1 {
         }
         self.risk = later.risk;
         let time = self.facts.time.then(later.facts.time);
+        let readings = later.facts.readings.take();
         if later.is_metadata_only() && !self.is_metadata_only() {
-            (self.facts.time, self.facts.cause) = (time, later.facts.cause);
+            (self.facts.time, self.facts.cause, self.facts.readings) = (time, later.facts.cause, readings);
             return;
         }
         if !later.title.is_empty() {
             self.title = later.title;
         }
-        let connector_calls = match std::mem::take(&mut later.facts.connector_calls) {
-            none if none.is_empty() => std::mem::take(&mut self.facts.connector_calls),
-            calls => calls,
-        };
+        let connector_calls = later.facts.connector_calls.take().or(self.facts.connector_calls.take());
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts { cause: later.facts.cause, ..CallFacts::default() }),
             false => {
@@ -472,7 +475,7 @@ impl ToolDisplaySnapshotV1 {
                 (later.summary, CallFacts { subagent, result, made, ..later.facts })
             }
         };
-        (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, ..facts });
+        (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, readings, ..facts });
     }
 }
 

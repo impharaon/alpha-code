@@ -4053,7 +4053,7 @@ mod tests {
         drive(&host, "the end", has_ended);
         rest(&host);
         redraw(&mut rt);
-        assert!(reads(&mut rt, "已重新查看原运行：成功，没有发起新的运行。"));
+        assert!(reads(&mut rt, "已重新查看原运行：已完成，没有发起新的运行。"));
         assert!(rt.find("automation/run-look").is_none(), "it is known now");
         assert!(rt.find("automation/run-read").is_some(), "the chat of this stand-in cannot be read, and it says so");
         assert_eq!((runs(&host).len(), world.inbox().counts()), (1, (1, 1, 1)));
@@ -4064,7 +4064,7 @@ mod tests {
         drive(&host, "another run", |host| runs(host).len() == 2);
         redraw(&mut rt);
         assert!(reads(&mut rt, "已发起新的运行，这条记录保持不变。"));
-        assert!(reads(&mut rt, "已重新查看原运行：成功，没有发起新的运行。"));
+        assert!(reads(&mut rt, "已重新查看原运行：已完成，没有发起新的运行。"));
     }
 
     /// A window shows the first task when the one it had is gone. What was pressed before it drew that is

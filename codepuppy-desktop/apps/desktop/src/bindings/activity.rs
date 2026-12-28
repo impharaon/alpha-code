@@ -191,7 +191,7 @@ fn listed(index: usize, one: &Activity, folder: Option<String>, catalog: &I18nCa
     let words = Stack::column(key("-words")).gap(2).grow().children(words).into();
     let open = one.chat.is_some().then(|| {
         let open = IconButton::new(key("-open"), IconName::ArrowUpRight, Message::ActivityOpen).sm();
-        open.press(UiIntent::Choose { listbox: OPEN, index }).into()
+        open.press(UiIntent::Choose { listbox: OPEN, index }).closes(ACTIVITY_KEY).into()
     });
     let stop = one.stop.is_some().then(|| {
         let label = catalog.filled(Message::ActivityStop, catalog.text(one.name));

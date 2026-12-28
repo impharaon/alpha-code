@@ -419,7 +419,8 @@ fn the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat() {
     for job in ["job_acct_a_1", "job_acct_a_2"] {
         world.platform.state().jobs.insert(String::from(job), json!("cancelled"));
     }
-    pass(&world, &mut rt, 3_100);
+    // Two of them are asked about half as often as one.
+    pass(&world, &mut rt, 6_100);
     assert!(tells(&rt, Message::ActivityEnded) && !count(&rt, "1"), "{:?}", drawn(&rt));
     pass(&world, &mut rt, 10 * 60_000);
     assert!(element(&rt, ACTIVITY).is_none(), "{:?}", drawn(&rt));

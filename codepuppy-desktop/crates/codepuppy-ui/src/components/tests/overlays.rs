@@ -211,6 +211,17 @@ fn a_popover_shows_its_nodes_beside_the_page() {
     press_at(&mut rt, "test/info");
     press_at(&mut rt, "test/inside");
     assert_eq!((sent(&mut rt), is_open(&rt, "test/info")), (vec![GO], false), "a press in it closes it");
+
+    // One button in it leads away; the others leave it as it is.
+    let ways = [("test/away", 0), ("test/on", 1)];
+    let button = |(key, index)| IconButton::new(key, IconName::X, text("去")).press((key, index));
+    let [away, on] = ways.map(button);
+    show(&mut rt, nodes![popover().children(nodes![away.closes("test/info"), on])]);
+    press_at(&mut rt, "test/info");
+    press_at(&mut rt, "test/on");
+    assert_eq!((sent(&mut rt), is_open(&rt, "test/info")), (vec![choose("test/on", 1)], true));
+    press_at(&mut rt, "test/away");
+    assert_eq!((sent(&mut rt), is_open(&rt, "test/info")), (vec![choose("test/away", 0)], false));
 }
 
 #[test]

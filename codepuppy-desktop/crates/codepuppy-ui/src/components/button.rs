@@ -253,6 +253,8 @@ pub struct IconButton {
     pub is_busy: bool,
     pub keys: Option<String>,
     pub press: Option<UiIntent>,
+    /// The popup a press closes.
+    pub closes: Option<NodeKey>,
     pub(crate) gate: Gate,
 }
 
@@ -269,6 +271,7 @@ impl IconButton {
             is_busy: false,
             keys: None,
             press: None,
+            closes: None,
             gate: Gate::default(),
         }
     }
@@ -288,6 +291,8 @@ impl IconButton {
         fn keys(combo: impl Into<String>) => keys = Some(combo.into());
         /// What a press sends.
         fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
+        /// A press leads away from the popup of the control `key`, which it is in, and closes that.
+        fn closes(key: impl Into<NodeKey>) => closes = Some(key.into());
     }
     gated!();
 
@@ -368,7 +373,10 @@ impl Part for IconButton {
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let press = self.press.map(|intent| draw.press(intent));
+        let press = self.press.map(|intent| match &self.closes {
+            Some(popup) => draw.closing(popup).press(intent),
+            None => draw.press(intent),
+        });
         draw.gated(&self.key, &self.gate, self.drawn(draw, press))
     }
 }

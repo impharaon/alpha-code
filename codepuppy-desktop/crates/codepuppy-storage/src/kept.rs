@@ -25,6 +25,11 @@ fn place_of(path: &Path, place: u32) -> PathBuf {
     if place == 0 { path.to_path_buf() } else { path.with_extension(format!("{place}.json")) }
 }
 
+/// Every place the document at `path` may lie in, the file it has first.
+pub(crate) fn places_of(path: &Path) -> impl Iterator<Item = PathBuf> {
+    Unread::ALL.places().map(|place| place_of(path, place))
+}
+
 /// One owner-only document that is always written whole, in the file it has and in those beside it.
 #[derive(Clone)]
 pub(crate) struct WholeDocument {
@@ -74,6 +79,11 @@ impl WholeDocument {
         DocumentFile::new(&place_of(&self.path, next), Arc::clone(&self.hardening)).commit(bytes)?;
         // Until these are gone the document is not written: what they still have would come back.
         self.remove(|place| place != next && !unread.has(place))
+    }
+
+    /// Removes the document, what could not be read of it too.
+    pub(crate) fn remove_all(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.remove(|_| true)
     }
 
     fn remove(&self, which: impl Fn(u32) -> bool) -> Result<(), MutationFailure<StorageFailure>> {

@@ -3292,6 +3292,7 @@ messages! {
     AnswerPictureSave = "answer.picture.save" { zh: "保存到…", en: "Save Image As…" }
     AnswerPictureCopy = "answer.picture.copy" { zh: "复制图片", en: "Copy Image" }
     AnswerPicture = "answer.picture" { zh: "图片", en: "Picture" }
+    AnswerTime = "answer.time" { zh: "跳到 {}", en: "Jump to {}" }
     AnswerPictureNotLoaded = "answer.picture.not-loaded" {
         zh: "图片没有下载下来，请检查网络后重试",
         en: "The picture didn’t download. Check your connection and try again."

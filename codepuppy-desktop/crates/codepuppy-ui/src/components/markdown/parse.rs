@@ -5,6 +5,7 @@ use std::ops::Range;
 use rune_markdown::{Alignment, CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
 
 use super::reason::Reason;
+use super::times::{Time, next_time};
 use crate::i18n::Message;
 use crate::theme::Tone;
 
@@ -138,7 +139,7 @@ pub(super) struct Formula {
     pub is_apart: bool,
 }
 
-/// Words with their looks, links, pictures and formulas, by their places in the text.
+/// Words with their looks, links, pictures, formulas and times, by their places in the text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Words {
     pub text: String,
@@ -147,6 +148,7 @@ pub(super) struct Words {
     pub links: Vec<Link>,
     pub images: Vec<Image>,
     pub formulas: Vec<Formula>,
+    pub times: Vec<Time>,
 }
 
 impl Words {
@@ -167,13 +169,16 @@ impl Words {
         let links = self.links.iter().map(|link| Link { place: moved(&link.place), ..link.clone() });
         let images = self.images.iter().filter(|image| (start..=end).contains(&image.at));
         let images: Vec<_> = images.map(|image| Image { at: image.at - start, ..image.clone() }).collect();
-        let formulas = self.formulas.iter().filter(|formula| start <= formula.place.start && formula.place.end <= end);
+        let is_in = |place: &Range<usize>| start <= place.start && place.end <= end;
+        let formulas = self.formulas.iter().filter(|formula| is_in(&formula.place));
+        let times = self.times.iter().filter(|time| is_in(&time.place));
         let has_image = |link: &Link| images.iter().any(|image| image.link == Some(link.number));
         Words {
             text: self.text[start..end].to_owned(),
             looks: looks.filter(|(place, _)| !place.is_empty()).collect(),
             links: links.filter(|link| !link.place.is_empty() || has_image(link)).collect(),
             formulas: formulas.map(|formula| Formula { place: moved(&formula.place), ..formula.clone() }).collect(),
+            times: times.map(|time| Time { place: moved(&time.place), ..time.clone() }).collect(),
             images,
         }
     }
@@ -202,6 +207,14 @@ impl Words {
         }
         blocks.extend(words(from, self.text.len()));
         Block::Parted(blocks)
+    }
+
+    /// Whether nothing at `place` is code, a formula or a link.
+    fn is_plain(&self, place: &Range<usize>) -> bool {
+        let is_free = |other: &Range<usize>| other.end <= place.start || place.end <= other.start;
+        let code = self.looks.iter().filter(|(_, look)| *look == Look::Code).map(|(place, _)| place);
+        let formulas = self.formulas.iter().map(|formula| &formula.place);
+        code.chain(formulas).chain(self.links.iter().map(|link| &link.place)).all(is_free)
     }
 
     /// Where the last picture stands: the text up to there stays as it is.
@@ -260,9 +273,10 @@ thread_local! {
 struct Reader<'a> {
     source: &'a str,
     events: OffsetIter<'a>,
-    /// How many links and pictures there were.
+    /// How many links, pictures and times there were.
     links: usize,
     images: usize,
+    times: usize,
     /// The mark of a footnote, before the first words of what it says.
     footnote: Option<String>,
     is_file: bool,
@@ -284,7 +298,7 @@ impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Reader<'a> {
         let events = Parser::new_ext(source, DIALECT).into_offset_iter();
         let (is_file, has_formulas) = (false, true);
-        Reader { source, events, links: 0, images: 0, footnote: None, is_file, has_formulas, depth: 0 }
+        Reader { source, events, links: 0, images: 0, times: 0, footnote: None, is_file, has_formulas, depth: 0 }
     }
 
     /// The blocks up to the end of what holds them.
@@ -379,11 +393,11 @@ impl<'a> Reader<'a> {
             return Err(Reason::new(Message::AnswerNoteEmpty));
         }
         let title = about.collect::<Vec<_>>().join(" ");
-        // Its links and pictures count among those of the answer.
+        // Its links, pictures and times count among those of the answer.
         let of_note = Reader { has_formulas: false, depth: 1, ..Reader::new(source) };
-        let mut inner = Reader { links: self.links, images: self.images, ..of_note };
+        let mut inner = Reader { links: self.links, images: self.images, times: self.times, ..of_note };
         let blocks = inner.blocks();
-        (self.links, self.images) = (inner.links, inner.images);
+        (self.links, self.images, self.times) = (inner.links, inner.images, inner.times);
         Ok(Callout { tone, title: Some(title).filter(|title| !title.is_empty()), blocks })
     }
 
@@ -539,6 +553,7 @@ impl<'a> Reader<'a> {
             events: Parser::new_inline(source, DIALECT.difference(Options::ENABLE_MATH)).into_offset_iter(),
             links: self.links,
             images: self.images,
+            times: self.times,
             footnote: None,
             is_file: self.is_file,
             has_formulas: self.has_formulas,
@@ -555,7 +570,8 @@ impl<'a> Reader<'a> {
         self.links += 1;
     }
 
-    /// The words of `line`, with what a tag began and none ended, and with the addresses in them as links.
+    /// The words of `line`, with what a tag began and none ended, with the addresses in them as links, and with their
+    /// times.
     fn finish(&mut self, mut line: Line) -> Words {
         for (look, start) in std::mem::take(&mut line.begun) {
             line.words.look(start, look);
@@ -564,9 +580,7 @@ impl<'a> Reader<'a> {
         let mut from = 0;
         while let Some(place) = next_address(&words.text, from) {
             from = place.end;
-            let is_free = |other: &Range<usize>| other.end <= place.start || place.end <= other.start;
-            let is_code = words.looks.iter().any(|(other, look)| *look == Look::Code && !is_free(other));
-            if !is_code && words.links.iter().all(|link| is_free(&link.place)) {
+            if words.is_plain(&place) {
                 let address = &words.text[place.clone()];
                 let scheme = if address.starts_with("www.") { "http://" } else { "" };
                 let address = format!("{scheme}{address}");
@@ -574,6 +588,14 @@ impl<'a> Reader<'a> {
             }
         }
         words.links.sort_by_key(|link| link.place.start);
+        from = 0;
+        while let Some((place, second)) = next_time(&words.text, from) {
+            from = place.end;
+            if words.is_plain(&place) {
+                words.times.push(Time { place, number: self.times, second });
+                self.times += 1;
+            }
+        }
         for image in &mut words.images {
             image.number = self.images;
             self.images += 1;
@@ -945,6 +967,19 @@ mod tests {
         );
         // In code, in the words of another link and in a word there is none.
         assert_eq!(found("`https://a.cn` [https://b.cn](c.md) xhttps://a.cn https://"), ["c.md"]);
+    }
+
+    #[test]
+    fn a_time_is_none_in_code_in_a_formula_and_in_a_link() {
+        let text = "开场 [00:05],**[12:30]**\n\n`[00:06]` $x[00:07]$ [[00:08]](a.cn) https://a.cn/[00:09]\n\n| 梨 | [1:02:03] |\n|-|-|\n\n\
+                    ```callout\n[02:00]\n```\n\n```\n[00:10]\n```\n\n[90:00]";
+        let mut times = Vec::new();
+        each_words(&blocks(text), &mut |words| {
+            times.extend(words.times.iter().map(|time| (words.text[time.place.clone()].to_owned(), time.number)));
+        });
+        let wanted = ["[00:05]", "[12:30]", "[1:02:03]", "[02:00]", "[90:00]"];
+        assert_eq!(times, wanted.map(str::to_owned).into_iter().zip(0..).collect::<Vec<_>>());
+        assert_eq!(links("$\\href{https://a.cn}{x}$"), [], "nor is an address in a formula one to press");
     }
 
     #[test]

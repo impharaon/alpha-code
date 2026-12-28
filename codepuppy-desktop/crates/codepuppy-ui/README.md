@@ -194,6 +194,7 @@ assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
 - `.export(TABLES)` gives each table and each chart a button that saves its numbers. A press arrives as `UiIntent::Choose { listbox: TABLES, index }`, and `markdown_table(text, index)` is the name and the content of the file, the rows of a table as they are sorted on the screen. The released client asks where to save it and proposes the title of the chart, or `数据表.csv` (`Message::AnswerTable`). Without `.export(..)` there is no button.
 - `.pictures(SAVED)` shows the pictures. Whoever draws the formulas of the window loads them (`DrawingKind::Picture`, whose source is the address), without asking, as the released client does, as soon as somebody is near to seeing them. `https:` is loaded from the web, and every step of a redirect has to be `https:` too; `data:` is the picture itself. Nothing stands in the place of one that is on its way. One that cannot be shown is a mark and its words, and so is one with any other address (`http:`, the path of a file), which is never loaded.
 - A picture stands in its line, a point for each pixel or as large as `<img width height>` says. In a link it is pressed as the link. A right click copies it, or saves its file: that arrives as `UiIntent::Choose { listbox: SAVED, index }`, and `markdown_pictures(text)[index]` is the address. The released client asks where to save it and proposes the name of the file.
+- `.times(TIMES)` makes the times between the words (`[12:30]`, `[1:02:03]`) links, for as long as there is a recording that plays from there. A press arrives as `UiIntent::Choose { listbox: TIMES, index }`, whose index is the second. In code, in a formula and in a link there is none. Without `.times(..)` they are words. The released client draws them as links at all times, and a press does nothing while no recording is open.
 
 Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. A picture wider than the answer is made as wide as the answer, where the released client cuts it at the edge of the window; what `align="center"` says of one is not followed. Tab goes to the links among the words of a paragraph before the pictures in it that are links. A table written as data looks as `DataTable` does; there it stands in the frame of a plain table as well, and does not fill its card. A copied row that begins with an empty cell keeps it; there it moves to the left. Missing: see the end.
 
@@ -265,7 +266,7 @@ The preview has no bar for its size, its pages or a search, as in the released c
 | `{key}:cancel`, `{key}:submit`, `{key}:error` | The parts of a `Form`. |
 | `{key}:loading`, `{key}:failed`, `{key}:retry` | The phases of `async_boundary`. |
 | `{key}#{row}`, `{key}:head{column}` | A row and a head of a `DataTable`. |
-| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}`, `{key}:image{n}` | A block of a `Markdown`, the button that copies its code, a link and a picture by their numbers. A picture that is all there is of a link has the key of the link. A table written as data has the key of its block; `{key}:block{n}:export` saves it. |
+| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}`, `{key}:image{n}`, `{key}:time{n}@{second}` | A block of a `Markdown`, the button that copies its code, a link, a picture and a time by their numbers. A picture that is all there is of a link has the key of the link. A table written as data has the key of its block; `{key}:block{n}:export` saves it. |
 | `tree_row_key(key, "src/lib.rs")` | A row of a `Tree`. |
 | `{key}#{row}`, `diff_part_key(key, row, press)` | A row of a `Node::Diff`, and what is pressed on it. |
 | `offer_row_key(key, index)`, `queued_menu_key(key, index)` | A row of an `OfferList`; the button of a row of a `QueuedInputsBar` that opens its menu. |
@@ -312,7 +313,7 @@ No window opens. Build it anew after `cargo test`, which leaves one without the 
 
 | In the design system | State |
 | --- | --- |
-| Of an answer: places in a recording, and a picture a diagram names (`A@{ img: .. }`) | Missing. What draws a diagram has no network: one that needs a picture is shown as it was written. |
+| Of an answer: a picture a diagram names (`A@{ img: .. }`) | Missing. What draws a diagram has no network: one that needs a picture is shown as it was written. |
 | Of pictures: moving ones, dragging one out of the window, and those of a Markdown file | Missing. A `Picture` is one frame. In a file the words of a picture are a link to it. |
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |

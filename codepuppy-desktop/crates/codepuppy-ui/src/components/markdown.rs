@@ -27,6 +27,7 @@ mod measures;
 mod parse;
 mod pictures;
 mod reason;
+mod times;
 
 pub use file::MarkdownFile;
 
@@ -37,6 +38,7 @@ pub(crate) use formula::LINE_END;
 use measures::{ANSWER, FILE, QUIET};
 use parse::{Block, blocks, each_words};
 use pictures::{Pictures, addresses};
+use times::second_of;
 
 /// The longest text that is drawn, in letters. What is longer is cut there and counts as finished. No text has
 /// as many blocks.
@@ -86,6 +88,7 @@ pub struct Markdown {
     pub opens: Option<&'static str>,
     pub export: Option<&'static str>,
     pub pictures: Option<&'static str>,
+    pub times: Option<&'static str>,
 }
 
 impl Markdown {
@@ -101,6 +104,7 @@ impl Markdown {
             opens: None,
             export: None,
             pictures: None,
+            times: None,
         }
     }
 
@@ -134,6 +138,9 @@ impl Markdown {
         /// A right click on a picture offers to copy it, and to save its file: that arrives as
         /// [`UiIntent::Choose`] with `list` and its place in [`markdown_pictures`].
         fn pictures(list: &'static str) => pictures = Some(list);
+        /// Its times, `[12:30]` or `[1:02:03]`, can be pressed: there is a recording that plays from there. That
+        /// arrives as [`UiIntent::Choose`] with `list` and the second. Without this they are words.
+        fn times(list: &'static str) => times = Some(list);
     }
 }
 
@@ -257,7 +264,7 @@ impl Part for Markdown {
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
-        for list in [Some(self.list), self.opens, self.export, self.pictures] {
+        for list in [Some(self.list), self.opens, self.export, self.pictures, self.times] {
             tell(Fact::Sends(list.map(|listbox| UiIntent::Choose { listbox, index: 0 })));
         }
     }
@@ -268,7 +275,7 @@ impl Part for Markdown {
         let version = (
             (&self.text, self.file.as_ref().map(MarkdownFile::mark), self.list, self.first),
             (self.is_streaming, self.is_quiet),
-            (self.opens, self.export, self.pictures),
+            (self.opens, self.export, self.pictures, self.times),
             look(draw),
             draw.memory.digest_in(key),
         );
@@ -279,7 +286,7 @@ impl Part for Markdown {
 impl Markdown {
     /// All of the text, on a page that lasts.
     fn page(&self, draw: &Draw<'_>) -> El {
-        let (key, list, first) = (&*self.key, self.list, self.first);
+        let (key, list, first, times) = (&*self.key, self.list, self.first, self.times);
         let words = shown(&self.text);
         let (blocks, is_cut) = match &self.file {
             Some(file) => (Cow::Borrowed(file.blocks()), file.is_cut()),
@@ -294,12 +301,13 @@ impl Markdown {
         };
         let send = Rc::clone(&draw.send);
         let press = LinkHandler::from_erased(move |state, link, _| {
-            if let Some(number) = number_of(link) {
-                send(state, UiIntent::Choose { listbox: list, index: first + number });
+            let time = || times.zip(second_of(link));
+            if let Some((listbox, number)) = number_of(link).map(|number| (list, number)).or_else(time) {
+                send(state, UiIntent::Choose { listbox, index: first + number });
             }
         });
         let pictures = self.pictures.map(|list| Pictures { list, addresses: addresses(&blocks) });
-        let page = Page::new(draw, (key, list, first), measures, press, pictures);
+        let page = Page::new(draw, (key, list, first), measures, press, (pictures, times.is_some()));
         let mut last: Option<f32> = None;
         let text_key = key;
         let drawn = blocks.iter().enumerate().map(|(index, block)| {
@@ -314,7 +322,7 @@ impl Markdown {
             let version = (
                 (block, is_whole),
                 (is_file, self.is_quiet),
-                (self.opens, self.export, self.pictures),
+                (self.opens, self.export, self.pictures, times),
                 gap.to_bits(),
                 look(draw),
                 draw.memory.digest_in(&key),

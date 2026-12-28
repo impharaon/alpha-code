@@ -18,6 +18,7 @@ use super::measures::{Heading, Measures, Room};
 use super::parse::{Block, Callout, Link, Look, Words};
 use super::pictures::{Drawn, Pictures};
 use super::reason::Reason;
+use super::times::TIME_SIDE;
 use super::{LETTERS, WIDEST, link_key};
 use crate::components::code::{code_block, code_in_file};
 use crate::components::draw::{Draw, empty_cell, outlined, ringed};
@@ -66,6 +67,8 @@ pub(super) struct Page<'a> {
     pub first: usize,
     /// The pictures, if they are shown.
     pub pictures: Option<Pictures<'a>>,
+    /// Whether its times can be pressed.
+    pub has_times: bool,
     measures: &'static Measures,
     /// How the words look; in a quote and a note they look different.
     prose: Cell<Prose>,
@@ -88,14 +91,14 @@ impl<'a> Page<'a> {
         (key, list, first): (&'a str, &'static str, usize),
         measures: &'static Measures,
         press: LinkHandler,
-        pictures: Option<Pictures<'a>>,
+        (pictures, has_times): (Option<Pictures<'a>>, bool),
     ) -> Page<'a> {
         let palette = draw.palette();
         let em = (measures.size)(&draw.theme.typography);
         let ink = if measures.is_quiet { palette.text_secondary } else { palette.text_primary };
         let prose = Cell::new(Prose { em, line: em * measures.line, ink });
         let (mark, asked) = Default::default();
-        Page { draw, key, list, first, pictures, measures, prose, press, mark, asked }
+        Page { draw, key, list, first, pictures, has_times, measures, prose, press, mark, asked }
     }
 
     pub fn em(&self) -> f32 {
@@ -318,6 +321,7 @@ impl<'a> Page<'a> {
                 Look::Struck => {}
             }
         }
+        spans.extend(self.times(words).iter().map(|time| self.time_span(time)));
         (spans, families)
     }
 
@@ -353,11 +357,16 @@ impl<'a> Page<'a> {
 
         let drawn = rich(&*words.text, spans).font(style).color(self.prose.get().ink.color());
         let drawn = drawn.wrap_anywhere().selectable(true).copy_prefix(self.mark.take()).span_styles(families);
-        let drawn = drawn.span_boxes(of(Look::Code).map(|place| (place, ground)));
+        let times = self.times(words);
+        let boxes = times.iter().map(|time| (time.place.clone(), self.time_box()));
+        let drawn = drawn.span_boxes(of(Look::Code).map(|place| (place, ground)).chain(boxes));
         let mut drawn = drawn.strikes(of(Look::Struck).map(|place| (place.start, place.end, None)));
-        if !words.links.is_empty() {
+        if !(words.links.is_empty() && times.is_empty()) {
             let ring = LinkPaint::new().ring(palette.focus_ring.color(), focus::WIDTH);
             drawn = drawn.on_link_handler(self.press.clone());
+            for time in times {
+                drawn = drawn.link(self.time_link(time, ring));
+            }
             for link in words.links.iter().filter(|link| !link.place.is_empty()) {
                 let line = TextDecoration::underline(link.place.clone()).color(accent);
                 let key = link_key(self.key, link.number);
@@ -496,14 +505,14 @@ impl<'a> Page<'a> {
             least = least.max(width);
             most += width;
         }
-        for (place, _) in words.looks.iter().filter(|(_, look)| *look == Look::Code) {
-            let looks = vec![(0..place.len(), Look::Code)];
-            let code = Words { text: words.text[place.clone()].to_owned(), looks, ..Words::default() };
-            let (narrow, wide) = widths(&code);
+        let code = words.looks.iter().filter(|(_, look)| *look == Look::Code).map(|(place, _)| (place, CODE_SIDE));
+        let times = self.times(words).iter().map(|time| (&time.place, TIME_SIDE));
+        for (place, side) in code.chain(times) {
+            let (narrow, wide) = widths(&words.piece(place.clone()));
             // Where code goes on in the next line it has room at one side only.
             let sides = if narrow < wide { 1.0 } else { 2.0 };
-            least = least.max(narrow + sides * CODE_SIDE);
-            most += 2.0 * CODE_SIDE;
+            least = least.max(narrow + sides * side);
+            most += 2.0 * side;
         }
         let least = if is_head && self.measures.is_table_wide { most } else { least };
         [least, most].map(|width| ((width + 2.0 * self.measures.cell[0]) * 2.0).ceil() / 2.0)

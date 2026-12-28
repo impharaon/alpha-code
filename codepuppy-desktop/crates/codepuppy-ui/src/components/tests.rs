@@ -29,6 +29,7 @@ mod preview;
 mod ranges;
 mod tabbed;
 mod tables;
+mod times;
 mod trees;
 
 const WINDOW: (f32, f32) = (800.0, 900.0);

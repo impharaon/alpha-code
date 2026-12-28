@@ -576,7 +576,7 @@ impl HostCore {
             account_known: self.start.account_known() && !(is_unread && self.start.sign_in.may_sign_in_soon()),
             account: self.account.signed_in(),
             balance_known: self.account.service().is_none_or(|s| account_binding::facts(&s.snapshot()).verified),
-            models_known: self.models.is_known(),
+            models_known: self.models.is_known() && !self.models.awaits_platform_list(),
             saved_default: saved,
             default_model,
             engine_takes_runs,
@@ -1155,6 +1155,22 @@ mod tests {
     type Gate = Arc<(Mutex<bool>, Condvar)>;
     type HeldStage = Arc<Mutex<Option<(Gate, std::sync::mpsc::Receiver<()>)>>>;
 
+    /// Holds back the next that comes to `held`. The first says that it is there, the second lets it go on.
+    fn hold_next(held: &HeldStage) -> (Gate, std::sync::mpsc::Sender<()>) {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        *held.lock().unwrap() = Some((Arc::clone(&entered), rx));
+        (entered, tx)
+    }
+
+    fn is_held(held: Option<(Gate, std::sync::mpsc::Receiver<()>)>) {
+        if let Some((entered, rx)) = held {
+            *entered.0.lock().unwrap() = true;
+            entered.1.notify_all();
+            rx.recv_timeout(PATIENCE).expect("the case never let it go on");
+        }
+    }
+
     const HOUR: u32 = 3_600_000;
     const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -1178,8 +1194,6 @@ mod tests {
         SteerReceipt,
         /// The question is taken in; the answer is lost.
         Asked,
-        /// The engine ends once it has confirmed which runs nobody attends.
-        EngineOnceTold,
         /// The engine ends before the turn starts.
         EngineAtSteer,
         /// The user takes a folder back once the engine has confirmed which runs nobody attends.
@@ -1239,6 +1253,8 @@ mod tests {
         as_it_begins: Mutex<Option<Meanwhile>>,
         /// What they do as a project is opened for a run or a question, after so many more of them.
         as_it_opens: Mutex<Option<(usize, Meanwhile)>>,
+        /// It has confirmed which runs nobody attends, and the desktop has not counted that yet.
+        hold_told: HeldStage,
         /// Prompts that were staged on an engine that did not know them as unattended.
         unannounced: AtomicUsize,
         /// Turns that started while the engine took them for attended: what they ask for would wait
@@ -1611,9 +1627,8 @@ mod tests {
         fn publish_unattended(&self, sessions: Vec<UnattendedSession>, limit: Duration) -> UnattendedDelivery {
             let Ok(inbox) = self.0.inbox(None) else { return UnattendedDelivery::NotDelivered };
             let answer = inbox.extension.take(sessions, limit);
-            if inbox.is_next(Loss::EngineOnceTold) {
-                self.0.end();
-            }
+            let held = inbox.hold_told.lock().unwrap().take();
+            is_held(held);
             if inbox.is_next(Loss::FolderOnceTold) {
                 inbox.takes_back.store(true, Ordering::SeqCst);
             }
@@ -2135,10 +2150,7 @@ mod tests {
         }
 
         fn hold_next_pending_stage(&self) -> (Gate, std::sync::mpsc::Sender<()>) {
-            let entered = Arc::new((Mutex::new(false), Condvar::new()));
-            let (tx, rx) = std::sync::mpsc::channel();
-            *self.hold_pending_stage.lock().unwrap() = Some((Arc::clone(&entered), rx));
-            (entered, tx)
+            hold_next(&self.hold_pending_stage)
         }
     }
 
@@ -2155,11 +2167,7 @@ mod tests {
                 .is_ok_and(|text| text.contains("pending-stage") || text.contains("pending_stage"));
             let gate = if is_pending_stage { self.hold_pending_stage.lock().unwrap().take() } else { None };
             *self.automations.lock().unwrap() = Some(bytes.to_vec());
-            if let Some((entered, rx)) = gate {
-                *entered.0.lock().unwrap() = true;
-                entered.1.notify_all();
-                rx.recv_timeout(PATIENCE).expect("pending_stage disk hold timed out");
-            }
+            is_held(gate);
             Ok(())
         }
     }
@@ -4591,14 +4599,40 @@ mod tests {
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
     }
 
+    /// The desktop hears that the engine ended before it counts what that confirmed, or only once the run is on record.
+    /// Before, nothing was confirmed: the slot stays due and is tried again. After, the run goes to the next one at once.
     #[test]
     fn a_run_whose_engine_ends_once_it_confirmed_is_staged_on_the_next_one_only_once_that_confirmed() {
-        let world = World::new("unattended-stage").with_hourly();
-        let host = world.start_for_schedule();
-        world.inbox().lose(Loss::EngineOnceTold);
-        world.clock.advance_millis(HOUR);
-        drive(&host, "the run", runs_now);
-        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+        for is_on_record in [false, true] {
+            let world = World::new(&format!("unattended-stage-{is_on_record}")).with_hourly();
+            let host = world.start_for_schedule();
+            let held = if is_on_record { &world.disk.hold_pending_stage } else { &world.inbox().hold_told };
+            let (is_there, goes_on) = hold_next(held);
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the confirmation", |_| *is_there.0.lock().unwrap());
+            world.engines.crash();
+            let engine = host.core.borrow().server.engine().cloned().unwrap();
+            let scheduled = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+            let key = engine.key(scheduled.purpose).unwrap();
+            let is_ready = || {
+                let slot = engine.registry().view(&key);
+                slot.is_some_and(|slot| slot.state() == codepuppy_contracts::runtime::RuntimeState::Ready)
+            };
+            drive(&host, "the loss", |_| !is_ready());
+            goes_on.send(()).unwrap();
+            if !is_on_record {
+                drive(&host, "the record", has_ended);
+                rest(&host);
+                let not_ready = RunPhase::Failed { reason: RunFailureReason::NotReady };
+                let starts = world.engines.starts().len();
+                assert_eq!((only_run(&host).phase, starts, world.inbox().counts()), (not_ready, 1, (0, 0, 0)));
+                world.pass(RETRY_AFTER);
+            }
+            drive(&host, "the run", runs_now);
+            let session = only_run(&host).staged.session_id;
+            assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)), "{is_on_record}");
+            assert_eq!(unattended(&world), [session.as_str()], "{is_on_record}");
+        }
     }
 
     /// The task on disk asks to run as `agent`.

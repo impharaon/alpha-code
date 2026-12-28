@@ -48,8 +48,32 @@ pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
 /// Puts on record that everything in a fence may write `folders` from now on. Nobody is refused one because that is not
 /// kept: it is tried again with the next one, and before the next command of a shell.
 pub(super) fn record<'a>(layout: &ResolvedDataLayout, folders: impl IntoIterator<Item = &'a CanonicalDirectory>) {
-    let places: Vec<_> = folders.into_iter().map(|folder| OpenPlace::Folder(folder.as_str().to_owned())).collect();
-    open(layout, &places);
+    open(layout, &places_at(folders));
+}
+
+/// The same of what is `open` in the fence of an engine, which is `asked` to work under another one: what is new in that may
+/// be open from now on, also when nobody hears of it.
+pub(super) fn ask_for<'a>(
+    layout: &ResolvedDataLayout,
+    open: impl IntoIterator<Item = &'a CanonicalDirectory>,
+    asked: impl IntoIterator<Item = &'a CanonicalDirectory>,
+) {
+    let (open, asked) = (places_at(open), places_at(asked));
+    let asks = |known: &mut WriteLocations| {
+        known.let_write(&open);
+        known.ask_for(&asked);
+    };
+    locations(layout).change(asks).ok();
+}
+
+/// That engine said that it goes on with what it had.
+pub(super) fn refused<'a>(layout: &ResolvedDataLayout, asked: impl IntoIterator<Item = &'a CanonicalDirectory>) {
+    let asked = places_at(asked);
+    locations(layout).change(|known| known.refused(&asked)).ok();
+}
+
+fn places_at<'a>(folders: impl IntoIterator<Item = &'a CanonicalDirectory>) -> Vec<OpenPlace> {
+    folders.into_iter().map(|folder| OpenPlace::Folder(folder.as_str().to_owned())).collect()
 }
 
 /// The places of the tools of one user, which are being looked for.

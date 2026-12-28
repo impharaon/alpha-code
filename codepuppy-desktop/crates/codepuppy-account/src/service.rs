@@ -269,6 +269,8 @@ struct State {
     byok_known: bool,
     /// The store refused what `byok` says last: it still has what was there before.
     byok_behind: bool,
+    /// Since when every credential is gone, if the user had them all removed.
+    forgotten: Option<AccountEpoch>,
     env_secrets: AllowedEnvSecrets,
     env_known: bool,
     /// Under which names of the environment the key of a provider may stand.
@@ -483,6 +485,7 @@ impl AccountService {
                 byok: ByokKeyTable::default(),
                 byok_known: false,
                 byok_behind: false,
+                forgotten: None,
                 env_secrets: AllowedEnvSecrets::default(),
                 env_known: false,
                 environment_keys: Vec::new(),
@@ -809,6 +812,7 @@ impl AccountService {
     pub fn forget_all_credentials_by(&self, remove: impl Fn(CredentialSlot) -> Persisted) -> Applied {
         let mut state = self.state();
         state.next_epoch();
+        state.forgotten = Some(state.epoch);
         self.settled.notify_all();
         state.identity = None;
         state.auth = AuthState::SignedOut;
@@ -1220,27 +1224,42 @@ impl AccountService {
         Ok(ask()?.0?)
     }
 
+    /// Applies `command` to the keys of the user, asked for under `asked`. They are the user's whoever is signed in, but
+    /// nothing comes back that was asked for before every credential was removed: then it is `None`, and not applied.
+    pub fn apply_to_keys(&self, asked: AccountEpoch, command: Command) -> Option<Result<Applied, DomainError>> {
+        match self.apply_asked(Some(asked), command) {
+            Err(DomainError::StaleEpoch) => None,
+            done => Some(done),
+        }
+    }
+
     /// Applies a synchronous request. Key and secret edits are persisted first and committed
     /// only when the write succeeded.
     pub fn apply(&self, command: Command) -> Result<Applied, DomainError> {
+        self.apply_asked(None, command)
+    }
+
+    fn apply_asked(&self, asked: Option<AccountEpoch>, command: Command) -> Result<Applied, DomainError> {
         match command {
             Command::SignOut => Ok(self.sign_out()),
-            Command::SetByokKey { provider, api_key } => self.edit_byok(|keys| keys.set(provider, api_key)),
-            Command::RemoveByokKey { provider } => self.edit_byok(|keys| {
+            Command::SetByokKey { provider, api_key } => self.edit_byok(asked, |keys| keys.set(provider, api_key)),
+            Command::RemoveByokKey { provider } => self.edit_byok(asked, |keys| {
                 keys.remove(&provider);
                 Ok(())
             }),
-            Command::SetServiceKey { service, api_key } => self.edit_byok(|keys| keys.set_service(service, api_key)),
-            Command::UndoServiceKey { service, stored, before } => self.edit_byok(|keys| {
+            Command::SetServiceKey { service, api_key } => {
+                self.edit_byok(asked, |keys| keys.set_service(service, api_key))
+            }
+            Command::UndoServiceKey { service, stored, before } => self.edit_byok(asked, |keys| {
                 keys.undo_service(service, &stored, before);
                 Ok(())
             }),
-            Command::KeepServiceKeys(kept) => self.edit_byok(|keys| {
+            Command::KeepServiceKeys(kept) => self.edit_byok(asked, |keys| {
                 keys.keep_services(&kept);
                 Ok(())
             }),
             Command::StageServiceKey { op, service, fingerprint, api_key, move_from } => {
-                self.change_byok(false, |keys| {
+                self.change_byok(asked, false, |keys| {
                     match api_key {
                         Some(api_key) => keys.stage_service(op, service, fingerprint, api_key)?,
                         None => {
@@ -1252,12 +1271,12 @@ impl AccountService {
                     Ok(())
                 })
             }
-            Command::CommitStagedServiceKey { op, replaced } => self.commit_staged_byok(op, replaced.as_ref()),
-            Command::AbortStagedServiceKey { op } => self.change_byok(false, |keys| {
+            Command::CommitStagedServiceKey { op, replaced } => self.commit_staged_byok(asked, op, replaced.as_ref()),
+            Command::AbortStagedServiceKey { op } => self.change_byok(asked, false, |keys| {
                 keys.abort_staged_service(op);
                 Ok(())
             }),
-            Command::ReconcileServiceKeys(active) => self.change_byok(false, |keys| {
+            Command::ReconcileServiceKeys(active) => self.change_byok(asked, false, |keys| {
                 keys.reconcile_services(&active);
                 Ok(())
             }),
@@ -1328,20 +1347,32 @@ impl AccountService {
         state.byok_known && (state.byok_behind || is_loose())
     }
 
+    /// The state for a change of the keys, held from here until the change is stored. A clear that comes meanwhile
+    /// waits for that and takes it away; after one that came first, what was `asked` for before is too late.
+    fn keys_to_change(&self, asked: Option<AccountEpoch>) -> Result<MutexGuard<'_, State>, DomainError> {
+        self.ensure_keys_known()?;
+        let state = self.state();
+        match asked.zip(state.forgotten) {
+            Some((asked, since)) if asked < since => Err(DomainError::StaleEpoch),
+            _ => Ok(state),
+        }
+    }
+
     fn edit_byok(
         &self,
+        asked: Option<AccountEpoch>,
         edit: impl FnOnce(&mut ByokKeyTable) -> Result<(), crate::CredentialError>,
     ) -> Result<Applied, DomainError> {
-        self.change_byok(true, edit)
+        self.change_byok(asked, true, edit)
     }
 
     fn change_byok(
         &self,
+        asked: Option<AccountEpoch>,
         always_store: bool,
         edit: impl FnOnce(&mut ByokKeyTable) -> Result<(), crate::CredentialError>,
     ) -> Result<Applied, DomainError> {
-        self.ensure_keys_known()?;
-        let mut state = self.state();
+        let mut state = self.keys_to_change(asked)?;
         let mut next = state.byok.clone();
         edit(&mut next)?;
         if !always_store && next == state.byok && !state.byok_behind {
@@ -1359,9 +1390,13 @@ impl AccountService {
 
     /// Its service is stored with the address the key was given for, so the key is in force from now on. Until it is
     /// stored too ([`Applied::persisted`]) every later change and reconciliation stores it.
-    fn commit_staged_byok(&self, op: u64, replaced: Option<&ServiceAt>) -> Result<Applied, DomainError> {
-        self.ensure_keys_known()?;
-        let mut state = self.state();
+    fn commit_staged_byok(
+        &self,
+        asked: Option<AccountEpoch>,
+        op: u64,
+        replaced: Option<&ServiceAt>,
+    ) -> Result<Applied, DomainError> {
+        let mut state = self.keys_to_change(asked)?;
         let mut next = state.byok.clone();
         if !next.commit_staged_service(op, replaced) {
             return Ok(self.applied(&state, Ok(())));

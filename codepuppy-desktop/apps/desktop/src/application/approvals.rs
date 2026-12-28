@@ -8,14 +8,13 @@ use std::sync::TryLockError;
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
-use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::is_persistent;
-use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
-use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
+use codepuppy_permissions::partitions::{RulePartitions, account_partition, partition_of, partitions_of};
+use codepuppy_permissions::rules::{CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 use codepuppy_platform::{Unanswered, plan_directory};
 use codepuppy_session::projects::folder_name;
 use codepuppy_session::timeline::PartContent;
@@ -26,6 +25,7 @@ use feature_settings::SavedRuleView;
 use feature_settings::allowed::AllowedView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse};
+use super::customization::later;
 use super::look_ups::LookUpOf;
 use super::tool_rules::ToolRulesEffect;
 use super::*;
@@ -53,11 +53,10 @@ impl DeskStores {
         found: FoldersFound,
         work: impl FnOnce(&DecisionStores<'_>) -> T,
     ) -> T {
-        let local = LocalDirectoryApprovals { stores: &self.policy, account: self.account.clone() };
-        let engines = target.and_then(|target| target.origin.as_ref()?.engines.clone());
-        let project = ProjectDirectoryApprovals { local, engines, engine: self.engine.clone() };
+        let project = ProjectDirectoryApprovals { engine: self.engine.clone() };
         let fence = target.map_or(&self.fence, |target| &target.fence);
-        let tools = self.engine.as_deref().map(|engine| EngineToolRules { engine, fence });
+        let account = account_partition(self.account.as_ref());
+        let tools = self.engine.as_deref().map(|engine| EngineToolRules { engine, fence, account });
         work(&DecisionStores {
             policy: &self.policy,
             tools: tools.as_ref().map(|rules| rules as _),
@@ -220,7 +219,12 @@ pub(super) struct ApprovalHost {
     fence: EpochFence,
     /// An advance to it the background lane has not accepted yet; offered again on the next poll.
     fence_due: bool,
+    /// When what is left of requests that are over is tried again.
+    settles_at: MonotonicInstant,
 }
+
+/// How long the disk, the fence or the engine has until it is tried again.
+const SETTLES_AGAIN_SECONDS: u32 = 5;
 
 /// What a window keeps of the approvals.
 #[derive(Default)]
@@ -354,6 +358,7 @@ impl ApprovalHost {
             answered: BTreeSet::new(),
             fence,
             fence_due: false,
+            settles_at: MonotonicInstant::from_nanos(0),
         }
     }
 
@@ -485,12 +490,12 @@ impl ApprovalHost {
 }
 
 /// The ports of a decision whose folders were looked at before it: the desk itself waits for none of them.
-struct LookedAt<'a> {
-    project: ProjectDirectoryApprovals<'a>,
+struct LookedAt {
+    project: ProjectDirectoryApprovals,
     found: FoldersFound,
 }
 
-impl DirectoryApprovalPorts for LookedAt<'_> {
+impl DirectoryApprovalPorts for LookedAt {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
         self.found.get(requested_path).cloned().unwrap_or(Err(DirectoryStatFailure::Unreadable))
     }
@@ -509,24 +514,6 @@ impl DirectoryApprovalPorts for LookedAt<'_> {
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         self.project.revoke_fence_directories(directories, fence)
-    }
-
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<
-        codepuppy_permissions::partitions::AddedCapabilityRules,
-        codepuppy_permissions::partitions::PersistRulesFailure,
-    > {
-        self.project.persist_folder_rules(scope, rules)
-    }
-
-    fn rollback_folder_rules(
-        &self,
-        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.project.rollback_folder_rules(added)
     }
 }
 
@@ -610,8 +597,10 @@ impl HostCore {
     }
 
     /// Has the desk take back what is left of requests that are over, as it does after whatever it did. A lane that cannot
-    /// take this now has something for it to do.
+    /// take this now has something for it to do. What cannot be taken back yet is tried again after a while, for as long as
+    /// anything is left.
     pub(super) fn settle_leftovers(&mut self) {
+        self.approvals.settles_at = later(self.kernel.clock.monotonic(), SETTLES_AGAIN_SECONDS);
         if self.approvals.view.snapshot.has_leftovers() {
             self.submit_desk_work(Box::new(|_| Ok(()))).ok();
         }
@@ -713,6 +702,8 @@ impl HostCore {
             self.approvals.show(view);
             self.settle_leftovers();
             self.kernel.redraw();
+        } else if self.approvals.settles_at <= clock.monotonic() {
+            self.settle_leftovers();
         }
         if !self.approvals.view.snapshot.waits_for_the_same_answer() {
             let told = ApprovalError::Permissions(codepuppy_permissions::DomainError::ReplyUnconfirmed);
@@ -2174,7 +2165,7 @@ pub(super) mod tests {
         assert_eq!(
             reopened.folders_of(&AccountPartition::Anonymous),
             [keep_dir],
-            "LookedAt::rollback_folder_rules must withdraw `extra_dir` and keep previously allowed `keep_dir`"
+            "what the failed answer added is `extra_dir`, and `keep_dir` was allowed before it"
         );
         run_tool("/bin/rm", &["-rf", &base.to_string_lossy()], &std::env::temp_dir());
     }

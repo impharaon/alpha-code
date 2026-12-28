@@ -70,6 +70,10 @@ impl Disk {
         self.is_full.store(true, Ordering::SeqCst);
     }
 
+    pub(super) fn hides(&self) {
+        self.is_unseen.store(true, Ordering::SeqCst);
+    }
+
     pub(super) fn recovers(&self) {
         self.is_full.store(false, Ordering::SeqCst);
         self.is_unseen.store(false, Ordering::SeqCst);
@@ -105,6 +109,11 @@ fn always() -> ApprovalChoice {
 }
 
 const TOOL: &str = "mcp:github:create_issue";
+
+/// Where a rule of that tool counts: in the project, for nobody who is signed in.
+fn place() -> ToolRulePlace {
+    ToolRulePlace { account: account_partition(None), directory: Some(origin().directory), is_everywhere: false }
+}
 
 fn digest() -> String {
     format!("sha256:{}", "b".repeat(64))
@@ -193,7 +202,7 @@ impl World {
             policy: &self.policy,
             tools: Some(&self.tools),
             replies: Some(&port),
-            directory: &crate::composition::local::LocalDirectoryApprovals { stores: &self.policy, account: None },
+            directory: &crate::composition::local::LocalDirectoryApprovals,
             protected: &ProtectedRoots::default(),
         };
         work(&mut self.desk, &stores, &self.clock)
@@ -239,7 +248,7 @@ impl World {
 fn a_tool_goes_by_the_rule_it_had_when_nobody_took_the_answer() {
     let mut world = World::new("press-tool");
     let (off, on) = (about(ToolPolicyState::Disabled), about(ToolPolicyState::Enabled));
-    let place = ToolRulePlace { directory: Some(origin().directory), is_everywhere: false };
+    let place = place();
     world.tools.set(&place, off.selector(), Some(&off), false).unwrap();
 
     let card = world.asks_tool("per_cancelled");

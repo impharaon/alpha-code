@@ -725,8 +725,10 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: eight nativeO
   expect(() => checkNativeLayoutOwners(missingDir, architecture)).toThrow(/nativeOnly directory cloudState/)
   const missingWriter = new Map(real).set("crates/codepuppy-storage/src/workspace_files.rs", real.get("crates/codepuppy-storage/src/workspace_files.rs")!.replace('"file-commits.json"', '"other.json"'))
   expect(() => checkNativeLayoutOwners(missingWriter, architecture)).toThrow(/nativeOnly fileCommits.*found 0/)
-  const dupWriter = new Map(real).set("crates/codepuppy-storage/src/extra_writer.rs", 'use codepuppy_contracts::layout::LayoutKey;\npub fn extra(layout: &ResolvedDataLayout) { let p = layout.path(LayoutKey::State).join("drafts.json"); write_durable(&p); }\n')
-  expect(() => checkNativeLayoutOwners(dupWriter, architecture)).toThrow(/nativeOnly drafts.*found 2/)
+  for (const writes of ["write_durable(&p)", "WholeDocument::new(p, hardening)"]) {
+    const dupWriter = new Map(real).set("crates/codepuppy-storage/src/extra_writer.rs", `use codepuppy_contracts::layout::LayoutKey;\npub fn extra(layout: &ResolvedDataLayout) { let p = layout.path(LayoutKey::State).join("drafts.json"); ${writes}; }\n`)
+    expect(() => checkNativeLayoutOwners(dupWriter, architecture), writes).toThrow(/nativeOnly drafts.*found 2/)
+  }
   const nonStorageLiteral = new Map(real).set("crates/codepuppy-workspace/src/lib.rs", real.get("crates/codepuppy-workspace/src/lib.rs")! + '\nconst LEAK: &str = "state/file-commits.json";\n')
   expect(() => checkManifests(nonStorageLiteral, rules)).toThrow(/hardcoded path "state\/file-commits\.json"/)
 

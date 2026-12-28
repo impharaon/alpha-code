@@ -69,7 +69,7 @@ pub fn write_tree(
 pub enum MissingSkillReason {
     /// The skill entry carries no `sourcePath`.
     NoSourcePath,
-    /// The source file is absent on disk while the package tree or an earlier projection exists.
+    /// The source file is absent on disk.
     Missing,
     /// Reading the source file failed with a storage error.
     Unreadable(StorageFailure),
@@ -157,16 +157,9 @@ pub fn project_skills(
                 write_tree(&tree, hardening, |_| Ok(()))?;
                 projected_count += 1;
             }
+            // Also when nothing of the package is left: the engine would be told of a place where nothing is.
             Ok(RawReadOutcome::Missing) => {
-                if exists_or_inaccessible(&projected_dir) || exists_or_inaccessible(package_root) {
-                    missing.push(MissingSkill {
-                        package_id,
-                        scope,
-                        entry_id,
-                        source,
-                        reason: MissingSkillReason::Missing,
-                    });
-                }
+                missing.push(MissingSkill { package_id, scope, entry_id, source, reason: MissingSkillReason::Missing });
             }
             Err(failure) => {
                 missing.push(MissingSkill {

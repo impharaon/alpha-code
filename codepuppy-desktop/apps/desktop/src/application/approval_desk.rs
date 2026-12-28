@@ -43,13 +43,14 @@ use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::{WriteProbeVerdict, WriteScopeVerdict};
 use codepuppy_permissions::network_activity::RunningWork;
-use codepuppy_permissions::partitions::{PersistRulesFailure, partitions_of};
+use codepuppy_permissions::partitions::{account_partition, partitions_of};
 use codepuppy_permissions::press::Needed;
 use codepuppy_permissions::rules::SavedAt;
 use codepuppy_permissions::tool_policy::{ToolRuleChange, ToolRulePlace, ToolRules};
 use codepuppy_permissions::{
-    Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService,
-    PersistPolicyFailure, PolicyWriteDelta, RememberBasis, RememberPlan, RequestKind, remember_plan,
+    Command as PermissionsCommand, DecisionsOnDisk, DomainError as PermissionsError, PermissionsService,
+    PolicyWriteDelta, RememberBasis, RememberPlan, RequestKind, UnconfirmedDecision, UnconfirmedDecisions,
+    remember_plan,
 };
 use codepuppy_platform::package_managers::{Destination, may_write};
 use codepuppy_platform::planned_path;
@@ -58,7 +59,7 @@ use codepuppy_platform::proxy::{
     EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
 };
 use codepuppy_session::tool_display::ToolProvenance;
-use codepuppy_storage::{ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyJsonStores};
+use codepuppy_storage::{ApprovalDecisionJournalStore, PolicyJsonStores};
 
 pub use codepuppy_permissions::egress_held::{HELD_CONNECTION_MILLIS, HeldConnection};
 pub use codepuppy_permissions::free_writes::WriteFence;
@@ -197,14 +198,15 @@ pub enum ApprovalError {
 }
 
 impl ApprovalDesk {
-    /// A desk under `fence`. The journal's unresolved decisions are read once here.
+    /// A desk under `fence`. What an earlier run left unconfirmed is read here, and is settled like what this one leaves.
     pub fn new(fence: EpochFence, journal: Option<ApprovalDecisionJournalStore>) -> Self {
         if let Some(journal) = &journal {
-            journal.open();
+            journal.begins();
         }
+        let ports = DeskPorts { journal: journal.as_ref(), ..DeskPorts::default() };
         Self {
             computer_use: ComputerUse::new(fence.clone()),
-            service: PermissionsService::new(fence),
+            service: PermissionsService::resume(fence, &ports),
             pending: Vec::new(),
             gone: Vec::new(),
             journal,
@@ -230,9 +232,9 @@ impl ApprovalDesk {
         &self.pending
     }
 
-    /// The unresolved decision journaled for `request`, from this run or an earlier one.
-    pub fn journaled(&self, request: &ApprovalRequestId) -> Option<PersistedDecisionRecord> {
-        self.journal.as_ref()?.unresolved(request)
+    /// The decision about `request` that nobody confirmed yet, from this run or an earlier one.
+    pub fn journaled(&self, request: &ApprovalRequestId) -> Option<&UnconfirmedDecision> {
+        self.service.snapshot().unconfirmed(request)
     }
 
     /// The pending request `request`.
@@ -489,8 +491,7 @@ impl ApprovalDesk {
             return Err(ComputerUseError::NoGrant.into());
         }
         let (fence, allows) = (target.fence.clone(), choice.allows());
-        let earlier = self.journal.as_ref().and_then(|journal| journal.unresolved_under(&pending.request, &fence));
-        let repeated = self.service.repeats(&pending.request, allows.as_ref(), earlier.as_ref())?;
+        let repeated = self.service.repeats(&pending.request, allows.as_ref())?;
         let decision = repeated.map_or_else(|| Self::mint_decision(ids), Ok)?;
         let decided = Decided {
             card: &pending,
@@ -503,11 +504,13 @@ impl ApprovalDesk {
         let is_directory = pending.facts.target_identity.is_some();
         let mut granted = None;
         let result = match allows {
-            None if is_directory => {
-                self.service.reject_directory_write(&pending.request, &fence, &ports, stores.directory).map(|()| None)
-            }
+            None if is_directory => self
+                .service
+                .reject_directory_write(&pending.request, &decision, &fence, &ports, stores.directory)
+                .map(|()| None),
             None => {
-                let reject = PermissionsCommand::Reject { request: pending.request.clone(), fence };
+                let request = pending.request.clone();
+                let reject = PermissionsCommand::Reject { request, decision: decision.clone(), fence };
                 self.service.handle(reject, &ports, clock)
             }
             Some(scope) => {
@@ -565,9 +568,6 @@ impl ApprovalDesk {
         let ports = DeskPorts { journal: self.journal.as_ref(), ..DeskPorts::default() };
         self.service.handle(PermissionsCommand::FenceAdvanced(fence.clone()), &ports, clock).ok();
         self.computer_use.fence_changed(&fence);
-        if let Some(journal) = &self.journal {
-            journal.fence_advanced(&fence);
-        }
         self.pending.clear();
         self.gone.clear();
     }
@@ -582,9 +582,11 @@ struct Decided<'a> {
     card: &'a PendingApproval,
     account: Option<&'a AccountId>,
     saved_at: SavedAt,
-    /// The id of this decision, which a rejection is journaled under while its reply is unconfirmed.
     decision: &'a DecisionId,
 }
+
+/// Nobody is there to write it, or to take it back: that stays on record.
+const NOBODY: MutationFailure<StorageFailure> = MutationFailure::definite(StorageFailure::Other);
 
 /// The permissions ports of the desk. What only asks reaches neither the policy nor the engine.
 #[derive(Default)]
@@ -615,49 +617,51 @@ impl DeskPorts<'_> {
 }
 
 impl codepuppy_permissions::Ports for DeskPorts<'_> {
-    fn persist_policy(
+    fn plan_policy(
         &self,
         scope: &ApprovalScope,
         fingerprint: &PermissionFingerprint,
-    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
-        const REFUSED: PersistPolicyFailure = PersistPolicyFailure::Definite(StorageFailure::Other);
-        let Some((stores, Decided { card, account, saved_at, .. })) = self.stores.zip(self.decided.as_ref()) else {
-            return Err(REFUSED);
-        };
+    ) -> Result<PolicyWriteDelta, StorageFailure> {
+        const REFUSED: StorageFailure = StorageFailure::Other;
+        let (stores, decided) = self.stores.zip(self.decided.as_ref()).ok_or(REFUSED)?;
+        let Decided { card, account, saved_at, .. } = decided;
         if *fingerprint != card.fingerprint {
             return Err(REFUSED);
         }
-        match remember_plan(&card.facts, card.remember.as_ref(), saved_at.clone()) {
-            Some(RememberPlan::EgressSite) => {
+        let mut needed = PolicyWriteDelta::default();
+        match remember_plan(&card.facts, card.remember.as_ref(), saved_at.clone()).ok_or(REFUSED)? {
+            RememberPlan::EgressSite => {
                 let (egress, destination, _) = self.held().ok_or(REFUSED)?;
-                let sites = egress.remember_added(&card.request, destination, saved_at.clone())?;
-                Ok(PolicyWriteDelta { sites, ..PolicyWriteDelta::default() })
+                needed.sites = egress.site_needed(destination, saved_at.clone())?;
             }
-            Some(RememberPlan::ToolPolicy { directory, record }) => {
+            RememberPlan::ToolPolicy { directory, record } => {
                 let directory = directory
                     .as_deref()
                     .and_then(|dir| CanonicalDirectory::new(dir).ok())
                     .or_else(|| card.origin.as_ref().map(|origin| origin.directory.clone()))
                     .or_else(|| card.facts.workspace_directory.clone());
-                let place = ToolRulePlace { directory, is_everywhere: matches!(scope, ApprovalScope::User) };
-                ToolRuleChange::write(stores.tools.ok_or(REFUSED)?, place, record)
+                let (account, is_everywhere) = (account_partition(*account), matches!(scope, ApprovalScope::User));
+                let place = ToolRulePlace { account, directory, is_everywhere };
+                needed.tool_rules = ToolRuleChange::plan(stores.tools.ok_or(REFUSED)?, place, record)?.into();
             }
-            Some(RememberPlan::CapabilityRules(rules)) => {
+            RememberPlan::CapabilityRules(rules) => {
                 let engines = card.origin.as_ref().and_then(|origin| origin.engines.clone());
-                let partitions = partitions_of(scope, *account, engines);
-                if partitions.is_empty() {
-                    return Ok(PolicyWriteDelta::default());
-                }
-                let of = |capability_rules| PolicyWriteDelta { capability_rules, ..PolicyWriteDelta::default() };
-                stores.policy.save_added_rules(&partitions, &rules).map(of).map_err(|failure| match failure {
-                    PersistRulesFailure::Definite(error) => PersistPolicyFailure::Definite(error),
-                    PersistRulesFailure::Unconfirmed { failure, added } => {
-                        PersistPolicyFailure::Unconfirmed { failure, delta: Box::new(of(added)) }
-                    }
-                })
+                needed.capability_rules =
+                    stores.policy.rules_needed(&partitions_of(scope, *account, engines), &rules)?;
             }
-            Some(RememberPlan::DirectoryWrite) | None => Err(REFUSED),
         }
+        Ok(needed)
+    }
+
+    fn persist_policy(&self, needed: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+        let (stores, decided) = self.stores.zip(self.decided.as_ref()).ok_or(NOBODY)?;
+        if let Some((egress, ..)) = self.held() {
+            return egress.remember(&decided.card.request, &needed.sites);
+        }
+        for change in needed.tool_rules.added() {
+            ToolRuleChange::write(change, stores.tools.ok_or(NOBODY)?)?;
+        }
+        stores.policy.add_rules(&needed.capability_rules)
     }
 
     fn reply_once(
@@ -683,18 +687,16 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         Ok(())
     }
 
-    fn record_decision_state(
-        &self,
-        request: &ApprovalRequestId,
-        state: &DecisionState,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    fn look(&self) -> DecisionsOnDisk {
+        self.journal.map(ApprovalDecisionJournalStore::look).unwrap_or_default()
+    }
+
+    fn record_decision_state(&self, decisions: &UnconfirmedDecisions) -> Result<(), MutationFailure<StorageFailure>> {
         let Some(journal) = self.journal else { return Ok(()) };
-        journal.record_decision_state(request, state, self.decided.as_ref().map(|decided| decided.decision))
+        journal.record(decisions)
     }
 
     fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
-        // What nobody takes back stays on record.
-        const NOBODY: MutationFailure<StorageFailure> = MutationFailure::definite(StorageFailure::Other);
         let stores = self.stores.ok_or(NOBODY)?;
         if !delta.sites.is_empty() {
             self.egress.ok_or(NOBODY)?.rollback_added_site(&delta.sites)?;
@@ -984,36 +986,36 @@ impl EgressDesk {
         self.save_sites(&sites)
     }
 
-    /// Remembers the site of `destination` on every port for as long as somebody waits for the answer to `request`: on
-    /// disk first, then in force. Says what the answer needs of it.
-    fn remember_added(
+    /// What an answer needs that allows the site of `destination` on every port.
+    fn site_needed(
         &self,
-        request: &ApprovalRequestId,
         destination: &EgressDestination,
         at: SavedAt,
-    ) -> Result<Needed<EgressGrantRecord>, PersistPolicyFailure> {
-        const REFUSED: PersistPolicyFailure = PersistPolicyFailure::Definite(StorageFailure::Other);
-        let site = EgressSite::of(destination.host()).map_err(|_| REFUSED)?;
+    ) -> Result<Needed<EgressGrantRecord>, StorageFailure> {
+        let site = EgressSite::of(destination.host()).map_err(|_| StorageFailure::Other)?;
+        let _writing = lock(&self.writing);
+        Ok(self.read_sites()?.needs(site, at))
+    }
+
+    /// Remembers what is `needed` for as long as somebody waits for the answer to `request`: on disk first, then in force.
+    fn remember(
+        &self,
+        request: &ApprovalRequestId,
+        needed: &Needed<EgressGrantRecord>,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
         let _writing = lock(&self.writing);
         if !self.is_held(request) {
-            return Err(REFUSED);
+            return Err(NOBODY);
         }
-        let mut document = self.read_sites().map_err(PersistPolicyFailure::Definite)?;
-        let sites = document.remember_added(site, at);
-        match self.save_sites(&document) {
-            Ok(()) => {}
-            Err(MutationFailure::Definite { error }) => return Err(PersistPolicyFailure::Definite(error)),
-            Err(failure) => {
-                let delta = Box::new(PolicyWriteDelta { sites, ..PolicyWriteDelta::default() });
-                return Err(PersistPolicyFailure::Unconfirmed { failure, delta });
-            }
-        }
+        let mut document = self.read_sites().map_err(MutationFailure::definite)?;
+        document.add(needed);
+        self.save_sites(&document)?;
         let mut state = lock(&self.state);
         let open = state.open_fences();
         let notices = state.policy.allow_for_good(request, document, self.clock.as_ref(), &open);
         state.deliver(notices);
         self.changed.notify_all();
-        Ok(sites)
+        Ok(())
     }
 
     fn rollback_added_site(&self, added: &Needed<EgressGrantRecord>) -> Result<(), MutationFailure<StorageFailure>> {
@@ -1287,20 +1289,21 @@ impl EgressDesk {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
 
     use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, ToolOrigin};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-    use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
     use codepuppy_contracts::storage::RawReadOutcome;
+    use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure, FenceGrantFailure};
     use codepuppy_permissions::egress_cua::{ComputerUseClass, MAX_COMPUTER_USE_SESSION_MILLIS};
     use codepuppy_permissions::egress_documents::{
         EgressPassRecord, EgressPassSession, EgressPassTier, EgressSessionRef,
     };
     use codepuppy_permissions::egress_notice::EgressWord;
     use codepuppy_permissions::network_activity::WorkKind;
-    use codepuppy_permissions::partitions::AddedCapabilityRules;
     use codepuppy_platform::OsSecretSource;
     use codepuppy_platform::proxy::DirectDialer;
     use codepuppy_storage::PolicyDocument;
@@ -1443,6 +1446,44 @@ mod tests {
         }
     }
 
+    /// Folders that are what their cards show, and a fence that says nothing of what it did while it `is_silent`.
+    #[derive(Default)]
+    struct Folders {
+        is_silent: AtomicBool,
+        is_open: AtomicBool,
+    }
+
+    impl DirectoryApprovalPorts for Folders {
+        fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
+            let canonical_dir = CanonicalDirectory::new(path).unwrap();
+            Ok(DirectoryStat { canonical_dir, device_id: 1, inode_id: 2, is_there: true })
+        }
+
+        fn grant_fence_directories(
+            &self,
+            _: &[CanonicalDirectory],
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+            if self.is_silent.load(Ordering::SeqCst) {
+                return Err(MutationFailure::Ambiguous {
+                    correlation_id: String::from("fence-1"),
+                    cause: AmbiguousCause::Timeout,
+                });
+            }
+            self.is_open.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn revoke_fence_directories(
+            &self,
+            _: &[CanonicalDirectory],
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+            self.is_open.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     /// One sequence for every decision: an id is never used for two requests.
     static IDS: std::sync::LazyLock<SequentialIdMint> = std::sync::LazyLock::new(SequentialIdMint::default);
 
@@ -1454,7 +1495,7 @@ mod tests {
         replies: Option<&Arc<dyn ApprovalReplyPort>>,
         clock: &dyn ClockPort,
     ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
-        let directory = crate::composition::local::LocalDirectoryApprovals { stores: policy, account: None };
+        let directory = crate::composition::local::LocalDirectoryApprovals;
         let protected = ProtectedRoots::default();
         let stores = DecisionStores { policy, tools: None, replies, directory: &directory, protected: &protected };
         desk.decide(card, choice, &DecisionContext { account: None }, &stores, clock, &*IDS)
@@ -1666,7 +1707,8 @@ mod tests {
         let (site, at) = (EgressDestination::new("registry.example", 443).unwrap(), egress.clock.now_utc());
         let connection = egress.connect(&to("registry.example", 443));
         let request = &egress.held(1)[0].request;
-        let added = egress.desk.remember_added(request, &site, SavedAt::from_utc(at)).unwrap();
+        let added = egress.desk.site_needed(&site, SavedAt::from_utc(at)).unwrap();
+        egress.desk.remember(request, &added).unwrap();
         assert_eq!((connection.join().unwrap(), egress.decide(&to("registry.example", 443))), (ALLOWED, ALLOWED));
         let documents = &egress.desk.documents;
         let folder = documents.path(PolicyDocument::EgressSites).parent().unwrap().to_string_lossy().into_owned();
@@ -1947,7 +1989,7 @@ mod tests {
         };
         let always = || ApprovalChoice::Always { project: origin.project.clone(), workspace_key: "wsp_1".to_owned() };
         let run_decide = |desk: &mut ApprovalDesk, card: &PresentedApproval| {
-            let directory = crate::composition::local::LocalDirectoryApprovals { stores: &policy, account: None };
+            let directory = crate::composition::local::LocalDirectoryApprovals;
             let protected = ProtectedRoots::default();
             let stores = DecisionStores {
                 policy: &policy,
@@ -1967,7 +2009,8 @@ mod tests {
         }
         let recorded = lock(&saved.0).clone();
         assert_eq!(recorded.len(), 2);
-        let place = ToolRulePlace { directory: Some(origin.directory.clone()), is_everywhere: false };
+        let account = account_partition(None);
+        let place = ToolRulePlace { account, directory: Some(origin.directory.clone()), is_everywhere: false };
         assert_eq!(
             recorded[0],
             (
@@ -2001,75 +2044,24 @@ mod tests {
 
     #[test]
     fn failed_folder_save_or_ambiguous_fence_still_accepts_deny_and_once_and_leaves_clean_journal() {
-        use codepuppy_contracts::primitives::AmbiguousCause;
-        use codepuppy_permissions::directory_fence::{
-            DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets, FenceGrantFailure,
-        };
-        use codepuppy_permissions::rules::CapabilityRule;
-        use std::sync::atomic::{AtomicU8, Ordering};
+        use codepuppy_permissions::directory_fence::{DirectoryTargetIdentity, DirectoryTargets};
 
         let root = TestRoot::new("journal");
-        let policy = root.policy.clone();
+        let ((policy, disk), _) = press::stores_of(&root);
         let journal = root.journal.clone();
-
-        struct FaultyDir {
-            /// 0 = ok, 1 = persist SaveFailed, 2 = grant Ambiguous
-            mode: AtomicU8,
-            fence_open: std::sync::atomic::AtomicBool,
-        }
-        impl DirectoryApprovalPorts for FaultyDir {
-            fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-                Ok(DirectoryStat {
-                    canonical_dir: CanonicalDirectory::new(path).unwrap(),
-                    device_id: 1,
-                    inode_id: 2,
-                    is_there: true,
-                })
-            }
-            fn grant_fence_directories(
-                &self,
-                _: &[CanonicalDirectory],
-                _: &EpochFence,
-            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-                if self.mode.load(Ordering::SeqCst) == 2 {
-                    Err(MutationFailure::Ambiguous {
-                        correlation_id: String::from("fence-1"),
-                        cause: AmbiguousCause::Timeout,
-                    })
-                } else {
-                    self.fence_open.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-            }
-            fn revoke_fence_directories(
-                &self,
-                _: &[CanonicalDirectory],
-                _: &EpochFence,
-            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-                self.fence_open.store(false, Ordering::SeqCst);
-                Ok(())
-            }
-            fn persist_folder_rules(
-                &self,
-                _: &ApprovalScope,
-                _: &[CapabilityRule],
-            ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
-                if self.mode.load(Ordering::SeqCst) == 1 {
-                    Err(PersistRulesFailure::Definite(StorageFailure::StorageFull))
-                } else {
-                    Ok(AddedCapabilityRules::default())
-                }
-            }
-            fn rollback_folder_rules(&self, _: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
-                Ok(())
-            }
-        }
+        let folders = Folders::default();
+        let fails = |label: &str| {
+            if label == "save_fail" { disk.fills() } else { folders.is_silent.store(true, Ordering::SeqCst) }
+        };
+        let recovers = || {
+            disk.recovers();
+            folders.is_silent.store(false, Ordering::SeqCst);
+        };
 
         let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
         let replies = Arc::new(Replies::default());
         let port: Arc<dyn ApprovalReplyPort> = replies.clone();
         let mut desk = ApprovalDesk::new(host_fence(), Some(journal.clone()));
-        let dir_ports = FaultyDir { mode: AtomicU8::new(0), fence_open: std::sync::atomic::AtomicBool::new(false) };
         let protected = ProtectedRoots::default();
         let always = || ApprovalChoice::Always {
             project: ProjectId::new("prj_1").unwrap(),
@@ -2099,18 +2091,17 @@ mod tests {
             desk.pending().last().unwrap().presented()
         };
 
-        for (label, fault_mode, expected_err) in [
-            ("save_fail", 1, PermissionsError::SaveFailed),
-            ("ambiguous_fence", 2, PermissionsError::FenceGrantUnconfirmed),
-        ] {
+        for (label, expected_err) in
+            [("save_fail", PermissionsError::SaveFailed), ("ambiguous_fence", PermissionsError::FenceGrantUnconfirmed)]
+        {
             // Case A: failed Always -> restart journal is clean -> Deny still works.
             let card_deny = ask_dir(&mut desk, &format!("per_{label}_deny"));
-            dir_ports.mode.store(fault_mode, Ordering::SeqCst);
+            fails(label);
             let stores = DecisionStores {
                 policy: &policy,
                 tools: None,
                 replies: Some(&port),
-                directory: &dir_ports,
+                directory: &folders,
                 protected: &protected,
             };
             assert_eq!(
@@ -2124,7 +2115,7 @@ mod tests {
                 None,
                 "{label}/deny: after restart journal must not claim an unconfirmed decision"
             );
-            dir_ports.mode.store(0, Ordering::SeqCst);
+            recovers();
             assert_eq!(
                 desk.decide(
                     &card_deny,
@@ -2139,14 +2130,14 @@ mod tests {
             );
             assert_eq!(lock(&replies.sent).last(), Some(&"reject"));
             assert!(
-                !dir_ports.fence_open.load(Ordering::SeqCst),
+                !folders.is_open.load(Ordering::SeqCst),
                 "{label}/deny: fence opened before failed Always must be closed again once user says Deny"
             );
 
             // Case B: failed Always -> restart journal is clean -> Once still works.
-            dir_ports.fence_open.store(false, Ordering::SeqCst);
+            folders.is_open.store(false, Ordering::SeqCst);
             let card_once = ask_dir(&mut desk, &format!("per_{label}_once"));
-            dir_ports.mode.store(fault_mode, Ordering::SeqCst);
+            fails(label);
             assert_eq!(
                 desk.decide(&card_once, always(), &DecisionContext { account: None }, &stores, &clock, &*IDS),
                 Err(ApprovalError::Permissions(expected_err)),
@@ -2158,15 +2149,15 @@ mod tests {
                 None,
                 "{label}/once: after restart journal must not claim an unconfirmed decision"
             );
-            dir_ports.mode.store(0, Ordering::SeqCst);
+            recovers();
             let receipt = desk
                 .decide(&card_once, ApprovalChoice::Once, &DecisionContext { account: None }, &stores, &clock, &*IDS)
                 .unwrap_or_else(|err| panic!("{label}/once: Once must still be accepted: {err:?}"))
                 .expect("Once receipt");
             assert_eq!(receipt.scope, ApprovalScope::Once);
             assert_eq!(lock(&replies.sent).last(), Some(&"once"));
-            assert!(dir_ports.fence_open.load(Ordering::SeqCst), "{label}/once: Once leaves fence open");
-            dir_ports.fence_open.store(false, Ordering::SeqCst);
+            assert!(folders.is_open.load(Ordering::SeqCst), "{label}/once: Once leaves fence open");
+            folders.is_open.store(false, Ordering::SeqCst);
         }
     }
 
@@ -2335,13 +2326,9 @@ mod tests {
 
     #[test]
     fn ambiguous_rule_save_reads_back_from_disk_and_takes_rule_out_on_subsequent_deny_across_restart() {
-        use codepuppy_contracts::primitives::AmbiguousCause;
-        use codepuppy_permissions::directory_fence::{
-            DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets, FenceGrantFailure,
-        };
-        use codepuppy_permissions::rules::{AccountPartition, CapabilityRule};
+        use codepuppy_permissions::directory_fence::{DirectoryTargetIdentity, DirectoryTargets};
+        use codepuppy_permissions::rules::AccountPartition;
         use codepuppy_storage::io::WriteHardening;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct UnsyncedDirHardening;
         impl WriteHardening for UnsyncedDirHardening {
@@ -2357,7 +2344,7 @@ mod tests {
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.path.clone()).unwrap() };
         let resolved = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().layout;
         let unsure_policy = PolicyJsonStores::new(&resolved, Arc::new(UnsyncedDirHardening));
-        let clean_policy = root.policy.clone();
+        let ((policy, disk), _) = press::stores_of(&root);
         let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
         let replies = Arc::new(Replies::default());
         let port: Arc<dyn ApprovalReplyPort> = replies.clone();
@@ -2393,71 +2380,6 @@ mod tests {
 
         // 2) Folder save wrote to disk and returned Ambiguous while read-back itself could not confirm yet;
         // user sees failure and clicks Deny -> rule is taken out of disk across a restart!
-        struct FlickeringFolderPorts<'a> {
-            stores: &'a PolicyJsonStores,
-            flicker: AtomicBool,
-        }
-        impl DirectoryApprovalPorts for FlickeringFolderPorts<'_> {
-            fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-                Ok(DirectoryStat {
-                    canonical_dir: CanonicalDirectory::new(path).unwrap(),
-                    device_id: 1,
-                    inode_id: 2,
-                    is_there: true,
-                })
-            }
-            fn grant_fence_directories(
-                &self,
-                _: &[CanonicalDirectory],
-                _: &EpochFence,
-            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-                Ok(())
-            }
-            fn revoke_fence_directories(
-                &self,
-                _: &[CanonicalDirectory],
-                _: &EpochFence,
-            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-                Ok(())
-            }
-            fn persist_folder_rules(
-                &self,
-                scope: &ApprovalScope,
-                rules: &[CapabilityRule],
-            ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
-                let project = crate::composition::local::ProjectDirectoryApprovals {
-                    local: crate::composition::local::LocalDirectoryApprovals { stores: self.stores, account: None },
-                    engines: Some(ProjectId::new("eng_1").unwrap()),
-                    engine: None,
-                };
-                let added = project.persist_folder_rules(scope, rules)?;
-                if self.flicker.load(Ordering::SeqCst) {
-                    return Err(PersistRulesFailure::Unconfirmed {
-                        failure: MutationFailure::Ambiguous {
-                            correlation_id: String::from("dir-sync"),
-                            cause: AmbiguousCause::Transport,
-                        },
-                        added,
-                    });
-                }
-                Ok(added)
-            }
-            fn rollback_folder_rules(
-                &self,
-                added: &AddedCapabilityRules,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                if self.flicker.load(Ordering::SeqCst) {
-                    return Err(MutationFailure::definite(StorageFailure::StorageFull));
-                }
-                let project = crate::composition::local::ProjectDirectoryApprovals {
-                    local: crate::composition::local::LocalDirectoryApprovals { stores: self.stores, account: None },
-                    engines: Some(ProjectId::new("eng_1").unwrap()),
-                    engine: None,
-                };
-                project.rollback_folder_rules(added)
-            }
-        }
-
         let dir_target = DirectoryTargetIdentity {
             requested_path: String::from("/work/ambig-out"),
             canonical_dir: CanonicalDirectory::new("/work/ambig-out").unwrap(),
@@ -2480,26 +2402,26 @@ mod tests {
         desk.ask(req2.clone(), session("ses_a"), dir_facts, "ambig-out".to_owned(), host_fence(), &clock).unwrap();
         desk.bind_origin(&req2, Some(origin.clone()));
         let card2 = desk.pending().last().unwrap().presented();
-        let flickering = FlickeringFolderPorts { stores: &clean_policy, flicker: AtomicBool::new(true) };
-        let protected = ProtectedRoots::default();
+        let (folders, protected) = (Folders::default(), ProtectedRoots::default());
         let stores = DecisionStores {
-            policy: &clean_policy,
+            policy: &policy,
             tools: None,
             replies: Some(&port),
-            directory: &flickering,
+            directory: &folders,
             protected: &protected,
         };
+        disk.hides();
         assert_eq!(
             desk.decide(&card2, always(), &DecisionContext { account: None }, &stores, &clock, &*IDS),
             Err(ApprovalError::Permissions(PermissionsError::SaveFailed))
         );
         // The bytes actually landed on disk before the ambiguous error!
+        disk.recovers();
         assert_eq!(
-            clean_policy.folders_of(&AccountPartition::Anonymous),
+            policy.folders_of(&AccountPartition::Anonymous),
             [CanonicalDirectory::new("/work/ambig-out").unwrap()]
         );
         // User now clicks Deny: the unconfirmed persistent folder rule must be taken back out of disk!
-        flickering.flicker.store(false, Ordering::SeqCst);
         assert_eq!(
             desk.decide(&card2, ApprovalChoice::Deny, &DecisionContext { account: None }, &stores, &clock, &*IDS),
             Ok(None)
@@ -2514,99 +2436,13 @@ mod tests {
 
     #[test]
     fn unconfirmed_always_followed_by_allow_once_rolls_back_disk_rule_across_restart() {
-        use codepuppy_contracts::primitives::AmbiguousCause;
-        use codepuppy_permissions::directory_fence::{
-            DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets, FenceGrantFailure,
-        };
-        use codepuppy_permissions::rules::{AccountPartition, CapabilityRule};
-        use codepuppy_storage::io::WriteHardening;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct FlickeringFolderOncePorts<'a> {
-            stores: &'a PolicyJsonStores,
-            flicker: AtomicBool,
-        }
-        impl DirectoryApprovalPorts for FlickeringFolderOncePorts<'_> {
-            fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-                Ok(DirectoryStat {
-                    canonical_dir: CanonicalDirectory::new(path).unwrap(),
-                    device_id: 1,
-                    inode_id: 3,
-                    is_there: true,
-                })
-            }
-            fn grant_fence_directories(
-                &self,
-                _: &[CanonicalDirectory],
-                _: &EpochFence,
-            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-                Ok(())
-            }
-            fn revoke_fence_directories(
-                &self,
-                _: &[CanonicalDirectory],
-                _: &EpochFence,
-            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-                Ok(())
-            }
-            fn persist_folder_rules(
-                &self,
-                scope: &ApprovalScope,
-                rules: &[CapabilityRule],
-            ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
-                let project = crate::composition::local::ProjectDirectoryApprovals {
-                    local: crate::composition::local::LocalDirectoryApprovals { stores: self.stores, account: None },
-                    engines: Some(ProjectId::new("eng_1").unwrap()),
-                    engine: None,
-                };
-                let added = project.persist_folder_rules(scope, rules)?;
-                if self.flicker.load(Ordering::SeqCst) {
-                    return Err(PersistRulesFailure::Unconfirmed {
-                        failure: MutationFailure::Ambiguous {
-                            correlation_id: String::from("dir-sync"),
-                            cause: AmbiguousCause::Transport,
-                        },
-                        added,
-                    });
-                }
-                Ok(added)
-            }
-            fn rollback_folder_rules(
-                &self,
-                added: &AddedCapabilityRules,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                if self.flicker.load(Ordering::SeqCst) {
-                    return Err(MutationFailure::definite(StorageFailure::StorageFull));
-                }
-                let project = crate::composition::local::ProjectDirectoryApprovals {
-                    local: crate::composition::local::LocalDirectoryApprovals { stores: self.stores, account: None },
-                    engines: Some(ProjectId::new("eng_1").unwrap()),
-                    engine: None,
-                };
-                project.rollback_folder_rules(added)
-            }
-        }
-
-        struct HideOnSyncHardening {
-            hide: AtomicBool,
-        }
-        impl WriteHardening for HideOnSyncHardening {
-            fn restrict_to_owner(&self, _: &Path) -> std::io::Result<()> {
-                Ok(())
-            }
-            fn sync_directory(&self, dir: &Path) -> std::io::Result<()> {
-                if self.hide.load(Ordering::SeqCst) {
-                    run_tool("/bin/chmod", &["000", &dir.to_string_lossy()], &std::env::temp_dir());
-                    return Err(std::io::ErrorKind::Other.into());
-                }
-                Ok(())
-            }
-        }
+        use codepuppy_permissions::directory_fence::{DirectoryTargetIdentity, DirectoryTargets};
+        use codepuppy_permissions::rules::AccountPartition;
 
         let root = TestRoot::new("c5-once-rollback");
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.path.clone()).unwrap() };
         let resolved = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().layout;
-        let clean_policy = root.policy.clone();
+        let ((policy, disk), _) = press::stores_of(&root);
         let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
         let replies = Arc::new(Replies::default());
         let port: Arc<dyn ApprovalReplyPort> = replies.clone();
@@ -2624,7 +2460,7 @@ mod tests {
             requested_path: String::from("/work/only-once"),
             canonical_dir: CanonicalDirectory::new("/work/only-once").unwrap(),
             device_id: 1,
-            inode_id: 3,
+            inode_id: 2,
             is_there: true,
             is_protected_subpath: false,
         };
@@ -2642,20 +2478,20 @@ mod tests {
         desk.ask(req_dir.clone(), session("ses_a"), dir_facts, "only-once".to_owned(), host_fence(), &clock).unwrap();
         desk.bind_origin(&req_dir, Some(origin.clone()));
         let card_dir = desk.pending().last().unwrap().presented();
-        let flickering = FlickeringFolderOncePorts { stores: &clean_policy, flicker: AtomicBool::new(true) };
-        let protected = ProtectedRoots::default();
+        let (folders, protected) = (Folders::default(), ProtectedRoots::default());
         let stores = DecisionStores {
-            policy: &clean_policy,
+            policy: &policy,
             tools: None,
             replies: Some(&port),
-            directory: &flickering,
+            directory: &folders,
             protected: &protected,
         };
+        disk.hides();
         assert_eq!(
             desk.decide(&card_dir, always(), &DecisionContext { account: None }, &stores, &clock, &*IDS),
             Err(ApprovalError::Permissions(PermissionsError::SaveFailed))
         );
-        flickering.flicker.store(false, Ordering::SeqCst);
+        disk.recovers();
         let once_receipt = desk
             .decide(&card_dir, ApprovalChoice::Once, &DecisionContext { account: None }, &stores, &clock, &*IDS)
             .unwrap()
@@ -2663,9 +2499,7 @@ mod tests {
         assert_eq!(once_receipt.scope, ApprovalScope::Once);
 
         // 2) Generic shell card: Always lands on disk with Ambiguous error, user switches to Once -> rule gone across restart!
-        let hide_hardening = Arc::new(HideOnSyncHardening { hide: AtomicBool::new(true) });
-        let flickering_policy = PolicyJsonStores::new(&resolved, hide_hardening.clone());
-        let policy_dir = flickering_policy.path(PolicyDocument::CapabilityRules).parent().unwrap().to_path_buf();
+        disk.hides();
         let shell_facts = ApprovalFacts {
             canonical_tool_id: CanonicalToolId::new("builtin::shell").unwrap(),
             origin: ToolOrigin::Builtin,
@@ -2682,13 +2516,12 @@ mod tests {
         desk.bind_origin(&req_sh, Some(origin.clone()));
         let card_sh = desk.pending().last().unwrap().presented();
         assert_eq!(
-            decide(&mut desk, &card_sh, always(), &flickering_policy, Some(&port), &clock),
+            decide(&mut desk, &card_sh, always(), &policy, Some(&port), &clock),
             Err(ApprovalError::Permissions(PermissionsError::SaveFailed))
         );
-        hide_hardening.hide.store(false, Ordering::SeqCst);
-        run_tool("/bin/chmod", &["700", &policy_dir.to_string_lossy()], &std::env::temp_dir());
+        disk.recovers();
         let sh_receipt =
-            decide(&mut desk, &card_sh, ApprovalChoice::Once, &clean_policy, Some(&port), &clock).unwrap().unwrap();
+            decide(&mut desk, &card_sh, ApprovalChoice::Once, &policy, Some(&port), &clock).unwrap().unwrap();
         assert_eq!(sh_receipt.scope, ApprovalScope::Once);
 
         let reopened = PolicyJsonStores::new(&resolved, Arc::new(crate::composition::PlatformWriteHardening));

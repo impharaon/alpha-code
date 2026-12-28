@@ -151,6 +151,18 @@ impl WholeDocument {
         Ok(())
     }
 
+    /// Removes what was read of the document. What is `unread` stays.
+    pub(crate) fn remove_read(&self, unread: &Unread) -> Result<(), MutationFailure<StorageFailure>> {
+        let files = files_of(&self.path).map_err(MutationFailure::definite)?;
+        // One at a time, the oldest first: as long as one is there, so is the later one that has all it says.
+        files.iter().rev().filter(|file| !unread.has(file.number)).try_for_each(|file| self.remove([file].into_iter()))
+    }
+
+    /// Whether it has a file, also while nobody can say which files there are.
+    pub(crate) fn is_there(&self) -> bool {
+        files_of(&self.path).map_or(true, |files| !files.is_empty())
+    }
+
     /// Removes the document, what could not be read of it too.
     pub(crate) fn remove_all(&self) -> Result<(), MutationFailure<StorageFailure>> {
         self.remove(files_of(&self.path).map_err(MutationFailure::definite)?.iter())

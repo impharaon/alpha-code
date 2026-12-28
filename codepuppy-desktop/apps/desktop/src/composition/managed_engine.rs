@@ -1392,9 +1392,10 @@ impl LiveFence {
         protected_in(&self.inputs.layout, data_root, Some(home), Some(data))
     }
 
-    /// The profile of one command that `places` open for. `None` when they do not.
+    /// The profile of one command that `places` open for, which is on record then. `None` when they do not.
     pub fn opened_for(&self, places: &[OpenPlace]) -> Option<String> {
-        if free_places::open(&self.inputs.layout, places) { self.profile_with(places) } else { None }
+        let profile = self.profile_with(places)?;
+        free_places::open(&self.inputs.layout, places).then_some(profile)
     }
 
     /// The places that were ever open to an installation.
@@ -1405,7 +1406,8 @@ impl LiveFence {
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
     /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open. A folder that is not
-    /// there is made first: nobody in the fence may make what lies on the way to it.
+    /// there is made first: nobody in the fence may make what lies on the way to it. All of them are on record before the
+    /// engine hears of them, and only one that says it did not open them takes that back.
     pub(super) fn open(
         &self,
         wanted: &[CanonicalDirectory],
@@ -1438,7 +1440,9 @@ impl LiveFence {
         // One that is not there now is kept, and open again in the next fence that finds it.
         let granted =
             pending.minimal().iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
-        free_places::record(&self.inputs.layout, pending.minimal().iter().chain(&writes.writable));
+        let held = opened.directories();
+        let asked = pending.minimal().iter().chain(&writes.writable);
+        free_places::ask_for(&self.inputs.layout, self.base_writable.iter().chain(&held), asked.clone());
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.finish_open(pending, FenceRevisionOutcome::Applied);
@@ -1446,6 +1450,7 @@ impl LiveFence {
                 DirectoryOpened::Opened
             }
             RevisionDelivery::Refused => {
+                free_places::refused(&self.inputs.layout, asked);
                 opened.finish_open(pending, FenceRevisionOutcome::Refused);
                 DirectoryOpened::Refused
             }
@@ -3219,21 +3224,23 @@ pub(crate) mod tests {
             DirectoryWriteDecision, FenceGrantFailure,
         };
         use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
-        use codepuppy_permissions::rules::CapabilityRule;
         use codepuppy_permissions::{
-            Command as PermissionsCommand, DecisionState, DomainError, PermissionsService, Ports, RequestKind,
+            Command as PermissionsCommand, DecisionsOnDisk, DomainError, PermissionsService, PolicyWriteDelta, Ports,
+            RequestKind, UnconfirmedDecisions,
         };
         use std::collections::VecDeque;
 
         struct NoopPorts;
         impl Ports for NoopPorts {
-            fn persist_policy(
+            fn plan_policy(
                 &self,
                 _: &ApprovalScope,
                 _: &codepuppy_contracts::entities::PermissionFingerprint,
-            ) -> Result<codepuppy_permissions::PolicyWriteDelta, codepuppy_permissions::PersistPolicyFailure>
-            {
-                Ok(codepuppy_permissions::PolicyWriteDelta::default())
+            ) -> Result<PolicyWriteDelta, StorageFailure> {
+                Ok(PolicyWriteDelta::default())
+            }
+            fn persist_policy(&self, _: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+                Err(MutationFailure::definite(StorageFailure::StorageFull))
             }
             fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
                 Ok(())
@@ -3241,17 +3248,13 @@ pub(crate) mod tests {
             fn reply_reject(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
                 Ok(())
             }
-            fn record_decision_state(
-                &self,
-                _: &ApprovalRequestId,
-                _: &DecisionState,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
+            fn look(&self) -> DecisionsOnDisk {
+                DecisionsOnDisk::default()
+            }
+            fn record_decision_state(&self, _: &UnconfirmedDecisions) -> Result<(), MutationFailure<StorageFailure>> {
                 Ok(())
             }
-            fn rollback_persisted_policy(
-                &self,
-                _: &codepuppy_permissions::PolicyWriteDelta,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
+            fn rollback_persisted_policy(&self, _: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
                 Ok(())
             }
         }
@@ -3307,22 +3310,6 @@ pub(crate) mod tests {
                         cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
                     }),
                 }
-            }
-            fn persist_folder_rules(
-                &self,
-                _: &ApprovalScope,
-                _: &[CapabilityRule],
-            ) -> Result<
-                codepuppy_permissions::partitions::AddedCapabilityRules,
-                codepuppy_permissions::partitions::PersistRulesFailure,
-            > {
-                Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
-            }
-            fn rollback_folder_rules(
-                &self,
-                _: &codepuppy_permissions::partitions::AddedCapabilityRules,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                Ok(())
             }
         }
 
@@ -3401,8 +3388,10 @@ pub(crate) mod tests {
         assert_eq!(try_always(&mut service, &per_2, "dec_2a"), Err(DomainError::SaveFailed));
 
         // Now both cards click Deny: once the last holder rejects, the engine MUST receive a narrowing to `[]`!
-        service.reject_directory_write(&per_2, &epoch, &NoopPorts, &dir_ports).unwrap();
-        service.reject_directory_write(&per_1, &epoch, &NoopPorts, &dir_ports).unwrap();
+        for (request, decision) in [(&per_2, "dec_2b"), (&per_1, "dec_1c")] {
+            let decision = DecisionId::new(decision).unwrap();
+            service.reject_directory_write(request, &decision, &epoch, &NoopPorts, &dir_ports).unwrap();
+        }
         assert!(
             lock(&dir_ports.engine_granted).is_empty(),
             "paired releases must narrow the engine fence back to empty after all holders reject"
@@ -3427,21 +3416,23 @@ pub(crate) mod tests {
             DirectoryWriteDecision, FenceGrantFailure,
         };
         use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
-        use codepuppy_permissions::rules::CapabilityRule;
         use codepuppy_permissions::{
-            Command as PermissionsCommand, DecisionState, DomainError, PermissionsService, Ports, RequestKind,
+            Command as PermissionsCommand, DecisionsOnDisk, DomainError, PermissionsService, PolicyWriteDelta, Ports,
+            RequestKind, UnconfirmedDecisions,
         };
         use std::collections::VecDeque;
 
         struct NoopPorts;
         impl Ports for NoopPorts {
-            fn persist_policy(
+            fn plan_policy(
                 &self,
                 _: &ApprovalScope,
                 _: &codepuppy_contracts::entities::PermissionFingerprint,
-            ) -> Result<codepuppy_permissions::PolicyWriteDelta, codepuppy_permissions::PersistPolicyFailure>
-            {
-                Ok(codepuppy_permissions::PolicyWriteDelta::default())
+            ) -> Result<PolicyWriteDelta, StorageFailure> {
+                Ok(PolicyWriteDelta::default())
+            }
+            fn persist_policy(&self, _: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+                Err(MutationFailure::definite(StorageFailure::StorageFull))
             }
             fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
                 Ok(())
@@ -3449,17 +3440,13 @@ pub(crate) mod tests {
             fn reply_reject(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
                 Ok(())
             }
-            fn record_decision_state(
-                &self,
-                _: &ApprovalRequestId,
-                _: &DecisionState,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
+            fn look(&self) -> DecisionsOnDisk {
+                DecisionsOnDisk::default()
+            }
+            fn record_decision_state(&self, _: &UnconfirmedDecisions) -> Result<(), MutationFailure<StorageFailure>> {
                 Ok(())
             }
-            fn rollback_persisted_policy(
-                &self,
-                _: &codepuppy_permissions::PolicyWriteDelta,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
+            fn rollback_persisted_policy(&self, _: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
                 Ok(())
             }
         }
@@ -3519,22 +3506,6 @@ pub(crate) mod tests {
                         cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
                     }),
                 }
-            }
-            fn persist_folder_rules(
-                &self,
-                _: &ApprovalScope,
-                _: &[CapabilityRule],
-            ) -> Result<
-                codepuppy_permissions::partitions::AddedCapabilityRules,
-                codepuppy_permissions::partitions::PersistRulesFailure,
-            > {
-                Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull))
-            }
-            fn rollback_folder_rules(
-                &self,
-                _: &codepuppy_permissions::partitions::AddedCapabilityRules,
-            ) -> Result<(), MutationFailure<StorageFailure>> {
-                Ok(())
             }
         }
 

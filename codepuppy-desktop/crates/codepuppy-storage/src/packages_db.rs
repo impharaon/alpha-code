@@ -63,7 +63,7 @@ pub use records::{
 pub use schema::PACKAGES_TABLES;
 pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
 
-use crate::io::{WriteHardening, classify, write_durable};
+use crate::io::{WriteHardening, classify, is_gone, write_durable};
 use records::{scope_columns, trip_column, trip_from_column};
 use schema::{PACKAGES_DB_VERSION, PACKAGES_SCHEMA};
 
@@ -2269,7 +2269,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Reads the raw sealed bytes `reference` names for the package `key`, whose credentials live
-/// below `store`.
+/// below `store`. A file that is there and cannot be read for now is an error, not nothing.
 ///
 /// Only the package's own file counts, spelled as it is there: a path that leaves the folder and
 /// comes back, one that is relative or has something to expand, one through a link and one in
@@ -2278,34 +2278,39 @@ pub(crate) fn own_credential_bytes(
     store: &Path,
     key: &PackageKey,
     reference: &str,
-) -> Option<(String, String, Vec<u8>)> {
-    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
+) -> Result<Option<(String, String, Vec<u8>)>, StorageFailure> {
+    let path = reference.strip_prefix("{file:").and_then(|path| path.strip_suffix('}')).unwrap_or_default();
     let package = package_folder(key.project(), key.id.as_str());
     let own = store.join(&package);
-    let below = Path::new(path).strip_prefix(&own).ok()?;
+    let Ok(below) = Path::new(path).strip_prefix(&own) else { return Ok(None) };
     let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
     let spelled: PathBuf = own.components().chain(below.components()).collect();
     if below.as_os_str().is_empty() || !below.components().all(plain) || spelled.to_str() != Some(path) {
-        return None;
+        return Ok(None);
     }
-    let inside = Path::new(&package).join(below);
+    match credential_at(store, &Path::new(&package).join(below)) {
+        Ok(bytes) => Ok(bytes.map(|bytes| (path.to_owned(), package, bytes))),
+        Err(_) if is_gone(Path::new(path)) => Ok(None),
+        Err(error) => Err(classify(&error)),
+    }
+}
+
+/// The bytes of the file `inside` of `store`, unless a link leads to it, it is no file or larger than any credential.
+fn credential_at(store: &Path, inside: &Path) -> io::Result<Option<Vec<u8>>> {
     // The store itself may be reached through a link of the system; nothing in it may.
-    let root = fs::canonicalize(store).ok()?;
-    let target = root.join(&inside);
-    let file = fs::canonicalize(&target).ok()?;
-    if file == root || !file.starts_with(&root) || file != target {
-        return None;
+    let root = fs::canonicalize(store)?;
+    let target = root.join(inside);
+    let file = fs::canonicalize(&target)?;
+    if file == root || !file.starts_with(&root) || file != target || !fs::symlink_metadata(&file)?.is_file() {
+        return Ok(None);
     }
-    if !fs::symlink_metadata(&file).ok()?.is_file() {
-        return None;
-    }
-    let handle = fs::File::open(&file).ok()?;
-    if !handle.metadata().ok()?.is_file() || fs::canonicalize(&target).ok().as_deref() != Some(file.as_path()) {
-        return None;
+    let handle = fs::File::open(&file)?;
+    if !handle.metadata()?.is_file() || fs::canonicalize(&target)? != file {
+        return Ok(None);
     }
     let mut bytes = Vec::new();
-    handle.take(CREDENTIAL_CAP.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    u64::try_from(bytes.len()).is_ok_and(|size| size <= CREDENTIAL_CAP).then_some((path.to_owned(), package, bytes))
+    handle.take(CREDENTIAL_CAP.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(u64::try_from(bytes.len()).is_ok_and(|size| size <= CREDENTIAL_CAP).then_some(bytes))
 }
 
 /// A lock-free batch of package secret opens prepared from [`PackagesDb`] and executed without
@@ -2327,42 +2332,36 @@ impl SecretOpenPlan {
 /// `sealer.open_many` pass.
 ///
 /// Entries failing path, link, case or size checks are marked unreadable without touching the key
-/// store. If any well-formed sealed envelope requires an unavailable key store, those candidates
-/// return in [`SecretOutcome::KeyStoreUnavailable`] so already-opened entries stay in use.
+/// store, and one whose file cannot be read for now is closed. If any well-formed sealed envelope
+/// requires an unavailable key store, those that were read are waiting, so already-opened entries
+/// stay in use.
 pub fn open_package_secrets(store: &Path, sealer: &dyn CredentialSealer, items: &[SecretNeed]) -> SecretOutcome {
-    let mut unreadable = Vec::new();
+    let mut outcome = SecretOutcome::default();
     let mut candidates = Vec::new();
     for item in items {
         match own_credential_bytes(store, &item.key, &item.reference) {
-            Some((path, package, bytes)) => candidates.push((item, path, package, bytes)),
-            None => unreadable.push(item.clone()),
+            Ok(Some((path, package, bytes))) => candidates.push((item, path, package, bytes)),
+            Ok(None) => outcome.unreadable.push(item.clone()),
+            Err(_) => outcome.closed.push(item.clone()),
         }
-    }
-    if candidates.is_empty() {
-        return SecretOutcome::Completed { opened: Vec::new(), unreadable };
     }
     let inputs: Vec<(&PackageKey, &str, &[u8])> =
         candidates.iter().map(|(item, _, _, bytes)| (&item.key, item.entry.as_str(), bytes.as_slice())).collect();
-    match open_secrets_with(sealer, &inputs) {
-        Ok(results) => {
-            let mut opened = Vec::new();
-            for ((item, path, package, _), outcome) in candidates.into_iter().zip(results) {
-                match outcome {
-                    Ok(value) => opened.push((item.clone(), PackageCredential { path, package, value })),
-                    Err(_) => unreadable.push(item.clone()),
+    let opened = open_secrets_with(sealer, &inputs);
+    let read = candidates.into_iter().map(|(item, path, package, _)| (item.clone(), path, package));
+    match opened {
+        Ok(values) => {
+            for ((item, path, package), value) in read.zip(values) {
+                match value {
+                    Ok(value) => outcome.opened.push((item, PackageCredential { path, package, value })),
+                    Err(_) => outcome.unreadable.push(item),
                 }
             }
-            SecretOutcome::Completed { opened, unreadable }
         }
-        Err(SealError::Unavailable | SealError::NotAsked) => {
-            let waiting = candidates.into_iter().map(|(item, ..)| item.clone()).collect();
-            SecretOutcome::KeyStoreUnavailable { waiting, unreadable }
-        }
-        Err(SealError::Unreadable) => {
-            unreadable.extend(candidates.into_iter().map(|(item, ..)| item.clone()));
-            SecretOutcome::Completed { opened: Vec::new(), unreadable }
-        }
+        Err(SealError::Unavailable | SealError::NotAsked) => outcome.waiting.extend(read.map(|(item, ..)| item)),
+        Err(SealError::Unreadable) => outcome.unreadable.extend(read.map(|(item, ..)| item)),
     }
+    outcome
 }
 
 /// Opens a batch of sealed package credential files with a single `sealer.open_many` pass,

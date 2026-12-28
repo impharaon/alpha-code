@@ -70,6 +70,23 @@ pub(crate) fn names_in(folder: &Path) -> Result<Vec<OsString>, StorageFailure> {
     entries.collect::<io::Result<_>>().map_err(|error| classify(&error))
 }
 
+/// One file by its name, with what it holds or why nobody can look into it.
+pub type NamedRead = (String, Result<RawReadOutcome, StorageFailure>);
+
+/// Reads every file that lies in `folder` itself. `None` when there is no such folder.
+pub fn read_files(folder: &Path) -> Result<Option<Vec<NamedRead>>, StorageFailure> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        entries => entries.map_err(|error| classify(&error))?,
+    };
+    let read = entries.map(|entry| {
+        let entry = entry.map_err(|error| classify(&error))?;
+        Ok((entry.file_name().to_string_lossy().into_owned(), read_raw(&entry.path())))
+    });
+    let is_file = |read: &Result<NamedRead, _>| !matches!(read, Ok((_, Err(StorageFailure::NotAFile))));
+    read.filter(is_file).collect::<Result<_, _>>().map(Some)
+}
+
 /// Whether nothing is at `path` for certain. A look that is refused does not say that, nor does a link on the way that
 /// leads nowhere for now, as to a disk that is not connected.
 pub fn is_gone(path: &Path) -> bool {

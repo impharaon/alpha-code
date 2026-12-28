@@ -912,13 +912,10 @@ fn a_manager_installs_where_its_command_the_user_or_the_manager_itself_says() {
     assert_eq!(goes(&bench, &[("CARGO_HOME", "/own")], "cargo install --root=/told x"), cargo("/told", false));
     assert_eq!(goes(&bench, &[], "cargo +nightly install --root tools x"), cargo("/project/tools", false));
     assert_eq!(goes(&bench, &[], "go install example.com/x@latest"), at(&["/home/go/bin"], &["/home/go/bin"], true));
-    let gem = |folder: &str, own: bool| {
-        let all = IN_GEMS.into_iter().chain(["bin"]).map(|name| format!("{folder}/{name}")).collect::<Vec<_>>();
-        at(&[folder], &all.iter().map(String::as_str).collect::<Vec<_>>(), own)
-    };
+    // It installs only where it may write the folder itself.
+    let gem = |folder: &str, own: bool| at(&[folder], &[folder, &format!("{folder}/bin")], own);
     assert_eq!(goes(&bench, &[("GEM_HOME", "/own")], "gem install x"), gem("/own", true));
     assert_eq!(goes(&bench, &[], "gem install --user-install x"), gem("/home/.gem/ruby", false));
-    // The home itself nobody opens, but what gem has in there.
     assert_eq!(goes(&bench, &[], "gem install -i ~ x"), gem("/home", false));
     // Of the folder with the completions only these are opened, so the card names them and never all of it.
     let of_pipx = |home: &str, bin: &str, man: &str, completions: &str| {
@@ -1164,7 +1161,6 @@ fn an_add_on_writes_where_its_application_its_words_and_its_manager_say() {
     assert_eq!(goes("pipx run x", None), one(project, "pipx", &of_pipx, &of_pipx));
     // Where it installs is told by that itself.
     assert_eq!(goes("pipx install x", Some("Sketchpad")), its(project, "pipx"));
-    let gems: Vec<_> = IN_GEMS.into_iter().chain(["bin"]).map(|name| format!("/gems/{name}")).collect();
-    let writes: Vec<_> = gems.iter().map(String::as_str).chain([sketchpad]).collect();
+    let writes = ["/gems", "/gems/bin", sketchpad];
     assert_eq!(goes("gem exec x", Some("Sketchpad")), one(project, "gem", &["/gems", sketchpad], &writes));
 }

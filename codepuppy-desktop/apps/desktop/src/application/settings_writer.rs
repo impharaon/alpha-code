@@ -275,18 +275,16 @@ impl SettingsWriter {
             }
             Some(row) => {
                 let known = self.same.entry((job.window, row)).or_default();
-                if !matches!(*known.lock().unwrap_or_else(PoisonError::into_inner), SameSetting::Waits(_)) {
+                // Held from the look until the change is in it, for the writer may be at it at any moment.
+                let mut same = known.lock().unwrap_or_else(PoisonError::into_inner);
+                if !matches!(*same, SameSetting::Waits(_)) {
+                    drop(same);
                     *known = Arc::default();
+                    same = known.lock().unwrap_or_else(PoisonError::into_inner);
                 }
                 let of_all = Arc::clone(known);
-                // Held until the change is in it, for the writer may be at it at once.
-                let mut same = known.lock().unwrap_or_else(PoisonError::into_inner);
                 let write = move || state.lock().unwrap_or_else(PoisonError::into_inner).run_same(&of_all);
-                let accepted = self.lane.submit(edit, write);
-                if accepted.is_ok() {
-                    *same = SameSetting::Waits(Box::new(job));
-                }
-                accepted
+                self.lane.submit(edit, write).inspect(|()| *same = SameSetting::Waits(Box::new(job)))
             }
         };
         if let Err(refused) = accepted {
@@ -366,5 +364,57 @@ impl SettingsWriter {
     /// Jobs queued and not yet drained.
     pub fn pending(&self) -> usize {
         self.lane.pending() + self.local.len()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::primitives::MutationFailure;
+    use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+
+    use super::*;
+    use crate::composition::SettingsPortsBox;
+
+    /// A settings document that is written as fast as it can be.
+    #[derive(Default)]
+    struct InMemory(Mutex<Option<Vec<u8>>>);
+
+    impl codepuppy_settings::Ports for InMemory {
+        fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+            Ok(self.0.lock().unwrap().clone().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
+        }
+
+        fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            *self.0.lock().unwrap() = Some(bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    /// The writer takes the first change at any moment, also while the second one is handed over: whichever it is, the
+    /// last change is the one that is kept, and what is said of it is true.
+    #[test]
+    fn of_two_quick_changes_of_one_row_the_later_one_is_kept_wherever_the_writer_is_with_the_first() {
+        let service = Arc::new(DesktopSettings::new(SettingsPortsBox::new(Box::new(InMemory::default()))));
+        service.reload().unwrap();
+        let mut writer = SettingsWriter::start(Arc::clone(&service), Arc::default());
+        let window = WindowId::new(1);
+        let kept = || service.shared_snapshot().ui.clone().unwrap();
+        let mut lost = Vec::new();
+        for round in 0..60_000_u32 {
+            let base = kept();
+            let limits = [round % 13 + 1, round % 13 + 20];
+            for (limit, after) in limits.into_iter().zip([0, round % 400]) {
+                (0..after).for_each(|_| std::hint::spin_loop());
+                let edit = SettingsEdit::Page(SettingsAction::SetMemoryMaxItems(limit));
+                writer.submit(WriteJob { window, base: Some(base.clone()), edit });
+            }
+            let done = writer.finish();
+            assert!(done.iter().all(|done| matches!(done.effect, SettingsEffect::Committed { .. })), "{done:?}");
+            if kept().value.memory.max_items != limits[1] {
+                lost.push(round);
+            }
+        }
+        assert!(lost.is_empty(), "told as kept and lost: {} of 60000, first {:?}", lost.len(), lost.first());
     }
 }

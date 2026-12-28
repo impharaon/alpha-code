@@ -432,7 +432,7 @@ fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256
                 digests.push((*need_id, secret_digest(&cred.value)));
             }
             Some(SecretState::Unreadable) => return None,
-            Some(SecretState::ToOpen | SecretState::WaitingForKeyStore) | None => {
+            Some(SecretState::ToOpen | SecretState::WaitingForKeyStore | SecretState::Closed) | None => {
                 any_unopened = true;
             }
         }
@@ -1267,7 +1267,7 @@ mod tests {
             package: String::from("p"),
             value: Redacted::new(String::from("FAKE-live-secret")),
         };
-        secrets.settle(SecretOutcome::Completed { opened: vec![(need, cred)], unreadable: Vec::new() });
+        secrets.settle(SecretOutcome { opened: vec![(need, cred)], ..Default::default() });
 
         let components = [(LedgerEntryKind::Mcp, String::from("notes"))];
         let projected = project_existing_entries(&[CommittedForeignPackage {
@@ -1472,7 +1472,7 @@ mod tests {
             entry: String::from("token"),
             reference: String::from("{file:/store/p/tx1/token}"),
         };
-        secrets.settle(SecretOutcome::Completed { opened: Vec::new(), unreadable: vec![need] });
+        secrets.settle(SecretOutcome { unreadable: vec![need], ..Default::default() });
         let stored_fp =
             content_fingerprint_of(manifest_digest, &[("token", Sha256Digest::hash_bytes(b"old"))]).to_hex();
         let components = [(LedgerEntryKind::Mcp, String::from("notes"))];

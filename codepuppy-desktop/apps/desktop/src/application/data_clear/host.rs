@@ -34,7 +34,7 @@ impl Own<'_, ClearScope> {
             Box::new(move |own, _, _| {
                 let asked = own.window(window).and_then(|part| part.question.as_mut());
                 if let Some(ClearQuestion::Data(much)) = asked {
-                    *much = Some(bytes);
+                    *much = bytes;
                 }
                 None
             })

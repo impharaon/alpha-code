@@ -298,6 +298,11 @@ impl ListRefresh {
         self.is_retrying = retry.is_some();
     }
 
+    /// Whether it was wanted and is on its way, or is about to be, without a last word that it does not come.
+    pub fn is_awaited(&self) -> bool {
+        self.trouble().is_none() && (self.is_asked || self.is_retrying || self.retries > 0)
+    }
+
     /// Why the user has no newer list, once nothing tries by itself any more; and whether it is asked for again.
     pub fn trouble(&self) -> Option<(ListFailure, bool)> {
         self.failure.filter(|_| !self.is_retrying).map(|why| (why, self.is_asked))

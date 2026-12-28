@@ -78,8 +78,7 @@ use crate::composition::account_link::{AccountFactsSource, CatalogFeedPort};
 use crate::composition::egress::EngineEgress;
 use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
-    DesktopMemory, DesktopWorkspaces, HostWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, SharedClock,
-    SharedRegistration, WorkspaceRoots,
+    DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
 };
 use crate::composition::uploads::UploadShelf;
 use crate::composition::{

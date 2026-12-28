@@ -48,9 +48,12 @@ pub struct CargoHome {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteLocations {
     places: Vec<FoundPlace>,
-    /// Every real place that was ever open in a fence: what lies there may be anybody's. It allows nothing.
+    /// Every real place that was ever open in a fence, or may have been: what lies there may be anybody's. It allows nothing.
     #[serde(default)]
     were_open: Vec<OpenPlace>,
+    /// Those of them that are there for one engine alone, which was asked to open them.
+    #[serde(default)]
+    asked_for: Vec<OpenPlace>,
     /// The installations somebody allowed for good.
     #[serde(default)]
     allowed: Vec<AllowedInstall>,
@@ -147,7 +150,22 @@ impl WriteLocations {
     /// `places` are open in a fence. Those of an installation may not be where that is not kept: what is brought there
     /// would be taken for something nobody could have changed.
     pub fn let_write(&mut self, places: &[OpenPlace]) {
+        self.asked_for.retain(|asked| !places.contains(asked));
         add(&mut self.were_open, places);
+    }
+
+    /// An engine is asked to open `places`. It may have done so from now on, until it says that it did not
+    /// ([`Self::refused`]).
+    pub fn ask_for(&mut self, places: &[OpenPlace]) {
+        let new: Vec<_> = places.iter().filter(|place| !self.were_open.contains(place)).cloned().collect();
+        self.let_write(places);
+        add(&mut self.asked_for, &new);
+    }
+
+    /// The engine that was asked for `places` opened none of them. One that is on record for that alone is not any more.
+    pub fn refused(&mut self, places: &[OpenPlace]) {
+        self.were_open.retain(|open| !(places.contains(open) && self.asked_for.contains(open)));
+        self.asked_for.retain(|asked| !places.contains(asked));
     }
 
     /// The user allows `install` for good alongside any other approved projects or prefixes.
@@ -326,5 +344,30 @@ mod tests {
         assert_eq!(open(&mut other.clone(), at("/u/go/bin", &["/u/go"]), false), ["/u/go/bin"]);
         assert_eq!(open(&mut other, at("/u/go/bin", &["/u/go"]), true), ["/u/go/bin", "/u/go"]);
         assert_eq!(WriteLocations::unknown().were_open(), [folder("/")]);
+    }
+
+    /// AC-14. An engine that opened nothing leaves nothing behind but what others opened, or may have.
+    #[test]
+    fn what_an_engine_did_not_open_is_on_record_only_where_it_was_open_otherwise() {
+        type Step = fn(&mut WriteLocations, &[OpenPlace]);
+        let [ask, refuse, open]: [Step; 3] =
+            [WriteLocations::ask_for, WriteLocations::refused, |known, places| known.let_write(places)];
+        for (what, steps, is_known) in [
+            ("asked, and nobody has heard", &[ask][..], true),
+            ("refused", &[ask, refuse], false),
+            ("refused and asked again", &[ask, refuse, ask], true),
+            ("open before", &[open, ask, refuse], true),
+            ("open since", &[ask, open, refuse], true),
+            ("another was asked before", &[ask, ask, refuse], true),
+        ] {
+            let mut known = WriteLocations::default();
+            known.let_write(&[folder("/u/other")]);
+            for step in steps {
+                step(&mut known, &[folder("/u/x"), folder("/u/other")]);
+                known = serde_json::from_slice(&serde_json::to_vec(&known).unwrap()).unwrap();
+            }
+            let all = [folder("/u/other"), folder("/u/x")];
+            assert_eq!(known.were_open(), &all[..if is_known { 2 } else { 1 }], "{what}");
+        }
     }
 }

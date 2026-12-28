@@ -4,7 +4,8 @@
 //!
 //! Account facts belong to one [`AccountEpoch`]: a newer epoch drops them, and until facts of
 //! the current epoch arrive nothing account-dependent is decided (default `Wait`, preflight
-//! `NotReady`, a platform selection is not suspended).
+//! `NotReady`, a platform selection is not suspended). What the platform offers belongs to the account it
+//! was offered to: it stays to look at while nobody is signed in, and whoever signs in next starts without it.
 //!
 //! The service is also the writer of the custom endpoint list: edits are validated by
 //! [`CustomProvidersV1::apply`] and refused until the stored list has been read, so an edit can
@@ -162,6 +163,9 @@ pub struct ModelsService {
     platform_refresh: ListRefresh,
     platform_of: Option<AccountEpoch>,
     platform_at: Option<UtcTimestamp>,
+    /// Under which sign-in the platform's list in force came. `None` for one that came while nobody was signed in, as
+    /// the one an earlier run kept: it names no account, and is that of whoever signs in first.
+    offered_to: Option<AccountEpoch>,
     platform_seq: u64,
     active_platform_fetch: Option<PlatformFetchTicket>,
     platform_catalog_rev: u64,
@@ -196,6 +200,7 @@ impl ModelsService {
             platform_refresh: ListRefresh::default(),
             platform_of: None,
             platform_at: None,
+            offered_to: None,
             platform_seq: 0,
             active_platform_fetch: None,
             platform_catalog_rev: 0,
@@ -265,7 +270,8 @@ impl ModelsService {
     ) -> (MessageModel, Option<Result<(), SendBlockReason>>) {
         let Some((model, variant)) = decided else {
             let snap = self.snapshot_for(asked);
-            return match (self.is_known(), snap.send_target()) {
+            let is_known = self.is_known() && !(snap.selected.is_none() && self.awaits_platform_list());
+            return match (is_known, snap.send_target()) {
                 (false, _) => ((snap.selected.map(|k| k.engine_ref()), asked.variant.clone()), None),
                 (true, Ok(target)) => ((target.map(ModelKey::engine_ref), snap.variant), Some(Ok(()))),
                 (true, Err(reason)) => {
@@ -323,6 +329,14 @@ impl ModelsService {
     /// was read, and what an engine registers for whoever is signed in.
     pub const fn is_known(&self) -> bool {
         self.is_registration_read && !matches!(self.custom_list, CustomListState::NotRead)
+    }
+
+    /// Whether the platform is still to say what it offers the account that is signed in and can pay for it. Until
+    /// then the automatic default is not known: it is neither none nor one the user pays a provider for.
+    pub fn awaits_platform_list(&self) -> bool {
+        let lists_none = self.catalog.catalog.as_ref().is_none_or(|catalog| catalog.platform_models.is_empty());
+        let pays = self.account.as_ref().is_some_and(|account| account.logged_in && account.account_usable);
+        pays && lists_none && self.catalog.platform_list.is_none() && self.platform_refresh.is_awaited()
     }
 
     /// Whether no engine ever said which models it offers.
@@ -704,7 +718,7 @@ impl ModelsService {
                             self.platform_refresh.came(now);
                             self.platform_at = Some(now_utc);
                             self.platform_catalog_rev += 1;
-                            self.take_catalog(self.catalog.with_platform(&platform));
+                            self.take_platform(&platform);
                             self.recompute();
                             out.keep_platform_bytes = Some(bytes);
                             out.changed = true;
@@ -724,7 +738,7 @@ impl ModelsService {
                 let platform = decode_platform_bytes(&bytes).ok_or(DomainError::Catalog(CatalogError::Invalid))?;
                 self.platform_catalog_rev += 1;
                 self.active_platform_fetch = None;
-                self.take_catalog(self.catalog.with_platform(&platform));
+                self.take_platform(&platform);
                 self.recompute();
                 out.keep_platform_bytes = Some(bytes);
                 out.changed = true;
@@ -734,7 +748,7 @@ impl ModelsService {
                     return Ok(out);
                 }
                 if let Some(platform) = bytes.as_deref().and_then(decode_platform_bytes) {
-                    self.take_catalog(self.catalog.with_platform(&platform));
+                    self.take_platform(&platform);
                     self.platform_at = written_at;
                     self.recompute();
                     out.changed = true;
@@ -821,7 +835,7 @@ impl ModelsService {
                         && ticket.platform_revision == self.platform_catalog_rev
                         && let Some(platform) = stored.platform.filter(|_| !platform_known)
                     {
-                        self.take_catalog(self.catalog.with_platform(&platform));
+                        self.take_platform(&platform);
                     }
                     if ticket.provider_seq == self.provider_seq
                         && let Some(byok) = stored.byok.filter(|_| !byok_known || self.catalog.byok_list.is_some())
@@ -912,7 +926,11 @@ impl ModelsService {
             None => reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err()),
         };
         // Nothing account-dependent is decided before the facts of this epoch arrive.
-        let default = account.map_or(DefaultResolution::Wait, |_| resolve_default_model(&ctx));
+        let mut default = account.map_or(DefaultResolution::Wait, |_| resolve_default_model(&ctx));
+        // What the user saved waits for no list.
+        if self.awaits_platform_list() && default_source(&default, saved) != Some(ChoiceSource::SavedDefault) {
+            default = DefaultResolution::Wait;
+        }
         // The automatic default is a new chat's alone.
         let target = reference.or_else(|| default_ref(&default).filter(|_| bound.is_none()));
         let preflight = match account {
@@ -993,6 +1011,9 @@ impl ModelsService {
             Command::AccountChanged(epoch) => self.advance_epoch(epoch)?,
             Command::AccountFactsArrived(facts) => {
                 self.advance_epoch(facts.epoch)?;
+                if facts.logged_in {
+                    self.offer_only_to(facts.epoch);
+                }
                 self.account = Some(facts);
             }
             Command::CatalogChanged(catalog) => self.take_catalog(catalog),
@@ -1000,7 +1021,7 @@ impl ModelsService {
             Command::PlatformCatalogArrived(platform) => {
                 self.platform_catalog_rev += 1;
                 self.active_platform_fetch = None;
-                self.take_catalog(self.catalog.with_platform(&platform));
+                self.take_platform(&platform);
             }
             Command::ByokCatalogArrived(byok) => self.take_byok_catalog(byok),
             Command::StoredModelsArrived(stored) => self.take_stored(stored),
@@ -1127,6 +1148,25 @@ impl ModelsService {
         Ok(())
     }
 
+    /// Takes over what the platform offers whoever is signed in now.
+    fn take_platform(&mut self, platform: &PlatformCatalogV4) {
+        self.take_catalog(self.catalog.with_platform(platform));
+        self.offered_to = self.account.as_ref().filter(|account| account.logged_in).map(|account| account.epoch);
+    }
+
+    /// `account` is signed in: another one than the platform's list came for has none yet.
+    fn offer_only_to(&mut self, account: AccountEpoch) {
+        let earlier = self.offered_to.replace(account);
+        if earlier.is_none_or(|earlier| earlier == account) || self.catalog.platform_list.is_none() {
+            return;
+        }
+        (self.catalog.platform_list, self.platform_at) = (None, None);
+        if let Some(catalog) = &mut self.catalog.catalog {
+            catalog.platform_models.clear();
+        }
+        self.traits.platform.clear();
+    }
+
     fn take_catalog(&mut self, catalog: CatalogFacts) {
         let traits = model_traits_index(catalog.platform_list.as_deref(), catalog.byok_list.as_deref());
         if catalog.platform_list.is_some() {
@@ -1150,7 +1190,7 @@ impl ModelsService {
         let platform_known = known.is_some_and(|catalog| !catalog.platform_models.is_empty());
         let byok_known = known.is_some_and(|catalog| !catalog.byok_providers.is_empty());
         if let Some(platform) = stored.platform.filter(|_| !platform_known) {
-            self.take_catalog(self.catalog.with_platform(&platform));
+            self.take_platform(&platform);
         }
         // The one this build comes with is known before anything was read, and may be the older of the two.
         if let Some(byok) = stored.byok.filter(|_| !byok_known || self.catalog.byok_list.is_some()) {

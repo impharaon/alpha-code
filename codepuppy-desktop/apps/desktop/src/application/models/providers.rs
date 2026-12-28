@@ -277,6 +277,7 @@ impl HostCore {
         let page = providers_binding::props(&facts, &catalog);
         ProvidersProps {
             is_reading: page.is_reading || !self.start.account_known(),
+            is_unread: page.is_unread || (self.models.switches_unread && models.custom_providers.is_some()),
             platform: providers_binding::platform(&facts, &part.providers.query, &catalog),
             dialog: part
                 .form()

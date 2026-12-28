@@ -73,6 +73,19 @@ pub fn root(name: &str) -> (Root, ResolvedDataLayout, Arc<Counting>) {
     (Root(path), layout, Arc::new(Counting::default()))
 }
 
+/// Puts something that is no file in the place of the one at `path`, so that nobody can say what it held, until the
+/// answer is called.
+#[allow(clippy::unwrap_used)]
+pub fn out_of_reach(path: &Path) -> impl FnOnce() + use<> {
+    let (path, aside) = (path.to_path_buf(), path.ancestors().nth(2).unwrap().join("out-of-reach"));
+    fs::rename(&path, &aside).unwrap();
+    fs::create_dir(&path).unwrap();
+    move || {
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+    }
+}
+
 /// The repository root, for published sources and samples.
 pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")

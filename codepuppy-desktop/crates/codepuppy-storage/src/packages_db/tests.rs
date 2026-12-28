@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use codepuppy_account::{
@@ -1346,19 +1347,30 @@ fn open_package_secrets_enforces_spelling_cap_outage_and_single_batch_open() {
     // Single open_many pass opens both valid secrets and rejects forbidden/oversized paths first.
     let outcome = open_package_secrets(store, sealer.as_ref(), &items);
     assert_eq!(sealer.open_many_calls(), 1);
-    let SecretOutcome::Completed { opened, unreadable } = outcome else { panic!("expected completed") };
+    let SecretOutcome { opened, unreadable, closed, waiting } = outcome;
     assert_eq!(opened.len(), 2);
     assert_eq!(opened[0].1.value.expose_secret(), "FAKE-a");
     assert_eq!(opened[1].1.value.expose_secret(), "FAKE-b");
-    assert_eq!(unreadable.len(), 3);
+    assert_eq!((unreadable.len(), closed, waiting), (3, Vec::new(), Vec::new()));
 
     // Key-store outage keeps invalid paths unreadable and puts valid sealed files in waiting.
     sealer.set_unavailable(true);
     let outcome = open_package_secrets(store, sealer.as_ref(), &items);
     assert_eq!(sealer.open_many_calls(), 2);
-    let SecretOutcome::KeyStoreUnavailable { waiting, unreadable } = outcome else { panic!("expected unavailable") };
-    assert_eq!(waiting.len(), 2);
-    assert_eq!(unreadable.len(), 3);
+    let SecretOutcome { opened, unreadable, closed, waiting } = outcome;
+    assert_eq!((opened.len(), waiting.len(), unreadable.len(), closed), (0, 2, 3, Vec::new()));
+    sealer.set_unavailable(false);
+
+    // A file that is there and cannot be read for now says nothing of what it holds: the next look reads it.
+    let allow = |mode: &str| assert!(Command::new("/bin/chmod").args([mode, path_a]).status().unwrap().success());
+    allow("000");
+    let SecretOutcome { opened, unreadable, closed, waiting } = open_package_secrets(store, sealer.as_ref(), &items);
+    allow("600");
+    assert_eq!((opened.len(), closed, unreadable.len(), waiting), (1, vec![items[0].clone()], 3, Vec::new()));
+    assert_eq!(open_package_secrets(store, sealer.as_ref(), &items[..1]).opened.len(), 1);
+    fs::remove_file(path_a).unwrap();
+    let gone = open_package_secrets(store, sealer.as_ref(), &items[..1]);
+    assert_eq!((gone.unreadable.len(), gone.closed), (1, Vec::new()), "it is not there any more");
 }
 
 #[test]
@@ -2136,6 +2148,16 @@ fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_ret
     assert!(store.quarantined_skills().is_empty());
     assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b"), String::from("pkg.c")]));
     assert_eq!(fs::read(&a_projected).unwrap(), b"# alpha repaired\n");
+
+    // Everything of A is gone, what was projected of it too: that is no less missing.
+    fs::remove_dir_all(a_source.ancestors().nth(3).unwrap()).unwrap();
+    fs::remove_dir_all(a_projected.parent().unwrap()).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_gone = store.publish(&read.snapshot, AT).unwrap();
+    assert_eq!(out_gone.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+    let (a_source, out_a) = install_with_skill(&mut store, "pkg.a", "alpha", 10, b"# alpha v1\n");
+    assert!(out_a.quarantined_packages.is_empty());
 
     // 5. Removing A while A's skill file is missing succeeds and leaves B + C clean with no quarantine.
     fs::remove_file(&a_source).unwrap();

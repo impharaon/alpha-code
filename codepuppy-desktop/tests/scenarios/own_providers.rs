@@ -434,6 +434,35 @@ fn an_unreadable_app_state_keeps_previously_disabled_services_off() {
     assert!(page_after.contains(off), "page must still show service A disabled: {page_after}");
 }
 
+/// The application starts while `app.json` cannot be read: nobody knows then that a service is switched off. The page
+/// says so, and the service is off again as soon as the user looks and the file can be read.
+#[cfg(unix)]
+#[test]
+fn a_service_that_was_switched_off_is_so_again_once_that_can_be_read() {
+    let world = World::new("providers-switches-unread");
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    more(&mut rt, "company-llm", 1);
+    let model = String::from("company-llm/gpt-5-mini");
+    assert!(!offered(&host, &rt).contains(&model));
+    drop((rt, host));
+
+    let app_file = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::App));
+    allow(&app_file, 0o000);
+    let host = world.start();
+    let mut rt = window(&host);
+    let (unread, off) = (text(Message::AppRecordUnreadable), text(Message::CustomizationStatusDisabled));
+    let shown = (says_now(&rt, unread), says_now(&rt, off));
+    allow(&app_file, 0o600);
+    assert_eq!(shown, (true, false), "{}", page(&rt));
+
+    show_providers(&mut rt);
+    assert_eq!((says_now(&rt, unread), says_now(&rt, off)), (false, true), "{}", page(&rt));
+    assert!(!offered(&host, &rt).contains(&model));
+}
+
 /// An address no key is sent to, a service that is not there, and a name whose id is taken.
 #[test]
 fn an_endpoint_that_does_not_work_says_why_and_what_was_typed_stays() {

@@ -515,10 +515,39 @@ fn an_endpoint_file_that_can_be_read_again_takes_the_next_save() {
 #[cfg(unix)]
 #[test]
 fn a_key_that_was_not_stored_says_why_and_one_nobody_confirmed_is_not_called_lost() {
+    use std::io;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use codepuppy_desktop::PlatformWriteHardening;
+    use codepuppy_storage::{CredentialFileStore, WriteHardening};
+
+    /// A disk that takes everything and, while it is told so, never says whether it is safe there.
+    #[derive(Default)]
+    struct NeverSure(AtomicBool);
+
+    impl WriteHardening for NeverSure {
+        fn restrict_to_owner(&self, path: &Path) -> io::Result<()> {
+            PlatformWriteHardening.restrict_to_owner(path)
+        }
+
+        fn sync_directory(&self, directory: &Path) -> io::Result<()> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(io::Error::other("nobody knows"));
+            }
+            PlatformWriteHardening.sync_directory(directory)
+        }
+    }
+
     let world = World::new("choice-keys");
-    let credentials = world.root.compose().layout.path(LayoutKey::ByokKeys).parent().unwrap().to_path_buf();
+    let mut composed = world.compose();
+    let (disk, sealer) = (Arc::new(NeverSure::default()), Arc::new(fixtures::ReversibleSealer));
+    let layout = &composed.composition.layout;
+    let credentials = layout.path(LayoutKey::ByokKeys).parent().unwrap().to_path_buf();
+    composed.composition.credentials = CredentialFileStore::new(layout, disk.clone(), sealer);
     std::fs::create_dir_all(&credentials).unwrap();
-    let host = world.start();
+    let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Models);
     press(&mut rt, "models/picker");
     press(&mut rt, "models/byok-missing#0:edit");
@@ -532,8 +561,13 @@ fn a_key_that_was_not_stored_says_why_and_one_nobody_confirmed_is_not_called_los
     };
     let closed = Message::AppDataNoPermission.key();
     assert_eq!(save(0o500), (closed, closed));
+    disk.0.store(true, Ordering::SeqCst);
     let unconfirmed = Message::AppOperationUnconfirmed.key();
-    assert_eq!(save(0o300), (unconfirmed, unconfirmed));
+    assert_eq!(save(0o700), (unconfirmed, unconfirmed));
+    // Where nobody can look at what is there already, nothing is written beside it.
+    let there = || std::fs::read_dir(&credentials).unwrap().count();
+    let before = there();
+    assert_eq!((save(0o300), there()), ((closed, closed), before));
 }
 
 /// The endpoint is gone and its key could not go with it: the window says what stands in the way.

@@ -2,7 +2,7 @@
 //! (AC-13), plus credential storage semantics.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Barrier};
 
@@ -13,7 +13,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Dig
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure, Unread};
 
-use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
+use super::{Harness, StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
 use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySource, ServiceAt};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
@@ -554,6 +554,88 @@ fn key_and_secret_edits_commit_only_after_they_are_stored() {
     assert_eq!(h.service.env_secret(&name).unwrap().expose_secret(), "exa-raw");
     h.service.forget_all_credentials();
     assert!(h.service.env_secret(&name).is_none());
+}
+
+/// The keys are the user's whoever is signed in, until every credential is removed: what was typed before that is not
+/// stored after it, and what is typed afterwards is.
+#[test]
+fn a_key_typed_before_every_credential_went_does_not_come_back() {
+    let h = harness();
+    let provider = ProviderId::new("deepseek").unwrap();
+    let typed = || Command::SetByokKey { provider: provider.clone(), api_key: secret("sk-late") };
+    let has_key = || h.service.byok_key(&provider).is_some();
+    let asked = h.service.current_epoch();
+    h.service.sign_out();
+    let after_a_sign_out = (h.service.apply_to_keys(asked, typed()).is_some(), has_key());
+    let asked = h.service.current_epoch();
+    h.service.forget_all_credentials();
+    let after_a_clear = (h.service.apply_to_keys(asked, typed()).is_some(), has_key());
+    let typed_again = h.service.apply_to_keys(h.service.current_epoch(), typed()).is_some();
+    assert_eq!(
+        (after_a_sign_out, after_a_clear, (typed_again, has_key())),
+        ((true, true), (false, false), (true, true))
+    );
+}
+
+/// A clear is asked for while a key is being saved. It either comes first, and the save writes nothing any more, or
+/// waits for the write and takes away what it wrote. The clear comes while the save still reads the stored keys, and
+/// while it stands in the store.
+#[test]
+fn a_clear_in_the_middle_of_saving_a_key_leaves_none() {
+    let provider = ProviderId::new("deepseek").unwrap();
+    let op = 1;
+    let service = ServiceAt { provider: ProviderId::new("lab").unwrap(), address: String::from("https://lab.test") };
+    let saves = || {
+        let staged = Command::StageServiceKey {
+            op,
+            service: service.clone(),
+            fingerprint: Sha256Digest::hash_bytes(b"lab"),
+            api_key: Some(secret("sk-staged")),
+            move_from: None,
+        };
+        [Command::SetByokKey { provider: provider.clone(), api_key: secret("sk-typed") }, staged]
+    };
+    let left = |h: &Harness| {
+        let of_keys = |event: &StoreEvent| match event {
+            StoreEvent::Stored { slot: CredentialSlot::ByokKeys, .. } => Some(true),
+            StoreEvent::Cleared(CredentialSlot::ByokKeys) => Some(false),
+            _ => None,
+        };
+        let is_stored = h.store.events().iter().rev().find_map(of_keys);
+        (is_stored, h.service.byok_status().configured.len(), h.service.needs_service_reconcile(&BTreeMap::new()))
+    };
+    let mut seen = Vec::new();
+    for save in saves() {
+        let h = Rc::new(harness());
+        h.service.read_stored_keys_with(|_| {
+            let next = KEY_LOOKS.with(|all| all.borrow_mut().pop_front()).expect("it is looked at once");
+            next()
+        });
+        let clears = Rc::clone(&h);
+        let look: KeyLook = Box::new(move || {
+            clears.service.forget_all_credentials().persisted.unwrap();
+            Ok(ByokKeyTable::default())
+        });
+        KEY_LOOKS.with(|all| all.borrow_mut().push_back(look));
+        let is_done = h.service.apply_to_keys(h.service.current_epoch(), save).is_some();
+        seen.push(("reading", is_done, left(&h)));
+    }
+    for save in saves() {
+        let h = harness();
+        let in_store = Arc::new(Barrier::new(2));
+        h.store.meet(&in_store);
+        let is_done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                in_store.wait();
+                h.service.forget_all_credentials().persisted.unwrap();
+            });
+            h.service.apply_to_keys(h.service.current_epoch(), save).is_some()
+        });
+        seen.push(("writing", is_done, left(&h)));
+    }
+    let none = (Some(false), 0, false);
+    let ought = [("reading", false), ("reading", false), ("writing", true), ("writing", true)];
+    assert_eq!(seen, ought.map(|(at, is_done)| (at, is_done, none)));
 }
 
 /// Its service was stored with the new address before: the key is in force, the store is said to have refused it, and

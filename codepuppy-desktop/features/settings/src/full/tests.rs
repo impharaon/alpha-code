@@ -713,6 +713,18 @@ fn a_damaged_document_shows_the_defaults_and_each_row_can_be_changed() {
     assert_eq!(action, FeatureAction::SetGeneral(GeneralToggle::ReleaseNotes, false));
 }
 
+/// Of a document that cannot be read again the page shows what was read before.
+#[test]
+fn what_was_read_before_stays_on_the_page_that_says_it_cannot_be_read() {
+    let mut props = props(SettingsSectionTab::Appearance);
+    props.health = DocumentHealth::Unread;
+    props.settings.as_mut().unwrap().appearance.color_scheme = ThemeChoice::Dark;
+    let tree = view(&props);
+    let banner = tree.component::<Banner>("settings/health").unwrap();
+    assert_eq!(banner.words, ChoiceLabel::from(Message::SettingsHealthUnread));
+    assert_eq!(tree.component::<Segmented>("settings/theme").unwrap().chosen, Some(1));
+}
+
 #[test]
 fn what_cannot_be_used_says_so_and_offers_the_way_out() {
     use DocumentHealth as Health;

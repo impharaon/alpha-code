@@ -234,7 +234,7 @@ impl AppStateFileStore {
     }
 
     fn recover_if_pending(&self) -> Result<(), StorageFailure> {
-        if !self.commits.record_file().exists() {
+        if !self.commits.has_records() {
             return Ok(());
         }
         let Some((state_root, _)) = self.state_root_and_name(false)? else {
@@ -256,6 +256,14 @@ impl AppStateFileStore {
         })?;
         self.recover_if_pending()?;
         read_raw(&self.path).map(|raw| decode_app_state(&raw))
+    }
+
+    /// The state as it is stored; `None` while nobody can say, because the file cannot be read or is corrupt.
+    pub fn known(&self) -> Option<AppStateV1> {
+        match self.read().ok()? {
+            AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => Some(state),
+            AppStateDocument::Corrupt { .. } => None,
+        }
     }
 
     /// Applies `command` to what is stored now (along with any earlier deferred silent changes) and
@@ -413,7 +421,7 @@ mod tests {
     use codepuppy_workspace::{InterfaceLanguage, LayoutChange};
 
     use super::*;
-    use crate::test_support::root;
+    use crate::test_support::{out_of_reach, root};
 
     fn model(name: &str) -> ModelKey {
         ModelKey {
@@ -428,6 +436,7 @@ mod tests {
         let (root, layout, hardening) = root("app-first");
         let store = AppStateFileStore::new(&layout, hardening);
         assert!(matches!(store.read().unwrap(), AppStateDocument::Missing { .. }));
+        assert_eq!(store.known(), Some(AppStateV1::default()), "nothing was said so far");
         assert!(!root.0.join("state").exists(), "a read creates nothing");
         let next = store.update(AppStateCommand::CompleteOnboarding).unwrap();
         assert!(next.onboarding_completed);
@@ -483,6 +492,7 @@ mod tests {
         fs::write(&path, b"{\"v\":1,\"pendingRuns\":[]}").unwrap();
         let document = store.read().unwrap();
         assert!(matches!(document, AppStateDocument::Corrupt { .. }));
+        assert_eq!(store.known(), None, "it may have said anything");
         assert_eq!(store.update(AppStateCommand::CompleteOnboarding), Err(AppStateWriteError::Corrupt));
         assert_eq!(fs::read(&path).unwrap(), b"{\"v\":1,\"pendingRuns\":[]}");
     }
@@ -1134,6 +1144,20 @@ mod tests {
         assert_eq!(updated.sidebar.zoom, Some(110));
         let parent = layout.path(LayoutKey::App).parent().unwrap();
         assert_eq!(fs::read_dir(parent).unwrap().count(), 1, "only app.json remains after recovery and save");
+    }
+
+    /// The record says where the settings of the user are. While it cannot be read, their absence is no first start.
+    #[test]
+    fn an_app_state_whose_record_cannot_be_read_for_now_is_not_a_first_start() {
+        let (_root, layout, hardening, _, _) = interrupt_non_exchange_between_moves("app-closed-record");
+        let open = out_of_reach(&layout.path(LayoutKey::State).join("file-commits.json"));
+        let store = AppStateFileStore::new(&layout, hardening);
+        assert!(store.read().is_err(), "nobody can say what the user chose");
+        let refused = store.update(AppStateCommand::ChangeSidebar(LayoutChange::Zoom(110)));
+        assert!(matches!(refused, Err(AppStateWriteError::Read(_))), "{refused:?}");
+        open();
+        let state = store.update(AppStateCommand::ChangeSidebar(LayoutChange::Zoom(110))).unwrap();
+        assert_eq!((state.language, state.sidebar.zoom), (Some(InterfaceLanguage::English), Some(110)));
     }
 
     #[test]

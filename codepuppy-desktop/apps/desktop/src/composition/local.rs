@@ -7,16 +7,13 @@
 //! domain what a decision releases and where it counts. The storage writes the documents the engine's
 //! fence and policy read, and the engine adapter says what the engine calls a project.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{
-    AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId,
-};
+use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
@@ -29,22 +26,17 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
-use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
-use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::{OfficeSockets, is_there, led_through, real_path};
 use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
-    ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
-    Unanswered, own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
+    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, Unanswered,
+    own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
 };
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
-use codepuppy_storage::io::classify;
-use codepuppy_storage::{
-    ClearGate, PolicyJsonStores, RootWipeOutcome, RootWipePort, read_raw, relative_path, write_durable,
-};
+use codepuppy_storage::{ClearGate, RootWipeOutcome, RootWipePort, read_files, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
     MEMORY_CONTEXT_LIMIT_FILE, MemoryCommitError, MemoryContextKey, MemoryPorts, MemoryScope, MemoryService,
@@ -378,15 +370,11 @@ pub(super) fn data_root_fence_of(
     })
 }
 
-/// The directory-write ports of one decision: the real re-stat and the folder rule saved in the deciding
-/// account's partition, which every fence to come is made from. A fence that is in force is the engine's to
-/// open ([`ProjectDirectoryApprovals`]).
-pub struct LocalDirectoryApprovals<'a> {
-    pub stores: &'a PolicyJsonStores,
-    pub account: Option<AccountId>,
-}
+/// The directory-write ports of one decision where no engine runs: the real re-stat. A fence that is in force is the
+/// engine's to open ([`ProjectDirectoryApprovals`]), and those to come are made from the rules that are saved.
+pub struct LocalDirectoryApprovals;
 
-impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
+impl DirectoryApprovalPorts for LocalDirectoryApprovals {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
         plan_directory(requested_path)
     }
@@ -406,45 +394,22 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         Ok(())
     }
-
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<
-        codepuppy_permissions::partitions::AddedCapabilityRules,
-        codepuppy_permissions::partitions::PersistRulesFailure,
-    > {
-        let partition = partition_of(scope, self.account.as_ref())
-            .ok_or(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::Other))?;
-        self.stores.save_added_rules(std::slice::from_ref(&partition), rules)
-    }
-
-    fn rollback_folder_rules(
-        &self,
-        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.stores.rollback_added_rules(added)
-    }
 }
 
 /// How long a running engine may take to say what it made of a new fence. It starts what works on files
 /// anew under that fence first, and gives up on that within five seconds itself.
 pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
-/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which calls the project it came from
-/// `engines`: the directories are opened in the fence of that engine too, and their rules are kept where
-/// its extension looks for them.
-pub struct ProjectDirectoryApprovals<'a> {
-    pub local: LocalDirectoryApprovals<'a>,
-    pub engines: Option<ProjectId>,
+/// [`LocalDirectoryApprovals`] for a request of an engine that runs: the directories are opened in the fence of that
+/// engine.
+pub struct ProjectDirectoryApprovals {
     /// `None` for a host without engines.
     pub engine: Option<Arc<LazyEngine>>,
 }
 
-impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
+impl DirectoryApprovalPorts for ProjectDirectoryApprovals {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-        self.local.restat(requested_path)
+        LocalDirectoryApprovals.restat(requested_path)
     }
 
     fn grant_fence_directories(
@@ -458,9 +423,7 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         match opened.unwrap_or(DirectoryOpened::NoFence) {
             // Nothing is written of it here: what is allowed once ends with this engine, and what is allowed
             // for good is the rule that is saved next.
-            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
-                self.local.grant_fence_directories(directories, fence)
-            }
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
                 correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
@@ -478,37 +441,13 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         let closed =
             running.map(|engine| engine.close_directories(fence.engine_generation, directories, FENCE_REVISION));
         match closed.unwrap_or(DirectoryOpened::NoFence) {
-            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
-                self.local.revoke_fence_directories(directories, fence)
-            }
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
                 correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
                 cause: AmbiguousCause::Timeout,
             }),
         }
-    }
-
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<
-        codepuppy_permissions::partitions::AddedCapabilityRules,
-        codepuppy_permissions::partitions::PersistRulesFailure,
-    > {
-        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
-        if partitions.is_empty() {
-            return Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::Other));
-        }
-        self.local.stores.save_added_rules(&partitions, rules)
-    }
-
-    fn rollback_folder_rules(
-        &self,
-        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.local.stores.rollback_added_rules(added)
     }
 }
 
@@ -710,27 +649,35 @@ impl MemoryContext {
         let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
         made_of(None);
         let mut read = ReadMemories::new();
-        let written = self.written_before()?;
-        let mut scopes = BTreeMap::from([(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate))]);
+        let written = read_files(&self.folder).map_err(MutationFailure::definite)?;
+        let mut scopes = BTreeMap::new();
+        // Whoever's memories were written here before, by this run or an earlier one: a project that is closed now may
+        // still have a chat that runs.
+        let mut closed = Vec::new();
+        for (name, read) in written.iter().flatten() {
+            match read {
+                Ok(RawReadOutcome::Bytes(bytes)) => {
+                    let key = MemoryContextKey::of_file(&String::from_utf8_lossy(bytes));
+                    scopes.extend(key.map(|key| (key.clone(), project_of(&key))));
+                }
+                Ok(RawReadOutcome::Missing) => {}
+                Err(failure) => closed.push((name, *failure)),
+            }
+        }
+        scopes.insert(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate));
         for (id, folder) in &now.open {
             scopes.insert(MemoryContextKey::of_directory(folder), Some(MemoryScope::Project(id.clone())));
         }
-        for key in written.iter().flatten() {
-            scopes.entry(key.clone()).or_insert_with(|| project_of(key));
-        }
         let mut carried = |scope: Option<MemoryScope>| {
-            let Some(scope) = scope.filter(|_| now.settings.inject) else { return Vec::new() };
-            // Looked up first: an edit between the two is taken for one that is still to follow.
-            let at = self.memory.stored_revision(&scope).ok();
-            // A memory that cannot be read is not carried, as in the domain's own injection.
-            let entries = self.memory.read(&scope).map(|memory| memory.confirmed).unwrap_or_default();
+            let Some(scope) = scope.filter(|_| now.settings.inject) else { return Some(Vec::new()) };
+            let (entries, at) = self.memory.carried(&scope).unzip();
             read.push((scope, at));
             entries
         };
         let mut carries = now.settings.max_items != MEMORY_CONTEXT_DEFAULT_ITEMS;
         let mut files = vec![(MEMORY_CONTEXT_LIMIT_FILE.to_owned(), memory_context_limit(&now.settings))];
         for (key, scope) in scopes {
-            let entries = carried(scope);
+            let Some(entries) = carried(scope) else { continue };
             carries |= !entries.is_empty();
             files.push((key.file_name(), key.render(&entries)));
         }
@@ -738,36 +685,13 @@ impl MemoryContext {
             let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
             outcomes.into_iter().collect::<Result<(), _>>()?;
         }
+        // One nobody can look into, and that is not one of these, may go on telling what it holds.
+        if let Some((_, failure)) = closed.into_iter().find(|(name, _)| files.iter().all(|(own, _)| own != *name)) {
+            return Err(MutationFailure::definite(failure));
+        }
         *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
         made_of(Some(read));
         Ok(())
-    }
-
-    /// Whose memories were written here before, by this run or an earlier one: a project that is closed
-    /// now may still have a chat that runs. `None` when nothing ever was.
-    fn written_before(&self) -> Result<Option<Vec<MemoryContextKey>>, MutationFailure<StorageFailure>> {
-        let unlisted = |error: &io::Error| MutationFailure::definite(classify(error));
-        let folder = match codepuppy_platform::directory_identity(&self.folder) {
-            Ok(folder) => folder.canonical,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unlisted(&error)),
-        };
-        let root = CanonicalDirectory::new(folder.to_string_lossy())
-            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        // Every one of them: a file that was passed over would go on telling what it holds.
-        let all = BTreeMap::from([(String::new(), usize::MAX)]);
-        let listed = codepuppy_platform::filesystem::list_tree_with_limits(&root, &BTreeSet::new(), &all, usize::MAX)
-            .map_err(|error| match error {
-            ContainmentError::Io(kind) => unlisted(&kind.into()),
-            ContainmentError::Missing | ContainmentError::Outside | ContainmentError::NotAFile => {
-                MutationFailure::definite(StorageFailure::Other)
-            }
-        })?;
-        let key = |name: &str| match read_raw(&folder.join(name)) {
-            Ok(RawReadOutcome::Bytes(bytes)) => MemoryContextKey::of_file(&String::from_utf8_lossy(&bytes)),
-            _ => None,
-        };
-        Ok(Some(listed.iter().filter_map(|file| key(&file.name)).collect()))
     }
 
     fn write(&self, name: &str, text: &str) -> Result<(), MutationFailure<StorageFailure>> {

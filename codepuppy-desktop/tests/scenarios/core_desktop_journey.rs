@@ -437,12 +437,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert!(rules.contains("\"cargo test\""), "{rules}");
     assert!(!rules.contains("builtin:shell"), "the tool is never saved as a whole: {rules}");
     // The decision settled: nothing is left waiting in the approval journal.
-    let journal = composition.approval_journal.load().unwrap();
-    assert!(
-        journal
-            .values()
-            .all(|record| record.state != codepuppy_storage::PersistedDecisionState::AwaitingReconciliation)
-    );
+    assert!(root.compose().approval_journal.look().read.is_empty());
     refresh(&mut rt);
     assert!(element(&rt, "conversation/approval").is_none());
     assert_eq!(host_of(&rt).draft(window), "先写一点", "answering kept the draft");

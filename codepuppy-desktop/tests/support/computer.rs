@@ -5,7 +5,7 @@
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,6 +40,9 @@ pub const SUBJECT: &str = "acct_installs";
 /// Somebody else at the same computer.
 pub const ANOTHER: &str = "acct_another";
 const REGISTRY: &str = include_str!("registry.mjs");
+/// The add-on of an application, for Node and for Python.
+const ADD_ON: &str = include_str!("addon.js");
+const PYTHON_ADD_ON: &str = include_str!("addon.py");
 /// What an application has that is opened from its folder. Nothing of whoever runs this is on it.
 pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// What is of whoever runs this, or of everybody at this computer.
@@ -360,24 +363,7 @@ esac
     pub fn has_sources(&self, wheels: &[&str]) {
         let at = |path: &str| self.project().join(path);
         for name in wheels {
-            let (package, folder) = (name.replace('-', "_"), self.folder.join("sources").join(name));
-            let info = format!("{package}-1.0.0.dist-info");
-            let files = [
-                (format!("{package}.py"), format!("def main():\n    print(\"{name} 1.0.0\")\n")),
-                (format!("{info}/METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1.0.0\n")),
-                (
-                    format!("{info}/WHEEL"),
-                    String::from("Wheel-Version: 1.0\nGenerator: lab\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
-                ),
-                (format!("{info}/entry_points.txt"), format!("[console_scripts]\n{name} = {package}:main\n")),
-            ];
-            let mut record: String = files.iter().map(|(path, _)| format!("{path},,\n")).collect();
-            record.push_str(&format!("{info}/RECORD,,\n"));
-            for (path, text) in files.iter().chain([&(format!("{info}/RECORD"), record.clone())]) {
-                write(&folder.join(path), text.as_bytes());
-            }
-            let wheel = at(&format!("{package}-1.0.0-py3-none-any.whl"));
-            did(Command::new("/usr/bin/zip").arg("-qr").arg(wheel).arg(".").current_dir(folder));
+            self.has_wheel(name, &format!("def main():\n    print(\"{name} 1.0.0\")\n"), &self.project());
         }
         write(&at("crate/Cargo.toml"), b"[package]\nname = \"cp-crate\"\nversion = \"1.0.0\"\nedition = \"2021\"\n");
         write(&at("crate/src/main.rs"), b"fn main() {\n    println!(\"cp-crate 1.0.0\");\n}\n");
@@ -392,6 +378,49 @@ esac
         let mut builds = Command::new("/usr/bin/gem");
         did(home::live_in(&mut builds, &self.home()).args(["build", "cp-gem.gemspec"]).current_dir(&gem));
         copied(&gem.join("cp-gem-1.0.0.gem"), &at("cp-gem-1.0.0.gem"));
+    }
+
+    /// A wheel of the package `name` in `folder`, whose program is the `main` of `module`.
+    fn has_wheel(&self, name: &str, module: &str, folder: &Path) {
+        let (package, sources) = (name.replace('-', "_"), self.folder.join("sources").join(name));
+        let info = format!("{package}-1.0.0.dist-info");
+        let files = [
+            (format!("{package}.py"), module.to_owned()),
+            (format!("{info}/METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1.0.0\n")),
+            (
+                format!("{info}/WHEEL"),
+                String::from("Wheel-Version: 1.0\nGenerator: lab\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
+            ),
+            (format!("{info}/entry_points.txt"), format!("[console_scripts]\n{name} = {package}:main\n")),
+        ];
+        let mut record: String = files.iter().map(|(path, _)| format!("{path},,\n")).collect();
+        record.push_str(&format!("{info}/RECORD,,\n"));
+        for (path, text) in files.iter().chain([&(format!("{info}/RECORD"), record.clone())]) {
+            write(&sources.join(path), text.as_bytes());
+        }
+        std::fs::create_dir_all(folder).unwrap();
+        let wheel = folder.join(format!("{package}-1.0.0-py3-none-any.whl"));
+        did(Command::new("/usr/bin/zip").arg("-qr").arg(wheel).arg(".").current_dir(sources));
+    }
+
+    /// The add-on of an application in each form an extension can name it in, beside the package `cp-addon` of the
+    /// registry: a script and a wheel among what the user downloaded, and a module in their project. `uvx` takes its
+    /// Python from `pythons`, a copy of what the application pins, where there is one.
+    pub fn has_add_on(&self, pythons: Option<&Path>) -> String {
+        // `bunx` keeps what it fetched where the temporary files of the user are, and would run that of an earlier time.
+        let kept = format!("bunx-{}-cp-addon@latest", self.folder.metadata().unwrap().uid());
+        std::fs::remove_dir_all(std::env::temp_dir().join(kept)).ok();
+        let downloads = self.home().join("Downloads");
+        write(&downloads.join("addon.js"), ADD_ON.as_bytes());
+        self.has_wheel("cp-addon", PYTHON_ADD_ON, &downloads);
+        write(&self.project().join("cp_addon.py"), PYTHON_ADD_ON.as_bytes());
+        let Some(pythons) = pythons else { return String::new() };
+        let mirror = self.folder.join("mirror");
+        for python in pythons.read_dir().unwrap().flatten() {
+            let name = python.file_name().into_string().unwrap();
+            copied(&python.path(), &mirror.join(name.split_once('-').unwrap().1));
+        }
+        format!("export UV_NO_INDEX=1\nexport UV_PYTHON_INSTALL_MIRROR='file://{}'", mirror.display())
     }
 
     /// What the user wrote into the file npm is configured with.
@@ -549,6 +578,7 @@ impl Registry {
     fn start(folder: &Path, runtime: &Path) -> Self {
         let at = |name: &str| folder.join(name);
         write(&at("registry.mjs"), REGISTRY.as_bytes());
+        write(&at("addon.js"), ADD_ON.as_bytes());
         did(Command::new("/usr/bin/openssl")
             .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=A registry of a test"])
             .args(["-addext", "subjectAltName=DNS:registry.npmjs.org,DNS:registry.yarnpkg.com", "-keyout"])
@@ -757,6 +787,16 @@ impl Run<'_> {
         self.wait("the folder", |rt| rail::lists(rt, "notes.txt"));
         go_to_chat_alone(&mut self.rt);
         self.choose_tier(PermissionTier::Auto);
+    }
+
+    /// The user has an extension whose connector works with `application`, and which installs the add-on of that with
+    /// `words`.
+    pub fn has_an_extension(&mut self, name: &str, application: &str, words: &[String]) {
+        let app = json!({ "name": application, "bundle": format!("{application}.app"), "brewCask": application.to_lowercase() });
+        let more = json!({ "setup": { "app": app, "addon": { "command": words } } });
+        let (layout, started) = (self.machine.world.root.compose().layout, self.computer.folder.join("started"));
+        let package = connector_package_with(&layout, runtime_of(&self.machine.install), name, &started, more);
+        self.host.install_package(&package).unwrap();
     }
 
     /// Another account signs in while the application runs on, and goes on in the same chat where it can.

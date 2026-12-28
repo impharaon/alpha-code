@@ -182,7 +182,7 @@ function readGitBlobs(repoRoot: string, specs: string[]): Map<string, string> {
   const out = new Map<string, string>()
   if (!specs.length) return out
   const unique = [...new Set(specs)]
-  const batch = execFileSync("git", ["cat-file", "--batch"], { cwd: repoRoot, input: unique.join("\n") + "\n", maxBuffer: 128 << 20 })
+  const batch = execFileSync("git", ["cat-file", "--batch"], { cwd: repoRoot, input: unique.join("\n") + "\n", maxBuffer: 512 << 20 })
   let pos = 0
   for (const spec of unique) {
     const nl = batch.indexOf(10, pos)

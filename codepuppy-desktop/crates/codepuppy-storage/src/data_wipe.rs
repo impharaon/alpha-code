@@ -3,9 +3,9 @@
 //! followed, so a link to a folder elsewhere leaves that folder as it is. The root directory
 //! itself stays, empty, so the next start finds a first run.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{fs, io};
 
 use codepuppy_account::{CredentialSlot, Persisted};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
@@ -117,9 +117,10 @@ impl DataRootWiper {
         &self.root
     }
 
-    /// How many bytes [`Self::wipe`] would remove now. A link counts for nothing, like what cannot be read.
-    pub fn bytes(&self) -> u64 {
-        bytes_in(&self.root)
+    /// How many bytes [`Self::wipe`] would remove now, or `None` where a part of it cannot be looked at. A link counts
+    /// for nothing.
+    pub fn bytes(&self) -> Option<u64> {
+        bytes_in(&self.root).ok()
     }
 
     /// Whether there is no data root any more, which nobody can say of one he cannot look at.
@@ -256,7 +257,7 @@ fn fallback_remove_relative(base: &Path, rel: &Path, keeps: Option<&Path>, remai
     let full = base.join(rel);
     let meta = match fs::symlink_metadata(&full) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
         Err(_) => {
             remaining.push(rel.to_path_buf());
             return false;
@@ -294,7 +295,7 @@ fn fallback_remove_relative(base: &Path, rel: &Path, keeps: Option<&Path>, remai
 fn fallback_wipe_root(root: &Path, keeps: Option<&Path>) -> RootWipeOutcome {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return RootWipeOutcome::Wiped { removed: 0, remaining: Vec::new() };
         }
         Err(_) => return RootWipeOutcome::Wiped { removed: 0, remaining: vec![PathBuf::new()] },
@@ -326,7 +327,7 @@ fn fallback_wipe_subpath(root: &Path, relative: &Path) -> RootWipeOutcome {
         return RootWipeOutcome::Wiped { removed: 0, remaining: vec![relative.to_path_buf()] };
     }
     match fs::symlink_metadata(&full) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return RootWipeOutcome::Wiped { removed: 0, remaining: Vec::new() };
         }
         _ => {}
@@ -335,20 +336,28 @@ fn fallback_wipe_subpath(root: &Path, relative: &Path) -> RootWipeOutcome {
     RootWipeOutcome::Wiped { removed, remaining }
 }
 
-fn bytes_in(folder: &Path) -> u64 {
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    entries
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => bytes_in(&entry.path()),
-            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |file| file.len()),
-            _ => 0,
-        })
-        .sum()
+/// The bytes of all files below `folder`. What went away meanwhile has none.
+fn bytes_in(folder: &Path) -> io::Result<u64> {
+    let unless_gone = |path: &Path, error| if is_gone(path) { Ok(0) } else { Err(error) };
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) => return unless_gone(folder, error),
+    };
+    let bytes = |entry: fs::DirEntry| match entry.file_type()? {
+        kind if kind.is_dir() => bytes_in(&entry.path()),
+        kind if kind.is_file() => {
+            entry.metadata().map(|file| file.len()).or_else(|error| unless_gone(&entry.path(), error))
+        }
+        _ => Ok(0),
+    };
+    entries.map(|entry| entry.and_then(bytes)).sum()
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::process::Command;
+
     use codepuppy_contracts::ports::{ClockPort, ManualClock};
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_workspace::{ClearSubsystem, DataClearCoordinator};
@@ -379,14 +388,23 @@ mod tests {
         fs::create_dir_all(key.parent().unwrap()).unwrap();
         fs::write(&key, b"").unwrap();
         let wiper = DataRootWiper::new(&layout, hardening);
-        assert_eq!(wiper.bytes(), 11);
+        assert_eq!(wiper.bytes(), Some(11));
+        // What cannot be looked into now may go all the same.
+        let allow = |mode: &str| {
+            let closed = Command::new("/bin/chmod").arg(mode).arg(root.0.join("state/memory")).status();
+            assert!(closed.unwrap().success());
+        };
+        allow("000");
+        let unseen = wiper.bytes();
+        allow("700");
+        assert_eq!(unseen, None);
         assert_eq!(wiper.wipe(&authorize(ClearLevel::Credentials)), Err(DataWipeError::NotAuthorized));
         for _ in 0..2 {
             assert_eq!(wiper.wipe_package_keys(&authorize(ClearLevel::Credentials)), Ok(()));
             assert!(!layout.path(LayoutKey::PackageSecrets).exists(), "also when there is none");
         }
         assert!(root.0.join("settings.json").exists(), "a credentials clear does not reach the data root");
-        assert_eq!((wiper.wipe(&authorize(ClearLevel::Data)), wiper.bytes()), (Ok(3), 0));
+        assert_eq!((wiper.wipe(&authorize(ClearLevel::Data)), wiper.bytes()), (Ok(3), Some(0)));
         assert!(root.0.is_dir(), "the root itself stays");
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
         assert_eq!(fs::read(neighbour.join("keep.txt")).unwrap(), b"keep");

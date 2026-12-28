@@ -194,6 +194,53 @@ fn a_figure_is_opened_by_itself_once_all_of_it_is_there() {
 }
 
 #[test]
+fn a_note_is_drawn_once_all_of_it_is_there_and_says_why_it_is_none() {
+    let words = "```callout warning 先 备份\n请**先**看[说明](https://a.test/1)\n```\n\n再看[这里](https://a.test/2)";
+    let mut rt = window(answer(words));
+    let [note] = &with_role(&rt, "note")[..] else { panic!("no note") };
+    // The words of a link are among those around it, and are its name.
+    let drawn = |rt: &Runtime<Window>| {
+        let words = rt.elements().into_iter().filter(|info| info.role != "link").filter_map(|info| info.text);
+        words.collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&rt), ["先 备份", "请先看说明", "再看这里"]);
+    assert!(with_role(&rt, "button").is_empty(), "it is no code that is copied");
+    // The words of the released client: of the size of the answer, with its room above and under a paragraph.
+    let [_, y, _, height] = note.rect;
+    let line = 14.0 * 1.6;
+    assert!(is_near(height, 10.0 + line + 14.0 + line + 10.0 + 10.0), "{height} from {y}");
+    // A link in it counts among those of the answer.
+    press_at(&mut rt, &link(0));
+    press_at(&mut rt, &link(1));
+    assert_eq!(sent(&mut rt), [choose(ANSWER, 0), choose(ANSWER, 1)]);
+    let told = [0, 1, 2].map(|number| markdown_link(words, number));
+    assert_eq!(told, [Some(text("https://a.test/1")), Some(text("https://a.test/2")), None]);
+
+    // While it is written it is the text it is written as.
+    let half = "```callout info\n还在写";
+    let page = |is_streaming| nodes![Markdown::new(ANSWER, half).streaming(is_streaming)];
+    show(&mut rt, page(true));
+    assert!(with_role(&rt, "note").is_empty());
+    show(&mut rt, page(false));
+    assert_eq!(with_role(&rt, "note").len(), 1, "no more of it comes");
+
+    // In a list the released client draws none, and neither inside another one.
+    for words in ["- 一\n\n  ```callout\n  看\n  ```", "````callout\n看\n```callout\n里面\n```\n````"] {
+        show(&mut rt, answer(words));
+        assert_eq!(with_role(&rt, "button").len(), 1, "{words}");
+    }
+    for (words, source, reason) in [
+        ("```callout loud\n看\n```", "看", "提示类型「loud」不受支持,可用:info / success / warning / error"),
+        ("```callout success 好\n \n```", " ", "提示内容为空"),
+    ] {
+        show(&mut rt, answer(words));
+        let drawn = drawn(&rt);
+        assert!(drawn.iter().any(|drawn| drawn.trim() == source.trim()), "{drawn:?}");
+        assert!([text("提示无法显示"), text(reason)].iter().all(|words| drawn.contains(words)), "{drawn:?}");
+    }
+}
+
+#[test]
 fn the_button_of_code_claims_nothing_when_the_clipboard_refuses_or_the_code_is_another() {
     let button = format!("{}:copy", block(0));
     let label = |rt: &Runtime<Window>| element(rt, &button).label.unwrap_or_default();

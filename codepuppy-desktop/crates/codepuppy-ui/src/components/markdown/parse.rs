@@ -4,6 +4,8 @@ use std::ops::Range;
 
 use rune_markdown::{Alignment, CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
 
+use super::reason::Reason;
+use crate::i18n::Message;
 use crate::theme::Tone;
 
 /// The dialect of the released client: GitHub's, with formulas. An address without brackets is found here,
@@ -35,6 +37,12 @@ pub(super) enum Block {
         /// The fence that ends it is not there: more of it may come.
         is_open: bool,
     },
+    /// Code whose language says it is a note: the note it is, or why it is none.
+    Callout {
+        source: String,
+        is_open: bool,
+        note: Result<Callout, Reason>,
+    },
     Table {
         head: Vec<Words>,
         rows: Vec<Vec<Words>>,
@@ -42,6 +50,14 @@ pub(super) enum Block {
         sides: Vec<Alignment>,
     },
     Rule,
+}
+
+/// A note as an answer writes it: its kind and its title stand behind the language of the block.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Callout {
+    pub tone: Tone,
+    pub title: Option<String>,
+    pub blocks: Vec<Block>,
 }
 
 impl Block {
@@ -60,7 +76,7 @@ impl Block {
 
     /// Code whose end is not there yet.
     pub fn is_open(&self) -> bool {
-        matches!(self, Block::Code { is_open: true, .. })
+        matches!(self, Block::Code { is_open: true, .. } | Block::Callout { is_open: true, .. })
     }
 }
 
@@ -161,7 +177,7 @@ impl Words {
 
 /// The blocks of `text`, from the first to the last.
 pub(super) fn blocks(text: &str) -> Vec<Block> {
-    Reader::new(text).blocks()
+    Reader::new(text).blocks_up_to(usize::MAX)
 }
 
 /// The first `most` [`blocks`] of a file with this `text`, and whether there are more. The HTML is as it is
@@ -178,9 +194,10 @@ pub(super) fn each_words<'a>(blocks: &'a [Block], tell: &mut dyn FnMut(&'a Words
         match block {
             Block::Line(words) | Block::Paragraph(words) | Block::Heading(_, words) => tell(words),
             Block::Quote(blocks) | Block::Note(_, blocks) => each_words(blocks, tell),
+            Block::Callout { note: Ok(Callout { blocks, .. }), .. } => each_words(blocks, tell),
             Block::List { items, .. } => items.iter().for_each(|item| each_words(item, tell)),
             Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).for_each(&mut *tell),
-            Block::Code { .. } | Block::Rule => {}
+            Block::Code { .. } | Block::Callout { .. } | Block::Rule => {}
         }
     }
 }
@@ -200,6 +217,8 @@ struct Reader<'a> {
     /// The mark of a footnote, before the first words of what it says.
     footnote: Option<String>,
     is_file: bool,
+    /// In how many other blocks the next one is.
+    depth: usize,
 }
 
 /// The words of one line or paragraph while they are read.
@@ -213,12 +232,15 @@ struct Line {
 impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Reader<'a> {
         let events = Parser::new_ext(source, DIALECT).into_offset_iter();
-        Reader { source, events, links: 0, images: 0, footnote: None, is_file: false }
+        Reader { source, events, links: 0, images: 0, footnote: None, is_file: false, depth: 0 }
     }
 
     /// The blocks up to the end of what holds them.
     fn blocks(&mut self) -> Vec<Block> {
-        self.blocks_up_to(usize::MAX)
+        self.depth += 1;
+        let blocks = self.blocks_up_to(usize::MAX);
+        self.depth -= 1;
+        blocks
     }
 
     fn blocks_up_to(&mut self, most: usize) -> Vec<Block> {
@@ -276,13 +298,40 @@ impl<'a> Reader<'a> {
 
     fn code(&mut self, kind: &CodeBlockKind<'_>, place: Range<usize>) -> Block {
         let is_open = matches!(kind, CodeBlockKind::Fenced(_)) && !ends_with_fence(&self.source[place]);
-        let language = match kind {
-            CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default().to_owned(),
-            CodeBlockKind::Indented => String::new(),
+        let mut info = match kind {
+            CodeBlockKind::Fenced(info) => info.split_whitespace(),
+            CodeBlockKind::Indented => "".split_whitespace(),
         };
+        let language = info.next().unwrap_or_default().to_owned();
         let mut code = self.raw();
         code.truncate(code.strip_suffix('\n').unwrap_or(&code).len());
+        // Where the released client draws one: not in a file, and not in another block.
+        if self.depth == 0 && !self.is_file && language.eq_ignore_ascii_case("callout") {
+            let note = self.callout(info, &code);
+            return Block::Callout { source: code, is_open, note };
+        }
         Block::Code { language, code, is_open }
+    }
+
+    /// The note with the text `source`, after what `about` says of it.
+    fn callout<'b>(&mut self, mut about: impl Iterator<Item = &'b str>, source: &str) -> Result<Callout, Reason> {
+        let kind = about.next().unwrap_or("info").to_lowercase();
+        let tone = match &*kind {
+            "info" => Tone::Info,
+            "success" => Tone::Success,
+            "warning" => Tone::Warning,
+            "error" => Tone::Danger,
+            _ => return Err(Reason::at(Message::AnswerNoteKind, 0, &kind)),
+        };
+        if source.trim().is_empty() {
+            return Err(Reason::new(Message::AnswerNoteEmpty));
+        }
+        let title = about.collect::<Vec<_>>().join(" ");
+        // Its links and pictures count among those of the answer.
+        let mut inner = Reader { links: self.links, images: self.images, depth: 1, ..Reader::new(source) };
+        let blocks = inner.blocks();
+        (self.links, self.images) = (inner.links, inner.images);
+        Ok(Callout { tone, title: Some(title).filter(|title| !title.is_empty()), blocks })
     }
 
     /// What is inside, letter for letter, with every line ending as `\n`.
@@ -426,6 +475,7 @@ impl<'a> Reader<'a> {
             images: self.images,
             footnote: None,
             is_file: self.is_file,
+            depth: self.depth,
         };
         while let Some((event, place)) = inner.events.next() {
             inner.read(event, place, line);

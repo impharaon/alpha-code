@@ -45,6 +45,8 @@ const ALLOW: &str = "app/project-trust:allow";
 const TEXT_ONLY: &str = "app/project-trust:deny";
 const RUN: &str = "app/project-plugins:allow";
 const NOT_NOW: &str = "app/project-plugins:deny";
+/// What the page of the extensions offers.
+const TRUST: &str = "customization/project-trust-allow";
 
 /// What a team keeps beside its code: a connector, an assistant that sets its own model and mode, one that is only
 /// words, and a plugin. The comma after the last entry is one the engine's own reader takes too.
@@ -150,6 +152,24 @@ fn is_unread(rt: &Runtime<WindowShell>) -> bool {
 fn looks_later(world: &World, rt: &mut Runtime<WindowShell>) {
     world.clock.advance_millis(5_000);
     looks(rt);
+}
+
+fn idle(rt: &mut Runtime<WindowShell>) {
+    until(rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+}
+
+/// The folder of the window has an extension of its own, which the user agreed to, and no chat yet.
+fn has_an_extension(rt: &mut Runtime<WindowShell>) {
+    let (host, window) = (host_of(rt).clone(), id_of(rt));
+    until(rt, "the folder", |rt| host_of(rt).chat(window).is_some());
+    let servers = json!({ "mcpServers": { "shop": { "type": "http", "url": "https://shop.example.test/mcp" } } });
+    let plugin = convert("/tmp/shop.json", LocalFile::Servers(servers)).unwrap();
+    let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+    let scope = InstallScope::Project { project_id: host.workspaces_snapshot().open[0].project.clone() };
+    host.import_plugin(window, plugin, scope.clone()).unwrap();
+    idle(rt);
+    host.customization_action(window, CustomizationAction::AllowConsent(ItemRef { id, scope })).unwrap();
+    idle(rt);
 }
 
 /// What the window says beside the page of something that went well.
@@ -308,7 +328,7 @@ fn a_yes_is_only_about_what_the_window_listed_of_the_project() {
     write(&project.join(".codepuppy/codepuppy.jsonc"), more.as_bytes());
 
     press(&mut rt, ALLOW);
-    until(&mut rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+    idle(&mut rt);
     assert_eq!(decisions(&world), [], "nobody was asked about the other one");
     until(&mut rt, "the question about both", |rt| asked(rt).is_some_and(|lines| lines[0].contains("mail")));
     press(&mut rt, ALLOW);
@@ -320,24 +340,11 @@ fn a_yes_is_only_about_what_the_window_listed_of_the_project() {
 /// place since that was drawn: the yes is none to that one.
 #[test]
 fn a_yes_on_the_page_of_the_extensions_is_only_for_the_folder_it_was_drawn_for() {
-    const TRUST: &str = "customization/project-trust-allow";
     let world = World::new("trust-page");
     let project = &world.folder.path;
     let host = world.start();
     let mut rt = window(&host);
-    let window = id_of(&rt);
-    until(&mut rt, "the folder", |rt| host_of(rt).chat(window).is_some());
-    let idle = |rt: &mut Runtime<WindowShell>| {
-        until(rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
-    };
-    let servers = json!({ "mcpServers": { "shop": { "type": "http", "url": "https://shop.example.test/mcp" } } });
-    let plugin = convert("/tmp/shop.json", LocalFile::Servers(servers)).unwrap();
-    let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
-    let scope = InstallScope::Project { project_id: host.workspaces_snapshot().open[0].project.clone() };
-    host.import_plugin(window, plugin, scope.clone()).unwrap();
-    idle(&mut rt);
-    host.customization_action(window, CustomizationAction::AllowConsent(ItemRef { id, scope })).unwrap();
-    idle(&mut rt);
+    has_an_extension(&mut rt);
     go(&mut rt, Surface::Customization);
     until(&mut rt, "the offer to trust it", |rt| node(rt, TRUST).is_some());
 
@@ -347,6 +354,41 @@ fn a_yes_on_the_page_of_the_extensions_is_only_for_the_folder_it_was_drawn_for()
     idle(&mut rt);
     assert_eq!(decisions(&world), [], "nobody was shown this folder");
     until(&mut rt, "the offer to trust this one", |rt| node(rt, TRUST).is_some());
+    press(&mut rt, TRUST);
+    until(&mut rt, "the answer", |rt| node(rt, TRUST).is_none());
+    assert_eq!(decisions(&world), decided(project, "trusted"));
+}
+
+/// While the project cannot be read the page of the extensions says so, however often the user comes there, and offers
+/// nothing. The offer is there as soon as it can be read, without a press.
+#[test]
+#[cfg(unix)]
+fn the_page_of_the_extensions_says_that_the_project_cannot_be_read_and_offers_to_trust_it_when_it_can() {
+    let world = World::new("trust-page-later");
+    let project = &world.folder.path;
+    brings_programs(project);
+    locks(project, true);
+    let host = world.start();
+    let mut rt = window(&host);
+    has_an_extension(&mut rt);
+    let says = |rt: &Runtime<WindowShell>| {
+        let on_the_page = label_of(rt, "customization/project-unread");
+        is_unread(rt) || on_the_page == Some(said(rt, Message::WorkspaceFilesFailed))
+    };
+    for _ in 0..2 {
+        go(&mut rt, Surface::Customization);
+        until(&mut rt, "that it cannot be read", says);
+        looks_later(&world, &mut rt);
+        assert!(says(&rt) && node(&rt, TRUST).is_none());
+        go(&mut rt, Surface::Conversation);
+    }
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "that it cannot be read", says);
+
+    locks(project, false);
+    looks_later(&world, &mut rt);
+    until(&mut rt, "the offer to trust it", |rt| node(rt, TRUST).is_some());
+    assert!(!says(&rt));
     press(&mut rt, TRUST);
     until(&mut rt, "the answer", |rt| node(rt, TRUST).is_none());
     assert_eq!(decisions(&world), decided(project, "trusted"));

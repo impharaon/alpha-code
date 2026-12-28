@@ -55,8 +55,11 @@ pub(crate) fn dialog(props: &ViewProps) -> Option<Node> {
     })
 }
 
-/// The question whether the extensions of the project that is open may be loaded.
-pub(crate) fn project_trust() -> Node {
+/// The question whether the extensions of the project that is open may be loaded, or that it cannot be read.
+pub(crate) fn project_trust(trust: &ProjectTrust) -> Node {
+    if *trust == ProjectTrust::Unread {
+        return InlineNotice::new("customization/project-unread", Tone::Warning, Message::WorkspaceFilesFailed).into();
+    }
     let allow = Button::new("customization/project-trust-allow", Message::CustomizationProjectTrustAllow).sm();
     let trust = Banner::new("customization/project-trust", Tone::Info, Message::CustomizationProjectTrust);
     trust.actions(nodes![allow.press(GRANT_PROJECT_TRUST)]).into()

@@ -90,6 +90,10 @@ impl ProjectAsked {
         self.question.get().as_ref()
     }
 
+    pub const fn is_unread(&self) -> bool {
+        self.question.is_unread()
+    }
+
     /// The window is in `folder` now, if in any. Whether it asked about another one, which is over.
     fn is_in(&mut self, folder: Option<&CanonicalDirectory>) -> bool {
         let is_it = |own: &CanonicalDirectory| Some(own) == folder;
@@ -101,7 +105,9 @@ impl ProjectAsked {
     /// Whether the first chat there `has_begun`, and whether the page of the extensions `offers` to trust it. Where
     /// one of them is news it is looked at anew.
     fn follow(&mut self, has_begun: bool, offers: bool) {
-        if has_begun && !self.is_asked || offers && !self.is_offered {
+        if has_begun && !self.is_asked {
+            *self = Self::default();
+        } else if offers && !self.is_offered {
             self.entered = None;
         }
         (self.is_asked, self.is_offered) = (self.is_asked || has_begun, offers);
@@ -119,11 +125,12 @@ impl ProjectAsked {
     }
 
     /// `folder` was looked at, with what is `asked` about it. A question that is there already is asked with what the
-    /// folder has now, and still says that its answer was not kept. Returns as [`Self::take`].
+    /// folder has now, and still says that its answer was not kept. Returns as [`Self::take`]; where it is only
+    /// offered the page says so itself.
     fn was_read(&mut self, folder: &CanonicalDirectory, asked: Asked, now: MonotonicInstant) -> bool {
         let has_failed = self.known().is_some_and(|asked| asked.has_failed);
         let asked = asked.map(|asked| asked.map(|asked| ProjectQuestion { has_failed, ..asked }));
-        self.entered.as_ref() == Some(folder) && self.take(asked, now)
+        self.entered.as_ref() == Some(folder) && self.take(asked, now) && self.is_asked
     }
 
     /// The answer about `folder` was kept, with what is asked about it `next`, or not: then the folder is read

@@ -476,6 +476,23 @@ pub struct SkillPrompt {
     pub description: String,
 }
 
+/// What can be made of a project that waits for the user's trust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectTrust {
+    Offered(ProjectId),
+    /// It cannot be read just now, so nobody knows what would be trusted. It is offered as soon as it can.
+    Unread,
+}
+
+impl ProjectTrust {
+    const fn offered(&self) -> Option<&ProjectId> {
+        match self {
+            Self::Offered(project) => Some(project),
+            Self::Unread => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewProps {
     pub locale: Locale,
@@ -511,8 +528,8 @@ pub struct ViewProps {
     pub options: Vec<OptionRow>,
     /// The forms of the abilities on the page that run in the cloud.
     pub cloud_tasks: Vec<cloud_task::CloudTaskView>,
-    /// The open project whose own extensions wait for the user's trust.
-    pub project_trust: Option<ProjectId>,
+    /// Whether the open project, whose own extensions wait for the user's trust, can be trusted now.
+    pub project_trust: Option<ProjectTrust>,
     /// The engine could not load what changed last, and works by what was there before.
     pub is_not_loaded: bool,
     pub notice: Option<NoticeView>,
@@ -764,7 +781,7 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         IMPORT => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import)?,
         REQUEST_CONFIRM => FeatureAction::ConfirmInstall(requested()?),
         REQUEST_DECLINE => FeatureAction::DeclineInstall(requested()?),
-        GRANT_PROJECT_TRUST => FeatureAction::GrantProjectTrust(props.project_trust.clone()?),
+        GRANT_PROJECT_TRUST => FeatureAction::GrantProjectTrust(props.project_trust.as_ref()?.offered()?.clone()),
         CONSENT_ALLOW => FeatureAction::AllowConsent(props.consent.as_ref()?.item.clone()),
         CONSENT_DISMISS => props.consent.as_ref().map(|_| FeatureAction::DismissConsent)?,
         id => match Command::from_id_str(id)? {

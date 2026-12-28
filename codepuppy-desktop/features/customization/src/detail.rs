@@ -187,8 +187,8 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if package.status == RuntimeStatus::NotLoaded {
         children.push(prompt::not_loaded());
     }
-    if package.status == RuntimeStatus::NeedsProjectTrust && props.project_trust.is_some() {
-        children.push(prompt::project_trust());
+    if package.status == RuntimeStatus::NeedsProjectTrust {
+        children.extend(props.project_trust.as_ref().map(prompt::project_trust));
     }
     if package.status == RuntimeStatus::Quarantined {
         let crashed =

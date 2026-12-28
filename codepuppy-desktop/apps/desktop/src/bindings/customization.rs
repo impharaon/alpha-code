@@ -27,7 +27,7 @@ use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
     AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
     CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
-    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView,
+    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, ProjectTrust, Reach, Reading, RuleView,
     RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
@@ -451,7 +451,10 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         Some(SkillPrompt { skill: skill_ref(asked)?, name, server_name, description })
     };
     // Only what was looked at can be trusted.
-    let offers_trust = |project: &&ProjectId| window.project_known().is_some() && view.awaits_trust(project);
+    let trust = |project: &ProjectId| match window.project_known() {
+        Some(_) => Some(ProjectTrust::Offered(project.clone())),
+        None => window.is_project_unread().then_some(ProjectTrust::Unread),
+    };
     ViewProps {
         locale: *locale,
         channel: window.channel(),
@@ -475,7 +478,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         import_path: window.import_input().to_owned(),
         foreign: foreign_import_view(&say, known, window),
         options,
-        project_trust: project.filter(offers_trust).cloned(),
+        project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),
         is_not_loaded: view.is_not_loaded,
         notice,
         consent,

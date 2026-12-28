@@ -197,6 +197,10 @@ impl CustomizationWindow {
         self.project.known()
     }
 
+    pub const fn is_project_unread(&self) -> bool {
+        self.project.is_unread()
+    }
+
     pub const fn shown(&self) -> &Shown {
         &self.shown
     }

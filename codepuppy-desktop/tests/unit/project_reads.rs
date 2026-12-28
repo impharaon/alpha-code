@@ -64,7 +64,7 @@ fn a_project_that_could_not_be_read_is_looked_at_again_while_nothing_is_asked() 
     let [here, elsewhere] = ["/here", "/elsewhere"].map(|path| CanonicalDirectory::new(path).unwrap());
     let mut project = ProjectAsked::default();
     assert!(project.is_due(at(0)), "nobody looked at it yet");
-    project.entered = Some(here.clone());
+    (project.entered, project.is_asked) = (Some(here.clone()), true);
     let unread = || Err(CustomizationError::ProjectUnread);
     assert!(project.was_read(&here, unread(), at(1)));
     assert_eq!([5, 6].map(|now| project.is_due(at(now))), [false, true]);

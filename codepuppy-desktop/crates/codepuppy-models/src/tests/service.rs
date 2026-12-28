@@ -1035,7 +1035,9 @@ fn message_model_keeps_what_the_press_had_and_never_changes_payer() {
 fn the_list_says_why_the_platform_is_closed_and_whose_models_are_missing() {
     let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
     chat.models.configure_start(true, false, AccountEpoch::new(1));
-    chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+    // As after another account signed in: which provider is the platform is known, no list of its models came yet.
+    let known = CatalogFacts { platform_provider_id: Some(pid(PLATFORM)), ..CatalogFacts::shipped() };
+    chat.apply(Command::CatalogChanged(known)).unwrap();
     let chosen = mref(PLATFORM, crate::service::DEFAULT_PLATFORM_MODEL);
     let chosen = ChatChoice::for_chat(None, Some((&chosen, None)), false, None);
     let needs_login = Some(SelectedInvalidReason::NeedsLogin);

@@ -539,7 +539,7 @@ fn a_call_that_was_given_up_is_unknown_once_it_had_begun() {
         let [HistoryPart { payload: PartPayload::ToolCall(call), .. }] = parts.as_slice() else { panic!("{parts:?}") };
         // The words of the engine say that it was interrupted, which is not what is known.
         let words = (status != ToolCallStatus::Unknown).then_some(said);
-        assert_eq!((call.status, call.facts.error.as_deref()), (status, words), "{name}");
+        assert_eq!((call.status, call.facts.error.as_ref().map(|error| &*error.all)), (status, words), "{name}");
         assert_eq!(call.summary, "make deploy", "{name}: what it was about");
     }
 }

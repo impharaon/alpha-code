@@ -8,9 +8,10 @@
 //! downgraded to "not asserted" (third party) and drawn metadata-only. The provenance of a call is
 //! fixed by its first snapshot and never overwritten by later reports (ADR-041 §4).
 //!
-//! Card text never shows a credential (E3): bearer and basic credentials, `sk-` keys, the values of
-//! secret-named members (`token=`, `password:`, `"api_key": …`) and URL userinfo are replaced by
-//! [`REDACTED`] in titles and summaries before they are bounded.
+//! Card text never shows a credential (E3): private keys, bearer and basic credentials, the keys and
+//! tokens providers mark (`sk-`, `ghp_`, `AKIA`, …), signed web tokens, the values of secret-named
+//! members (`token=`, `password:`, `"api_key": …`) and URL userinfo are replaced by [`REDACTED`]
+//! before anything is bounded, in titles, summaries, errors and in what a tool gave.
 
 use std::collections::BTreeSet;
 
@@ -19,6 +20,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::{Excerpt, StepResult};
 use serde::Deserialize;
 
 use crate::timeline::Span;
@@ -253,8 +255,10 @@ pub struct CallFacts {
     pub time: Span,
     /// What it is for, in the words of the model.
     pub purpose: Option<String>,
-    /// Why it did not work, in the words of the tool.
-    pub error: Option<String>,
+    /// Why it did not work, in the words of the tool, as [`crate::tool_result::error`] has them.
+    pub error: Option<Excerpt<str>>,
+    /// What it gave, as [`crate::tool_result`] makes it for the tools whose steps show it.
+    pub result: Option<StepResult>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
 }
@@ -350,12 +354,14 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, subagent } = report.facts;
+        let CallFacts { time, purpose, error, result, subagent } = report.facts;
+        let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
             purpose: told(purpose),
-            error: told(error),
-            subagent: subagent.filter(|_| redacted_reason.is_none()),
+            error: error.filter(|error| is_shown && !error.is_empty()),
+            result: result.filter(|_| is_shown),
+            subagent: subagent.filter(|_| is_shown),
         };
         let summary = said(&report.summary);
         Self {
@@ -440,7 +446,8 @@ impl ToolDisplaySnapshotV1 {
                     })),
                     (prev, next) => next.or(prev),
                 };
-                (later.summary, CallFacts { subagent, ..later.facts })
+                let result = later.facts.result.or(self.facts.result.take());
+                (later.summary, CallFacts { subagent, result, ..later.facts })
             }
         };
         (self.summary, self.facts) = (summary, CallFacts { time, ..facts });
@@ -448,7 +455,7 @@ impl ToolDisplaySnapshotV1 {
 }
 
 /// Invisible formatting characters a name could use to reorder or hide what a card shows.
-const fn is_invisible_format(ch: char) -> bool {
+pub(crate) const fn is_invisible_format(ch: char) -> bool {
     matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
@@ -477,8 +484,6 @@ fn card_text(text: &str, max_chars: usize) -> String {
 /// Replacement for a redacted credential.
 pub const REDACTED: &str = "[REDACTED]";
 
-/// Shortest tail after `sk-` / `sk_` treated as a key.
-const MIN_SK_TAIL: usize = 6;
 /// Shortest `Basic` credential treated as one.
 const MIN_BASIC_CREDENTIAL: usize = 8;
 
@@ -486,39 +491,39 @@ const fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-/// Whether a member name holds a secret: its last `_` / `-` segment names a credential, or it
-/// names a key (`api_key`, `x-api-key`, `secret_key`).
+/// Whether a member name says that it holds a secret: `api_key`, `x-api-key`, `accessToken`, `DB_PASSWORD_PROD`.
 fn secret_member(word: &str) -> bool {
-    let word = word.to_ascii_lowercase();
-    let last = word.rsplit(['_', '-']).next().unwrap_or(&word);
-    // `credentials` too, but not `max_tokens`: only the plural of `credential` names a secret.
-    let named = matches!(last, "token" | "password" | "passwd" | "pwd" | "secret" | "authorization" | "credential")
-        || last.strip_suffix('s') == Some("credential");
-    let keyed = ["apikey", "api_key", "api-key", "access_key", "private_key", "secret_key", "secret-key"]
-        .iter()
-        .any(|key| word.ends_with(key));
-    named || keyed
+    const SECRETS: [&str; 9] =
+        ["token", "secret", "password", "passwd", "credential", "authorization", "apikey", "accesskey", "privatekey"];
+    let name: String = word.chars().filter(|ch| !matches!(ch, '_' | '-')).map(|ch| ch.to_ascii_lowercase()).collect();
+    SECRETS.iter().any(|secret| name.contains(secret)) || name == "pwd" || word.to_ascii_lowercase().ends_with("_pwd")
+}
+
+/// Whether `value` is none although its name says so: how many tokens something took, or that there is none.
+fn is_no_secret(word: &str, value: &str) -> bool {
+    let is_count = value.bytes().all(|byte| byte.is_ascii_digit());
+    let counts = word.to_ascii_lowercase().contains("tokens");
+    matches!(value, "null" | "true" | "false") || (counts && is_count)
 }
 
 /// Index after a value starting at `start`: a quoted value runs to its closing quote, an unquoted
-/// one to the next separator (an `authorization` value keeps its scheme word with it).
+/// one to the next separator (an `authorization` value keeps its scheme word with it). No value
+/// goes on in the next line.
 fn value_end(bytes: &[u8], start: usize, multi_word: bool) -> usize {
     let Some(&first) = bytes.get(start) else { return start };
     if first == b'"' || first == b'\'' {
         let mut index = start + 1;
         while let Some(&byte) = bytes.get(index) {
-            if byte == b'\\' {
-                index += 2;
-                continue;
+            match byte {
+                b'\n' => return index,
+                b'\\' if bytes.get(index + 1).is_some_and(|next| *next != b'\n') => index += 2,
+                _ if byte == first => return index + 1,
+                _ => index += 1,
             }
-            if byte == first {
-                return index + 1;
-            }
-            index += 1;
         }
         return bytes.len();
     }
-    let stop = |byte: u8| matches!(byte, b'&' | b',' | b';' | b'}' | b')' | b']' | b'"' | b'\'');
+    let stop = |byte: u8| matches!(byte, b'&' | b',' | b';' | b'}' | b')' | b']' | b'"' | b'\'' | b'\n' | b'\r');
     let mut index = start;
     while let Some(&byte) = bytes.get(index) {
         if stop(byte) || (!multi_word && byte.is_ascii_whitespace()) {
@@ -571,7 +576,7 @@ fn scrub_key_values(input: &str) -> String {
         }
         let multi_word = word.to_ascii_lowercase().ends_with("authorization");
         let stop = value_end(bytes, cursor, multi_word);
-        if stop == cursor {
+        if stop == cursor || is_no_secret(word, &input[cursor..stop]) {
             index = end;
             continue;
         }
@@ -649,33 +654,84 @@ fn scrub_auth_schemes(input: &str) -> String {
     out
 }
 
-/// `sk-…` / `sk_…` provider keys anywhere.
-fn scrub_sk_keys(input: &str) -> String {
+/// How the keys and tokens of providers begin, and how long what follows is at least.
+const MARKED: [(&str, usize); 16] = [
+    ("sk-", 6),
+    ("sk_", 6),
+    ("rk-", 16),
+    ("rk_", 16),
+    ("pk-", 16),
+    ("ghp_", 16),
+    ("gho_", 16),
+    ("ghu_", 16),
+    ("ghs_", 16),
+    ("ghr_", 16),
+    ("github_pat_", 22),
+    ("xoxb-", 10),
+    ("xoxp-", 10),
+    ("xoxa-", 10),
+    ("xoxs-", 10),
+    ("AKIA", 16),
+];
+
+/// Keys and tokens a provider marks, and signed web tokens (`eyJ….….…`), anywhere. The mark stays.
+fn scrub_marked(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let boundary = index == 0 || !is_word_byte(bytes[index - 1]);
-        let prefixed = matches!(&bytes[index..index + 3], b"sk-" | b"sk_");
-        if !(boundary && prefixed) {
+    while index < bytes.len() {
+        if !is_word_byte(bytes[index]) {
             index += 1;
             continue;
         }
-        let mut stop = index + 3;
-        while stop < bytes.len() && is_word_byte(bytes[stop]) {
-            stop += 1;
+        let run = |from: usize| bytes[from..].iter().take_while(|byte| is_word_byte(**byte)).count();
+        let mut stop = index + run(index);
+        let word = &input[index..stop];
+        let marked = MARKED.iter().find(|(mark, least)| word.len() >= mark.len() + least && word.starts_with(mark));
+        let kept = match marked {
+            Some((mark, _)) => Some(mark.len()),
+            None if word.starts_with("eyJ") && bytes.get(stop) == Some(&b'.') => {
+                let payload = stop + 1 + run(stop + 1);
+                let is_signed = payload > stop + 4 && bytes.get(payload) == Some(&b'.') && run(payload + 1) >= 4;
+                is_signed.then(|| {
+                    stop = payload + 1 + run(payload + 1);
+                    3
+                })
+            }
+            None => None,
+        };
+        if let Some(kept) = kept {
+            out.push_str(&input[copied..index + kept]);
+            out.push_str(REDACTED);
+            copied = stop;
         }
-        if stop - (index + 3) < MIN_SK_TAIL {
-            index = stop;
-            continue;
-        }
-        out.push_str(&input[copied..index + 3]);
-        out.push_str(REDACTED);
-        copied = stop;
         index = stop;
     }
     out.push_str(&input[copied..]);
+    out
+}
+
+/// Private keys as they stand in files. One without an end hides everything after it.
+fn scrub_private_keys(input: &str) -> String {
+    const BEGINS: &str = "-----BEGIN ";
+    const ENDS: &str = "PRIVATE KEY-----";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begins) = rest.find(BEGINS) {
+        let (before, key) = rest.split_at(begins);
+        let line = key.lines().next().unwrap_or(key);
+        let Some(named) = line.find(ENDS) else {
+            out.push_str(&rest[..begins + BEGINS.len()]);
+            rest = &key[BEGINS.len()..];
+            continue;
+        };
+        out.push_str(before);
+        out.push_str(REDACTED);
+        let body = &key[named + ENDS.len()..];
+        rest = body.find(ENDS).map_or("", |end| &body[end + ENDS.len()..]);
+    }
+    out.push_str(rest);
     out
 }
 
@@ -705,5 +761,5 @@ fn scrub_userinfo(input: &str) -> String {
 
 /// Redacts credentials from card text. Idempotent; the rest of the text is kept.
 pub fn scrub_secrets(input: &str) -> String {
-    scrub_sk_keys(&scrub_auth_schemes(&scrub_key_values(&scrub_userinfo(input))))
+    scrub_marked(&scrub_auth_schemes(&scrub_key_values(&scrub_userinfo(&scrub_private_keys(input)))))
 }

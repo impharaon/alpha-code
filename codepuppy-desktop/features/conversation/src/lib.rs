@@ -24,7 +24,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
+use codepuppy_contracts::session::{CommentId, Excerpt, PromptDelivery, SentComment, StepResult};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -278,7 +278,9 @@ pub struct ToolCardView {
     /// What the model says a command is for.
     pub purpose: Option<String>,
     /// Why it failed.
-    pub error: Option<String>,
+    pub error: Option<Excerpt<str>>,
+    /// What it gave, for a tool whose step shows that.
+    pub result: Option<StepResult>,
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,

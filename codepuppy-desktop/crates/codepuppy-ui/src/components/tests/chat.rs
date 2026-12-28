@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use codepuppy_contracts::session::SentComment;
+use codepuppy_contracts::session::{Excerpt, SentComment};
 use rune::clipboard;
 
 use super::*;
@@ -299,8 +299,8 @@ fn handled(steps: Vec<Node>) -> TurnSteps {
 
 #[test]
 fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know() {
-    let ran = StepDetail::Command { line: text("bun test"), wrote: text("3 pass\n1 fail") };
-    let output = vec![ran, StepDetail::Error(text("exited with code 1"))];
+    let ran = StepDetail::Command { line: text("bun test"), wrote: "3 pass\n1 fail".into() };
+    let output = vec![ran, StepDetail::Error("exited with code 1".into())];
     let failed =
         step("test/run", "运行", "bun  test\n--all").state(TurnStepState::Failed).end(vec![text("没成功").into()]);
     let group = step("test/group", "读取 2 个文件", "")
@@ -331,6 +331,31 @@ fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know
     press_at(&mut rt, "test/steps");
     assert_eq!(read(&rt, "test/run").is_expanded(), Some(true), "as they were left");
     assert_eq!(sent(&mut rt), []);
+}
+
+/// What is too long shows its beginning, says so and has the rest behind a button; an error can be copied.
+#[test]
+fn a_long_output_shows_the_rest_when_it_is_asked_for() {
+    let long = |is_cut| Excerpt { all: "第一行\n第二行\n第三行".into(), first: "第一行".len(), is_cut };
+    let details = |is_cut| vec![StepDetail::Command { line: text("ls"), wrote: long(is_cut) }];
+    let words = |rt: &Runtime<Window>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<_>>();
+    let has = |rt: &Runtime<Window>, wanted: &str| words(rt).iter().any(|words| words == wanted);
+    for is_cut in [false, true] {
+        let mut rt = window(nodes![handled(nodes![step("test/run", "运行", "ls").detail(details(is_cut))])]);
+        press_at(&mut rt, "test/steps");
+        press_at(&mut rt, "test/run");
+        assert!(has(&rt, "$ ls\n第一行") && has(&rt, "内容过长，已截断展示"), "{:?}", words(&rt));
+        assert_eq!(read(&rt, "test/run:detail-0:all").label(), Some("显示更多"));
+        press_at(&mut rt, "test/run:detail-0:all");
+        assert!(has(&rt, "$ ls\n第一行\n第二行\n第三行") && shown(&rt, "test/run:detail-0:all").is_none());
+        assert_eq!(has(&rt, "内容过长，已截断展示"), is_cut, "there was more than anybody kept");
+    }
+    let failed = step("test/run", "读取", "a.ts").detail(vec![StepDetail::Error("File not found: a.ts".into())]);
+    let mut rt = window(nodes![handled(nodes![failed])]);
+    press_at(&mut rt, "test/steps");
+    press_at(&mut rt, "test/run");
+    assert!(has(&rt, "工具执行失败") && has(&rt, "File not found: a.ts"));
+    assert_eq!(read(&rt, "test/run:detail-0:copy").label(), Some("复制错误信息"));
 }
 
 #[test]

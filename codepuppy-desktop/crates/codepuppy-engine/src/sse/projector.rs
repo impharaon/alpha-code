@@ -406,6 +406,7 @@ impl SessionState {
             display,
             input: Some(input),
             metadata: Some(metadata),
+            content: data.get("content").and_then(Value::as_array).map(Vec::as_slice),
             status,
             time,
             error: data.get("error"),

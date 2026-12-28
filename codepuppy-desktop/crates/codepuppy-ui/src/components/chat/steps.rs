@@ -3,12 +3,15 @@
 
 use std::rc::Rc;
 
+use codepuppy_contracts::session::Excerpt;
 use rune::{ColorSpan, El, Icon, TxHandler, col, el, row};
 
 use super::super::clock::running_time;
+use super::super::code::copy_button;
 use super::super::draw::{Draw, around, dot, pulse, rest};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
+use super::messages::way;
 use crate::i18n::Message;
 use crate::icons::stroked;
 use crate::theme::{Palette, Swatch};
@@ -70,6 +73,8 @@ const LONG: i64 = 10_000;
 
 static CLOSED: Icon = stroked!("step-closed", "2.4", r#"<path d="M9 6l6 6-6 6"/>"#);
 static OPEN: Icon = stroked!("step-open", "2.4", r#"<path d="M6 9l6 6 6-6"/>"#);
+static FAILED: Icon =
+    stroked!("step-went-wrong", "1.7", r#"<circle cx="12" cy="12" r="9"/><path d="M4.9 4.9l14.2 14.2"/>"#);
 static PAUSE: Icon = stroked!("step-pause", "2.2", r#"<path d="M9 5v14M15 5v14"/>"#);
 
 impl StepIcon {
@@ -123,13 +128,13 @@ pub enum TurnStepState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepDetail {
     /// A command, and what it wrote if that is known, letter by letter.
-    Command { line: String, wrote: String },
+    Command { line: String, wrote: Excerpt<str> },
     /// What a program was given or wrote, letter by letter.
     Output(String),
     /// What the model thought.
     Thought(String),
-    /// What went wrong, in the words of the tool.
-    Error(String),
+    /// What went wrong, in the words of the tool. It can be copied.
+    Error(Excerpt<str>),
     /// A sentence about the step.
     Note(ChoiceLabel),
     /// Where it comes from and where it ran, at the foot.
@@ -308,16 +313,18 @@ impl TurnStep {
                 style.lh(style.size * 1.6)
             };
             let written = |text: &str, style| rune::text(text.to_owned()).font(style).selectable(true).wrap();
+            let place = format!("{}:detail-{index}", self.key);
             let scrolls = |inside: El| {
-                let place = format!("{}:detail-{index}", self.key);
-                col().key(place).w_full().max_h(240.0).scroll(rune::ScrollSpec::default()).child(inside)
+                col().key(place.clone()).w_full().max_h(240.0).scroll(rune::ScrollSpec::default()).child(inside)
             };
             match detail {
                 StepDetail::Command { line, wrote } => {
+                    let (wrote, more) = shown(draw, &place, wrote);
                     let shown = format!("$ {line}\n{wrote}");
                     let sign = ColorSpan::new(0, 1, palette.accent.color());
                     let words = written(shown.trim_end(), code()).color(palette.text_secondary.color());
-                    scrolls(words.color_spans_shared(Rc::from([sign])).px(14.0).py(11.0))
+                    let words = words.color_spans_shared(Rc::from([sign]));
+                    scrolls(col().w_full().px(14.0).py(11.0).child(words).children(more))
                 }
                 StepDetail::Output(text) => {
                     let words = written(text, code()).color(palette.text_secondary.color());
@@ -330,8 +337,17 @@ impl TurnStep {
                 }
                 StepDetail::Error(text) => {
                     let style = draw.theme.typography.as_code(draw.style(TextSize::Caption, Weight::Regular));
-                    let words = written(text, style.lh(style.size * 1.6)).color(palette.danger.foreground.color());
-                    scrolls(words.px(14.0).py(9.0))
+                    let (said, more) = shown(draw, &place, text);
+                    let words = written(said, style.lh(style.size * 1.6)).color(palette.danger.foreground.color());
+                    let sign = rune::icon(&FAILED, 15.0).color(palette.danger.foreground.color()).shrink_by(0.0);
+                    let failed = draw.word(Message::StepWentWrong);
+                    let failed = draw.line(failed, TextSize::Small, Weight::Medium, palette.text_primary);
+                    let copy = copy_button(draw, format!("{place}:copy"), Message::StepCopyError, &text.all);
+                    let head = row().w_full().items_center().gap(9.0).pt(6.0).pl(13.0).pr(8.0);
+                    let head = head.child(sign.a11y_hidden()).child(failed).child(rest(0.0)).child(copy);
+                    // The words stand under those of the head.
+                    let body = col().w_full().pt(4.0).pr(14.0).pb(10.0).pl(37.0).child(words).children(more);
+                    col().w_full().child(head).child(scrolls(body))
                 }
                 StepDetail::Note(words) => {
                     let ink = palette.text_secondary;
@@ -352,6 +368,28 @@ impl TurnStep {
         let ground = ground.fill(palette.subtle_background.color());
         ground.border(1.0, palette.border_faint.color()).clip_rounded(radius::MD).children(detail)
     }
+}
+
+/// What of `long` stands at the place `key`, and what is said under it when that is not all: that it is not, and as
+/// long as there is more the way to it.
+fn shown<'a>(draw: &Draw<'_>, key: &str, long: &'a Excerpt<str>) -> (&'a str, Option<El>) {
+    let whole = format!("{key}:all");
+    let is_whole = draw.memory.is_unfolded(&whole, false) || long.first >= long.all.len();
+    let text = if is_whole { &*long.all } else { long.first() };
+    (text, rest_of(draw, &whole, is_whole, long.is_cut))
+}
+
+fn rest_of(draw: &Draw<'_>, whole: &str, is_whole: bool, is_cut: bool) -> Option<El> {
+    if is_whole && !is_cut {
+        return None;
+    }
+    let note = draw.word(Message::AnswerCut);
+    let note = draw.words(note, TextSize::Caption, Weight::Regular, draw.palette().text_muted);
+    let more = (!is_whole).then(|| {
+        let words = draw.word(Message::StepShowMore).to_owned();
+        around(whole, way(draw, whole, words, TextSize::Caption, fold(draw, whole, true)))
+    });
+    Some(row().items_center().gap(8.0).pt(6.0).child(note).children(more))
 }
 
 /// Folds or unfolds the group `key` of the window.

@@ -22,6 +22,7 @@ pub mod recovery;
 pub mod service;
 pub mod timeline;
 pub mod tool_display;
+pub mod tool_result;
 mod turns;
 pub mod unsent;
 

@@ -24,6 +24,17 @@ pub struct ReviewComment {
     pub note: String,
 }
 
+/// A comment that is being written. The draft and the line are those it was begun on, whatever the window shows and
+/// the file becomes meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentWriting {
+    pub draft: DraftKey,
+    pub line: CommentedLine,
+    /// The comment that gets this text; a new one is none yet.
+    pub of: Option<CommentId>,
+    pub text: String,
+}
+
 /// How much of a comment its name says.
 const NAMED: usize = 24;
 
@@ -295,6 +306,28 @@ impl SessionService {
             }
         });
         self.keep_draft(key);
+    }
+
+    /// What is to be written on `line` of the changes of `draft`: a new comment, or the one with the id `of` as it is.
+    pub fn begin_comment(&self, draft: DraftKey, line: CommentedLine, of: Option<CommentId>) -> CommentWriting {
+        let there = self.snapshot.comments_of(&draft).iter().find(|comment| Some(comment.id) == of);
+        CommentWriting { text: there.map(|comment| comment.note.clone()).unwrap_or_default(), draft, line, of }
+    }
+
+    /// What was typed is with its line from now on, as a new comment also when the one it changes went with a message
+    /// meanwhile. `false` without a word: it is no comment yet, and one that is there stays as it was.
+    pub fn put_comment_down(&mut self, writing: &CommentWriting) -> bool {
+        let CommentWriting { draft, line, of, text } = writing;
+        let note = text.trim().to_owned();
+        if note.is_empty() {
+            return false;
+        }
+        let there = self.snapshot.comments_of(draft).iter().find(|comment| Some(comment.id) == *of);
+        match there.map(|comment| comment.id) {
+            Some(id) => self.rewrite_comment(draft, id, note),
+            None => drop(self.comment(draft, line.clone(), note)),
+        }
+        true
     }
 
     pub fn remove_comment(&mut self, key: &DraftKey, id: CommentId) {

@@ -194,8 +194,8 @@ impl WorkspacePart {
     }
 
     /// What the window writes about a line of the changes, while it does.
-    pub(crate) fn comment_text(&self) -> Option<&str> {
-        self.review.comment_text()
+    pub(crate) const fn writing(&self) -> Option<&codepuppy_session::CommentWriting> {
+        self.review.writing.as_ref()
     }
 }
 

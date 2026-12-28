@@ -27,7 +27,7 @@ pub(super) fn typed_in(field: PageTextField, current: String, typed: &str) -> St
 
 impl HostCore {
     /// What the text keyed `key` on the page of `window` is of, where others have theirs under the same key.
-    fn text_owner(&self, window: WindowId, key: &str) -> Option<TextOwner> {
+    pub(super) fn text_owner(&self, window: WindowId, key: &str) -> Option<TextOwner> {
         if key == feature_workspace::TERMINAL_SCREEN_KEY {
             return self.typed_terminal(window, Some(key)).map(TextOwner::Terminal);
         }
@@ -39,7 +39,18 @@ impl HostCore {
             let (shown, dialog) = self.windows.get(&window)?.parts.extensions().dialog_of(key)?;
             Some(TextOwner::Dialog(shown.clone(), dialog))
         };
+        if key == feature_workspace::TURN_COMMENT_KEY {
+            let writing = self.windows.get(&window)?.parts.workspace().writing()?;
+            return Some(TextOwner::Comment(writing.line.clone(), writing.of));
+        }
         self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(dialog)
+    }
+
+    /// Whether what is composed at `key` in `window` is of a text that stood there before. A poll has the system end
+    /// it, and what it says until then is not of the text that is there now.
+    fn composes_for_another(&self, window: WindowId, key: &str) -> bool {
+        let open = self.windows.get(&window).and_then(|state| state.page_composing.as_ref());
+        open.is_some_and(|open| open.field == key && open.owner != self.text_owner(window, key))
     }
 }
 
@@ -385,7 +396,7 @@ impl DesktopHost {
             if field != feature_workspace::TERMINAL_SCREEN_KEY {
                 state.terminal_composing.clear();
             }
-            state.page_composing = (!shown.is_empty()).then_some(PageComposition { field, shown, owner });
+            state.page_composing = (!shown.is_empty()).then_some(PageComposition { field, shown, owner, ends: false });
         }
         core.windows.redraw(window);
         true
@@ -429,13 +440,17 @@ impl DesktopHost {
         // A program of the terminal hears only what is committed.
         let is_typed = is_there && (now.is_some() || core.typed_terminal(window, focused).is_some());
         let owner = core.text_owner(window, at);
-        let composing = core.windows.get_mut(&window).map(|state| &mut state.page_composing);
+        let mut composing = core.windows.get_mut(&window).map(|state| &mut state.page_composing);
+        let open = composing.as_mut().and_then(|open| open.as_mut());
+        if is_typed && open.is_some_and(|open| open.owner != owner && open.is_to_end()) {
+            return true;
+        }
         let left = composing.and_then(|open| open.take_if(|open| !is_typed || open.owner != owner));
         drop(core);
         let Some(open) = left else { return false };
-        let is_terminal = matches!(open.owner, Some(TextOwner::Terminal(_)));
+        let (is_terminal, was_told) = (matches!(open.owner, Some(TextOwner::Terminal(_))), open.ends);
         self.keep_page_text(window, open);
-        now.is_some() || (is_terminal && is_typed)
+        !was_told && (now.is_some() || (is_terminal && is_typed))
     }
 
     /// What was composed in a text field of a page, or in the picker's search, is part of its text now.
@@ -446,9 +461,13 @@ impl DesktopHost {
             Some(TextOwner::Question(asked)) => return core.type_answer(asked, open.field, &open.shown),
             Some(TextOwner::Automation(id)) => return core.finish_automation_text(window, id, open.field, &open.shown),
             Some(TextOwner::Terminal(_)) => return,
-            // What was typed in a dialog went with it.
-            Some(TextOwner::Dialog(..)) if core.text_owner(window, open.field) != open.owner => return,
-            Some(TextOwner::Dialog(..)) | None => {}
+            // What was typed in a dialog went with it, and what was in a comment was put down with that.
+            Some(TextOwner::Dialog(..) | TextOwner::Comment(..))
+                if core.text_owner(window, open.field) != open.owner =>
+            {
+                return;
+            }
+            Some(TextOwner::Dialog(..) | TextOwner::Comment(..)) | None => {}
         }
         let page = core.windows.get(&window).map(|state| state.parts.extensions());
         let option = page.and_then(|page| core.extensions.option_text(page, open.field));
@@ -536,6 +555,9 @@ impl DesktopHost {
             return taken;
         }
         if let Some((field, current)) = self.focused_page_text(window, focused) {
+            if self.core.borrow().composes_for_another(window, field.key()) {
+                return true;
+            }
             let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
                 self.edit_page_text(window, field, typed_in(field, current, text));

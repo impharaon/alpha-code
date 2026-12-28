@@ -11,7 +11,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::primitives::ResourceLease;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{CommentId, CommentedLine, PromptDelivery};
 use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
@@ -274,6 +274,8 @@ pub(crate) enum TextOwner {
     Automation(AutomationId),
     /// Of this dialog of the Customization Center, about what it shows there.
     Dialog(Shown, PageDialog),
+    /// Of the comment on this line that is being written: the one that is there, or a new one.
+    Comment(CommentedLine, Option<CommentId>),
     /// Of one terminal instance (by full lease including its unique generation).
     Terminal(ResourceLease),
 }
@@ -282,9 +284,19 @@ pub(crate) enum TextOwner {
 pub(crate) struct PageComposition {
     /// The key of the field.
     pub(crate) field: &'static str,
-    /// The composition as it shows.
+    /// The composition as it shows; empty once it was put where it belongs.
     pub(crate) shown: String,
     pub(crate) owner: Option<TextOwner>,
+    /// The system was told to end it.
+    pub(crate) ends: bool,
+}
+
+impl PageComposition {
+    /// Whether the system is still to be told to end what was put where it belongs. Said once: until it heard that,
+    /// what it says is not of the text that is there now.
+    pub(crate) fn is_to_end(&mut self) -> bool {
+        self.shown.is_empty() && !std::mem::replace(&mut self.ends, true)
+    }
 }
 
 /// Everything one window owns.
@@ -397,7 +409,7 @@ impl WindowState {
                 Some((PageTextField::CustomProvider(field), form.text(field)))
             }
             Surface::Workspace if key == feature_workspace::TURN_COMMENT_KEY => {
-                self.parts.workspace().comment_text().map(|text| (PageTextField::LineComment, text))
+                self.parts.workspace().writing().map(|writing| (PageTextField::LineComment, writing.text.as_str()))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),

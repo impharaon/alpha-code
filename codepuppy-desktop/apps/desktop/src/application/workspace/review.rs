@@ -11,7 +11,7 @@ use codepuppy_workspace::{
 use feature_workspace::{TURN_KEY, TurnAction, TurnChangesView, TurnState};
 
 use super::chat_reads::ChatReader;
-use super::comments::{Jump, Writing};
+use super::comments::Jump;
 use super::*;
 use crate::application::engine_events::Wanted;
 use crate::bindings::review as review_binding;
@@ -34,7 +34,7 @@ pub(super) struct ReviewPart {
     width: Option<u32>,
     composed: RefCell<Option<Composed>>,
     /// The comment that is being written about a line of `session`.
-    pub writing: Option<Writing>,
+    pub writing: Option<codepuppy_session::CommentWriting>,
     /// The line it goes to.
     pub jump: Option<Jump>,
 }
@@ -71,7 +71,8 @@ impl ReviewPart {
         self.session.as_ref() == Some(session)
     }
 
-    /// How the window reads `session`, to change it. What it was writing about another chat is given up.
+    /// How the window reads `session`, to change it. What it was writing about another chat was
+    /// [left there](HostCore::leave_other_comment).
     pub(super) fn view_for(&mut self, session: &SessionId) -> &mut ReviewView {
         if !self.is_of(session) {
             self.view = ReviewView::default();
@@ -176,6 +177,7 @@ impl HostCore {
         let Some(ChatFound::Is(Some(review))) = self.workspace.reviews.of(&session).cloned() else { return Ok(()) };
         let files = &review.files;
         let place = |path: &str| files.iter().position(|file| file.path == path);
+        self.leave_other_comment(window, &session);
         let mut own = self.own::<WorkspaceScope>();
         let view = own.window(window).ok_or(HostError::UnknownWindow)?.review.view_for(&session);
         match action {

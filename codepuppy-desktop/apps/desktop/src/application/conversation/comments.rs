@@ -2,11 +2,28 @@
 //! its way out, and back to the line it is about.
 
 use codepuppy_contracts::session::{CommentId, CommentedLine};
-use codepuppy_session::slash_call;
+use codepuppy_session::{CommentWriting, slash_call};
 use feature_conversation::CommentChipView;
 use feature_workspace::ReviewShown;
 
 use super::*;
+
+impl ConversationScope {
+    /// [`SessionService::begin_comment`], for the page it is written on.
+    pub(in crate::application) fn begin_comment(
+        &self,
+        draft: DraftKey,
+        line: CommentedLine,
+        of: Option<CommentId>,
+    ) -> CommentWriting {
+        self.session.begin_comment(draft, line, of)
+    }
+
+    /// [`SessionService::put_comment_down`], for the page it is written on.
+    pub(in crate::application) fn put_comment_down(&mut self, writing: &CommentWriting) -> bool {
+        self.session.put_comment_down(writing)
+    }
+}
 
 impl HostCore {
     /// The comments over the composer of `window`.
@@ -44,27 +61,10 @@ impl HostCore {
         }
     }
 
-    /// What the comments of `window` get is `note`: the one with the id `of`, or a new one on `line`.
-    pub(in crate::application) fn write_comment(
-        &mut self,
-        window: WindowId,
-        of: Option<CommentId>,
-        line: CommentedLine,
-        note: String,
-    ) {
-        let Some(key) = self.draft_key(window) else { return };
-        match of {
-            Some(id) => self.conversation.session.rewrite_comment(&key, id, note),
-            None => {
-                self.conversation.session.comment(&key, line, note);
-            }
-        }
-        self.windows.redraw(window);
-    }
-
     pub(in crate::application) fn remove_comment(&mut self, window: WindowId, id: CommentId) {
         let Some(key) = self.draft_key(window) else { return };
         self.conversation.session.remove_comment(&key, id);
+        self.forget_writing(|_, of| of == Some(id));
         self.windows.redraw(window);
     }
 

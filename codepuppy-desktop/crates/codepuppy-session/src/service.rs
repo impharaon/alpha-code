@@ -568,6 +568,7 @@ impl SessionService {
                 });
                 self.snapshot.chat_gone(&session);
                 if is_deleted {
+                    self.snapshot.writing.retain(|_, writing| !writing.is_in(&session));
                     self.snapshot.unsent.forget(session);
                 }
                 self.snapshot.sync_outgoing_to_unsent();
@@ -1689,7 +1690,8 @@ impl SessionService {
     /// Goes on with what was done in `since`, which began empty when this one was put aside: the words of a draft
     /// are behind those it had and its files beside them, with their transcripts under way. What was picked
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
-    pub fn go_on_after(&mut self, since: SessionService) {
+    pub fn go_on_after(&mut self, mut since: SessionService) {
+        since.put_comments_down();
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
         since.presses_go_on_from(self.snapshot.unsent.pressed_last());
         self.snapshot.unsent.goes_on_from(since.unsent.pressed_last());

@@ -33,8 +33,6 @@ pub(super) struct ReviewPart {
     /// The room the rows had last.
     width: Option<u32>,
     composed: RefCell<Option<Composed>>,
-    /// The comment that is being written about a line of `session`.
-    pub writing: Option<codepuppy_session::CommentWriting>,
     /// The line it goes to.
     pub jump: Option<Jump>,
 }
@@ -66,18 +64,16 @@ impl ReviewPart {
         if self.is_of(session) { self.view.clone() } else { ReviewView::default() }
     }
 
-    /// Whether what the window opened and writes is of `session`.
-    pub(super) fn is_of(&self, session: &SessionId) -> bool {
+    /// Whether what the window opened is of `session`.
+    fn is_of(&self, session: &SessionId) -> bool {
         self.session.as_ref() == Some(session)
     }
 
-    /// How the window reads `session`, to change it. What it was writing about another chat was
-    /// [left there](HostCore::leave_other_comment).
+    /// How the window reads `session`, to change it.
     pub(super) fn view_for(&mut self, session: &SessionId) -> &mut ReviewView {
         if !self.is_of(session) {
             self.view = ReviewView::default();
             self.session = Some(session.clone());
-            self.writing = None;
         }
         &mut self.view
     }

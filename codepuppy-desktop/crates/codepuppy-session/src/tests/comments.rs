@@ -13,7 +13,9 @@ use super::{ScriptedEngine, ambiguous, definite, dir, key};
 use crate::composer::{CallKind, Looked, SlashCall};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, SessionService, send_prepared};
-use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, said};
+use crate::{
+    CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, UnsentTexts, said,
+};
 
 fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
     CommentedLine {
@@ -406,4 +408,61 @@ fn the_comment_of_a_removed_message_is_gone_once_that_was_carried_out() {
     sessions.settle_outgoing_delivered(&sent[0]);
     let better = || String::from("one, but better");
     assert_eq!((removed, there(&sessions)), ((better(), 1), (better(), 0)));
+}
+
+/// A start that found no texts on the disk.
+fn started() -> SessionService {
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+    sessions
+}
+
+fn typed_in(sessions: &SessionService, key: &DraftKey) -> Option<String> {
+    sessions.snapshot().writing_in(key.window).map(|writing| writing.text.clone())
+}
+
+/// What a window writes is of its own draft: neither a comment taken away in another window nor another chat that is
+/// deleted takes it along, and what the user takes away themselves does.
+#[test]
+fn what_is_being_written_goes_only_with_its_own_draft() {
+    let (mut sessions, chat, other) = (started(), key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let of = line("a.ts", ChangeSide::New, 1, true, "x");
+    let one = sessions.comment(&chat, of.clone(), String::from("one"));
+    sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+    assert_eq!(notes(&sessions, &other), ["one"], "the same draft in two windows");
+    for window in [&chat, &other] {
+        sessions.begin_comment(window.clone(), of.clone(), Some(one));
+        sessions.type_comment(window.window, String::from("one, but better"));
+    }
+    sessions.remove_comment(&chat, one);
+    let better = Some(String::from("one, but better"));
+    assert_eq!((typed_in(&sessions, &chat), typed_in(&sessions, &other)), (None, better));
+    sessions.put_comment_down(other.window);
+    assert_eq!((notes(&sessions, &chat), notes(&sessions, &other)), (vec![], vec![String::from("one, but better")]));
+
+    // Another line is begun, and the one before it is with its own.
+    sessions.begin_comment(other.clone(), line("a.ts", ChangeSide::New, 2, true, "y"), None);
+    sessions.type_comment(other.window, String::from("two\n"));
+    sessions.begin_comment(other.clone(), line("a.ts", ChangeSide::New, 3, true, "z"), None);
+    assert_eq!((typed_in(&sessions, &other), notes(&sessions, &other).len()), (Some(String::new()), 2));
+    let gone = |sessions: &mut SessionService, chat: &str| {
+        let session = codepuppy_contracts::entities::SessionId::new(chat).unwrap();
+        sessions.apply(Command::ChatGone { session, is_deleted: true }).unwrap();
+    };
+    gone(&mut sessions, "ses_2");
+    assert!(typed_in(&sessions, &other).is_some());
+    gone(&mut sessions, "ses_1");
+    assert_eq!(typed_in(&sessions, &other), None);
+
+    // Data is cleared meanwhile and was not after all: the words of both are there.
+    let (mut before, mut since) = (SessionService::new(), SessionService::new());
+    for (sessions, text) in [(&mut before, "before"), (&mut since, "since")] {
+        sessions.begin_comment(chat.clone(), of.clone(), None);
+        sessions.type_comment(chat.window, text.to_owned());
+    }
+    before.go_on_after(since);
+    assert_eq!(
+        (typed_in(&before, &chat).as_deref(), notes(&before, &chat)),
+        (Some("before"), vec![String::from("since")])
+    );
 }

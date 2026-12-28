@@ -40,8 +40,8 @@ impl HostCore {
             Some(TextOwner::Dialog(shown.clone(), dialog))
         };
         if key == feature_workspace::TURN_COMMENT_KEY {
-            let writing = self.windows.get(&window)?.parts.workspace().writing()?;
-            return Some(TextOwner::Comment(writing.line.clone(), writing.of));
+            let writing = self.conversation.snapshot().writing_in(window)?;
+            return Some(TextOwner::Comment(writing.line.clone(), writing.of()));
         }
         self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(dialog)
     }
@@ -346,6 +346,8 @@ impl DesktopHost {
         };
         let asked = core.elicitation_text(window, focused?).or_else(option);
         let asked = asked.or_else(|| core.automation_text(window, focused?));
+        let shows = || core.windows.get(&window).is_some_and(|state| state.shows(Surface::Workspace));
+        let asked = asked.or_else(|| core.comment_text(window, focused?).filter(|_| shows()));
         if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused?)) {
             return Some(asked);
         }
@@ -476,7 +478,8 @@ impl DesktopHost {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;
             Some((field, text.to_owned()))
         };
-        let left = option.or_else(automation).or_else(kept);
+        let comment = || core.comment_text(window, open.field);
+        let left = option.or_else(automation).or_else(comment).or_else(kept);
         drop(core);
         match left {
             // Its dots are not what was typed.

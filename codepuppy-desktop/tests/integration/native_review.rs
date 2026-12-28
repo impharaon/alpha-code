@@ -629,3 +629,55 @@ fn what_is_typed_outlives_the_message_that_took_its_comment() {
     // It is about the line as it was in the turn before.
     assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"还没写完，再补一句\""), true)]);
 }
+
+/// A chat with one comment, "old", on a line of its changes.
+fn commented(world: &World, rt: &mut Runtime<WindowShell>, subject: &str) -> String {
+    let session = reviewed(world, rt, subject);
+    press(rt, &way(4, ChangeSide::New));
+    fill(rt, TURN_COMMENT_KEY, "old");
+    press(rt, SAVE);
+    assert_eq!(chips(rt), [(String::from("main.rs:2 · \"old\""), false)]);
+    session
+}
+
+/// Opens the first file of the changes of the chat `rt` shows, and the comment there to be changed.
+fn change_comment(rt: &mut Runtime<WindowShell>) {
+    look(rt);
+    until(rt, "the files", |rt| texts(rt).len() >= FILES.len());
+    if texts(rt) == FILES {
+        press(rt, &part(0, DiffPress::Open));
+    }
+    press(rt, &format!("{TURN_COMMENTS_KEY}-1:edit"));
+    until(rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+}
+
+/// Two windows write in the same chat, each in a draft of its own. What one of them takes away is still there in the
+/// other one, with what is being changed in it.
+#[test]
+fn a_comment_that_one_window_takes_away_is_still_written_in_the_other_one() {
+    let world = World::new("review-comment-two-windows");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (host, mut rt) = window(&world, Some("site"));
+    let session = commented(&world, &mut rt, "acct_review_two_windows");
+    let mut other = opened(host.open_window(Surface::Conversation).headless(WIDE, Env::new(false, 2.0)));
+    open_chat(&world, &other, "/site", &session);
+    let old = [(String::from("main.rs:2 · \"old\""), false)];
+    until(&mut other, "the draft of the chat", |rt| chips(rt) == old);
+    fill(&mut other, feature_conversation::COMPOSER, "and more");
+    change_comment(&mut other);
+    type_text(&mut other, ", rewritten");
+
+    press(&mut rt, &format!("{COMMENTS}-0:remove"));
+    assert!(chips(&rt).is_empty());
+    refresh(&mut other);
+    assert_eq!(
+        element(&other, TURN_COMMENT_KEY).map(|_| value(&other, TURN_COMMENT_KEY)).as_deref(),
+        Some("old, rewritten")
+    );
+    press(&mut other, SAVE);
+    refresh(&mut rt);
+    assert_eq!(
+        (chips(&other), chips(&rt)),
+        (vec![(String::from("main.rs:2 · \"old, rewritten\""), false)], Vec::new())
+    );
+}

@@ -5203,6 +5203,9 @@ mod tests {
         fn tasks_of(&self, _: &SessionId) -> Vec<codepuppy_engine::connector_runtime::ConnectorTask> {
             Vec::new()
         }
+        fn icon(&self, _: &CanonicalDirectory, _: &str, _: &str, _: bool) -> Option<codepuppy_preview::Picture> {
+            None
+        }
         fn end_task(&self, _: &str) {}
         fn show_views(&self, shown: &[ShownView]) {
             *self.0.lock().unwrap() = shown.iter().map(|shown| shown.view.as_str().to_owned()).collect();

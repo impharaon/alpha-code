@@ -160,6 +160,10 @@ pub enum ConnectorQuestion {
     /// Has the connector end one. Done once the connector was told: the task says itself when it is over.
     #[serde(rename = "tasks.cancel")]
     CancelTask { owner: TaskOwner },
+    /// The icons of the tools of `server`, which is what the engine calls the connector, answered by those of each tool by
+    /// its name. One it does not know has none.
+    #[serde(rename = "apps.toolIcons")]
+    Icons { directory: String, server: String },
     /// The document of a view, answered by [`ViewDocument`], or by nothing for one that is none.
     #[serde(rename = "apps.resource")]
     View { directory: String, server_key: String, uri: String },

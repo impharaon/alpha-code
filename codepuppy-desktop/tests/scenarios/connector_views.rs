@@ -57,7 +57,7 @@ mod macos {
     use codepuppy_desktop::{Surface, WindowShell};
     use codepuppy_preview::NativeBounds;
     use codepuppy_ui::Message;
-    use codepuppy_ui::components::close_key;
+    use codepuppy_ui::components::{TurnStep, close_key};
     use codepuppy_ui::host::{App, AppSpec, Cx, El, Runtime, col};
     use feature_workspace::TABS_KEY;
     use serde_json::{Value, json};
@@ -133,6 +133,7 @@ mod macos {
         press(&mut run.chat, &card("allow-once"));
         until_seen(&mut run, "what the page does with the answer", |_| stand_in.reads("stand-in://told") == 1);
         assert_eq!(stand_in.calls("redraw"), [json!({ "points": 4 })]);
+        has_its_icon(&mut run, "chart");
         let page = told_by_the_page(&mut run);
         let room = json!({ "maxWidth": ROOM.width, "maxHeight": ROOM.height });
         assert_eq!(page["shows"], "drawn again with 4 points", "{page}");
@@ -175,6 +176,7 @@ mod macos {
         choose_tier(&mut run.chat, PermissionTier::Ask);
         let (asked, _) = run.uses("chart", &("standin_chart", json!({})), &["allow-once"]);
         assert_eq!((asked, stand_in.calls("chart").len()), (vec![String::from("chart")], 1));
+        has_its_icon(&mut run, "chart");
         asks_again(&mut run);
         press(&mut run.chat, &card("allow-once"));
         until_seen(&mut run, "what the page does with the answer", |_| stand_in.reads("stand-in://told") == 1);
@@ -212,6 +214,17 @@ mod macos {
         unfolds(&mut run.chat, &button);
         assert_eq!(label_of(&run.chat, &button).as_deref(), Some("Open interactive view"));
         press(&mut run.chat, &button);
+    }
+
+    /// The step of the call `name` has the icon the connector gives the tool.
+    fn has_its_icon(run: &mut Run<'_>, name: &str) {
+        let step = format!("conversation/item-tool:call_{name}");
+        unfolds(&mut run.chat, &step);
+        until_seen(run, "the icon of the tool", |rt| {
+            let node = node(rt, &step).unwrap();
+            let picture = <&TurnStep>::try_from(&node).unwrap().picture.as_ref();
+            picture.is_some_and(|picture| picture.width == 8 && picture.rgba[..4] == [200, 40, 40, 255])
+        });
     }
 
     /// The user turns the only connector they have off, or on again, and goes back to the chat.

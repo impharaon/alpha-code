@@ -21,7 +21,7 @@ use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
 use codepuppy_platform::package_managers::Work;
-use codepuppy_preview::connector_view_of;
+use codepuppy_preview::{Picture as PreviewPicture, connector_view_of};
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -37,7 +37,7 @@ use codepuppy_session::{
     AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
     ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
+use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook, Picture};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use feature_conversation::{
@@ -376,8 +376,22 @@ fn connector_call(chat: &SessionId, call: &ConnectorCallRef) -> ConnectorCallVie
     let view = call.view.as_ref().and_then(|_| connector_view_of(chat, &call.call_id));
     ConnectorCallView {
         call: call.call_id.clone(),
+        connector: call.connector.clone(),
+        icon: None,
         tool: sanitize(&call.tool, MAX_TOOL_TITLE_CHARS),
         view: view.map(|view_id| PreviewResourceRef::McpAppView { view_id }),
+    }
+}
+
+/// Gives each call of a tool in `rows` the icon `icon_of` its connector and its name.
+pub fn show_icons(rows: &mut [TimelineRowView], icon_of: impl Fn(&str, &str) -> Option<PreviewPicture>) {
+    let cards = rows.iter_mut().filter_map(|row| match &mut row.item {
+        TimelineItemView::ToolCard(card) => Some(card),
+        _ => None,
+    });
+    for call in cards.flat_map(|card| &mut card.connector_calls) {
+        let icon = icon_of(&call.connector, &call.tool);
+        call.icon = icon.map(|PreviewPicture { width, height, rgba }| Picture { width, height, rgba });
     }
 }
 

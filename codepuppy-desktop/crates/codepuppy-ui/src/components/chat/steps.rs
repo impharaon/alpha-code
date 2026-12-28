@@ -6,7 +6,7 @@ use std::rc::Rc;
 use rune::{ColorSpan, El, Icon, TxHandler, col, el, row};
 
 use super::super::clock::running_time;
-use super::super::draw::{Draw, around, dot, pulse, rest};
+use super::super::draw::{Draw, Picture, around, dot, pulse, rest};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
 use crate::i18n::Message;
@@ -145,6 +145,7 @@ pub enum StepDetail {
 pub struct TurnStep {
     pub key: NodeKey,
     pub icon: Option<StepIcon>,
+    pub picture: Option<Picture>,
     pub verb: Option<ChoiceLabel>,
     pub object: Option<String>,
     pub is_code: bool,
@@ -164,6 +165,7 @@ impl TurnStep {
         TurnStep {
             key,
             icon: None,
+            picture: None,
             verb: None,
             object: None,
             is_code: false,
@@ -179,6 +181,8 @@ impl TurnStep {
 
     with! {
         fn icon(icon: StepIcon) => icon = Some(icon);
+        /// The picture what it uses has of its own. It stands before the object.
+        fn picture(picture: Option<Picture>) => picture = picture;
         /// What was done.
         fn verb(words: impl Into<OptionalLabel>) => verb = words.into().0;
         /// To what: a path, a command, words that were searched for.
@@ -227,6 +231,7 @@ impl TurnStep {
         };
         let size = if is_sub { TextSize::Caption } else { TextSize::Small };
         let icon = self.icon.filter(|_| !is_sub).map(|icon| icon.drawn(ink));
+        let picture = self.picture.clone().map(|picture| draw.mark(&picture.into(), 16.0, ink).shrink_by(0.0));
         let verb = self.verb.as_ref().filter(|_| !is_sub).map(|words| {
             let (weight, ink) = match (is_thought, self.state) {
                 (true, TurnStepState::Running) => (Weight::Regular, palette.accent),
@@ -286,6 +291,7 @@ impl TurnStep {
             .radius(radius::SM)
             .children(icon)
             .children(verb.map(El::a11y_hidden))
+            .children(picture)
             .children(object.map(El::a11y_hidden))
             .child(rest(0.0))
             .child(row().items_center().shrink_by(0.0).gap(6.0).children(ring).children(end).children(has_arrow));

@@ -11,19 +11,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{EngineGeneration, McpAppViewId, SessionId};
-use codepuppy_engine::connection::ViewedCall;
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, McpAppViewId, SessionId};
+use codepuppy_engine::connection::{EngineConnectionHandle, ViewedCall};
 use codepuppy_engine::connector_runtime::{
     AskedConnector, ConnectorNews, ConnectorQuestion, ConnectorTask, TaskBook, ViewDocument, ViewOwner,
 };
 use codepuppy_engine::sidecar_wire::JsonDocument;
 use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal, is_for_views};
+use codepuppy_platform::crypto::decode_base64;
 use codepuppy_platform::proxy::EgressDialer;
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
 use codepuppy_platform::{ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, WebSurfaceError, WebSurfaceHandle};
 use codepuppy_preview::{
-    ConnectorView, NativeBounds, NativeTarget, Snapshot, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage,
-    call_of_view,
+    ConnectorIcon, ConnectorView, GivenIcons, NativeBounds, NativeTarget, Picture, Snapshot, VIEW_FAREWELL,
+    ViewContents, ViewFailure, ViewStage, call_of_view,
 };
 
 use super::engine::{EngineDemand, LazyEngine};
@@ -59,11 +60,20 @@ struct State {
     tasks: TaskBook,
     /// The engines that were asked for the tasks of a chat.
     asked: BTreeSet<(EngineGeneration, SessionId)>,
+    /// The icons of the tools of the connectors of a folder.
+    icons: BTreeMap<(CanonicalDirectory, String), Icons>,
     /// The connectors that were to run for a task of theirs, by the engine and the engine's name for them.
     reached: BTreeSet<(EngineGeneration, String)>,
     views: BTreeMap<McpAppViewId, OpenView>,
     /// Counts the views that were opened, so that what comes for one that is gone is known.
     opened: u64,
+}
+
+/// What a connector said its tools look like, and the engine that was asked for it last.
+#[derive(Default)]
+struct Icons {
+    asked: Option<EngineGeneration>,
+    of: BTreeMap<String, ConnectorIcon>,
 }
 
 struct OpenView {
@@ -371,6 +381,33 @@ impl ConnectorApps {
         }
     }
 
+    // ── the icons ────────────────────────────────────────────────────────────────────────────
+
+    /// Asks the engine of `generation` for the icons of the tools of `connector` in `folder`. What was known of them stays
+    /// where it has none now.
+    fn look_for_icons(&self, generation: EngineGeneration, folder: &CanonicalDirectory, connector: &str) {
+        let runs = || self.engine.running_generation() == Some(generation);
+        let demand = EngineDemand::user("conversation.connector");
+        let named = |engine: &EngineConnectionHandle| engine.directories().to_engine(folder).ok();
+        let Some(directory) = self.engine.on_connection_of(generation, demand, named).flatten() else { return };
+        let question = ConnectorQuestion::Icons { directory, server: connector.to_owned() };
+        let given = self.patiently(generation, runs, || {
+            let given = self.ask(generation, &question, |_| runs())?.read_as::<BTreeMap<String, GivenIcons>>()?;
+            (!given.is_empty()).then_some(given)
+        });
+        let Some(given) = given else { return };
+        let shown =
+            given.into_iter().filter_map(|(tool, given)| Some((tool, ConnectorIcon::of(&given, decode_base64)?)));
+        let of: BTreeMap<_, _> = shown.collect();
+        let place = (folder.clone(), connector.to_owned());
+        if let Some(icons) = lock(&self.state).icons.get_mut(&place).filter(|icons| icons.of != of) {
+            icons.of = of;
+        } else {
+            return;
+        }
+        self.is_news();
+    }
+
     // ── the tasks ────────────────────────────────────────────────────────────────────────────
 
     /// Asks the engine of `generation` for the tasks of `chat`.
@@ -463,6 +500,19 @@ impl ConnectorAppsPort for SharedApps {
             self.0.beside("tasks", move |apps| apps.look_for_tasks(generation, &chat));
         }
         state.tasks.of(chat.as_str())
+    }
+
+    fn icon(&self, folder: &CanonicalDirectory, connector: &str, tool: &str, is_dark: bool) -> Option<Picture> {
+        let runs = self.0.engine.running_generation();
+        let place = (folder.clone(), connector.to_owned());
+        let mut state = lock(&self.0.state);
+        let icons = state.icons.entry(place).or_default();
+        if let Some(generation) = runs.filter(|_| icons.asked != runs) {
+            icons.asked = runs;
+            let (folder, connector) = (folder.clone(), connector.to_owned());
+            self.0.beside("icons", move |apps| apps.look_for_icons(generation, &folder, &connector));
+        }
+        icons.of.get(tool).map(|icon| icon.in_window(is_dark).clone())
     }
 
     fn end_task(&self, id: &str) {

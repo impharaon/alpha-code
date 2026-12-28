@@ -3,15 +3,15 @@
 //! is at.
 
 use codepuppy_ui::components::{
-    Align, Button, Loader, Markdown, Meter, Stack, StepDetail, StepIcon, StepsNow, Text, TextSize, TurnStep,
+    Align, Button, Loader, Markdown, Meter, Picture, Stack, StepDetail, StepIcon, StepsNow, Text, TextSize, TurnStep,
     TurnStepState, TurnSteps,
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::turns::{item_key, mark, written};
 use crate::{
-    CONNECTOR_TASKS, STEPS, SubagentModelView, TaskStateView, TaskView, TimeView, TimelineItemView, TimelineRowView,
-    ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
+    CONNECTOR_TASKS, ConnectorCallView, STEPS, SubagentModelView, TaskStateView, TaskView, TimeView, TimelineItemView,
+    TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -337,6 +337,13 @@ fn length(calls: &[Call<'_>], catalog: &I18nCatalog) -> Option<ChoiceLabel> {
     longest.filter(|took| *took > LONG).map(|took| catalog.duration(took).into())
 }
 
+/// The icon of the tool of a connector `card` is about; of a script that used more than one there is none for all of it.
+fn picture(card: &ToolCardView) -> Option<Picture> {
+    let (first, more) = card.connector_calls.split_first()?;
+    let is_same = |other: &ConnectorCallView| (&other.connector, &other.tool) == (&first.connector, &first.tool);
+    first.icon.clone().filter(|_| more.iter().all(is_same))
+}
+
 /// The line of one call.
 fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
     let (icon, words) = lead(card);
@@ -354,6 +361,7 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
     let model = card.work_model.as_deref().map(|work| ChoiceLabel::from(work_model_words(work, catalog)));
     let place = card.is_remote.then_some(Message::StepRanInCloud).map(ChoiceLabel::from);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
+    let step = step.picture(picture(card));
     let end = model.into_iter().chain(place).chain(end.map(ChoiceLabel::from)).chain(length(&[(row, card)], catalog));
     let step = step.end(end.collect()).detail(behind(card, catalog)).under(under((row, card), catalog));
     match card.expanded {

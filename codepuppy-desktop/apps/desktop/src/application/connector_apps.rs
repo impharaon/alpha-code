@@ -4,7 +4,7 @@
 use codepuppy_contracts::entities::{ConnectorCallRef, McpAppViewId, PreviewResourceRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_engine::connector_runtime::{ConnectorNews, ConnectorTask};
-use codepuppy_preview::{ConnectorView, NativeBounds, ViewStage, call_of_view, connector_view_of, view_in};
+use codepuppy_preview::{ConnectorView, NativeBounds, Picture, ViewStage, call_of_view, connector_view_of, view_in};
 use codepuppy_session::timeline::{PartContent, Span};
 use codepuppy_session::tool_display::CallFacts;
 use codepuppy_ui::ColorMode;
@@ -22,6 +22,9 @@ pub trait ConnectorAppsPort: Send + Sync {
     fn told(&self, generation: EngineGeneration, news: ConnectorNews);
     /// What is known of the tasks of `chat`. The engine that runs is asked for them once.
     fn tasks_of(&self, chat: &SessionId) -> Vec<ConnectorTask>;
+    /// The icon of `tool` of `connector` in `chat`, whose folder that is, for a dark window or a light one. The connector
+    /// is asked for its icons once.
+    fn icon(&self, folder: &CanonicalDirectory, connector: &str, tool: &str, is_dark: bool) -> Option<Picture>;
     /// Has the connector end the task `id`.
     fn end_task(&self, id: &str);
     /// The views the windows are on now, whether their page is seen or not: the others end, and one that is new is
@@ -170,6 +173,13 @@ impl HostCore {
     /// The tasks connectors go on with in `chat`.
     pub(super) fn connector_tasks(&self, chat: &SessionId) -> Vec<ConnectorTask> {
         self.workspace.connector_apps().map(|apps| apps.tasks_of(chat)).unwrap_or_default()
+    }
+
+    /// The icon of `tool` of `connector` for the chat in `window`.
+    pub(super) fn connector_icon(&self, window: WindowId, connector: &str, tool: &str) -> Option<Picture> {
+        let state = self.windows.get(&window)?;
+        let folder = &state.chat.as_ref()?.directory;
+        self.workspace.connector_apps()?.icon(folder, connector, tool, is_dark(state))
     }
 
     /// Takes in what happened at the connectors. Returns whether anything did.

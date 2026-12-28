@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId, McpAppViewId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_ui::components::{
-    AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
+    AnswerFoot, CommentCard, QuestionBubble, TurnStep, fold_key, menu_item_key, overlay_layer, popup_key,
+    queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
@@ -611,13 +612,32 @@ fn connected(tasks: Vec<TaskView>, views: &[(&str, bool)]) -> ViewProps {
     let view = |call: &str| PreviewResourceRef::McpAppView { view_id: McpAppViewId::new(call).unwrap() };
     let calls = views.iter().map(|(call, has_view)| ConnectorCallView {
         call: text(call),
+        connector: text("drawing"),
         tool: format!("draw-{call}"),
+        icon: None,
         view: has_view.then(|| view(call)),
     });
     let source = ToolSourceView::Connector(text("飞书"));
     let step =
         ToolCardView { connector_calls: calls.collect(), tasks, ..card("draw", source, None, ToolStatusView::Done) };
     chat(vec![asked("msg_1", "画出来"), row("step", TimelineItemView::ToolCard(step)), said("answer", "好了")])
+}
+
+/// A step about a tool of a connector has the icon of that tool. A script that used two has none that is for all of it.
+#[test]
+fn a_step_shows_the_icon_of_the_tool_it_is_about() {
+    let icon = Picture { width: 1, height: 1, rgba: vec![1; 4].into() };
+    let shown = |tools: &[&str]| {
+        let mut props = connected(Vec::new(), &[("c1", false), ("c2", false)][..tools.len()]);
+        let TimelineItemView::ToolCard(card) = &mut props.timeline[1].item else { panic!("the step") };
+        for (call, tool) in card.connector_calls.iter_mut().zip(tools) {
+            (call.tool, call.icon) = (text(tool), Some(icon.clone()));
+        }
+        view(&props).component::<TurnStep>("conversation/item-step").unwrap().picture.clone()
+    };
+    assert_eq!(shown(&["draw"]), Some(icon.clone()));
+    assert_eq!(shown(&["draw", "draw"]), Some(icon.clone()));
+    assert_eq!(shown(&["draw", "note"]), None);
 }
 
 fn task(id: &str, state: TaskStateView) -> TaskView {

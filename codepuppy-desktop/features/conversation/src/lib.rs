@@ -27,7 +27,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Text, markdown_block, markdown_link,
+    OfferLook, Picture, Text, markdown_block, markdown_link,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
@@ -275,7 +275,10 @@ pub struct SubagentModelView {
 pub struct ConnectorCallView {
     /// What the engine calls it.
     pub call: String,
+    pub connector: String,
     pub tool: String,
+    /// The icon the connector gives the tool.
+    pub icon: Option<Picture>,
     pub view: Option<PreviewResourceRef>,
 }
 

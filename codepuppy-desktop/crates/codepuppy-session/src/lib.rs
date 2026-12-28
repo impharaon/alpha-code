@@ -5,6 +5,7 @@
 //! pre-minted message id and is never resent automatically (S2).
 #![forbid(unsafe_code)]
 
+mod called;
 pub mod chats;
 pub mod comments;
 pub mod composer;
@@ -43,6 +44,7 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use called::{Called, CalledOf};
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::{CommentWriting, ReviewComment, said};
 pub use composer::{CallKind, CameSince, Looked, MadeKind, SentCommand, SlashCall, slash_call};

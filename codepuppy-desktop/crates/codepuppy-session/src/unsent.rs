@@ -25,6 +25,7 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::called::{self, KeptCall};
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::left_by_another::Left;
@@ -505,6 +506,8 @@ pub struct UnsentTexts {
     models: BTreeMap<SessionId, (Press, LastModel)>,
     /// What another account left in the queues of the engines, by its chat.
     left: BTreeMap<SessionId, Left>,
+    /// What was called by its name in the messages that commands made, the oldest first.
+    pub(crate) called: Vec<KeptCall>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -530,17 +533,20 @@ struct Document {
     models: BTreeMap<SessionId, (Press, LastModel)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     left: BTreeMap<SessionId, Left>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    called: Vec<KeptCall>,
 }
 
 impl UnsentTexts {
     /// What the document `bytes` keeps; `None` when they are no document of this build.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, left, .. } = read?;
+        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, left, called, .. } =
+            read?;
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
         let deleted = BTreeSet::new();
-        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, deleted })
+        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, called, deleted })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -556,8 +562,9 @@ impl UnsentTexts {
         let (pressed, outgoing, goes_on) = (self.pressed, outgoing.cloned().collect(), self.goes_on.clone());
         let (writing, mut left) = (self.writing.clone(), self.left.clone());
         left.retain(|chat, _| !self.deleted.contains(chat));
+        let called = self.called.iter().filter(|call| !self.deleted.contains(&call.chat)).cloned().collect();
         let document =
-            Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models, left };
+            Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, called };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
@@ -1338,8 +1345,20 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, writing, outgoing, mut commands, goes_on, last, models, mut left, .. } =
-            texts;
+        let UnsentTexts {
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            mut commands,
+            goes_on,
+            last,
+            models,
+            mut left,
+            called,
+            ..
+        } = texts;
+        called::go_on_with(called, &mut self.snapshot.unsent.called);
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
         self.snapshot.goes_on.extend(goes_on);

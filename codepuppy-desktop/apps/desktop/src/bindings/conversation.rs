@@ -1348,7 +1348,7 @@ mod tests {
         let asked = |time| MessageFacts { time, ..MessageFacts::default() };
         let wrote = |time, agent: &str, model: &str, tokens| {
             let (agent, model) = (Some(agent.to_owned()), Some(deepseek(model)));
-            MessageFacts { time, agent, model, tokens }
+            MessageFacts { time, agent, model, tokens, ..MessageFacts::default() }
         };
         let tokens = TokenCount { input: 500, output: 100, reasoning: 17, cache_read: 1_500, cache_write: 0 };
         let chat = chat(

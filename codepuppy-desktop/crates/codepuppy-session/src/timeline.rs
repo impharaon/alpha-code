@@ -29,7 +29,7 @@ use crate::media_prefetch::{AttachmentClass, classify_attachment};
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
 use crate::{LastAgent, LastModel};
 
-pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
+pub use facts::{MessageFacts, SaidAs, Span, TokenCount, TurnFacts, TurnPhase};
 pub use rows::TimelineRow;
 
 /// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed

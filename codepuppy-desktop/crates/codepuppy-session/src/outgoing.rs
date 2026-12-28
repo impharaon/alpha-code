@@ -1903,6 +1903,9 @@ impl SessionService {
                     self.release_attachments(&key);
                     self.let_go(&key);
                 }
+                if let Some(chat) = self.snapshot.commands.get(id).map(|command| command.chat.clone()) {
+                    self.snapshot.finds_what_was_called(&chat);
+                }
             }
             SubmitOutcome::Rejected { .. } => {
                 if let Some(rec) = self.snapshot.outgoing.remove(id)

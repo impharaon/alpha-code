@@ -121,15 +121,9 @@ impl FolderOffers {
         skills: impl IntoIterator<Item = (String, Option<String>)>,
         connectors: &[String],
     ) -> Vec<FolderCommand> {
-        let plain = |c: char| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' };
-        let servers: Vec<String> = connectors.iter().map(|name| name.chars().map(plain).collect()).collect();
-        let origin = |name: &str| match name.split_once(':') {
+        let origin = |name: &str| match name {
             _ if ENGINE_COMMANDS.contains(&name) => CommandOrigin::Builtin,
-            Some((server, prompt))
-                if !prompt.is_empty() && !prompt.contains(':') && servers.iter().any(|known| known == server) =>
-            {
-                CommandOrigin::Connector
-            }
+            _ if is_prompt_of(name, connectors) => CommandOrigin::Connector,
             _ => CommandOrigin::Project,
         };
         let commands = commands.into_iter().map(|(name, description)| {
@@ -141,6 +135,15 @@ impl FolderOffers {
             skills.map(|(name, description)| FolderCommand { name, description, origin: CommandOrigin::Skill });
         commands.chain(skills).collect()
     }
+}
+
+/// Whether the command `name` is a prompt of one of `connectors`.
+pub fn is_prompt_of(name: &str, connectors: &[String]) -> bool {
+    let plain = |c: char| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' };
+    let Some((server, prompt)) = name.split_once(':') else { return false };
+    !prompt.is_empty()
+        && !prompt.contains(':')
+        && connectors.iter().any(|known| known.chars().map(plain).eq(server.chars()))
 }
 
 /// One line of the open list.
@@ -551,6 +554,9 @@ pub struct SentCommand {
     /// what the chat had more by then: what came after that can be theirs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub others: BTreeMap<MessageId, SentCommand>,
+    /// Whether it is a prompt of a connector.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_connector: bool,
 }
 
 impl SentCommand {
@@ -614,7 +620,7 @@ impl SentCommand {
         let since = |had: &BTreeSet<String>, before: &BTreeSet<String>| had.difference(before).cloned().collect();
         let (messages, helpers) = (since(&other.messages, &self.messages), since(&other.helpers, &self.helpers));
         let (name, last) = (other.name.clone(), other.last.clone());
-        let other = Self { name, messages, last, helpers, others: BTreeMap::new() };
+        let other = Self { name, messages, last, helpers, ..Self::default() };
         self.others.insert(message.clone(), other);
     }
 }

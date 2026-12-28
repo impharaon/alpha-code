@@ -20,7 +20,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
-use codepuppy_session::composer::ENGINE_AGENT;
+use codepuppy_session::composer::{ENGINE_AGENT, is_prompt_of};
 use codepuppy_session::prompt::{agent_of_tier, agent_to_select};
 use codepuppy_session::{
     CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, MadeKind,
@@ -696,13 +696,15 @@ impl PromptReconcilePort for EngineConnectionHandle {
             let helpers = ids(read_helpers(self, session)?);
             Ok(SentCommand { name: name.to_owned(), messages, last, helpers, ..SentCommand::default() })
         };
-        match chat() {
+        let command = match chat() {
             // It starts with this command.
-            Err(EngineReadError::SessionNotFound) => {
-                Some(SentCommand { name: name.to_owned(), ..SentCommand::default() })
-            }
-            chat => chat.ok(),
-        }
+            Err(EngineReadError::SessionNotFound) => SentCommand { name: name.to_owned(), ..SentCommand::default() },
+            chat => chat.ok()?,
+        };
+        // Only the name of a prompt of a connector is parted like this.
+        let folder = name.contains(':').then(|| self.directories().to_engine(&submission.directory).ok()).flatten();
+        let by_connector = folder.is_some_and(|folder| is_prompt_of(name, &self.connectors_in(&folder)));
+        Some(SentCommand { by_connector, ..command })
     }
 
     /// The engine ends what a request started as its connection ends, so a command that left nothing by now does

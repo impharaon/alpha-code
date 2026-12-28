@@ -19,7 +19,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
-    ReasoningPart, Span, StoppedPart, TextPart, TokenCount,
+    ReasoningPart, SaidAs, Span, StoppedPart, TextPart, TokenCount,
 };
 use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
 use codepuppy_session::tool_result;
@@ -77,7 +77,7 @@ fn model_ref(value: &Value) -> Option<EngineModelRef> {
 pub(crate) fn answer_facts(value: &Value, time: Span) -> MessageFacts {
     let model = value.get("model").and_then(model_ref);
     let agent = text(value, "agent").map(str::to_owned);
-    MessageFacts { time, agent, model, tokens: value.get("tokens").map(token_count) }
+    MessageFacts { time, agent, model, tokens: value.get("tokens").map(token_count), said_as: SaidAs::Words }
 }
 
 /// The message a session was taken back to, as `value` names it: what the engine says of a session, or that it
@@ -525,21 +525,29 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
         "user" => {
             let goes_on =
                 message.get("metadata").and_then(|metadata| metadata.get(GOES_ON)) == Some(&Value::Bool(true));
+            // One the user named among the words is part of what they say.
+            let mut skills = message.get("skills").and_then(Value::as_array).into_iter().flatten();
+            let is_named = |skill: &&Value| skill.get("mention").is_some_and(|mention| !mention.is_null());
+            let called = skills.find(|skill| !is_named(skill)).and_then(|skill| text(skill, "id"));
             let mut parts: Vec<_> = match text(message, "text").filter(|body| !body.is_empty()) {
                 _ if goes_on => part(format!("{id}:text:0"), PartPayload::GoesOn),
+                // It is a message without a word as well.
+                None if called.is_some() => first_text(""),
                 body => body.and_then(first_text),
             }
             .into_iter()
             .collect();
             parts.extend(file_parts(id, message));
-            vec![entry(id.to_owned(), MessageRole::User, sent, parts)]
+            let said_as = called.map_or(SaidAs::Words, |name| SaidAs::Skill(name.to_owned()));
+            vec![entry(id.to_owned(), MessageRole::User, MessageFacts { said_as, ..sent }, parts)]
         }
         // Shown only when the engine gave it a description; the rest is context for the model.
         "synthetic" => {
             let Some(description) = text(message, "description").filter(|body| !body.trim().is_empty()) else {
                 return Vec::new();
             };
-            vec![entry(id.to_owned(), MessageRole::User, sent, first_text(description).into_iter().collect())]
+            let facts = MessageFacts { said_as: SaidAs::Notice, ..sent };
+            vec![entry(id.to_owned(), MessageRole::User, facts, first_text(description).into_iter().collect())]
         }
         "shell" => {
             let command = first_text(text(message, "command").unwrap_or_default());

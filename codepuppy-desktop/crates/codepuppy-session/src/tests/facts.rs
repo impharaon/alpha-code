@@ -33,7 +33,7 @@ fn flash() -> EngineModelRef {
 
 fn begun() -> MessageFacts {
     let agent = Some(String::from("build"));
-    MessageFacts { time: Span::begun(at(1_000)), agent, model: Some(flash()), tokens: None }
+    MessageFacts { time: Span::begun(at(1_000)), agent, model: Some(flash()), ..MessageFacts::default() }
 }
 
 fn over(ended: i64) -> MessageFacts {
@@ -128,6 +128,7 @@ fn a_turn_took_what_all_its_answers_took_and_is_told_by_the_last_of_them() {
         agent: agent.map(str::to_owned),
         model: agent.map(|_| flash()),
         tokens,
+        ..MessageFacts::default()
     };
     let took = |input, cache_read| Some(TokenCount { input, output: 10, cache_read, ..TokenCount::default() });
     let asked = |at| MessageFacts { time: Span::begun(at), ..MessageFacts::default() };

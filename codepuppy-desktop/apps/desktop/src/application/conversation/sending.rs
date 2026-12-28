@@ -397,6 +397,7 @@ impl HostCore {
         if let Some(lost) = self.server.take_loss() {
             self.conversation.session.engine_lost(lost);
         }
+        self.tell_of_returned();
         if self.may_begin().is_err() {
             return;
         }

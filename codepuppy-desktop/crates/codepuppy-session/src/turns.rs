@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::WindowId;
 
-use crate::outgoing::may_call;
+use crate::outgoing::{ChatWas, may_call};
+use crate::timeline::{ExecutionStatus, SessionTimeline};
 use crate::{EngineControl, OutgoingRecord, Press, SessionService, Snapshot};
 
 /// One such press, or another one that was made behind it in its chat, until the engine answered it.
@@ -37,6 +38,20 @@ impl Snapshot {
     pub fn follows_a_turn(&self, rec: &OutgoingRecord) -> bool {
         let chat = rec.submission.session_id.as_ref();
         self.turns.iter().any(|asked| asked.control.place_in() == chat && asked.after < rec.pressed)
+    }
+
+    /// How the chat of the message `rec` is as that is sent.
+    pub(crate) fn chat_is(&self, rec: &OutgoingRecord) -> ChatWas {
+        let chat = rec.submission.session_id.as_ref();
+        let timeline = chat.and_then(|chat| self.timeline(chat));
+        if self.follows_a_turn(rec)
+            || chat.is_some_and(|chat| self.call_in(chat).is_some())
+            || timeline.is_some_and(SessionTimeline::is_at_work)
+        {
+            return ChatWas::AtWork;
+        }
+        let is_cut_off = |chat: &SessionTimeline| matches!(chat.status(), ExecutionStatus::Disconnected { .. });
+        if timeline.is_some_and(is_cut_off) { ChatWas::CutOff } else { ChatWas::AtRest }
     }
 }
 

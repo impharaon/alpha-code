@@ -1102,16 +1102,21 @@ impl HostCore {
         Ok(())
     }
 
+    /// Says of the messages that came back into their drafts by what became of the engine that they were not sent.
+    fn tell_of_returned(&mut self) {
+        for key in self.conversation.session.take_returned_queued() {
+            self.kernel.redraw();
+            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::EngineOffline)));
+        }
+    }
+
     /// Another account is signed in, or none: what was read of the chats for the one before is shown no more, and
     /// the way back and forward does not lead to where that one was. Each window stays in its chat, which is
     /// read again.
     pub(super) fn read_for_the_next_account(&mut self) {
         // Forgetting cannot fail.
         self.conversation.session.apply(codepuppy_session::Command::AccountChanged).ok();
-        let returned = self.conversation.session.take_returned_queued();
-        for key in returned {
-            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::EngineOffline)));
-        }
+        self.tell_of_returned();
         self.drain_checkpoint_notices();
         self.nothing_is_awaited();
         self.trails_begin_here();

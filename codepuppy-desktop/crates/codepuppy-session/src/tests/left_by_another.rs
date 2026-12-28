@@ -1,19 +1,21 @@
 //! What an account sent that is not here any more is in its chat to be sent, and out of the engine's queue before
-//! anything else goes there.
+//! anything else goes there. So is what the user removed while no engine ran.
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
-use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, SessionId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::PromptDelivery;
 
 use super::*;
 use crate::composer::SentCommand;
-use crate::outgoing::{LiveEngine, OutgoingWorld, StepOutcome, plan_outgoing_steps};
+use crate::outgoing::{LiveEngine, OutgoingWish, OutgoingWorld, QueuedProbe, StepOutcome, plan_outgoing_steps};
 use crate::service::PromptReceipt;
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
 use crate::{
-    Command, ControlFailure, EngineControl, OutgoingStep, QueuedPrompt, SessionService, TakenOut, UnsentTexts,
+    Command, ControlFailure, EngineControl, EngineControlPort, OutgoingStep, QueuedPrompt, SessionService, TakenOut,
+    ToTakeOut, UnsentTexts,
 };
 
 /// The engine of the account before, and those that came after it.
@@ -207,7 +209,8 @@ fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
         is_asked(&mut sessions, &chat, B, taken);
         assert_eq!(shown(&sessions, &chat), "/review", "{quits_at:?}");
         may_quit(&mut sessions, 2);
-        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), BTreeSet::from([made[1].clone()]));
+        let left = ToTakeOut { messages: BTreeSet::from([made[1].clone()]), is_all: true };
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), left);
         is_asked(&mut sessions, &chat, B, gone(&made[1]));
         may_quit(&mut sessions, 3);
         assert!(!sessions.snapshot().has_a_next_step());
@@ -287,6 +290,109 @@ fn what_is_taken_up_again_is_still_of_its_own_account() {
     }
 }
 
+/// The user removes a message while no engine runs and none is to come. The last one had it in its queue, so the next one
+/// lets go of it before anything else goes to the chat, in whichever run that is. The page has it no more, and what waits
+/// beside it is left alone.
+#[test]
+fn what_is_removed_while_no_engine_runs_is_out_of_the_queue_before_anything_else_goes_there() {
+    for is_next_run in [false, true] {
+        let (mut sessions, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
+        let sent = ["one", "two"].map(|text| {
+            let id = sends(&mut sessions, &ids, &chat, text);
+            sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: A });
+            sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+            id
+        });
+        let queued = |(id, text): (&MessageId, &str)| QueuedPrompt {
+            id: InboxItemId::new(id.as_str()).unwrap(),
+            text: text.to_owned(),
+            delivery: PromptDelivery::Queue,
+        };
+        let inbox = || sent.iter().zip(["one", "two"]).map(queued).collect::<Vec<_>>();
+        let works = HistoryExecution::Running { turn_id: None };
+        sessions.apply_history(session("ses_1"), history(A, works, inbox())).unwrap();
+        sessions.engine_lost(A);
+        assert!(sessions.set_outgoing_wish(&sent[0], OutgoingWish::Drop));
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: None,
+            engines: &sessions.snapshot().engines,
+            may_start: Some(false),
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&sessions.snapshot().outgoing, &world);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        sessions.begin_outgoing_step(&steps[0]);
+        let shows = |sessions: &SessionService| {
+            let queue = sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue();
+            queue.iter().map(|queued| queued.text.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(shows(&sessions), ["two"]);
+        if is_next_run {
+            sessions = next_run(&sessions);
+            sessions.apply(Command::AccountIs(account("a"))).unwrap();
+            sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        }
+        sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, inbox())).unwrap();
+        assert_eq!(shows(&sessions), ["two"]);
+        assert_eq!(shown(&sessions, &chat), "");
+        let left = ToTakeOut { messages: BTreeSet::from([sent[0].clone()]), is_all: false };
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), left);
+        let mine = sends(&mut sessions, &ids, &chat, "mine");
+        let goes = |step: &OutgoingStep| matches!(step, OutgoingStep::Save { id, .. } | OutgoingStep::Send { id, .. } if *id == mine);
+        let steps = next(&sessions, B, 0);
+        assert!(steps.contains(&take_out(&chat, B)) && !steps.iter().any(goes), "{steps:?}");
+        is_asked(&mut sessions, &chat, B, gone(&sent[0]));
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), ToTakeOut::default());
+        assert!(sessions.snapshot().outgoing.contains_key(&sent[1]));
+    }
+}
+
+/// The queue of an engine: each item by its name, and whether a command made it or it is a request to sum the chat up.
+/// What the user wrote has none of that.
+struct Queue(Mutex<Vec<(MessageId, Option<bool>)>>);
+
+impl PromptReconcilePort for Queue {
+    fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+        ReconcileOutcome::StillUnknown
+    }
+
+    fn probe_queued(&self, _: &SessionId, id: &MessageId) -> QueuedProbe {
+        let is_there = self.0.lock().unwrap().iter().any(|(queued, _)| queued == id);
+        if is_there { QueuedProbe::StillQueued } else { QueuedProbe::Absent }
+    }
+
+    fn made_in_queue(&self, _: &SessionId) -> Option<Vec<(MessageId, bool)>> {
+        Some(self.0.lock().unwrap().iter().filter_map(|(id, made)| Some((id.clone(), (*made)?))).collect())
+    }
+}
+
+impl EngineControlPort for Queue {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        let EngineControl::CancelQueued { item, .. } = request else { panic!("{request:?}") };
+        self.0.lock().unwrap().retain(|(id, _)| id.as_str() != item.as_str());
+        Ok(())
+    }
+}
+
+/// What another account left is everything there is. What the user removed goes alone.
+#[test]
+fn an_engine_lets_go_of_all_another_account_sent_and_of_one_message_else() {
+    let [one, two, made, summary] = ["msg_1", "msg_2", "msg_made", "msg_summary"].map(|id| MessageId::new(id).unwrap());
+    for is_all in [true, false] {
+        let items = [(&one, None), (&two, None), (&made, Some(true)), (&summary, Some(false))];
+        let queue = Queue(Mutex::new(items.map(|(id, made)| (id.clone(), made)).to_vec()));
+        let left = ToTakeOut { messages: BTreeSet::from([one.clone()]), is_all };
+        let taken = crate::take_out(&queue, &queue, &session("ses_1"), &left);
+        let mut gone = taken.gone.clone();
+        gone.sort();
+        let expected = if is_all { vec![one.clone(), made.clone()] } else { vec![one.clone()] };
+        assert_eq!((gone, taken.is_all), (expected, true));
+        let there: Vec<_> = queue.0.into_inner().unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(there, if is_all { vec![two.clone()] } else { vec![two.clone(), made.clone(), summary.clone()] });
+    }
+}
+
 /// A request to sum a chat up is no message, and nobody but the engine has it by a name. It is remembered until the chat
 /// has carried out all that waited in it.
 #[test]
@@ -296,7 +402,7 @@ fn a_summary_that_was_asked_for_is_remembered_until_the_chat_is_through() {
     };
     let is_left = |mut sessions: SessionService| {
         sessions.apply(Command::AccountChanged(account("b"))).unwrap();
-        sessions.snapshot().has_a_next_step()
+        sessions.snapshot().left_in(&session("ses_1")).is_all
     };
     for (result, is_there) in [
         (Ok(()), true),

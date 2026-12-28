@@ -503,7 +503,7 @@ pub struct UnsentTexts {
     /// the model each of these chats goes on with.
     last: BTreeMap<SessionId, LastPress>,
     models: BTreeMap<SessionId, (Press, LastModel)>,
-    /// What another account left in the queues of the engines, by its chat.
+    /// What is to be taken out of the queues of the engines, by its chat.
     left: BTreeMap<SessionId, Left>,
     /// Whose the messages on their way are and what else the engines have in their queues: the account the last press
     /// was checked for, or none.
@@ -1446,7 +1446,10 @@ impl SessionService {
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
             unknown.extend(rec.unclear.iter().map(|sent| (rec.key.clone(), sent.clone())));
             match (rec.place, rec.wish) {
-                (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => continue,
+                (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => {
+                    self.snapshot.is_left_in_the_queue(&rec);
+                    continue;
+                }
                 (OutgoingPlace::Unknown { engine, .. }, OutgoingWish::Drop) => {
                     rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw };
                 }

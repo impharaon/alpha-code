@@ -2998,3 +2998,55 @@ fn a_command_that_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other
         run.quits();
     }
 }
+
+/// The engine is gone with a turn while another message waits behind it, and the user removes that before the next one is
+/// there. The queue is on the disk and outlives every engine: the message is out of that before anything else goes to the
+/// chat, also where the application is started again first, and where so many engines were lost that none starts but for
+/// a press.
+#[test]
+fn what_was_removed_while_no_engine_ran_is_carried_out_by_none() {
+    for what_follows in ["a-press", "another-engine", "another-run"] {
+        let machine = machine(&format!("chat-removed-{what_follows}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        run.asks("ready", "ready too");
+        let session = run.session();
+        let held = run.is_answered("a long story", "once upon");
+        run.queues("not this", &[]);
+        run.wait("the queue of the engine", |rt| {
+            host_of(rt).session_snapshot().timeline(&session).is_some_and(|chat| chat.dock().queue().len() == 1)
+        });
+        let (process, engine) = (run.kills_its_engine(), Arc::clone(&run.engine));
+        let runs = || engine.process(EnginePurpose::Interactive).is_some();
+        run.wait("the loss", |_| !runs());
+        // None starts by itself after the sixth.
+        for _ in 0..if what_follows == "a-press" { 5 } else { 0 } {
+            let clock = Arc::clone(&machine.world.clock);
+            run.wait("another engine", |_| {
+                clock.advance_millis(500);
+                runs()
+            });
+            run.kills_its_engine();
+            run.wait("its loss", |_| !runs());
+        }
+        run.asks_of("not this", REMOVE);
+        let still_there = (what_follows == "a-press").then(|| waiting(&run.rt));
+        drop((held, engine));
+        match what_follows {
+            "another-engine" => _ = run.gets_another_than(process),
+            "another-run" => {
+                let report = run.host.shutdown(PATIENCE);
+                assert_eq!(report.owned_children_remaining, 0, "{report:?}");
+                drop(run);
+                run = Run::starts_again(&machine, &session);
+            }
+            _ => {}
+        }
+        run.asks("go on", "it goes on");
+        let of_it = |turn: Vec<String>| turn.into_iter().filter(|text| text.contains("not this")).count();
+        let told: Vec<usize> = told(&machine).into_iter().map(of_it).collect();
+        assert_eq!((told, still_there.unwrap_or_default()), (vec![0; 3], Vec::<String>::new()), "{what_follows}");
+        assert_eq!(waiting(&run.rt), Vec::<String>::new(), "{what_follows}");
+        run.quits();
+    }
+}

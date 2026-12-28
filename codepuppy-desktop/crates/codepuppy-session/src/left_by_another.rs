@@ -1,13 +1,15 @@
-//! What an account sent that is not here any more and an engine may have in its queue still. That queue is on the disk
-//! and outlives every engine, and the next turn of a chat carries out what waits there, whoever is signed in and pays by
-//! then. So all of it is taken out before anything else goes to its chat. What the user wrote is in that chat to be sent
-//! since the account changed, and only the user sends it.
+//! What an engine may have in its queue still that is not to be carried out: what an account sent that is not here any
+//! more, and what the user removed while no engine ran. That queue is on the disk and outlives every engine, and the
+//! next turn of a chat carries out what waits there, whoever is signed in and pays by then. So all of it is taken out
+//! before anything else goes to its chat. What another account wrote is in that chat to be sent since the account
+//! changed, and only the user sends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{AccountId, EngineGeneration, InboxItemId, MessageId, SessionId};
 use serde::{Deserialize, Serialize};
 
+use crate::dock::InboxEvent;
 use crate::outgoing::{
     OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, backoff_ms,
 };
@@ -21,7 +23,10 @@ use crate::{
 pub(crate) struct Left {
     /// What waits by its name, which is the engine's own for what a command made.
     pub(crate) messages: BTreeSet<MessageId>,
-    /// Those of them that a command made.
+    /// Another account sent whatever waits there, also what the engine named itself.
+    #[serde(default)]
+    is_of_another: bool,
+    /// Those of the messages that a command made.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     made: BTreeSet<MessageId>,
     /// The commands that went there.
@@ -39,8 +44,8 @@ pub(crate) struct Left {
 impl Left {
     /// The same as if no engine had been asked for it.
     pub(crate) fn unasked(&self) -> Self {
-        let Self { messages, made, commands, .. } = self.clone();
-        Self { messages, made, commands, ..Self::default() }
+        let Self { messages, is_of_another, made, commands, .. } = self.clone();
+        Self { messages, is_of_another, made, commands, ..Self::default() }
     }
 
     pub(crate) fn commands_mut(&mut self) -> impl Iterator<Item = &mut CommandSent> {
@@ -49,6 +54,7 @@ impl Left {
 
     pub(crate) fn goes_on_with(&mut self, earlier: Self) {
         self.messages.extend(earlier.messages);
+        self.is_of_another |= earlier.is_of_another;
         self.made.extend(earlier.made);
         self.commands.extend(earlier.commands);
     }
@@ -77,6 +83,14 @@ impl Left {
     }
 }
 
+/// What is to be [taken out](take_out) of the queue of a chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToTakeOut {
+    pub messages: BTreeSet<MessageId>,
+    /// With them goes whatever the engine named itself.
+    pub is_all: bool,
+}
+
 /// What became of what was to be [taken out](take_out). The default is that of an engine that did not say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakenOut {
@@ -90,13 +104,13 @@ pub struct TakenOut {
     pub is_all: bool,
 }
 
-/// Has the engine let go of whatever waits in its queue for `chat`: `messages`, and what it named itself. Nobody has sent
-/// anything there since.
+/// Has the engine let go of what waits in its queue for `chat` and is not to be carried out. Where that is all there is,
+/// nobody has sent anything there since.
 pub fn take_out(
     prompts: &dyn PromptReconcilePort,
     control: &dyn EngineControlPort,
     chat: &SessionId,
-    messages: &BTreeSet<MessageId>,
+    ToTakeOut { messages, is_all }: &ToTakeOut,
 ) -> TakenOut {
     let lets_go = |id: &MessageId| {
         let place = prompts.probe_queued(chat, id);
@@ -107,7 +121,7 @@ pub fn take_out(
         control.control(&EngineControl::CancelQueued { session: chat.clone(), item }).ok();
         prompts.probe_queued(chat, id)
     };
-    let waits = prompts.made_in_queue(chat);
+    let waits = if *is_all { prompts.made_in_queue(chat) } else { Some(Vec::new()) };
     let mut taken = TakenOut { is_all: waits.is_some(), ..TakenOut::default() };
     let (made, summaries): (Vec<_>, Vec<_>) = waits.unwrap_or_default().into_iter().partition(|(_, is_made)| *is_made);
     taken.made = made.into_iter().map(|(id, _)| id).collect();
@@ -131,9 +145,25 @@ impl Snapshot {
         !self.outgoing.is_empty() || !self.engines.left.is_empty()
     }
 
-    /// What is to be [taken out](take_out) of the queue of `chat` by its name.
-    pub fn left_in(&self, chat: &SessionId) -> BTreeSet<MessageId> {
-        self.engines.left.get(chat).map(|left| left.messages.clone()).unwrap_or_default()
+    /// What is to be [taken out](take_out) of the queue of `chat`.
+    pub fn left_in(&self, chat: &SessionId) -> ToTakeOut {
+        let left = self.engines.left.get(chat);
+        left.map(|left| ToTakeOut { messages: left.messages.clone(), is_all: left.is_of_another }).unwrap_or_default()
+    }
+
+    /// The user removed the message `rec`, and no engine is asked for it any more. The next one lets go of it first if the
+    /// last one had it, and of what it says again.
+    pub(crate) fn is_left_in_the_queue(&mut self, rec: &OutgoingRecord) {
+        let Some(chat) = rec.submission.session_id.clone() else { return };
+        let own = rec.may_be_with_an_engine().then_some(&rec.submission);
+        let sent = own.into_iter().chain(rec.unclear.iter().map(|sent| &sent.submission));
+        let sent: Vec<_> = sent.map(|sent| &sent.message_id).filter(|id| !self.commands.contains_key(*id)).collect();
+        for id in sent {
+            if let (Some(timeline), Ok(id)) = (self.timelines.get_mut(&chat), InboxItemId::new(id.as_str())) {
+                timeline.dock_mut().apply(InboxEvent::Cancelled { id });
+            }
+            self.engines.left.entry(chat.clone()).or_default().messages.insert(id.clone());
+        }
     }
 
     /// Nothing waits in `chat` once it is at rest, so what the commands there said is asked for no more.
@@ -169,6 +199,7 @@ impl Snapshot {
                 of_chat.messages.insert(sent.message_id.clone());
             }
         }
+        left.values_mut().for_each(|left| left.is_of_another = true);
         for (id, command) in self.commands.iter_mut().filter(|(_, command)| command.may_run) {
             if let Some(left) = left.get_mut(&command.chat) {
                 left.commands.insert(id.clone(), command.clone());

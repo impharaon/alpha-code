@@ -100,6 +100,8 @@ pub struct TakenOut {
     pub gone: Vec<MessageId>,
     /// What commands made and waited there, by the names the engine gave it.
     pub made: Vec<MessageId>,
+    /// A request to sum the chat up waited there and is gone.
+    pub has_no_summary: bool,
     /// Nothing of it can be there any more.
     pub is_all: bool,
 }
@@ -134,7 +136,9 @@ pub fn take_out(
         }
     }
     for (id, _) in summaries {
-        taken.is_all &= matches!(lets_go(&id), QueuedProbe::Absent | QueuedProbe::Delivered);
+        let place = lets_go(&id);
+        taken.has_no_summary |= place == QueuedProbe::Absent;
+        taken.is_all &= matches!(place, QueuedProbe::Absent | QueuedProbe::Delivered);
     }
     taken
 }
@@ -290,7 +294,8 @@ impl SessionService {
     ) {
         let left = &mut self.snapshot.engines.left;
         let Some(of_chat) = left.get_mut(chat).filter(|left| left.asked == Some(engine)) else { return };
-        let TakenOut { arrived, gone, made, is_all } = taken;
+        let TakenOut { arrived, gone, made, has_no_summary, is_all } = taken;
+        self.dropped_summaries.extend(has_no_summary.then(|| chat.clone()));
         of_chat.asked = None;
         of_chat.messages.extend(made.iter().cloned());
         of_chat.made.extend(made);

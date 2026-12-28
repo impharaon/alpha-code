@@ -399,6 +399,8 @@ pub struct SessionService {
     checkpoint_notices: Vec<CheckpointNotice>,
     /// Chat keys whose outgoing messages were returned on account change or loss of their engine, so the host says why.
     pub(crate) returned_queued: Vec<DraftKey>,
+    /// The chats an engine let go of a request to sum up in, as another account had made it.
+    pub(crate) dropped_summaries: Vec<SessionId>,
     /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
     pub(crate) is_account_known: bool,
 }
@@ -437,6 +439,11 @@ impl SessionService {
     /// Drains [the chat keys](Self::returned_queued) whose outgoing messages returned to draft.
     pub fn take_returned_queued(&mut self) -> Vec<DraftKey> {
         std::mem::take(&mut self.returned_queued)
+    }
+
+    /// Drains [the chats](Self::dropped_summaries) that are not summed up.
+    pub fn take_dropped_summaries(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.dropped_summaries)
     }
 
     /// Work the host must do (start or cancel transcripts, ask the engine to steer or stop),

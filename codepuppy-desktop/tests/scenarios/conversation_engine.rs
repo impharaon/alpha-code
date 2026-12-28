@@ -2990,6 +2990,9 @@ fn a_command_that_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other
         go(&mut run.rt, Surface::Conversation);
         drop(held);
         run.wait("what waited", |rt| value(rt, COMPOSER) == "/init mind the tests" && waiting(rt).is_empty());
+        run.wait("what became of the summary", |rt| {
+            has_rendered_text(rt, "The conversation couldn’t be compacted. You can try again.")
+        });
         empty(&mut run.rt, COMPOSER);
         run.asks("mine, says b", "to b");
         let of_b = |call: &ModelCall| call.bearer.as_deref().map(subject_of).as_deref() == Some("acct_b");

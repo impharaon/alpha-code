@@ -375,7 +375,8 @@ impl EngineControlPort for Queue {
     }
 }
 
-/// What another account left is everything there is. What the user removed goes alone.
+/// What another account left is everything there is, and a request to sum the chat up that goes with it is told about.
+/// What the user removed goes alone.
 #[test]
 fn an_engine_lets_go_of_all_another_account_sent_and_of_one_message_else() {
     let [one, two, made, summary] = ["msg_1", "msg_2", "msg_made", "msg_summary"].map(|id| MessageId::new(id).unwrap());
@@ -387,10 +388,15 @@ fn an_engine_lets_go_of_all_another_account_sent_and_of_one_message_else() {
         let mut gone = taken.gone.clone();
         gone.sort();
         let expected = if is_all { vec![one.clone(), made.clone()] } else { vec![one.clone()] };
-        assert_eq!((gone, taken.is_all), (expected, true));
+        assert_eq!((gone, taken.has_no_summary, taken.is_all), (expected, is_all, true));
         let there: Vec<_> = queue.0.into_inner().unwrap().into_iter().map(|(id, _)| id).collect();
         assert_eq!(there, if is_all { vec![two.clone()] } else { vec![two.clone(), made.clone(), summary.clone()] });
     }
+
+    let (mut sessions, _, chats, sent) = two_wait();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+    is_asked(&mut sessions, &chats[0], B, TakenOut { has_no_summary: true, ..gone(&sent[0]) });
+    assert_eq!(sessions.take_dropped_summaries(), [session("ses_1")]);
 }
 
 /// A request to sum a chat up is no message, and nobody but the engine has it by a name. It is remembered until the chat

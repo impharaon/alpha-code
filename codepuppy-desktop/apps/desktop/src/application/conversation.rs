@@ -503,6 +503,15 @@ impl Own<'_, ConversationScope> {
         }
     }
 
+    /// The chat `session`, which the windows of `shown` have open, was to be summed up and is not.
+    fn say_not_summed_up(&mut self, session: SessionId, shown: Vec<DraftKey>) {
+        let why = || Unsent::Refused(HostError::OperationRefused(Message::ContextCompactFailed));
+        if shown.is_empty() {
+            self.unsent_by_session.insert(session, why());
+        }
+        self.unsent.extend(shown.into_iter().map(|key| (key, why())));
+    }
+
     /// The file of an attachment was read. A file that cannot be read leaves the draft, and its
     /// path is back in the field.
     fn attachment_read(
@@ -1103,11 +1112,18 @@ impl HostCore {
         Ok(())
     }
 
-    /// Says of the messages that came back into their drafts by what became of the engine that they were not sent.
+    /// Says of the messages that came back into their drafts by what became of the engine that they were not sent, and
+    /// of the chats that were to be summed up that they are not.
     fn tell_of_returned(&mut self) {
         for key in self.conversation.session.take_returned_queued() {
             self.kernel.redraw();
             self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::EngineOffline)));
+        }
+        for chat in self.conversation.session.take_dropped_summaries() {
+            self.kernel.redraw();
+            let shows = |window| self.draft_key(window).filter(|key| key.session.as_ref() == Some(&chat));
+            let shown = self.windows.ids().into_iter().filter_map(shows).collect();
+            self.own::<ConversationScope>().say_not_summed_up(chat, shown);
         }
     }
 

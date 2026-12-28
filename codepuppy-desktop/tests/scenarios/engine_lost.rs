@@ -343,15 +343,35 @@ fn an_engine_that_is_lost_while_nothing_runs_is_there_for_the_next_use() {
 }
 
 /// The turn was stopped, and nothing was wanted of the engine for so long that it was ended. The message that waited is
-/// still there, and a press on it brings the next one as a new message does.
+/// still there, and a press on it brings the next one as a new message does. The engine is in use until it has answered
+/// what is asked of it once a turn is over, and only then the time begins in which nothing is wanted of it.
 #[test]
 fn a_message_that_waits_is_sent_at_once_also_when_its_engine_was_ended_for_want_of_use() {
-    let mut talk = Talk::begun("rested-waiting");
+    let mut world = World::new("rested-waiting");
+    let (engine, is_over, gate) = (world.engine.state.clone(), AtomicBool::new(false), Arc::new(StepGate::default()));
+    let held = Arc::clone(&gate);
+    let answer = move |asked: &Asked| {
+        if is_over.load(Ordering::SeqCst) && asked.line.starts_with("GET ") {
+            held.pass();
+        }
+        let answer = Engine::answer(&mut engine.lock().unwrap(), asked);
+        is_over.fetch_or(asked.line.ends_with("/interrupt"), Ordering::SeqCst);
+        answer
+    };
+    Arc::get_mut(&mut world.engine).unwrap().url = serve(answer);
+    let mut talk = Talk::begun_in(world);
     fill(&mut talk.rt, COMPOSER, "and the plan?");
     key(&mut talk.rt, Key::Enter, Mods::NONE);
     until(&mut talk.rt, "the queue", |rt| waiting(rt) == ["and the plan?"]);
-    press(&mut talk.rt, STOP);
+    press_only(&mut talk.rt, STOP);
     until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    gate.wait_entered(1);
+    talk.world.clock.advance_millis(11 * 60_000);
+    talk.host.poll_background();
+    assert_eq!(talk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    gate.release(usize::MAX);
+    until(&mut talk.rt, "the last answer", |rt| host_of(rt).pending_background_jobs() == 0);
+    assert_eq!(gate.overstayed(), 0);
     talk.passes(11 * 60_000);
     poll_until(&talk.host, "the end of the engine", |host| {
         host.resource_states(ResourceKind::Engine).iter().all(|state| *state == RuntimeState::Dormant)

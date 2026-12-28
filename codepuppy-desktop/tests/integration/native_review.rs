@@ -19,8 +19,10 @@ mod support;
 mod wave2;
 
 use std::collections::BTreeMap;
+use std::fs;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::session::ChangeSide;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::components::{ChangesHead, all_files_key};
@@ -925,6 +927,38 @@ fn what_is_typed_on_a_line_outlives_the_application() {
     until(&mut rt, "the comment", |rt| chips(rt).len() == 1);
     assert_eq!(chips(&rt)[0].0, "main.rs:2 · \"old，再看一遍\"");
     assert_eq!(world.engine.prompts(), sent, "nobody sent it");
+}
+
+/// The application is gone at once while a comment is written: the next start has the field open with what was typed,
+/// and the comment is what it was until the user says that it is changed.
+#[test]
+fn what_is_typed_on_a_line_is_in_its_field_again_after_a_crash() {
+    let world = World::new("review-comment-crashed");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (host, mut rt) = window(&world, Some("site"));
+    let session = commented(&world, &mut rt, "acct_review_crashed_app");
+    change_comment(&mut rt);
+    type_text(&mut rt, "，再看");
+    let sent = world.engine.prompts();
+    let on_disk = world.root.compose().layout.path(LayoutKey::State).join("drafts.json");
+    let is_kept = |_: &Runtime<WindowShell>| fs::read_to_string(&on_disk).is_ok_and(|kept| kept.contains("，再看"));
+    until(&mut rt, "what is saved every few seconds", is_kept);
+    let kept = fs::read(&on_disk).unwrap();
+    host.shutdown(PATIENCE);
+    drop((host, rt));
+    // An end the application had no part in: the disk is as it was before.
+    fs::write(&on_disk, kept).unwrap();
+
+    let (_host, mut rt) = window(&world, Some("site"));
+    open_chat(&world, &rt, "/site", &session);
+    let old = [(String::from("main.rs:2 · \"old\""), false)];
+    until(&mut rt, "the comment", |rt| chips(rt) == old);
+    look(&mut rt);
+    until(&mut rt, "the field", |rt| value_of(rt, TURN_COMMENT_KEY).is_some());
+    assert_eq!((value_of(&rt, TURN_COMMENT_KEY).as_deref(), chips(&rt)), (Some("old，再看"), old.to_vec()));
+    assert_eq!(world.engine.prompts(), sent, "nobody sent it");
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"old，再看\""), false)]);
 }
 
 /// A comment goes with a message while its text is open, and the user did not change it: it does not come back, whether

@@ -1742,6 +1742,7 @@ impl SessionService {
             });
         }
         self.comments_join(since.comments);
+        since.writing.into_values().for_each(|writing| self.leave_writing(writing));
         let cancelled = self.snapshot.media.go_on_after(since.media);
         self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch).chain(effects));
         self.snapshot.picked_models.extend(since.picked_models);

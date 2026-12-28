@@ -1,8 +1,10 @@
 //! The drafts and the messages on their way, as they outlive the application (I-41, T15).
 //!
-//! One document on the disk (`UnsentTextsFileStore`, one writer on the host lane) holds two maps:
-//! 1. every draft by its [`DraftId`], with all there is of it as one value ([`Written`]); and
-//! 2. every message that left a composer by its `MessageId`, from the press until it has ended.
+//! One document on the disk (`UnsentTextsFileStore`, one writer on the host lane) holds:
+//! 1. every draft by its [`DraftId`], with all there is of it as one value ([`Written`]);
+//! 2. every message that left a composer by its `MessageId`, from the press until it has ended; and
+//! 3. every comment that is being written ([`CommentWriting`]). It is of its window and no part of a draft, which
+//!    two windows may have, until it is put down.
 //!
 //! It crosses in one step: [`SessionService::take_for_sending`] makes a message of a draft, [`SessionService::put_back`] a
 //! draft of a message. No draft has the words of a message on its way, and no words, chat or window ever say that
@@ -23,7 +25,7 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::comments::{Claim, ReviewComment};
+use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
@@ -102,9 +104,7 @@ impl From<PersistedSide> for ChangeSide {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PersistedComment {
-    id: u64,
-    revision: u32,
+struct PersistedLine {
     path: String,
     side: PersistedSide,
     line: u32,
@@ -114,24 +114,66 @@ pub(crate) struct PersistedComment {
     excerpt: Option<String>,
     turn: MessageId,
     patch: Sha256Digest,
+}
+
+impl From<&CommentedLine> for PersistedLine {
+    fn from(of: &CommentedLine) -> Self {
+        Self {
+            path: of.path.clone(),
+            side: of.side.into(),
+            line: of.line,
+            is_changed: of.is_changed,
+            text: of.text.clone(),
+            excerpt: of.excerpt.clone(),
+            turn: of.turn.clone(),
+            patch: of.patch,
+        }
+    }
+}
+
+impl From<PersistedLine> for CommentedLine {
+    fn from(of: PersistedLine) -> Self {
+        let PersistedLine { path, side, line, is_changed, text, excerpt, turn, patch } = of;
+        Self { path, side: side.into(), line, is_changed, text, excerpt, turn, patch }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedComment {
+    id: u64,
+    revision: u32,
+    #[serde(flatten)]
+    line: PersistedLine,
     note: String,
+}
+
+/// A [`CommentWriting`] as it is on the disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedWriting {
+    draft: DraftKey,
+    line: PersistedLine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    began: Option<PersistedComment>,
+    text: String,
+}
+
+impl From<CommentWriting> for PersistedWriting {
+    fn from(CommentWriting { draft, line, began, text }: CommentWriting) -> Self {
+        Self { draft, line: PersistedLine::from(&line), began: began.map(PersistedComment::from), text }
+    }
+}
+
+impl From<PersistedWriting> for CommentWriting {
+    fn from(PersistedWriting { draft, line, began, text }: PersistedWriting) -> Self {
+        Self { draft, line: line.into(), began: began.map(ReviewComment::from), text }
+    }
 }
 
 impl From<&ReviewComment> for PersistedComment {
     fn from(c: &ReviewComment) -> Self {
-        Self {
-            id: c.id.0,
-            revision: c.revision,
-            path: c.line.path.clone(),
-            side: c.line.side.into(),
-            line: c.line.line,
-            is_changed: c.line.is_changed,
-            text: c.line.text.clone(),
-            excerpt: c.line.excerpt.clone(),
-            turn: c.line.turn.clone(),
-            patch: c.line.patch,
-            note: c.note.clone(),
-        }
+        Self { id: c.id.0, revision: c.revision, line: PersistedLine::from(&c.line), note: c.note.clone() }
     }
 }
 
@@ -143,21 +185,7 @@ impl From<ReviewComment> for PersistedComment {
 
 impl From<PersistedComment> for ReviewComment {
     fn from(c: PersistedComment) -> Self {
-        Self {
-            id: CommentId(c.id),
-            revision: c.revision,
-            line: CommentedLine {
-                path: c.path,
-                side: c.side.into(),
-                line: c.line,
-                is_changed: c.is_changed,
-                text: c.text,
-                excerpt: c.excerpt,
-                turn: c.turn,
-                patch: c.patch,
-            },
-            note: c.note,
-        }
+        Self { id: CommentId(c.id), revision: c.revision, line: c.line.into(), note: c.note }
     }
 }
 
@@ -460,6 +488,8 @@ pub struct UnsentTexts {
     /// The last press of send. It only goes up, whatever became of the message, and no other fact says which came later.
     pressed: Press,
     drafts: BTreeMap<DraftId, KeptDraft>,
+    /// The comments that are being written, with what the user typed in them.
+    writing: Vec<CommentWriting>,
     pub(crate) outgoing: BTreeMap<MessageId, PersistedOutgoing>,
     /// Those of all these messages that are commands.
     commands: BTreeMap<MessageId, CommandSent>,
@@ -483,6 +513,8 @@ struct Document {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     drafts: BTreeMap<DraftId, KeptDraft>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    writing: Vec<CommentWriting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outgoing: Vec<PersistedOutgoing>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     commands: BTreeMap<MessageId, CommandSent>,
@@ -498,10 +530,10 @@ impl UnsentTexts {
     /// What the document `bytes` keeps; `None` when they are no document of this build.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, outgoing, commands, goes_on, last, models, .. } = read?;
+        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, .. } = read?;
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Some(Self { pressed, drafts, outgoing, commands, goes_on, last, models, deleted: BTreeSet::new() })
+        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, deleted: BTreeSet::new() })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -515,7 +547,8 @@ impl UnsentTexts {
         models.retain(|chat, _| !self.deleted.contains(chat));
         commands.retain(|_, of| !self.deleted.contains(&of.chat));
         let (pressed, outgoing, goes_on) = (self.pressed, outgoing.cloned().collect(), self.goes_on.clone());
-        let document = Document { v: VERSION, pressed, drafts, outgoing, commands, goes_on, last, models };
+        let writing = self.writing.clone();
+        let document = Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
@@ -993,8 +1026,11 @@ impl Snapshot {
 }
 
 impl SessionService {
-    /// Every draft and every message on its way is, as it is now, what the disk is to have; the host writes it.
+    /// Every draft, every message on its way and every comment being written is, as it is now, what the disk is to have;
+    /// the host writes it.
     pub fn keep_drafts(&mut self) {
+        let writing = self.snapshot.writing.values().filter(|writing| writing.has_new_words());
+        self.snapshot.unsent.writing = writing.cloned().collect();
         for key in self.composers(|_| true) {
             let back = self.back_in(&key);
             self.snapshot.keep_unsent_with_back(&key, &back, &mut self.typed);
@@ -1074,6 +1110,7 @@ impl SessionService {
     /// whenever the chat is shown: never because the user has just sent or removed what he wrote.
     pub(crate) fn chat_shown(&mut self, key: &DraftKey) {
         self.typed.given(key.clone());
+        self.goes_on_writing(key);
         let is_first = self.shown.is_read && self.shown.shown.insert(key.clone());
         if !self.closed.contains(&key.window) && self.free_composer(key).is_some() {
             let draft = if is_first { self.draft_for(key) } else { None };
@@ -1272,7 +1309,7 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, outgoing, commands, goes_on, last, models, .. } = texts;
+        let UnsentTexts { pressed, drafts, writing, outgoing, commands, goes_on, last, models, .. } = texts;
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
         self.snapshot.commands.extend(commands);
@@ -1291,6 +1328,8 @@ impl SessionService {
         self.snapshot.aside.values_mut().for_each(|aside| aside.goes_on_from(last));
         // A window that showed a chat without the draft it has here goes on with that as if it showed it now.
         self.shown.shown.retain(|key| !drafts.values().any(|kept| kept.key.session == key.session));
+        let mut numbers: Vec<u64> = writing.iter().filter_map(CommentWriting::of).map(|id| id.0).collect();
+        writing.into_iter().for_each(|writing| self.leave_writing(writing));
         // The windows of that run are closed, and none of this one is one of them, nor of another that was read.
         let mut windows: BTreeMap<WindowId, WindowId> = BTreeMap::new();
         let mut closed = |key: &mut DraftKey| {
@@ -1298,7 +1337,6 @@ impl SessionService {
             key.window = *windows.entry(key.window).or_insert(next);
             self.closed.insert(key.window);
         };
-        let mut numbers = Vec::new();
         let (mut unknown, mut refused, mut not_begun) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);

@@ -488,6 +488,76 @@ fn what_is_being_written_is_with_its_line_when_the_window_is_gone() {
     }
 }
 
+/// The application is gone without a word while comments are written: the next one goes on writing them, each in the
+/// first window that shows its chat and writes nothing yet. None of them is a comment by that, nor changed one.
+#[test]
+fn what_is_being_written_is_written_still_after_a_crash() {
+    let (chat, other) = (key(1, Some("ses_1")), key(2, Some("ses_2")));
+    let of = |line_no| line("a.ts", ChangeSide::New, line_no, true, "x");
+    let crashed = |sessions: &mut SessionService| {
+        sessions.keep_drafts();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next
+    };
+    let shows = |sessions: &mut SessionService, key: &DraftKey| {
+        sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
+        (typed_in(sessions, key), notes(sessions, key))
+    };
+    let one = || vec![String::from("one")];
+    let mut sessions = started();
+    let id = sessions.comment(&chat, of(1), String::from("one"));
+    sessions.begin_comment(chat.clone(), of(1), Some(id));
+    sessions.type_comment(chat.window, String::from("one, but better"));
+    sessions.begin_comment(other.clone(), of(2), None);
+    sessions.type_comment(other.window, String::from("看边界"));
+
+    // Nobody shows the chats in the run in between, which ends as it should.
+    let mut sessions = crashed(&mut sessions);
+    sessions.put_comments_down();
+    let mut sessions = crashed(&mut sessions);
+    let (first, second, third) = (key(1, Some("ses_1")), key(2, Some("ses_1")), key(3, Some("ses_2")));
+    assert_eq!(shows(&mut sessions, &first), (Some(String::from("one, but better")), one()));
+    assert_eq!(shows(&mut sessions, &second), (None, one()), "it is written in one window");
+    assert_eq!(shows(&mut sessions, &third), (Some(String::from("看边界")), vec![]));
+    let writing = sessions.snapshot().writing_in(third.window).unwrap();
+    assert_eq!((&writing.line, writing.of()), (&of(2), None));
+
+    // It goes on as if nothing had been: it changes the comment it was begun from.
+    sessions.put_comment_down(first.window);
+    assert_eq!(notes(&sessions, &first), ["one, but better"]);
+    assert_eq!(sessions.snapshot().comments_of(&first)[0].id, id);
+    let new = sessions.comment(&first, of(3), String::from("new"));
+    assert!(new > id);
+    sessions.give_up_comment(third.window);
+    let mut sessions = crashed(&mut sessions);
+    assert_eq!(shows(&mut sessions, &third), (None, vec![]), "what was given up does not come back");
+    assert_eq!(shows(&mut sessions, &first), (None, vec![String::from("one, but better"), String::from("new")]));
+
+    // Nothing was typed, or the chat is gone: there is nothing to go on with.
+    sessions.begin_comment(first.clone(), of(1), Some(id));
+    sessions.begin_comment(third.clone(), of(2), None);
+    sessions.type_comment(third.window, String::from("gone with its chat"));
+    let gone = codepuppy_contracts::entities::SessionId::new("ses_2").unwrap();
+    sessions.apply(Command::ChatGone { session: gone, is_deleted: true }).unwrap();
+    let mut sessions = crashed(&mut sessions);
+    assert_eq!((shows(&mut sessions, &first).0, shows(&mut sessions, &third).0), (None, None));
+
+    // Data is cleared and was not after all, and the document could only be read in between.
+    let left = |text: &str| {
+        let mut sessions = started();
+        sessions.begin_comment(chat.clone(), of(1), None);
+        sessions.type_comment(chat.window, text.to_owned());
+        crashed(&mut sessions)
+    };
+    let mut sessions = left("before");
+    sessions.go_on_after(left("since"));
+    let mut both = [shows(&mut sessions, &first), shows(&mut sessions, &second)];
+    both.sort();
+    assert_eq!(both, ["before", "since"].map(|text| (Some(text.to_owned()), vec![])));
+}
+
 /// The user ends a comment. One without a word is none to keep yet; to give it up is always possible.
 #[test]
 fn a_comment_without_a_word_stays_open_until_it_is_given_up() {

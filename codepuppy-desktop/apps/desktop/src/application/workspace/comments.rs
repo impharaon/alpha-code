@@ -198,6 +198,7 @@ impl HostCore {
     /// Takes every window whose changes are there by now to the line it waits for.
     pub(super) fn follow_jumps(&mut self) {
         for window in self.windows.ids() {
+            self.open_written(window);
             let Some(state) = self.windows.get(&window) else { continue };
             let Some((session, _)) = &state.parts.workspace().review.jump else { continue };
             let is_there = state.chat.as_ref().is_some_and(|chat| chat.session.as_ref() == Some(session));
@@ -210,6 +211,18 @@ impl HostCore {
             if let (Some(review), Some((session, line))) = (review, jump) {
                 self.show_line(window, session, &review, &line);
             }
+        }
+    }
+
+    /// A comment that `window` goes on with from an earlier run is in sight: its file is open, unless the window opened
+    /// something of these changes itself.
+    fn open_written(&mut self, window: WindowId) {
+        let Some(session) = self.draft_key(window).and_then(|key| key.session) else { return };
+        let path = self.writing_on(window, &session).map(|writing| &writing.line.path);
+        let mut files = self.workspace.reviews.known(&session).into_iter().flat_map(|review| review.files.iter());
+        let Some(file) = files.find(|file| Some(&file.path) == path).cloned() else { return };
+        if let Some(part) = self.own::<WorkspaceScope>().window(window).filter(|part| !part.review.is_of(&session)) {
+            part.review.view_for(&session).open(&file);
         }
     }
 

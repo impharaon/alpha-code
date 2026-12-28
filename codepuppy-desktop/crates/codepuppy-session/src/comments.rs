@@ -31,12 +31,16 @@ pub struct ReviewComment {
 /// Whatever ends the writing, be it another line, a closed window or the end of the application, asks
 /// [one rule](SessionService::put_comment_down): words the user wrote are a comment of that draft from then on, and
 /// words that are as they were are nothing new, also when the comment they are from went with a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// When the application is gone at once nobody asks it. The words are kept with the drafts, and are those of a closed
+/// window in the next run until one [goes on](SessionService::goes_on_writing) with them.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "crate::unsent::PersistedWriting", into = "crate::unsent::PersistedWriting")]
 pub struct CommentWriting {
-    draft: DraftKey,
+    pub(crate) draft: DraftKey,
     pub line: CommentedLine,
     /// The comment as it was when this was begun; a new one is none yet.
-    began: Option<ReviewComment>,
+    pub(crate) began: Option<ReviewComment>,
     pub text: String,
 }
 
@@ -53,6 +57,12 @@ impl CommentWriting {
 
     fn is_of(&self, draft: &DraftKey, id: Option<CommentId>) -> bool {
         self.draft == *draft && self.of() == id
+    }
+
+    /// Whether the user wrote something that is nowhere else.
+    pub(crate) fn has_new_words(&self) -> bool {
+        let note = self.text.trim();
+        !note.is_empty() && self.began.as_ref().is_none_or(|began| began.note != note)
     }
 }
 
@@ -355,10 +365,10 @@ impl SessionService {
     /// was begun changes nothing.
     pub fn put_comment_down(&mut self, window: WindowId) -> Option<CommentWriting> {
         let writing = self.give_up_comment(window)?;
-        let note = writing.text.trim();
-        if note.is_empty() || writing.began.as_ref().is_some_and(|began| began.note == note) {
+        if !writing.has_new_words() {
             return Some(writing);
         }
+        let note = writing.text.trim();
         let there = self.snapshot.comments_of(&writing.draft).iter().find(|comment| Some(comment.id) == writing.of());
         match there.map(|comment| comment.id) {
             Some(id) => self.rewrite_comment(&writing.draft, id, note.to_owned()),
@@ -383,9 +393,34 @@ impl SessionService {
         }
     }
 
-    /// The application ends: [`Self::put_comment_down`] in every window.
+    /// Nobody goes on with `writing` for now: it is of a window that is closed.
+    pub(crate) fn leave_writing(&mut self, writing: CommentWriting) {
+        let free = (0..=u64::MAX).rev().map(WindowId::new).find(|window| !self.closed.contains(window));
+        let Some(window) = free else { return };
+        self.closed.insert(window);
+        let draft = DraftKey { window, ..writing.draft };
+        self.snapshot.writing.insert(window, CommentWriting { draft, ..writing });
+    }
+
+    /// The window of `key` shows its chat. It goes on with a comment that was being written there when an earlier run was
+    /// gone at once, unless it writes one already.
+    pub(crate) fn goes_on_writing(&mut self, key: &DraftKey) {
+        let is_left = |(window, writing): &(&WindowId, &CommentWriting)| {
+            self.closed.contains(window) && writing.draft.session == key.session
+        };
+        if self.closed.contains(&key.window) || self.snapshot.writing.contains_key(&key.window) {
+            return;
+        }
+        let left = self.snapshot.writing.iter().find(is_left).map(|(window, _)| *window);
+        if let Some(writing) = left.and_then(|window| self.snapshot.writing.remove(&window)) {
+            self.snapshot.writing.insert(key.window, CommentWriting { draft: key.clone(), ..writing });
+        }
+    }
+
+    /// The application ends: [`Self::put_comment_down`] in every window. What none of them went on with stays as it is.
     pub fn put_comments_down(&mut self) {
-        let windows: Vec<WindowId> = self.snapshot.writing.keys().copied().collect();
+        let windows = self.snapshot.writing.keys().filter(|window| !self.closed.contains(window));
+        let windows: Vec<WindowId> = windows.copied().collect();
         windows.into_iter().for_each(|window| drop(self.put_comment_down(window)));
     }
 

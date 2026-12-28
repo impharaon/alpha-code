@@ -124,6 +124,12 @@ impl HostCore {
         }
     }
 
+    /// The application ends: what is being written on lines is with them, in every window.
+    pub(in crate::application) fn put_comments_down(&mut self) {
+        self.windows.ids().into_iter().for_each(|window| self.hold_comment(window));
+        self.conversation.put_comments_down();
+    }
+
     /// `window` opens something of the changes of `session`: what it writes about those of another chat stays there.
     pub(super) fn leave_other_comment(&mut self, window: WindowId, session: &SessionId) {
         if self.conversation.snapshot().writing_in(window).is_some_and(|writing| !writing.is_in(session)) {

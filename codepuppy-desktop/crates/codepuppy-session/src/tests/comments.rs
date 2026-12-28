@@ -466,3 +466,24 @@ fn what_is_being_written_goes_only_with_its_own_draft() {
         (Some("before"), vec![String::from("since")])
     );
 }
+
+/// A window is closed, or all of them with the application, while a comment is written.
+#[test]
+fn what_is_being_written_is_with_its_line_when_the_window_is_gone() {
+    let (chat, next) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let begun = |text: &str| {
+        let mut sessions = started();
+        sessions.begin_comment(chat.clone(), line("a.ts", ChangeSide::New, 7, true, "x"), None);
+        sessions.type_comment(chat.window, text.to_owned());
+        sessions
+    };
+    for (text, kept) in [("看边界", vec![String::from("看边界")]), (" \n", Vec::new())] {
+        let mut sessions = begun(text);
+        sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
+        sessions.apply(Command::ChatShown { key: next.clone() }).unwrap();
+        assert_eq!((typed_in(&sessions, &chat), notes(&sessions, &next)), (None, kept.clone()));
+        let mut sessions = begun(text);
+        sessions.put_comments_down();
+        assert_eq!((typed_in(&sessions, &chat), notes(&sessions, &chat)), (None, kept));
+    }
+}

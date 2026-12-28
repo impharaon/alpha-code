@@ -30,6 +30,10 @@ impl ConversationScope {
     pub(in crate::application) fn give_up_comment(&mut self, window: WindowId) -> Option<CommentedLine> {
         self.session.give_up_comment(window).map(|writing| writing.line)
     }
+
+    pub(in crate::application) fn put_comments_down(&mut self) {
+        self.session.put_comments_down();
+    }
 }
 
 impl HostCore {

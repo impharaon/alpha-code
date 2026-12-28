@@ -681,3 +681,46 @@ fn a_comment_that_one_window_takes_away_is_still_written_in_the_other_one() {
         (vec![(String::from("main.rs:2 · \"old, rewritten\""), false)], Vec::new())
     );
 }
+
+/// A window is closed while a comment is written: what is typed is with its line in that chat, with what the input method
+/// still held, and is not sent.
+#[test]
+fn what_is_typed_on_a_line_outlives_its_window() {
+    use codepuppy_ui::host::Ime;
+    let world = World::new("review-comment-closed");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (host, mut rt) = window(&world, Some("site"));
+    let session = reviewed(&world, &mut rt, "acct_review_closed");
+    press(&mut rt, &way(4, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "检查");
+    ime(&mut rt, Ime::Preedit(String::from("边界"), None, Vec::new()));
+    let sent = world.engine.prompts();
+    host.close_window(rt.state.window());
+    drop(rt);
+    let mut rt = opened(host.open_window(Surface::Conversation).headless(WIDE, Env::new(false, 2.0)));
+    open_chat(&world, &rt, "/site", &session);
+    until(&mut rt, "what was typed", |rt| chips(rt) == [(String::from("main.rs:2 · \"检查边界\""), false)]);
+    assert_eq!(world.engine.prompts(), sent, "nobody sent it");
+}
+
+/// The application ends while a comment is written: the next start has it.
+#[test]
+fn what_is_typed_on_a_line_outlives_the_application() {
+    use codepuppy_ui::host::Ime;
+    let world = World::new("review-comment-ended");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (host, mut rt) = window(&world, Some("site"));
+    let session = commented(&world, &mut rt, "acct_review_ended_app");
+    change_comment(&mut rt);
+    type_text(&mut rt, "，再看");
+    ime(&mut rt, Ime::Preedit(String::from("一遍"), None, Vec::new()));
+    let sent = world.engine.prompts();
+    host.shutdown(PATIENCE);
+    drop((host, rt));
+    let (_host, mut rt) = window(&world, Some("site"));
+    open_chat(&world, &rt, "/site", &session);
+    until(&mut rt, "the comment", |rt| chips(rt).len() == 1);
+    assert_eq!(chips(&rt)[0].0, "main.rs:2 · \"old，再看一遍\"");
+    assert_eq!(world.engine.prompts(), sent, "nobody sent it");
+}

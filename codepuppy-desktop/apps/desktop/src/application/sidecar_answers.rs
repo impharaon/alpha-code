@@ -718,7 +718,7 @@ impl SidecarAnswers {
     /// page may have been open for days. Where it does not answer, what was read last counts.
     fn ask_catalog(&self, admitted: &AdmittedAnswer) {
         let freshness = || self.freshness.lock().unwrap_or_else(PoisonError::into_inner);
-        if !freshness().is_due(false, self.clock.monotonic()) {
+        if !freshness().is_due(true, self.clock.monotonic()) {
             return;
         }
         // One that is connected to no catalog has none to ask.

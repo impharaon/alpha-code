@@ -802,10 +802,11 @@ impl Platform {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
     }
 
-    /// Every request in order but those for the list of the providers: every start asks for it, whoever is
-    /// signed in.
+    /// Every request in order but those for the list of the providers and the catalog of the extensions: every start
+    /// asks for them, whoever is signed in.
     pub fn asked_on_purpose(&self) -> Vec<(String, Option<String>)> {
-        self.state().asked.iter().filter(|(line, _)| line != PROVIDER_LIST_LINE).cloned().collect()
+        let is_of_a_start = |line: &str| line == PROVIDER_LIST_LINE || line.starts_with("GET /catalog/");
+        self.state().asked.iter().filter(|(line, _)| !is_of_a_start(line)).cloned().collect()
     }
 
     /// Whose credentials the requests for `line` carried.

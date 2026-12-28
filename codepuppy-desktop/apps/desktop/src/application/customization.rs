@@ -58,6 +58,8 @@ pub(super) struct ExtensionsScope {
     is_read: bool,
     /// How the catalog was asked last what it has, for a page or for an engine.
     asked: Arc<Mutex<CatalogFreshness>>,
+    /// It is being asked without anybody having pressed for it.
+    reads_catalog: bool,
     /// The installs the user allowed on their cards in chats. An engine asks for each once it has the answer.
     allowed: Arc<Mutex<AllowedInstalls>>,
     /// Whether a window showed the page as the host's loop last turned.
@@ -340,8 +342,6 @@ struct Press {
     /// Who was signed in as it was made.
     account: AccountEpoch,
     number: u64,
-    /// Nobody pressed: the host asks by itself, and a failure is told where the page needs what is missing.
-    is_quiet: bool,
 }
 
 /// What the extensions do for their own receipts.
@@ -467,6 +467,7 @@ impl ExtensionsScope {
             seen: 0,
             is_read: !is_staged,
             asked: Arc::default(),
+            reads_catalog: false,
             allowed: Arc::default(),
             is_open: false,
             host: Arc::new(Mutex::new(host)),
@@ -820,13 +821,45 @@ impl ExtensionsScope {
                         move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.accept_catalog(&candidate, clock);
                     effects.go_on(own.step(press, accept, move |own, (), _| {
                         own.catalog_asked(true);
-                        Step::Ends((!press.is_quiet).then(|| found_new(&own.view, project.as_ref())))
+                        Step::Ends(Some(found_new(&own.view, project.as_ref())))
                     }));
                     Step::GoesOn
                 },
             ));
             Step::GoesOn
         })
+    }
+
+    /// Reads what is published now without anybody having pressed for it: nobody waits for the answer or hears that there
+    /// was none. What was taken back is known from then on, and a page that has no catalog to show says so itself.
+    fn read_catalog(&self) -> Job<Self> {
+        let ask = self.view_step(
+            |host| host.catalog_fetch(),
+            |own, fetch, effects| {
+                let Ok(fetch) = fetch else {
+                    own.catalog_read(false);
+                    return None;
+                };
+                let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
+                let fetch = Job::on(lane, move || {
+                    let found = fetch.run(clock.as_ref(), || true);
+                    let accept =
+                        move |host: &mut ExtensionsHost| found.and_then(|it| host.accept_catalog(&it, clock.as_ref()));
+                    let settle: Settle<Self> = Box::new(move |own, _, effects| {
+                        let accept = own.view_job(accept, |own, accepted| {
+                            own.catalog_read(accepted.is_ok());
+                            None
+                        });
+                        effects.go_on(accept.if_lost(|own, _, _| own.catalog_read(false)));
+                        None
+                    });
+                    settle
+                });
+                effects.go_on(fetch.within(&[]).if_lost(|own, _, _| own.catalog_read(false)));
+                None
+            },
+        );
+        ask.if_lost(|own, _, _| own.catalog_read(false))
     }
 
     /// Asks the user to sign in with the service of the connector `part`, or of the first that waits
@@ -1118,7 +1151,7 @@ impl Own<'_, ExtensionsScope> {
     fn press(&mut self, window: WindowId, account: AccountEpoch) -> Result<Press, HostError> {
         let (scope, _) = self.both(window).ok_or(HostError::UnknownWindow)?;
         scope.presses += 1;
-        Ok(Press { window, account, number: scope.presses, is_quiet: false })
+        Ok(Press { window, account, number: scope.presses })
     }
 
     /// Says how `press` went.
@@ -1145,6 +1178,12 @@ impl Own<'_, ExtensionsScope> {
         self.asked().record(at, is_good);
     }
 
+    /// [`Self::catalog_asked`] without anybody having pressed for it.
+    fn catalog_read(&mut self, is_good: bool) {
+        self.reads_catalog = false;
+        self.catalog_asked(is_good);
+    }
+
     /// Settles one step of `press`: `then` goes on with what it came to, or the window hears how the press
     /// ended. A press of an account that has gone ends there and says nothing.
     fn settle_step<T>(
@@ -1169,7 +1208,7 @@ impl Own<'_, ExtensionsScope> {
                 if awaited == Some(&Awaited::Catalog) {
                     self.catalog_asked(false);
                 }
-                (None, (!press.is_quiet).then(|| error.into()))
+                (None, Some(error.into()))
             }
         };
         self.answer(press, said);
@@ -1338,28 +1377,37 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks what is published now as a window opens the page, unless that was asked a moment ago. The page
-    /// shows what was published last until the answer is there.
+    /// Asks what is published now: once after the start, whatever page is open, and as a window opens the page, unless
+    /// that was asked a moment ago. The page shows what was published last until the answer is there. A start without
+    /// a window ends with its task and asks nothing.
     fn keep_catalog(&mut self) {
         let window = self.windows.on_page(Surface::Customization).into_iter().next();
         if let Some(window) = window {
             self.tell_ended_notice(window);
         }
         let was_open = std::mem::replace(&mut self.extensions.is_open, window.is_some());
-        let Some(window) = window.filter(|_| self.extensions.is_read) else { return };
-        if !was_open {
+        if !self.extensions.is_read {
+            return;
+        }
+        let is_opened = window.is_some() && !was_open;
+        if is_opened {
             self.reread_unread();
         }
-        if !self.extensions.asked().is_due(was_open, self.kernel.clock.monotonic()) || is_checking(&self.windows) {
+        let is_drawn = self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_some();
+        let is_due = self.extensions.asked().is_due(is_opened, self.kernel.clock.monotonic());
+        if !is_drawn || !is_due || self.is_checking_catalog() {
             return;
         }
         // A lane that is full is asked again with the next turn.
-        if let Ok(press) = self.press_in(window) {
-            let press = Press { is_quiet: true, ..press };
-            let project = self.chat_project(window).map(|(project, ..)| project);
-            let refresh = self.extensions.refresh_catalog(press, project);
-            self.begin_press(press, Awaited::Catalog, refresh).ok();
+        let read = self.extensions.read_catalog();
+        if self.submit(read).is_ok() {
+            self.extensions.reads_catalog = true;
+            self.kernel.redraw();
         }
+    }
+
+    fn is_checking_catalog(&self) -> bool {
+        self.extensions.reads_catalog || self.windows.values().any(|state| state.parts.extensions().is_checking())
     }
 
     /// Takes back what the pages told long enough. Whether there was something.
@@ -1696,9 +1744,7 @@ impl HostCore {
         self.submit(first)?;
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
             page.waiting.insert(press.number, awaited);
-            if !press.is_quiet {
-                (page.said, page.said_until) = (None, None);
-            }
+            (page.said, page.said_until) = (None, None);
         }
         self.windows.redraw(window);
         Ok(())
@@ -1803,17 +1849,13 @@ impl HostCore {
             project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
             asked: self.extensions.view.consents.get(&window),
             is_signed_in: self.account.signed_in().is_some(),
-            is_checking: is_checking(&self.windows),
+            is_checking: self.is_checking_catalog(),
             locale: self.kernel.locale,
         };
         let mut props = customization_binding::props(&facts, state.parts.extensions());
         props.cloud_tasks = self.cloud_task_views(window);
         props
     }
-}
-
-fn is_checking(windows: &WindowManager) -> bool {
-    windows.values().any(|state| state.parts.extensions().is_checking())
 }
 
 /// What the catalog has that is new for the packages installed for every project and for `project`.
@@ -3095,10 +3137,16 @@ mod tests {
 
     /// The first frame of a [staged start](Desk::staged), and all that comes after it.
     fn goes_on(host: &DesktopHost) -> Runtime<WindowShell> {
-        let mut rt = host.open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
+        let mut rt = draws(host, Surface::Customization);
+        settle(&mut rt);
+        rt
+    }
+
+    /// The first frame of a [staged start](Desk::staged), which shows `page`.
+    fn draws(host: &DesktopHost, page: Surface) -> Runtime<WindowShell> {
+        let mut rt = host.open_window(page).headless((960.0, 4000.0), Env::new(false, 2.0));
         rt.frame(0.0);
         host.schedule_l2_restore();
-        settle(&mut rt);
         rt
     }
 
@@ -6140,6 +6188,61 @@ mod tests {
         refresh(&mut rt);
         install_first(&mut rt);
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
+    }
+
+    /// What was taken back while the application was closed is known after the start, whatever page is open. It is asked
+    /// for once, holds up nothing and is told to nobody, and a page that opens a moment later does not ask again. A start
+    /// that reaches nobody is as before; only then the page asks as it opens.
+    #[test]
+    fn a_start_learns_what_was_taken_back_with_no_page_open_and_tells_nobody() {
+        let desk = Desk::new("read-at-start");
+        let offer = Offer::connector(false);
+        let (key, item) = (offer.key(), ItemRef { id: offer.key().id, scope: InstallScope::Global });
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        drop(rt);
+
+        let first = format!("{ORIGIN}/catalog/v2/channels/trust.json");
+        let is_gone = |rt: &Runtime<WindowShell>| {
+            host(rt).core.borrow().extensions.view.package(&key.id, &key.scope).map(|row| row.is_withdrawn)
+        };
+        let starts = || {
+            let host = desk.staged();
+            host.connect_customization(desk.services()).unwrap();
+            draws(&host, Surface::Conversation)
+        };
+        let opens = |rt: &mut Runtime<WindowShell>, page: Surface| host(rt).set_surface(rt.state.window(), page);
+
+        desk.web.publish(2, &[]);
+        let before = desk.web.times(&first);
+        let asked = || desk.web.times(&first) - before;
+        desk.web.stall(Some(first.clone()));
+        let mut rt = starts();
+        until(&mut rt, "nobody asks what is published", |_| asked() == 1);
+        // It is on its way: the page says so as it opens, and what is installed can be used meanwhile.
+        opens(&mut rt, Surface::Customization);
+        let off = CustomizationAction::ToggleEnabled { item, enabled: false };
+        host(&rt).customization_action(rt.state.window(), off).unwrap();
+        until(&mut rt, "the switch waits for it", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
+        assert_eq!((is_gone(&rt), host(&rt).core.borrow().is_checking_catalog()), (Some(false), true));
+        opens(&mut rt, Surface::Conversation);
+        desk.web.stall(None);
+        settle(&mut rt);
+        assert_eq!((is_gone(&rt), error(&rt)), (Some(true), None));
+        opens(&mut rt, Surface::Customization);
+        settle(&mut rt);
+        assert_eq!((asked(), notice(&rt), error(&rt)), (1, None, None));
+        drop(rt);
+
+        desk.web.files.lock().unwrap().clear();
+        let mut rt = starts();
+        settle(&mut rt);
+        settle(&mut rt);
+        assert_eq!((asked(), is_gone(&rt), error(&rt)), (2, Some(true), None), "nobody is reached");
+        opens(&mut rt, Surface::Customization);
+        settle(&mut rt);
+        assert_eq!((asked(), notice(&rt), error(&rt)), (3, None, None));
     }
 
     /// The ledger cannot be opened: a folder is in its place, until what this hands back is called.

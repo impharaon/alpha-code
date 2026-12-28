@@ -1375,9 +1375,9 @@ impl<'a> Run<'a> {
 }
 
 /// AC-14: a package the catalog takes back goes on where it is on. Once it is switched off nobody gets it going again,
-/// as a whole or by one of its parts, also when that was said while the application was closed, or when nobody can be
-/// asked any more. It can always be switched off and removed, what was not taken back is as before, and so is what was
-/// taken back by mistake.
+/// as a whole or by one of its parts, also when that was said while the application was closed, which the start learns
+/// though nobody opens the page, or when nobody can be asked any more. It can always be switched off and removed, what
+/// was not taken back is as before, and so is what was taken back by mistake.
 #[test]
 fn a_package_the_catalog_took_back_is_not_switched_on_again() {
     let machine = machine("chat-taken-back");
@@ -1433,9 +1433,15 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
 
     publisher.takes_back("notes");
     publisher.publishes(platform, &[&filing]);
+    let reads = || platform.count("GET /catalog/v2/channels/stable.json");
+    let before = reads();
     let mut run = Run::starts_again(&machine, &session);
+    run.wait("the catalog of today", |rt| reads() > before && host_of(rt).pending_background_jobs() == 0);
+    // Whoever opens the page reaches nobody.
+    platform.state().offline = true;
     run.shows_packages();
-    run.wait("that it was taken back", is_marked_gone);
+    assert!(is_marked_gone(&run.rt), "nobody said that it was taken back");
+    platform.state().offline = false;
     assert_eq!(run.gets(), all, "what is on goes on, taken back while the application was closed");
     run.switches("notes");
     assert_eq!(run.gets(), other);

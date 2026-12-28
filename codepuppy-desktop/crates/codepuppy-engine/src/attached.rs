@@ -157,15 +157,19 @@ pub fn copy_as_pressed(
     submission.parts.iter().find_map(|part| {
         let PromptPartSnapshotV1::File { url, filename, .. } = part else { return None };
         let (path, was) = attached_at(part).zip(at_press.get(url))?;
-        if is_copied(submission, part)
-            || record_of(&path, folder, &submission.message_id).is_err()
-            || is_still_at(url, *was)
-        {
+        if is_copied(submission, part) || record_of(&path, folder, &submission.message_id).is_err() {
             return None;
         }
-        if let Some(copy) = copy_in(submission, &path) {
-            fs::remove_file(folder.join(OWN_DIRECTORY).join(copy)).ok();
+        let copy = copy_in(submission, &path).map(|copy| folder.join(OWN_DIRECTORY).join(copy));
+        let is_it = match (&copy, was.read) {
+            // The file may have been another one while it was copied, whatever it is again by now.
+            (Some(copy), Some(read)) => file_revision(copy, MAX_COMPARED_BYTES).is_ok_and(|copied| copied == read),
+            _ => is_still_at(url, *was),
+        };
+        if is_it {
+            return None;
         }
+        copy.and_then(|copy| fs::remove_file(copy).ok());
         filename.clone().or_else(|| Some(path.file_name()?.to_string_lossy().into_owned()))
     })
 }
@@ -502,6 +506,46 @@ mod tests {
             read == Some(Sha256Digest::hash_bytes(&fs::read(file).unwrap()))
         };
         assert_eq!([is_told(&files[0]), is_told(&files[1])], [false, true]);
+    }
+
+    /// A document is another one while it is copied, and what it was before again right after. What was copied is not what was
+    /// sent, whatever the file is by then: there is no copy of it, or the right one.
+    #[test]
+    fn a_copy_is_told_by_what_is_in_it_and_not_by_the_file() {
+        let mut wrong = 0;
+        for attempt in 0..10 {
+            let folder = Folder::new(&format!("while-copied-{attempt}"));
+            let (work, file) = (folder.0.join("work"), folder.file("a.docx"));
+            let url = format!("file://{}", file.display());
+            let sent = PromptSubmissionSnapshot {
+                message_id: message(),
+                session_id: None,
+                directory: CanonicalDirectory::new(work.to_str().unwrap()).unwrap(),
+                delivery: PromptDelivery::Queue,
+                text: String::new(),
+                parts: vec![PromptPartSnapshotV1::File { mime: String::new(), url: url.clone(), filename: None }],
+                agent: None,
+                tier: None,
+                model: None,
+                variant: None,
+            };
+            let at_press = read_as_pressed(&BTreeMap::from([(url.clone(), version_now(&url, None).unwrap())]));
+            fs::write(&file, "never sent").unwrap();
+            let copy = work.join(OWN_DIRECTORY).join(copy_in(&sent, &file).unwrap());
+            let told = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    let is_copied = || fs::read(copy.with_file_name(".part")).is_ok_and(|copied| !copied.is_empty());
+                    while !is_copied() && std::time::Instant::now() < until {}
+                    fs::write(&file, "a.docx").unwrap();
+                });
+                copy_as_pressed(&sent, &at_press)
+            });
+            let copied = fs::read_to_string(&copy).ok();
+            let right = if told.is_some() { None } else { Some("a.docx") };
+            wrong += usize::from(copied.as_deref() != right);
+        }
+        assert_eq!(wrong, 0);
     }
 
     /// What is known of a file is that as long as the system says the same of it. Of one it says something else of only what

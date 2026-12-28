@@ -404,8 +404,8 @@ pub trait EngineLossWatcher: Send + Sync {
     fn engine_lost(&self, generation: EngineGeneration);
 }
 
-/// Settles what hung on the engines before a start ([`LazyEngine::settle_first_with`]).
-type SettleFirst = dyn Fn(&EngineStart) + Send + Sync;
+/// Settles what hung on the engines before the one that is to start ([`LazyEngine::settle_first_with`]).
+type SettleFirst = dyn Fn(&EpochFence) + Send + Sync;
 
 /// How long an engine that was out of date before anybody got it has to end.
 const SUPERSEDED_GRACE_MS: u32 = 5_000;
@@ -452,7 +452,8 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
             };
             self.generations.starting(start.generation, context);
             if let Some(settle) = self.generations.settles_first.get() {
-                settle(&start);
+                let (account_epoch, engine_generation) = (start.account_epoch, start.generation);
+                settle(&EpochFence { account_epoch, engine_generation, workspace_id: None });
             }
             let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.not_started(&start))?;
             self.note_readiness(ports.live.as_ref());
@@ -1110,10 +1111,10 @@ impl LazyEngine {
         }
     }
 
-    /// Has `settle` called before each start. An engine is given what the user allowed as it starts, and keeps that: what
-    /// nobody knows the end of, because the engine it hung on is gone, is decided before the next one reads it. Every
-    /// start waits for this, so it waits for no engine.
-    pub(crate) fn settle_first_with(&self, settle: impl Fn(&EngineStart) + Send + Sync + 'static) {
+    /// Has `settle` called before each start, with the fence of the engine that comes. That is given what the user allowed
+    /// as it starts, and keeps it: what nobody knows the end of, because the engine it hung on is gone, is decided before
+    /// the next one reads it. Every start waits for this, so it waits for no engine.
+    pub(crate) fn settle_first_with(&self, settle: impl Fn(&EpochFence) + Send + Sync + 'static) {
         // The host hands it over once.
         self.generations.settles_first.set(Box::new(settle)).ok();
     }

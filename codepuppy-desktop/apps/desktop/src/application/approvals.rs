@@ -623,10 +623,9 @@ impl HostCore {
         let desk = Arc::clone(&self.approvals.desk);
         // Without one: what was written about a tool is taken back once an engine runs that keeps it.
         let stores = DeskStores { engine: None, replies: None, ..self.desk_stores() };
-        engines.settle_first_with(move |start| {
-            let (account_epoch, engine_generation) = (start.account_epoch, start.generation);
+        engines.settle_first_with(move |next| {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
-            desk.engine_starts(&EpochFence { account_epoch, engine_generation, workspace_id: None });
+            desk.engine_starts(next);
             stores.settle(&mut desk);
         });
     }

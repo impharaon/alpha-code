@@ -719,6 +719,7 @@ impl Shown<'_> {
             CloudJobState::Completed => {}
             CloudJobState::Failed => return self.said("没能完成", "It could not be completed"),
             CloudJobState::Cancelled => return self.said("这次运行已停止", "This run was stopped"),
+            CloudJobState::Gone => return self.word(Message::CloudTaskGone),
             _ => return self.said("正在运行", "Running now"),
         }
         let is_first = run.answer.as_ref().is_some_and(|answer| answer.text.is_none());

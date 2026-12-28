@@ -372,10 +372,11 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         })
     );
 
-    // 4. CloudRun::with_queried_state maps 404 -> Failed, transient -> kept, terminal -> never regresses.
+    // 4. CloudRun::with_queried_state maps 404 -> Gone, transient -> kept, terminal -> never regresses.
     let active = run("job_q", START, CloudJobState::Running);
     assert_eq!(active.clone().with_queried_state(Err(false)).state, CloudJobState::Running);
-    assert_eq!(active.with_queried_state(Err(true)).state, CloudJobState::Failed);
+    let gone = active.with_queried_state(Err(true));
+    assert!(gone.state == CloudJobState::Gone && gone.is_settled(), "{gone:?}");
     let ended = run("job_done", START, CloudJobState::Completed);
     assert_eq!(ended.with_queried_state(Ok(CloudJobState::Running)).state, CloudJobState::Completed);
 }

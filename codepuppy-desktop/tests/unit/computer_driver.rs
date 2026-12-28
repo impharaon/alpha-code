@@ -191,6 +191,22 @@ fn nothing_runs_before_the_first_call_and_nothing_after_the_last_start_is_taken_
     assert_eq!((bench.running(), folder.exists()), (0, false));
 }
 
+/// Nobody can tell whether something the driver let go of has ended. Whoever takes the last start back hears that as often
+/// as they ask, until it has, also when the driver itself is long gone.
+#[test]
+fn what_the_driver_let_go_of_is_there_until_it_is_known_to_have_ended() {
+    let bench = Bench::new("unended");
+    assert_eq!(bench.calls("a", "click")["ok"], true);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let over = Arc::clone(&is_over);
+    bench.host.lets_go(move || if over.load(Ordering::SeqCst) { EndState::Ended } else { EndState::Unknown });
+    let asks = || bench.host.take_back([&bench.identity]).tell_all();
+    let still = [asks(), asks()];
+    assert_eq!((still, bench.running()), ([EndState::Unknown; 2], 0));
+    is_over.store(true, Ordering::SeqCst);
+    assert_eq!((asks(), bench.host.over.is_empty()), (EndState::Ended, true));
+}
+
 #[test]
 fn the_driver_measures_nothing_and_writes_no_file_it_is_asked_for() {
     let bench = Bench::new("spec");

@@ -93,6 +93,22 @@ pub(crate) fn credential_of<'a>(key: &str, option: &Value, secrets: &'a [Value])
     secrets.iter().find(|need| id(need).is_some_and(|id| Some(id) == by_default) || targeted(need)).and_then(id)
 }
 
+/// What the definition of a package says of the credential `id` among its `secrets`, in the field `field`.
+fn said<'a>(secrets: &'a [Value], id: &str, field: &str) -> Option<&'a str> {
+    let need = secrets.iter().find(|need| need.get("id").and_then(Value::as_str) == Some(id))?;
+    need.get(field).and_then(Value::as_str)
+}
+
+/// The part of a package that has its credential `id`; `None` where that is for the package as a whole.
+pub(crate) fn part_of<'a>(secrets: &'a [Value], id: &str) -> Option<&'a str> {
+    said(secrets, id, "componentId").filter(|part| *part != "$package")
+}
+
+/// What a package calls its credential `id`, or else that.
+pub(crate) fn name_of<'a>(secrets: &'a [Value], id: &'a str) -> &'a str {
+    said(secrets, id, "label").filter(|name| !name.is_empty()).unwrap_or(id)
+}
+
 /// The settings of a package with these options and credentials: the options first, then the credentials
 /// that belong to none of them.
 pub fn settings(options: Option<&Map<String, Value>>, secrets: &[Value]) -> Vec<Setting> {

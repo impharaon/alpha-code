@@ -41,6 +41,8 @@
 //! * [`governance`]: what becomes of an install that is asked for.
 //! * [`assistant`]: what the assistant finds in the catalog, and what an install of it brings along.
 //! * [`chat_install`]: the installs the assistant asks for, what the user agreed to and what became of them.
+//! * [`install_desk`]: the installs that wait for the user or are on their way, one of each at a time.
+//! * [`wants`]: what an installed package wants of the user, and whether it has it.
 //! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
@@ -72,6 +74,7 @@ pub mod foreign_import;
 pub mod governance;
 pub mod host_code;
 pub mod in_use;
+pub mod install_desk;
 pub mod kept_catalog;
 pub mod key;
 pub mod known;
@@ -93,6 +96,7 @@ mod sha256;
 pub mod skill_consent;
 pub mod standing;
 pub mod supervisor;
+pub mod wants;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};

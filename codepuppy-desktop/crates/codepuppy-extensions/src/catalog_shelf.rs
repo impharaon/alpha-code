@@ -7,8 +7,10 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::{ContentDigest, PackageId};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
+use crate::assistant::{self, Found};
 use crate::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use crate::catalog_trust::{CatalogTrustState, CoherentCatalogSet, SignatureVerifierPort, TrustRoot, version_less};
+use crate::chat_install::ChatInstallFailure;
 use crate::definition::PackageDefinition;
 use crate::kept_catalog::KeptCatalog;
 
@@ -61,6 +63,28 @@ impl CatalogShelf {
         let (set, packages) = self.held.as_ref()?;
         let package = packages.iter().find(|package| package.definition.id.as_str() == id)?;
         Some(Offer { package: Arc::clone(package), set: Arc::clone(set) })
+    }
+
+    /// Whether what is listed as `definition` can be installed: it is not denied, and it has no name that this
+    /// application uses itself.
+    fn is_installable(&self, definition: &PackageDefinition) -> bool {
+        !self.is_denied(definition) && definition.check_names().is_ok()
+    }
+
+    /// The package `id` for whoever asks for it in a chat, or why nobody can say what an install of it would be of.
+    pub fn offer_in_chat(&self, id: &str) -> Result<Offer, ChatInstallFailure> {
+        if !self.has_catalog() {
+            return Err(ChatInstallFailure::SourceUnreachable);
+        }
+        let offer = self.offer(id).filter(|offer| self.is_installable(&offer.package.definition));
+        offer.ok_or(ChatInstallFailure::UnknownId)
+    }
+
+    /// Those that can be installed and fit `query`, in `language`, the best first. `None` where there is no catalog to
+    /// look in, which is not that nothing fits.
+    pub fn search(&self, query: &str, language: &str) -> Option<Vec<Found>> {
+        let listed = self.packages().iter().filter(|package| self.is_installable(&package.definition));
+        self.has_catalog().then(|| assistant::search(listed, query, language))
     }
 
     /// Offers what was `kept` of an earlier refresh. `seen` says how far a document had gone by then: a publication

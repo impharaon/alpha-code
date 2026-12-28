@@ -1,13 +1,21 @@
 //! What the assistant's tools ask about packages, as those tools write it, and the answers as they read them.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
+use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_extensions::assistant::{InstallPlan, Reaches, search};
 use codepuppy_extensions::catalog::{CatalogPackage, PluginCatalog};
-use codepuppy_extensions::chat_install::ChatInstallFailure;
+use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, Goes, InstallFailure, InstallFault};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::governance::InstallSubject;
+use codepuppy_extensions::install_desk::InstallAnswer;
+use codepuppy_extensions::settings::SettingKind;
 use codepuppy_extensions::standing::{ConnectorWait, Held, Standing, Unagreed, Works};
 use codepuppy_extensions::supervisor::TripReason;
+use codepuppy_extensions::wants::{Want, Wanted};
+use codepuppy_storage::{RuntimeEntry, RuntimePackage, RuntimeScope};
 
 use super::packages::{answered, taken};
 use super::*;
@@ -23,6 +31,36 @@ fn published() -> Vec<Arc<CatalogPackage>> {
 
 fn package(id: &str) -> Arc<CatalogPackage> {
     published().into_iter().find(|package| package.definition.id.as_str() == id).unwrap()
+}
+
+/// An installed package with these entries, each with the name the engine has for it.
+fn installed(entries: &[(Value, Option<&str>)]) -> RuntimePackage {
+    let entry = |(entry, host_name): &(Value, Option<&str>)| RuntimeEntry {
+        entry: entry.clone(),
+        host_name: host_name.map(str::to_owned),
+        enabled: true,
+        tripped: false,
+        host_code: None,
+    };
+    RuntimePackage {
+        package_id: String::from("package:github"),
+        provider: String::from("codepuppy"),
+        name: String::from("github"),
+        scope: RuntimeScope::Global,
+        manifest_digest: Sha256Digest::hash_bytes(b"github"),
+        package_root: String::from("/packages/github"),
+        executables: None,
+        plugin_data: String::from("/data/github"),
+        host_code: false,
+        entries: entries.iter().map(entry).collect(),
+        secrets: Vec::new(),
+        option_defs: None,
+        defaults: None,
+        mcp_versions: None,
+        options: BTreeMap::new(),
+        secret_refs: BTreeMap::new(),
+        grants: Vec::new(),
+    }
 }
 
 /// The question number 7 `built` by the function of that name in `codepuppy-sidecar-messages.ts`.
@@ -79,6 +117,40 @@ fn a_search_is_answered_with_what_was_found_and_with_every_place_that_said_nothi
 }
 
 #[test]
+fn a_search_says_where_nobody_looked_and_that_there_is_no_catalog_is_not_that_nothing_fits() {
+    let packages = published();
+    let is_on = |id: &PackageId| (id.as_str() == "mcp:git").then_some(false);
+    let of = |found| SearchResult::of_catalog(String::from("search-1"), String::from("git"), found, is_on);
+    let elsewhere = [
+        PackagePlace::ClaudeMarketplace,
+        PackagePlace::CodexMarketplace,
+        PackagePlace::OpencodeNpm,
+        PackagePlace::McpRegistry,
+    ];
+    let silent = |source, reason, detail: &str| PlaceAsked::Failed { source, reason, detail: detail.to_owned() };
+    let asked = |catalog| {
+        let nobody = |place| silent(place, PlaceFault::Network, "This app does not search there");
+        [catalog].into_iter().chain(elsewhere.map(nobody)).collect::<Vec<_>>()
+    };
+
+    let found = search(&packages, "git", "zh");
+    let result = of(Some(found.clone()));
+    assert_eq!((result.search_id.as_str(), result.query.as_str()), ("search-1", "git"));
+    let matched = found.len();
+    assert_eq!(result.sources, asked(PlaceAsked::Ok { source: PackagePlace::Catalog, matched, skipped: 0 }));
+    let candidates = found.into_iter().map(|found| {
+        let installed = is_on(&found.id);
+        Candidate::of(found, installed)
+    });
+    assert_eq!(result.candidates, candidates.collect::<Vec<_>>());
+    let none = of(Some(Vec::new()));
+    assert_eq!(none.sources[0], PlaceAsked::Ok { source: PackagePlace::Catalog, matched: 0, skipped: 0 });
+    let gone = of(None);
+    let catalog = silent(PackagePlace::Catalog, PlaceFault::Format, "Customization catalog is unavailable");
+    assert_eq!((gone.sources, gone.candidates), (asked(catalog), Vec::new()));
+}
+
+#[test]
 fn an_install_card_is_told_what_it_is_about_or_that_nobody_knows() {
     const KIND: &str = "codepuppy.hub.install-subject.request";
     // What the assistant says of the connector is carried, never the reason to answer nothing.
@@ -124,6 +196,120 @@ fn an_install_card_is_told_what_it_is_about_or_that_nobody_knows() {
     assert_eq!(sent[1]["subject"]["needs"], json!(["sign-in"]));
     let ways: Vec<_> = sent[2]["subject"]["connects"].as_array().unwrap().iter().map(|way| &way["kind"]).collect();
     assert_eq!(ways, ["ports", "app", "container"]);
+}
+
+#[test]
+fn a_card_without_a_package_says_whether_there_is_none_or_nobody_can_tell() {
+    use ChatInstallFailure as Failure;
+    assert_eq!(InstallSubjectFailure::from(Failure::UnknownId), InstallSubjectFailure::UnknownEntry);
+    for failure in [Failure::SourceUnreachable, Failure::SourceChanged, Failure::TransactionFailed] {
+        assert_eq!(InstallSubjectFailure::from(failure), InstallSubjectFailure::Unavailable, "{failure:?}");
+    }
+}
+
+#[test]
+fn an_install_is_for_the_folder_of_the_chat_or_for_every_project() {
+    const KIND: &str = "codepuppy.hub.install.request";
+    let project = |scope: &str, directory: &str| {
+        let message = json!({ "message": { "type": KIND, "id": 7, "requestId": "install_0001", "directory": directory,
+            "sessionID": "ses_1", "agent": "build", "ref": { "kind": "id", "id": "mcp:git" }, "scope": scope } });
+        let Ok(SidecarInbound::HubInstall(request)) = taken(KIND, message) else { panic!() };
+        request.project()
+    };
+    let folder = CanonicalDirectory::new("/work/repo").unwrap();
+    assert_eq!(project("this-project", "/work/repo"), Ok(Some(folder)));
+    assert_eq!(project("this-project", "repo"), Err(HubInstallRefusal::Invalid), "nobody knows which folder that is");
+    assert_eq!([project("all-projects", "/work/repo"), project("all-projects", "repo")], [Ok(None), Ok(None)]);
+}
+
+/// What the packages say of an install whose address did not answer.
+#[derive(Clone, Debug)]
+struct Unreached;
+
+impl fmt::Display for Unreached {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("the address could not be reached")
+    }
+}
+
+impl InstallFailure for Unreached {
+    fn fault(&self) -> InstallFault {
+        InstallFault::OutOfReach
+    }
+}
+
+#[test]
+fn an_install_of_a_chat_is_told_with_what_came_of_it() {
+    let git = PackageId::new("mcp:git").unwrap();
+    let subject = InstallSubject { id: git.clone(), digest: Sha256Digest::hash_bytes(b"git"), project: None };
+    let parts =
+        || vec![InstalledPart { kind: "mcp", host_name: String::from("git"), source_name: String::from("Git") }];
+    let record = || HubRequestRecord::submitted(String::from("install_0001"), String::from("Git"));
+    let on_its_way = |end: fn(InstallAnswer<Unreached>)| {
+        let answer = InstallAnswer::default();
+        let goes = Goes::OnItsWay(subject.clone(), answer.awaited());
+        end(answer);
+        goes
+    };
+    for (goes, told) in [
+        (Goes::WasThere(subject.clone()), record().installed(&git, parts(), true)),
+        (on_its_way(InstallAnswer::installed), record().installed(&git, parts(), false)),
+        (on_its_way(std::mem::forget), record()),
+        (
+            on_its_way(|answer| answer.failed(Unreached)),
+            record().failed(ChatInstallFailure::SourceUnreachable, Unreached.to_string()),
+        ),
+        (
+            Goes::Nowhere(ChatInstallFailure::UnknownId, String::from("not offered")),
+            record().failed(ChatInstallFailure::UnknownId, String::from("not offered")),
+        ),
+    ] {
+        let case = format!("{goes:?}");
+        let install = ChatInstall { asked: (), name: String::from("Git"), goes };
+        let parts_of = |of: &InstallSubject| if *of == subject { parts() } else { Vec::new() };
+        assert_eq!(HubRequestRecord::of(String::from("install_0001"), &install, parts_of), told, "{case}");
+    }
+}
+
+#[test]
+fn the_parts_of_a_package_are_told_by_the_names_the_engine_has_for_them() {
+    let entry = |kind: &str, name: &str| json!({ "kind": kind, "id": format!("{kind}:{name}"), "sourceName": name });
+    let package = installed(&[
+        (entry("mcp", "github"), Some("github_2")),
+        (entry("skill", "triage"), Some("triage")),
+        // The engine has no name of its own for either.
+        (entry("cloud", "review"), None),
+        (entry("hook", "before"), None),
+        // One a later version may bring.
+        (entry("widget", "board"), Some("board")),
+    ]);
+    let part = |kind, host: &str, source: &str| InstalledPart {
+        kind,
+        host_name: host.to_owned(),
+        source_name: source.to_owned(),
+    };
+    assert_eq!(InstalledPart::all_of(&package), [part("mcp", "github_2", "github"), part("skill", "triage", "triage")]);
+
+    let is = || Readiness::of(&standing(|is| is.works = Works::Yes), Vec::new(), 0, false);
+    let told = package.entries.iter().filter_map(|entry| PartDiagnosis::of(entry, is())).collect::<Vec<_>>();
+    let diagnosis = |kind: &'static str, id: &str, name: &str| PartDiagnosis {
+        component_id: id.to_owned(),
+        kind,
+        enabled: true,
+        name: name.to_owned(),
+        is: is(),
+    };
+    assert_eq!(
+        told,
+        [
+            diagnosis("mcp", "mcp:github", "github_2"),
+            diagnosis("skill", "skill:triage", "triage"),
+            diagnosis("cloud", "cloud:review", "review"),
+        ],
+        "a diagnosis knows no hooks"
+    );
+    let off = RuntimeEntry { enabled: false, ..package.entries[0].clone() };
+    assert!(PartDiagnosis::of(&off, is()).is_some_and(|part| !part.enabled));
 }
 
 #[test]
@@ -194,6 +380,65 @@ fn a_tool_is_told_what_a_package_still_wants_but_nothing_the_user_typed() {
     assert_eq!(parsed_by(&sent.clone().map(|sent| ("parsePackageAuthorizationReply", sent))), sent);
     let kinds: Vec<_> = sent[0]["result"]["items"].as_array().unwrap().iter().map(|item| &item["kind"]).collect();
     assert_eq!(kinds, ["secret", "mcp-oauth", "option"]);
+}
+
+#[test]
+fn what_a_package_wants_is_told_of_the_part_it_is_for_by_the_name_the_engine_has_for_that() {
+    let package =
+        installed(&[(json!({ "kind": "mcp", "id": "mcp:github", "sourceName": "github" }), Some("github_2"))]);
+    let want = |part: Option<&str>, id: &str, is_there, what| Want {
+        part: part.map(str::to_owned),
+        id: id.to_owned(),
+        label: format!("The {id}"),
+        is_there,
+        what,
+    };
+    let option = |kind, required, sensitive| Wanted::Option { kind, help: String::from("Which"), required, sensitive };
+    let wants = vec![
+        want(Some("mcp:github"), "login", true, Wanted::SignIn),
+        want(Some("mcp:gone"), "login", false, Wanted::SignIn),
+        want(Some("mcp:github"), "token", true, Wanted::Key),
+        want(None, "spare", false, Wanted::Key),
+        want(None, "team", true, option(SettingKind::Text, true, false)),
+        want(None, "size", false, option(SettingKind::Number, false, false)),
+        want(None, "live", false, option(SettingKind::Switch, false, true)),
+    ];
+    let by = |component: &str, prerequisite: &str, service: &str, label: &str| WantedBy {
+        component_id: component.to_owned(),
+        prerequisite_id: prerequisite.to_owned(),
+        service_name: service.to_owned(),
+        label: label.to_owned(),
+    };
+    let own = |key: &str, value, required, sensitive, configured| AuthorizationItem::Option {
+        by: by("$package", &format!("package:github#option:{key}"), "GitHub", &format!("The {key}")),
+        key: key.to_owned(),
+        value,
+        description: String::from("Which"),
+        required,
+        sensitive,
+        configured,
+    };
+    let items = vec![
+        AuthorizationItem::McpOauth {
+            by: by("mcp:github", "login", "github_2", "The login"),
+            authenticated: true,
+            status: "connected",
+        },
+        AuthorizationItem::McpOauth {
+            by: by("mcp:gone", "login", "GitHub", "The login"),
+            authenticated: false,
+            status: "needs_auth",
+        },
+        AuthorizationItem::Secret { by: by("mcp:github", "token", "github_2", "The token"), saved: true },
+        AuthorizationItem::Secret { by: by("$package", "spare", "GitHub", "The spare"), saved: false },
+        own("team", "string", true, false, true),
+        own("size", "number", false, false, false),
+        own("live", "boolean", false, true, false),
+    ];
+    assert_eq!(
+        PackageAuthorizationReply::of(&package, "GitHub", wants),
+        PackageAuthorizationReply::known(String::from("package:github"), items)
+    );
 }
 
 fn standing(change: impl FnOnce(&mut Standing)) -> Standing {

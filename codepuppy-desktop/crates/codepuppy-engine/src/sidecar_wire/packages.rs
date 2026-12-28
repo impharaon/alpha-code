@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::entities::{CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageState};
 pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
@@ -84,6 +84,16 @@ pub struct HubInstallRequest {
 }
 
 impl HubInstallRequest {
+    /// The folder of the project it is for; `None` for all of them.
+    pub fn project(&self) -> Result<Option<CanonicalDirectory>, HubInstallRefusal> {
+        match self.scope {
+            InstallSubjectScope::AllProjects => Ok(None),
+            InstallSubjectScope::ThisProject => {
+                CanonicalDirectory::new(self.directory.clone()).map(Some).map_err(|_| HubInstallRefusal::Invalid)
+            }
+        }
+    }
+
     pub(super) fn check(self) -> Result<Self, WireError> {
         let named = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
         let id = self.request_id.as_bytes();

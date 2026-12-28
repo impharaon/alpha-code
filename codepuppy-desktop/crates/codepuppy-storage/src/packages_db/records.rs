@@ -24,6 +24,23 @@ pub enum LedgerScope {
 }
 
 impl LedgerScope {
+    /// That of `scope`, whose project is the folder `path`. `None` where the two are not of one kind.
+    pub fn of(scope: InstallScope, path: Option<CanonicalDirectory>) -> Option<Self> {
+        match (scope, path) {
+            (InstallScope::Global, None) => Some(Self::Global),
+            (InstallScope::Project { project_id: project }, Some(path)) => Some(Self::Project { project, path }),
+            (InstallScope::Global, Some(_)) | (InstallScope::Project { .. }, None) => None,
+        }
+    }
+
+    /// The folder of the one project it is about; `None` for all of them.
+    pub const fn project_path(&self) -> Option<&CanonicalDirectory> {
+        match self {
+            Self::Global => None,
+            Self::Project { path, .. } => Some(path),
+        }
+    }
+
     pub(super) const fn kind(&self) -> &'static str {
         match self {
             Self::Global => "global",
@@ -39,10 +56,7 @@ impl LedgerScope {
     }
 
     pub(super) fn path(&self) -> Option<&str> {
-        match self {
-            Self::Global => None,
-            Self::Project { path, .. } => Some(path.as_str()),
-        }
+        self.project_path().map(CanonicalDirectory::as_str)
     }
 
     /// The contract scope of this row.

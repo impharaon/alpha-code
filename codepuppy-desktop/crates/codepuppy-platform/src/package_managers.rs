@@ -16,6 +16,7 @@ mod homes;
 mod installer;
 mod installs;
 mod managers;
+mod origins;
 mod run;
 
 #[cfg(target_os = "macos")]
@@ -29,7 +30,7 @@ mod claims;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
-use crate::fs_identity::canonical_path;
 use crate::network::UserProxy;
 use crate::process::TrackedGroup;
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
@@ -53,7 +53,7 @@ pub use destinations::{Called, Destination, Landed, Work, may_write};
 pub use homebrew::HomebrewInstallation;
 pub use homes::{HOMEBREW, cargo_home, seek_places, tool_homes, tool_variables};
 pub use managers::told_by_the_user;
-use managers::{Manager, is_run_by_the_application};
+use managers::{Manager, PUTS_ON_THE_PATH, is_run_by_the_application};
 use run::{Run, Running};
 
 /// How the helper begins the request for its command.
@@ -95,6 +95,13 @@ pub struct PlannedCommand {
     pub unset: Vec<String>,
 }
 
+impl PlannedCommand {
+    /// Whether all it does is to have the shells of the user find what its manager installed.
+    pub fn puts_on_the_path(&self) -> bool {
+        self.argv.iter().find(|word| !word.starts_with('-')).is_some_and(|word| word == PUTS_ON_THE_PATH)
+    }
+}
+
 impl std::fmt::Debug for PlannedCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Its arguments and variables may hold secrets.
@@ -121,9 +128,10 @@ pub struct PackageManagerSetup {
     pub port: u16,
     /// As they are now that the fence protects them.
     pub installations: Vec<HomebrewInstallation>,
-    /// What brew and the add-ons run with: the environment of the engine, with the caches of its tools.
+    /// What brew runs with: the environment of the engine, with the caches of its tools.
     pub variables: Variables,
-    /// The user's own, which an installer runs with: what it installs is theirs.
+    /// The user's own, which an installer and an add-on run with: what they install is theirs, and what the tools of the
+    /// engine keep is anybody's in a fence.
     pub own_variables: Variables,
     /// The proxy the user leaves through, asked for each time.
     pub user_proxy: fn() -> Option<UserProxy>,
@@ -504,22 +512,39 @@ impl Engine {
     }
 
     /// `command` with the program it starts, `None` when that is not one the fence protects. `is_open` says whether
-    /// a program in the fence may write a real path.
+    /// something in a fence may have had a hand in what is at a real path.
     fn bound(&self, mut command: PlannedCommand, is_open: &dyn Fn(&Path) -> bool) -> Option<PlannedCommand> {
         if command.kind != PlannedKind::Addon {
-            return self.can_start(&command).then_some(command);
-        }
-        if !Path::new(&command.program).is_absolute() && !is_run_by_the_application(&command.program) {
-            // What the shell finds first may have been put there by anybody in the fence.
-            let variables = self.variables(&command, None);
-            let found = homebrew::first_executable(&command.program, &command.cwd, &variables)?;
-            let place = canonical_path(found.parent()?).ok()?.join(found.file_name()?);
-            if is_open(&place) || is_open(&canonical_path(&found).ok()?) {
-                return None;
+            let can_start = self.can_start(&command);
+            if command.kind == PlannedKind::Install && origins::is_anybodys(&command.cwd, is_open) {
+                // It takes what lies where it starts for what it is asked to install.
+                command.cwd = PathBuf::from("/");
             }
+            return can_start.then_some(command);
+        }
+        let is_ours = is_run_by_the_application(&command.program);
+        let mut variables = self.variables(&command, None);
+        if !is_ours {
+            // What the shell finds first may have been put there by anybody in the fence.
+            let found = homebrew::first_executable(&command.program, &command.cwd, &variables)?;
             command.program = found.to_str()?.to_owned();
         }
-        Some(command)
+        // So may what a Python finds in the home of the user, and what it starts by a name: that is looked for there last.
+        let mut told = vec![("PYTHONNOUSERSITE", "1".to_owned())];
+        if let Some(path) = variables.get(OsStr::new("PATH")).filter(|path| !path.is_empty()) {
+            told.push(("PATH", origins::with_the_kept_first(path, is_open)?));
+        }
+        command.assignments.extend(told.into_iter().map(|(name, value)| Assignment { name: name.to_owned(), value }));
+        variables = self.variables(&command, None);
+
+        let is_of_anybody = |word: &String| {
+            let named = origins::named_by(word, &command.cwd, !is_ours);
+            named.iter().any(|path| origins::is_anybodys(&command.cwd.join(path), is_open))
+        };
+        let words = || [&command.program].into_iter().chain(&command.argv).cloned().collect();
+        let is_kept = !command.argv.iter().any(is_of_anybody)
+            && (is_ours || !origins::is_run_by_anybody(words(), &command.cwd, &variables, is_open));
+        is_kept.then_some(command)
     }
 
     /// Whether the installation `program argv` of `manager` runs outside the fence when a command says just that.
@@ -559,8 +584,8 @@ impl Engine {
 
     /// What the shell would hand over to `command`, without what is the shell's or the fence's own.
     fn variables(&self, command: &PlannedCommand, proxy: Option<&UserProxy>) -> Variables {
-        let is_install = command.kind == PlannedKind::Install;
-        let mut all = if is_install { &self.setup.own_variables } else { &self.setup.variables }.clone();
+        let is_brew = command.kind == PlannedKind::Homebrew;
+        let mut all = if is_brew { &self.setup.variables } else { &self.setup.own_variables }.clone();
         for name in PROXY_VARIABLES.iter().chain(&NO_PROXY_VARIABLES) {
             all.remove(&OsString::from(name));
         }

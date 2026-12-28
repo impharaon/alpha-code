@@ -352,18 +352,21 @@ impl ApprovalDesk {
     }
 
     /// Whether anybody waits for the answer to `pending`. If its deadline passed, its client left or its engine is gone,
-    /// nothing may be remembered for it: the card goes, unless something is still to be taken back, and the policy stays
-    /// as it is.
+    /// nothing may be remembered for it: the card goes, and the policy stays as it is. The card of a connection stays
+    /// while something is still to be taken back.
     fn still_awaited(&mut self, pending: &PendingApproval, stores: &DecisionStores<'_>) -> Result<(), ApprovalError> {
         let is_held = |egress: &EgressDesk| egress.is_held(&pending.request);
         let is_over = match pending.asker {
-            ApprovalAsker::Egress if !self.egress.as_deref().is_some_and(is_held) => ApprovalError::Unknown,
+            ApprovalAsker::Egress if !self.egress.as_deref().is_some_and(is_held) => {
+                self.service.withdraw(&pending.request, None);
+                ApprovalError::Unknown
+            }
             ApprovalAsker::Engine if stores.replies.is_some_and(|engine| !engine.is_there(&pending.fence)) => {
-                PermissionsError::StaleFence.into()
+                self.service.ends_with_its_engine(&pending.request).into()
             }
             ApprovalAsker::Egress | ApprovalAsker::Engine => return Ok(()),
         };
-        self.settled_by_engine(&pending.request, None);
+        self.drop_ended();
         if self.get(&pending.request).is_some() { Ok(()) } else { Err(is_over) }
     }
 
@@ -556,6 +559,12 @@ impl ApprovalDesk {
             self.still_awaited(&pending, stores)?;
         }
         Ok(result?)
+    }
+
+    /// An engine is about to be started under `next`. What was asked by the ones before is over.
+    pub fn engine_starts(&mut self, next: &EpochFence) {
+        self.service.engine_starts(next);
+        self.drop_ended();
     }
 
     /// The account, engine generation or workspace changed: nothing shown before can be decided, and

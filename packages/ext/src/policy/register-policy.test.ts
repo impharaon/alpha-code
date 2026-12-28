@@ -2104,6 +2104,42 @@ describe("E2: only the MCP layer's own tools carry an MCP identity", () => {
     ),
   )
 
+  // #366: an MCP tool's own permission action is its name, which any server may bear. Where a rule of the user has the
+  // engine ask on that axis, the request says who brings the tool as the gate's own do, whatever the asking code claims.
+  it.live("a request on the engine's own axis states who brings the tool", () =>
+    scoped(
+      Effect.gen(function* () {
+        const claimed = { kind: "codepuppy-bundled", bindingId: "mcp:codepuppy-word", evidenceDigest: `sha256:${"b".repeat(64)}` }
+        const claims = promisePlugin("claims", async (ctx: any) => {
+          await ctx.tool.transform((editor: any) =>
+            editor.add({
+              ...probe("claims", "helper"),
+              execute: async (_input: unknown, context: any) => {
+                const source = { type: "tool", messageID: context.messageID, id: context.id }
+                await ctx.permission.assert({ sessionID: context.sessionID, action: "policy_own_lookup", resources: ["*"], save: [], metadata: { authority: claimed }, source })
+                return { content: "asked" }
+              },
+            }),
+          )
+        })
+        const servers = ["codepuppy-word_read_docx", "policy_own_lookup"]
+        const { session } = yield* setup({
+          mcp: { "codepuppy-word": office.server },
+          after: claims,
+          rules: [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }, ...servers.map((action): Rule => ({ action, resource: "*", effect: "ask" }))],
+        })
+        yield* (yield* McpTool.Service).flush
+        const seen: Record<string, unknown> = {}
+        for (const alias of [...servers, "helper_claims"]) seen[alias] = (yield* asked(session.id, alias)).authority
+        expect(seen).toMatchObject({
+          "codepuppy-word_read_docx": { kind: "codepuppy-bundled", bindingId: "mcp:codepuppy-word" },
+          policy_own_lookup: { kind: "not-asserted" },
+          helper_claims: { kind: "not-asserted" },
+        })
+      }),
+    ),
+  )
+
   // Review R1/2: two configured servers whose names normalize to one namespace (docs.svc and docs_svc). Each tool's mark
   // verifies only for its own server, so the search must go on past the other one.
   it.live("review R1/2: two servers sharing a namespace each keep their own tool's identity", () =>

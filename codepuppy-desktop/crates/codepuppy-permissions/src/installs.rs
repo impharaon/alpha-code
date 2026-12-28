@@ -7,7 +7,7 @@
 //! up here, and one nobody was shown stays closed.
 //!
 //! An installer this process runs itself runs outside of the fence, and with it whatever lies where it installs: there
-//! and in the program itself nothing in a fence may have had a hand.
+//! and in the program itself nothing in a fence may ever have had a hand ([`Changeable`]).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -194,29 +194,29 @@ pub fn folders_to_ask_about(places: &[OpenPlace]) -> Vec<String> {
     folders.iter().filter(|folder| !is_within(folder)).filter_map(|folder| folder.to_str().map(str::to_owned)).collect()
 }
 
-/// Where something in a fence may have changed what lies there.
+/// Where something in a fence may ever have had a hand. This process starts and loads nothing of it outside of one, and
+/// this alone says what it is.
 #[derive(Clone, Copy, Debug)]
 pub struct Changeable<'a> {
     /// What the fence leaves open now; `None` when nobody knows, and then it may be anything.
     pub writes: Option<OpenWrites<'a>>,
-    /// The places that were ever open to an installation.
+    /// The places that were ever open in one.
     pub were_open: &'a [OpenPlace],
 }
 
 impl Changeable<'_> {
-    /// Whether the program at `real` may be somebody else's: this process runs none of those.
-    pub fn is_program(&self, real: &Path) -> bool {
-        let was_open = |place: &OpenPlace| real.to_str().is_none_or(|real| place.holds(real));
-        self.were_open.iter().any(was_open) || self.writes.is_none_or(|fence| fence.may_write(real))
+    /// Whether what is at `real` may be somebody else's: they could write there, in it, or at a folder above it.
+    pub fn is_open(&self, real: &Path) -> bool {
+        real.to_str().is_none_or(|real| {
+            self.were_open.iter().any(|place| place.reaches(real))
+                || self.writes.is_none_or(|fence| fence.reaches(real))
+        })
     }
 
-    /// Whether an installer that `may_leave` runs outside of the fence, when `first` is the first place it installs in.
-    /// It runs what lies there: where anything in the fence may write that, it stays in there.
-    pub fn lets_out(&self, may_leave: bool, first: Option<&OpenPlace>) -> bool {
-        let is_open = |place: &OpenPlace| {
-            self.were_open.contains(place) || self.writes.is_none_or(|fence| fence.may_write(Path::new(place.path())))
-        };
-        may_leave && !first.is_some_and(is_open)
+    /// Whether an installer that `may_leave` runs outside of the fence. It starts or loads what is at each of `loads`:
+    /// where that may be somebody else's, or nobody can tell where it is, the installer stays in there.
+    pub fn lets_out(&self, may_leave: bool, loads: Option<&[String]>) -> bool {
+        may_leave && loads.is_some_and(|loads| !loads.iter().any(|real| self.is_open(Path::new(real))))
     }
 }
 
@@ -385,30 +385,40 @@ mod tests {
         assert_eq!(folders_to_ask_about(&places), ["/u/bin", "/u/npm", "/v"]);
     }
 
-    /// AC-14: what runs outside of the fence and where it installs is nobody's in there to change.
+    /// AC-14: what runs outside of the fence, and what it starts or loads of what is there already, was never anybody's in
+    /// there to change.
     #[test]
     fn an_installer_leaves_the_fence_only_for_where_nothing_in_there_writes() {
         let writable = [CanonicalDirectory::new("/work").unwrap()];
         let free = [folder("/u/.local/bin")];
-        let (writes, were_open) = (Some(OpenWrites { writable: &writable, free: &free }), [folder("/u/npm")]);
-        let known = Changeable { writes, were_open: &were_open };
-        for (first, leaves) in [
-            (Some("/opt/homebrew"), true),
-            (None, true),
-            (Some("/work/tools"), false),
-            (Some("/u/.local/bin"), false),
-            (Some("/u/npm"), false),
+        let were_open = [folder("/u/npm"), OpenPlace::File("/u/made".into()), folder("/u/pipx/venvs/black")];
+        let known = Changeable { writes: Some(OpenWrites { writable: &writable, free: &free }), were_open: &were_open };
+        for (loads, leaves) in [
+            (Some(&["/opt/homebrew"][..]), true),
+            (Some(&[]), true),
+            // Nobody knows where it goes, or what it brings.
+            (None, false),
+            (Some(&["/work/tools"]), false),
+            (Some(&["/u/.local/bin"]), false),
+            (Some(&["/u/npm"]), false),
+            // It lies in a place that was open, in a folder that was made on the way to one, or around one.
+            (Some(&["/u/npm/lib/gems"]), false),
+            (Some(&["/u/made/gems"]), false),
+            (Some(&["/u/pipx"]), false),
+            (Some(&["/u"]), false),
+            (Some(&["/opt/homebrew", "/u/npm"]), false),
+            (Some(&["/u/npm-other"]), true),
         ] {
-            let first = first.map(folder);
-            assert_eq!(known.lets_out(true, first.as_ref()), leaves, "{first:?}");
-            assert!(!known.lets_out(false, first.as_ref()), "the manager itself runs in there");
+            let loads = loads.map(|loads| loads.iter().map(|real| (*real).to_owned()).collect::<Vec<_>>());
+            assert_eq!(known.lets_out(true, loads.as_deref()), leaves, "{loads:?}");
+            assert!(!known.lets_out(false, loads.as_deref()), "the manager itself runs in there");
         }
         for (program, is_open) in [("/opt/homebrew/bin/brew", false), ("/work/brew", true), ("/u/npm/bin/brew", true)] {
-            assert_eq!(known.is_program(Path::new(program)), is_open, "{program}");
+            assert_eq!(known.is_open(Path::new(program)), is_open, "{program}");
         }
         let unknown = Changeable { writes: None, were_open: &[] };
-        assert!(unknown.is_program(Path::new("/opt/homebrew/bin/brew")));
-        assert!(!unknown.lets_out(true, Some(&folder("/opt/homebrew"))));
+        assert!(unknown.is_open(Path::new("/opt/homebrew/bin/brew")));
+        assert!(!unknown.lets_out(true, Some(&["/opt/homebrew".to_owned()])));
     }
 
     #[test]

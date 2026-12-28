@@ -243,25 +243,41 @@ fn a_chat_about_a_clip_that_may_use_the_computer(world: &World, rt: &mut Runtime
         world.engine.answers_to(request).into_iter().map(|(decision, _)| decision).collect()
     };
     assert_eq!(ask(world, rt, "打开日历看看"), session, "it is the same chat");
-    world.engine.ask(&session, "per_first", "computer_use", &["*"]);
+    the_driver_asks(world, &session, "per_first");
     until(rt, "the card", |rt| element(rt, &card("allow-always")).is_some());
     assert!(!may(rt));
     press(rt, &card("allow-always"));
     until(rt, "the permission", |rt| may(rt) && decided("per_first").len() == 1);
-    world.engine.ask(&session, "per_second", "cua_click", &["*"]);
+    the_driver_asks(world, &session, "per_second");
     until(rt, "the answer in the user's name", |_| decided("per_second").len() == 1);
     assert!(element(rt, &card("allow-once")).is_none(), "nobody was asked again");
     press(rt, "conversation/stop");
     until(rt, "the stop", |rt| node(rt, "conversation/stop").is_none());
     assert!(!may(rt) && !world.engine.is_running(&session));
     ask(world, rt, "再看一次");
-    world.engine.ask(&session, "per_third", "cua_click", &["*"]);
+    the_driver_asks(world, &session, "per_third");
     until(rt, "the card", |rt| element(rt, &card("deny")).is_some());
     press(rt, &card("deny"));
     until(rt, "the refusal", |_| decided("per_third").len() == 1);
     world.engine.end_turn(&session);
     until(rt, "the end of the turn", |rt| node(rt, "conversation/stop").is_none());
     session
+}
+
+/// The driver of the application asks to click, as the gate of the extension puts it (`confirm` of
+/// `packages/ext/src/policy/gate.ts`).
+fn the_driver_asks(world: &World, session: &str, request: &str) {
+    const CLICK: &str = "mcp:codepuppy-computer-use:click";
+    let evidence = format!("sha256:{}", "b".repeat(64));
+    let said = json!({
+        "authority":
+            { "kind": "codepuppy-bundled", "bindingId": "mcp:codepuppy-computer-use", "evidenceDigest": evidence },
+        "policy": { "directory": world.directory().as_str(), "canonical": CLICK, "askedBy": "policy" },
+    });
+    let asked = json!({ "id": request, "sessionID": session, "action": CLICK, "resources": ["*"], "metadata": said });
+    let mut engine = world.engine.state();
+    engine.asking.push(asked.clone());
+    engine.publish("permission.asked", &asked, session);
 }
 
 /// A package of the catalog, whose connector is really disconnected when nobody uses it and connected

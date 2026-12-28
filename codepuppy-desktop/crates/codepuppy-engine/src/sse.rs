@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
     ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, PartId, SessionId,
-    ToolOrigin,
+    ToolAuthority, ToolOrigin,
 };
 use codepuppy_contracts::primitives::EpochFence;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::Helper;
 use codepuppy_session::timeline::LiveEvent;
+use serde::Deserialize;
 
 use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
@@ -180,6 +181,14 @@ impl EngineApproval {
     /// The binding digest carried by `metadata.policy.bindingDigest`, when present.
     pub fn binding_digest(&self) -> Option<&str> {
         self.gate("bindingDigest").filter(|value| !value.trim().is_empty())
+    }
+
+    /// Who brings the tool, as the extension found it from the files of its server and states it with every request
+    /// (`confirm` of `packages/ext/src/policy/gate.ts`, and the evaluation of the others in `index.ts`). Nobody is
+    /// vouched for where it says nothing this build knows.
+    pub fn authority(&self) -> ToolAuthority {
+        let said = self.metadata.get("authority").and_then(|said| ToolAuthority::deserialize(said).ok());
+        said.unwrap_or(ToolAuthority::NotAsserted)
     }
 
     /// The project directory carried by `metadata.policy.directory`, when present.

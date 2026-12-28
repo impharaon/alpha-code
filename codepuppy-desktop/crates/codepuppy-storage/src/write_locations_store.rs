@@ -32,12 +32,14 @@ impl WriteLocationsStore {
         Self { path: layout.path(LayoutKey::WriteLocations).to_path_buf(), hardening }
     }
 
-    /// What is on record: nothing before the first, and nothing of a document that is broken. That one is replaced with
-    /// the next change.
+    /// What is on record: nothing before the first, and of a document that is broken no more than that anything may have
+    /// been open. That one is replaced with the next change.
     pub fn read(&self) -> Result<WriteLocations, StorageFailure> {
         Ok(match read_raw(&self.path)? {
             RawReadOutcome::Missing => WriteLocations::default(),
-            RawReadOutcome::Bytes(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            RawReadOutcome::Bytes(bytes) => {
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| WriteLocations::unknown())
+            }
         })
     }
 
@@ -98,9 +100,11 @@ mod tests {
         assert_eq!(next.read().unwrap().programs(), ["/u/bin"]);
 
         std::fs::write(path, "{").unwrap();
-        assert_eq!(next.read(), Ok(WriteLocations::default()));
+        assert_eq!(next.read(), Ok(WriteLocations::unknown()));
         assert_eq!(next.change(|known| known.find_programs_in("/u/other".into())), Ok(((), true)));
-        assert_eq!(store.read().unwrap().programs(), ["/u/other"]);
+        let known = store.read().unwrap();
+        assert_eq!(known.programs(), ["/u/other"]);
+        assert_eq!(known.were_open(), WriteLocations::unknown().were_open(), "nobody knows more by that");
 
         // Where there is something else in its place, nobody knows what was on record, and none may count on it.
         std::fs::remove_file(path).unwrap();

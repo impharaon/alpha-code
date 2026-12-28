@@ -357,6 +357,11 @@ fn the_engine_hears_where_the_launchers_are_and_none_that_was_changed_runs() {
     bench.put("connector-launchers/uv/uvx", "something else");
     assert_eq!(resolve(&launches), assets);
     assert!(matches!(resolve(&bench.launches(None)), ConnectorLaunchReply::Failed(_)));
+    // What an extension declares runs on them too, with a folder that no fence leaves open for all they load.
+    let own = bench.runtime().with_file_name("connector-launchers").join("addons");
+    assert_eq!(launches.addon_runners().map(|runners| runners.own), Some(own.clone()));
+    assert!(own.is_dir());
+    assert_eq!(bench.launches(None).addon_runners(), None);
     bench.put("connector-launchers/uv/uvx", "uv/uvx");
     bench.put("connector-launchers/uv/more", "one more");
     assert!(matches!(resolve(&bench.launches(None)), ConnectorLaunchReply::Failed(_)));

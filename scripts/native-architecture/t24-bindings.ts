@@ -456,7 +456,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_chat_about_a_clip_that_may_use_the_computer",
       says: [
-        'world.engine.ask(&session, "per_first", "computer_use", &["*"]);',
+        'the_driver_asks(world, &session, "per_first");',
         'until(rt, "the permission", |rt| may(rt) && decided("per_first").len() == 1);',
         "assert!(!may(rt) && !world.engine.is_running(&session));",
       ],

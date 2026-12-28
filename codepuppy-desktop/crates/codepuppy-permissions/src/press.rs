@@ -188,6 +188,14 @@ impl PermissionsService {
         }
     }
 
+    /// The engine that asked `request` is gone, and its card with it: no answer reaches anybody, which is what this says.
+    /// What was changed for it and cannot be taken back now stays on record, for that may need the engine that comes next.
+    pub fn ends_with_its_engine(&mut self, request: &ApprovalRequestId) -> DomainError {
+        self.withdraw(request, None);
+        self.forget_card(request);
+        DomainError::StaleFence
+    }
+
     fn forget_card(&mut self, request: &ApprovalRequestId) {
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
@@ -229,6 +237,16 @@ impl PermissionsService {
         }
         self.snapshot.changes.retain(|_, change| change.has_something());
         self.snapshot.changes.values_mut().for_each(|change| change.standing = Standing::NotTaken);
+    }
+
+    /// An engine is about to be started under `next`, and goes by the rules that stand then. The one that could have taken
+    /// an answer to what was asked so far is gone, so that is decided now. One that is started late, for an account that has
+    /// gone, changes nothing.
+    pub fn engine_starts(&mut self, next: &EpochFence) {
+        let last = &self.fence;
+        if next.engine_generation > last.engine_generation && next.account_epoch >= last.account_epoch {
+            self.nobody_answers_any_more(next.account_epoch != last.account_epoch);
+        }
     }
 
     /// Takes back what was changed for requests nobody waits for any more. What cannot be is tried again the next time.
@@ -350,8 +368,9 @@ impl PermissionsService {
     }
 
     /// The engine did not take a reply to `request`, because of `error`. When it knows of nobody who waits, the request
-    /// is over: an engine that stops a call says nothing of the question the call had asked. So it is when the engine
-    /// that asked is gone. The card stays while something could not be taken back: every press on it tries that again.
+    /// is over: an engine that stops a call says nothing of the question the call had asked. The card stays while
+    /// something could not be taken back: every press on it tries that again. Whether that engine is there at all is for
+    /// the host to ask, before an answer and after one that failed ([`Self::ends_with_its_engine`]).
     pub(crate) fn not_taken(
         &mut self,
         request: &ApprovalRequestId,
@@ -361,7 +380,7 @@ impl PermissionsService {
     ) -> DomainError {
         // The durable record may stay as it was; that only refuses other decisions.
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
-        let is_over = matches!(error, DomainError::UnknownRequest | DomainError::StaleFence);
+        let is_over = *error == DomainError::UnknownRequest;
         if is_over {
             self.withdraw(request, None);
         }

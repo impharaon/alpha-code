@@ -475,7 +475,8 @@ fn a_late_press_on_a_card_of_an_engine_that_is_gone_decides_nothing() {
 
 /// `engineRestart`: the user always allows a tool, and the engine that asked ends while the answer is on its way: before
 /// the rule is written, after that, or as it is told the answer. No other engine writes the rule. One that was written is
-/// taken back by the next, because nobody confirmed the answer. The card goes and does not come back.
+/// taken back by the next once that runs, because nobody confirmed the answer. The card goes at once and does not come
+/// back, and nobody is told to answer again.
 #[test]
 fn a_rule_of_an_answer_is_written_by_the_engine_that_asked_or_by_none() {
     const TOOL: &str = "mcp:github:create_issue";
@@ -489,6 +490,8 @@ fn a_rule_of_an_answer_is_written_by_the_engine_that_asked_or_by_none() {
         let ((ended, has_ended), (go_on, goes_on)) = (channel(), channel::<()>());
         let (log, last, engine, goes_on) =
             (told.clone(), ends.clone(), world.engine.state.clone(), Mutex::new(goes_on));
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let (kept, binding) = (Mutex::new(Value::Null), digest.clone());
         let answer = move |asked: &Asked| {
             let is_reply = asked.line.ends_with("/per_1/reply");
             let of_rules = asked.line.strip_prefix("POST /api/rpc/codepuppy.tool-policy/");
@@ -506,17 +509,35 @@ fn a_rule_of_an_answer_is_written_by_the_engine_that_asked_or_by_none() {
             if is_reply {
                 return Reply::Lost;
             }
-            let no_rules = json!({
+            // As `packages/ext/src/policy/rpc.ts` answers: the tool, and the rule about it once there is one.
+            let mut kept = kept.lock().unwrap();
+            match what {
+                "setRecord" => *kept = asked.body["input"]["record"].clone(),
+                "removeRecord" => *kept = Value::Null,
+                _ => {}
+            }
+            let nobody = json!({ "kind": "not-asserted" });
+            let mut tool = json!({
+                "canonical": TOOL, "identity": { "source": "mcp", "origin": "github", "name": "create_issue" },
+                "technicalId": "github_create_issue", "authority": nobody, "bindingDigest": binding,
+                "effective": { "state": "ask", "reason": { "kind": "default", "class": "third-party-mcp" } },
+                "newlyDiscovered": false,
+            });
+            if !kept.is_null() {
+                tool["record"] = kept.clone();
+            }
+            let rules = json!({
                 "version": 1, "partition": { "account": "anonymous", "workspace": "w" },
-                "user": { "status": "absent" }, "managed": { "status": "ok" }, "classRecords": [], "services": [],
+                "user": { "status": "ok" }, "managed": { "status": "ok" }, "classRecords": [],
+                "services": [{ "source": "mcp", "origin": "github", "class": "third-party-mcp", "authority": nobody,
+                    "bindingDigest": binding, "tools": [tool] }],
                 "invalid": { "count": 0, "entries": [] },
             });
-            Reply::Json(200, json!({ "output": no_rules }))
+            Reply::Json(200, json!({ "output": rules }))
         };
         Arc::get_mut(&mut world.engine).unwrap().url = serve(answer);
         let mut talk = Talk::begun_in(world);
         *ends.lock().unwrap() = Some(Arc::clone(&talk.world.engine));
-        let digest = format!("sha256:{}", "a".repeat(64));
         let policy = json!({ "directory": "/work", "canonical": TOOL, "askedBy": "policy", "bindingDigest": digest });
         let asked = json!({ "id": "per_1", "sessionID": talk.session, "action": TOOL, "resources": ["call:1"],
             "save": ["call:1"], "metadata": { "policy": policy } });
@@ -549,10 +570,9 @@ fn a_rule_of_an_answer_is_written_by_the_engine_that_asked_or_by_none() {
         let [at_once, then] = [at_once, then].map(|told| (told.to_owned(), false, None));
         (ends_at, at_once, then)
     };
-    let taken_back = "inventory 2, setRecord 2, inventory 3, removeRecord 3";
     let expected = [
         ends("inventory", "inventory 2", "inventory 2"),
-        ends("setRecord", taken_back, taken_back),
+        ends("setRecord", "inventory 2, setRecord 2", "inventory 2, setRecord 2, inventory 3, removeRecord 3"),
         ends(
             "reply",
             "inventory 2, setRecord 2, reply 2",

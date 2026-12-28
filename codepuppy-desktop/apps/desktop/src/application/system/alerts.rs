@@ -196,14 +196,14 @@ impl HostCore {
         let told = &self.system.alerts.approvals;
         let is_new = |card: &&PendingApproval| !told.contains(&card.request);
         let waiting: Vec<_> = self.approvals.view().pending.iter().filter(is_new).cloned().collect();
-        // While a decision is on its way the desk is its own: the next look sees what is left.
-        if waiting.is_empty() || self.kernel.lanes.decision.pending() > 0 {
+        if waiting.is_empty() {
             return;
         }
         // Those the user answered before wait for nobody.
-        let clock = Arc::clone(&self.kernel.clock);
-        let answered: BTreeSet<_> =
-            self.approvals.lock().answered_before(clock.as_ref()).map(|(target, _)| target.request).collect();
+        let Some(desk) = self.desk_at_once() else { return };
+        let clock = self.kernel.clock.as_ref();
+        let answered: BTreeSet<_> = desk.answered_before(clock).map(|(target, _)| target.request).collect();
+        drop(desk);
         let server = &self.server;
         self.system.alerts.approvals.retain(|request| !server.is_settled(request));
         for card in waiting.into_iter().filter(|card| !answered.contains(&card.request)) {

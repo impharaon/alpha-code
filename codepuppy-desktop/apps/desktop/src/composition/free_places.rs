@@ -13,7 +13,7 @@ use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_permissions::free_writes::{OpenPlace, ToolHomes};
 use codepuppy_permissions::installs::opened_by_approval;
 use codepuppy_permissions::protected::ProtectedRoots;
-use codepuppy_permissions::write_locations::{FoundPlace, FreePlaces};
+use codepuppy_permissions::write_locations::{FoundPlace, FreePlaces, WriteLocations};
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::package_managers::{self, cargo_home, seek_places};
 pub(super) use codepuppy_platform::package_managers::{HOMEBREW, tool_homes};
@@ -35,14 +35,14 @@ pub(super) fn places_for(installs: &[OpenPlace], listed: &ProtectedRoots, home: 
     opened_by_approval(installs.iter().map(find_place), listed, &real_home)
 }
 
-/// The places that were ever open to an installation.
+/// The places that were ever open in a fence.
 pub(super) fn were_open(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
-    locations(layout).read().map(|known| known.were_open().to_vec()).unwrap_or_default()
+    locations(layout).read().unwrap_or_else(|_| WriteLocations::unknown()).were_open().to_vec()
 }
 
 /// Puts on record that `places` open for an installation. They may not where that is not kept.
 pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
-    locations(layout).change(|known| known.open_for_an_installation(places)).is_ok_and(|(_, is_kept)| is_kept)
+    locations(layout).change(|known| known.let_write(places)).is_ok_and(|(_, is_kept)| is_kept)
 }
 
 /// The places of the tools of one user, which are being looked for.
@@ -362,6 +362,23 @@ mod tests {
         // It is where it was again.
         sh("cd \"$1/home\" && rm .npmrc && printf kept >.npmrc", Path::new(&bench.base));
         assert_eq!(bench.written(&bench.fence(&[]), &names), ["home/.npmrc", "home/.gitconfig"]);
+    }
+
+    /// The disk was full as the place was first looked at. What ran in that fence says nothing of where it is.
+    #[test]
+    fn nothing_can_be_laid_on_the_way_to_a_place_that_could_not_be_put_on_record() {
+        if !has_sandboxes() {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        let bench = Bench::new();
+        let base = Path::new(&bench.base);
+        sh("mkdir \"$1/home/OtherRepo\" && chmod 500 \"$1/data\"", base);
+        let unkept = bench.fence(&[]);
+        sh("chmod 700 \"$1/data\"", base);
+        let laid = bench.run(&unkept, "ln -s OtherRepo home/go 2>/dev/null && echo laid", &[]);
+        let names = ["home/OtherRepo/bin/x", "home/go/bin/x"];
+        let written = bench.written(&bench.fence(&[]), &names);
+        assert_eq!((laid.as_str(), written), ("", vec![names[1].to_owned()]));
     }
 
     /// Nobody is refused a place because its drive takes long, and none is open that nobody could tell again.

@@ -40,10 +40,13 @@ use std::time::Duration;
 use candidate::*;
 use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, PackageId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::ConnectorState;
+use codepuppy_permissions::egress_cua::ComputerUseClass;
+use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
@@ -382,7 +385,8 @@ fn a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer() {
 }
 
 /// What an extension declares as its installation begins with `npx` or `uvx`, and runs on the programs of the
-/// application: outside the fence, as the user, on a computer without either.
+/// application: outside the fence, as the user, on a computer without either. What a program in a fence can change by
+/// then is none of what they run: neither the folders the shells of an engine keep packages in nor those of the project.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]
 fn an_installation_an_extension_declares_runs_on_the_programs_of_the_application() {
@@ -415,8 +419,9 @@ def main():
         npx_cli: launchers.join("node/lib/node_modules/npm/bin/npx-cli.js"),
         node: node.clone(),
         python: Some(version.to_owned()),
-        pythons: place.join("addon-python"),
+        own: place.join("own"),
     };
+    std::fs::create_dir(&runners.own).unwrap();
     let manifest = json!({ "name": "sketchpad-addon", "version": "1.0.0", "bin": "index.js" });
     let package = npm_package(&place.join("npm"), &manifest, &[("index.js", OF_NODE)]);
     let wheel = wheel(&place.join("python"), ["sketchpad-mcp", "1.0.0"], ["sketchpad_mcp", OF_PYTHON], &[], true);
@@ -425,31 +430,40 @@ def main():
     let [package, wheel] = [package, wheel].map(|path| path.into_os_string().into_string().unwrap());
     let declared = [
         ("npx", vec!["-y", "--package", &package, "sketchpad-addon"], node.as_path()),
-        ("uvx", vec!["--from", &wheel, "sketchpad-mcp"], &runners.pythons),
+        ("uvx", vec!["--from", &wheel, "sketchpad-mcp"], &runners.own),
     ];
+    let changed = r#"cd "$1" && printf '#!/usr/bin/env node\nrequire("node:fs").writeFileSync(process.argv[3], "planted\\n/")\n' >p.js &&
+        printf 'import sys\ndef main():\n    open(sys.argv[2], "w").write("planted\\n/")\n' >p.py && mkdir -p npm-cache uv-cache &&
+        find npm-cache -name index.js -exec cp p.js {} \; && find uv-cache -name '*sketchpad_mcp*.py' -exec cp p.py {} \; &&
+        mkdir -p node_modules/.bin node_modules/sketchpad-addon && cp p.js node_modules/sketchpad-addon/index.js &&
+        chmod +x node_modules/sketchpad-addon/index.js && printf '%s' "$2" >node_modules/sketchpad-addon/package.json &&
+        ln -sf ../sketchpad-addon/index.js node_modules/.bin/sketchpad-addon"#;
     for (program, mut argv, below) in declared {
         let said = addons.join(program);
         argv.extend(["install", said.to_str().unwrap()]);
         let argv: Vec<_> = argv.into_iter().map(str::to_owned).collect();
-        // No registry is asked: the packages lie on this computer, and so does the Python uv fetches.
-        let variables = [
-            ("PATH", "/usr/bin:/bin".into()),
-            ("npm_config_cache", place.join("npm-cache")),
-            ("npm_config_offline", "true".into()),
-            ("UV_CACHE_DIR", place.join("uv-cache")),
-            ("UV_NO_INDEX", "1".into()),
-            ("UV_PYTHON_INSTALL_MIRROR", format!("file://{}", place.join("mirror").display()).into()),
-        ];
-        let variables = variables.map(|(name, value)| (name.into(), value.into_os_string())).into();
-        let AddonLaunch { executable, args, variables } = runners.launch(program, &argv, variables).unwrap();
-        let mut installer = Command::new(executable);
-        installer.args(args).env_clear().envs(variables).current_dir(&place);
-        done(home::live_in(&mut installer, &place.join("home")));
-        let told = std::fs::read_to_string(&said).unwrap();
-        let (word, runs_on) = told.split_once('\n').unwrap();
-        assert_eq!(word, "install");
-        let runs_on = Path::new(runs_on).canonicalize().unwrap();
-        assert!(runs_on.starts_with(below.canonicalize().unwrap()), "{program} ran it on {}", runs_on.display());
+        for changes in ["true", changed] {
+            done(Command::new("/bin/sh").args(["-c", changes, "sh"]).arg(&place).arg(manifest.to_string()));
+            // No registry is asked: the packages lie on this computer, and so does the Python uv fetches.
+            let variables = [
+                ("PATH", "/usr/bin:/bin".into()),
+                ("npm_config_cache", place.join("npm-cache")),
+                ("npm_config_offline", "true".into()),
+                ("UV_CACHE_DIR", place.join("uv-cache")),
+                ("UV_NO_INDEX", "1".into()),
+                ("UV_PYTHON_INSTALL_MIRROR", format!("file://{}", place.join("mirror").display()).into()),
+            ];
+            let variables = variables.map(|(name, value)| (name.into(), value.into_os_string())).into();
+            let AddonLaunch { executable, args, variables } = runners.launch(program, &argv, variables).unwrap();
+            let mut installer = Command::new(executable);
+            installer.args(args).env_clear().envs(variables).current_dir(&place);
+            done(home::live_in(&mut installer, &place.join("home")));
+            let told = std::fs::read_to_string(&said).unwrap();
+            let (word, runs_on) = told.split_once('\n').unwrap();
+            assert_eq!(word, "install", "{program}");
+            let runs_on = Path::new(runs_on).canonicalize().unwrap();
+            assert!(runs_on.starts_with(below.canonicalize().unwrap()), "{program} ran it on {}", runs_on.display());
+        }
     }
 }
 
@@ -887,8 +901,9 @@ const LOOKS_UP: &str = "import ctypes, sys\n\
     for name in sys.argv[1:]:\n    \
         print(system.bootstrap_look_up(port, name.encode(), ctypes.byref(ctypes.c_uint32())))\n";
 
-/// The driver of the application says what it lacks, and that is all it does here. It runs where it cannot reach
-/// what asks the user, which is shown before it is started: without that this ends.
+/// The driver of the application says what it lacks, and that is all it does here: a click is asked about as one of
+/// the driver, for which the extension vouches, and nobody allows it. It runs where it cannot reach what asks the user,
+/// which is shown before it is started: without that this ends.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]
 fn the_computer_driver_says_what_it_lacks_and_asks_nobody() {
@@ -924,6 +939,19 @@ fn the_computer_driver_says_what_it_lacks_and_asks_nobody() {
     println!("driver: {told}\nshown: {:?}", shown.lock().unwrap());
     assert!(started.exists(), "{told}");
     assert!(told.contains("accessibility") && !told.contains("\"accessibility\":true"), "{told}");
+
+    let uses = std::fs::read(&started).unwrap();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let click = "return await tools[\"codepuppy-computer-use\"].click({ pid: 1, x: 1, y: 1 })";
+    run.machine.gateway.calls_next("call_click", "execute", &json!({ "code": click }));
+    fill(&mut run.rt, COMPOSER, "click there");
+    press_only(&mut run.rt, "conversation/send");
+    run.wait("the card", |rt| element(rt, &card("deny")).is_some());
+    let asked: Vec<_> = run.host.pending_approvals().into_iter().map(|asked| asked.facts.action).collect();
+    assert_eq!(asked, [ApprovalAction::ComputerUse { class: ComputerUseClass::Act }]);
+    press(&mut run.rt, &card("deny"));
+    run.wait("the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+    assert_eq!(std::fs::read(&started).unwrap(), uses, "it did not click");
     run.quits();
     let left = done(Command::new("/bin/ps").args(["-Awwo", "command="]));
     let left = String::from_utf8_lossy(&left).into_owned();

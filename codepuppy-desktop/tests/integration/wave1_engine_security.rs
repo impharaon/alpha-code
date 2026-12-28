@@ -2345,7 +2345,7 @@ mod launch_inputs {
         for open in ["connector-runtime/python/x", "document-runtime/jobs/x"] {
             assert!(writes(&root.join("runtimes").join(open)), "{open}");
         }
-        for closed in ["pinned-files/x", "document-runtime/libreoffice/x", "engine/x"] {
+        for closed in ["pinned-files/x", "document-runtime/libreoffice/x", "engine/x", "connector-launchers/addons/x"] {
             assert!(!writes(&root.join("runtimes").join(closed)), "{closed}");
         }
         let in_home = [

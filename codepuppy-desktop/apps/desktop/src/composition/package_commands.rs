@@ -12,14 +12,14 @@ use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::{
     PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerControl, PackageManagerReply,
 };
-use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
+use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::installs::{
     AllowedInstall, Changeable, ShownPlaces, ToolCall, declared_commands, folders_to_ask_about, is_one_closed,
     opened_for_run,
 };
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
 use codepuppy_platform::package_managers::{
-    Called, Destination, EnginePackageManagers, Landed, PackageStop, ShellCommand,
+    Called, Destination, EnginePackageManagers, Landed, PackageStop, PlannedKind, ShellCommand,
 };
 use codepuppy_storage::runtime_snapshot::read_published;
 use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
@@ -37,6 +37,8 @@ pub(super) struct PackageCommands {
     extensions: ExtensionRuntimeSnapshotStore,
     fence: Arc<LiveFence>,
     locations: WriteLocationsStore,
+    /// The revision of the fence that has all it leaves open on record.
+    on_record: Mutex<Option<u64>>,
     /// Whose rules the engine goes by.
     account: AccountPartition,
     shown: Mutex<ShownPlaces>,
@@ -72,7 +74,8 @@ impl PackageCommands {
         fence: Arc<LiveFence>,
         (layout, account): (ResolvedDataLayout, AccountPartition),
     ) -> Self {
-        Self { managers, extensions, fence, locations: locations(&layout), account, shown: Mutex::default() }
+        let (locations, on_record) = (locations(&layout), Mutex::default());
+        Self { managers, extensions, fence, locations, on_record, account, shown: Mutex::default() }
     }
 
     /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
@@ -163,7 +166,8 @@ impl PackageCommands {
 
     /// The folders the commands of `asked`, which nobody sees a card for, write in and the user has not agreed to: they
     /// were shown for an earlier try or when the user allowed it for good, or are what their own settings say and the
-    /// user switched the running of commands on.
+    /// user switched the running of commands on. Nobody is asked about those of an installation that runs outside of the
+    /// fence as a rule: they are open for it where it stays in there.
     fn folders(
         &self,
         asked: &PackageFoldersQuestion,
@@ -185,7 +189,7 @@ impl PackageCommands {
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
-            if !is_one_closed(&needs, writes) || self.leaves(&to, writes) {
+            if !is_one_closed(&needs, writes) {
                 continue;
             }
             let places = [needs, also].concat();
@@ -194,7 +198,7 @@ impl PackageCommands {
                 let install = self.install(partition, &to, places.clone());
                 install.needs_no_question(&tried, for_good.as_ref(), is_their_own)
             };
-            if partitions.iter().any(is_agreed) {
+            if to.leaves || partitions.iter().any(is_agreed) {
                 agreed.extend(places);
             } else {
                 // Where each really is, without what has to be made on the way there.
@@ -209,10 +213,15 @@ impl PackageCommands {
         folders_to_ask_about(&closed)
     }
 
-    /// Whether `to` runs outside of the fence, which leaves `writes` open.
-    fn leaves(&self, to: &Destination, writes: Option<OpenWrites<'_>>) -> bool {
-        let first = to.writes.get(..1).and_then(|first| self.fence.places_for(first)?.pop());
-        Changeable { writes, were_open: &self.fence.were_open() }.lets_out(to.leaves, first.as_ref())
+    /// Puts on record all that `fence` leaves open. What runs in it from now on may bring something there, which is still
+    /// there when nothing of it is open any more.
+    fn put_on_record(&self, fence: &WriteFence) {
+        let mut on_record = self.on_record.lock().unwrap_or_else(PoisonError::into_inner);
+        if *on_record != Some(fence.revision) {
+            let places: Vec<_> = fence.open().places().collect();
+            let kept = self.locations.change(|known| known.let_write(&places));
+            *on_record = kept.is_ok_and(|(_, is_kept)| is_kept).then_some(fence.revision);
+        }
     }
 
     /// Takes on what of `asked` may run outside the fence, and opens for the rest the folders the user agreed to for
@@ -222,30 +231,46 @@ impl PackageCommands {
         asked: &PackageManagerAuthorization,
         writes: Option<&WriteFence>,
     ) -> Option<PackageManagerReply> {
+        if let Some(fence) = writes {
+            self.put_on_record(fence);
+        }
         // Nearly every command of a shell plans nothing.
-        let (declared, were_open) = match asked.plan.is_empty() {
+        let (declared, mut were_open) = match asked.plan.is_empty() {
             true => Default::default(),
             false => (declared(&self.extensions), self.fence.were_open()),
         };
         let writes = writes.map(WriteFence::open);
         let cwd = Path::new(&asked.cwd);
-        let command = ShellCommand {
-            text: &asked.command,
-            shell: &asked.shell,
-            cwd,
-            approved: &asked.approved_commands,
-            declared: &declared,
-            is_open: &|real| Changeable { writes, were_open: &were_open }.is_program(real),
-        };
-        let mut taken = self.managers.taken(&command, asked.plan.clone());
         // What the manager says now counts: it may have been told something else since the card was drawn.
         let goes = self.managers.of_a_shell(&asked.command, &asked.approved_commands, cwd, || self.fence.profile());
-        taken.retain(|command| goes.iter().find(|to| to.is_of(command)).is_none_or(|to| self.leaves(to, writes)));
         let (session, message) = (asked.session_id.clone(), asked.message_id.clone());
         let agreed = self.shown().open_for(&ToolCall { session, message, call: asked.call_id.clone() });
-        let stays = goes.iter().filter(|to| !taken.iter().any(|command| to.is_of(command)));
-        let places = stays.filter_map(|to| self.places_of(to)).map(|(needs, also)| [needs, also].concat());
-        let open: Vec<_> = places.flat_map(|places| opened_for_run(places, &agreed, writes)).collect();
+        let (taken, open) = loop {
+            let changeable = Changeable { writes, were_open: &were_open };
+            let command = ShellCommand {
+                text: &asked.command,
+                shell: &asked.shell,
+                cwd,
+                approved: &asked.approved_commands,
+                declared: &declared,
+                is_open: &|real| changeable.is_open(real),
+            };
+            let mut taken = self.managers.taken(&command, asked.plan.clone());
+            taken.retain(|command| match goes.iter().find(|to| to.is_of(command)) {
+                Some(to) => changeable.lets_out(to.leaves, to.loads.as_deref()),
+                // Where nobody can say where an installation goes, nobody can say what it loads.
+                None => command.kind != PlannedKind::Install || command.puts_on_the_path(),
+            });
+            let stays = goes.iter().filter(|to| !taken.iter().any(|command| to.is_of(command)));
+            let places = stays.filter_map(|to| self.places_of(to)).map(|(needs, also)| [needs, also].concat());
+            let open: Vec<_> = places.flat_map(|places| opened_for_run(places, &agreed, writes)).collect();
+            // What the rest of this very command may write counts too, and can keep one more in there.
+            let new: Vec<_> = open.iter().filter(|place| !were_open.contains(place)).cloned().collect();
+            if taken.is_empty() || new.is_empty() {
+                break (taken, open);
+            }
+            were_open.extend(new);
+        };
         let fence = (!open.is_empty()).then(|| self.fence.opened_for(&open)).flatten();
         PackageManagerReply::leased(self.managers.authorize(taken, goes).ok()?, fence).ok()
     }
@@ -273,8 +298,10 @@ mod tests {
     use std::path::PathBuf;
 
     use codepuppy_contracts::entities::ProjectId;
-    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
-    use codepuppy_platform::package_managers::{PackageManagerSetup, PackageManagers, Work};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+    use codepuppy_platform::package_managers::{HomebrewInstallation, PackageManagerSetup, PackageManagers, Work};
+    use codepuppy_storage::relative_path;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::composition::PlatformWriteHardening;
@@ -328,6 +355,7 @@ mod tests {
             also: Vec::new(),
             is_theirs: true,
             leaves: false,
+            loads: Some(Vec::new()),
         };
         let dest_a = dest(&prefix_a);
         let dest_b = dest(&prefix_b);
@@ -389,6 +417,7 @@ mod tests {
             also: Vec::new(),
             is_theirs: true,
             leaves: false,
+            loads: Some(Vec::new()),
         };
         let (cmd_foo, cmd_foo_cli) = ([String::from("yarn global add foo")], [String::from("yarn global add foo-cli")]);
         let (dest_foo, dest_foo_cli) = (dest_pkg("foo"), dest_pkg("foo-cli"));
@@ -455,6 +484,11 @@ mod tests {
             let make = format!("cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-chat.XXXXXX)\" && {own} && {make} && pwd -P");
             let base = PathBuf::from(sh(&make, &beside).trim_end());
             assert!(base.is_absolute() && base != beside);
+            Self { packages: Self::engine(&base, workspace), base }
+        }
+
+        /// The shells of an engine started for the folder called `workspace`, with the Homebrew in `brew` when there is one.
+        fn engine(base: &Path, workspace: &str) -> PackageCommands {
             let [bin, home, data] = ["bin", "home", "data"].map(|name| base.join(name));
             let root = DataRoot::new(data).unwrap();
             let layout =
@@ -464,17 +498,82 @@ mod tests {
                 .open(PackageManagerSetup {
                     helper: PathBuf::from("/usr/bin/true"),
                     port: 0,
-                    installations: Vec::new(),
+                    installations: HomebrewInstallation::read(&base.join("brew")).into_iter().collect(),
                     variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
-                    own_variables: Default::default(),
+                    own_variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
                     user_proxy: || None,
                     addons: Arc::new(|| None),
                 })
                 .unwrap();
             let extensions = ExtensionRuntimeSnapshotStore::new(&layout, Arc::new(PlatformWriteHardening));
             let fence = Arc::new(LiveFence::for_test(layout.clone(), home, directory(&base.join(workspace))));
-            let packages = PackageCommands::new(managers, extensions, fence, (layout, AccountPartition::Anonymous));
-            Self { base, packages }
+            PackageCommands::new(managers, extensions, fence, (layout, AccountPartition::Anonymous))
+        }
+
+        fn at(&self, name: &str) -> String {
+            self.base.join(name).display().to_string()
+        }
+
+        /// Puts `text`, which has no single quote in it, into the file at `path`.
+        fn put(path: &Path, text: &str) {
+            sh(&format!("mkdir -p \"$(dirname \"$1\")\" && printf '%s' '{text}' >\"$1\""), path);
+        }
+
+        /// The fence of an engine that has the folders `open` open and nothing else.
+        fn writes(&self, open: &[&str]) -> WriteFence {
+            let writable = open.iter().map(|name| directory(&self.base.join(name))).collect();
+            WriteFence { writable, ..WriteFence::default() }
+        }
+
+        /// What `packages` answers when a shell in the folder of the project runs `line`, with the folders `open` open. Its
+        /// last command, which has the words `last` of this kind, may leave the fence.
+        fn authorizes(
+            &self,
+            packages: &PackageCommands,
+            open: &[&str],
+            line: &str,
+            last: Option<(&str, &[String], usize)>,
+        ) -> Value {
+            let plan = last.map(|(kind, words, at)| {
+                json!({ "nodeID": format!("node-{at}"), "kind": kind, "program": words[0], "argv": words[1..],
+                    "cwd": self.at("work"), "assignments": [], "unset": [] })
+            });
+            let asked = json!({
+                "shellID": "s", "sessionID": "ses", "messageID": "msg", "callID": "call", "command": line,
+                "cwd": self.at("work"), "shell": "/bin/zsh", "fenced": true,
+                "approvedCommands": last.map(|(_, words, _)| words).into_iter().collect::<Vec<_>>(),
+                "plan": plan.into_iter().collect::<Vec<_>>(),
+            });
+            let input = Box::new(serde_json::from_value(asked).unwrap());
+            let asked = PackageManagerControl::Authorize { input };
+            serde_json::to_value(packages.answer(&asked, Some(&self.writes(open)), |_| None)).unwrap()
+        }
+
+        /// Where the last of `commands` runs, which stand in one line, for a user who switched commands on.
+        fn runs(&self, kind: &str, commands: &[&[&str]]) -> String {
+            let words = |command: &&[&str]| command.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+            let commands: Vec<Vec<String>> = commands.iter().map(words).collect();
+            let quoted = |words: &Vec<String>| {
+                let quote = |word: &String| if word.contains(' ') { format!("'{word}'") } else { word.clone() };
+                words.iter().map(quote).collect::<Vec<_>>().join(" ")
+            };
+            let singles: Vec<_> = commands.iter().map(quoted).collect();
+            let asked = json!({
+                "sessionID": "ses", "messageID": "msg", "callID": "call", "commands": singles, "cwd": self.at("work"),
+                "switchedOn": true,
+            });
+            let asked = PackageManagerControl::Folders { input: Box::new(serde_json::from_value(asked).unwrap()) };
+            let asked = self.packages.answer(&asked, Some(&self.writes(&["work"])), |_| None);
+            if asked != PackageManagerReply::need(Vec::new()) {
+                return "asks".to_owned();
+            }
+            let line = singles.join(" && ");
+            let last = (kind, commands.last().unwrap().as_slice(), line.len() - singles.last().unwrap().len());
+            let reply = self.authorizes(&self.packages, &["work"], &line, Some(last));
+            // The helper of this application is none that anything could be run with outside.
+            let Some(lease) = reply["result"].get("lease") else { return "outside".to_owned() };
+            assert_eq!(lease["nodes"], json!([]));
+            if lease.get("fence").is_some() { "in there, its folders open" } else { "in there" }.to_owned()
         }
     }
 
@@ -486,6 +585,120 @@ mod tests {
 
     fn directory(folder: &Path) -> CanonicalDirectory {
         CanonicalDirectory::new(folder.to_string_lossy().into_owned()).unwrap()
+    }
+
+    /// AC-14 (13 and 15 of the reading of 2026-12-27). What runs outside of the fence starts and loads nothing from where
+    /// anything in a fence could ever have put it, whoever opened that and when, and nothing that nobody can tell of. It
+    /// runs in there then, with the folders open that it writes, and nobody is asked once more.
+    #[test]
+    fn nothing_leaves_the_fence_that_starts_or_loads_what_a_fence_ever_let_anything_write() {
+        const MAKE: &str = r#"mkdir -p work kept/bin home/.local/bin 'home/Library/Application Support' brew/bin brew/Homebrew/bin brew/Homebrew/Library/Homebrew \
+            brew/Cellar/pipx/1.0/bin brew/Cellar/ruby/1.0/bin && touch brew/Homebrew/Library/Homebrew/brew.sh &&
+            for program in kept/bin/tool-addon home/.local/bin/tool-addon brew/Homebrew/bin/brew brew/Cellar/pipx/1.0/bin/pipx; do
+                printf '#!/bin/sh\n' >$program || exit; done &&
+            printf '#!/bin/sh\ntest "$*" = "env gempath" && echo "$HOME/.gem/ruby"\n' >brew/Cellar/ruby/1.0/bin/gem &&
+            printf '#!/bin/sh\necho "$HOME/Library/Application Support/pipx"\n' >bin/npm && chmod +x bin/npm kept/bin/* home/.local/bin/* brew/Homebrew/bin/brew brew/Cellar/*/1.0/bin/* &&
+            ln -s ../Homebrew/bin/brew ../Cellar/pipx/1.0/bin/pipx ../Cellar/ruby/1.0/bin/gem brew/bin/"#;
+        const PIPX: &[&str] = &["pipx", "install", "black"];
+        let addon = |bench: &Bench, program: &str| {
+            let words = [bench.at(program), "install".to_owned()];
+            let entry = json!({ "kind": "mcp", "id": "mcp:tool", "sourcePath": "opencode.json", "sourceName": "tool",
+                "transport": "stdio", "command": [["x"]], "environment": {}, "setup": { "addon": { "command": words } } });
+            let list = json!({ "v": 1, "revision": 1, "enabledSkillDirs": [], "projectTrust": [], "packages": [{
+                "packageId": "own/addon", "name": "Addon", "provider": "p", "scope": "global", "packageRoot": "/r",
+                "pluginData": "/d", "manifestDigest": "sha256:0", "hostCode": false, "secrets": [], "options": {},
+                "secretRefs": {}, "grants": [], "entries": [{ "enabled": true, "tripped": false, "entry": entry }],
+            }] });
+            Bench::put(bench.packages.extensions.path(), &list.to_string());
+            bench.runs("addon", &[&[&words[0], &words[1]]])
+        };
+        let was_open = |bench: &Bench, name: &str| {
+            let place = OpenPlace::Folder(bench.at(name));
+            bench.packages.locations.change(|known| known.let_write(&[place])).unwrap();
+        };
+        let pipx = |bench: &Bench| bench.runs("install", &[PIPX]);
+        let in_pipx = "home/Library/Application Support/pipx";
+        type Case<'a> = (&'a str, &'a dyn Fn(&Bench) -> String, &'a str);
+        let cases: &[Case<'_>] = &[
+            ("nothing was ever open", &pipx, "outside"),
+            ("an add-on nobody could have changed", &|bench| addon(bench, "kept/bin/tool-addon"), "outside"),
+            (
+                "an installation wrote in its home",
+                &|bench| {
+                    was_open(bench, &format!("{in_pipx}/venvs"));
+                    pipx(bench)
+                },
+                "in there, its folders open",
+            ),
+            (
+                "an installation wrote what its home lies in",
+                &|bench| {
+                    was_open(bench, "home/Library");
+                    pipx(bench)
+                },
+                "in there, its folders open",
+            ),
+            (
+                "an earlier engine had that open for its project",
+                &|bench| {
+                    bench.authorizes(&Bench::engine(&bench.base, "work"), &["work", "home/Library"], "ls", None);
+                    pipx(bench)
+                },
+                "in there, its folders open",
+            ),
+            (
+                "nobody can read what was open",
+                &|bench| {
+                    Bench::put(&bench.base.join("data").join(relative_path(LayoutKey::WriteLocations)), "{");
+                    pipx(bench)
+                },
+                "in there, its folders open",
+            ),
+            (
+                "the same line opens it",
+                &|bench| bench.runs("install", &[&["npm", "i", "-g", "x"], PIPX]),
+                "in there, its folders open",
+            ),
+            (
+                "it is a file of the project",
+                &|bench| bench.runs("install", &[&["pipx", "install", "./black.whl"]]),
+                "in there, its folders open",
+            ),
+            (
+                "it is told a folder nobody opened",
+                &|bench| bench.runs("install", &[&["gem", "install", "-i", &bench.at("home/gems"), "black"]]),
+                "outside",
+            ),
+            (
+                "it is told a folder where an installation wrote",
+                &|bench| {
+                    was_open(bench, "home/gems/specifications");
+                    bench.runs("install", &[&["gem", "install", "-i", &bench.at("home/gems"), "black"]])
+                },
+                "in there, its folders open",
+            ),
+            (
+                "nobody can tell where it goes",
+                &|bench| bench.runs("install", &[&["gem", "install", "black"]]),
+                "in there",
+            ),
+            (
+                "an add-on where an installation wrote",
+                &|bench| {
+                    was_open(bench, "kept");
+                    addon(bench, "kept/bin/tool-addon")
+                },
+                "in there",
+            ),
+            (
+                "an add-on where every fence but this one lets anybody write",
+                &|bench| addon(bench, "home/.local/bin/tool-addon"),
+                "in there",
+            ),
+        ];
+        let runs = cases.iter().map(|(what, runs, _)| (*what, runs(&Bench::with(MAKE, "work"))));
+        let expected = cases.iter().map(|(what, _, expected)| (*what, (*expected).to_owned()));
+        assert_eq!(runs.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
     }
 
     /// Ruled 2026-12-27: "always in this project" holds for its folder, never for others, and neither ends nor widens

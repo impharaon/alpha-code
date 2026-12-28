@@ -326,7 +326,7 @@ fn an_installer_runs_from_its_own_formula_with_what_the_fence_protects_alone() {
     let bench = Bench::new("installer", TELLS);
     let prefix = bench.folder.join("prefix");
     let script = |formula: &str| prefix.join("Cellar").join(formula).join("1.0/bin/pipx");
-    program(&script("pipx"), "#!/bin/sh\necho \"$0 $* $SET $PATH $PYTHONNOUSERSITE\"\n");
+    program(&script("pipx"), "#!/bin/sh\necho \"$0 $* $SET $PATH $PYTHONNOUSERSITE $PWD\"\n");
     program(&script("other"), "#!/bin/sh\necho never\n");
     fs::create_dir_all(bench.folder.join("open")).unwrap();
     let place = |formula: &str| {
@@ -344,11 +344,15 @@ fn an_installer_runs_from_its_own_formula_with_what_the_fence_protects_alone() {
     assert!(install(&["npm", "install", "-g", "black"]).nodes.is_empty());
 
     place("pipx");
-    let lease = install(&["pipx", "install", "black"]);
-    let shell = shell(&lease, &proof(&lease, 0), &["pipx", "install", "black"]);
-    assert!(engine.bind(&lease.execution_id, shell.id()));
-    let expected = format!("{} install black user /usr/bin 1\n", script("pipx").display());
-    assert_eq!(ended(shell), (expected, String::new(), Some(0)));
+    let words = ["pipx", "install", "black"];
+    // It takes what lies where it starts for what it is asked to install, and that is anybody's in the one of the two.
+    for (is_open, starts_in) in [(false, bench.folder.as_path()), (true, Path::new("/"))] {
+        let lease = ask_where(&engine, bench.command(words[0], &words[1..]), &[], &|_| is_open).unwrap();
+        let shell = shell(&lease, &proof(&lease, 0), &words);
+        assert!(engine.bind(&lease.execution_id, shell.id()));
+        let expected = format!("{} install black user /usr/bin 1 {}\n", script("pipx").display(), starts_in.display());
+        assert_eq!(ended(shell), (expected, String::new(), Some(0)));
+    }
 }
 
 #[test]
@@ -421,12 +425,90 @@ fn the_command_of_an_extension_runs_no_program_a_fence_could_have_put_there() {
     assert_eq!(program_of(&words, &words), None);
 }
 
+/// AC-14 (15 of the reading of 2026-12-27). A path counts like a name, and by everything on the way to it, that it runs
+/// with and that its words name. What such a program starts itself by a name of the system is that of the system.
+#[test]
+fn what_an_extension_declares_leaves_the_fence_only_with_nothing_of_a_fence_in_it() {
+    const LEAVES: &str = "/ 1 user\n";
+    const STAYS: &str = "in the fence";
+    let bench = Bench::new("addon-ways", TELLS);
+    let at = |words: &str| words.replace('@', &format!("{}/", bench.folder.display()));
+    for (name, runs) in [
+        ("open/tool", "/bin/sh"),
+        ("open/interpreter", "/bin/sh"),
+        ("open/sh", "/bin/sh"),
+        ("open/ls", "/bin/sh"),
+        ("kept/tool", "/bin/sh"),
+        ("kept/with-one-there", "@open/interpreter"),
+        ("kept/with-a-script", "@kept/with-one-there"),
+        ("kept/with-a-name-there", "/usr/bin/env interpreter"),
+        ("kept/with-a-name", "/usr/bin/env sh"),
+        ("kept/with-a-name-and-more", "/usr/bin/env -S sh -e"),
+        ("kept/with-who-knows-what", "/usr/bin/env A=b sh"),
+        ("kept/bunx", "/bin/sh"),
+        ("kept/pnpm", "/bin/sh"),
+        ("kept/pipx", "/bin/sh"),
+    ] {
+        let says = if name.starts_with("open") { "planted" } else { "$(ls -d /) $PYTHONNOUSERSITE $SET" };
+        program(&bench.folder.join(name), &format!("#!{}\necho \"{says}\"\n", at(runs)));
+    }
+    for (name, to) in [
+        ("open/leads-out", "kept/tool"),
+        ("kept/leads-in", "open/tool"),
+        ("kept/leads-by", "open"),
+        ("planted", "open/tool"),
+    ] {
+        symlink(bench.folder.join(to), bench.folder.join(name)).unwrap();
+    }
+    let engine = bench.engine_finding(&at("@open:@kept:/usr/bin:/bin"));
+    let is_open = |real: &Path| real.starts_with(bench.folder.join("open"));
+    let says = |words: &str| {
+        let words = at(words);
+        let words: Vec<_> = words.split(' ').collect();
+        let declared = [words.iter().map(|word| (*word).to_owned()).collect()];
+        let lease = ask_where(&engine, bench.command(words[0], &words[1..]), &declared, &is_open).unwrap();
+        if lease.nodes.is_empty() {
+            return STAYS.to_owned();
+        }
+        let shell = shell(&lease, &proof(&lease, 0), &words);
+        assert!(engine.bind(&lease.execution_id, shell.id()));
+        ended(shell).0
+    };
+    let ways = [
+        ("@kept/tool install", LEAVES),
+        ("@kept/with-a-name install", LEAVES),
+        ("@kept/with-a-name-and-more install", LEAVES),
+        ("/bin/sh @kept/tool", LEAVES),
+        ("with-a-name install", LEAVES),
+        ("sh @kept/tool", STAYS),
+        ("@open/tool", STAYS),
+        ("@open/leads-out", STAYS),
+        ("@kept/leads-in", STAYS),
+        ("@kept/leads-by/tool", STAYS),
+        ("@kept/with-one-there", STAYS),
+        ("@kept/with-a-script", STAYS),
+        ("@kept/with-a-name-there", STAYS),
+        ("@kept/with-who-knows-what", STAYS),
+        ("/bin/sh @open/tool", STAYS),
+        ("/bin/sh ./open/tool", STAYS),
+        ("/bin/sh planted", STAYS),
+        ("interpreter", STAYS),
+        // They look for it where they start, or among what they keep.
+        ("/usr/bin/python3 -m planted", STAYS),
+        ("bunx tool", STAYS),
+        ("pnpm dlx tool", STAYS),
+        ("@kept/pipx run tool", STAYS),
+        ("@kept/pipx install tool", LEAVES),
+    ];
+    assert_eq!(ways.map(|(words, _)| (words, says(words))), ways.map(|(words, said)| (words, said.to_owned())));
+}
+
 /// `uvx` and `npx` are those of the application, so that an extension installs on a computer that has neither.
 #[test]
 fn the_installation_an_extension_declares_runs_on_the_programs_of_the_application() {
     let bench = Bench::new("runners", TELLS);
-    let [uvx, node, npx_cli, pythons] =
-        ["uvx", "node", "npx-cli.js", "pythons"].map(|name| bench.folder.join("application").join(name));
+    let [uvx, node, npx_cli, own] =
+        ["uvx", "node", "npx-cli.js", "own"].map(|name| bench.folder.join("application").join(name));
     program(&uvx, TELLS);
     program(&node, TELLS);
     let from_uvx = ["uvx", "sketchpad-mcp==1.0.0", "install-addon", "My Add-ons"];
@@ -442,11 +524,26 @@ fn the_installation_an_extension_declares_runs_on_the_programs_of_the_applicatio
     };
     let expected = [
         format!("args {}", from_uvx[1..].join(" ")),
-        format!("args {} {}", npx_cli.display(), from_npx[1..].join(" ")),
+        format!("args {} --prefix {} {}", npx_cli.display(), own.display(), from_npx[1..].join(" ")),
     ];
-    let runners = AddonRunners { uvx, node, npx_cli, python: None, pythons };
+    let runners = AddonRunners { uvx, node, npx_cli, python: None, own };
     let engine = bench.engine_with("/usr/bin:/bin", Some(runners));
     assert_eq!([&from_uvx, &from_npx].map(|words| runs(&engine, words)), expected.map(|said| (said, Some(7))));
+    // A package of the folder it runs in is anybody's who can write there, and one of a registry or an address is not.
+    fs::create_dir(bench.folder.join("pkg")).unwrap();
+    for (words, leaves) in [
+        ("uvx --from ./pkg x", false),
+        ("npx pkg/../pkg", false),
+        ("uvx --from=file:./pkg x", false),
+        ("uvx pkg==1.0", true),
+        ("npx -y @scope/pkg install", true),
+        ("uvx --from git+ssh://git@example.com/x/pkg.git@main x", true),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        let declared = [words.iter().map(|word| (*word).to_owned()).collect()];
+        let lease = ask_where(&engine, bench.command(words[0], &words[1..]), &declared, &|_| true).unwrap();
+        assert_eq!(!lease.nodes.is_empty(), leaves, "{words:?}");
+    }
     // Without them the shell looks for its own, in the fence, and has none here.
     let engine = bench.engine();
     assert_eq!([&from_uvx, &from_npx].map(|words| runs(&engine, words).1), [Some(127); 2]);
@@ -735,11 +832,12 @@ fn a_manager_installs_where_its_command_the_user_or_the_manager_itself_says() {
     assert_eq!(goes(&bench, &[("GEM_HOME", "/own")], "gem install x"), gem("/own", true));
     assert_eq!(goes(&bench, &[], "gem install --user-install x"), gem("/home/.gem/ruby", false));
     let pipx = [("PIPX_HOME", "/own"), ("PIPX_BIN_DIR", "/own-bin")];
-    assert_eq!(goes(&bench, &pipx, "pipx install x"), both(["/own", "/own-bin"], true));
-    assert_eq!(goes(&bench, &pipx, "pipx upgrade x"), both(["/own", "/own-bin"], true));
+    let own = at(&["/own", "/own-bin", "/home/.local/share"], &["/own", "/own-bin", "/home/.local/share/man"], true);
+    assert_eq!(goes(&bench, &pipx, "pipx install x"), own);
+    assert_eq!(goes(&bench, &pipx, "pipx upgrade x"), own);
     assert_eq!(goes(&bench, &pipx, "pipx ensurepath"), None);
     let mirrored = "PIP_INDEX_URL=https://mirror.example/simple pipx install x";
-    assert_eq!(goes(&bench, &pipx, mirrored), both(["/own", "/own-bin"], true));
+    assert_eq!(goes(&bench, &pipx, mirrored), own);
 
     // Of a whole text each is asked for with what stands in front of it, and is there once, also when the user agreed to
     // its words alone.
@@ -767,4 +865,68 @@ fn a_manager_installs_where_its_command_the_user_or_the_manager_itself_says() {
     let (folders, writes, own) = goes(&bench, &[("VOLTA_HOME", "/own")], "npm i -g x").unwrap();
     assert_eq!((folders, own), (vec![String::from("/own")], true));
     assert!(writes.contains(&String::from("/own/tools/image/packages")) && writes.contains(&String::from("/own/bin")));
+}
+
+/// AC-14 (13 of the reading of 2026-12-27). What an installation starts or loads of what is there already is told with
+/// where it goes: all it has in the first of its folders, and what the manager or the user adds, with every link on the
+/// way. Nobody can tell it where the command takes something of this computer, or may.
+#[test]
+fn what_an_installation_loads_is_told_with_every_way_to_it() {
+    let bench = Bench::new("loads", TELLS);
+    let at = |name: &str| bench.folder.join(name).display().to_string();
+    program(&bench.folder.join("bin/pipx"), "#!/bin/sh\nexit 1\n");
+    program(&bench.folder.join("bin/port"), "#!/bin/sh\nexit 1\n");
+    let says = r#"case "$*" in "env gemdir") echo /gems;; "env gempath") echo "$HOME/.gem/ruby:/gems";; esac"#;
+    program(&bench.folder.join("bin/gem"), &format!("#!/bin/sh\n{says}\n"));
+    for folder in ["own", "home", "project/here"] {
+        fs::create_dir_all(bench.folder.join(folder)).unwrap();
+    }
+    symlink("own", bench.folder.join("linked")).unwrap();
+    fs::write(bench.folder.join("project/y-1.0.gem"), "").unwrap();
+    let path = format!("{}:{}:/usr/bin:/bin", at("bin"), at("prefix/bin"));
+    let told =
+        [("HOME", at("home")), ("PATH", path), ("PIPX_HOME", at("linked")), ("PIPX_DEFAULT_PYTHON", "/py".into())];
+    let engine = bench.engine_of(&told.each_ref().map(|(name, value)| (*name, value.as_str())), None);
+    let fence = || Some(String::from("(version 1)(allow default)"));
+    let loads = |line: &str| {
+        let line: Vec<_> = line.split(" && ").map(str::to_owned).collect();
+        let to = engine.of_commands(&line, &bench.folder.join("project"), fence).pop().unwrap();
+        let short = |path: String| path.replace(bench.folder.to_str().unwrap(), "");
+        to.loads.map(|loads| loads.into_iter().map(short).collect::<Vec<_>>())
+    };
+    let some = |all: &[&str]| Some(all.iter().map(|path| (*path).to_owned()).collect::<Vec<_>>());
+    for (line, given) in [
+        ("pipx install x", &[][..]),
+        ("pipx install --python python3.12 x==1.0", &[]),
+        ("pipx install git+https://example.com/x.git@main", &[]),
+        ("pipx install git+ssh://git@example.com/x/y.git", &[]),
+        ("cd here && pipx install x", &[]),
+        // What it names by a whole path it loads too.
+        ("pipx install /downloads/x.whl", &["/downloads/x.whl"]),
+        ("pipx install 'x @ file:///x'", &["/x"]),
+        ("pipx install --python=/other/python x", &["/other/python"]),
+    ] {
+        assert_eq!(loads(line), some(&[&["/linked", "/own", "/py"], given].concat()), "{line}");
+    }
+    assert_eq!(loads("gem install x:1.0"), some(&["/gems", "/home/.gem/ruby", "/gems"]));
+    assert_eq!(loads("gem install x -- --with-x=/x"), some(&["/gems", "/home/.gem/ruby", "/gems", "/x"]));
+    assert_eq!(loads("port install x"), some(&["/opt/local"]));
+    assert_eq!(loads("brew install some/tap/x"), some(&[]));
+    for line in [
+        "pipx install ./x",
+        "pipx install .",
+        "pipx install x.whl",
+        "pipx install here",
+        "pipx install 'x @ file:./x'",
+        "pipx install --pip-args=--pre x",
+        "cd \"$X\" && pipx install x",
+        "gem install x.gem",
+        "git clone https://example.com/made && pipx install made/",
+        "gem install y",
+        "gem install y:1.0",
+        "gem install -n bin x",
+        "gem install",
+    ] {
+        assert_eq!(loads(line), None, "{line}");
+    }
 }

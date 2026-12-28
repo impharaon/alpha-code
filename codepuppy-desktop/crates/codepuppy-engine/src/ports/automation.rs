@@ -229,12 +229,15 @@ impl EngineConnectionHandle {
 
     /// The last text of the answer that `message` of the session of `staged` is. It had one as its turn was over, so a
     /// body without it is one that could not be read. A turn has none (`None`) when a second look at it finds none
-    /// either, or when it was taken back.
+    /// either, or when it was taken back or its chat deleted.
     fn read_answer(&self, staged: &StagedPromptRef, message: &MessageId) -> Result<Option<String>, EngineReadError> {
         let is_answer = *message != staged.message_id;
         let mut cursor = None;
         for _ in 0..if is_answer { MAX_PAGES } else { 0 } {
-            let (page, next) = read_messages(self, &staged.session_id, PAGE, cursor.as_deref())?;
+            let (page, next) = match read_messages(self, &staged.session_id, PAGE, cursor.as_deref()) {
+                Err(EngineReadError::SessionNotFound) => return Ok(None),
+                read => read?,
+            };
             if let Some(answer) = page.iter().find(|entry| text(entry, "id") == Some(message.as_str())) {
                 let last = texts_of(answer)?.last().map(|text| (*text).to_owned());
                 return last.map(Some).ok_or(EngineReadError::Malformed);

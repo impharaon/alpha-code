@@ -15,4 +15,6 @@ pub enum DrawnFor {
     Chat,
     /// What somebody else wrote into the edited file meanwhile, where the page says so.
     Version,
+    /// The folder of the project, and what it brings along that runs on this computer.
+    Project,
 }

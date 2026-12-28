@@ -14,6 +14,7 @@ use codepuppy_extensions::project_plugin::ProjectPlugin;
 use codepuppy_platform::filesystem::{list_tree, read_named_file};
 use codepuppy_platform::{ContainmentError, DirectoryIdentity, directory_identity, resolve_contained_file, user_home};
 use codepuppy_storage::packages_db::TrustDecision;
+use codepuppy_ui::DrawnFor;
 use codepuppy_workspace::TreeRowKind;
 
 use super::*;
@@ -24,7 +25,7 @@ const SETTINGS_CAP: u64 = 4 * 1024 * 1024;
 /// After how long a project is looked at again that could not be read.
 const AGAIN_SECONDS: u32 = 5;
 
-/// What a window asks about the project of its chat.
+/// What a window knows of the project of its chat that is for the user to decide.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectQuestion {
     project: ProjectId,
@@ -39,9 +40,9 @@ pub struct ProjectQuestion {
 }
 
 impl ProjectQuestion {
-    /// Whether this asks about the same folder and the same things in it as `other`.
-    fn asks_as(&self, other: &Self) -> bool {
-        (&self.directory, &self.identity, &self.asks) == (&other.directory, &other.identity, &other.asks)
+    /// The folder, and what of it: whoever answers one question answers another only where that is the same.
+    pub fn is_about(&self) -> (&CanonicalDirectory, &DirectoryIdentity, &Asks) {
+        (&self.directory, &self.identity, &self.asks)
     }
 }
 
@@ -50,6 +51,15 @@ impl ProjectQuestion {
 pub enum ProjectAnswer {
     Load(bool),
     Run(bool),
+}
+
+impl ProjectAnswer {
+    /// What of the question it was pressed in it counts for.
+    pub const fn depends_on(self) -> &'static [DrawnFor] {
+        match self {
+            Self::Load(_) | Self::Run(_) => &[DrawnFor::Project],
+        }
+    }
 }
 
 /// What there is to ask about a project, as far as that can be told now.
@@ -63,10 +73,20 @@ pub struct ProjectAsked {
     question: Known<Option<ProjectQuestion>>,
     /// When it is looked at again, which could not be read.
     again: Option<MonotonicInstant>,
+    /// The user is asked: in the first chat of the window there, or because they turned a plugin of it on.
+    is_asked: bool,
+    /// The page of the extensions offers to trust it.
+    is_offered: bool,
 }
 
 impl ProjectAsked {
-    pub const fn question(&self) -> Option<&ProjectQuestion> {
+    /// What the user is asked, over the page.
+    pub fn question(&self) -> Option<&ProjectQuestion> {
+        self.known().filter(|known| self.is_asked && known.asks.is_asked())
+    }
+
+    /// What is known of it, asked or not.
+    pub const fn known(&self) -> Option<&ProjectQuestion> {
         self.question.get().as_ref()
     }
 
@@ -74,8 +94,17 @@ impl ProjectAsked {
     fn is_in(&mut self, folder: Option<&CanonicalDirectory>) -> bool {
         let is_it = |own: &CanonicalDirectory| Some(own) == folder;
         let is_same =
-            self.entered.as_ref().is_none_or(is_it) && self.question().is_none_or(|asked| is_it(&asked.directory));
+            self.entered.as_ref().is_none_or(is_it) && self.known().is_none_or(|known| is_it(&known.directory));
         !is_same && std::mem::take(self).question().is_some()
+    }
+
+    /// Whether the first chat there `has_begun`, and whether the page of the extensions `offers` to trust it. Where
+    /// one of them is news it is looked at anew.
+    fn follow(&mut self, has_begun: bool, offers: bool) {
+        if has_begun && !self.is_asked || offers && !self.is_offered {
+            self.entered = None;
+        }
+        (self.is_asked, self.is_offered) = (self.is_asked || has_begun, offers);
     }
 
     /// Whether it is to be looked at `now`. What is asked already the user answers first.
@@ -92,7 +121,7 @@ impl ProjectAsked {
     /// `folder` was looked at, with what is `asked` about it. A question that is there already is asked with what the
     /// folder has now, and still says that its answer was not kept. Returns as [`Self::take`].
     fn was_read(&mut self, folder: &CanonicalDirectory, asked: Asked, now: MonotonicInstant) -> bool {
-        let has_failed = self.question().is_some_and(|asked| asked.has_failed);
+        let has_failed = self.known().is_some_and(|asked| asked.has_failed);
         let asked = asked.map(|asked| asked.map(|asked| ProjectQuestion { has_failed, ..asked }));
         self.entered.as_ref() == Some(folder) && self.take(asked, now)
     }
@@ -106,7 +135,7 @@ impl ProjectAsked {
                 self.question = Known::default();
                 self.take(next.clone(), now);
             }
-            None => (asked.is_busy, asked.has_failed, self.entered) = (false, true, None),
+            None => (asked.is_busy, asked.has_failed, self.entered) = (false, self.is_asked, None),
         }
     }
 }
@@ -228,10 +257,13 @@ impl HostCore {
             let chat = self.windows.get(&window).and_then(|state| state.chat.as_ref());
             let (folder, has_begun) =
                 chat.map_or((None, false), |chat| (Some(chat.directory.clone()), chat.session.is_some()));
+            let offers = self.windows.get(&window).is_some_and(|state| state.shows(Surface::Customization))
+                && self.chat_project(window).is_some_and(|(id, ..)| self.extensions.view.awaits_trust(&id));
             let mut own = self.own::<ExtensionsScope>();
             let Some(page) = own.window(window) else { continue };
             let is_over = page.project.is_in(folder.as_ref());
-            let is_due = has_begun && page.project.is_due(now);
+            page.project.follow(has_begun, offers);
+            let is_due = (has_begun || offers) && page.project.is_due(now);
             if is_over {
                 self.windows.redraw(window);
             }
@@ -265,28 +297,6 @@ impl HostCore {
         }
     }
 
-    /// The user trusts `project` in `directory`. Its windows look at it again: its plugins are asked about next.
-    pub(super) fn trust_project(
-        &mut self,
-        window: WindowId,
-        project: ProjectId,
-        directory: CanonicalDirectory,
-    ) -> Result<(), HostError> {
-        let (now, folder) = (self.kernel.clock.now_utc(), directory.clone());
-        let trust =
-            move |host: &mut ExtensionsHost| host.decide_project_trust(project, directory, TrustDecision::Trusted, now);
-        let change = self.extensions.view_job(trust, move |own, result| {
-            for window in own.windows() {
-                if let Some(page) = own.window(window) {
-                    page.project.entered.take_if(|entered| result.is_ok() && *entered == folder);
-                }
-            }
-            result.err().map(HostError::from)
-        });
-        let change = change.asked_in(window);
-        Ok(self.submit(change.if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))?)
-    }
-
     /// Has `window` ask whether the plugin of its project that is the package `id` may run.
     pub(super) fn ask_to_run(&mut self, window: WindowId, id: PackageId) -> Result<(), HostError> {
         let of = self.asked_project(window).ok_or(HostError::NoWorkspace)?;
@@ -294,7 +304,9 @@ impl HostCore {
             let asked = of.question_of(&id);
             Box::new(move |own: &mut Own<'_, ExtensionsScope>, _, _: &mut Effects| {
                 match (asked, own.window(window)) {
-                    (Ok(asked), Some(page)) => page.project.question = Some(asked).into(),
+                    (Ok(asked), Some(page)) => {
+                        (page.project.question, page.project.is_asked) = (Some(asked).into(), true);
+                    }
                     (Ok(_), None) => {}
                     (Err(error), _) => return Some(error.into()),
                 }
@@ -304,8 +316,9 @@ impl HostCore {
         Ok(self.submit(look.within(&[Scope::Window]).asked_in(window))?)
     }
 
-    /// Keeps what the user of `window` answered about the project it asks about, for every window that asks the same.
-    /// The answer is one to the question that was drawn: one about another folder or other things is asked anew.
+    /// Keeps what the user of `window` decided about the project of its chat, for every window that is in it. The
+    /// folder and what it brings along are read again before it is trusted: where that is not what was drawn nothing is
+    /// kept, and what is there now is shown.
     pub(in crate::application) fn answer_project_question(
         &mut self,
         window: WindowId,
@@ -313,46 +326,48 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let language = language(self.kernel.locale);
         self.windows.redraw(window);
-        let Some(state) = self.windows.get(&window) else { return Ok(()) };
-        let drawn = state.pressed(|drawn| drawn.project_question.as_ref());
-        let asked = state.parts.extensions().project_question().filter(|asked| !asked.is_busy);
-        let Some(asked) = asked.filter(|asked| drawn.is_some_and(|drawn| drawn.asks_as(asked))) else {
-            return Ok(());
-        };
-        let ProjectQuestion { project, directory, identity, asks, .. } = asked.clone();
-        let lost = directory.clone();
+        let Some(page) = self.windows.get(&window).map(|state| state.parts.extensions()) else { return Ok(()) };
+        let Some(asked) = page.project.known().filter(|asked| !asked.is_busy) else { return Ok(()) };
+        // What the page of the extensions offers has no place of its own to say that it went wrong.
+        let (asked, is_asked) = (asked.clone(), page.project_question().is_some());
+        let of = AskedProject { project: asked.project.clone(), folder: asked.directory.clone(), language };
+        let lost = of.folder.clone();
         let (host, now) = (Arc::clone(&self.extensions.host), self.kernel.clock.now_utc());
         let keep = Job::on(LaneName::Host, move || {
-            let is_same = directory_identity(Path::new(directory.as_str())).is_ok_and(|now| now == identity);
-            let (is_kept, look) = act_and_look(&host, |host| {
-                let kept = match (&asks, answer) {
-                    _ if !is_same => return false,
+            let is_same = match answer {
+                ProjectAnswer::Load(true) => {
+                    let found = of.question(&host);
+                    found.is_ok_and(|found| found.is_some_and(|found| found.is_about() == asked.is_about()))
+                }
+                _ => directory_identity(Path::new(of.folder.as_str())).is_ok_and(|now| now == asked.identity),
+            };
+            let (project, directory) = (of.project.clone(), of.folder.clone());
+            let (kept, look) = act_and_look(&host, |host| {
+                match (&asked.asks, answer) {
+                    _ if !is_same => Ok(false),
                     (Asks::ToLoad(_), ProjectAnswer::Load(yes)) => {
                         let decision = if yes { TrustDecision::Trusted } else { TrustDecision::Denied };
-                        host.decide_project_trust(project.clone(), directory.clone(), decision, now)
+                        host.decide_project_trust(project, directory, decision, now).map(|()| true)
                     }
                     (Asks::ToRun(plugins), ProjectAnswer::Run(yes)) => {
-                        host.decide_project_plugins(&project, &directory, plugins, yes, now)
+                        host.decide_project_plugins(&project, &directory, plugins, yes, now).map(|_| true)
                     }
                     // It was given to the question before.
-                    (Asks::ToLoad(_), ProjectAnswer::Run(_)) | (Asks::ToRun(_), ProjectAnswer::Load(_)) => {
-                        return false;
-                    }
-                };
-                kept.is_ok()
+                    (Asks::ToLoad(_), ProjectAnswer::Run(_)) | (Asks::ToRun(_), ProjectAnswer::Load(_)) => Ok(false),
+                }
             });
-            let of = AskedProject { project, folder: directory, language };
+            let (is_kept, failed) = kept.map_or_else(|failed| (false, Some(failed)), |is_kept| (is_kept, None));
             let kept = is_kept.then(|| of.question(&host));
             Box::new(move |own: &mut Own<'_, ExtensionsScope>, _, effects: &mut Effects| {
                 own.show(look);
                 project_answered(own, &of.folder, kept.as_ref());
-                match (kept, said(answer)) {
+                match (kept, said(answer).filter(|_| is_asked)) {
                     (Some(Ok(None)), Some(said)) => effects.raise(ShellEffect::Say(window, said)),
                     // The answer counts, and nobody knows whether there is more to ask.
                     (Some(Err(unread)), _) => return Some(unread.into()),
                     _ => {}
                 }
-                None
+                failed.filter(|_| !is_asked).map(HostError::from)
             })
         });
         let keep = keep.asked_in(window).within(&[Scope::Window]).lost_untold().if_lost(move |own, _, effects| {

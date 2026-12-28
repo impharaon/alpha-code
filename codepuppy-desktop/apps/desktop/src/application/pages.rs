@@ -85,6 +85,10 @@ impl HostCore {
                 let edited = drawn.workspace.as_ref().and_then(|page| page.props.draft.as_ref());
                 edited.is_none_or(|edited| edited.outside == self.written_outside(window, &edited.path))
             }
+            DrawnFor::Project => {
+                let known = state.parts.extensions().project_known();
+                drawn.project.as_ref().map(ProjectQuestion::is_about) == known.map(ProjectQuestion::is_about)
+            }
         }
     }
 
@@ -238,7 +242,8 @@ impl DesktopHost {
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
             Place::Dialog if let Some(answer) = project_trust_binding::press(intent) => {
-                self.core.borrow_mut().answer_project_question(window, answer)
+                let is_as_drawn = self.accepts(window, answer.depends_on());
+                if is_as_drawn { self.core.borrow_mut().answer_project_question(window, answer) } else { Ok(()) }
             }
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),

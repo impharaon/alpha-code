@@ -19,7 +19,7 @@ use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
 };
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
-use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
+use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
 use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::i18n::I18nCatalog;
@@ -450,10 +450,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         let AskedSkill { name, server_name, description, .. } = asked.clone();
         Some(SkillPrompt { skill: skill_ref(asked)?, name, server_name, description })
     };
-    let awaits_trust = |project: &&ProjectId| {
-        let mut own = rows().filter(|row| row.package.key.project() == Some(project.as_str()));
-        own.any(|row| row.standing.allowed == Err(Held::Unagreed(Unagreed::Project)))
-    };
+    // Only what was looked at can be trusted.
+    let offers_trust = |project: &&ProjectId| window.project_known().is_some() && view.awaits_trust(project);
     ViewProps {
         locale: *locale,
         channel: window.channel(),
@@ -477,7 +475,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         import_path: window.import_input().to_owned(),
         foreign: foreign_import_view(&say, known, window),
         options,
-        project_trust: project.filter(awaits_trust).cloned(),
+        project_trust: project.filter(offers_trust).cloned(),
         is_not_loaded: view.is_not_loaded,
         notice,
         consent,

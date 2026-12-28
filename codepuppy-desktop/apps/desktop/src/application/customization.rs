@@ -188,8 +188,13 @@ impl CustomizationWindow {
     }
 
     /// What the window asks about the project of its chat.
-    pub const fn project_question(&self) -> Option<&ProjectQuestion> {
+    pub fn project_question(&self) -> Option<&ProjectQuestion> {
         self.project.question()
+    }
+
+    /// What it knows of that project, asked or not.
+    pub const fn project_known(&self) -> Option<&ProjectQuestion> {
+        self.project.known()
     }
 
     pub const fn shown(&self) -> &Shown {
@@ -1874,12 +1879,8 @@ impl DesktopHost {
                 let said = Said::done(Message::CustomizationRemoved, name);
                 core.extensions_job(window, Some((item, said)), move |host, now| host.uninstall(&key, now))?;
             }
-            CustomizationAction::GrantProjectTrust(project) => {
-                let (shown, _, directory) = core.chat_project(window).ok_or(HostError::NoWorkspace)?;
-                // The window may be in another folder since the button was drawn, which nobody was asked about.
-                if shown == project {
-                    core.trust_project(window, project, directory)?;
-                }
+            CustomizationAction::GrantProjectTrust(_) => {
+                core.answer_project_question(window, ProjectAnswer::Load(true))?;
             }
             CustomizationAction::ResetQuarantine(item) => {
                 let key = key(item);
@@ -2809,6 +2810,12 @@ mod tests {
                 .with_package_sealer(self.package_sealer())
         }
 
+        /// The folder the window starts in is there: only one that was looked at can be trusted.
+        fn has_a_folder(&self) {
+            let file = Path::new("/tmp/cp-hub-project/readme.md");
+            write_durable(file, b"", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        }
+
         /// A start of the app that nothing outside this process is connected to.
         fn start_alone(&self) -> Runtime<WindowShell> {
             self.start_alone_in(
@@ -3563,6 +3570,7 @@ mod tests {
         offer.definition["entries"].as_array_mut().unwrap().remove(0);
         let id = offer.definition["id"].as_str().unwrap().to_owned();
         desk.web.publish(1, std::slice::from_ref(&offer));
+        desk.has_a_folder();
         let mut rt = desk.start();
         press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
@@ -4663,6 +4671,7 @@ mod tests {
     #[test]
     fn a_project_package_and_the_projects_own_settings_wait_for_the_users_trust() {
         let desk = Desk::new("trust");
+        desk.has_a_folder();
         let mut rt = desk.start();
         press(&mut rt, "app/customize-packages");
         let window = rt.state.window();

@@ -403,6 +403,11 @@ fn the_extensions_snapshot_is_the_committed_rows() {
     let prepared = db.begin(TxOp::Install, AT).unwrap();
     let mut linked = install("pkg.linked", project(), 30);
     linked.materialization = Materialization::Link { root: CanonicalDirectory::new("/Users/a/plugin").unwrap() };
+    linked.manifest_json = format!(
+        r#"{{"id":"pkg.linked","entries":[],"tree":[
+            {{"kind":"directory","path":"a"}},{{"kind":"file","path":"a/b","digest":"sha256:{}"}}]}}"#,
+        digest(9).to_hex()
+    );
     db.finish(db.install_package_tx(&prepared, &linked, AT).unwrap(), AT).unwrap();
     db.finish(db.set_package_enabled_tx(&key("pkg.linked", &project()), false, AT).unwrap(), AT).unwrap();
     // A prepared install is not part of the snapshot.
@@ -416,12 +421,14 @@ fn the_extensions_snapshot_is_the_committed_rows() {
                 id: PackageId::new("pkg.alpha").unwrap(),
                 scope: InstallScope::Global,
                 content: ContentDigest::new(digest(110)),
+                files: vec![],
                 enabled: true,
             },
             codepuppy_extensions::InstalledPackage {
                 id: PackageId::new("pkg.linked").unwrap(),
                 scope: project().install_scope(),
                 content: ContentDigest::new(digest(30)),
+                files: vec![digest(9)],
                 enabled: false,
             },
         ],

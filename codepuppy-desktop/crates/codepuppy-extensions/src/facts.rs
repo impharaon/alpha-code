@@ -1,7 +1,8 @@
 //! What a page tells of a package beside its texts: who stands behind it, its version, what it takes and the
-//! parts it is made of. All of it is what the signed definition says, for a package of the catalog and for an
-//! installed one alike; nothing here decides anything.
+//! parts it is made of; and what its files are known by. All of it is what the signed definition says, for a
+//! package of the catalog and for an installed one alike; nothing here decides anything.
 
+use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value};
 
 use crate::admission::{self, LedgerEntryKind};
@@ -95,6 +96,8 @@ pub struct PackageFacts {
     pub tools: Vec<String>,
     /// The keys it needs, by what they are called.
     pub keys: Vec<String>,
+    /// Digests of its files, by which the catalog may take it back.
+    pub files: Vec<Sha256Digest>,
     pub components: Vec<ComponentFacts>,
 }
 
@@ -217,9 +220,10 @@ impl PackageFacts {
     /// Those of the definition `value`. What it does not say stays empty.
     pub fn of(value: &Value) -> Self {
         let of = |pointer: &str| value.pointer(pointer);
-        let files = list(of("/tree")).filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"));
+        let files = || list(of("/tree")).filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"));
         let bytes = |entry: &Value| entry.get("bytes").and_then(Value::as_u64).unwrap_or_default();
-        let tree: Vec<_> = files.filter_map(|entry| Some((entry.get("path")?.as_str()?, bytes(entry)))).collect();
+        let tree: Vec<_> = files().filter_map(|entry| Some((entry.get("path")?.as_str()?, bytes(entry)))).collect();
+        let digest = |entry: &Value| Sha256Digest::parse_prefixed(entry.get("digest")?.as_str()?).ok();
         let programs = string(of("/presentation/runtimeDep"));
         Self {
             version: string(of("/version")),
@@ -235,6 +239,7 @@ impl PackageFacts {
             programs: programs.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
             tools: strings(of("/presentation/tools")),
             keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
+            files: files().filter_map(digest).collect(),
             components: list(of("/entries")).filter_map(|entry| ComponentFacts::of(entry, &tree)).collect(),
         }
     }
@@ -246,6 +251,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::definition::PackageDefinition;
 
     /// The definition of `id` as alpha-web published it.
     fn published(id: &str) -> Value {
@@ -255,6 +261,15 @@ mod tests {
         let payload: Value = serde_json::from_str(payload).unwrap();
         let mut packages = payload["packages"].as_array().unwrap().iter();
         packages.find(|package| package["id"] == id).unwrap()["manifest"].clone()
+    }
+
+    /// The catalog takes an installed package back by the same digests as one it offers.
+    #[test]
+    fn the_files_of_a_package_are_those_an_install_is_judged_by() {
+        let definition = published("package:core-skills");
+        let files = PackageFacts::of(&definition).files;
+        assert_eq!(files, PackageDefinition::read(&definition).unwrap().file_digests());
+        assert_eq!(files.len(), 24);
     }
 
     #[test]

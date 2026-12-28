@@ -87,8 +87,10 @@ pub mod standing;
 pub mod supervisor;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
 use codepuppy_contracts::storage::StorageFailure;
+
+use crate::catalog_shelf::CatalogShelf;
 
 /// One installed package as recorded in the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +98,8 @@ pub struct InstalledPackage {
     pub id: PackageId,
     pub scope: InstallScope,
     pub content: ContentDigest,
+    /// Digests of its files, by which the catalog may take it back.
+    pub files: Vec<Sha256Digest>,
     pub enabled: bool,
 }
 
@@ -106,9 +110,22 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    fn find(&mut self, id: &PackageId, scope: &InstallScope) -> Result<&mut InstalledPackage, DomainError> {
+    /// The package that is switched `on` or off, or a part of it. One that `catalog` took back is not put to work
+    /// again: it goes on where it is on, and can always be switched off.
+    fn switched(
+        &mut self,
+        id: &PackageId,
+        scope: &InstallScope,
+        on: bool,
+        catalog: &CatalogShelf,
+    ) -> Result<&mut InstalledPackage, DomainError> {
         let mut installed = self.installed.iter_mut();
-        installed.find(|package| package.id == *id && package.scope == *scope).ok_or(DomainError::NotInstalled)
+        let package = installed.find(|package| package.id == *id && package.scope == *scope);
+        let package = package.ok_or(DomainError::NotInstalled)?;
+        if on && catalog.denies(&package.id, &package.content, &package.files) {
+            return Err(DomainError::Withdrawn);
+        }
+        Ok(package)
     }
 }
 
@@ -137,6 +154,8 @@ pub enum Command {
 pub enum DomainError {
     #[error("the package is not installed in this scope")]
     NotInstalled,
+    #[error("the catalog took the package back")]
+    Withdrawn,
     /// The ledger refused the transaction; nothing was written.
     #[error("the ledger transaction failed")]
     Ledger(StorageFailure),
@@ -181,19 +200,24 @@ pub trait Ports: Send + Sync {
 
 /// Carries out `command` on the installed packages of `snapshot`.
 ///
-/// A package that is not installed in the named scope is refused before the ledger is asked. The
-/// snapshot changes only once the ledger confirmed the commit, so after a refused or unconfirmed
-/// one it still shows the last confirmed state.
-pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Ports) -> Result<(), DomainError> {
+/// A package that is not installed in the named scope is refused before the ledger is asked, and so is
+/// one that is switched on although `catalog` took it back. The snapshot changes only once the ledger
+/// confirmed the commit, so after a refused or unconfirmed one it still shows the last confirmed state.
+pub fn apply_command(
+    snapshot: &mut Snapshot,
+    command: Command,
+    catalog: &CatalogShelf,
+    ports: &dyn Ports,
+) -> Result<(), DomainError> {
     match command {
         Command::SetEnabled { id, scope, enabled } => {
-            let package = snapshot.find(&id, &scope)?;
+            let package = snapshot.switched(&id, &scope, enabled, catalog)?;
             ports.commit_enabled(&id, &scope, enabled)?;
             package.enabled = enabled;
             Ok(())
         }
         Command::SetComponentEnabled { id, scope, entry, enabled } => {
-            let package = snapshot.find(&id, &scope)?;
+            let package = snapshot.switched(&id, &scope, enabled, catalog)?;
             // A part that is switched on switches its package on.
             let package_enabled = package.enabled || enabled;
             ports.commit_component_enabled(&id, &scope, &entry, enabled, package_enabled)?;
@@ -212,22 +236,21 @@ mod tests {
     use std::sync::Mutex;
 
     use codepuppy_contracts::entities::ProjectId;
-    use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
 
     /// A ledger that records every commit it is asked for and answers `result`.
-    struct Ledger {
+    pub(crate) struct Ledger {
         result: Result<(), MutationFailure<StorageFailure>>,
         commits: Mutex<Vec<(PackageId, InstallScope, bool)>>,
     }
 
     impl Ledger {
-        fn answering(result: Result<(), MutationFailure<StorageFailure>>) -> Self {
+        pub(crate) fn answering(result: Result<(), MutationFailure<StorageFailure>>) -> Self {
             Self { result, commits: Mutex::new(Vec::new()) }
         }
 
-        fn commits(&self) -> Vec<(PackageId, InstallScope, bool)> {
+        pub(crate) fn commits(&self) -> Vec<(PackageId, InstallScope, bool)> {
             self.commits.lock().unwrap().clone()
         }
     }
@@ -270,6 +293,7 @@ mod tests {
             id: id("codepuppy:office"),
             scope,
             content: ContentDigest::new(Sha256Digest::from_bytes([7; 32])),
+            files: Vec::new(),
             enabled: true,
         };
         Snapshot { installed: vec![package(InstallScope::Global), package(project("prj_1"))] }
@@ -277,6 +301,11 @@ mod tests {
 
     fn set_enabled(name: &str, scope: InstallScope, enabled: bool) -> Command {
         Command::SetEnabled { id: id(name), scope, enabled }
+    }
+
+    /// Carries out `command` on a computer that never had a catalog: that takes nothing back.
+    fn apply_command(snapshot: &mut Snapshot, command: Command, ledger: &Ledger) -> Result<(), DomainError> {
+        super::apply_command(snapshot, command, &CatalogShelf::default(), ledger)
     }
 
     #[test]

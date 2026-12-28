@@ -21,7 +21,6 @@ use codepuppy_contracts::entities::{ComponentKind, ContentDigest, InstallScope, 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::Number;
 
-use crate::InstalledPackage;
 use crate::decoder::KernelErrorCode;
 use crate::sha256::sha256;
 
@@ -394,13 +393,6 @@ pub struct AdmittedPackage {
     /// Non-secret option values, defaults filled in.
     pub options: BTreeMap<String, OptionValue>,
     pub credential_bindings: BTreeMap<String, SecretBinding>,
-}
-
-impl AdmittedPackage {
-    /// The ledger record this admission commits.
-    pub fn installed(&self, enabled: bool) -> InstalledPackage {
-        InstalledPackage { id: self.id.clone(), scope: self.scope.clone(), content: self.content, enabled }
-    }
 }
 
 // ── content digest ───────────────────────────────────────────────────────────────────────

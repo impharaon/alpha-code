@@ -2082,8 +2082,9 @@ impl ExtensionsHost {
         if enabled && rows.any(|row| row.key == *key && self.awaits_code_consent(row)) {
             return Err(CustomizationError::CodeNotAllowed);
         }
-        let db = self.db(at)?;
-        apply_command(&mut db.extension_snapshot()?, command, db)?;
+        let mut packages = self.db(at)?.extension_snapshot()?;
+        let db = self.existing()?.ok_or(CustomizationError::SnapshotUnpublished)?;
+        apply_command(&mut packages, command, &self.shelf, db)?;
         self.settle(at)
     }
 

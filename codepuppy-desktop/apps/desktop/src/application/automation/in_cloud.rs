@@ -184,11 +184,7 @@ fn save_made(desk: &CloudDesk, run: CloudRun, says: Option<String>) -> CloudRun 
     let run = run.with_completed_answer(says, saved);
     let listed = match desk.run(|jobs, plan, ctx| jobs.made(&run.job, plan, ctx)) {
         Ok(listed) => listed,
-        Err(CloudError::Refused(CloudFailure::NotFound)) => {
-            let pending = run.pending_files;
-            return run.with_files_lost(pending);
-        }
-        Err(_) => return run.with_cloud_wait(),
+        Err(err) => return run.with_file_list_failure(matches!(err, CloudError::Refused(CloudFailure::NotFound))),
     };
     if run.project.is_none() {
         return run.with_files_lost(listed.len() as u32);

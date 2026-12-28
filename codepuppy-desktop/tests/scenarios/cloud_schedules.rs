@@ -1934,3 +1934,34 @@ fn doubt_2_10_pause_and_queued_wishes_belong_to_originating_account_across_switc
         (Some(true), Some(false), (Some(true), false), (Some(false), true)),
     );
 }
+
+#[test]
+fn doubt_167_first_file_list_404_keeps_paid_run_unsettled_and_fetches_file_on_recovery() {
+    let world = World::new("doubt-167-first-list-404");
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host));
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_167"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_167"), vec![("art_167", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_167"), json!("completed"));
+        state
+            .next
+            .insert(String::from("GET /v1/cloud/jobs/job_167/artifacts"), [Fate::Refused(404, "not_found")].into());
+    }
+    pass(&world, &mut rt, 120_000);
+    let first_look_says = text_of(&rt, "automation/run-0-result");
+    let has_retry_button = element(&rt, "automation/fetch#0").is_some();
+
+    pass(&world, &mut rt, 61_000);
+    let recovered_says = text_of(&rt, "automation/run-0-result");
+    let saved_bytes_match =
+        std::fs::read(folder.join(".codepuppy/runs/job_167/artifacts/report.md")).ok().as_deref() == Some(REPORT);
+
+    assert_eq!(
+        (first_look_says.as_deref(), has_retry_button, recovered_says.as_deref(), saved_bytes_match),
+        (Some("The files could not be fetched"), true, Some("report.md"), true),
+    );
+}

@@ -289,20 +289,7 @@ impl CloudLedgerRecord {
                 .flatten();
             let found = self.tasks.get(schedule).map(|t| (t.automation.clone(), t.project.clone())).or(orphan_found);
             if let Some((automation, project)) = found {
-                open.push(CloudRun {
-                    job: job.clone(),
-                    automation,
-                    owner: self.owner.clone(),
-                    at: *at,
-                    state: CloudJobState::Queued,
-                    project,
-                    answer: None,
-                    files: Vec::new(),
-                    missing: 0,
-                    pending_files: 0,
-                    awaits_files: false,
-                    awaits_folder: false,
-                });
+                open.push(CloudRun::queued(automation, self.owner.clone(), project, job.clone(), *at));
             }
         }
         open
@@ -716,6 +703,9 @@ pub struct CloudRun {
     /// Its files are waited for because the local project folder cannot be opened or written right now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaits_folder: bool,
+    /// Whether the cloud's artifact list (`jobs.made`) has been successfully read at least once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_listed: bool,
 }
 
 impl CloudRun {
@@ -740,6 +730,7 @@ impl CloudRun {
             pending_files: 0,
             awaits_files: false,
             awaits_folder: false,
+            files_listed: false,
         }
     }
 
@@ -762,25 +753,48 @@ impl CloudRun {
         Self { state, ..self }
     }
 
-    /// Updates a completed run with its inline/saved answer before fetching its files.
+    /// Updates a completed run with its inline/saved answer before fetching its files, preserving any files
+    /// already saved on an earlier attempt.
     pub fn with_completed_answer(self, says: Option<String>, saved_path: Option<String>) -> Self {
+        let already_saved_answer = self.answer.as_ref().is_some_and(|a| a.text.is_none());
+        let is_saved = saved_path.is_some() || already_saved_answer;
         let answer_text = says.or_else(|| self.answer.as_ref().and_then(|a| a.text.clone()));
-        let answer = answer_text.and_then(|text| CloudAnswer::new(text, saved_path.is_some())).or(self.answer);
-        Self { state: CloudJobState::Completed, answer, files: saved_path.into_iter().collect(), ..self }
+        let answer = answer_text.and_then(|text| CloudAnswer::new(text, is_saved)).or(self.answer);
+        let mut files = self.files;
+        if let Some(path) = saved_path
+            && !files.contains(&path)
+        {
+            files.insert(0, path);
+        }
+        Self { state: CloudJobState::Completed, answer, files, ..self }
     }
 
-    /// Marks remaining files lost when the cloud no longer has the job (404) or no project exists.
+    /// Handles a failure reading the job's artifact list (`jobs.made`): until the list has been read at least once
+    /// (`files_listed`), any failure — including `404 NotFound` — means the list could not be had yet and keeps the
+    /// run waiting for delivery (`awaits_files = true`). Once `files_listed` is true, `404` marks remaining pending
+    /// files lost.
+    pub fn with_file_list_failure(self, not_found: bool) -> Self {
+        if not_found && self.files_listed {
+            let pending = self.pending_files;
+            self.with_files_lost(pending)
+        } else {
+            self.with_cloud_wait()
+        }
+    }
+
+    /// Marks remaining files lost when the cloud no longer has an already-listed job (404) or no project exists.
     pub fn with_files_lost(self, extra_lost: u32) -> Self {
         Self {
             missing: self.missing.saturating_add(extra_lost),
             pending_files: 0,
             awaits_files: false,
             awaits_folder: false,
+            files_listed: true,
             ..self
         }
     }
 
-    /// Marks the run waiting on a transient cloud error while fetching its file list.
+    /// Marks the run waiting on a cloud error while fetching its file list.
     pub fn with_cloud_wait(self) -> Self {
         Self { awaits_files: true, awaits_folder: false, ..self }
     }
@@ -795,12 +809,19 @@ impl CloudRun {
         local_blocked: bool,
     ) -> Self {
         let pending_files = if awaits { (listed_len as u32).saturating_sub(paths.len() as u32 + missing) } else { 0 };
+        let mut files = self.files;
+        for path in paths {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
         Self {
-            files: self.files.into_iter().chain(paths).collect(),
+            files,
             missing,
             pending_files,
             awaits_files: awaits,
             awaits_folder: awaits && local_blocked,
+            files_listed: true,
             ..self
         }
     }

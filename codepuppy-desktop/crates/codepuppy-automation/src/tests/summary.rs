@@ -95,6 +95,7 @@ fn cloud_run(of: &str, job: &str, minutes: i64, state: CloudJobState) -> CloudRu
         pending_files: 0,
         awaits_files: false,
         awaits_folder: false,
+        files_listed: false,
     }
 }
 

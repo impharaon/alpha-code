@@ -49,6 +49,7 @@ fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
         pending_files: 0,
         awaits_files: false,
         awaits_folder: false,
+        files_listed: false,
     }
 }
 

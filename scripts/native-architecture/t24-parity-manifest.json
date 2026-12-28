@@ -175,19 +175,22 @@
         "codepuppy-desktop/features/automation/src/lib.rs",
         "codepuppy-desktop/features/automation/src/side.rs",
         "codepuppy-desktop/features/automation/src/new.rs",
+        "codepuppy-desktop/features/automation/src/run.rs",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation/run_sheet.rs",
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar/automations.rs"
       ],
-      "requiredSymbols": ["AutomationAction", "automation_props", "SideView", "PAUSE_KEY", "CREATE"],
+      "requiredSymbols": ["AutomationAction", "automation_props", "SideView", "PAUSE_KEY", "CREATE", "RunSheetView"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
         "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_automations_with_what_is_next_for_each",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_run_is_looked_at_by_itself_with_its_answer_and_the_files_it_wrote",
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。任务结束的系统通知还不看设置页里的开关。"
+      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。每次运行能单独打开，看到回答、写过的文件和参考号，结局不明时能重新查看；没有「在访达中显示」，因为原生端的运行没有自己的文件夹。任务结束的系统通知还不看设置页里的开关。"
     },
     {
       "id": "inline.composer",
@@ -256,9 +259,10 @@
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/features/conversation/src/turns.rs",
         "codepuppy-desktop/features/conversation/src/steps.rs",
+        "codepuppy-desktop/features/conversation/src/pictures.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/timeline.rs"
       ],
-      "requiredSymbols": ["Markdown", "TimelineItemView", "SessionTimeline", "TurnSteps", "markdown_link"],
+      "requiredSymbols": ["Markdown", "TimelineItemView", "SessionTimeline", "TurnSteps", "markdown_link", "StepProgress"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
@@ -266,12 +270,14 @@
         "codepuppy-desktop/tests/integration/native_files.rs::a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_else",
         "codepuppy-desktop/crates/codepuppy-ui/src/components/tests/markdown.rs::the_button_of_code_copies_it_and_says_so_for_a_moment",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::an_old_message_is_edited_and_sent_again",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::the_step_of_a_video_says_what_it_is_at",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying_again",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::an_edited_message_takes_the_place_of_what_followed"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。",
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。公式、示意图、图表和提示框按原文显示。云端生成的图片显示在对话里，能放大、另存和打开，没存下来的能重新获取；写明了保存路径、后来才存下来的，重启后不再显示。视频工具运行时写出正在上传还是正在理解。录音里的时间点不能点。",
       "absentInNative": ["DiagramFrame"]
     },
     {
@@ -547,31 +553,31 @@
         "run-artifacts-usage",
         "run-artifact-save-copy",
         "run-artifact-open-external",
-        "run-artifact-quick-look",
-        "activity-snapshot",
-        "activity-update",
-        "activity-cancel",
-        "cloud-git-diff"
+        "run-artifact-quick-look"
       ],
       "nativeOwnerCrate": "codepuppy-cloud",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-cloud/src/jobs.rs",
         "codepuppy-desktop/crates/codepuppy-cloud/src/tools.rs",
-        "codepuppy-desktop/apps/desktop/src/application/cloud.rs"
+        "codepuppy-desktop/apps/desktop/src/application/cloud.rs",
+        "codepuppy-desktop/apps/desktop/src/application/cloud/tasks.rs",
+        "codepuppy-desktop/apps/desktop/src/application/activity.rs"
       ],
-      "requiredSymbols": ["CloudToolCall", "DispatchOutcome", "draft_passes", "follow_runs", "answer_upload"],
+      "requiredSymbols": ["CloudToolCall", "DispatchOutcome", "draft_passes", "follow_runs", "answer_upload", "follow_activity"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::a_generated_image_is_charged_once_and_saved_where_the_model_asked",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::the_first_task_the_user_sends_to_the_cloud_is_their_consent_for_its_project",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_cloud_job_of_the_run_shows_its_progress_and_its_end_and_the_report_reopens_without_a_rerun",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_review_sends_the_changes_of_the_chosen_project_and_says_which",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_ambiguous_billable_cloud_dispatch_is_reconciled_by_request_id_after_a_restart_without_a_second_send"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "云端任务只由模型的工具调用发起，用户没有派发表单。状态靠轮询。已完成的运行不能列出、下载、另存或重试产物，只有生成的图片会自动保存。没有云端代码审查，也没有合并各类任务的活动列表。云端由测试服务应答，没有产生过真实付费任务。从窗口只看过自动运行派发的任务（④）。项目同意、生成图片和应答丢失后的核对只在宿主替身上验过（③）。",
-      "absentInNative": ["quick_look", "cloud_git_diff"]
+      "gap": "云端任务由模型的工具调用发起，也能从定制中心的表单发起。项目的 Git 改动能发起代码审查；还不能另选文件上传去审查。顶栏列出正在进行的云端任务和组件下载，点开能回到对话或取消。任务做完后，原来的对话自己接着做，自动运行的对话除外。状态靠轮询。已完成的运行不能列出、下载、另存或重试产物，只有生成的图片会自动保存。云端由测试服务应答，没有产生过真实付费任务。从窗口只看过自动运行派发的任务（④）。项目同意、生成图片和应答丢失后的核对只在宿主替身上验过（③）。",
+      "absentInNative": ["quick_look"]
     },
     {
       "id": "ipc.wallet",

@@ -27,6 +27,9 @@ pub fn notices(is_on: bool) -> Vec<Node> {
         Banner::new("gallery/banner-error", Tone::Danger, "登录已过期，请重新登录。".to_owned())
             .actions(nodes![Button::ghost("gallery/banner-login", "登录".to_owned()).xs().press(PRESS)]),
         Banner::new("gallery/banner", Tone::Warning, "当前离线，云端模型不可用。".to_owned()),
+        Banner::new("gallery/banner-detail", Tone::Warning, "全局配置未生效".to_owned())
+            .detail("引擎忽略了部分配置项（agent → agents）".to_owned())
+            .actions(nodes![Button::new("gallery/banner-open", "打开配置".to_owned()).sm()]),
         Banner::new("gallery/banner-info", Tone::Info, "新版本已下载，重新打开后生效。".to_owned())
             .icon(IconName::Download)
             .actions(retry("gallery/banner-restart")),

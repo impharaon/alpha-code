@@ -2975,6 +2975,18 @@ messages! {
         en: "Global configuration is not active"
     }
     ConfigurationOpen = "configuration.open" { zh: "打开配置", en: "Open configuration" }
+    // Why, with the reason or the names of the parts.
+    ConfigurationNotLoaded = "configuration.not-loaded" {
+        zh: "引擎无法加载此配置（{}）",
+        en: "The engine can’t load this configuration ({})"
+    }
+    ConfigurationMalformed = "configuration.malformed" { zh: "格式有误", en: "invalid format" }
+    ConfigurationNoText = "configuration.no-text" { zh: "不是文本", en: "not text" }
+    ConfigurationUnread = "configuration.unread" { zh: "文件读不出来", en: "the file can’t be read" }
+    ConfigurationPartsIgnored = "configuration.parts-ignored" {
+        zh: "引擎忽略了部分配置项（{}）",
+        en: "The engine ignored parts of the configuration ({})"
+    }
 
     // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
     ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }

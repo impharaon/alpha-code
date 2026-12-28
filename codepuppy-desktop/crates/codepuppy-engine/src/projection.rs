@@ -6,7 +6,6 @@
 //! puts below and above it advances all the same. Mirrors `writeEngineConfigFiles` in
 //! `packages/ui-mac/src/main/engine-explicit-config.ts`, whose two files are one here.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
@@ -112,11 +111,19 @@ fn last_good_state(store: &dyn EngineConfigStore) -> LastGoodState {
     }
 }
 
-/// Removes retired spellings and reports where they were.
-fn strip_legacy(
-    mut config: Map<String, Value>,
-    lines: &BTreeMap<KeyPath, usize>,
-) -> (Map<String, Value>, Vec<ConfigDiagnostic>) {
+/// What the engine is not given of `source`, the text of a user config: the parts in a retired spelling. Of a text that
+/// is no config at all it gets nothing, which is not said here.
+pub fn retired_spellings(source: &str) -> Vec<ConfigDiagnostic> {
+    let config = parse_jsonc(source.as_bytes()).ok().and_then(|config| match config {
+        Value::Object(config) => Some(config),
+        _ => None,
+    });
+    config.map(|config| strip_legacy(config, source.as_bytes()).1).unwrap_or_default()
+}
+
+/// Removes retired spellings of `config` and reports where they were in `source`, its text.
+fn strip_legacy(mut config: Map<String, Value>, source: &[u8]) -> (Map<String, Value>, Vec<ConfigDiagnostic>) {
+    let lines = strip_jsonc(source).map(|stripped| key_lines(&stripped, &["mcp"])).unwrap_or_default();
     let line_of = |parent: Option<&str>, key: &str| {
         // Every key of the parsed object occurs in the source it was parsed from.
         lines.get(&KeyPath { parent: parent.map(str::to_owned), key: key.to_owned() }).copied().unwrap_or(1)
@@ -353,8 +360,7 @@ fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) 
         Ok(_) => return report(keep(KeepCause::UserError(UserConfigError::NotAnObject)), Vec::new()),
         Err(error) => return report(keep(KeepCause::UserError(error.into())), Vec::new()),
     };
-    let lines = strip_jsonc(&source).map(|stripped| key_lines(&stripped, &["mcp"])).unwrap_or_default();
-    let (mut user, diagnostics) = strip_legacy(parsed, &lines);
+    let (mut user, diagnostics) = strip_legacy(parsed, &source);
     list_permission_rules(&mut user, &source);
     if let Some(base) = store.user_config_dir() {
         user.values_mut().for_each(|value| rebase_value(value, base));

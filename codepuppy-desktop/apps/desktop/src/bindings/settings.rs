@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_engine::ConfigDiagnostic;
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
@@ -145,6 +146,31 @@ pub fn capability_view(
         .filter(|_| status == CapabilityDocumentStatus::Edited)
         .map(|place| ClashView { place: place.name.clone(), stored: place.stored.clone(), typed: place.typed.clone() });
     CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
+}
+
+/// What home says of the capability document as it is `stored`, when it has no effect or not all of it: `ignored` are the
+/// parts the engine is not given, each with what it reads instead.
+pub fn configuration_fault(
+    stored: &Result<CapabilityDocument, CapabilityEditError>,
+    ignored: &[ConfigDiagnostic],
+    catalog: &I18nCatalog,
+) -> Option<String> {
+    let why = match stored {
+        Err(CapabilityEditError::NotText { .. }) => Message::ConfigurationNoText,
+        Err(_) => Message::ConfigurationUnread,
+        Ok(stored) if !stored.is_usable => Message::ConfigurationMalformed,
+        Ok(_) => {
+            let parts = ignored.iter().map(|part| format!("{} → {}", part.legacy, part.replacement));
+            let parts: Vec<String> = parts.collect();
+            let and = match catalog.locale() {
+                Locale::ZhCn => "，",
+                Locale::EnUs => ", ",
+            };
+            let is_whole = parts.is_empty();
+            return (!is_whole).then(|| catalog.filled(Message::ConfigurationPartsIgnored, &parts.join(and)));
+        }
+    };
+    Some(catalog.filled(Message::ConfigurationNotLoaded, catalog.text(why)))
 }
 
 /// What the page says of the export of the logs; `downloads` is the folder the words have a name for.

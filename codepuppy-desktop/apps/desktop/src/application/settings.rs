@@ -280,9 +280,9 @@ impl SettingsScope {
         self.memory.stop_until(deadline);
     }
 
-    /// Whether what is stored as the capability document, as last read, has no effect.
-    pub(super) fn is_configuration_broken(&self) -> bool {
-        self.writer.capability.is_broken()
+    /// Why what is stored as the capability document, as last read, has no effect, or not all of it.
+    pub(super) fn configuration_fault(&self, catalog: &I18nCatalog) -> Option<String> {
+        self.writer.capability.fault(catalog)
     }
 
     /// Reads the capability document, once there is one to edit.

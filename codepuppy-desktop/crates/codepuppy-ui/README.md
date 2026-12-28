@@ -145,7 +145,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Form::new(key, children)` | Fields and their two buttons: `.submit(..) .cancel(..) .submit_label(..) .busy(..) .error(..) .two_columns()`. |
 | `FormField::new(key, label, control)` | Label, hint and error of a control that has none of its own. `Fieldset::new(key, legend, children)` for fields that belong together. |
 | `InlineNotice::new(key, tone, words)` | Something to know, beside what it is about: `.title(..) .actions(..)`. |
-| `Banner::new(key, tone, words)` | The state of the whole page in one line at its top: `.icon(..) .actions(..)`. |
+| `Banner::new(key, tone, words)` | The state of the whole page in one line at its top: `.icon(..) .detail(..) .actions(..)`. |
 | `EmptyState::new(key, title)` | Nothing is here yet: `.icon(..) .description(..) .actions(..)`. |
 | `FilterBar::new(key, label, children)`, `FilterChip::new(key, label, is_on)` | The conditions of a list. A chip `.value(..)` opens a `Menu` or a `Popover`; `.dashed()` adds a condition. |
 | `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`, `.dimmed(..)` for one that is out of use. |

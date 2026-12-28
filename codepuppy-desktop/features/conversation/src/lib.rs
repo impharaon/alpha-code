@@ -660,8 +660,8 @@ pub struct ViewProps {
     pub helpers: Vec<HelperView>,
     /// Whom this chat works for, when it is a subagent's.
     pub parent: Option<ParentView>,
-    /// What the user configured has no effect.
-    pub is_unconfigured: bool,
+    /// Why what the user configured has no effect, or not all of it.
+    pub unconfigured: Option<String>,
 }
 
 impl ViewProps {
@@ -713,7 +713,7 @@ impl ViewProps {
             elicitation: None,
             helpers: Vec::new(),
             parent: None,
-            is_unconfigured: false,
+            unconfigured: None,
         }
     }
 
@@ -1072,9 +1072,10 @@ fn notice(props: &ViewProps) -> Option<ChatNotice> {
     })
 }
 
-fn unconfigured() -> Banner {
+fn unconfigured(why: &str) -> Banner {
     let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(CONFIGURATION_COMMAND);
-    Banner::new(CONFIGURATION, Tone::Warning, Message::ConfigurationNotInEffect).actions(nodes![open])
+    let banner = Banner::new(CONFIGURATION, Tone::Warning, Message::ConfigurationNotInEffect);
+    banner.detail(why.to_owned()).actions(nodes![open])
 }
 
 pub fn view(props: &ViewProps) -> Node {
@@ -1089,7 +1090,10 @@ pub fn view(props: &ViewProps) -> Node {
     let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
-        return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
+        return match &props.unconfigured {
+            Some(why) => page.notice(nodes![unconfigured(why)]).into(),
+            None => page.into(),
+        };
     }
     let rows = props.rows();
     let id = props.session.as_ref().map(ToString::to_string).unwrap_or_default();
@@ -1230,7 +1234,9 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
-        UiIntent::Command(CONFIGURATION_COMMAND) => props.is_unconfigured.then_some(PageAction::OpenConfiguration),
+        UiIntent::Command(CONFIGURATION_COMMAND) => {
+            props.unconfigured.is_some().then_some(PageAction::OpenConfiguration)
+        }
         // A chat stays in its folder.
         UiIntent::Choose { listbox: FOLDERS, index } if props.is_first() => {
             props.folders.get(index).map(|entry| PageAction::OpenFolder(entry.folder.clone()))

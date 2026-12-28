@@ -79,7 +79,7 @@ impl HostCore {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let mut props = self.conversation_props_with(window, state, models);
         props.locale = state.summary.locale;
-        props.is_unconfigured = self.settings.is_configuration_broken();
+        props.unconfigured = self.settings.configuration_fault(&catalog);
         let chat = self.draft_key(window).and_then(|key| self.conversation.chat_of(key));
         props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {

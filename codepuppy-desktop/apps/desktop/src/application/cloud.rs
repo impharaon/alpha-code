@@ -24,6 +24,7 @@ use codepuppy_cloud::{
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
+use codepuppy_engine::SentFile;
 use codepuppy_engine::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CloudCallCertainty, CloudCallContext, CloudCallReply, CloudCallRequest,
     CloudCallTool, CloudFailureNext, CloudToolFailure, JsonDocument,
@@ -39,8 +40,8 @@ use codepuppy_platform::network::cloud::clip::{duration_ms, project_clip};
 #[cfg(test)]
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_platform::network::cloud::output::{ImagePlace, OutputRefusal};
+use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
-use codepuppy_session::{FileVersion, MediaKind};
 use feature_conversation::InlineApprovalView;
 
 use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
@@ -80,7 +81,7 @@ pub(super) struct CloudHeld {
     recovery: Option<codepuppy_cloud::RecoveryReport>,
     /// The prompts sent from here whose turns did not end yet, with the account and the model of
     /// each: a timeline names neither.
-    sent: BTreeMap<MessageId, (AccountEpoch, EngineModelRef)>,
+    sent: BTreeMap<MessageId, (AccountEpoch, EngineModelRef, CanonicalDirectory)>,
     /// The turns the archive did not take yet, oldest first.
     due: ArchiveQueue<FinishedTurn>,
     /// The transcripts of attached videos that are not finished.
@@ -99,18 +100,18 @@ fn transcript_call(url: &str, digest: Sha256Digest) -> Option<CloudToolCall> {
 struct FinishedTurn {
     user: ArchiveMessage,
     assistant: ArchiveMessage,
-    /// The files of both, whether each is the assistant's, and what one of the user's was as it was sent.
-    files: Vec<(bool, AttachmentPart, Option<FileVersion>)>,
+    /// The files of both. Only the user's were sent.
+    files: Vec<(AttachmentPart, Option<SentFile>)>,
     completed_at: UtcTimestamp,
 }
 
 impl FinishedTurn {
     /// The turn that `user` asked for and `assistant` answered on `model`. A summary the engine made
-    /// is no answer, and a prompt that says nothing no question. `sent` says what a file was as it was sent.
+    /// is no answer, and a prompt that says nothing no question. `sent` is a file of the user's as it was sent.
     fn of(
         [user, assistant]: [&TimelineMessage; 2],
         model: &EngineModelRef,
-        sent: &dyn Fn(&str) -> Option<FileVersion>,
+        sent: &dyn Fn(&str) -> SentFile,
         completed_at: UtcTimestamp,
     ) -> Option<Self> {
         let message = |message: &TimelineMessage| {
@@ -127,9 +128,9 @@ impl FinishedTurn {
                 tokens_output: None,
             }
         };
-        let files = [(user, false), (assistant, true)].into_iter().flat_map(|(message, on_assistant)| {
+        let files = [(user, true), (assistant, false)].into_iter().flat_map(|(message, is_sent)| {
             message.parts.iter().filter_map(move |part| match &part.content {
-                PartContent::Attachment(file) => Some((on_assistant, file.clone(), sent(&file.url))),
+                PartContent::Attachment(file) => Some((file.clone(), is_sent.then(|| sent(&file.url)))),
                 _ => None,
             })
         });
@@ -137,7 +138,7 @@ impl FinishedTurn {
             matches!(part.content, PartContent::CompactionSummary(_))
         };
         let turn = Self { user: message(user), assistant: message(assistant), files: files.collect(), completed_at };
-        let asked = !turn.user.text.is_empty() || turn.files.iter().any(|(on_assistant, ..)| !on_assistant);
+        let asked = !turn.user.text.is_empty() || turn.files.iter().any(|(_, sent)| sent.is_some());
         (asked && !assistant.parts.iter().any(summary)).then_some(turn)
     }
 
@@ -148,11 +149,11 @@ impl FinishedTurn {
         session: SessionId,
         limits: &codepuppy_cloud::limits::ArchiveLimits,
     ) -> (ChatArchiveTurn, Vec<Arc<[u8]>>) {
-        let read = |(on_assistant, file, was): &(bool, AttachmentPart, Option<FileVersion>)| {
+        let read = |(file, sent): &(AttachmentPart, Option<SentFile>)| {
             let (mime, most) = (ArchiveMime::parse(&file.mime)?, limits.attachment_max_bytes);
             let made = || attachment_bytes(&file.url, most);
-            let bytes = if *on_assistant { made() } else { codepuppy_engine::bytes_as_sent(&file.url, *was, most) }?;
-            let attachment = ArchiveAttachment::new(*on_assistant, mime, &bytes, file.filename.as_deref());
+            let bytes = sent.as_ref().map_or_else(made, |sent| sent.bytes(most))?;
+            let attachment = ArchiveAttachment::new(sent.is_none(), mime, &bytes, file.filename.as_deref());
             Some((attachment, Arc::<[u8]>::from(bytes)))
         };
         let most = usize::try_from(limits.attachments_per_turn_max).unwrap_or(usize::MAX);
@@ -550,7 +551,7 @@ impl CloudHost {
         self.calls.account_is(epoch);
         let mut held = self.held();
         held.consents.retain_epoch(epoch);
-        held.sent.retain(|_, (sent_by, _)| *sent_by == epoch);
+        held.sent.retain(|_, (sent_by, ..)| *sent_by == epoch);
         held.due.account_is(epoch);
     }
 
@@ -1073,13 +1074,15 @@ impl HostCore {
         jobs.moderate(self.account.epoch(), text, None) == ModerationVerdict::Clear
     }
 
-    /// Keeps who sent the prompt `message`, which was just handed over, and its model: once the engine has it,
+    /// Keeps who sent the prompt `message`, which was just handed over, its model and where: once the engine has it,
     /// nothing else here knows. One that the engine refused is forgotten with its submission.
     pub(super) fn note_send(&self, message: &MessageId) {
         let (snapshot, epoch) = (self.conversation.snapshot(), self.account.epoch());
         let mut held = self.cloud.host.held();
-        if let Some(model) = snapshot.submissions.get(message).and_then(|record| record.submission.model.as_ref()) {
-            held.sent.insert(message.clone(), (epoch, model.clone()));
+        if let Some(sent) = snapshot.submissions.get(message).map(|record| &record.submission)
+            && let Some(model) = sent.model.clone()
+        {
+            held.sent.insert(message.clone(), (epoch, model, sent.directory.clone()));
         }
         held.sent.retain(|message, _| snapshot.submissions.contains_key(message) || snapshot.is_admitted(message));
     }
@@ -1102,10 +1105,9 @@ impl HostCore {
                 continue;
             }
             let Some(message) = snapshot.sent_as(session, &user.id) else { continue };
-            let sent = |url: &str| snapshot.sent_file(message, url);
-            if let Some((epoch, model)) = held.sent.remove(message)
-                && let Some(turn) = FinishedTurn::of([user, assistant], &model, &sent, completed_at)
-            {
+            let Some((epoch, model, folder)) = held.sent.remove(message) else { continue };
+            let sent = |url: &str| SentFile::of(url, message, &folder, snapshot.files_sent(message));
+            if let Some(turn) = FinishedTurn::of([user, assistant], &model, &sent, completed_at) {
                 let (session, assistant) = (session.clone(), assistant.id.clone());
                 held.due.push(QueuedTurn { epoch, session, assistant, turn });
                 ended = true;

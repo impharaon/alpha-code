@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_platform::crypto::encode_base64;
@@ -202,15 +202,62 @@ pub fn read_as_pressed(at_press: &BTreeMap<String, FileVersion>) -> BTreeMap<Str
     unread.filter_map(|(url, was)| Some((url.clone(), read(url, was)?))).collect()
 }
 
+/// A file that went out with a message, as the history of the chat names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentFile {
+    url: String,
+    /// What it was as it was sent; `None` for one nobody knows to have been.
+    was: Option<FileVersion>,
+    /// Where the copy is that went out in place of the file, below the folder of the chat.
+    copy: Option<(PathBuf, String)>,
+}
+
+impl SentFile {
+    /// The one at `url` of `message`, which went out from the chat in `folder` with the files `sent`, each as it was then.
+    pub fn of(
+        url: &str,
+        message: &MessageId,
+        folder: &CanonicalDirectory,
+        sent: Option<&BTreeMap<String, FileVersion>>,
+    ) -> Self {
+        let copy = url.strip_prefix(OWN_DIRECTORY).and_then(|copy| copy.strip_prefix('/'));
+        let is_it = |original: &str| match copy {
+            None => original == url,
+            // The history names the copy alone.
+            Some(copy) => attachment_path(original).is_some_and(|path| {
+                let reader = path.file_name().and_then(|name| Reader::of(&name.to_string_lossy()));
+                reader.is_some_and(|reader| copy_of(&path, reader, message) == copy)
+            }),
+        };
+        let was = sent.into_iter().flatten().find(|(original, _)| is_it(original)).map(|(_, was)| *was);
+        let copy = copy.map(|copy| (PathBuf::from(folder.as_str()), copy.to_owned()));
+        Self { url: url.to_owned(), was, copy }
+    }
+
+    /// What is in it, when that is what was sent of it. `None` when it is another by now, or nobody can tell any more.
+    pub fn bytes(&self, limit: u64) -> Option<Vec<u8>> {
+        let Some((folder, copy)) = &self.copy else { return bytes_as_sent(&self.url, self.was, limit) };
+        size_of_copy(folder, copy).filter(|size| (1..=limit).contains(size))?;
+        let bytes = fs::read(folder.join(OWN_DIRECTORY).join(copy)).ok()?;
+        // It is the copy that went out. Whether somebody wrote into it since shows where it is known what was in the file.
+        is_read_as(self.was?, &bytes).unwrap_or(true).then_some(bytes)
+    }
+}
+
 /// What is in the file at `url`, when that is what was sent of it, as which it `was` known then. `None` when it is another
 /// by now, or nobody can tell any more. An address that has the content in it was sent with that.
-pub fn bytes_as_sent(url: &str, was: Option<FileVersion>, limit: u64) -> Option<Vec<u8>> {
+fn bytes_as_sent(url: &str, was: Option<FileVersion>, limit: u64) -> Option<Vec<u8>> {
     let bytes = attachment_bytes(url, limit)?;
     let Some(path) = attachment_path(url) else { return Some(bytes) };
     let was = was?;
-    let is_read = || was.read == Some(Sha256Digest::hash_bytes(&bytes));
-    // Nothing was written into it since the press, nor while it was read.
-    (is_read() || was.told.is_some() && version_at(&path) == was.told).then_some(bytes)
+    // Else that nothing was written into it since the press, nor while it was read.
+    let is_told = || was.told.is_some() && version_at(&path) == was.told;
+    is_read_as(was, &bytes).unwrap_or_else(is_told).then_some(bytes)
+}
+
+/// Whether `bytes` are what was in the file that `was` sent; `None` while nobody read that.
+fn is_read_as(was: FileVersion, bytes: &[u8]) -> Option<bool> {
+    was.read.map(|read| read == Sha256Digest::hash_bytes(bytes))
 }
 
 /// Whether the file at `url` is the one it `was`, by what the system says or by what is in it.
@@ -319,7 +366,6 @@ pub(crate) fn attached_document(name: &str, data: &str, folder: &Path) -> Option
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::CanonicalDirectory;
     use codepuppy_contracts::session::PromptDelivery;
 
     use super::*;
@@ -583,6 +629,21 @@ mod tests {
         fs::create_dir(&file).unwrap();
         assert_eq!((now(None), now(Some(read)), is_still_at(&url, read)), (None, None, false));
         assert_eq!(version_now("data:image/png;base64,AA==", None), None);
+    }
+
+    /// Two files can look the same to the system, as when a program puts the times of one on the other. Where it is known
+    /// what was sent, that decides, and where it is not, what the system says.
+    #[test]
+    fn what_was_sent_is_told_by_what_was_in_it_where_that_is_known() {
+        let folder = Folder::new("as-sent");
+        let url = format!("file://{}", folder.file("b.png").display());
+        let told = version_now(&url, None).unwrap();
+        let of = |was: Option<&[u8]>| {
+            let read = was.map(Sha256Digest::hash_bytes);
+            bytes_as_sent(&url, Some(FileVersion { read, ..told }), 100).map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+        let sent = Some(String::from("b.png"));
+        assert_eq!([of(None), of(Some(b"b.png")), of(Some(b"a.png"))], [sent.clone(), sent, None]);
     }
 
     /// As much as the engine takes of any other file, and as the released client took.

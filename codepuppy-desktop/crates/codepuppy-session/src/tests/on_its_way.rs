@@ -1350,12 +1350,23 @@ fn that_a_turn_goes_on_never_comes_back_as_something_that_was_written() {
     };
     let kept_here: Ends = |sessions, _, sent| sessions.give_back(sent);
     let stopped: Ends = |sessions, chat, _| assert_eq!(sessions.stop_waiting_in(chat).len(), 1);
+    let another_account: Ends = |sessions, _, _| {
+        sessions.apply(Command::AccountChanged).unwrap();
+    };
+    let another_account_meanwhile: Ends = |sessions, _, sent| {
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.prompt_not_sent(&id);
+    };
     let ways = [
         ("refused", refused),
         ("not heard of", unheard),
         ("not handed over", not_handed_over),
         ("kept here", kept_here),
         ("stopped", stopped),
+        ("another account", another_account),
+        ("another account while it is handed over", another_account_meanwhile),
     ];
     for (way, ends) in ways {
         for has in ["", "half a thought"] {

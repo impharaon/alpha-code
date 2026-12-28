@@ -9,6 +9,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
+use super::accepted::StartedBy;
 use super::{
     AcceptedChange, AutomationService, CloudJobState, CloudWish, MAX_HISTORY_PER_AUTOMATION, RunFailureReason,
     RunPhase, TaskEdit, TaskEntry, TaskOptions, first_line,
@@ -146,9 +147,9 @@ pub struct PendingCloudSchedule {
     pub schedule: Option<CloudScheduleId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<CloudJobId>,
-    /// True while an open `MoveToCloud` wish holds local execution of this plan so at most one executor runs a slot.
+    /// Nobody heard whether that cloud starts the plan now. Over once the ledger has the schedule that is there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub moving_to_cloud: bool,
+    pub is_undecided: bool,
 }
 
 /// Cloud wishes currently being executed directly on a user press and therefore excluded from concurrent background looks.
@@ -987,10 +988,9 @@ impl AutomationService {
             || self.in_the_cloud().any(|(_, place)| place.wish.is_some())
     }
 
-    /// Whether an open `MoveToCloud` wish currently holds local execution of `id` so at most one executor runs a slot.
+    /// Whether `id` is on this computer and may be in a cloud, which nobody has heard so far.
     pub fn is_moving_to_cloud(&self, id: &AutomationId) -> bool {
-        self.cloud_place(id).is_none()
-            && self.document.pending_cloud_schedules.iter().any(|item| item.moving_to_cloud && &item.automation == id)
+        self.cloud_place(id).is_none() && matches!(self.started_by(id), StartedBy::MaybeCloudOf(_))
     }
 
     /// Records an open `Remove` wish on disk before telling the cloud (or deletes immediately when local/settled).
@@ -1171,8 +1171,7 @@ impl AutomationService {
                 };
                 let owner = owner?;
                 let (id, on) = (task.id.clone(), self.cloud_schedule_enabled(task.enabled, asker));
-                let attempt =
-                    self.open_cloud_attempt(owner.account.clone(), id.clone(), project.clone(), false, None, ctx)?;
+                let attempt = self.open_cloud_attempt(owner.account.clone(), task, project.clone(), on, ctx)?;
                 let (task, project, options) = (task.clone(), project.clone(), options.clone());
                 let purpose = CreatedSchedulePurpose::Make { task, project, options };
                 return Ok(owner.asks_for(OpenCloudWishAction::CreateSchedule { attempt, id, spec, on, purpose }));
@@ -1221,7 +1220,8 @@ impl AutomationService {
                 };
                 let owner = owner?;
                 let project = self.workspace_directory(&id).cloned();
-                let attempt = self.open_cloud_attempt(owner.account.clone(), id.clone(), project, false, None, ctx)?;
+                let task = self.task(&id).cloned().ok_or(DomainError::UnknownAutomation)?;
+                let attempt = self.open_cloud_attempt(owner.account.clone(), &task, project, on, ctx)?;
                 let purpose = CreatedSchedulePurpose::RecreateGone { enabled };
                 return Ok(owner.asks_for(OpenCloudWishAction::CreateSchedule { attempt, id, spec, on, purpose }));
             }
@@ -1257,16 +1257,14 @@ impl AutomationService {
         zone: Option<&str>,
         ctx: &AutomationContext<'_>,
     ) -> Result<BeginCloudWish, DomainError> {
-        let task = self.task(id).ok_or(DomainError::UnknownAutomation)?;
-        let (task_enabled, due) = (task.enabled, task.next_due);
+        let task = self.task(id).cloned().ok_or(DomainError::UnknownAutomation)?;
         let Some(spec) = self.cloud_schedule_spec(id, None, zone)? else {
             return Ok(BeginCloudWish::UnsupportedCloudInterval);
         };
         let owner = owner?;
-        let on = self.cloud_schedule_enabled(task_enabled, Some(&owner.account));
+        let on = self.cloud_schedule_enabled(task.enabled, Some(&owner.account));
         let project = self.workspace_directory(id).cloned();
-        let first_slot = on.then_some(due).flatten();
-        let attempt = self.open_cloud_attempt(owner.account.clone(), id.clone(), project, true, first_slot, ctx)?;
+        let attempt = self.open_cloud_attempt(owner.account.clone(), &task, project, on, ctx)?;
         let (id, purpose) = (id.clone(), CreatedSchedulePurpose::MoveToCloud);
         Ok(owner.asks_for(OpenCloudWishAction::CreateSchedule { attempt, id, spec, on, purpose }))
     }
@@ -1360,31 +1358,34 @@ impl AutomationService {
         changed
     }
 
+    /// Has it on disk that the cloud of `account` is asked for the schedule of `task`, which it starts from its next
+    /// time on when it `is_on`.
     fn open_cloud_attempt(
         &mut self,
         account: AccountId,
-        automation: AutomationId,
+        task: &AutomationTask,
         project: Option<CanonicalDirectory>,
-        moving_to_cloud: bool,
-        first_slot: Option<UtcTimestamp>,
+        is_on: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<RequestId, DomainError> {
         let attempt = ctx.ids.mint_request_id()?;
         let now = ctx.clock.now_utc();
+        let next = || task.next_due.or_else(|| task.schedule.next_after(now, task.anchor, ctx.zone));
+        let first_slot = is_on.then(next).flatten();
         let since = first_slot.map_or(now, |due| now.min(due));
         let before = self.document.clone();
         self.note_pending_attempt_clock(now);
         self.document.pending_cloud_schedules.push(PendingCloudSchedule {
             attempt: attempt.clone(),
             account,
-            automation,
+            automation: task.id.clone(),
             since,
             first_slot,
             seen_until: now,
             project,
             schedule: None,
             jobs: Vec::new(),
-            moving_to_cloud,
+            is_undecided: true,
         });
         self.persist_or_restore(before, ctx)?;
         Ok(attempt)
@@ -1406,7 +1407,7 @@ impl AutomationService {
         self.document.pending_cloud_schedules.retain(|item| &item.attempt != attempt);
         for item in &mut self.document.pending_cloud_schedules {
             if item.account == owner_account && &item.automation == id {
-                item.moving_to_cloud = false;
+                item.is_undecided = false;
             }
         }
         match purpose {
@@ -1473,9 +1474,9 @@ impl AutomationService {
         self.persist_or_restore(before, ctx)
     }
 
-    /// Settles `attempt` once its outcome is known: removes only `attempt`, marks any unconfirmed due slots
-    /// during an open `MoveToCloud` attempt as served via [`CloudPass`], and advances `next_due` past all
-    /// cloud-served slots in the same ledger commit.
+    /// Settles `attempt` once its outcome is known: removes only `attempt`, marks the slots of an undecided one that
+    /// fell due unconfirmed as served via [`CloudPass`], and advances `next_due` past all cloud-served slots in the
+    /// same ledger commit.
     pub fn settle_cloud_attempt(
         &mut self,
         attempt: &RequestId,
@@ -1489,7 +1490,7 @@ impl AutomationService {
             return Ok(());
         };
         let removed = self.document.pending_cloud_schedules.remove(pos);
-        if count_unknown_slots && removed.moving_to_cloud && self.cloud_place(&removed.automation).is_none() {
+        if count_unknown_slots && removed.is_undecided && self.cloud_place(&removed.automation).is_none() {
             let horizon = removed.seen_until.max(now);
             let cloud_runs = &self.document.cloud_runs;
             if let Some(entry) = self.document.tasks.iter_mut().find(|entry| entry.task.id == removed.automation)

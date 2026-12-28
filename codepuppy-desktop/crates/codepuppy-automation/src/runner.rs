@@ -37,7 +37,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
-pub use self::accepted::{AcceptedChange, ChangeHeard, ChangeQueue, CloudWish};
+pub use self::accepted::{AcceptedChange, ChangeHeard, ChangeQueue, CloudWish, StartedBy};
 pub use self::cloud::{
     BeginCloudWish, CloudAnswer, CloudCreateReply, CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass,
     CloudPlace, CloudRun, CloudRunTarget, CloudScheduleSpec, CloudTaskWish, CloudTurn, CloudWishAnswer, CreatedOrphan,
@@ -963,11 +963,11 @@ impl AutomationService {
         tracked.is_none_or(|known| known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in))
     }
 
-    /// Whether a waiting run is held by an open wish: a pause of its account it was there before, or
-    /// `is_moving_to_cloud` on a scheduled run. Manual `run_now` runs requested after the wish are never held.
+    /// Whether a waiting run is held by an open wish: a pause of its account it was there before, or for a scheduled run
+    /// that nobody starts its automation yet. Manual `run_now` runs requested after the wish are never held.
     fn is_held_by_open_wish(&self, run: &RunRecord) -> bool {
         self.is_held_by_pause_wish(run.account.as_ref(), Some(&run.run_id), run.by_hand)
-            || (!run.by_hand && self.is_moving_to_cloud(&run.automation))
+            || (!run.by_hand && self.is_held(&run.automation))
     }
 
     fn is_held_by_pause_wish(
@@ -1006,7 +1006,7 @@ impl AutomationService {
         let Some(entry) = self.entry(automation) else {
             return StartVerdict::Refused;
         };
-        if entry.asks_for_no_sandbox() || (!by_hand && self.is_moving_to_cloud(automation)) {
+        if entry.asks_for_no_sandbox() || (!by_hand && self.is_held(automation)) {
             return StartVerdict::Refused;
         }
         let effective_account = claimant.map_or(facts.account.as_ref(), |(claimed, _)| claimed.as_ref());
@@ -1126,6 +1126,8 @@ impl AutomationService {
             DueWork::Passed if has_unfinished => ScheduleDecision::LookUp,
             DueWork::Passed => ScheduleDecision::Ledger,
             DueWork::Nothing if looks_again && has_unfinished => ScheduleDecision::LookUp,
+            // Once the disk takes something again, so that what was changed here is carried out.
+            DueWork::Nothing if looks_again && self.owes_here(facts.account.as_ref()) => ScheduleDecision::Ledger,
             DueWork::Nothing if self.goes_by_the_wall() && zone_rested => ScheduleDecision::Zone,
             DueWork::Waits | DueWork::Nothing => return None,
         };
@@ -1166,7 +1168,7 @@ impl AutomationService {
     }
 
     /// The oldest waiting run belonging to `account` that may still start: a scheduled waiting run
-    /// requires automations not paused for `account`, not moving to the cloud, and its task still enabled;
+    /// requires automations not paused for `account`, one that is started here, and its task still enabled;
     /// a manual `run_now` run starts unless it was already waiting before `account`'s open `pause_wish(true)` was pressed.
     fn next_waiting_to_start(&self, account: Option<&AccountId>) -> Option<&RunRecord> {
         self.document.runs.iter().find(|run| {
@@ -1210,7 +1212,7 @@ impl AutomationService {
                 .document
                 .tasks
                 .iter()
-                .filter(|entry| entry.task.next_due.is_some() && !self.is_moving_to_cloud(&entry.task.id))
+                .filter(|entry| entry.task.next_due.is_some() && !self.is_held(&entry.task.id))
                 .collect();
             due.sort_by_key(|entry| entry.task.next_due);
             for entry in due {
@@ -1388,11 +1390,8 @@ impl AutomationService {
         if self.is_effectively_paused_for(account) {
             return due;
         }
-        for entry in self
-            .document
-            .tasks
-            .iter()
-            .filter(|entry| entry.task.next_due.is_some() && !self.is_moving_to_cloud(&entry.task.id))
+        for entry in
+            self.document.tasks.iter().filter(|entry| entry.task.next_due.is_some() && !self.is_held(&entry.task.id))
         {
             let task = &entry.task;
             let decision = evaluate(&task.schedule_state(), now, zone);
@@ -1533,15 +1532,16 @@ impl AutomationService {
         }
     }
 
-    /// Turns a task on or off. Slots that passed while it was off are not caught up, and what waited for its
-    /// turn as it was switched off does not begin. When it cannot be written the task stays as it was.
+    /// Turns a task on or off. Slots that passed while it was off are not caught up, and what waited for its turn for
+    /// whoever is signed in as it was switched off does not begin. When it cannot be written the task stays as it was.
     pub fn set_enabled(
         &mut self,
         id: &AutomationId,
         enabled: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        self.turn_task(id, enabled, &self.waiting_runs(|run| &run.automation == id), ctx)
+        let ends = self.runs_a_stop_ends(Some(id), ctx.unattended.current_account().as_ref());
+        self.turn_task(id, enabled, &ends, ctx)
     }
 
     /// [`Self::set_enabled`], which `ends` these runs when it was wanted while they waited.
@@ -1596,7 +1596,7 @@ impl AutomationService {
         }
         let ends = match wanted {
             Some((true, runs)) => runs,
-            _ => self.runs_a_pause_ends(account),
+            _ => self.runs_a_stop_ends(None, account),
         };
         let before = self.document.clone();
         let now = ctx.clock.now_utc();
@@ -1751,11 +1751,8 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let mut unstarted = Vec::new();
-        for entry in self
-            .document
-            .tasks
-            .iter()
-            .filter(|entry| !entry.asks_for_no_sandbox() && !self.is_moving_to_cloud(&entry.task.id))
+        for entry in
+            self.document.tasks.iter().filter(|entry| !entry.asks_for_no_sandbox() && !self.is_held(&entry.task.id))
         {
             let task = &entry.task;
             let has_one = self.document.runs.iter().any(|run| run.automation == task.id && !run.phase.is_terminal());
@@ -2360,7 +2357,7 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let current_account = ctx.unattended.current_account();
-        if self.is_effectively_paused_for(current_account.as_ref()) || self.is_moving_to_cloud(id) {
+        if self.is_effectively_paused_for(current_account.as_ref()) || self.is_held(id) {
             return Ok(());
         }
         let Some(task) = self.task(id) else { return Ok(()) };

@@ -393,7 +393,7 @@ fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_
             project: None,
             schedule: None,
             jobs: Vec::new(),
-            moving_to_cloud: true,
+            is_undecided: true,
         }],
         ..AutomationsDocument::default()
     };

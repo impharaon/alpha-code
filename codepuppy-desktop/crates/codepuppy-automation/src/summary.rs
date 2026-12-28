@@ -147,7 +147,7 @@ impl RunCounts {
 pub enum PendingTaskWish {
     /// Stopping active cloud runs and deleting the plan (`CloudTaskWish::Remove`).
     Removing,
-    /// Moving the plan from this computer to the cloud (`PendingCloudSchedule::moving_to_cloud`).
+    /// Moving the plan from this computer to the cloud (`AutomationService::is_moving_to_cloud`).
     MovingToCloud,
     /// Bringing the plan from the cloud back to this computer (`CloudTaskWish::BringHome`).
     BringingHome,

@@ -6863,18 +6863,12 @@ mod tests {
         let pausing =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 
-        // Force paused: true + an accepted resume of acct_a with unknown cloud answer.
-        let acct = AccountId::new("acct_a").unwrap();
-        host.core
-            .borrow_mut()
-            .automation_inline(|h, ids, clock| {
-                h.in_ledger(ids, clock, |s, c| {
-                    s.set_paused(true, c)?;
-                    s.accept_change(codepuppy_automation::CloudWish::PauseAll(false), Some(acct), c)
-                })
-            })
-            .unwrap();
-        rest(&host);
+        // Paused, and then resumed with an unknown cloud answer.
+        for is_paused in [true, false] {
+            world.cloud.schedule_change_ambiguous.store(!is_paused, Ordering::SeqCst);
+            host.core.borrow_mut().pause_automations(window, is_paused).unwrap();
+            rest(&host);
+        }
         let resuming =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 

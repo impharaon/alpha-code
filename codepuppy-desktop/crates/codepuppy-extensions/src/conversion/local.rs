@@ -1510,7 +1510,8 @@ mod tests {
         notices.into_iter().map(|notice| (notice.path, notice.message)).collect()
     }
 
-    /// `plugin` with the ids the kernel gives to what it asks for: it goes by the name of a server alone.
+    /// `plugin` with the ids the kernel gives to what it asks for: it goes by the name of a server alone. Of a file that
+    /// has one, size and digest are what they are with that; all else that is said of the files is as it was made.
     fn with_ids_of_the_kernel(mut plugin: ConvertedPlugin) -> ConvertedPlugin {
         let needs = plugin.definition["secrets"].as_array().unwrap().clone();
         let ids: Vec<(String, String)> = needs
@@ -1528,8 +1529,14 @@ mod tests {
         }
         plugin.definition = serde_json::from_str(&renamed(&plugin.definition.to_string())).unwrap();
         plugin.files.values_mut().for_each(|file| *file = renamed(std::str::from_utf8(file).unwrap()).into_bytes());
-        let (tree, digest) = listed(&plugin.files, &BTreeSet::new()).unwrap();
-        (plugin.definition["tree"], plugin.definition["treeDigest"]) = (tree.into(), digest.into());
+        let tree = plugin.definition["tree"].as_array_mut().unwrap();
+        for node in &mut *tree {
+            let file = &plugin.files[node["path"].as_str().unwrap()];
+            let digest = format!("sha256:{}", Sha256Digest::hash_bytes(file).to_hex());
+            (node["bytes"], node["digest"]) = (file.len().into(), digest.into());
+        }
+        let digest = package_content_digest(&archive_tree(tree).unwrap()).digest().to_hex();
+        plugin.definition["treeDigest"] = format!("sha256:{digest}").into();
         plugin
     }
 
@@ -1542,7 +1549,10 @@ mod tests {
                 (_, Some(agent)) => LocalFile::Agent(bytes(agent)),
                 _ => LocalFile::Skill { files: files(&sample["skill"]), programs: BTreeSet::new() },
             };
-            let mut plugin = with_ids_of_the_kernel(convert(sample["path"].as_str().unwrap(), file).unwrap());
+            let made = convert(sample["path"].as_str().unwrap(), file).unwrap();
+            // It is judged as it was made. Only then its ids become the kernel's.
+            made.clone().accept().unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+            let mut plugin = with_ids_of_the_kernel(made);
             // The kernel has no word for what it leaves in a configuration.
             let left = "Only the MCP servers of this file are imported";
             plugin.definition["diagnostics"].as_array_mut().unwrap().retain(|note| note["message"] != left);
@@ -1551,7 +1561,6 @@ mod tests {
             }
             assert_eq!(canonical_json(&plugin.definition), canonical_json(&sample["definition"]), "{name}");
             assert_eq!(plugin.files, files(&sample["files"]), "{name}");
-            plugin.accept().unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
         }
     }
 

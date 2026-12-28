@@ -883,11 +883,12 @@ mod seatbelt_integration {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials() {
-        if !sandbox_exec_available() {
-            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-            return;
-        }
+        assert!(
+            sandbox_exec_available(),
+            "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+        );
         let base = scratch("files");
         let repo = base.0.join("repo");
         let data_root = base.0.join("U");
@@ -935,11 +936,12 @@ mod seatbelt_integration {
     /// An office program in the fence listens where it looks for another one, and at nothing else. What the user's
     /// own one listens at is not taken from it.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn the_kernel_lets_an_office_program_listen_but_not_in_place_of_the_users_own() {
-        if !sandbox_exec_available() {
-            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-            return;
-        }
+        assert!(
+            sandbox_exec_available(),
+            "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+        );
         let base = scratch("office");
         let sockets = OfficeSockets::of(&base.0, &base.0).unwrap();
         let spec = |office_sockets| FencePolicySpec {
@@ -981,11 +983,12 @@ mod seatbelt_integration {
     /// The whole home is granted. What the list names stays closed in it, everything beside it opens,
     /// and each location that is taken off the list can be written: it is the list that closes it.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn the_kernel_keeps_what_the_list_names_closed_in_a_home_that_is_granted() {
-        if !sandbox_exec_available() {
-            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-            return;
-        }
+        assert!(
+            sandbox_exec_available(),
+            "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+        );
         let base = scratch("listed");
         let home = base.0.join("home");
         let data_root = home.join("Library/U");
@@ -1079,11 +1082,12 @@ mod seatbelt_integration {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn the_kernel_admits_only_the_loopback_egress_proxy_port() {
-        if !sandbox_exec_available() {
-            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-            return;
-        }
+        assert!(
+            sandbox_exec_available(),
+            "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+        );
         let base = scratch("net");
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let other = TcpListener::bind("127.0.0.1:0").unwrap();

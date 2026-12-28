@@ -2327,9 +2327,10 @@ mod launch_inputs {
         let probe = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .status();
-        if !probe.is_ok_and(|status| status.success()) {
-            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-        }
+        assert!(
+            probe.is_ok_and(|status| status.success()),
+            "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+        );
         let root = std::fs::canonicalize(&bench.root.path).unwrap();
         let writes = |path: &Path| {
             let ran = run(format!("mkdir -p \"$(dirname '{0}')\" && echo x > '{0}'", path.display()));
@@ -3630,9 +3631,9 @@ mod launch_inputs {
             }
         }
 
-        /// Whether a process under `profile` writes into `folder`; `None` where no sandbox can be entered.
+        /// Whether a process under `profile` writes into `folder`. Fails where no sandbox can be entered: "no" would say nothing.
         #[cfg(target_os = "macos")]
-        fn writes_under(profile: &str, folder: &CanonicalDirectory) -> Option<bool> {
+        fn writes_under(profile: &str, folder: &CanonicalDirectory) -> bool {
             let run = |profile: &str, script: &str| {
                 let mut sandbox = std::process::Command::new("/usr/bin/sandbox-exec");
                 sandbox.args(["-p", profile, "/bin/sh", "-c", script]).output().unwrap().status.success()
@@ -3641,7 +3642,11 @@ mod launch_inputs {
             let ran = run(profile, &format!("echo x > '{written}'"));
             assert_eq!(ran, Path::new(&written).exists());
             std::fs::remove_file(&written).ok();
-            run("(version 1)(allow default)", "true").then_some(ran)
+            assert!(
+                run("(version 1)(allow default)", "true"),
+                "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+            );
+            ran
         }
 
         /// Everything the data root says of what the user allowed. Beside that it knows what was ever open in a fence, since
@@ -3686,10 +3691,7 @@ mod launch_inputs {
             let profile = spec.seatbelt_profile.unwrap();
             for folder in [&caches, &programs] {
                 let folder = CanonicalDirectory::new(folder.to_str().unwrap()).unwrap();
-                let Some(written) = writes_under(&profile, &folder) else {
-                    return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-                };
-                assert!(written, "{folder:?}");
+                assert!(writes_under(&profile, &folder), "{folder:?}");
             }
         }
 
@@ -3712,10 +3714,7 @@ mod launch_inputs {
             let folders = Folders::of("s3a1-live");
             let (one, two) = (folders.make("one"), folders.make("two"));
             let allowed = |profile: &Value| writes_under(profile["profile"].as_str().unwrap(), &one);
-            let Some(before) = writes_under(&first_profile, &one) else {
-                return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-            };
-            assert!(!before);
+            assert!(!writes_under(&first_profile, &one));
             let said = on_disk(&bench);
 
             // The engine goes on with the fence it had, or never says: nothing was granted then.
@@ -3743,7 +3742,7 @@ mod launch_inputs {
             let named = |revision: &Value| (revision["revision"].as_u64().unwrap(), revision["granted"].clone());
             let expected = [(1, json!([one])), (2, json!([one])), (3, json!([one])), (4, json!([one, two]))];
             assert_eq!(revisions.iter().map(named).collect::<Vec<_>>(), expected);
-            assert_eq!(allowed(&revisions[3]), Some(true), "the kernel lets the next process write there");
+            assert!(allowed(&revisions[3]), "the kernel lets the next process write there");
 
             // What is protected opens for no answer, and an engine that is gone is told nothing.
             let data_root = std::fs::canonicalize(&bench.root.path).unwrap();
@@ -4002,16 +4001,15 @@ mod launch_inputs {
             }
         }
 
-        /// Whether this process may start another one in a sandbox.
+        /// Fails where this process may not start another one in a sandbox: such a case would prove nothing.
         #[cfg(target_os = "macos")]
-        fn has_sandboxes() -> bool {
+        fn needs_sandboxes() {
             let mut sandbox = std::process::Command::new("/usr/bin/sandbox-exec");
             let entered = sandbox.args(["-p", "(version 1)(allow default)", "/usr/bin/true"]).status();
-            let entered = entered.is_ok_and(|status| status.success());
-            if !entered {
-                eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-            }
-            entered
+            assert!(
+                entered.is_ok_and(|status| status.success()),
+                "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)"
+            );
         }
 
         /// What the automatic tier lets through by itself, and what it does not: `docs/specs/tool-network-egress`,
@@ -4275,7 +4273,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         fn next_engine_writes(bench: &Bench, folder: &CanonicalDirectory) -> bool {
             let profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
-            writes_under(&profile, folder).unwrap()
+            writes_under(&profile, folder)
         }
 
         /// AC-05 of `child-process-write-fence`: whatever way the user goes to a project, what works for them writes
@@ -4283,9 +4281,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn a_project_is_written_from_the_moment_the_user_opens_it() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (bench, outside) = (Bench::installed("p0-open", true), Outside::new(CountingEngine::managed()));
             let folders = Folders::of("p0-open");
             let [named, typed, chosen, later, linked, beside] =
@@ -4334,9 +4330,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn a_message_finds_its_project_open() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (bench, outside) = (Bench::installed("p0-send", true), Outside::new(CountingEngine::managed()));
             let chat = Asking::new(&bench, &outside);
             let folders = Folders::of("p0-send");
@@ -4360,9 +4354,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn a_project_is_open_after_a_restart_and_a_folder_of_a_link_is_not() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (root, outside) =
                 (TempRoot::new("p0-again", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
             let folders = Folders::of("p0-again");
@@ -4404,9 +4396,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn a_project_that_is_closed_everywhere_is_none_for_the_next_engine() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (bench, outside) = (Bench::installed("p0-close", true), Outside::new(CountingEngine::managed()));
             let chat = Asking::new(&bench, &outside);
             let folders = Folders::of("p0-close");
@@ -4435,9 +4425,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn an_approved_card_opens_its_folder_in_the_engine_that_asks() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (bench, outside) = (Bench::new("a6-once"), Outside::new(CountingEngine::managed()));
             let mut chat = Asking::new(&bench, &outside);
             let folders = Folders::of("a6-once");
@@ -4461,9 +4449,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn a_folder_opened_for_good_is_open_to_the_engines_of_its_account_until_its_rule_is_taken_back() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (bench, outside) = (Bench::new("a6-always"), Outside::new(CountingEngine::managed()));
             let mut chat = Asking::new(&bench, &outside);
             let folders = Folders::of("a6-always");
@@ -4508,9 +4494,7 @@ mod launch_inputs {
         fn a_folder_opened_for_good_through_a_link_writes_across_a_restart_until_replaced_by_another_link() {
             use codepuppy_ui::components::ApprovalTarget;
 
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (root, outside) =
                 (TempRoot::new("a6-link-restart", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
             let folders = Folders::of("a6-link-restart");
@@ -4610,9 +4594,7 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         #[test]
         fn an_automation_that_comes_due_does_not_work_in_a_folder_that_was_taken_back() {
-            if !has_sandboxes() {
-                return;
-            }
+            needs_sandboxes();
             let (bench, outside) = (Bench::new("a6-automation"), Outside::new(CountingEngine::managed()));
             let mut chat = Asking::new(&bench, &outside);
             let folders = Folders::of("a6-automation");

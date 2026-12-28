@@ -470,9 +470,11 @@ impl ByokKeyTable {
         true
     }
 
-    /// Promotes operation `op`'s staged key into active `services` and removes any superseded `replaced` address.
+    /// Promotes operation `op`'s staged key into active `services` and removes any superseded `replaced` address, and
+    /// what an earlier operation left staged for the same service.
     pub fn commit_staged_service(&mut self, op: u64, replaced: Option<&ServiceAt>) -> bool {
         let Some(staged) = self.staged.remove(&op) else { return false };
+        self.staged.retain(|other, earlier| *other > op || earlier.service != staged.service);
         if let Some(old) = replaced.filter(|old| *old != &staged.service) {
             self.services.remove(old);
         }

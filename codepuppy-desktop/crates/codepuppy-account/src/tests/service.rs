@@ -555,6 +555,31 @@ fn key_and_secret_edits_commit_only_after_they_are_stored() {
     assert!(h.service.env_secret(&name).is_none());
 }
 
+/// Its service was stored with the new address before: the key is in force, the store is said to have refused it, and
+/// the next reconciliation stores it. What an operation before it left staged does not come back over it.
+#[test]
+fn a_committed_service_key_the_store_refused_is_stored_as_soon_as_it_takes_it() {
+    let h = harness();
+    let service = ServiceAt { provider: ProviderId::new("relay").unwrap(), address: String::from("https://a.test/v1") };
+    let typed = codepuppy_contracts::primitives::Sha256Digest::hash_bytes(b"as it was typed");
+    let active = std::collections::BTreeMap::from([(service.clone(), typed)]);
+    for (op, key) in [(1, "sk-abandoned"), (2, "sk-new")] {
+        let (service, api_key) = (service.clone(), Some(secret(key)));
+        let staged = Command::StageServiceKey { op, service, fingerprint: typed, api_key, move_from: None };
+        h.service.apply(staged).unwrap();
+    }
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::StorageFull)));
+    let done = h.service.apply(Command::CommitStagedServiceKey { op: 2, replaced: None }).unwrap();
+    let given = || h.service.service_key(&service).map(|key| key.expose_secret().clone());
+    let refused = (done.persisted.is_err(), h.service.needs_service_reconcile(&active), given());
+    h.store.fail_with(None);
+    let before = h.store.events().len();
+    h.service.apply(Command::ReconcileServiceKeys(active.clone())).unwrap();
+    let stored = (h.store.events().len() - before, h.service.needs_service_reconcile(&active), given());
+    let key = || Some(String::from("sk-new"));
+    assert_eq!((refused, stored), ((true, true, key()), (1, false, key())));
+}
+
 #[test]
 fn ep06_a_saved_or_removed_provider_key_is_in_force_at_once_and_only_its_provider_is_named() {
     let h = harness();

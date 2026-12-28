@@ -264,6 +264,8 @@ struct State {
     /// Whether `byok` stands for what is stored: the stored keys were taken over, or this run stored or
     /// cleared them itself. Until then an empty table says nothing about the stored one.
     byok_known: bool,
+    /// The store refused what `byok` says last: it still has what was there before.
+    byok_behind: bool,
     env_secrets: AllowedEnvSecrets,
     env_known: bool,
     /// Under which names of the environment the key of a provider may stand.
@@ -475,6 +477,7 @@ impl AccountService {
                 accepted_exchange: None,
                 byok: ByokKeyTable::default(),
                 byok_known: false,
+                byok_behind: false,
                 env_secrets: AllowedEnvSecrets::default(),
                 env_known: false,
                 environment_keys: Vec::new(),
@@ -1295,10 +1298,12 @@ impl AccountService {
         Ok(())
     }
 
-    /// Whether stored service keys have pending staged entries or orphan addresses outside `active`.
+    /// Whether stored service keys have pending staged entries or orphan addresses outside `active`, or are not the
+    /// known ones yet.
     pub fn needs_service_reconcile(&self, active: &BTreeMap<ServiceAt, Sha256Digest>) -> bool {
         let state = self.state();
-        state.byok_known && (state.byok.has_staged() || state.byok.services().any(|(at, _)| !active.contains_key(at)))
+        let is_loose = || state.byok.has_staged() || state.byok.services().any(|(at, _)| !active.contains_key(at));
+        state.byok_known && (state.byok_behind || is_loose())
     }
 
     fn edit_byok(
@@ -1317,19 +1322,21 @@ impl AccountService {
         let mut state = self.state();
         let mut next = state.byok.clone();
         edit(&mut next)?;
-        if !always_store && next == state.byok {
+        if !always_store && next == state.byok && !state.byok_behind {
             return Ok(self.applied(&state, Ok(())));
         }
         self.ports.store(CredentialRecord::ByokKeys(&next)).map_err(DomainError::CredentialStore)?;
         let active_changed = !state.byok.active_eq(&next);
         state.byok = next;
-        state.byok_known = true;
+        (state.byok_known, state.byok_behind) = (true, false);
         if active_changed || always_store {
             state.revision = state.revision.next();
         }
         Ok(self.applied(&state, Ok(())))
     }
 
+    /// Its service is stored with the address the key was given for, so the key is in force from now on. Until it is
+    /// stored too ([`Applied::persisted`]) every later change and reconciliation stores it.
     fn commit_staged_byok(&self, op: u64, replaced: Option<&ServiceAt>) -> Result<Applied, DomainError> {
         self.ensure_keys_known()?;
         let mut state = self.state();
@@ -1340,7 +1347,7 @@ impl AccountService {
         let persisted = self.ports.store(CredentialRecord::ByokKeys(&next));
         let active_changed = !state.byok.active_eq(&next);
         state.byok = next;
-        state.byok_known = true;
+        (state.byok_known, state.byok_behind) = (true, persisted.is_err());
         if active_changed {
             state.revision = state.revision.next();
         }

@@ -3381,6 +3381,30 @@ messages! {
         en: "The formula leaves a brace open"
     }
     AnswerFormulaWrong = "answer.formula.wrong" { zh: "公式无法排版:{name}", en: "The formula cannot be set: {name}" }
+    AnswerDiagram = "answer.diagram" { zh: "流程图", en: "Diagram" }
+    AnswerDiagramBroken = "answer.diagram.broken" { zh: "流程图无法显示", en: "The diagram cannot be shown" }
+    AnswerDiagramEmpty = "answer.diagram.empty" { zh: "流程图内容为空", en: "The diagram is empty" }
+    AnswerDiagramLine = "answer.diagram.line" {
+        zh: "流程图语法有误:第 {index} 行附近",
+        en: "The diagram has a mistake near line {index}"
+    }
+    AnswerDiagramType = "answer.diagram.type" {
+        zh: "流程图语法有误:第一行要写图的类型,例如 flowchart TD",
+        en: "The diagram has a mistake: its first line names its type, such as flowchart TD"
+    }
+    AnswerDiagramSyntax = "answer.diagram.syntax" {
+        zh: "流程图语法有误:{name}",
+        en: "The diagram has a mistake: {name}"
+    }
+    AnswerDiagramWrong = "answer.diagram.wrong" { zh: "流程图语法有误", en: "The diagram has a mistake" }
+    AnswerDiagramNothing = "answer.diagram.nothing" {
+        zh: "流程图没能排出图形",
+        en: "Nothing came of the diagram"
+    }
+    AnswerDiagramUnloaded = "answer.diagram.unloaded" {
+        zh: "流程图排版组件没能加载,上面显示的是原文",
+        en: "What draws diagrams could not be loaded: this is the source"
+    }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }

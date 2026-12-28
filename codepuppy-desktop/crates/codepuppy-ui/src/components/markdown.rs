@@ -67,8 +67,8 @@ const BLINK: &[Beat] = &[
 /// A block of code in the language `datatable` is a table written as data, and drawn as a
 /// [`DataTable`](super::DataTable) once all of it is there. One in the language `chart` is drawn as bars, lines,
 /// areas or a ring, in a frame that makes it larger and smaller. A formula between dollars or in the language
-/// `math` is drawn by whoever does that for the window ([`Drawings`](super::drawings::Drawings)), once somebody is
-/// about to see it; its source stands there until then.
+/// `math` and a diagram in the language `mermaid` are drawn by whoever does that for the window
+/// ([`Drawings`](super::drawings::Drawings)), once somebody is about to see them; their source stands there until then.
 ///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
 /// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file. [`markdown_pictures`]
@@ -213,6 +213,10 @@ fn is_formula(language: &str) -> bool {
     language.eq_ignore_ascii_case("math")
 }
 
+fn is_diagram(language: &str) -> bool {
+    language.eq_ignore_ascii_case("mermaid")
+}
+
 /// The number that stands for the table in the block `index`, sorted by a column, from the last to the first or
 /// not.
 fn table_number(index: usize, sorted: Option<(usize, bool)>) -> usize {
@@ -336,6 +340,8 @@ impl Markdown {
                     page.chart(&key, source, open, sent(self.export, index))
                 } else if is_formula(language) {
                     page.formula_block(&key, source, language)
+                } else if is_diagram(language) {
+                    page.diagram(&key, source, language, open)
                 } else {
                     code_block(draw, &key, source, language, open.map(|open| draw.press(open)))
                 };

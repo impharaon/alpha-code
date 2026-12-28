@@ -1,0 +1,190 @@
+//! Scenario (§6.10, INT-codepuppy-native-upgrade): what an answer draws, from the page a user has, in real windows of
+//! the Production desktop over an engine that speaks its own HTTP protocol. A formula and a diagram are drawn where
+//! their source stood, without anybody touching the window. A drawing is made larger, copied as it was written, and
+//! opened by itself.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::entities::SessionId;
+use codepuppy_desktop::{DesktopHost, DrawingPagePort, HostError, Surface, WindowShell};
+use codepuppy_platform::WebSurfaceHandle;
+use codepuppy_platform::web_surface::DrawingFailure;
+use codepuppy_preview::{Drawing, DrawingKind, Drawn, Picture};
+use codepuppy_ui::host::{ElementInfo, Env, Runtime};
+use entrypoints::*;
+use feature_workspace::MARKDOWN_KEY;
+use support::*;
+
+const DIAGRAM: &str = "flowchart TD\n  A --> B";
+
+fn window(host: &DesktopHost, is_dark: bool) -> Runtime<WindowShell> {
+    opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(is_dark, 2.0)))
+}
+
+/// Has the assistant answer the user of `rt` with `words`. Returns the chat.
+fn answered(world: &World, rt: &mut Runtime<WindowShell>, words: &str) -> String {
+    ready_to_chat(world, rt, "acct_a");
+    let session = send(world, rt, "show me");
+    world.engine.say(&session, words);
+    world.engine.end_turn(&session);
+    until(rt, "the answer", |rt| node(rt, "conversation/stop").is_none() && block(rt, 0, "").is_some());
+    session
+}
+
+/// What is keyed `part` in the block `index` of the answer on the page.
+fn block(rt: &Runtime<WindowShell>, index: usize, part: &str) -> Option<ElementInfo> {
+    let end = format!(":body:block{index}{part}");
+    let is_it = |key: &String| key.starts_with("conversation/item-") && key.ends_with(&end);
+    rt.elements().into_iter().find(|info| info.key.as_ref().is_some_and(is_it))
+}
+
+fn press_in(rt: &mut Runtime<WindowShell>, index: usize, part: &str) {
+    let key = block(rt, index, part).and_then(|info| info.key).unwrap_or_else(|| panic!("no {part}: {:?}", drawn(rt)));
+    press(rt, &key);
+    refresh(rt);
+}
+
+/// What the page put on the clipboard.
+fn copied(rt: &mut Runtime<WindowShell>) -> String {
+    let asked = rt.take_copy_request().expect("something is copied");
+    let words = asked.content().text().to_owned();
+    assert!(rt.complete_copy(asked.id().unwrap(), Ok(())));
+    refresh(rt);
+    words
+}
+
+fn error(rt: &Runtime<WindowShell>) -> Option<HostError> {
+    host_of(rt).job_error(id_of(rt))
+}
+
+/// Stands in for the page that draws: whatever it is given is a picture, once the test lets it, but for a source
+/// with a mistake.
+#[derive(Default)]
+struct Drawer {
+    /// The test has it as long as nothing is to be drawn.
+    gate: Mutex<()>,
+    asked: Mutex<Vec<Drawing>>,
+}
+
+impl DrawingPagePort for Drawer {
+    fn open_page(&self) -> Option<WebSurfaceHandle> {
+        Some(WebSurfaceHandle(1))
+    }
+
+    fn draw_in_page(&self, _: WebSurfaceHandle, drawing: &Drawing, _: Duration) -> Result<Drawn, DrawingFailure> {
+        drop(self.gate.lock().unwrap());
+        self.asked.lock().unwrap().push(drawing.clone());
+        if drawing.source.contains("\\nosuch") {
+            let said = "KaTeX parse error: Undefined control sequence: \\nosuch";
+            return Err(DrawingFailure::Refused(said.to_owned()));
+        }
+        let [width, height] = if drawing.kind == DrawingKind::Diagram { [300.0, 150.0] } else { [60.0, 50.0] };
+        let picture = Some(Picture { width: 1, height: 1, rgba: Arc::new([200, 0, 0, 255]) });
+        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture })
+    }
+
+    fn close_page(&self, _: WebSurfaceHandle) {}
+}
+
+impl Drawer {
+    /// The looks a diagram was asked for in: whether it is for a dark window, and how many pixels a point has.
+    fn diagrams(&self) -> Vec<(bool, u16)> {
+        let asked = self.asked.lock().unwrap();
+        let diagrams = asked.iter().filter(|drawing| drawing.kind == DrawingKind::Diagram);
+        diagrams.map(|drawing| (drawing.is_dark, drawing.scale)).collect()
+    }
+}
+
+/// How large the diagram on the page is, if one is drawn.
+fn diagram(rt: &Runtime<WindowShell>) -> Option<[f32; 2]> {
+    let is_it = |info: &ElementInfo| info.role == "img" && info.label.as_deref() == Some("Diagram");
+    rt.elements().into_iter().find(is_it).map(|info| [info.rect[2], info.rect[3]])
+}
+
+/// Lets the window go on as it does when nobody touches it, until `done`.
+#[track_caller]
+fn by_itself(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done(rt) {
+        assert!(Instant::now() < deadline, "{what} did not happen: {:?}", drawn(rt));
+        rt.frame(1.0 / 60.0);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
+    let world = World::new("answers-drawn");
+    let drawer = Arc::<Drawer>::default();
+    let mut composed = world.compose();
+    composed.environment.drawing_page = Some(drawer.clone());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, false);
+    let held = drawer.gate.lock().unwrap();
+    let words = format!("Energy is $E = mc^2$.\n\n```mermaid\n{DIAGRAM}\n```\n\n```math\n\\nosuch{{x}}\n```");
+    let session = answered(&world, &mut rt, &words);
+
+    // The answer waits for no drawing.
+    let source = "Energy is $E = mc^2$.";
+    let line = |rt: &Runtime<WindowShell>| block(rt, 0, "").unwrap();
+    let before = line(&rt);
+    assert_eq!(before.text.as_deref(), Some(source));
+    assert!(says_of(&rt, "A --> B").is_some() && diagram(&rt).is_none(), "{:?}", drawn(&rt));
+    // Every window on the screen looks through the windows there are now and then. That ends none of them.
+    drop(host.open_windows());
+    drop(held);
+    by_itself(&mut rt, "the drawings", |rt| {
+        diagram(rt).is_some() && line(rt).rect[3] > before.rect[3] + 10.0 && says_of(rt, "cannot be set").is_some()
+    });
+    assert_eq!(diagram(&rt), Some([308.0, 158.0]));
+    assert_eq!(says_of(&rt, "A --> B"), None);
+    assert_eq!(line(&rt).text.as_deref(), Some(source), "the source is what is read and copied");
+    let why = "The formula cannot be set: Undefined control sequence: \\nosuch";
+    assert_eq!(says_of(&rt, "cannot be set").as_deref(), Some(why));
+    assert!(says_of(&rt, "\\nosuch{x}").is_some(), "one with a mistake is still there as it was written");
+
+    // Made larger it is drawn anew, as sharp as it was.
+    press_in(&mut rt, 1, ":larger");
+    assert_eq!(diagram(&rt), Some([385.0, 197.5]));
+    by_itself(&mut rt, "the larger one", |_| drawer.diagrams().contains(&(false, 250)));
+    press_in(&mut rt, 1, ":copy");
+    assert_eq!(copied(&mut rt), DIAGRAM);
+
+    // A dark window beside it has the diagram in its own colours.
+    let mut dark = window(&host, true);
+    host.open_chat_session(id_of(&dark), Some(SessionId::new(&session).unwrap())).unwrap();
+    refresh(&mut dark);
+    by_itself(&mut dark, "the diagram in the dark", |rt| diagram(rt).is_some());
+    assert_eq!(drawer.diagrams(), [(false, 200), (false, 250), (true, 200)], "each look is drawn once");
+
+    // By itself it is drawn too.
+    press_in(&mut rt, 1, ":open");
+    let own = format!("{MARKDOWN_KEY}:block0:copy");
+    until(&mut rt, "the diagram by itself", |rt| element(rt, &own).is_some());
+    press(&mut rt, &own);
+    assert_eq!(copied(&mut rt), DIAGRAM);
+    assert_eq!(error(&rt), None);
+    drop(dark);
+    world.nothing_left_this_computer();
+}
+
+/// The words on the page that hold `part`.
+fn says_of(rt: &Runtime<WindowShell>, part: &str) -> Option<String> {
+    rt.elements().into_iter().filter_map(|info| info.text).find(|words| words.contains(part))
+}

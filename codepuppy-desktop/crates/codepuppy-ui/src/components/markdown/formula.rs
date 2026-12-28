@@ -1,20 +1,23 @@
-//! Formulas in an answer: what is asked of who draws them, and how that stands in the text. As long as
+//! Formulas and diagrams in an answer: what is asked of who draws them, and how that stands in the text. As long as
 //! nothing is drawn of one, its source stands there.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use rune::{El, InlineImage, Pixels, TextStyle, col, rich, row};
+use rune::{El, InlineImage, Pixels, SurfaceFit, TextStyle, col, el, rich, row};
 
 use super::blocks::Page;
+use super::frame::Frame;
 use super::parse::{Formula, Words};
 use super::reason::Reason;
 use super::{LETTERS, WIDEST};
+use crate::Role;
 use crate::components::code::code_block;
 use crate::components::draw::Picture;
 use crate::components::drawings::{Drawing, DrawingKind, DrawingState, Drawn};
 use crate::i18n::Message;
-use crate::render::raster_pixels;
+use crate::icons::IconName;
+use crate::render::{UiIntent, raster_pixels};
 use crate::theme::ColorMode;
 
 /// The size of a formula between words and of one on its own lines, in sizes of the text (`.ui-math`,
@@ -53,6 +56,28 @@ fn fault(tex: &str) -> Option<Reason> {
         }
     }
     (depth > 0).then(|| Reason::new(Message::AnswerFormulaOpen))
+}
+
+/// What the released client says for a mistake that Mermaid found (`mermaidErrorText`).
+fn diagram_fault(said: &str) -> Reason {
+    let lower = said.to_ascii_lowercase();
+    let after = lower.split_once("parse error on line ").map(|(_, after)| after);
+    let line = after.map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>());
+    if let Some(line) = line.and_then(|line| line.parse().ok()) {
+        return Reason::at(Message::AnswerDiagramLine, line, "");
+    }
+    if lower.contains("no diagram type detected") {
+        return Reason::new(Message::AnswerDiagramType);
+    }
+    let first = said.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let first = first.strip_suffix([':', '\u{ff1a}']).unwrap_or(first);
+    match first.char_indices().nth(157) {
+        _ if first.is_empty() => Reason::new(Message::AnswerDiagramWrong),
+        Some((end, _)) if first.chars().count() > 160 => {
+            Reason::at(Message::AnswerDiagramSyntax, 0, &format!("{}…", &first[..end]))
+        }
+        _ => Reason::at(Message::AnswerDiagramSyntax, 0, first),
+    }
 }
 
 /// The pixels of `drawn`, and nothing to see while they are away.
@@ -167,6 +192,38 @@ impl Page<'_> {
             None => code_block(self.draw, key, code, language, None),
         })
     }
+
+    /// The diagram written as `source`, with a button that sends `open`.
+    pub(super) fn diagram(&self, key: &str, source: &str, language: &str, open: Option<UiIntent>) -> El {
+        let broken = |reason: &Reason| self.broken(key, source, Message::AnswerDiagramBroken, reason);
+        if source.trim().is_empty() {
+            return broken(&Reason::new(Message::AnswerDiagramEmpty));
+        }
+        let find = |zoom| self.found(DrawingKind::Diagram, source, 0.0, Some(WIDEST), zoom);
+        let drawn = match find(100) {
+            Some(DrawingState::Drawn(drawn)) => drawn,
+            Some(DrawingState::Refused(said)) => return broken(&diagram_fault(&said)),
+            Some(DrawingState::Lost) => return broken(&Reason::new(Message::AnswerDiagramNothing)),
+            Some(DrawingState::Unloaded) => return broken(&Reason::new(Message::AnswerDiagramUnloaded)),
+            Some(DrawingState::Awaited) | None => {
+                return code_block(self.draw, key, source, language, open.map(|open| self.draw.press(open)));
+            }
+        };
+        let title = self.draw.word(Message::AnswerDiagram);
+        let frame = Frame { key, icon: IconName::Workflow, title: title.to_owned(), source, save: None, open };
+        frame.drawn(self.draw, |width, zoom| {
+            let own = drawn.width + 2.0 * drawn.margin;
+            let share = (width / own).min(1.0) * zoom;
+            // One that is made larger is drawn anew for that, and stays as it is until then.
+            let larger = (zoom > 1.0).then(|| find((zoom * 100.0).round() as u16)).flatten();
+            let shown = match &larger {
+                Some(DrawingState::Drawn(larger)) if larger.picture.is_some() => larger,
+                _ => &drawn,
+            };
+            let picture = el().size(own * share, (drawn.height + 2.0 * drawn.margin) * share).shrink_by(0.0);
+            picture.pixels_fit(&pixels(shown), SurfaceFit::Stretch).role(Role::Img.aria()).label(title)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +248,28 @@ mod tests {
             ("{\\}", "公式里的花括号没有配平"),
         ] {
             assert_eq!(said(fault(wrong)).as_deref(), Some(why), "{wrong}");
+        }
+    }
+
+    /// The cases of `mermaid.test.ts` of the released client, and the edges of its rule.
+    #[test]
+    fn a_mistake_in_a_diagram_is_said_in_the_words_of_the_released_client() {
+        let long = "x".repeat(161);
+        let cut = format!("流程图语法有误:{}…", "x".repeat(157));
+        let whole = format!("流程图语法有误:{}", "x".repeat(160));
+        for (raw, wanted) in [
+            ("Parse error on line 3:\n...A --> B\n---^", "流程图语法有误:第 3 行附近"),
+            ("Lexical error. parse ERROR on line 12", "流程图语法有误:第 12 行附近"),
+            (
+                "No diagram type detected matching given configuration for text: x",
+                "流程图语法有误:第一行要写图的类型,例如 flowchart TD",
+            ),
+            ("\n  Something is odd:\nmore", "流程图语法有误:Something is odd"),
+            ("", "流程图语法有误"),
+            (&long, &cut),
+            (&long[1..], &whole),
+        ] {
+            assert_eq!(said(Some(diagram_fault(raw))).as_deref(), Some(wanted), "{raw}");
         }
     }
 }

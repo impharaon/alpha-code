@@ -90,6 +90,8 @@ impl HostCore {
         }
         if let Some(session) = &props.session {
             conversation_binding::show_tasks(&mut props.timeline, &self.connector_tasks(session));
+            let icon_of = |connector: &str, tool: &str| self.connector_icon(window, connector, tool);
+            conversation_binding::show_icons(&mut props.timeline, icon_of);
         }
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);

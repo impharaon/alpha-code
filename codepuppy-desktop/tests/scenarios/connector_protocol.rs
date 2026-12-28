@@ -196,6 +196,41 @@ fn the_user_sees_how_far_a_task_is_and_ends_it() {
     run.quits();
 }
 
+/// The engine is lost, and the application is started again: the task goes on each time, asked for by its name and never
+/// started again, and its result stands with its call once it is over.
+#[test]
+fn a_task_goes_on_after_a_lost_engine_and_a_restart_and_is_started_once() {
+    let machine = machine("connector-task-again");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    task_is(&stand_in, "working", "20 of 42 pages");
+    run.says("are you there?", "here");
+    until_card_says(&mut run, &["20 of 42 pages"]);
+    run.quits();
+
+    task_is(&stand_in, "working", "30 of 42 pages");
+    let mut run = Run::start(&machine);
+    go_to_chat_alone(&mut run.chat);
+    if !shows(&run.chat, "are you there?") {
+        until_within(&mut run.chat, ENGINE_PATIENCE, "the chat of the run before", |rt| !chats(rt).is_empty());
+        let (_, chat) = chats(&run.chat).remove(0);
+        press(&mut run.chat, &chat);
+        until_within(&mut run.chat, ENGINE_PATIENCE, "the chat", |rt| shows(rt, "are you there?"));
+    }
+    until_card_says(&mut run, &["Working in the background", "30 of 42 pages"]);
+    let ends = json!({ "content": [{ "type": "text", "text": "42 pages in all" }] });
+    stand_in.is(&json!({ "note": "text", "task": { "status": "completed", "result": ends } }));
+    it_is_over(&mut run, &["Done", "42 pages in all"]);
+    assert_eq!((stand_in.calls("count").len(), stand_in.heard("tasks/cancel").len()), (1, 0));
+    run.quits();
+}
+
 /// The connector lists a tool otherwise while the user is asked about a call of it, first without a process of its own
 /// at that time and then with one. Their yes was to the tool as it was: it is not run, the model hears why, and calls it
 /// as it is now.

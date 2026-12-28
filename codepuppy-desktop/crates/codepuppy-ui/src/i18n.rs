@@ -1093,7 +1093,7 @@ messages! {
     WorkspaceReviewShown = "workspace.review.shown" { zh: "显示哪些改动", en: "Changes to show" }
     WorkspaceReviewAll = "workspace.review.all" { zh: "全部改动", en: "All changes" }
     WorkspaceReviewNone = "workspace.review.none" { zh: "没有改动", en: "No changes" }
-    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
+    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "Produced" }
     WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成", en: "Written on this Mac" }
     WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
     WorkspaceProducedFailed = "workspace.produced.failed" {
@@ -1102,6 +1102,31 @@ messages! {
     }
     WorkspaceProducedChecked = "workspace.produced.checked" { zh: "已检查", en: "Checked" }
     WorkspaceProducedUnchecked = "workspace.produced.unchecked" { zh: "未经结构检查", en: "Structure not checked" }
+    WorkspaceProducedScope = "workspace.produced.scope" { zh: "产出范围", en: "Whose files" }
+    WorkspaceProducedChat = "workspace.produced.chat" { zh: "本次对话", en: "This chat" }
+    WorkspaceProducedProject = "workspace.produced.project" { zh: "项目全部", en: "Whole project" }
+    WorkspaceProjectUsage = "workspace.project.usage" { zh: "项目产物用量", en: "Used by task files" }
+    WorkspaceProjectFailed = "workspace.project.failed" {
+        zh: "没能读取这个项目的产出记录。",
+        en: "Couldn’t read what tasks made in this project."
+    }
+    WorkspaceProjectEmpty = "workspace.project.empty" {
+        zh: "这个项目还没有产出文件",
+        en: "No task has made files in this project yet"
+    }
+    WorkspaceRunUnreadable = "workspace.run.unreadable" {
+        zh: "读不到这次任务在本机的产出记录",
+        en: "Couldn’t read this Mac’s record of what this task made"
+    }
+    WorkspaceRunOwed = "workspace.run.owed" {
+        zh: "云端产出暂时取不到",
+        en: "Can’t get this task’s files from the cloud right now"
+    }
+    WorkspaceRunVerified = "workspace.run.verified" { zh: "已校验", en: "Verified" }
+    WorkspaceRunUnverified = "workspace.run.unverified" { zh: "未校验", en: "Not verified" }
+    WorkspaceRunMismatch = "workspace.run.mismatch" { zh: "校验未通过", en: "Failed verification" }
+    WorkspaceRunMissing = "workspace.run.missing" { zh: "未落盘", en: "Not on this Mac" }
+    WorkspaceRunUnlisted = "workspace.run.unlisted" { zh: "未登记", en: "Not on record" }
     WorkspacePreviewIsolated = "workspace.preview.isolated" { zh: "隔离", en: "Isolated" }
     WorkspacePreviewReading = "workspace.preview.reading" { zh: "正在读取文件内容…", en: "Reading file…" }
     WorkspaceFileMenu = "workspace.file.menu" { zh: "文件操作", en: "File actions" }

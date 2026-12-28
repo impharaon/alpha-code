@@ -9,21 +9,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{EngineGeneration, McpAppViewId, SessionId};
-use codepuppy_engine::connection::ViewedCall;
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, McpAppViewId, SessionId};
+use codepuppy_engine::connection::{EngineConnectionHandle, ViewedCall};
 use codepuppy_engine::connector_runtime::{
     AskedConnector, ConnectorNews, ConnectorQuestion, ConnectorTask, TaskBook, ViewDocument, ViewOwner,
 };
 use codepuppy_engine::sidecar_wire::JsonDocument;
 use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal, is_for_views};
+use codepuppy_platform::crypto::decode_base64;
 use codepuppy_platform::proxy::EgressDialer;
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
 use codepuppy_platform::{ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, WebSurfaceError, WebSurfaceHandle};
 use codepuppy_preview::{
-    ConnectorView, NativeBounds, NativeTarget, Snapshot, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage,
-    call_of_view,
+    ConnectorIcon, ConnectorView, GivenIcons, NativeBounds, NativeTarget, Picture, Snapshot, VIEW_FAREWELL,
+    ViewContents, ViewFailure, ViewStage, call_of_view,
 };
 
 use super::engine::{EngineDemand, LazyEngine};
@@ -32,6 +33,13 @@ use crate::runtime::lock;
 
 /// How often who waits for an answer looks whether it is still wanted.
 const LOOKS: Duration = Duration::from_millis(500);
+/// How many [`LOOKS`] pass before each time a new engine is asked about a connector: it gets those of the user only after
+/// it began.
+const PATIENCE: [u32; 5] = [0, 1, 2, 4, 8];
+/// For how long an engine is a new one.
+const NEW: Duration = Duration::from_secs(15);
+/// What a connector is asked for when it only has to run. It has nothing by this name, and says so.
+const NOTHING_OF_IT: &str = "codepuppy://nothing";
 
 /// See the module documentation.
 pub(super) struct ConnectorApps {
@@ -47,12 +55,25 @@ pub(super) struct ConnectorApps {
 
 #[derive(Default)]
 struct State {
+    /// The engine that runs, and since when it is known to.
+    engine: Option<(EngineGeneration, Instant)>,
     tasks: TaskBook,
     /// The engines that were asked for the tasks of a chat.
     asked: BTreeSet<(EngineGeneration, SessionId)>,
+    /// The icons of the tools of the connectors of a folder.
+    icons: BTreeMap<(CanonicalDirectory, String), Icons>,
+    /// The connectors that were to run for a task of theirs, by the engine and the engine's name for them.
+    reached: BTreeSet<(EngineGeneration, String)>,
     views: BTreeMap<McpAppViewId, OpenView>,
     /// Counts the views that were opened, so that what comes for one that is gone is known.
     opened: u64,
+}
+
+/// What a connector said its tools look like, and the engine that was asked for it last.
+#[derive(Default)]
+struct Icons {
+    asked: Option<EngineGeneration>,
+    of: BTreeMap<String, ConnectorIcon>,
 }
 
 struct OpenView {
@@ -121,6 +142,32 @@ impl ConnectorApps {
         answer.flatten()
     }
 
+    /// What `asks` brings. An engine that is new is asked again for a while as long as that is nothing and `is_wanted`.
+    fn patiently<T>(
+        &self,
+        generation: EngineGeneration,
+        is_wanted: impl Fn() -> bool,
+        asks: impl Fn() -> Option<T>,
+    ) -> Option<T> {
+        let is_new = || {
+            let engine = lock(&self.state).engine;
+            engine.is_none_or(|(of, since)| of != generation || since.elapsed() < NEW)
+        };
+        for looks in PATIENCE {
+            for _ in 0..looks {
+                thread::sleep(LOOKS);
+                if !is_wanted() {
+                    return None;
+                }
+            }
+            let answer = asks();
+            if answer.is_some() || !is_new() {
+                return answer;
+            }
+        }
+        None
+    }
+
     // ── the views ────────────────────────────────────────────────────────────────────────────
 
     /// Changes the opening `number` of `view`. `None` once that is gone.
@@ -179,7 +226,9 @@ impl ConnectorApps {
         };
         let source = Source { generation, directory: directory.clone(), owner };
         let asks = ConnectorQuestion::View { directory, server_key: named.server_key, uri: named.resource_uri.clone() };
-        let document = self.ask_for(view, number, &source, &asks).ok_or(ViewFailure::Disconnected)?;
+        let is_open = || self.change(view, number, |open| open.is_there()) == Some(true);
+        let document = self.patiently(generation, is_open, || self.ask_for(view, number, &source, &asks));
+        let document = document.ok_or(ViewFailure::Disconnected)?;
         // Nothing: it cannot be reached, or has no view by that name any more.
         let document = document.read_as::<Option<ViewDocument>>().ok_or(ViewFailure::NoView)?;
         let document = document.ok_or(ViewFailure::Disconnected)?;
@@ -332,6 +381,33 @@ impl ConnectorApps {
         }
     }
 
+    // ── the icons ────────────────────────────────────────────────────────────────────────────
+
+    /// Asks the engine of `generation` for the icons of the tools of `connector` in `folder`. What was known of them stays
+    /// where it has none now.
+    fn look_for_icons(&self, generation: EngineGeneration, folder: &CanonicalDirectory, connector: &str) {
+        let runs = || self.engine.running_generation() == Some(generation);
+        let demand = EngineDemand::user("conversation.connector");
+        let named = |engine: &EngineConnectionHandle| engine.directories().to_engine(folder).ok();
+        let Some(directory) = self.engine.on_connection_of(generation, demand, named).flatten() else { return };
+        let question = ConnectorQuestion::Icons { directory, server: connector.to_owned() };
+        let given = self.patiently(generation, runs, || {
+            let given = self.ask(generation, &question, |_| runs())?.read_as::<BTreeMap<String, GivenIcons>>()?;
+            (!given.is_empty()).then_some(given)
+        });
+        let Some(given) = given else { return };
+        let shown =
+            given.into_iter().filter_map(|(tool, given)| Some((tool, ConnectorIcon::of(&given, decode_base64)?)));
+        let of: BTreeMap<_, _> = shown.collect();
+        let place = (folder.clone(), connector.to_owned());
+        if let Some(icons) = lock(&self.state).icons.get_mut(&place).filter(|icons| icons.of != of) {
+            icons.of = of;
+        } else {
+            return;
+        }
+        self.is_news();
+    }
+
     // ── the tasks ────────────────────────────────────────────────────────────────────────────
 
     /// Asks the engine of `generation` for the tasks of `chat`.
@@ -346,6 +422,30 @@ impl ConnectorApps {
         if is_news {
             self.is_news();
         }
+    }
+
+    /// The engine has `task` and no connection to its connector. A new engine starts one only when it is used, and does
+    /// not take the task for a use: without this the user would hear nothing of it before the assistant calls that
+    /// connector again. One the user turned off stays off.
+    fn reach(self: &Arc<Self>, generation: EngineGeneration, directory: String, task: &ConnectorTask) {
+        let (server_key, id) = (task.owner.server_key.clone(), task.owner.id());
+        {
+            let reached = &mut lock(&self.state).reached;
+            reached.retain(|(of, _)| *of == generation);
+            if !reached.insert((generation, server_key.clone())) {
+                return;
+            }
+        }
+        self.beside("task", move |apps| {
+            let question = ConnectorQuestion::Read { directory, server_key, uri: String::from(NOTHING_OF_IT) };
+            let waits =
+                || apps.engine.running_generation() == Some(generation) && lock(&apps.state).tasks.is_out_of_reach(&id);
+            let is_reached = || (!waits()).then_some(());
+            apps.patiently(generation, waits, || {
+                apps.ask(generation, &question, |_| waits());
+                is_reached()
+            });
+        });
     }
 }
 
@@ -371,9 +471,12 @@ impl ConnectorAppsPort for SharedApps {
     fn told(&self, generation: EngineGeneration, news: ConnectorNews) {
         let is_of = |of: &Source, directory: &str| of.generation == generation && of.directory == directory;
         match news {
-            ConnectorNews::TaskChanged { task, .. } => {
-                if lock(&self.0.state).tasks.put(generation, *task) {
+            ConnectorNews::TaskChanged { directory, task } => {
+                if lock(&self.0.state).tasks.put(generation, (*task).clone()) {
                     self.0.is_news();
+                }
+                if task.is_out_of_reach() {
+                    self.0.reach(generation, directory, &task);
                 }
             }
             ConnectorNews::ServerClosed { directory, server_key } => {
@@ -399,6 +502,19 @@ impl ConnectorAppsPort for SharedApps {
         state.tasks.of(chat.as_str())
     }
 
+    fn icon(&self, folder: &CanonicalDirectory, connector: &str, tool: &str, is_dark: bool) -> Option<Picture> {
+        let runs = self.0.engine.running_generation();
+        let place = (folder.clone(), connector.to_owned());
+        let mut state = lock(&self.0.state);
+        let icons = state.icons.entry(place).or_default();
+        if let Some(generation) = runs.filter(|_| icons.asked != runs) {
+            icons.asked = runs;
+            let (folder, connector) = (folder.clone(), connector.to_owned());
+            self.0.beside("icons", move |apps| apps.look_for_icons(generation, &folder, &connector));
+        }
+        icons.of.get(tool).map(|icon| icon.in_window(is_dark).clone())
+    }
+
     fn end_task(&self, id: &str) {
         let Some(generation) = self.0.engine.running_generation() else { return };
         let Some(owner) = lock(&self.0.state).tasks.end(id) else { return };
@@ -416,6 +532,12 @@ impl ConnectorAppsPort for SharedApps {
 
     fn show_views(&self, shown: &[ShownView]) {
         let runs = self.0.engine.running_generation();
+        {
+            let engine = &mut lock(&self.0.state).engine;
+            if engine.map(|(of, _)| of) != runs {
+                *engine = runs.map(|runs| (runs, Instant::now()));
+            }
+        }
         self.0.end_views(ViewFailure::Disconnected, |of| runs != Some(of.generation));
         let (left, new) = {
             let mut state = lock(&self.0.state);

@@ -17,7 +17,7 @@ use crate::commit::{
     CommitKind, CommitOutcome, ExpectedTarget, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch, TargetState,
     UnknownCommit, UnprovenWindow, compare_target,
 };
-use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatches, TurnReview};
+use crate::{DomainError, DraftKey, FileDraft, ReviewFile, SavedRun, TurnPatches, TurnReview};
 
 /// Entries of one folder that are listed until more are asked for, and how many each further batch
 /// holds; the rest is counted.
@@ -207,6 +207,10 @@ pub trait FolderFilesPort: Send + Sync {
     fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure>;
     /// The whole file at `path`, however large.
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure>;
+    /// The runs with files in `root`. A folder nobody runs tasks for has none.
+    fn runs(&self, _root: &CanonicalDirectory) -> Result<Vec<SavedRun>, FileFailure> {
+        Ok(Vec::new())
+    }
     /// Reads the file together with its platform object identity when available.
     fn read_observed(
         &self,

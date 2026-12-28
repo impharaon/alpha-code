@@ -63,7 +63,7 @@ use codepuppy_session::{
     SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
-use codepuppy_workspace::{ToolWrite, TurnPatches};
+use codepuppy_workspace::{ChatWrites, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
@@ -142,7 +142,7 @@ pub trait EngineLivePort: Send + Sync {
         self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
     }
     /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
-    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+    fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.tool_writes(session)
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
@@ -2008,7 +2008,7 @@ impl LazyEngine {
         &self,
         session: &SessionId,
         generation: EngineGeneration,
-    ) -> Option<Result<Vec<ToolWrite>, EngineReadError>> {
+    ) -> Option<Result<ChatWrites, EngineReadError>> {
         self.on_live_of(generation, "conversation.files", |live| live.tool_writes(session))
     }
 

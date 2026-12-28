@@ -69,12 +69,31 @@ pub struct PictureJob {
 /// The pixels of `source`, the verified bytes `job` names; `None` when they are no whole image of a type
 /// that is decoded, are too large, or the job was cancelled.
 pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
+    pixels_of(source, &job.cancel)
+}
+
+/// The same of any bytes.
+pub(crate) fn pixels_of(source: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     match ImageSummary::of(source).media_type? {
-        "image/png" => png::decode(source, &job.cancel),
-        "image/jpeg" => jpeg::decode(source, &job.cancel),
-        "image/webp" => webp::decode(source, &job.cancel),
+        "image/png" => png::decode(source, cancel),
+        "image/jpeg" => jpeg::decode(source, cancel),
+        "image/webp" => webp::decode(source, cancel),
         _ => None,
     }
+}
+
+/// `picture` with at most `side` pixels across and down, of which as many become one as that takes.
+pub(crate) fn within(picture: Picture, side: usize) -> Option<Picture> {
+    let [width, height] = [picture.width, picture.height].map(|side| side as usize);
+    let step = width.max(height).div_ceil(side);
+    if step <= 1 {
+        return Some(picture);
+    }
+    let cancel = CancellationToken::default();
+    let sums = vec![[0; 4]; width.div_ceil(step)];
+    let mut canvas = Canvas { step, sums, ..Canvas::new(width, height, &cancel)? };
+    picture.rgba.chunks(width * 4).try_for_each(|row| canvas.push(row))?;
+    canvas.finish()
 }
 
 /// The pixels of `source`, a PNG that came from no document of the user but from an application of this computer.
@@ -354,7 +373,7 @@ fn svg(bytes: &[u8]) -> Option<ImageSummary> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Images Pillow 12.2.0 wrote, 48 by 32 pixels each: GIF, and WebP as VP8, VP8L and VP8X. They stand
@@ -559,7 +578,7 @@ mod tests {
     }
 
     /// A black and white PNG with these rows, its pixels packed eight to a byte and not compressed.
-    fn stored_png(width: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn stored_png(width: u32, rows: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut chunk = |name: &[u8; 4], data: &[u8]| {
             let named = [name.as_slice(), data].concat();

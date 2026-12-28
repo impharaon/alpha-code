@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod connector_icon;
 mod connector_view;
 mod content;
 mod convert;
@@ -34,6 +35,7 @@ mod service;
 mod sheet;
 
 pub use answer::{answer_block, answer_language};
+pub use connector_icon::{ConnectorIcon, GivenIcons};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
     view_in,

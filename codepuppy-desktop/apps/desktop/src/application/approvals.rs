@@ -6,7 +6,7 @@
 
 use std::sync::TryLockError;
 
-use codepuppy_contracts::entities::{AccountId, ApprovalScope, PartId};
+use codepuppy_contracts::entities::{AccountId, ApprovalScope, McpAppViewId, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
@@ -90,6 +90,11 @@ impl ApprovalsView {
         let of_session = |card: &PendingApproval| session.is_none_or(|session| &card.session == session);
         let asked = self.pending.iter().filter(|card| card.asker == ApprovalAsker::Engine && of_session(card));
         asked.map(|card| card.request.clone()).collect()
+    }
+
+    /// The requests of the views of connectors, each with the view that makes it.
+    pub(super) fn asked_by_views(&self) -> impl Iterator<Item = (&ApprovalRequestId, &McpAppViewId)> {
+        self.pending.iter().filter_map(|card| Some((&card.request, card.view.as_ref()?)))
     }
 
     /// The calls the engine waits for the user for, by the session each is of. One whose answer is on its way is none.

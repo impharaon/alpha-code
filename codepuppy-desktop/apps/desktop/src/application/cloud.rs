@@ -2494,6 +2494,73 @@ pub(super) mod tests {
         assert!(told("jobs-told-later", second).is_empty());
     }
 
+    /// The cloud does not give the files of a task that is over. The page of its folder says so with the task; the user has
+    /// them fetched from there, and they are listed in its place.
+    #[test]
+    fn the_files_the_cloud_still_has_of_a_task_are_fetched_from_the_page_of_its_folder() {
+        use feature_workspace::{FeatureAction, FilesShown, ProducedScope, RunFileState, RunsState, WorkspaceTab};
+
+        let gives = Arc::new(AtomicBool::new(false));
+        let given = Arc::clone(&gives);
+        let cloud = Cloud::start(move |line| {
+            let status = |status: &str| {
+                format!(r#"{{"schema_version":1,"job_id":"job_1","status":"{status}","kind":"docs"}}"#).into_bytes()
+            };
+            let artifact = serde_json::json!({
+                "schemaVersion": 1, "id": "art_1", "name": "report.md", "size": 6,
+                "contentRef": { "kind": "http-stream", "url": "/v1/cloud/artifacts/art_1/content" },
+            });
+            match line {
+                DISPATCH => (202, status("queued")),
+                "GET /v1/cloud/jobs/job_1" => (200, status("completed")),
+                _ if !given.load(Ordering::SeqCst) => (404, Vec::new()),
+                "GET /v1/cloud/jobs/job_1/artifacts" => {
+                    (200, serde_json::json!({ "artifacts": [artifact] }).to_string().into_bytes())
+                }
+                "GET /v1/cloud/artifacts/art_1/content" => (200, b"report".to_vec()),
+                _ => (404, Vec::new()),
+            }
+        });
+        let (connected, project) = (connected(&cloud), Folder::new("fetched-from-the-page"));
+        let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
+        let order = codepuppy_cloud::TaskOrder { kind: None, folder: folder.clone(), session: None };
+        let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
+        connected.0.desk(connected.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
+        let (host, _engine) = application("fetched-from-the-page", connected);
+        let window = host.open_window_in(folder).window();
+        host.show_column(window, codepuppy_ui::Column::Rail, true);
+        for action in [
+            FeatureAction::SelectTab(WorkspaceTab::Files),
+            FeatureAction::ShowFiles(FilesShown::Produced),
+            FeatureAction::ShowProduced(ProducedScope::Project),
+        ] {
+            host.workspace_action(window, action).unwrap();
+        }
+        let look = || {
+            for _ in 0..4 {
+                host.flush_background();
+                host.poll_background();
+            }
+            let core = host.core.borrow();
+            match core.workspace_page_props(window, core.windows.get(&window).unwrap()).tasks.runs {
+                RunsState::Read { runs, usage } => (runs, usage),
+                other => panic!("{other:?}"),
+            }
+        };
+        host.core.borrow_mut().follow_account_cloud().unwrap();
+        let (runs, usage) = look();
+        assert_eq!((runs.len(), usage.as_str()), (1, "0 B · 0 个文件"));
+        assert_eq!((&runs[0].files[..], runs[0].trouble), (&[][..], Some(Message::WorkspaceRunOwed)));
+
+        gives.store(true, Ordering::SeqCst);
+        host.workspace_action(window, FeatureAction::FetchRun { run: String::from("job_1") }).unwrap();
+        let (runs, usage) = look();
+        let files: Vec<_> = runs[0].files.iter().map(|file| (file.name.as_str(), file.state)).collect();
+        assert_eq!((files, runs[0].trouble), (vec![("report.md", RunFileState::Unverified)], None));
+        assert_eq!((runs.len(), usage.as_str()), (1, "6 B · 1 个文件"));
+        assert_eq!(cloud.asked().iter().filter(|(line, _)| line == DISPATCH).count(), 1, "it is not paid for again");
+    }
+
     #[test]
     fn a_job_the_model_stops_leaves_the_runs_and_a_lost_answer_to_that_is_read_back() {
         const STOP: &str = "POST /v1/cloud/jobs/job_1/cancel";

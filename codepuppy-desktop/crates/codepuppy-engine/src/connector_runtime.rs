@@ -98,6 +98,13 @@ pub struct ConnectorTask {
     pub input_error: Option<String>,
 }
 
+impl ConnectorTask {
+    /// Whether it goes on where the engine cannot ask how far it is.
+    pub fn is_out_of_reach(&self) -> bool {
+        !self.status.is_over() && self.connection == TaskConnection::Reconnecting
+    }
+}
+
 fn percent<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u8>, D::Error> {
     #[derive(Deserialize)]
     struct Counted {
@@ -153,6 +160,10 @@ pub enum ConnectorQuestion {
     /// Has the connector end one. Done once the connector was told: the task says itself when it is over.
     #[serde(rename = "tasks.cancel")]
     CancelTask { owner: TaskOwner },
+    /// The icons of the tools of `server`, which is what the engine calls the connector, answered by those of each tool by
+    /// its name. One it does not know has none.
+    #[serde(rename = "apps.toolIcons")]
+    Icons { directory: String, server: String },
     /// The document of a view, answered by [`ViewDocument`], or by nothing for one that is none.
     #[serde(rename = "apps.resource")]
     View { directory: String, server_key: String, uri: String },
@@ -286,6 +297,11 @@ impl TaskBook {
         true
     }
 
+    /// Whether the task `id` was out of reach last ([`ConnectorTask::is_out_of_reach`]).
+    pub fn is_out_of_reach(&self, id: &str) -> bool {
+        self.0.get(id).is_some_and(|known| known.task.is_out_of_reach())
+    }
+
     /// The tasks of the chat `session`.
     pub fn of(&self, session: &str) -> Vec<ConnectorTask> {
         let of_it = self.0.values().filter(|known| known.task.owner.session == session);
@@ -367,6 +383,25 @@ mod tests {
         assert!(book.put(next, told(view("t1", "ses_1", 0))), "the engine of now counts from the start");
         assert!(!book.put(first, told(view("t1", "ses_1", 9))), "and the one before says nothing any more");
         assert_eq!(revisions(&book, "ses_1"), [0]);
+    }
+
+    #[test]
+    fn a_task_that_goes_on_without_its_connector_is_out_of_reach_until_that_is_back_or_it_is_over() {
+        let engine = EngineGeneration::new(1);
+        let mut book = TaskBook::default();
+        assert!(!book.is_out_of_reach("k/t1"), "nobody knows of it");
+        for (revision, status, transport, is_out) in [
+            (1, "working", "connected", false),
+            (2, "working", "reconnecting", true),
+            (3, "input_required", "reconnecting", true),
+            (4, "working", "connected", false),
+            (5, "completed", "reconnecting", false),
+        ] {
+            let mut task = view("t1", "ses_1", revision);
+            (task["status"], task["transport"]) = (json!(status), json!(transport));
+            assert!(book.put(engine, told(task)));
+            assert_eq!(book.is_out_of_reach("k/t1"), is_out, "{status} {transport}");
+        }
     }
 
     #[test]

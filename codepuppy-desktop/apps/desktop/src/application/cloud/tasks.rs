@@ -177,7 +177,7 @@ impl TaskPage {
 
 impl HostCore {
     /// What the account that is signed in runs or ran in the cloud.
-    fn runs_of_mine(&self) -> Vec<RunActivity> {
+    pub(in crate::application) fn runs_of_mine(&self) -> Vec<RunActivity> {
         let known = self.cloud.host.read().zip(self.cloud_account());
         known.map(|(jobs, account)| jobs.activity(&account)).unwrap_or_default()
     }
@@ -406,7 +406,7 @@ impl HostCore {
     }
 
     /// Has `request` tried again ([`CloudJobService::retry`]).
-    fn retry_task(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) {
+    pub(in crate::application) fn retry_task(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) {
         let Some((run, jobs)) = self.run_of(request).zip(self.cloud.host.read()) else { return };
         let retry = jobs.retry(&run);
         let Retry::AskAgain(request_id) = retry else {

@@ -26,6 +26,8 @@ const anything = { "~standard": { version: 1, vendor: "stand-in", validate: (val
 const AT = "2026-12-28T00:00:00Z"
 const task = (now) => ({ taskId: "task-1", createdAt: AT, lastUpdatedAt: AT, ttlMs: null, pollIntervalMs: 20, ...now })
 const VIEW = "ui://stand-in/chart"
+// Eight by eight, all of one red.
+const ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAEklEQVR42mM4oaHxHx9mGBkKAOdkhcGWgnvEAAAAAElFTkSuQmCC"
 const page = readFileSync(`${folder}/page.html`, "utf8")
 
 class Wire extends StdioServerTransport {
@@ -53,7 +55,7 @@ serveStdio(() => {
   server.setRequestHandler("tools/list", async () => ({
     tools: [
       { name: "count", description: "Counts the pages, which takes long.", inputSchema: object({}) },
-      { name: "chart", description: "Draws a chart.", inputSchema: object({}), ...view({}) },
+      { name: "chart", description: "Draws a chart.", icons: [{ src: ICON }], inputSchema: object({}), ...view({}) },
       { name: "redraw", description: "Draws it again.", inputSchema: object({}), ...view({ visibility: ["app"] }) },
       { name: "note", description: `Takes a ${state().note}.`, inputSchema: object({ [state().note]: { type: "string" } }), ...(state().note === "title" && view({})) },
     ],
@@ -74,7 +76,6 @@ serveStdio(() => {
   server.setRequestHandler("tasks/cancel", { params: anything }, async () => ({}))
   let note = state().note
   setInterval(() => {
-    if (state().ends) process.exit(0)
     if (state().note === note) return
     note = state().note
     server.sendToolListChanged()
@@ -184,11 +185,14 @@ pub fn is_told(run: &Run<'_>, role: &str, words: &str) -> usize {
 }
 
 /// Shows what stands behind the folds of the turns, unless `key`, which is there, shows already.
+#[track_caller]
 pub fn unfolds(rt: &mut Runtime<WindowShell>, key: &str) {
+    let keys = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        rt.elements().into_iter().filter_map(|info| info.key.map(|key| key.to_string())).collect()
+    };
     if element(rt, key).is_none() {
-        let keys = rt.elements().into_iter().filter_map(|info| info.key);
-        let folds: Vec<String> = keys.filter(|key| key.ends_with(":steps")).collect();
+        let folds: Vec<String> = keys(rt).into_iter().filter(|key| key.ends_with(":steps")).collect();
         folds.iter().for_each(|fold| press(rt, fold));
     }
-    assert!(element(rt, key).is_some(), "{key} is not behind a fold\n{}", screen(rt));
+    assert!(element(rt, key).is_some(), "{key} is not behind a fold: {:?} {:?}", keys(rt), drawn(rt));
 }

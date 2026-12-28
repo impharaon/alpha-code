@@ -151,8 +151,8 @@ fn a_notice_is_called_by_its_first_line_and_nothing_is_read_twice() {
         let is_said = |node: &&A11yNode| node.label() == Some(words) || node.value() == Some(words);
         nodes.iter().map(|(_, node)| node).filter(is_said).count()
     };
-    let said = ["没有加载出来", "请检查网络", "下一个对话开始生效", "离线"].map(times);
-    assert_eq!(said, [1, 1, 1, 1]);
+    let said = ["没有加载出来", "请检查网络", "下一个对话开始生效", "离线", "没有生效", "格式有误"].map(times);
+    assert_eq!(said, [1; 6]);
 }
 
 #[test]

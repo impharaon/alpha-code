@@ -65,7 +65,7 @@ const EDIT: &str = "conversation/edit";
 const STEPS: &str = "conversation/steps";
 /// The views of connectors a step opens, and the tasks it has: each with its number there.
 const VIEWS: &str = "conversation/views";
-const TASKS: &str = "conversation/tasks";
+const CONNECTOR_TASKS: &str = "conversation/connector-tasks";
 const LINKS: &str = "conversation/links";
 /// The blocks of an answer that open by themselves.
 const FIGURES: &str = "conversation/figures";
@@ -1246,7 +1246,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox: listbox @ (VIEWS | TASKS), index } => {
+        UiIntent::Choose { listbox: listbox @ (VIEWS | CONNECTOR_TASKS), index } => {
             let (TimelineRowView { item: TimelineItemView::ToolCard(card), .. }, number) = props.pressed(index)? else {
                 return None;
             };

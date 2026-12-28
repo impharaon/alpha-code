@@ -65,8 +65,9 @@ mod macos {
 
     type Case = (&'static str, fn());
 
-    const CASES: [Case; 2] = [
+    const CASES: [Case; 3] = [
         ("a_view_opens_beside_its_chat_and_calls_a_tool_only_as_the_user_allows", opens_and_asks),
+        ("a_view_whose_call_the_user_refuses_is_told_no_and_nothing_goes_out", is_refused),
         ("a_call_without_a_script_has_its_view_too", opens_of_a_direct_call),
     ];
 
@@ -129,6 +130,30 @@ mod macos {
         assert_eq!(page["shows"], "drawn again with 4 points", "{page}");
         assert_eq!(page["legend"], "what is in stand-in://legend", "{page}");
         assert_eq!((&page["by"], &page["theme"], &page["room"]), (&json!("Code Puppy"), &json!("light"), &room));
+        let shown = "drawn again with 4 points";
+        assert_eq!(is_told(&run, "user", shown), 1);
+        run.says("thanks", "welcome");
+        assert_eq!(is_told(&run, "user", shown), 1, "with that message only");
+        run.quits();
+    }
+
+    /// The user refuses what the page calls. The connector hears nothing of it, and the page hears no: it says so to the
+    /// model, and goes on with what it may do.
+    fn is_refused() {
+        let machine = machine("connector-view-refused");
+        let mut run = Run::start(&machine);
+        let stand_in = StandIn::joins(&mut run, "stand-in");
+        choose_tier(&mut run.chat, PermissionTier::Ask);
+        run.uses("chart", &of_it("chart({})"), &["allow-once"]);
+        asks_again(&mut run);
+        press(&mut run.chat, &card("deny"));
+        until_seen(&mut run, "what the page does with the refusal", |_| stand_in.reads("stand-in://told") == 1);
+        assert_eq!(stand_in.calls("redraw"), [] as [Value; 0], "the user said no");
+        assert_eq!(asks_for(&run.chat), None, "and is not asked again");
+        let page = told_by_the_page(&mut run);
+        assert!(page["shows"].as_str().unwrap().starts_with("refused: "), "{page}");
+        assert_eq!(page["legend"], "what is in stand-in://legend", "{page}");
+        assert_eq!(stand_in.calls("redraw"), [] as [Value; 0]);
         run.quits();
     }
 

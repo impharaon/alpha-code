@@ -824,6 +824,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             }
         };
         props.retries = retries(timeline);
+        props.tasks = timeline.tasks_at_hand().map(<[_]>::to_vec).unwrap_or_default();
         props.checkpoint =
             timeline.checkpoint().map(|_| CheckpointView { discards: timeline.discards(), detail: None });
         let moving = session.moving.get(timeline.session_id());

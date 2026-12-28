@@ -60,6 +60,30 @@ pub enum StepResult {
     Lines(Excerpt<[FoundLine]>),
     /// Pages of the web that were found.
     Pages(Excerpt<[FoundPage]>),
+    /// The tasks the assistant plans to do for the chat, all of them.
+    Tasks(Arc<[PlannedTask]>),
+}
+
+/// A task the assistant plans to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedTask {
+    pub words: String,
+    pub state: TaskState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskState {
+    Waits,
+    Now,
+    Done,
+    Dropped,
+}
+
+impl TaskState {
+    /// Whether nothing is to be done for it any more.
+    pub const fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Dropped)
+    }
 }
 
 /// A row of what was found in files.

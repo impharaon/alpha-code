@@ -26,10 +26,12 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, Excerpt, FailureCause, PromptDelivery, SentComment, StepResult};
+use codepuppy_contracts::session::{
+    CommentId, Excerpt, FailureCause, PlannedTask, PromptDelivery, SentComment, StepResult,
+};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Text, markdown_block, markdown_link,
+    OfferLook, TaskList, Text, markdown_block, markdown_link,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
@@ -97,6 +99,8 @@ pub const REJECTED: &str = "conversation/rejected";
 pub const STOP: &str = "conversation/stop";
 /// Says that the last turn was cut off.
 pub const CUT_OFF: &str = "conversation/cut-off";
+/// The tasks the assistant plans to do.
+pub const TASKS: &str = "conversation/tasks";
 /// The last turn is to go on, and the composer is to be written in.
 const GO_ON_COMMAND: &str = "conversation.turn.go-on";
 const WRITE_COMMAND: &str = "conversation.turn.write";
@@ -659,6 +663,8 @@ pub struct ViewProps {
     /// What keeps the answer that runs from going on.
     pub held_up_by: Option<Message>,
     pub retries: Option<RetryView>,
+    /// The tasks the assistant plans to do and is not through with.
+    pub tasks: Vec<PlannedTask>,
     /// In the order they were sent.
     pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -733,6 +739,7 @@ impl ViewProps {
             waits_for: None,
             held_up_by: None,
             retries: None,
+            tasks: Vec::new(),
             sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
@@ -1131,7 +1138,8 @@ pub fn view(props: &ViewProps) -> Node {
     let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
     let goes_back = props.goes_back_later.then(|| DockLine::new(GOES_BACK, Message::ConversationGoesBackLater).into());
-    let asked = [approval, question, checkpoint, goes_back].into_iter().flatten();
+    let tasks = (!props.tasks.is_empty()).then(|| TaskList::new(TASKS, props.tasks.clone()).into());
+    let asked = [approval, question, tasks, checkpoint, goes_back].into_iter().flatten();
     let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);

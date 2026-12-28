@@ -1,12 +1,14 @@
 //! What stands over the composer besides an approval: a question of the assistant with its answers, and a line
-//! about the chat with a way back.
+//! about the chat with a way back, and the tasks the assistant plans to do.
 
+use codepuppy_contracts::session::{PlannedTask, TaskState};
 use rune::{El, Icon, ScrollSpec, col, row};
 
-use super::super::draw::{Draw, outlined, raised, ringed, soft};
+use super::super::draw::{Draw, outlined, raised, rest, ringed, soft};
 use super::super::item::{Item, entry_key, item_key, items};
 use super::super::layout::{TextSize, Weight};
 use super::super::{Button, ChoiceLabel, Fact, ListKey, Node, NodeKey, OptionalLabel, Part, Role, Width};
+use crate::i18n::Message;
 use crate::icons::stroked;
 use crate::tokens::radius;
 
@@ -381,5 +383,89 @@ impl Part for DockLine {
         let line = row().w_full().items_center().gap(10.0).px(13.0).py(10.0).radius(radius::LG);
         let line = outlined(line.fill(palette.accent_subtle.color()), palette.accent_border);
         line.key(&*self.key).role(Role::Status.aria()).child(sign).child(words).children(action)
+    }
+}
+
+static LIST: Icon = stroked!(
+    "dock-tasks",
+    "1.7",
+    r#"<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>"#
+);
+static DONE: Icon = stroked!("dock-done", "2", r#"<path d="M20 6L9 17l-5-5"/>"#);
+
+/// How high the list of tasks gets before it scrolls.
+const TASKS_HIGH: f32 = 168.0;
+
+/// The tasks the assistant plans to do, with what is done, what it is at and how far it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TaskList {
+    pub key: NodeKey,
+    pub tasks: Vec<PlannedTask>,
+}
+
+impl TaskList {
+    pub fn new(key: impl Into<NodeKey>, tasks: Vec<PlannedTask>) -> TaskList {
+        TaskList { key: key.into(), tasks }
+    }
+
+    fn task(&self, draw: &Draw<'_>, index: usize, task: &PlannedTask) -> El {
+        let palette = draw.palette();
+        let (said, edge, ink, weight) = match task.state {
+            TaskState::Waits => (Message::StatusPending, palette.border_strong, palette.text_primary, Weight::Regular),
+            TaskState::Now => (Message::StatusRunning, palette.accent, palette.text_primary, Weight::Medium),
+            TaskState::Done => {
+                (Message::StatusSuccess, palette.success.foreground, palette.text_muted, Weight::Regular)
+            }
+            TaskState::Dropped => {
+                (Message::StatusCancelled, palette.border_strong, palette.text_muted, Weight::Regular)
+            }
+        };
+        let sign = row().size(16.0, 16.0).shrink_by(0.0).items_center().justify_center().radius(radius::XS);
+        let sign = outlined(sign, edge).a11y_hidden();
+        let sign = if task.state == TaskState::Done {
+            let tick = rune::icon(&DONE, 11.0).color(palette.text_on_accent.color());
+            sign.fill(edge.color()).child(tick)
+        } else {
+            sign
+        };
+        let words = draw.words(task.words.clone(), TextSize::Small, weight, ink).wrap_anywhere();
+        let words = if task.state.is_over() { words.strike(0, task.words.len(), None) } else { words };
+        let line = row().key(format!("{}:{index}", self.key)).role("listitem").label(task.words.clone());
+        let line = line.description(draw.word(said).to_owned()).w_full().items_center().gap(10.0);
+        line.px(8.0).py(5.0).child(sign).child(words.shrink())
+    }
+}
+
+impl Part for TaskList {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Group
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&Message::ConversationTasks.into())));
+    }
+
+    fn width(&self) -> Width {
+        Width::Full
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let title = draw.word(Message::ConversationTasks).to_owned();
+        let done = self.tasks.iter().filter(|task| task.state.is_over()).count();
+        let done = format!("{done} / {}", self.tasks.len());
+        let head = row().w_full().items_center().gap(8.0).px(8.0).py(6.0);
+        let head = head.child(rune::icon(&LIST, 13.0).color(palette.text_primary.color()).shrink_by(0.0).a11y_hidden());
+        let head = head.child(draw.line(title.clone(), TextSize::Small, Weight::Medium, palette.text_primary));
+        let head = head.child(rest(0.0)).child(draw.line(done, TextSize::Micro, Weight::Regular, palette.text_muted));
+        let tasks = self.tasks.iter().enumerate().map(|(index, task)| self.task(draw, index, task));
+        let list = col().w_full().max_h(TASKS_HIGH).scroll(ScrollSpec::default()).role("list");
+        let card = card(draw).key(&*self.key).role(Role::Group.aria()).label(title).padding(6.0);
+        card.child(head).child(list.children(tasks))
     }
 }

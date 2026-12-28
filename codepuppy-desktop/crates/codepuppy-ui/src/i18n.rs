@@ -2790,6 +2790,7 @@ messages! {
     ConversationTurnCutOff = "conversation.turn.cut-off" { zh: "这一轮已中断", en: "This turn was interrupted" }
     ConversationTurnGoOn = "conversation.turn.go-on" { zh: "继续生成", en: "Continue" }
     ConversationGoesOn = "conversation.goes-on" { zh: "继续", en: "Continue" }
+    ConversationTasks = "conversation.tasks" { zh: "任务清单", en: "Task list" }
     ConversationTurnEmpty = "conversation.turn.empty" { zh: "模型没有返回内容", en: "The model returned no reply" }
     ConversationTurnEmptyWhy = "conversation.turn.empty.why" {
         zh: "可能未通过内容安全审核，也可能是模型或网络异常",

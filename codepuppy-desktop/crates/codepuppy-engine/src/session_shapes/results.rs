@@ -2,7 +2,7 @@
 //! (`packages/core/src/tool/plugin`). The words are the session domain's to make ready ([`tool_result`]); a tool with
 //! nothing to show has no result.
 
-use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, LineChange, StepResult};
+use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, LineChange, StepResult, TaskState};
 use codepuppy_session::tool_result;
 use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewBody, ReviewFile, ReviewSegment, TurnPatch};
 use serde_json::Value;
@@ -74,6 +74,18 @@ pub(super) fn result_of(
                 ),
                 None => tool_result::pages_found(answer.lines().filter_map(page_of_heading)),
             })
+        }
+        "todowrite" => {
+            let tasks = metadata.get("todos").or_else(|| input.get("todos"))?.as_array()?;
+            Some(tool_result::tasks(tasks.iter().filter_map(|task| {
+                let state = match text(task, "status")? {
+                    "in_progress" => TaskState::Now,
+                    "completed" => TaskState::Done,
+                    "cancelled" => TaskState::Dropped,
+                    _ => TaskState::Waits,
+                };
+                Some((text(task, "content")?, state))
+            })))
         }
         _ => None,
     }

@@ -21,7 +21,9 @@ pub use elicitation::{
     ElicitationTextFormat, ElicitationTextRules, ElicitationValue, NonFiniteNumber,
 };
 pub use failure::{FailureCause, KeptIn, NetLayer};
-pub use results::{ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile, StepResult};
+pub use results::{
+    ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, PlannedTask, StepFile, StepResult, TaskState,
+};
 
 /// How a prompt joins the session queue. Ordinary sends are always `Queue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{FailureCause, PromptDelivery};
+use codepuppy_contracts::session::{FailureCause, PromptDelivery, TaskState};
 
 use super::session;
 use super::timeline::{generation, live, mid, pid};
@@ -17,6 +17,7 @@ use crate::timeline::{
     TurnPhase,
 };
 use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
+use crate::tool_result;
 
 const fn at(millis: i64) -> UtcTimestamp {
     UtcTimestamp::from_epoch_millis(millis)
@@ -344,4 +345,39 @@ fn that_the_user_stopped_it_outlives_what_is_read_later() {
     hear(&mut chat, 3, upsert(false));
     read(&mut chat, 4, stored(), HistoryExecution::Idle);
     assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: true }));
+}
+
+/// The rule of `todoDockVisible` of the released client: the last list counts, while the assistant is at work and has
+/// something left to do.
+#[test]
+fn the_tasks_at_hand_are_those_of_the_last_list_while_there_is_something_to_do() {
+    let list = |tasks: &[(&str, TaskState)]| {
+        let result = Some(Box::new(tool_result::tasks(tasks.iter().copied())));
+        call(ToolOrigin::Builtin, ToolCallStatus::Completed, CallFacts { result, ..CallFacts::default() })
+    };
+    let says = |part: &str, payload| TimelineEvent::PartUpserted {
+        message_id: mid("msg_b"),
+        part_id: pid(part),
+        part: payload,
+    };
+    let words = |chat: &SessionTimeline| {
+        chat.tasks_at_hand().map(|tasks| tasks.iter().map(|task| task.words.clone()).collect::<Vec<_>>())
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(words(&chat), None);
+    hear(
+        &mut chat,
+        2,
+        says("one", list(&[("a", TaskState::Now), ("key sk-abcdefghijklmnopqrstuvwxyz0123", TaskState::Waits)])),
+    );
+    let shown = words(&chat).unwrap();
+    assert!(shown[0] == "a" && shown[1].contains(REDACTED), "{shown:?}");
+    hear(&mut chat, 3, says("two", list(&[("a", TaskState::Done), ("c", TaskState::Now)])));
+    assert_eq!(words(&chat), Some(vec![String::from("a"), String::from("c")]));
+    let mut resting = chat.clone();
+    hear(&mut resting, 4, TimelineEvent::ExecutionInterrupted);
+    assert_eq!(words(&resting), None, "nobody is at it");
+    hear(&mut chat, 4, says("three", list(&[("a", TaskState::Done), ("c", TaskState::Dropped)])));
+    assert_eq!(words(&chat), None, "it is through with them");
 }

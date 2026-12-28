@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_contracts::session::{
-    ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile,
+    ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
 };
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
@@ -1314,6 +1314,23 @@ fn a_turn_without_an_answer_says_so_and_leads_to_the_composer() {
     let failed = TurnErrorView { cause: Some(FailureCause::AnswerEmpty), ..TurnErrorView::default() };
     let rt = runtime(&turn(vec![row("error", TimelineItemView::TurnError(failed))], true));
     assert!(find(&rt, empty).is_some() && shows(&rt, "模型没有返回内容") && !shows(&rt, "这轮回复没有完成"));
+}
+
+/// The list the assistant keeps stands over the composer while it is at it, and has no line among the steps.
+#[test]
+fn the_tasks_of_the_assistant_stand_over_the_composer() {
+    let task = |words: &str, state| PlannedTask { words: text(words), state };
+    let tasks = vec![task("读报表", TaskState::Done), task("改公式", TaskState::Now), task("发邮件", TaskState::Waits)];
+    let list = card("todowrite", ToolSourceView::Builtin, None, ToolStatusView::Done);
+    let rows = vec![asked("msg_1", "改一下"), row("list", TimelineItemView::ToolCard(list))];
+    let props = ViewProps { execution: ExecutionView::Running, tasks, ..chat(rows) };
+    let mut rt = runtime(&props);
+    let [tasks, composer] = [TASKS, COMPOSER].map(|key| element(&rt, key).rect);
+    assert!(tasks[1] + tasks[3] <= composer[1], "{tasks:?} {composer:?}");
+    assert!(["任务清单", "1 / 3", "读报表", "改公式", "发邮件"].into_iter().all(|words| shows(&rt, words)));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert!(find(&rt, "conversation/item-list").is_none());
+    assert!(find(&runtime(&ViewProps { tasks: Vec::new(), ..props }), TASKS).is_none());
 }
 
 /// A press only carries a number, and other rows may stand there by the time it arrives.

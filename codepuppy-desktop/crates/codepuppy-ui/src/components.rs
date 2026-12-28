@@ -127,8 +127,8 @@ pub use chat::{
     CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
     ComposerTray, DockLine, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills,
     PanelSide, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton,
-    SendState, StepDetail, StepIcon, StepsNow, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
-    offer_row_key, queued_menu_key,
+    SendState, StepDetail, StepIcon, StepsNow, TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState,
+    TurnSteps, offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
 pub use comment::{CommentCard, LineComment};
@@ -380,7 +380,7 @@ components! {
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
     QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,
-    StepProcessRow, Switch, TabbedPage, TableView, Tabs, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip,
+    StepProcessRow, Switch, TabbedPage, TableView, Tabs, TaskList, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip,
     Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
 }
 

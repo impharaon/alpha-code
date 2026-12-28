@@ -870,7 +870,9 @@ impl WorkspaceGit {
         if !sub_git.read(&["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
             return Err(GitError::Refused);
         }
-        let (status, _) = sub_git.run(&["checkout", "-q", "--detach", &staged_oid], GIT_WRITE_TIMEOUT)?;
+        // Nor is a file shown that git ignores now and keeps in that commit: it is somebody's own.
+        let switch = ["checkout", "-q", "--no-overwrite-ignore", "--detach", &staged_oid];
+        let (status, _) = sub_git.run(&switch, GIT_WRITE_TIMEOUT)?;
         if !status.success() {
             return Err(GitError::Refused);
         }

@@ -1186,6 +1186,38 @@ fn submodule_stage_and_revert_compare_the_shown_commit_and_keep_what_is_not_comm
     assert_eq!((git_revert(&git, "sub", shown().as_ref()), head()), (Ok(()), c2));
     assert_eq!(std::fs::read_to_string(sub_dir.join("build.log")).unwrap(), "built\n");
 
+    // The staged commit has files where the user keeps their own by now, which the shown one ignores: put back leaves
+    // all of it as it is and says so, and goes on once they are out of the way.
+    let commit_all = |message: &str| {
+        let identity = ["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgSign=false"];
+        for args in [&["add", "-A"][..], &[&identity[..], &["commit", "-qm", message]].concat()] {
+            assert!(sub_git.run(args, GIT_WRITE_TIMEOUT).unwrap().0.success(), "{args:?}");
+        }
+        head()
+    };
+    std::fs::write(sub_dir.join("local.env"), "example\n").unwrap();
+    std::fs::write(sub_dir.join("cache"), "one file\n").unwrap();
+    let tracked = commit_all("with an example");
+    assert_eq!(git.stage("sub", shown().as_ref()), Ok(()));
+    std::fs::remove_file(sub_dir.join("local.env")).unwrap();
+    std::fs::remove_file(sub_dir.join("cache")).unwrap();
+    std::fs::write(sub_dir.join(".gitignore"), "local.env\ncache\n").unwrap();
+    let ignoring = commit_all("the example is gone");
+    let own = [sub_dir.join("local.env"), sub_dir.join("cache/kept.txt")];
+    for place in &own {
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        std::fs::write(place, "the user's\n").unwrap();
+        let refused = git_revert(&git, "sub", shown().as_ref());
+        let kept = std::fs::read_to_string(place).ok();
+        assert_eq!(
+            (refused, head(), kept.as_deref()),
+            (Err(GitError::Refused), ignoring.clone(), Some("the user's\n"))
+        );
+        std::fs::remove_file(place).unwrap();
+    }
+    std::fs::remove_dir(sub_dir.join("cache")).unwrap();
+    assert_eq!((git_revert(&git, "sub", shown().as_ref()), head()), (Ok(()), tracked));
+
     // One that is gone comes back as git keeps it, and so does one a file has taken the place of.
     std::fs::rename(&sub_dir, scratch.path().join("away")).unwrap();
     assert_eq!((git_revert(&git, "sub", None), sub_dir.is_dir()), (Ok(()), true));

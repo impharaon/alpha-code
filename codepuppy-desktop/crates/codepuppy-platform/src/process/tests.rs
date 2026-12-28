@@ -817,6 +817,41 @@ fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned
     assert!(!descent.groups.contains_key(&30), "a system-born process's group must not be recorded");
 }
 
+/// For a moment after its start macOS does not tell the environment of a process (`EINVAL` or `EIO` of `KERN_PROCARGS2`, for
+/// up to 2 ms on 2026-12-28), and one that ends never tells it again. The leader has gone and left one that is just
+/// beginning, in a group of its own: it is found, and nothing is said to be over before it is. Whatever goes on not telling
+/// it is none of ours and holds nobody up, and while something is known to run nobody is waited for.
+#[cfg(unix)]
+#[test]
+fn one_that_does_not_tell_its_mark_at_once_is_asked_for_again_before_the_tree_is_said_to_have_gone() {
+    let row = |pid: u32, ppid: u32| {
+        let stamp = ProcessStamp { abstime: Some(u64::from(pid)), start_us: u64::from(pid) };
+        unix_sys::UnixProcess { pid, ppid, pgid: pid, stamp, started_key: pid.into(), is_born_of_system: false }
+    };
+    let (leader, left, other) = (row(20, 10), row(40, 1), row(41, 1));
+    let finds = |runs: &[unix_sys::UnixProcess], told_from: usize| {
+        let mut descent = UnixDescent {
+            leader_pid: leader.pid,
+            leader_stamp: Some(leader.stamp),
+            leader_started_key: leader.started_key,
+            mark_entry: Some(b"CODEPUPPY_PROCESS_TREE=10-1".to_vec()),
+            ..UnixDescent::default()
+        };
+        let looks = Cell::new(0);
+        let list = || {
+            looks.set(looks.get() + 1);
+            Some(unix_sys::Listed { rows: runs.to_vec(), unsaid: BTreeMap::new() })
+        };
+        let found = descent.refresh_by(list, |pid, _| (looks.get() >= told_from).then_some(pid == left.pid));
+        (found.unwrap().2.iter().map(|live| live.pid).collect::<Vec<_>>(), looks.get())
+    };
+    assert_eq!(finds(&[left, other], 2), (vec![left.pid], 2));
+    assert_eq!(finds(&[other], 2), (Vec::new(), 2));
+    assert_eq!(finds(&[leader, left], 2), (vec![leader.pid], 1));
+    let (found, looks) = finds(&[other], usize::MAX);
+    assert!(found.is_empty() && looks < 100, "{looks}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_kernel_distinguishes_a_process_born_of_launchd_from_an_orphaned_child() {

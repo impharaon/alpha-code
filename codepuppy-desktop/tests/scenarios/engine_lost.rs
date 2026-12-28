@@ -30,9 +30,10 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{EnginePurpose, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
-use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::engine::EngineInstanceId;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
@@ -1158,6 +1159,97 @@ fn a_message_nobody_knows_the_outcome_of_keeps_nobody_from_sending() {
         assert_eq!(said, is_said.into_iter().chain(instead).collect::<Vec<_>>(), "{name}: each once, in this order");
         talk.quits();
     }
+}
+
+/// `and the plan?` waits in the queue of the engine behind the answer to the first account as another one signs in, who
+/// writes something else in its place. The next engine is asked for what waits before that goes to the chat, and has it
+/// no more by then: also where it says nothing for a while, where the application is quit meanwhile, and where the same
+/// person signs in once more. No turn begins with it, and nobody has to do anything for that. The renewal of a sign-in is
+/// none of this: the message stays where it is and goes out in its turn.
+#[test]
+fn what_waits_in_the_queue_as_the_account_changes_is_out_of_it_before_the_next_message() {
+    const LEFT: &str = "and the plan?";
+    for (name, next, is_silent, quits) in [
+        ("lost-account", "acct_b", false, false),
+        ("lost-account-again", "acct_a", false, false),
+        ("lost-account-silent", "acct_b", true, false),
+        ("lost-account-quits", "acct_b", true, true),
+    ] {
+        let mut talk = Talk::begun(name);
+        fill(&mut talk.rt, COMPOSER, LEFT);
+        key(&mut talk.rt, Key::Enter, Mods::NONE);
+        until(&mut talk.rt, "the queue", |rt| waiting(rt) == [LEFT]);
+        talk.world.engine.state().tells_nothing = is_silent;
+        go(&mut talk.rt, Surface::Account);
+        sign_in(&talk.world, &mut talk.rt, OTHER_ACCOUNT, next);
+        go(&mut talk.rt, Surface::Conversation);
+        until(&mut talk.rt, "what waited", |rt| value(rt, COMPOSER) == LEFT && waiting(rt).is_empty());
+        let session = talk.session.clone();
+        let waits = |world: &World| {
+            let state = world.engine.state();
+            state.chats[&session]
+                .inbox
+                .iter()
+                .filter_map(|item| item["payload"]["text"].as_str())
+                .any(|text| text == LEFT)
+        };
+        let sends = |rt: &mut Runtime<WindowShell>| {
+            empty(rt, COMPOSER);
+            fill(rt, COMPOSER, "mine");
+            press(rt, SEND);
+        };
+        let (world, host, mut rt) = if quits {
+            assert!(waits(&talk.world), "{name}: nobody could be asked for it");
+            let next_run = starts_again(talk);
+            next_run.0.engine.state().tells_nothing = false;
+            next_run
+        } else {
+            let Talk { world, host, mut rt, .. } = talk;
+            if is_silent {
+                sends(&mut rt);
+                for _ in 0..60 {
+                    world.clock.advance_millis(1_000);
+                    refresh(&mut rt);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!((waits(&world), world.engine.prompts_of("mine")) == (true, 0), "{name}: {:?}", drawn(&rt));
+                world.engine.state().tells_nothing = false;
+            }
+            (world, host, rt)
+        };
+        if quits {
+            press(&mut rt, &chat_key(&SessionId::new(session.as_str()).unwrap()));
+            until(&mut rt, "what waited", |rt| value(rt, COMPOSER) == LEFT);
+        }
+        if quits || !is_silent {
+            sends(&mut rt);
+        }
+        world.clock.advance_millis(60_000);
+        until(&mut rt, "the message", |_| world.engine.prompts_of("mine") == 1);
+        goes_on_for(&world, &mut rt, 60);
+        let served = world.engine.state().served.clone();
+        let last = |what: &str| served.iter().rposition(|line| line.contains(what)).unwrap();
+        assert!(!waits(&world) && last("/inbox/") < last("/prompt"), "{name}: {served:?}");
+        assert_eq!([LEFT, "mine"].map(|text| world.engine.prompts_of(text)), [1, 1], "{name}");
+        assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        world.nothing_left_this_computer();
+    }
+
+    let mut talk = Talk::begun("lost-account-renewed");
+    fill(&mut talk.rt, COMPOSER, LEFT);
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "the queue", |rt| waiting(rt) == [LEFT]);
+    let asked = talk.world.platform.count("POST /auth/token");
+    talk.world.clock.advance_millis((TOKEN_LIFE - 60_000).try_into().unwrap());
+    talk.world.platform.state().clock = Some(talk.world.clock.now_utc().epoch_millis());
+    until(&mut talk.rt, "the renewal", |_| talk.world.platform.count("POST /auth/token") > asked);
+    goes_on_for(&talk.world, &mut talk.rt, 60);
+    assert_eq!((waiting(&talk.rt), value(&talk.rt, COMPOSER)), (vec![LEFT.to_owned()], String::new()));
+    let is_left = |line: &String| line.starts_with("DELETE") && line.contains("/inbox/");
+    assert!(!talk.world.engine.state().served.iter().any(is_left));
+    talk.quits();
 }
 
 // ── engines that are processes of their own ───────────────────────────────────────────────────

@@ -582,6 +582,7 @@ impl SessionService {
                         || (rec.key.session.as_ref() != Some(&session)
                             && rec.submission.session_id.as_ref() != Some(&session))
                 });
+                self.snapshot.engines.left.remove(&session);
                 self.snapshot.chat_gone(&session);
                 if is_deleted {
                     self.snapshot.writing.retain(|_, writing| !writing.is_in(&session));
@@ -592,20 +593,7 @@ impl SessionService {
             Command::AccountChanged => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
-                let ids: Vec<MessageId> = self.snapshot.outgoing.keys().cloned().collect();
-                for id in ids {
-                    // One that is taken back is not sent: that goes on with the next engine.
-                    let is_sent = |rec: &&OutgoingRecord| matches!(rec.wish, OutgoingWish::None | OutgoingWish::Now);
-                    let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_sent) else { continue };
-                    let engines = &self.snapshot.engines;
-                    let is_gone = |engine| engines.is_gone(engine) || engines.is_revoked(engine);
-                    if rec.is_looked_for(is_gone) || rec.place.is_here() {
-                        self.returned_queued.push(rec.key.clone());
-                        self.finish_outgoing_return_to_draft(&id);
-                    } else if matches!(rec.place, OutgoingPlace::There { .. }) {
-                        self.snapshot.outgoing.remove(&id);
-                    }
-                }
+                self.nothing_was_sent_for_this_account();
                 self.nothing_goes_on_by_itself();
                 self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
@@ -718,6 +706,7 @@ impl SessionService {
                 self.reconcile_moving_checkpoint(&session, moved_to.as_ref());
             }
             if is_turn_ended {
+                self.snapshot.forgets_what_was_carried_out(&session);
                 self.retry_waiting_revert(&session);
             }
         }
@@ -735,6 +724,11 @@ impl SessionService {
         mut snapshot: HistorySnapshot,
     ) -> Result<MergeReport, DomainError> {
         let (last, last_model) = (snapshot.last_agent.take(), snapshot.last_model.take());
+        // It is in the chat to be sent and not in the queue any more, as soon as the engine hears of it.
+        let is_left = |item: &crate::QueuedPrompt| {
+            MessageId::new(item.id.as_str()).is_ok_and(|id| self.snapshot.engines.is_left(&id))
+        };
+        snapshot.inbox.retain(|item| !is_left(item));
         let held = || SessionTimeline::new(session.clone());
         let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
         let mut report = timeline.apply_history(snapshot, &self.trusted).ok_or(DomainError::StaleSnapshot)?;
@@ -749,6 +743,7 @@ impl SessionService {
             self.settle_outgoing_delivered(message_id);
         }
         self.look_for_commands(&session);
+        self.snapshot.forgets_what_was_carried_out(&session);
         self.settle_undone(&session);
         report.needs_another_snapshot |= self.reconcile_moving_from_history(&session);
         if let Some(timeline) = self.snapshot.timeline(&session) {
@@ -1098,8 +1093,13 @@ impl SessionService {
         let sent = self.snapshot.submissions.get(message_id).and_then(|record| record.submission.session_id.as_ref());
         if let (Some(chat), Some(sent)) = (sent.or(self.snapshot.admitted_in(message_id)), receipt.command.clone()) {
             // What it was known by as it went out says no more than what is known of it since.
-            let of =
-                CommandSent { chat: chat.clone(), pressed: self.snapshot.press_of(message_id), sent, may_run: true };
+            let of = CommandSent {
+                chat: chat.clone(),
+                pressed: self.snapshot.press_of(message_id),
+                sent,
+                may_run: true,
+                said: None,
+            };
             self.snapshot.commands.entry(message_id.clone()).or_insert(of).may_run = true;
         }
         self.message_called(message_id, receipt.called);
@@ -1185,6 +1185,10 @@ impl SessionService {
         message_id: &MessageId,
         outcome: ReconcileOutcome,
     ) -> Result<ReconcileOutcome, DomainError> {
+        if self.snapshot.engines.is_left(message_id) {
+            // It can be what is taken out of the queue just now.
+            return Ok(ReconcileOutcome::StillUnknown);
+        }
         if outcome == ReconcileOutcome::Accepted {
             if let Some(record) = self.snapshot.submissions.get_mut(message_id)
                 && let Some(previous) = record.sent_before.take()
@@ -1942,7 +1946,7 @@ impl SessionService {
     }
 
     /// The engine reported a user message with this id: its kept submission was admitted.
-    fn settle_seen(&mut self, message_id: &MessageId) {
+    pub(crate) fn settle_seen(&mut self, message_id: &MessageId) {
         if self.snapshot.is_admitted(message_id) {
             return;
         }

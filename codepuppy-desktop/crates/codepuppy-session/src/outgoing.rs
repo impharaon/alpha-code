@@ -22,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use crate::comments::Claim;
 use crate::composer::{ENGINE_AGENT, Mentioned, SentCommand, mentioned_in};
 use crate::dock::InboxEvent;
+use crate::left_by_another::{Left, TakenOut};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::prompt::{FileVersion, PromptOrigin, agent_of_tier, same_revision};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
+use crate::unsent::PersistedOutgoing;
 use crate::{
     Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, LastPress, Press, SessionEffect,
     Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -188,6 +190,8 @@ pub struct Engines {
     ended_by_itself: bool,
     /// The ones a folder was taken back from: whatever such a one has is to leave it.
     revoked: BTreeSet<EngineGeneration>,
+    /// What they may have of another account, by its chat.
+    pub(crate) left: BTreeMap<SessionId, Left>,
 }
 
 impl Engines {
@@ -235,11 +239,24 @@ impl Engines {
         self.revoked.clear();
     }
 
+    /// Whether the message `id` is one of another account that is still to be taken out of the queue of its chat.
+    pub(crate) fn is_left(&self, id: &MessageId) -> bool {
+        self.left.values().any(|left| left.messages.contains(id))
+    }
+
+    /// Whether nothing may go to the chat of `rec` yet, for that has something of another account.
+    fn holds(&self, rec: &OutgoingRecord) -> bool {
+        rec.submission.session_id.as_ref().is_some_and(|chat| self.left.contains_key(chat))
+    }
+
     /// Goes on with what `since` knows.
     pub(crate) fn go_on_after(&mut self, since: Self) {
         since.newest.into_iter().for_each(|generation| self.there_is(generation));
         self.ended_by_itself |= since.ended_by_itself && self.newest == since.newest;
         self.revoked.extend(since.revoked);
+        for (chat, left) in since.left {
+            self.left.entry(chat).or_default().goes_on_with(left);
+        }
     }
 }
 
@@ -288,6 +305,7 @@ pub enum PrepareDecision {
 pub enum StepOutcome {
     Withdrawn { id: MessageId, engine: EngineGeneration, result: Result<(), ControlFailure> },
     Asked { id: MessageId, engine: EngineGeneration, probe: QueuedProbe, fence_revoked: bool },
+    TakenOut { chat: SessionId, engine: EngineGeneration, taken: TakenOut },
 }
 
 impl StepOutcome {
@@ -332,6 +350,8 @@ pub enum OutgoingStep {
     Withdraw { id: MessageId, engine: EngineGeneration, session: SessionId, item: InboxItemId },
     /// Probe `id` in `session` read-only on `engine` (`probe_queued`).
     Ask { id: MessageId, engine: EngineGeneration, session: SessionId },
+    /// Take what another account [left in `chat`](Snapshot::left_in) out of the queue of `engine` ([`crate::take_out`]).
+    TakeOut { chat: SessionId, engine: EngineGeneration },
 }
 
 /// World facts observed by [`plan_outgoing_steps`] on one pump.
@@ -619,21 +639,6 @@ impl OutgoingRecord {
         self.retry_at_ms.is_some()
     }
 
-    /// Whether no engine can be told to have it: it is being taken back or asked for, or its engine `is_gone` or goes.
-    /// What is being handed over ends with its own answer, and what is in the draft is the user's: of that only the
-    /// answer of an earlier run is waited for.
-    pub(crate) fn is_looked_for(&self, is_gone: impl FnOnce(EngineGeneration) -> bool) -> bool {
-        match self.place {
-            OutgoingPlace::Here { .. } => false,
-            OutgoingPlace::Unknown { .. } => self.from_restart,
-            OutgoingPlace::Leaving { .. } => true,
-            OutgoingPlace::Going { .. } => !matches!(self.active_step, Some(ActiveStep::Send { .. })),
-            OutgoingPlace::There { engine } => {
-                self.from_restart || matches!(self.active_step, Some(ActiveStep::Ask { .. })) || is_gone(engine)
-            }
-        }
-    }
-
     pub const fn is_model_decided(&self) -> bool {
         self.model_decided
     }
@@ -744,7 +749,11 @@ pub fn plan_outgoing_steps(
         },
         ..*world
     };
-    ordered.into_iter().filter_map(|(id, rec)| plan_one_record(id, rec, &world)).collect()
+    // What another account left there is no engine's to go on with.
+    let is_free = |(id, rec): &(&MessageId, &OutgoingRecord)| rec.place.is_here() || !world.engines.is_left(id);
+    let left = world.engines.left.iter().filter_map(|(chat, left)| left.step(chat, records, &world));
+    let steps = ordered.into_iter().filter(is_free).filter_map(|(id, rec)| plan_one_record(id, rec, &world));
+    left.chain(steps).collect()
 }
 
 fn plan_one_record(id: &MessageId, rec: &OutgoingRecord, world: &OutgoingWorld<'_>) -> Option<OutgoingStep> {
@@ -777,7 +786,8 @@ fn plan_here(
     prior_engine: Option<EngineGeneration>,
     world: &OutgoingWorld<'_>,
 ) -> Option<OutgoingStep> {
-    if let Some(old) = prior_engine {
+    // What another account left there is taken out for itself.
+    if let Some(old) = prior_engine.filter(|_| !world.engines.is_left(id)) {
         let leaves_old = matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft)
             || world.current_engine.is_none_or(|cur| cur.generation != old);
         if world.is_running(old)
@@ -806,7 +816,9 @@ fn plan_here(
             }
             match world.current_engine {
                 Some(eng) if !eng.fence_taken_back => {
-                    if rec.saved_for != Some(eng.generation) {
+                    if world.engines.holds(rec) {
+                        None
+                    } else if rec.saved_for != Some(eng.generation) {
                         Some(OutgoingStep::Save { id: id.clone(), for_engine: Some(eng.generation) })
                     } else {
                         Some(OutgoingStep::Send { id: id.clone(), engine: eng.generation })
@@ -1082,6 +1094,9 @@ impl SessionService {
                 record.waits(None);
             }
         }
+        if !queue_only {
+            self.snapshot.engines.left.values_mut().for_each(Left::retries);
+        }
     }
 
     /// The engine of `generation` ended by itself. Nobody knows what it was at, so nothing goes out by itself any more: of
@@ -1308,6 +1323,9 @@ impl SessionService {
                     self.snapshot.submissions.remove(id);
                 }
                 self.snapshot.sync_outgoing_to_unsent();
+            }
+            OutgoingStep::TakeOut { chat, engine } => {
+                self.snapshot.engines.left.get_mut(chat).into_iter().for_each(|left| left.begins(*engine));
             }
             OutgoingStep::PrepareEngine { .. } => {}
         }
@@ -1802,7 +1820,8 @@ impl SessionService {
     /// answer: until then it can put it there once more.
     pub(crate) fn on_outgoing_inbox_enqueued(&mut self, generation: EngineGeneration, item: &InboxItemId) {
         let Ok(id) = MessageId::new(item.as_str()) else { return };
-        let should_admit = self.snapshot.outgoing.get(&id).is_some_and(|rec| {
+        let known = self.snapshot.outgoing.get(&id).filter(|_| !self.snapshot.engines.is_left(&id));
+        let should_admit = known.is_some_and(|rec| {
             matches!(
                 rec.place,
                 OutgoingPlace::Going { engine } | OutgoingPlace::Unknown { engine, .. } if engine == generation
@@ -1858,7 +1877,11 @@ impl SessionService {
                         .is_some_and(|t| t.message(id).is_some());
                 let mut release_key = None;
                 if already_delivered {
-                    release_key = self.snapshot.outgoing.remove(id).map(|rec| rec.key);
+                    let rec = self.snapshot.outgoing.remove(id);
+                    if let Some((command, rec)) = self.snapshot.commands.get_mut(id).zip(rec.as_ref()) {
+                        command.said = Some(Box::new(PersistedOutgoing::from_record(rec)));
+                    }
+                    release_key = rec.map(|rec| rec.key);
                 } else if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     if matches!(rec.active_step, Some(ActiveStep::Send { .. })) {
                         rec.active_step = None;
@@ -1974,6 +1997,7 @@ impl SessionService {
                 let revoked = fence_revoked || self.snapshot.engines.is_revoked(engine);
                 self.settle_outgoing_ask(&id, engine, probe, revoked, now_ms);
             }
+            StepOutcome::TakenOut { chat, engine, taken } => self.settle_taken_out(&chat, engine, taken, now_ms),
         }
     }
 
@@ -2017,7 +2041,7 @@ impl SessionService {
                 let others = others.map(|(id, other)| (id, other.as_named())).collect();
                 if let (Some(chat), pressed) = of {
                     let sent = SentCommand { others, ..command };
-                    let of = CommandSent { chat, pressed, sent, may_run: false };
+                    let of = CommandSent { chat, pressed, sent, may_run: false, said: None };
                     self.snapshot.commands.insert(id.clone(), of);
                 }
             }

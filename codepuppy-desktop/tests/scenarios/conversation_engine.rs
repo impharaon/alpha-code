@@ -58,8 +58,8 @@ use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::SavedAt;
 use codepuppy_platform::SystemHttpClient;
 use codepuppy_platform::proxy::DirectDialer;
-use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
+use codepuppy_session::{EngineControl, LastAgent};
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime, Tx};
@@ -2902,4 +2902,99 @@ fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
 
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
+}
+
+/// What waits behind the answer to one account is in the input of its chat again as another one signs in, whole and with
+/// its files, and out of the queue of the engine before anything else goes to that chat. Whoever signed in sends it
+/// or something else, and pays for that alone.
+#[test]
+fn what_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other_one() {
+    let machine = machine("chat-other-account");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("ready", "ready too");
+    let first = run.session();
+    let held = run.is_answered("first of a", "begun");
+    let report = std::fs::canonicalize(&machine.world.root.path).unwrap().join("inbox/report.md");
+    write(&report, b"# Friday");
+    run.rt.drop_files(vec![report], None);
+    let (host, window) = (run.host.clone(), id_of(&run.rt));
+    let files = || {
+        let key = host.draft_key(window).unwrap();
+        host.session_snapshot().drafts.get(&key).map_or(0, |draft| draft.attachments.len())
+    };
+    run.wait("the file", |_| files() == 1);
+    run.queues("second of a", &[]);
+    host.open_chat_session(window, None).unwrap();
+    let beside = run.is_answered("third of a", "begun as well");
+    run.queues("fourth of a", &[]);
+
+    go(&mut run.rt, Surface::Account);
+    sign_in(&machine.world, &mut run.rt, OTHER_ACCOUNT, "acct_b");
+    go(&mut run.rt, Surface::Conversation);
+    drop((held, beside));
+    let is_back = |rt: &Runtime<WindowShell>, text: &str| value(rt, COMPOSER) == text && waiting(rt).is_empty();
+    run.wait("what waited there", |rt| is_back(rt, "fourth of a"));
+    empty(&mut run.rt, COMPOSER);
+    run.asks("mine, says b", "to b");
+    host.open_chat_session(window, Some(first)).unwrap();
+    run.wait("what waited here", |rt| is_back(rt, "second of a"));
+    assert_eq!(files(), 1);
+    machine.gateway.says_next("to b again");
+    press(&mut run.rt, SEND);
+    run.ends_with("to b again");
+
+    let paid = |call: &ModelCall| (call.bearer.as_deref().map(subject_of).unwrap(), call.turn_users().join("\n"));
+    let paid: Vec<_> = machine.gateway.turns().iter().map(paid).collect();
+    let (last, before) = paid.split_last().unwrap();
+    let [a, b] = ["acct_a", "acct_b"].map(String::from);
+    let of = |who: &String, what: &str| (who.clone(), what.to_owned());
+    let expected = [of(&a, "ready"), of(&a, "first of a"), of(&a, "third of a"), of(&b, "mine, says b")];
+    assert_eq!(before, expected);
+    assert!(last.0 == b && last.1.contains("second of a") && last.1.contains("report.md"), "{last:?}");
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// The same for a command and for a request to sum the chat up, which wait by names of the engine's own: the words of the
+/// command are in the input again as they were typed, and neither is carried out for whoever signed in, also when the
+/// application was started again before that.
+#[test]
+fn a_command_that_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other_one() {
+    for is_started_again in [false, true] {
+        let machine = machine(&format!("chat-other-account-command-{is_started_again}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        machine.gateway.says_next_of("ready too", 40_000);
+        run.send("ready", SEND);
+        run.ends_with("ready too");
+        run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some());
+        let held = run.is_answered("first of a", "begun");
+        let (host, session) = (run.host.clone(), run.session());
+        fill(&mut run.rt, COMPOSER, "/init mind the tests");
+        key(&mut run.rt, Key::Enter, Mods::NONE);
+        run.wait("the command", |rt| waiting(rt).len() == 1 && value(rt, COMPOSER).is_empty());
+        press(&mut run.rt, CONTEXT_BUTTON);
+        press(&mut run.rt, COMPACT);
+        run.wait("the request", |_| {
+            host.engine_controls().iter().any(|asked| matches!(asked, (EngineControl::Compact { .. }, Ok(()))))
+        });
+        drop(host);
+        if is_started_again {
+            run.quits();
+            run = Run::starts_again(&machine, &session);
+            run.wait("the command", |rt| waiting(rt).len() == 1);
+        }
+        go(&mut run.rt, Surface::Account);
+        sign_in(&machine.world, &mut run.rt, OTHER_ACCOUNT, "acct_b");
+        go(&mut run.rt, Surface::Conversation);
+        drop(held);
+        run.wait("what waited", |rt| value(rt, COMPOSER) == "/init mind the tests" && waiting(rt).is_empty());
+        empty(&mut run.rt, COMPOSER);
+        run.asks("mine, says b", "to b");
+        let of_b = |call: &ModelCall| call.bearer.as_deref().map(subject_of).as_deref() == Some("acct_b");
+        let of_b: Vec<_> = machine.gateway.turns().into_iter().filter(of_b).map(|call| call.turn_users()).collect();
+        assert_eq!(of_b, [["mine, says b"]]);
+        run.quits();
+    }
 }

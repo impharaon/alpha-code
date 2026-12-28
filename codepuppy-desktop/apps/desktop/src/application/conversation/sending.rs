@@ -13,8 +13,8 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
-    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive,
+    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord, TakenOut,
+    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
 };
 
 use super::*;
@@ -441,7 +441,7 @@ impl HostCore {
                 }
             }
         }
-        if self.conversation.snapshot().outgoing.is_empty() {
+        if !self.conversation.snapshot().has_a_next_step() {
             return;
         }
         for _ in 0..3 {
@@ -470,13 +470,13 @@ impl HostCore {
     fn run_step_job(
         &mut self,
         lane: LaneName,
-        id: &MessageId,
+        id: Option<&MessageId>,
         now_ms: u64,
         lost: StepOutcome,
         work: impl FnOnce() -> StepOutcome + Send + 'static,
     ) {
         // The step ends in any case. What is heard once another account is there says nothing of its messages.
-        let unheard = lost.clone();
+        let (unheard, refused) = (lost.clone(), lost.clone());
         let job = Job::on(lane, move || -> Settle<ConversationScope> {
             let out = work();
             Box::new(move |own, st, ef| {
@@ -492,7 +492,10 @@ impl HostCore {
             ef.look_again(ConversationEffect::PumpOutgoing);
         });
         if self.submit(job).is_err() {
-            self.conversation.session.outgoing_step_not_begun(id, now_ms);
+            match id {
+                Some(id) => self.conversation.session.outgoing_step_not_begun(id, now_ms),
+                None => self.conversation.session.settle_step_outcome(refused, now_ms),
+            }
         }
     }
 
@@ -530,8 +533,13 @@ impl HostCore {
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());
-                self.run_step_job(LaneName::Control, id, now_ms, StepOutcome::lost_withdraw(i1, g), move || {
-                    StepOutcome::Withdrawn { id: i2, engine: g, result: l.control_on(g, &ctl) }
+                self.run_step_job(LaneName::Control, Some(id), now_ms, StepOutcome::lost_withdraw(i1, g), move || {
+                    let result = l.ask_on(g, |engine| engine.control.control(&ctl));
+                    StepOutcome::Withdrawn {
+                        id: i2,
+                        engine: g,
+                        result: result.unwrap_or(Err(ControlFailure::EngineOffline)),
+                    }
                 });
                 false
             }
@@ -547,10 +555,28 @@ impl HostCore {
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());
-                self.run_step_job(LaneName::Prompt, id, now_ms, StepOutcome::lost_ask(i1, g), move || {
-                    let probe = l.probe_on(g, &asked);
+                self.run_step_job(LaneName::Prompt, Some(id), now_ms, StepOutcome::lost_ask(i1, g), move || {
+                    let probe = l.ask_on(g, |engine| probe_outgoing(engine.prompts.as_ref(), &asked));
+                    let probe = probe.unwrap_or(QueuedProbe::StillUnknown);
                     let rev = l.running_generation() == Some(g) && l.keeps_out_of_the_fence_of(g);
                     StepOutcome::Asked { id: i2, engine: g, probe, fence_revoked: rev }
+                });
+                false
+            }
+            OutgoingStep::TakeOut { chat, engine } => {
+                let (g, of, left) = (*engine, chat.clone(), self.conversation.snapshot().left_in(chat));
+                let is_done = move |taken| StepOutcome::TakenOut { chat: of.clone(), engine: g, taken };
+                let Some(l) = self.server.engine().cloned() else {
+                    let ports = self.server.prompts().zip(self.server.control());
+                    let taken = ports.map(|(p, c)| take_out(p.as_ref(), c.as_ref(), chat, &left));
+                    self.conversation.session.settle_step_outcome(is_done(taken.unwrap_or_default()), now_ms);
+                    return true;
+                };
+                let chat = chat.clone();
+                self.run_step_job(LaneName::Control, None, now_ms, is_done(TakenOut::default()), move || {
+                    let taken =
+                        l.ask_on(g, |engine| take_out(engine.prompts.as_ref(), engine.control.as_ref(), &chat, &left));
+                    is_done(taken.unwrap_or_default())
                 });
                 false
             }

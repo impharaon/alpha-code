@@ -1528,7 +1528,11 @@ impl Engine {
                 done()
             }
             ("DELETE", ["inbox", item]) => {
+                let waited = chat.inbox.iter().any(|queued| queued["id"] == *item);
                 chat.inbox.retain(|queued| queued["id"] != *item);
+                if waited {
+                    state.publish("session.inbox.cancelled", &json!({ "sessionID": id, "inboxID": item }), id);
+                }
                 done()
             }
             ("GET", ["diff"]) if state.compares_nothing => refused(503, "ServiceUnavailableError"),

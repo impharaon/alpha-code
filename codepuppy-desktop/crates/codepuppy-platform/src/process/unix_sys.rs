@@ -363,50 +363,39 @@ mod imp {
         Some(pids.get(..count)?.iter().filter_map(|&id| u32::try_from(id).ok().filter(|&pid| pid > 0)).collect())
     }
 
-    pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> bool {
-        let Ok(id) = c_int::try_from(pid) else {
-            return false;
-        };
+    /// Whether `pid` was started with `expected_entry` in its environment. `None` when the system does not say, as it does
+    /// not for a moment while the process begins its program, nor once it ends.
+    pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> Option<bool> {
+        let id = c_int::try_from(pid).ok()?;
         let mib = [CTL_KERN, KERN_PROCARGS2, id];
         let mut size: usize = 0;
         // SAFETY: queries required buffer length for `KERN_PROCARGS2`.
         if unsafe { sysctl(mib.as_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null(), 0) } != 0 || size < 5 {
-            return false;
+            return None;
         }
         let alloc = size.saturating_add(4096).min(MAX_PROCARGS_BYTES);
         let mut buf = vec![0u8; alloc];
         let mut actual = buf.len();
         // SAFETY: `buf` is valid for `actual` writable bytes.
         if unsafe { sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut actual, std::ptr::null(), 0) } != 0 {
-            return false;
+            return None;
         }
-        let Some(data) = buf.get(..actual).filter(|d| d.len() >= 5) else {
-            return false;
-        };
-        let Some(argc_bytes) = data.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
-            return false;
-        };
-        let Ok(argc) = usize::try_from(i32::from_ne_bytes(argc_bytes)) else {
-            return false;
-        };
+        let env = buf.get(..actual).and_then(environment);
+        Some(env.is_some_and(|env| env.split(|&b| b == 0).any(|entry| entry == expected_entry)))
+    }
+
+    /// What is behind the arguments in `data`, which is what `KERN_PROCARGS2` says.
+    fn environment(data: &[u8]) -> Option<&[u8]> {
+        let argc = usize::try_from(i32::from_ne_bytes(data.get(..4)?.try_into().ok()?)).ok()?;
         // Skip `argc` (4 bytes), `exec_path\0`, alignment NULs, and `argc` argv strings.
-        let Some(exec_end) = data.get(4..).and_then(|rest| rest.iter().position(|&b| b == 0)).map(|p| 4 + p) else {
-            return false;
-        };
-        let mut pos = exec_end + 1;
+        let mut pos = 4 + data.get(4..)?.iter().position(|&b| b == 0)? + 1;
         while data.get(pos) == Some(&0) {
             pos += 1;
         }
         for _ in 0..argc {
-            let Some(rel_end) = data.get(pos..).and_then(|rest| rest.iter().position(|&b| b == 0)) else {
-                return false;
-            };
-            pos = pos + rel_end + 1;
+            pos += data.get(pos..)?.iter().position(|&b| b == 0)? + 1;
         }
-        let Some(env_region) = data.get(pos..) else {
-            return false;
-        };
-        env_region.split(|&b| b == 0).any(|entry| entry == expected_entry)
+        data.get(pos..)
     }
 
     pub(in crate::process) fn boot_id() -> Option<String> {
@@ -426,6 +415,7 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::fs;
+    use std::io::ErrorKind;
 
     use super::{ProcessStamp, UnixProcess};
 
@@ -492,10 +482,13 @@ mod imp {
         Some(entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect())
     }
 
-    pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> bool {
-        fs::read(format!("/proc/{pid}/environ"))
-            .ok()
-            .is_some_and(|bytes| bytes.split(|&b| b == 0).any(|entry| entry == expected_entry))
+    pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> Option<bool> {
+        match fs::read(format!("/proc/{pid}/environ")) {
+            Ok(bytes) => Some(bytes.split(|&b| b == 0).any(|entry| entry == expected_entry)),
+            // It is another user's, or it has ended.
+            Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => Some(false),
+            Err(_) => None,
+        }
     }
 
     pub(in crate::process) fn boot_id() -> Option<String> {
@@ -523,8 +516,8 @@ mod imp {
         None
     }
 
-    pub(in crate::process) fn has_tree_mark(_pid: u32, _expected_entry: &[u8]) -> bool {
-        false
+    pub(in crate::process) fn has_tree_mark(_pid: u32, _expected_entry: &[u8]) -> Option<bool> {
+        None
     }
 
     pub(in crate::process) fn boot_id() -> Option<String> {

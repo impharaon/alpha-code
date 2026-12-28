@@ -1382,7 +1382,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
-    use codepuppy_session::{ListedChat, ListedProject};
+    use codepuppy_session::{ListedChat, ListedProject, QueuedProbe};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -1572,6 +1572,17 @@ mod tests {
             let has_it = self.0.holds.lock().unwrap().contains(message);
             if has_it { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown }
         }
+
+        fn probe_queued(&self, _: &SessionId, message: &MessageId) -> QueuedProbe {
+            let is_it = |(_, asked): &(u64, EngineControl)| matches!(asked, EngineControl::CancelQueued { item, .. } if item.as_str() == message.as_str());
+            if self.0.holds.lock().unwrap().contains(message) {
+                QueuedProbe::StillQueued
+            } else if self.0.controls.lock().unwrap().iter().any(is_it) {
+                QueuedProbe::Absent
+            } else {
+                QueuedProbe::StillUnknown
+            }
+        }
     }
 
     impl EngineControlPort for Handle {
@@ -1582,6 +1593,9 @@ mod tests {
             if self.0.is_lost_with_it.load(Ordering::SeqCst) {
                 self.0.breaks();
                 return Err(ControlFailure::Unconfirmed);
+            }
+            if let EngineControl::CancelQueued { item, .. } = request {
+                self.0.holds.lock().unwrap().retain(|message| message.as_str() != item.as_str());
             }
             Ok(())
         }
@@ -3404,7 +3418,8 @@ mod tests {
 
     /// A message waits in the queue of an engine that ends as it is to let go of it, for a folder was taken back. The next
     /// one goes on with that queue. The message is on its way there as another account comes, so it is not handed over, and
-    /// an engine may have it all the same: whatever the user presses then, it is asked for and carried out once.
+    /// an engine may have it all the same: it is taken out of the queue, and whatever the user presses then, it is carried
+    /// out once.
     #[test]
     fn a_message_an_engine_may_have_is_carried_out_once_when_its_next_hand_over_does_not_begin() {
         use codepuppy_contracts::entities::InboxItemId;
@@ -3454,6 +3469,7 @@ mod tests {
             drop(is_busy);
             settle(&host);
             assert_eq!(host.draft(window), "and that", "{way}");
+            assert!(engine.holds.lock().unwrap().is_empty(), "{way}: it waits for nobody any more");
 
             if is_checked {
                 host.conversation_action(window, ConversationAction::ReconcileNow).unwrap();
@@ -3465,7 +3481,9 @@ mod tests {
             }
             let prompts = engine.prompts.lock().unwrap();
             let of_it = prompts.iter().filter(|sent| sent.text == "and that").map(|sent| &sent.message_id);
-            // An engine takes one id once.
+            // An engine takes one id once, and carries out none that was taken out of its queue.
+            let is_out = |sent: &&MessageId| sent.as_str() == id.as_str();
+            let of_it = of_it.filter(|sent| !is_out(sent));
             (way, of_it.collect::<BTreeSet<_>>().len(), host.draft(window))
         });
         assert_eq!(seen, ways.map(|(way, _)| (way, 1, String::new())));

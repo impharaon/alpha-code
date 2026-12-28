@@ -30,6 +30,7 @@ use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError,
 
 use super::{ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
+use crate::left_by_another::Left;
 use crate::on_its_way::{Repeated, Unclear};
 use crate::outgoing::{
     ActiveStep, ChatWas, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
@@ -40,7 +41,7 @@ use crate::service::{HeldBack, PromptReceipt, SessionService};
 use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
 use crate::{
     AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SendWaits, SessionEffect, SubmissionRecord,
-    SubmissionState, UnsentTexts,
+    SubmissionState, TakenOut, UnsentTexts,
 };
 
 /// How much can go wrong or be changed on one way.
@@ -156,6 +157,9 @@ struct DiskDigest {
     outgoing: [Option<(OutgoingPlace, OutgoingWish, bool)>; MAX_IDS as usize],
     /// Those a later one says, which are none of the user's any more.
     is_replaced: [bool; MAX_IDS as usize],
+    /// Those another account left in the queue, and whether it left anything there.
+    left: [bool; MAX_IDS as usize],
+    is_left: bool,
 }
 
 impl DiskDigest {
@@ -211,7 +215,12 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
     probe_svc.apply(Command::ChatShown { key: fx.probe_key_99.clone() }).unwrap();
     let has_intact_draft = fx.draft_matches_intact(&probe_svc, &fx.probe_key_99);
     let has_any_text = decoded.of(Some(&fx.session_id)).is_some();
-    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced };
+    let mut left = [false; MAX_IDS as usize];
+    for id in probe_svc.snapshot().left_in(&fx.session_id) {
+        left[usize::from(fx.number(id.as_str())) - 1] = true;
+    }
+    let is_left = probe_svc.snapshot().engines.left.contains_key(&fx.session_id);
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, left, is_left };
     let arc = Arc::new(decoded);
     alike.push((unsent.clone(), Arc::clone(&arc), digest));
     (arc, digest)
@@ -230,11 +239,13 @@ struct Job {
     arrived: bool,
     /// Another account is there since.
     is_stale: bool,
+    /// It takes what another account left out of the queue.
+    takes_out: bool,
     /// What a save writes.
     writes: Option<(Arc<UnsentTexts>, DiskDigest)>,
 }
 
-type JobDigest = (ActiveStep, u8, (bool, Vec<u8>), bool, bool, Option<DiskDigest>);
+type JobDigest = (ActiveStep, u8, (bool, Vec<u8>), bool, [bool; 2], Option<DiskDigest>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RecordDigest {
@@ -298,6 +309,8 @@ struct StateKey {
     jobs: Vec<JobDigest>,
     records: Vec<(u8, RecordDigest, Vec<u8>)>,
     sent: Vec<(u8, SentDigest)>,
+    /// The messages another account left, whether an engine is asked for them now, and whether that is due again.
+    left: Vec<(u8, bool, bool)>,
     /// The messages that are in the composer again.
     back: Vec<u8>,
     drafts: DraftFlags,
@@ -320,8 +333,8 @@ struct World {
     is_stopped: bool,
     queue_full: bool,
     disk_full: bool,
-    /// The engine had it as another account came: it is the engine's.
-    given_over: bool,
+    /// What is in the queue of the engines was sent by another account.
+    is_of_another: bool,
     /// An engine was lost, another account came or it is another run, and the user did not go on since.
     rests: bool,
     troubles: u8,
@@ -368,6 +381,7 @@ enum Event {
     TurnedBack,
     Withdrawn { worked: bool, ok: bool },
     Asked { known: bool },
+    TakenOut { worked: bool, ok: bool },
     LookedUp,
     Enqueued,
     Delivered,
@@ -383,7 +397,7 @@ enum Event {
     Restart,
 }
 
-const fn id_of(step: &OutgoingStep) -> &MessageId {
+fn id_of(step: &OutgoingStep) -> &MessageId {
     match step {
         OutgoingStep::DropLocal { id }
         | OutgoingStep::ResetToHere { id }
@@ -393,6 +407,7 @@ const fn id_of(step: &OutgoingStep) -> &MessageId {
         | OutgoingStep::Send { id, .. }
         | OutgoingStep::Withdraw { id, .. }
         | OutgoingStep::Ask { id, .. } => id,
+        OutgoingStep::TakeOut { .. } => unreachable!("it is of no message"),
     }
 }
 
@@ -449,7 +464,7 @@ impl World {
             is_stopped: false,
             queue_full: false,
             disk_full: false,
-            given_over: false,
+            is_of_another: false,
             rests: false,
             troubles,
             changes,
@@ -568,7 +583,7 @@ impl World {
             if self.queue > 0 || self.delivered > 0 {
                 return Err(format!("I1: it is carried out twice: queue={} delivered={}", self.queue, self.delivered));
             }
-            self.queue = message;
+            (self.queue, self.is_of_another) = (message, false);
         }
         Ok(())
     }
@@ -592,6 +607,11 @@ impl World {
                 (is_revoked, "I4: it goes to an engine that still has a folder that was taken back"),
                 (self.rests, "K: it goes out by itself in another run, for another account or after a loss"),
                 (!is_written, "A: it goes out and the disk does not say so"),
+                // The same message goes on by its own press.
+                (
+                    ![0, message].contains(&self.queue) && self.is_of_another,
+                    "L: what another account sent goes on with it",
+                ),
             ] {
                 if is_wrong {
                     return Err(format!("{what}: {step:?}, disk={:?}", self.disk_digest));
@@ -621,7 +641,16 @@ impl World {
         } else if self.queue_full {
             self.sessions.outgoing_step_not_begun(&id, self.now_ms);
         } else {
-            self.jobs.push(Job { step: active, message, is_unclear, unclear, arrived: false, is_stale: false, writes });
+            self.jobs.push(Job {
+                step: active,
+                message,
+                is_unclear,
+                unclear,
+                arrived: false,
+                is_stale: false,
+                takes_out: false,
+                writes,
+            });
         }
         self.refresh_drafts(fx);
         Ok(())
@@ -763,10 +792,20 @@ impl World {
         steps.extend(without.into_iter().filter(|step| !steps.contains(step)).collect::<Vec<_>>());
         for step in steps.iter().filter(|step| !matches!(step, OutgoingStep::PrepareEngine { .. })) {
             let mut next = self.clone();
+            if let OutgoingStep::TakeOut { engine, .. } = step {
+                next.sessions.begin_outgoing_step(step);
+                let step = ActiveStep::Withdraw { engine: *engine };
+                let (message, unclear) = (0, Vec::new());
+                let (is_unclear, arrived, is_stale, takes_out) = (false, false, false, true);
+                next.jobs.push(Job { step, message, is_unclear, unclear, arrived, is_stale, takes_out, writes: None });
+                out.push((Event::Pump, true, next));
+                continue;
+            }
             next.begins(step, fx, cache)?;
             out.push((Event::Pump, true, next));
         }
         let due = snapshot.outgoing.values().filter_map(|rec| Some(rec.retry_at_ms?.due_ms()));
+        let due = due.chain(snapshot.engines.left.values().filter_map(|left| left.retry_at_ms));
         for due in due.filter(|due| self.now_ms < *due && *due < u64::MAX) {
             out.push((Event::BackoffOver, true, Self { now_ms: due, ..self.clone() }));
         }
@@ -781,6 +820,10 @@ impl World {
         out: &mut Vec<(Event, bool, Self)>,
     ) -> Result<(), String> {
         let job = &self.jobs[index];
+        if job.takes_out {
+            self.is_taken_out(index, fx, cache, out);
+            return Ok(());
+        }
         let id = fx.id(job.message);
         // Whether it costs a trouble, and the world without the job.
         let mut ends = |event: Event, is_free: bool, end: &mut dyn FnMut(&mut Self)| {
@@ -900,6 +943,33 @@ impl World {
         Ok(())
     }
 
+    /// How the step at `index`, which takes what another account left out of the queue, ends.
+    fn is_taken_out(&self, index: usize, fx: &Fixture, cache: &mut DiskCache, out: &mut Vec<(Event, bool, Self)>) {
+        let job = &self.jobs[index];
+        let ActiveStep::Withdraw { engine } = job.step else { unreachable!() };
+        let runs = self.runs(engine);
+        for (worked, ok) in
+            [(true, true), (true, false), (false, false)].into_iter().filter(|(worked, _)| runs || !worked)
+        {
+            let is_free = !runs || ok;
+            let Some(mut next) = (if is_free { Some(self.clone()) } else { self.troubled() }) else { continue };
+            next.jobs.remove(index);
+            let left = next.sessions.snapshot().left_in(&fx.session_id);
+            let (arrived, gone) = left.iter().cloned().partition(|id| self.delivered == fx.number(id.as_str()));
+            if worked && left.iter().any(|id| fx.number(id.as_str()) == self.queue) {
+                next.queue = 0;
+            }
+            if ok && left.iter().any(|id| fx.number(id.as_str()) == self.late) {
+                next.late = 0;
+            }
+            let taken = TakenOut { arrived, gone, made: Vec::new(), is_all: true };
+            let taken = if ok && !job.is_stale { taken } else { TakenOut::default() };
+            next.sessions.settle_taken_out(&fx.session_id, engine, taken, next.now_ms);
+            next.flush(fx, cache);
+            out.push((Event::TakenOut { worked, ok }, is_free, next));
+        }
+    }
+
     /// No engine runs from now on.
     fn engine_ends(&mut self) {
         (self.engine_runs, self.fence_taken_back, self.late) = (false, false, 0);
@@ -936,7 +1006,8 @@ impl World {
             next.flush(fx, cache);
             out.push((event, true, next));
         };
-        if self.queue > 0 {
+        // What another account sent is carried out by nothing but a message that is sent now.
+        if self.queue > 0 && !self.is_of_another {
             let (id, item) = &fx.messages[usize::from(self.queue) - 1];
             if self.queue != queued {
                 let said = TimelineEvent::Inbox(InboxEvent::Enqueued { item: item.clone() });
@@ -1005,11 +1076,7 @@ impl World {
             next.jobs.iter_mut().for_each(|job| job.is_stale = true);
             next.engine_ends();
             next.refresh_drafts(fx);
-            let is_in_a_draft = next.drafts.open_any || next.drafts.parked_any;
-            // One of its queue and what it delivered is none.
-            let there = self.queue + self.delivered;
-            let is_followed = |id: u8| next.sessions.snapshot().outgoing.contains_key(fx.id(id));
-            next.given_over |= there > 0 && !is_followed(there) && !is_in_a_draft;
+            next.is_of_another = self.queue > 0;
             next.rests = next.record().is_some();
             next.flush(fx, cache);
             out.push((Event::OtherAccount, false, next));
@@ -1027,6 +1094,8 @@ impl World {
         let is_as_it_was = self.disk_digest.last().is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
         next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
         next.is_stopped = false;
+        // Nor does this run know of another account where the disk did not hear of that before the last one was over.
+        next.is_of_another &= self.disk_digest.left.contains(&true);
         next.jobs.clear();
         next.engine_ends();
         next.engine = 0;
@@ -1069,12 +1138,26 @@ impl Walked for World {
         let seen_on_disk = |mut disk: DiskDigest| {
             disk.outgoing[..usize::from(self.minted)].reverse();
             disk.is_replaced[..usize::from(self.minted)].reverse();
+            disk.left[..usize::from(self.minted)].reverse();
             disk
         };
         let digest = |job: &Job| {
             let writes = job.writes.as_ref().map(|(_, digest)| seen_on_disk(*digest));
             let unclear = job.unclear.iter().map(|id| self.seen(*id)).collect();
-            (job.step, self.seen(job.message), (job.is_unclear, unclear), job.arrived, job.is_stale, writes)
+            (
+                job.step,
+                self.seen(job.message),
+                (job.is_unclear, unclear),
+                job.arrived,
+                [job.is_stale, job.takes_out],
+                writes,
+            )
+        };
+        let is_due = |left: &Left| left.retry_at_ms.is_none_or(|due| due <= self.now_ms);
+        let left = |left: &Left| {
+            let (is_asked, is_due) = (left.asked.is_some(), is_due(left));
+            // It can be left something by no name of its own.
+            left.messages.iter().map(number).chain([0]).map(|id| (id, is_asked, is_due)).collect::<Vec<_>>()
         };
         StateKey {
             facts: [
@@ -1088,7 +1171,7 @@ impl Walked for World {
                 self.fence_taken_back,
                 self.is_said(fx),
                 !self.sessions.outlived.is_empty(),
-                self.given_over,
+                self.is_of_another,
                 self.rests,
                 record.is_some_and(|rec| rec.key.window == key.window),
             ],
@@ -1108,6 +1191,7 @@ impl Walked for World {
                 })
                 .collect(),
             sent: snapshot.submissions.iter().map(|(id, sent)| (number(id), SentDigest::of(sent))).collect(),
+            left: snapshot.engines.left.values().flat_map(left).collect(),
             back: back.iter().map(|repeated| number(&repeated.message)).collect(),
             drafts: self.drafts,
             queued: self.seen(self.queued(fx)),
@@ -1156,7 +1240,7 @@ impl Walked for World {
         let is_delivered = self.delivered > 0;
         let Some(rec) = self.record() else {
             let is_intact = drafts.open_intact || drafts.parked_intact;
-            let is_somewhere = is_delivered || is_intact || self.drop_wished || self.given_over;
+            let is_somewhere = is_delivered || is_intact || self.drop_wished;
             return if is_somewhere { Ok(()) } else { says("I2: it is nowhere, or not as it was") };
         };
         let (key, message) = (fx.key_for(self.open_window), self.now(fx));
@@ -1167,7 +1251,7 @@ impl Walked for World {
         }
         // So is an earlier one the engine of this account is known to have, unless the later one says it.
         if let Some(earlier) = (1..message).find(|number| *number == self.queue).map(|number| fx.id(number))
-            && !self.given_over
+            && !self.is_of_another
             && self.sessions.snapshot().is_admitted(earlier)
             && !messages.get(earlier).is_some_and(|rec| rec.is_replaced)
             && !self.is_queued(earlier, fx)
@@ -1210,7 +1294,7 @@ impl Walked for World {
             return false;
         }
         let is_in_a_draft = self.drafts.open_any || self.drafts.parked_any;
-        if !is_in_a_draft && (self.given_over || self.delivered > 0) {
+        if !is_in_a_draft && self.delivered > 0 {
             return true;
         }
         let is_intact = self.drafts.open_intact || self.drafts.parked_intact;
@@ -1980,7 +2064,8 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     ];
     let mut writes_late =
         vec![Press, Pump, Saved(true), Pump, SendLost, PressChanged, Pump, Saved(true), Pump, SendLost];
-    writes_late.extend([LookedUp, Press, Pump, OtherAccount, Press, EngineStarts, Pump, Saved(true), Pump, Pump]);
+    writes_late.extend([LookedUp, Press, Pump, OtherAccount, Press, EngineStarts, Pump]);
+    writes_late.extend([TakenOut { worked: true, ok: true }, Pump, Saved(true), Pump, Pump]);
     writes_late.extend([Saved(true), Saved(true)]);
     // The later one is over with its engine, and the first is a draft in the tier the later one was sent in.
     let mut both_come_back = vec![PressChanged, Pump, Pump, Wish(OutgoingWish::BackToDraft), Enqueued];

@@ -3434,6 +3434,51 @@ mod launch_inputs {
             bench.stop(&engine);
         }
 
+        /// The user saves a key for a connector while the engine is given what counts for another reason, as with every
+        /// turn that begins. It reads the keys of its connectors as it loads its configuration, so it is to load that
+        /// once more after it has the new one, whoever gave it that.
+        #[test]
+        fn a_new_key_of_a_connector_is_loaded_whoever_gave_it_to_the_engine() {
+            let (bench, outside) = (Bench::new("s3a1-key-first"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let (window, _rt) = open_drawn(&host, Surface::Customization);
+            poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+            sign_in(&host, &outside, window, "user-7");
+            save_package_secret(&host, window, "FAKE-0", Some(&bench));
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            let (is_over, activator) = (Arc::new(AtomicBool::new(false)), Arc::clone(&bench.activator));
+            let turns_begin = std::thread::spawn({
+                let is_over = Arc::clone(&is_over);
+                move || {
+                    while !is_over.load(Ordering::SeqCst) {
+                        activator.refresh_models(engine.instance);
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let is_loaded = |key: &String| {
+                let told = extension.heard_all();
+                let has_it = |told: &Value| told["type"] == "credentials" && values(&told["credentials"]).contains(key);
+                let is_reload = |told: &Value| told["type"] == "codepuppy.reload.request";
+                told.iter().position(has_it).is_some_and(|given| told[given..].iter().any(is_reload))
+            };
+            let mut loaded = Vec::new();
+            for round in 1..=5 {
+                let key = format!("FAKE-{round}");
+                save_package_secret(&host, window, &key, None);
+                let until = Instant::now() + Duration::from_secs(3);
+                while !is_loaded(&key) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                loaded.push(is_loaded(&key));
+            }
+            is_over.store(true, Ordering::SeqCst);
+            turns_begin.join().unwrap();
+            assert_eq!(loaded, [true; 5]);
+            bench.stop(&engine);
+        }
+
         /// The engine of somebody who signed out may go on for some seconds. It asks for the credentials that count
         /// before each request to the platform, and goes on with those it has when it is told of none.
         #[test]

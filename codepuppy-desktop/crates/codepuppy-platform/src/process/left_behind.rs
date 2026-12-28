@@ -27,6 +27,19 @@ const PRINTED_CAP: usize = 16 * 1024 * 1024;
 #[cfg(any(unix, test))]
 const ASKED_AGAIN: (usize, Duration) = (20, Duration::from_millis(5));
 
+/// Has `look` look again until it was told of everything, which it says. Whatever goes on not being told holds nobody up.
+/// `None` when a look failed.
+#[cfg(any(unix, test))]
+pub(super) fn until_told(mut look: impl FnMut() -> Option<bool>) -> Option<()> {
+    for _ in 0..ASKED_AGAIN.0 {
+        if look()? {
+            break;
+        }
+        std::thread::sleep(ASKED_AGAIN.1);
+    }
+    Some(())
+}
+
 /// The leader of a tree this computer runs, as another process finds it again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,19 +162,16 @@ const ROW: &str = "pid=,ppid=,pgid=,stat=,command=";
 /// `None` when it does not say.
 #[cfg(any(unix, test))]
 fn leaders(list: impl Fn(&[&str]) -> Option<String>, mark: &str, own: u32) -> Option<Vec<u32>> {
-    let (mut found, mut rows) = (Vec::new(), list(&[])?);
-    for _ in 0..ASKED_AGAIN.0 {
+    let (mut found, mut untold) = (Vec::new(), Vec::<String>::new());
+    until_told(|| {
+        let rows = list(&untold.iter().map(String::as_str).collect::<Vec<_>>())?;
         let of: Vec<_> = rows.lines().filter_map(|row| leader(row, own)).collect();
         let marked = of.iter().filter(|(_, command)| command.contains(mark));
         found.extend(marked.filter_map(|(pid, _)| pid.parse::<u32>().ok()));
         // Where the system does not tell the command line `ps` has the name of the program in its place, in brackets.
-        let untold: Vec<_> = of.iter().filter(|(_, command)| command.starts_with('(')).map(|(pid, _)| *pid).collect();
-        if untold.is_empty() {
-            break;
-        }
-        std::thread::sleep(ASKED_AGAIN.1);
-        rows = list(&untold)?;
-    }
+        untold = of.iter().filter(|(_, command)| command.starts_with('(')).map(|(pid, _)| (*pid).to_owned()).collect();
+        Some(untold.is_empty())
+    })?;
     Some(found)
 }
 

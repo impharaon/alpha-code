@@ -180,6 +180,7 @@ impl SessionService {
     pub fn lower(&mut self) {
         let Some(lifted) = self.lifted.take() else { return };
         let Lifted { key, message, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
+        let is_beside = message.is_some();
         if let Some((id, kept)) = message {
             if self.is_empty(&key) {
                 self.snapshot.unsent.drafts.remove(&id);
@@ -198,7 +199,10 @@ impl SessionService {
         if lifted.is_composing {
             self.composing.insert(key.clone());
         }
-        if let Some(latest) = lifted.latest {
+        // What becomes of a message set aside is said there. That a turn goes on is the last thing said here.
+        if let Some(latest) = lifted.latest
+            && (is_beside || !snapshot.latest.contains_key(&key))
+        {
             snapshot.latest.insert(key.clone(), latest);
         }
         self.typed.given(key.clone());

@@ -1389,22 +1389,29 @@ fn a_turn_whose_going_on_was_not_heard_of_goes_on_once() {
         [(&ambiguous, false, true), (&ambiguous, true, false), (&refused, false, false)]
     {
         let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        let arrives = |sessions: &mut SessionService, words: &str| {
+            says(sessions, &chat, words);
+            let sent = press(sessions, &chat, &ids);
+            let id = sent.submission().message_id.clone();
+            sessions.begin_prompt_submission(sent);
+            sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+        };
         let goes_on = |sessions: &mut SessionService| {
             sessions.lift_to_go_on(&chat, "继续", None);
             let sent = press(sessions, &chat, &ids);
             sessions.lower();
             sent
         };
+        // The message whose turn goes on.
+        arrives(&mut sessions, "tell a story");
         let first = goes_on(&mut sessions);
         let id = first.submission().message_id.clone();
         sessions.begin_prompt_submission(first);
         sessions.settle_prompt_submission(&id, admission.clone().into()).unwrap();
+        let told = sessions.snapshot().composed_submission(&chat).map(|sent| &sent.submission.message_id);
+        assert_eq!(told, Some(&id), "what became of it is said at the composer");
         if says_more {
-            says(&mut sessions, &chat, "never mind");
-            let sent = press(&mut sessions, &chat, &ids);
-            let id = sent.submission().message_id.clone();
-            sessions.begin_prompt_submission(sent);
-            sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+            arrives(&mut sessions, "never mind");
         }
         let again = goes_on(&mut sessions);
         assert_eq!(again.submission().message_id == id, is_it, "{admission:?}, {says_more}");

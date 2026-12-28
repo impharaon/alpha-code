@@ -1111,7 +1111,7 @@ fn planned_path_resolves_symlinks_preserves_new_plain_leaves_and_refuses_relativ
 }
 
 #[test]
-fn submodule_stage_and_revert_compare_shown_commit_and_refuse_dirty_tree() {
+fn submodule_stage_and_revert_compare_the_shown_commit_and_keep_what_is_not_committed_in_it() {
     let (scratch, git) = repository("submodule-version", &[("root.txt", "root\n")]);
     let sub_dir = scratch.path().join("sub");
     std::fs::create_dir_all(&sub_dir).unwrap();
@@ -1169,14 +1169,29 @@ fn submodule_stage_and_revert_compare_shown_commit_and_refuse_dirty_tree() {
     git.stage("sub", seen_c1_again.as_ref()).unwrap();
     assert_eq!(staged_sub(), c1);
 
-    // Dirty submodule working tree cannot be compared by commit: both stage and put back refuse and leave dirty text.
+    // What is not committed in it is shown nowhere: put back leaves it as it is and says so. Its commit can be staged
+    // all the same, and a file git does not know is in nobody's way.
+    let shown = || git.changes().unwrap().into_iter().find(|c| c.path == "sub").unwrap().seen;
+    assert!(sub_git.run(&["checkout", "-q", "--detach", &c2], GIT_READ_TIMEOUT).unwrap().0.success());
     std::fs::write(sub_dir.join("lib.txt"), "dirty\n").unwrap();
-    let seen_dirty = git.changes().unwrap().into_iter().find(|c| c.path == "sub").unwrap().seen;
+    assert_eq!(git_revert(&git, "sub", shown().as_ref()), Err(GitError::Refused));
     assert_eq!(
-        (git_revert(&git, "sub", seen_dirty.as_ref()), git.stage("sub", seen_dirty.as_ref())),
-        (Err(GitError::Refused), Err(GitError::Refused)),
+        (std::fs::read_to_string(sub_dir.join("lib.txt")).unwrap().as_str(), head(), staged_sub()),
+        ("dirty\n", c2.clone(), c1.clone()),
     );
-    assert_eq!(std::fs::read_to_string(sub_dir.join("lib.txt")).unwrap(), "dirty\n");
+    assert_eq!((git.stage("sub", shown().as_ref()), staged_sub()), (Ok(()), c2.clone()));
+    std::fs::write(sub_dir.join("lib.txt"), "v2\n").unwrap();
+    std::fs::write(sub_dir.join("build.log"), "built\n").unwrap();
+    assert!(sub_git.run(&["checkout", "-q", "--detach", &c1], GIT_READ_TIMEOUT).unwrap().0.success());
+    assert_eq!((git_revert(&git, "sub", shown().as_ref()), head()), (Ok(()), c2));
+    assert_eq!(std::fs::read_to_string(sub_dir.join("build.log")).unwrap(), "built\n");
+
+    // One that is gone comes back as git keeps it, and so does one a file has taken the place of.
+    std::fs::rename(&sub_dir, scratch.path().join("away")).unwrap();
+    assert_eq!((git_revert(&git, "sub", None), sub_dir.is_dir()), (Ok(()), true));
+    std::fs::remove_dir(&sub_dir).unwrap();
+    std::fs::write(&sub_dir, "a file").unwrap();
+    assert_eq!((git_revert(&git, "sub", shown().as_ref()), sub_dir.is_dir()), (Ok(()), true));
 }
 
 #[test]

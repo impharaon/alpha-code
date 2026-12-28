@@ -689,12 +689,9 @@ impl WorkspaceGit {
         let repo_path = format!("{prefix}{path}");
 
         if stat.is_dir() {
+            // Only its commit goes into the index, whatever is not committed in it.
             let (_, oid) = self.submodule_commit(&place).ok_or(GitError::Changed)?;
             if git_submodule_revision(&oid) != *expected {
-                return Err(GitError::Changed);
-            }
-            let (_, oid_after) = self.submodule_commit(&place).ok_or(GitError::Changed)?;
-            if oid_after != oid {
                 return Err(GitError::Changed);
             }
             return self.update_index_entry("160000", &oid, &repo_path, &path);
@@ -856,21 +853,22 @@ impl WorkspaceGit {
             Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
                 self.put_back(&path, seen, mode == b"100755 ", store, files)
             }
-            Some(b"160000 ") => self.revert_submodule(&path, seen, &staged[7..]),
-            // What git keeps of a link is not the content of a file.
+            Some(b"160000 ") if is_folder && seen.is_some() => self.revert_submodule(&path, seen, &staged[7..]),
+            // What git keeps of a link or of a repository that is not there is not the content of a file.
             _ => self.change(&path, seen, "checkout"),
         }
     }
 
-    /// Puts a clean submodule back onto the staged commit `staged_rest` while its `HEAD` still matches `seen`.
+    /// Puts a submodule back onto the staged commit `staged_rest` begins with, while it still is at the one that was
+    /// `seen`. What was changed in its files since that commit is shown nowhere and stays, and the commit with it.
     fn revert_submodule(&self, path: &str, seen: Option<&RevisionToken>, staged_rest: &[u8]) -> Result<(), GitError> {
-        let Some(expected) = seen else {
-            return if self.is_as_seen(path, None) { Err(GitError::Refused) } else { Err(GitError::Changed) };
-        };
-        let staged_oid = parse_git_oid(staged_rest.split(|b| *b == b' ' || *b == b'\t').next().unwrap_or_default())?;
+        let staged_oid = parse_git_oid(staged_rest.split(|b| *b == b' ').next().unwrap_or_default())?;
         let (sub_git, current_oid) = self.submodule_commit(&self.place(path)).ok_or(GitError::Changed)?;
-        if git_submodule_revision(&current_oid) != *expected {
+        if Some(&git_submodule_revision(&current_oid)) != seen {
             return Err(GitError::Changed);
+        }
+        if !sub_git.read(&["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+            return Err(GitError::Refused);
         }
         let (status, _) = sub_git.run(&["checkout", "-q", "--detach", &staged_oid], GIT_WRITE_TIMEOUT)?;
         if !status.success() {
@@ -1008,7 +1006,7 @@ impl WorkspaceGit {
         [0, SEEN_BYTES].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
     }
 
-    /// The repository at `place` and its `HEAD` commit when `place` is a clean submodule worktree of its own.
+    /// The repository at `place` and the commit it is at, when that is one of its own.
     fn submodule_commit(&self, place: &Path) -> Option<(WorkspaceGit, String)> {
         let real_sub = canonical_path(place).ok()?;
         if real_sub == Path::new(self.root.as_str()) {
@@ -1019,8 +1017,7 @@ impl WorkspaceGit {
             return None;
         }
         let oid = parse_git_oid(&sub_git.read(&["rev-parse", "HEAD"]).ok()?).ok()?;
-        let dirty = sub_git.read(&["status", "--porcelain", "--untracked-files=all"]).ok()?;
-        dirty.is_empty().then_some((sub_git, oid))
+        Some((sub_git, oid))
     }
 
     /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git;

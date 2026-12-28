@@ -19,7 +19,7 @@ use crate::runner::{
     TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 use crate::schedule::{CatchUpPolicy, DueSlot, ScheduleSpec};
-use crate::{AutomationService, Command, DomainError, TurnOutcome};
+use crate::{AutomationService, Command, DomainError, RunStage, TurnOutcome};
 
 const HOUR: u32 = 3_600_000;
 /// How long a run may work when its task says nothing.
@@ -2536,4 +2536,43 @@ fn a_question_is_given_up_after_a_silence_and_not_after_one_look() {
     assert_eq!(hears(1_000, QuestionAnswer::Unheard), given_up);
     assert_eq!(hears(1_000, QuestionAnswer::Pending), None, "it is counted anew");
     assert_eq!(hears(40_000, QuestionAnswer::Unheard), None);
+}
+
+/// Whoever looks at one run by itself is told how far it is, whether there is a reason to ask for it again, and where
+/// it left what it did once there is something to find.
+#[test]
+fn a_run_says_how_far_it_is_and_where_it_left_what_it_did() {
+    let harness = Harness::at(START);
+    let ctx = harness.ctx();
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
+    harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
+    harness.engine.unreachable_for(1);
+    let run_id = started(&service.begin(&slot("auto_brief", START), &ctx).unwrap()).0.clone();
+    let told = |service: &AutomationService| {
+        let run = service.run(&run_id).unwrap();
+        (run.stage(), run.is_unconfirmed(), run.left_in().is_some())
+    };
+    assert_eq!(told(&service), (RunStage::Submits, true, false), "nobody knows whether it arrived");
+    service.follow(&BTreeSet::new(), &ctx);
+    assert_eq!(told(&service), (RunStage::Works, false, false));
+    assert_eq!(harness.engine.stage_count(), 1, "it is still that run");
+
+    let staged = service.run(&run_id).unwrap().staged.clone();
+    service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Running), &ctx).unwrap();
+    assert_eq!(told(&service).0, RunStage::AwaitsCloud);
+    service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Completed), &ctx).unwrap();
+    assert_eq!(told(&service).0, RunStage::Works);
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &ctx);
+    assert_eq!(told(&service), (RunStage::Over, false, true));
+    let left = service.run(&run_id).unwrap().left_in().unwrap();
+    assert_eq!(left, (&staged.session_id, &staged.message_id, None), "its prompt, and no project it worked in");
+    assert_eq!(service.newest_run(&automation("auto_brief")), Some(&run_id));
+
+    // One no engine ever had left nothing.
+    harness.engine.script_stage(StageScript::Refuse);
+    let next = started(&service.begin(&slot("auto_brief", START + 1), &ctx).unwrap()).0.clone();
+    let refused = service.run(&next).unwrap();
+    assert_eq!((refused.stage(), refused.left_in()), (RunStage::Over, None));
+    assert_eq!(service.newest_run(&automation("auto_brief")), Some(&next));
 }

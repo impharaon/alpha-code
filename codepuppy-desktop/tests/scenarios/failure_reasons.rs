@@ -944,11 +944,9 @@ impl EngineActivatorPort for Lingering {
     }
 }
 
-/// While an engine of before may still run no other one starts, however often it is asked for. The window
-/// says so instead of "not connected yet", and the reopened app has the text again and sends it.
-#[test]
-fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
-    let world = World::new("reasons-stuck");
+/// A chat page on which every engine so far was told to end, and none did for all that is known.
+fn no_engine_ended(name: &str) -> (World, DesktopHost, Runtime<WindowShell>) {
+    let world = World::new(name);
     let host = world.compose_with(Arc::new(Lingering { engine: world.engine.clone() }));
     let host = host.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Conversation);
@@ -964,6 +962,14 @@ fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
         world.clock.advance_millis(60_000);
         engines(rt) == [RuntimeState::Degraded; 2]
     });
+    (world, host, rt)
+}
+
+/// While an engine of before may still run no other one starts, however often it is asked for. The window
+/// says so instead of "not connected yet", and the reopened app has the text again and sends it.
+#[test]
+fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
+    let (world, host, mut rt) = no_engine_ended("reasons-stuck");
     fill(&mut rt, COMPOSER, "整理会议记录");
     for press_of in ["the first press", "the next one"] {
         press(&mut rt, "conversation/send");
@@ -984,4 +990,15 @@ fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
     assert_eq!(value(&rt, COMPOSER), "整理会议记录", "the text is there again");
     press(&mut rt, "conversation/send");
     until(&mut rt, "the turn", |_| world.engine.prompts_of("整理会议记录") == 1);
+}
+
+/// A chat of before is read by an engine, too. Where none starts for the same reason the window names that one, and
+/// not a connection that is missing.
+#[test]
+fn a_chat_of_before_names_the_engine_that_may_still_run() {
+    let (world, host, mut rt) = no_engine_ended("reasons-stuck-chat");
+    let directory = world.directory().as_str().replace('/', "%2F");
+    host.ingest_deep_link(&format!("codepuppy://chat?directory={directory}&session=ses_before")).unwrap();
+    until(&mut rt, "a reason", |rt| failure(rt).is_some() && host_of(rt).pending_background_jobs() == 0);
+    assert_eq!(failure(&rt), Some(Message::AppEngineUnconfirmed));
 }

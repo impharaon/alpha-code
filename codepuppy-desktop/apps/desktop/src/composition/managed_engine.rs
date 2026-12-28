@@ -298,9 +298,14 @@ pub fn chats_were_not_copied(error: &AcquireError) -> bool {
 const PREDECESSOR_RUNNING: &str = "engine-predecessor-running";
 
 /// Whether the start that ended with `error` was not begun because nobody could confirm that the engine before
-/// it has gone. The next start looks for that anew, so asking again helps.
+/// it has gone: the system did not say so, or its stop failed or is overdue. The next start looks for that anew, so
+/// asking again helps.
 pub fn predecessor_may_run(error: &AcquireError) -> bool {
-    matches!(error, AcquireError::StartFailed(failure) if failure.cleaned_up && failure.code.as_str() == PREDECESSOR_RUNNING)
+    match error {
+        AcquireError::Quarantined | AcquireError::StopTimedOut => true,
+        AcquireError::StartFailed(failure) => failure.cleaned_up && failure.code.as_str() == PREDECESSOR_RUNNING,
+        _ => false,
+    }
 }
 
 /// What an activator is told about this computer.

@@ -44,7 +44,7 @@ pub const fn kind_message(kind: GitChangeKind) -> Message {
 fn shown(row: &ReviewShown<'_>, view: &ReviewView) -> DiffRow {
     match row {
         ReviewShown::File(file) => {
-            let (folder, name) = file.path.split_at(file.path.rfind('/').map_or(0, |at| at + 1));
+            let (folder, name) = file.name.split_at(file.name.rfind('/').map_or(0, |at| at + 1));
             DiffRow::File(DiffFile {
                 folder: Arc::from(folder),
                 name: Arc::from(name),

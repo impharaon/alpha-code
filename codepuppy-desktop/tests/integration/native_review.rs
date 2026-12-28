@@ -79,6 +79,8 @@ fn rows(rt: &Runtime<WindowShell>) -> Vec<(usize, String)> {
         })
         .collect();
     rows.sort();
+    // The notes under a line are keyed as their row, and so is what the list puts them in.
+    rows.dedup();
     rows
 }
 
@@ -622,6 +624,43 @@ fn the_changes_of_a_turn_are_read_from_the_next_engine_when_the_first_one_ended_
     world.engine.state().chats.get_mut(&session).unwrap().changed = vec![file("site/b.txt", "added", (1, 0), patch)];
     world.engine.crash();
     until(&mut rt, "what this turn changed", |rt| texts(rt) == ["▸ b.txt Added +1"]);
+}
+
+/// A file of the open folder and one beside it have the same name below it and in the repository: each is opened and
+/// written about for itself, and the model hears which one is meant.
+#[test]
+fn two_files_with_the_same_name_in_the_folder_and_above_it_stay_apart() {
+    let world = World::new("review-same-name");
+    repository(&world.folder.path, &[("README.md", "top\n"), ("site/README.md", "site\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_same_name");
+    let session = send(&world, &mut rt, "write both");
+    let new = |path: &str, line: &str| {
+        file(path, "added", (1, 0), &format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"))
+    };
+    world.engine.state().chats.get_mut(&session).unwrap().changed =
+        vec![new("README.md", "top"), new("site/README.md", "site")];
+    world.engine.end_turn(&session);
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt) == ["▸ README.md Added +1"; 2]);
+    press(&mut rt, &part(1, DiffPress::Open));
+    assert_eq!(texts(&rt), ["▸ README.md Added +1", "▾ README.md Added +1", "1 + site"]);
+    press(&mut rt, &part(0, DiffPress::Open));
+    assert_eq!(texts(&rt), ["▾ README.md Added +1", "1 + top", "▾ README.md Added +1", "1 + site"]);
+    for (row, note) in [(1, "of the top"), (4, "of the site")] {
+        press(&mut rt, &way(row, ChangeSide::New));
+        fill(&mut rt, TURN_COMMENT_KEY, note);
+        press(&mut rt, SAVE);
+    }
+    let shown = ["▾ README.md Added +1", "1 + top", "of the top", "▾ README.md Added +1", "1 + site", "of the site"];
+    assert_eq!(texts(&rt), shown);
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message", |rt| chips(rt).is_empty() && node(rt, "conversation/stop").is_some());
+    let said = posted(&world);
+    let of = |path: &str, line: &str, note: &str| {
+        said.contains(&format!("- {path}:1 (new, add)\n  > {line}\n")) && said.contains(&format!("note: {note}\n"))
+    };
+    assert!(of("../README.md", "top", "of the top") && of("README.md", "site", "of the site"), "{said}");
 }
 
 /// A comment goes with a message while the user changes it: what they type stays to be saved, as a new one.

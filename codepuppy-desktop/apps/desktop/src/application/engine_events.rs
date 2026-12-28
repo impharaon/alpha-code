@@ -1420,6 +1420,8 @@ mod tests {
         is_lost_with_it: AtomicBool,
         /// The prompts it was sent.
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
+        /// The messages that wait in its queue, whichever of its generations is asked.
+        holds: Mutex<BTreeSet<MessageId>>,
         /// Which engine generation each prompt was submitted to.
         submitted_on: Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>,
         /// Which of its generations was told to do something with a chat.
@@ -1566,8 +1568,9 @@ mod tests {
     }
 
     impl codepuppy_session::PromptReconcilePort for Handle {
-        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
-            ReconcileOutcome::StillUnknown
+        fn probe_admitted(&self, _: &SessionId, message: &MessageId) -> ReconcileOutcome {
+            let has_it = self.0.holds.lock().unwrap().contains(message);
+            if has_it { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown }
         }
     }
 
@@ -3356,6 +3359,116 @@ mod tests {
         drop(is_busy);
         settle(&host);
         assert_eq!(told(&engine), (Vec::new(), Vec::new()));
+    }
+
+    /// The engine is gone, which the page says, and the next one is started for a message that is sent then. That is lost
+    /// before the message has its turn. None is started for it on and on: the user has it again, and is told.
+    #[test]
+    fn a_message_comes_back_when_the_engine_that_was_started_for_it_is_lost() {
+        let (host, engine, window) = chat("lost-before-and-after");
+        let of_the_next = HistorySnapshot { generation: EngineGeneration::new(2), ..history(1) };
+        engine.histories.lock().unwrap().push_back(Ok(of_the_next));
+        engine.breaks();
+        {
+            let mut core = host.core.borrow_mut();
+            core.stream_changed(SessionCommand::StreamDisconnected);
+            core.follow_waiting_sends();
+        }
+        let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
+        sends(&host, window);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        let is_on_its_way = || host.core.borrow().kernel.lanes.prompt.pending() == 2;
+        until(&host, "it is on its way to the next one", is_on_its_way);
+        assert_eq!(engine.given.lock().unwrap().len(), 2);
+        engine.breaks();
+        until(&host, "that is lost too", || engine.given.lock().unwrap().len() == 3);
+        drop(is_busy);
+        settle(&host);
+        assert_eq!((told(&engine), host.draft(window)), ((Vec::new(), Vec::new()), String::from("hello")));
+    }
+
+    /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking
+    /// it over has every message take its step: this one goes out once all the same.
+    #[test]
+    fn a_message_goes_out_once_that_meets_an_engine_the_host_did_not_take_over_yet() {
+        let (host, engine, window) = chat("met-on-the-way");
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        engine.breaks();
+        host.core.borrow_mut().follow_waiting_sends();
+        let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::RECOVERY).unwrap();
+        lazy.give_back(next);
+        sends(&host, window);
+        settle(&host);
+        assert_eq!(told(&engine), (Vec::new(), vec![2]));
+    }
+
+    /// A message waits in the queue of an engine that ends as it is to let go of it, for a folder was taken back. The next
+    /// one goes on with that queue. The message is on its way there as another account comes, so it is not handed over, and
+    /// an engine may have it all the same: whatever the user presses then, it is asked for and carried out once.
+    #[test]
+    fn a_message_an_engine_may_have_is_carried_out_once_when_its_next_hand_over_does_not_begin() {
+        use codepuppy_contracts::entities::InboxItemId;
+        use codepuppy_contracts::session::PromptDelivery;
+        use codepuppy_session::dock::{InboxEvent, QueuedPrompt};
+
+        let ways = [("checked", true), ("sent", false)];
+        let seen = ways.map(|(way, is_checked)| {
+            let (host, engine, window) = chat(&format!("may-be-in-a-queue-{way}"));
+            send(&host, &engine, window, "sleep 10");
+            let generation = host.core.borrow().server.generation();
+            let tells = |seq, event| {
+                let event = LiveEvent { generation, seq: EventSeq::new(seq), event };
+                host.session_live_event(session("ses_1"), event);
+            };
+            let message_id = engine.prompts.lock().unwrap()[0].message_id.clone();
+            tells(2, TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None });
+            tells(3, TimelineEvent::ExecutionStarted { turn_id: None });
+            host.conversation_action(window, ConversationAction::EditDraft(String::from("and that"))).unwrap();
+            host.conversation_action(window, ConversationAction::SendWith(PromptDelivery::Queue)).unwrap();
+            settle(&host);
+            let message = engine.prompts.lock().unwrap()[1].message_id.clone();
+            let id = InboxItemId::new(message.as_str()).unwrap();
+            let queued = || QueuedPrompt { id: id.clone(), text: "and that".into(), delivery: PromptDelivery::Queue };
+            tells(4, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued() }));
+            engine.holds.lock().unwrap().insert(message);
+            let still_waits = || {
+                let of_the_next = HistorySnapshot { inbox: vec![queued()], ..history(1) };
+                engine.histories.lock().unwrap().push_back(Ok(of_the_next));
+                engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+            };
+
+            still_waits();
+            engine.is_lost_with_it.store(true, Ordering::SeqCst);
+            host.core.borrow().server.engine().unwrap().folder_taken_back();
+            until(&host, "another one runs", || engine.given.lock().unwrap().len() == 2);
+            engine.is_lost_with_it.store(false, Ordering::SeqCst);
+            settle(&host);
+            let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
+            host.conversation_action(window, ConversationAction::SteerQueued(id.clone())).unwrap();
+            until(&host, "it is on its way to that", || !host.session_snapshot().submissions.is_empty());
+            still_waits();
+            next_account(&host);
+            let epoch = host.core.borrow().account.epoch();
+            let facts = AccountFacts { epoch, account: None, logged_in: true, account_usable: true, verified: true };
+            host.account_facts_arrived(facts).unwrap();
+            drop(is_busy);
+            settle(&host);
+            assert_eq!(host.draft(window), "and that", "{way}");
+
+            if is_checked {
+                host.conversation_action(window, ConversationAction::ReconcileNow).unwrap();
+                settle(&host);
+            }
+            if !host.draft(window).is_empty() {
+                host.conversation_action(window, ConversationAction::Send).unwrap();
+                settle(&host);
+            }
+            let prompts = engine.prompts.lock().unwrap();
+            let of_it = prompts.iter().filter(|sent| sent.text == "and that").map(|sent| &sent.message_id);
+            // An engine takes one id once.
+            (way, of_it.collect::<BTreeSet<_>>().len(), host.draft(window))
+        });
+        assert_eq!(seen, ways.map(|(way, _)| (way, 1, String::new())));
     }
 
     /// The user signs out. Which chats there are is known by then, so that is no reason to start an engine for whoever is

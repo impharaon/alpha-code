@@ -1071,6 +1071,18 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     run.quits();
 }
 
+/// Whoever counts engines counts one whose line is not told at once, and none twice.
+#[test]
+fn a_process_whose_command_line_is_not_told_at_once_is_listed_all_the_same() {
+    let engine = "/usr/local/bin/bun --eval // codepuppy-root:cbe6 /app/engine.js";
+    let list = |of: &str| match of {
+        "" => String::from("15447 S    (bun)\n15448 S    /bin/sh\n15759 S    (sleep)\n15760 Z    (bun)\n"),
+        "15447,15759" => format!("15447 S    {engine}\n"),
+        _ => panic!("{of}"),
+    };
+    assert_eq!(support::command_lines_of(list), [String::from("15448 /bin/sh"), format!("15447 {engine}")]);
+}
+
 /// The commands say what this application has them say, and then what the user wrote on the page: whatever is in the
 /// file of the user, and also when that cannot be read. What did not reach the engine is said.
 #[test]
@@ -1121,9 +1133,13 @@ fn a_command_says_what_the_user_wrote_on_the_page_whatever_is_in_their_file() {
     rewrites(&mut run, "review", Message::CustomizationRewrite, "Look at the difference.");
     go(&mut run.rt, Surface::Conversation);
     machine.gateway.says_next("nothing to report");
+    machine.gateway.says_next("the review is done");
     run.send("/review", SEND);
     let told = "You are a subagent spawned by another session.\nLook at the difference.";
     run.wait("the review", |_| machine.gateway.turns().iter().any(|turn| turn.texts("user").join("\n").contains(told)));
+    // Its end, and not that the page has no button to stop it yet: the chat is told what it found and answers to that.
+    run.wait("the answer to it", |rt| shows(rt, "the review is done"));
+    assert!(last().contains("nothing to report"), "{}", last());
     run.wait("its end", |rt| node(rt, STOP).is_none());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();

@@ -169,9 +169,12 @@ pub enum SubmissionState {
     /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
     /// that is held.
     Follows,
+    /// The message waits for the user, and nothing goes on with it by itself: it goes out with the next one. It is taken
+    /// back while there is nothing else to send.
+    Rests,
     Sending,
-    /// The outcome is unknown: it is checked read-only and never resent automatically, so sending
-    /// waits; the draft stays editable.
+    /// The outcome is unknown, and nothing goes on with the message by itself. The user may have it looked up, and may
+    /// send: as it is it goes out again under its own id, unless the engine has it.
     Reconciling,
     /// The engine definitely refused the last send and nothing was sent. The page says so and the
     /// user may edit the draft or send it again.
@@ -727,18 +730,19 @@ impl ViewProps {
         }
     }
 
-    /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
+    /// Whatever became of the last message the next one can be sent, but not while that is just going out.
     fn can_send(&self) -> bool {
-        let is_free = matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused);
-        (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
+        let is_free = self.submission != SubmissionState::Sending;
+        is_free && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.waits() || self.helpers.iter().any(|helper| !helper.is_stopping)
+        let is_kept = self.waits() || self.submission == SubmissionState::Rests;
+        self.running() || is_kept || self.helpers.iter().any(|helper| !helper.is_stopping)
     }
 
-    /// Whether a message waits to be sent.
+    /// Whether a message waits to be sent, and goes out by itself.
     const fn waits(&self) -> bool {
         matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
     }

@@ -34,17 +34,19 @@ use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::composition::engine::EngineInstanceId;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::ResourceKind;
-use codepuppy_desktop::{DesktopHost, NoticeClicks, Notices, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, EngineActivatorPort, NoticeClicks, Notices, Place, Surface, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
-use codepuppy_ui::Message;
-use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{Component, menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use entrypoints::*;
+use feature_conversation::FeatureAction as ConversationAction;
 use feature_conversation::{
-    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, REJECTED, SEND, STOP, elicitation_page,
+    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, RECONCILING, REJECTED, SEND, STOP, elicitation_page,
 };
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
@@ -885,11 +887,10 @@ fn a_turn_that_ends_as_the_engine_is_started_anew_is_named_also_when_that_start_
     talk.quits();
 }
 
-/// A command was at work as the engine ended, and a message waited behind it. Nobody knows what the command left, so
-/// nothing goes out by itself any more: the message is shown until the user goes on, and goes out then, once.
-#[test]
-fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_not_by_itself() {
-    let mut talk = Talk::begun("lost-behind");
+/// A command was at work as the engine ended, and `and tell me` waited behind it. The next engine is there, nobody
+/// pressed since, and the message is shown.
+fn rests_behind_a_command(name: &str) -> Talk {
+    let mut talk = Talk::begun(name);
     talk.world.engine.end_turn(&talk.session);
     until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
     {
@@ -914,7 +915,14 @@ fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_no
     refresh(&mut talk.rt);
     assert_eq!(talk.world.engine.prompts_of("and tell me"), 0, "nobody pressed since");
     assert!(shows(&talk.rt, "and tell me"), "{:?}", drawn(&talk.rt));
+    talk
+}
 
+/// Nobody knows what a command left that was at work as the engine ended, so nothing goes out by itself any more: what
+/// waited behind it is shown until the user goes on, and goes out then, once.
+#[test]
+fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_not_by_itself() {
+    let mut talk = rests_behind_a_command("lost-behind");
     empty(&mut talk.rt, COMPOSER);
     fill(&mut talk.rt, COMPOSER, "go on");
     key(&mut talk.rt, Key::Enter, Mods::NONE);
@@ -928,6 +936,121 @@ fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_no
     }
     assert_eq!(talk.world.engine.state().commanded.len(), 0, "nor did the command");
     talk.quits();
+}
+
+/// What waits for the user says so itself, and nothing says that it goes out by itself. With something else written the
+/// button sends, and both go out; with nothing it gives the message back into the input, from where it goes out once the
+/// user had it looked up what became of the command.
+#[test]
+fn a_message_that_waits_for_the_user_says_so_and_is_sent_or_given_back() {
+    let words = I18nCatalog::new(Locale::EnUs).text(Message::ConversationWaitsToGo);
+    let waits = |talk: &Talk| talk.rt.elements().iter().any(|info| info.text.as_deref() == Some(words));
+    for (name, more) in [("lost-rests", None), ("lost-rests-more", Some("go on"))] {
+        let mut talk = rests_behind_a_command(name);
+        assert_eq!((node(&talk.rt, HELD), waits(&talk)), (None, true), "{name}");
+        empty(&mut talk.rt, COMPOSER);
+        let buttons = |talk: &Talk| [SEND, STOP].map(|button| element(&talk.rt, button).is_some());
+        assert_eq!(buttons(&talk), [false, true], "{name}: there is nothing else to send");
+        if let Some(more) = more {
+            fill(&mut talk.rt, COMPOSER, more);
+        } else {
+            press(&mut talk.rt, STOP);
+            until(&mut talk.rt, "the message in the input", |rt| value(rt, COMPOSER) == "and tell me");
+            assert!(!waits(&talk));
+            press(&mut talk.rt, "conversation/reconcile");
+            until(&mut talk.rt, "what became of the command", |rt| node(rt, RECONCILING).is_none());
+        }
+        assert_eq!(buttons(&talk), [true, false], "{name}");
+        assert_eq!(talk.world.engine.prompts_of("and tell me"), 0, "{name}");
+        press(&mut talk.rt, SEND);
+        let sent: Vec<_> = ["and tell me"].into_iter().chain(more).collect();
+        until(&mut talk.rt, "every message", |_| sent.iter().all(|text| talk.world.engine.prompts_of(text) > 0));
+        talk.waits(60);
+        assert!(sent.iter().all(|text| talk.world.engine.prompts_of(text) == 1), "{name}: each goes out once");
+        assert_eq!(talk.world.engine.state().commanded.len(), 0, "{name}");
+        talk.quits();
+    }
+}
+
+/// A chat in which `go on` was sent through the host, which has written it down for the engine that runs and got no
+/// further: no frame was drawn since. Before that `rests` ended the turn, as far as the page knows.
+fn has_just_sent(name: &str, rests: impl FnOnce(&Talk)) -> Talk {
+    let mut talk = Talk::begun(name);
+    fill(&mut talk.rt, COMPOSER, "go on");
+    rests(&talk);
+    until(&mut talk.rt, "that it can be sent", |rt| element(rt, SEND).is_some());
+    talk.host.conversation_action(id_of(&talk.rt), ConversationAction::Send).unwrap();
+    talk
+}
+
+/// The connection of the engine that runs ends, and nobody was told yet that the engine did.
+fn falls_silent(talk: &Talk) {
+    let engine = &talk.world.engine;
+    engine.deactivate_engine(EngineInstanceId(engine.start_count() as u64), 0);
+}
+
+/// The stream of an engine that ends breaks before the host knows of the end, and the page offers to send from then on.
+/// What is sent then is for the next engine: that is started for it at once, and it goes out with that, once, without
+/// another press.
+#[test]
+fn a_message_sent_between_the_broken_stream_and_the_end_of_the_engine_goes_out_with_the_next() {
+    let mut talk = has_just_sent("lost-unknown", falls_silent);
+    let starts = talk.world.engine.start_count();
+    talk.world.engine.crash();
+    // The clock stands: what comes by itself after a pause does not come.
+    let sent = |talk: &Talk| [ASKED, "go on"].map(|sent| talk.world.engine.prompts_of(sent));
+    let ends = Instant::now() + PATIENCE;
+    while sent(&talk) != [1, 1] && Instant::now() < ends {
+        refresh(&mut talk.rt);
+    }
+    assert_eq!((sent(&talk), node(&talk.rt, HELD)), ([1, 1], None));
+    until(&mut talk.rt, "its turn", |rt| node(rt, STOP).is_some());
+    assert_eq!((talk.world.engine.start_count(), brought_back(&talk.host)), (starts + 1, 0));
+    talk.waits(60);
+    assert_eq!(sent(&talk), [1, 1]);
+    talk.quits();
+}
+
+/// The engine ends before it has a message that was sent for it: in a chat at rest, or as the first one that was started
+/// for it, whether the end of the one before was known at the press or not. It does not go to another one by itself, and
+/// waits for nothing: it is in the input again with the words for that, and goes out with the next press.
+#[test]
+fn a_message_whose_engine_ends_before_it_has_it_is_back_in_the_input_and_says_so() {
+    let ends_turn: fn(&Talk) = |talk| talk.world.engine.end_turn(&talk.session);
+    for (name, rests, is_known, starts_one) in [
+        ("lost-at-rest", ends_turn, false, false),
+        ("lost-twice", falls_silent, false, true),
+        ("lost-before", |talk| talk.world.engine.crash(), true, true),
+    ] {
+        let mut talk = has_just_sent(name, rests);
+        let starts = talk.world.engine.start_count();
+        if !is_known {
+            talk.world.engine.crash();
+        }
+        if starts_one {
+            poll_until(&talk.host, "the next engine", |_| talk.world.engine.start_count() > starts);
+            talk.world.engine.crash();
+        }
+        let ends = Instant::now() + PATIENCE;
+        while value(&talk.rt, COMPOSER).is_empty() && Instant::now() < ends {
+            refresh(&mut talk.rt);
+        }
+        let seen =
+            |talk: &Talk| (value(&talk.rt, COMPOSER), node(&talk.rt, HELD), talk.world.engine.prompts_of("go on"));
+        assert_eq!(seen(&talk), (String::from("go on"), None, 0), "{name}");
+        let notices = format!("{:?}", talk.host.place(id_of(&talk.rt), Place::Notices));
+        assert!(notices.contains(Message::ConversationEngineOffline.key()), "{name}: {notices}");
+        assert_eq!(
+            talk.world.engine.start_count(),
+            starts + usize::from(starts_one),
+            "{name}: none is tried on and on"
+        );
+        press(&mut talk.rt, SEND);
+        until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of("go on") == 1);
+        talk.waits(60);
+        assert_eq!([ASKED, "go on"].map(|sent| talk.world.engine.prompts_of(sent)), [1, 1], "{name}");
+        talk.quits();
+    }
 }
 
 /// A message that is on its way as the engine ends is looked for by its own id. The one the user writes meanwhile
@@ -954,6 +1077,87 @@ fn a_message_on_its_way_as_the_engine_ends_goes_out_once() {
         assert_eq!(talk.world.engine.prompts_of(sent), 1, "{sent}");
     }
     talk.quits();
+}
+
+/// The engine ended before it said whether it has a message. The page says that nobody knows, with the way to have it
+/// looked up, and looks no busier than anybody is. That keeps nobody from sending, also after a look that found nothing
+/// out, and after an edit. As it is the message goes out again under its own id, unless the next engine says that it has
+/// it. What was written in its place is another message, which comes after it. No engine is started to look for it before
+/// the user asks for that.
+#[test]
+fn a_message_nobody_knows_the_outcome_of_keeps_nobody_from_sending() {
+    const SENT: &str = "and the plan?";
+    for (name, is_there, instead) in [
+        ("lost-unclear", false, None),
+        ("lost-unclear-there", true, None),
+        ("lost-unclear-edited", false, Some("and the plan, please?")),
+        ("lost-unclear-other", true, Some("go on")),
+    ] {
+        let mut talk = Talk::begun(name);
+        talk.world.engine.end_turn(&talk.session);
+        until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+        {
+            let mut state = talk.world.engine.state();
+            (state.lose_next_answer, state.tells_nothing) = (true, true);
+        }
+        fill(&mut talk.rt, COMPOSER, SENT);
+        press(&mut talk.rt, SEND);
+        until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of(SENT) == 1);
+        let asked_for = engine_asked_for(&talk.host).len();
+        talk.world.engine.crash();
+        if !is_there {
+            let mut state = talk.world.engine.state();
+            let chat = state.chats.get_mut(&talk.session).unwrap();
+            chat.messages.retain(|message| message["text"] != SENT);
+            chat.running = false;
+        }
+        until(&mut talk.rt, "that nobody knows of it", |rt| node(rt, RECONCILING).is_some());
+        let page = |talk: &Talk| {
+            let notice = match node(&talk.rt, RECONCILING) {
+                Some(Node::Component(Component::ComposerNotice(notice))) => notice.is_busy,
+                other => panic!("{name}: {other:?}"),
+            };
+            (value(&talk.rt, COMPOSER), notice, element(&talk.rt, SEND).is_none_or(|send| send.disabled))
+        };
+        let mut seen = vec![page(&talk)];
+        talk.waits(60);
+        refresh(&mut talk.rt);
+        seen.push(page(&talk));
+        let since = engine_asked_for(&talk.host).split_off(asked_for);
+        assert!(since.iter().all(|reason| *reason == ActivationReason::Recovery), "{name}: {since:?}");
+        press(&mut talk.rt, "conversation/reconcile");
+        talk.waits(60);
+        refresh(&mut talk.rt);
+        seen.push(page(&talk));
+        if let Some(instead) = instead {
+            empty(&mut talk.rt, COMPOSER);
+            fill(&mut talk.rt, COMPOSER, instead);
+        }
+        seen.push(page(&talk));
+        let is_open = [SENT, SENT, SENT, instead.unwrap_or(SENT)].map(|text| (text.to_owned(), false, false));
+        assert_eq!(seen, is_open, "{name}");
+
+        talk.world.engine.state().tells_nothing = false;
+        press(&mut talk.rt, SEND);
+        // With the first attempt, and after the message the chat began with.
+        let again = (instead.is_none() && !is_there).then_some(SENT);
+        let sent: Vec<_> = [SENT].into_iter().chain(again).chain(instead).collect();
+        until(&mut talk.rt, "what became of both", |rt| {
+            let is_settled = value(rt, COMPOSER).is_empty() && node(rt, RECONCILING).is_none();
+            is_settled && talk.world.engine.prompts() > sent.len()
+        });
+        talk.waits(60);
+        refresh(&mut talk.rt);
+        let prompts = talk.world.engine.state().prompts.split_off(1);
+        assert_eq!(prompts.iter().map(|(_, _, text)| text.as_str()).collect::<Vec<_>>(), sent, "{name}");
+        let is_one = prompts.iter().all(|(_, id, _)| *id == prompts[0].1);
+        assert_eq!(is_one, instead.is_none(), "{name}: {prompts:?}");
+        let is_of_both = |row: &String| row == SENT || Some(row.as_str()) == instead;
+        let said: Vec<_> = rows(&talk.rt).into_iter().filter(is_of_both).collect();
+        let is_said = (is_there || instead.is_none()).then_some(SENT);
+        assert_eq!(said, is_said.into_iter().chain(instead).collect::<Vec<_>>(), "{name}: each once, in this order");
+        talk.quits();
+    }
 }
 
 // ── engines that are processes of their own ───────────────────────────────────────────────────

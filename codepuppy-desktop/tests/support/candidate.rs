@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use crate::entrypoints::{Asked, MODELS_PATH, NOW, Platform, PlatformState, Reply, World, exchange, serve};
 use crate::fixtures::CountingSecrets;
 use crate::packages::{bare, dev_kit, file_node, install, repo, reseal, unprefixed};
-use crate::support::write;
+use crate::support::{command_lines, write};
 
 /// Names the application whose packaged engine a run uses.
 pub const CANDIDATE_APP: &str = "CODEPUPPY_CANDIDATE_APP";
@@ -967,12 +967,8 @@ impl Machine {
 
     /// Ends the engine of this data root from outside, as a crash does.
     pub fn engine_crashes(&self) {
-        let mark = self.mark.get().expect("the application was started");
-        let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
-        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-        let entry = self.install.entry.to_str().unwrap();
-        let own = listed.lines().filter(|line| line.contains(mark) && line.contains(entry));
-        let pids: Vec<_> = own.filter_map(|line| line.split_whitespace().next()).collect();
+        let own = self.engine_processes();
+        let pids: Vec<_> = own.iter().filter_map(|line| line.split_whitespace().next()).collect();
         assert!(!pids.is_empty(), "no engine runs");
         assert!(Command::new("/bin/kill").arg("-9").args(&pids).status().unwrap().success());
     }
@@ -1122,9 +1118,7 @@ pub fn processes_of(install: &EngineInstall) -> Vec<String> {
 
 /// The processes of this computer with `text` on their command line, each by its number and that.
 pub fn processes_with(text: &str) -> Vec<String> {
-    let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
-    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    listed.lines().filter(|line| line.contains(text)).map(str::to_owned).collect()
+    command_lines().into_iter().filter(|line| line.contains(text)).collect()
 }
 
 /// What runs the engine of this repository from its sources.

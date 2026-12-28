@@ -36,6 +36,42 @@ use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Command, Locale, Node};
 
+/// Every process of this computer that runs, each by its number and its command line. For a moment macOS does not tell
+/// the command line of one that runs all the while, and `ps` has the name of the program in brackets in its place: an
+/// engine was `15447 (bun)` once and itself again 37 ms later (2026-12-28). Such a one is asked for again until its line
+/// is told or it has ended. One that ends just then never says it, and is waited for no longer than this.
+pub fn command_lines() -> Vec<String> {
+    let list = |of: &str| {
+        let which = if of.is_empty() { vec!["-A"] } else { vec!["-p", of] };
+        let listed = std::process::Command::new("/bin/ps").args(["-wwo", "pid=,stat=,command="]).args(which).output();
+        String::from_utf8_lossy(&listed.unwrap().stdout).into_owned()
+    };
+    command_lines_of(list)
+}
+
+/// The same by what `list` prints: of all, or of those it is given.
+pub fn command_lines_of(list: impl Fn(&str) -> String) -> Vec<String> {
+    let (mut told, mut rows) = (Vec::new(), list(""));
+    for _ in 0..40 {
+        let mut untold = Vec::new();
+        for row in rows.lines() {
+            let (pid, rest) = row.trim_start().split_once(' ').unwrap();
+            let (stat, command) = rest.trim_start().split_once(' ').unwrap_or((rest, ""));
+            match command.trim_start() {
+                _ if stat.starts_with('Z') => {}
+                command if command.starts_with('(') => untold.push(pid),
+                command => told.push(format!("{pid} {command}")),
+            }
+        }
+        if untold.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        rows = list(&untold.join(","));
+    }
+    told
+}
+
 /// Tall enough that every settings section, with its full option lists, is drawn without scrolling.
 pub const VIEWPORT: (f32, f32) = (960.0, 4000.0);
 pub const GENERATION: EngineGeneration = EngineGeneration::new(1);

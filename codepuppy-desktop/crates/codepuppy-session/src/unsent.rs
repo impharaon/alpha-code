@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
-use crate::outgoing::{LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
+use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::service::PreparedPrompt;
 use crate::{
     AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
@@ -350,6 +350,7 @@ impl PersistedOutgoing {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
+            chat_was: ChatWas::AtWork,
             has_begun: false,
             beside: BTreeSet::new(),
         }

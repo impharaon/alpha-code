@@ -396,6 +396,7 @@ impl SessionService {
             step => step,
         });
         record.place = OutgoingPlace::Here { prior_engine };
+        record.chat_was = self.snapshot.chat_is(&record);
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
         self.goes_on(key);
         self.snapshot.drafts.remove(key);
@@ -425,9 +426,7 @@ impl SessionService {
     pub(crate) fn goes_on(&mut self, key: &DraftKey) {
         for (id, record) in self.snapshot.outgoing.iter_mut().filter(|(_, record)| record.belongs_to_chat(key)) {
             self.outlived.remove(id);
-            if record.waits_for_user() {
-                record.retry_at_ms = None;
-            }
+            record.goes_on();
         }
     }
 

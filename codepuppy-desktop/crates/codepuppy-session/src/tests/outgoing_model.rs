@@ -13,7 +13,7 @@
 mod commands;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -32,14 +32,14 @@ use super::{ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
 use crate::on_its_way::{Repeated, Unclear};
 use crate::outgoing::{
-    ActiveStep, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe,
-    plan_outgoing_steps,
+    ActiveStep, ChatWas, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
+    QueuedProbe, plan_outgoing_steps,
 };
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PromptReceipt, SessionService};
 use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
 use crate::{
-    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SessionEffect, SubmissionRecord,
+    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SendWaits, SessionEffect, SubmissionRecord,
     SubmissionState, UnsentTexts,
 };
 
@@ -249,6 +249,7 @@ struct RecordDigest {
     is_replaced: bool,
     active_step: Option<ActiveStep>,
     waits: u8,
+    chat_was: ChatWas,
 }
 
 impl RecordDigest {
@@ -266,6 +267,7 @@ impl RecordDigest {
             is_replaced: rec.is_replaced,
             active_step: rec.active_step,
             waits: if rec.waits_for_user() { 2 } else { u8::from(!is_due) },
+            chat_was: rec.chat_was,
         }
     }
 }
@@ -812,13 +814,13 @@ impl World {
                     }
                     sent(next, unknown());
                 });
-                if !self.runs(engine) {
-                    return Ok(());
-                }
-                if self.fence_taken_back && !job.arrived {
+                let is_gone = !self.runs(engine);
+                if (is_gone || self.runs(engine) && self.fence_taken_back) && !job.arrived {
                     // It is looked at right before the message leaves.
                     let turned_back = PromptReceipt::held_back(HeldBack::OldFence);
                     ends(Event::TurnedBack, true, &mut |next| sent(next, turned_back.clone()));
+                }
+                if !self.runs(engine) || self.fence_taken_back && !job.arrived {
                     return Ok(());
                 }
                 let is_found = job.is_unclear && self.has(job.message) && !job.arrived;
@@ -962,6 +964,7 @@ impl World {
             next.queue = if keeps_queue { self.queue } else { 0 };
             next.sessions.engine_lost(self.generation());
             next.rests = next.record().is_some();
+            next.flush(fx, cache);
             out.push((Event::EngineLost { keeps_queue }, false, next));
         }
         Ok(())
@@ -1172,6 +1175,25 @@ impl Walked for World {
         {
             return says("B: an earlier one counts and is shown nowhere");
         }
+        if rec.waits_for_user() && rec.chat_was != ChatWas::AtWork {
+            return says("W: it waits for the user though nothing was at work before it");
+        }
+        // The page says that it goes out by itself, or that it waits for the user, and so it is however long that takes.
+        let snapshot = self.sessions.snapshot();
+        if rec.place.is_here() && rec.active_step.is_none() && is_wanted(rec) && !asks_for_it(rec) {
+            let world = OutgoingWorld {
+                now_ms: u64::MAX - 1,
+                current_engine: None,
+                engines: &snapshot.engines,
+                may_start: Some(true),
+                blocked_by_call: &|_, rec| snapshot.has_to_follow(rec, true),
+            };
+            let goes_on = !plan_outgoing_steps(&BTreeMap::from([(id.clone(), rec.clone())]), &world).is_empty();
+            let says_so = snapshot.waits_in(&rec.key, true).map(|waits| waits == SendWaits::Engine);
+            if says_so != Some(goes_on) {
+                return says("W: the page does not say what it waits for");
+            }
+        }
         let is_on_the_disk =
             self.disk_digest.last().is_some_and(|(_, _, intact)| intact) || self.disk_digest.has_intact_draft;
         if !self.drop_wished && !rec.place.is_here() && !is_delivered && !is_on_the_disk {
@@ -1197,7 +1219,7 @@ impl Walked for World {
 }
 
 /// The next steps of `sessions` while `engine` runs. What is sent behind a command waits for it, as the application has
-/// it (`record_has_to_follow`).
+/// it ([`Snapshot::has_to_follow`]).
 fn planned(
     sessions: &SessionService,
     now_ms: u64,
@@ -1210,9 +1232,7 @@ fn planned(
         current_engine: engine.map(|generation| LiveEngine { generation, fence_taken_back: false }),
         engines: &snapshot.engines,
         may_start: Some(may_start),
-        blocked_by_call: &|_, rec| {
-            rec.submission.session_id.as_ref().is_some_and(|chat| snapshot.call_in(chat).is_some())
-        },
+        blocked_by_call: &|_, rec| snapshot.has_to_follow(rec, true),
     };
     let mut steps = plan_outgoing_steps(&snapshot.outgoing, &world);
     // An engine comes by itself here: that step only says which model it is.
@@ -1829,6 +1849,49 @@ fn a_message_found_in_another_run_does_not_go_on_by_itself_when_its_engine_ends(
     let world = along(world, way.iter(), &fx, &mut cache);
     let next = world.follows(&fx, &mut cache).map(|next| next.len()).err();
     assert_eq!((next, world.record().map(OutgoingRecord::waits_for_user)), (None, Some(true)));
+}
+
+/// An engine is lost before it has the message, however far that had come. What the user sent once the page said that this
+/// engine does not speak any more is for the next one, and goes there without another press. Every other one is in the
+/// composer again, as that one is if the first engine that is started for it is lost as well, also where the user knew of
+/// the loss before, and its window is told once.
+#[test]
+fn a_message_no_engine_has_goes_to_the_next_or_is_back_in_the_composer_after_a_loss() {
+    use Event::{EngineLost, EngineStarts, Press, Pump, Saved, TakenIn, TurnedBack};
+    let lost = EngineLost { keeps_queue: false };
+    let ways: [&[Event]; 4] = [
+        &[Press, lost],
+        &[Press, Pump, lost, Saved(true)],
+        &[Press, Pump, Saved(true), lost],
+        &[Press, Pump, Saved(true), Pump, lost, TurnedBack],
+    ];
+    let is_back = |mut world: World, fx: &Fixture, way: &[Event]| {
+        let told = world.sessions.take_returned_queued();
+        let seen = (world.record().is_none(), world.drafts.open_intact, told);
+        assert_eq!(seen, (true, true, vec![fx.key_for(1)]), "{way:?}");
+    };
+    for way in ways {
+        let (fx, mut cache) = (Fixture::new(), DiskCache::default());
+        let at_rest = World::initial(0, TROUBLES, &fx, &mut cache);
+        let mut cut_off = at_rest.clone();
+        is_back(along(at_rest, way.iter(), &fx, &mut cache), &fx, way);
+
+        let snapshot = nothing_said(cut_off.generation(), EventSeq::new(cut_off.seq));
+        cut_off.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
+        cut_off.sessions.apply(Command::StreamDisconnected).unwrap();
+        if way.len() == 2 {
+            let known = [lost, Press, EngineStarts, lost];
+            is_back(along(cut_off.clone(), known.iter(), &fx, &mut cache), &fx, &known);
+        }
+        let mut goes_on = along(cut_off, way.iter(), &fx, &mut cache);
+        let seen = goes_on.record().map(|rec| (rec.place, rec.waits_for_user()));
+        assert_eq!(seen, Some((OutgoingPlace::Here { prior_engine: None }, false)), "{way:?}");
+        is_back(along(goes_on.clone(), [EngineStarts, lost].iter(), &fx, &mut cache), &fx, way);
+        // It was sent for this engine.
+        goes_on.rests = false;
+        let arrives = [EngineStarts, Pump, Saved(true), Pump, TakenIn];
+        assert_eq!(along(goes_on, arrives.iter(), &fx, &mut cache).queue, 1, "{way:?}");
+    }
 }
 
 #[test]

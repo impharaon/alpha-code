@@ -323,6 +323,7 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         ViewProps { submission: SubmissionState::Refused, ..typed("hi") },
         ViewProps { submission: SubmissionState::Held, ..typed("hi") },
         ViewProps { submission: SubmissionState::Follows, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Rests, ..typed("hi") },
         ViewProps { choosing_tier: true, os_sandbox: false, ..typed("hi") },
         ViewProps { plan: PlanView { is_on: true, locked: Some(text("现在不行")) }, tier: None, ..typed("hi") },
         ViewProps { elicitation: Some(question()), ..chat(Vec::new()) },
@@ -1240,6 +1241,21 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
     }
 }
 
+/// It says so where it stands. Nothing is at work for it, so the button sends what is written, and gives the message back
+/// where nothing is.
+#[test]
+fn a_message_that_waits_for_the_user_leaves_the_composer_free() {
+    let rests = ViewProps { submission: SubmissionState::Rests, ..typed("hi") };
+    let mut rt = runtime(&rests);
+    assert!(find(&rt, HELD).is_none() && find(&rt, STOP).is_none());
+    assert_eq!(does(&mut rt, &rests, SEND), Some(FeatureAction::Send));
+    let emptied = ViewProps { draft: String::new(), ..rests };
+    let mut rt = runtime(&emptied);
+    assert!(find(&rt, HELD).is_none() && find(&rt, SEND).is_none());
+    assert_eq!(does(&mut rt, &emptied, STOP), Some(FeatureAction::Stop));
+    assert_eq!(intent_action(&emptied, ENTER), None);
+}
+
 #[test]
 fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
     let refused = ViewProps { submission: SubmissionState::Refused, ..typed("再试一次") };
@@ -1256,14 +1272,18 @@ fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
 }
 
 #[test]
-fn an_unconfirmed_send_is_only_checked_while_the_draft_stays_editable() {
+fn an_unconfirmed_send_keeps_nobody_from_sending_and_is_looked_up_only_with_a_press() {
     let props = ViewProps { submission: SubmissionState::Reconciling, locale: Locale::EnUs, ..typed("hi") };
     let mut rt = runtime(&props);
     assert!(!element(&rt, COMPOSER).disabled && shows(&rt, "hi"), "the draft stays editable");
-    assert_eq!((label(&rt, SEND).as_str(), element(&rt, SEND).disabled), ("Checking", true));
+    assert_eq!((label(&rt, SEND).as_str(), element(&rt, SEND).disabled), ("Send", false));
     assert!(find(&rt, REJECTED).is_none(), "an unconfirmed send is not called refused");
-    assert!(find(&rt, RECONCILING).is_some());
-    assert_eq!(intent_action(&props, ENTER), None, "nothing is sent twice");
+    let page = view(&props);
+    let notice = page.component::<codepuppy_ui::components::ComposerNotice>(RECONCILING).unwrap();
+    assert!(!notice.is_busy, "nobody looks yet");
+    assert_eq!(does(&mut rt, &props, SEND), Some(FeatureAction::Send));
+    assert_eq!(intent_action(&props, ENTER), Some(FeatureAction::Send));
+    assert_eq!(intent_action(&ViewProps { draft: text(" "), ..props.clone() }, ENTER), None);
     assert_eq!(does(&mut rt, &props, "conversation/reconcile"), Some(FeatureAction::ReconcileNow));
     assert_eq!(intent_action(&typed("hi"), Command::ConversationReconcile.into()), None);
 }

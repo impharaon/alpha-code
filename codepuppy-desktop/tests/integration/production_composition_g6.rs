@@ -1251,8 +1251,8 @@ fn node() -> ManagedNodeRuntime {
 
 /// How many processes of this machine run `entry`.
 fn processes_of(entry: &Path) -> usize {
-    let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
-    String::from_utf8_lossy(&listed.stdout).matches(entry.to_str().unwrap()).count()
+    let entry = entry.to_str().unwrap();
+    support::command_lines().iter().map(|line| line.matches(entry).count()).sum()
 }
 
 /// The live proof behind the wiring: Production on the activator the application uses, whose

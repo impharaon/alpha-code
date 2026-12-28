@@ -1415,9 +1415,8 @@ mod on_a_managed_engine {
         fs::write(folder.join("two words.py"), "y = 3\n").unwrap();
         open("two words.py");
         bench.hears(OPENED, |_| bench.heard(OPENED).len() == 3);
-        poll_until(&host, "what it said last", |host| {
-            row(host).as_deref() == Some("pyright · 本机缺少程序 pyright-langserver")
-        });
+        let missing = "pyright · Program pyright-langserver is not installed on this computer";
+        poll_until(&host, "what it said last", |host| row(host).as_deref() == Some(missing));
         let item = feature_customization::ItemRef { id: pid("acme:pyright"), scope: InstallScope::Global };
         host.customization_action(window, feature_customization::FeatureAction::ToggleEnabled { item, enabled: false })
             .unwrap();

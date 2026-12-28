@@ -1247,6 +1247,46 @@ fn a_change_is_owed_to_its_account_until_it_took_effect() {
     }
 }
 
+/// The application dies while the cloud makes a new one: the schedule that may be there by then is not taken away as
+/// nobody's, the next start asks for the same one again, and it is there once.
+#[test]
+fn a_new_one_in_the_cloud_is_there_once_after_a_crash_while_it_was_made() {
+    use crate::runner::{CloudCreateReply, InFlightCloudWishes, OpenCloudWishAction, TaskOptions};
+
+    let harness = Harness::at(START);
+    let a = account("acct_a");
+    harness.engine.set_account(Some(a.clone()));
+    let mut service = hourly_in_the_cloud(&harness);
+    let task = AutomationTask { id: automation("auto_new"), ..service.task(&automation("auto_1")).unwrap().clone() };
+    let options = TaskOptions::default();
+    let make = CloudWish::Make { task: Box::new(task.clone()), project: None, options, in_cloud: true };
+    let owed = service.accept_change(make, Some(a.clone()), &harness.ctx()).unwrap();
+    let begun = |service: &mut AutomationService| {
+        let begun = service.begin_change(&owed, Some(owner()), false, &harness.ctx()).unwrap();
+        let BeginCloudWish::Open(open) = begun else { panic!("{begun:?}") };
+        let OpenCloudWishAction::CreateSchedule { attempt, id, purpose, .. } = open.action else { panic!("{open:?}") };
+        (attempt, id, purpose)
+    };
+    let (lost, ..) = begun(&mut service);
+
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let record = |service: &AutomationService| {
+        service.cloud_ledger_record(owner(), harness.clock.now_utc(), InFlightCloudWishes::default()).unwrap()
+    };
+    assert_eq!((record(&service).orphans, service.is_owed(&owed)), (Vec::new(), true));
+    let (attempt, id, purpose) = begun(&mut service);
+    let reply = CloudCreateReply::Made(Box::new(place("sch_new")));
+    let made = CloudWishAnswer::Created { attempt, account: a, id, purpose, reply };
+    let heard = ChangeHeard { is_current: true, ..ChangeHeard::default() };
+    assert!(service.settle_change(&owed, Some(made), heard, &harness.ctx()).0.is_ok());
+
+    let service = AutomationService::load(&harness.storage).unwrap();
+    let there = service.tasks().filter(|known| known.id == task.id).count();
+    let record = record(&service);
+    let (adopted, goes) = record.partition_orphans(|id, tasks| tasks.values().any(|kept| &kept.automation == id));
+    assert_eq!((there, service.is_owed(&owed), adopted, goes.len()), (1, false, vec![lost], 0));
+}
+
 #[test]
 fn changes_of_one_automation_go_one_after_the_other_and_the_last_word_counts() {
     let harness = Harness::at(START);

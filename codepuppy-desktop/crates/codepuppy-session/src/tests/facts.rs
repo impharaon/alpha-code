@@ -6,7 +6,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{InstallCall, InstallStage, PromptDelivery};
 
 use super::session;
 use super::timeline::{generation, live, mid, pid};
@@ -195,12 +195,19 @@ fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPay
     })
 }
 
+fn install(name: &str) -> InstallCall {
+    let source = Some(String::from("catalog"));
+    let (request, package, stage) = (None, None, InstallStage::Submitted);
+    InstallCall { name: String::from(name), source, request, package, is_for_project: false, stage }
+}
+
 #[test]
 fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when() {
     let said = CallFacts {
         time: span(1_000, 13_000),
         purpose: Some(String::from("列出文件 token=abc123")),
         error: Some(String::from("no such file\nsk-0123456789")),
+        install: Some(Box::new(install("GitHub token=abc123"))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
                 model: codepuppy_contracts::models::EngineModelRef {
@@ -240,6 +247,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
     assert_eq!(facts.error, Some(format!("no such file sk-{REDACTED}")));
     assert_eq!(facts.subagent, said.subagent);
+    assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
     let (about, facts) = shown(ToolOrigin::Mcp);
     assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
 }

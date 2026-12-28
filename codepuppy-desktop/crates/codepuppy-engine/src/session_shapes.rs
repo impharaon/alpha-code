@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use crate::attached;
 
+mod installs;
 mod writes;
 pub(crate) use writes::writes_of;
 
@@ -282,6 +283,8 @@ pub(crate) struct ToolReport<'a> {
     pub display: Option<&'a ToolDisplay>,
     pub input: Option<&'a Value>,
     pub metadata: Option<&'a Value>,
+    /// What it told the model.
+    pub content: Option<&'a [Value]>,
     pub status: ToolCallStatus,
     pub time: Span,
     pub error: Option<&'a Value>,
@@ -300,11 +303,15 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
-    let ToolReport { name, display, input, metadata, status, time, error } = report;
+    let ToolReport { name, display, input, metadata, content, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
     let error = error.and_then(|error| text(error, "message")).map(str::to_owned);
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
+    });
+    let said = || content?.iter().find_map(|item| text(item, "text"));
+    let install = display.filter(|_| origin == ToolOrigin::Plugin).and_then(|_| {
+        installs::install_call(tool, input, metadata, error.as_deref().or_else(said), status).map(Box::new)
     });
     let is_subagent = matches!(origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2)
         && namespace.is_empty()
@@ -325,7 +332,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, subagent },
+        facts: CallFacts { time, purpose: purpose(input), error, install, subagent },
     }))
 }
 
@@ -388,7 +395,9 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     let began = moment(&time, "ran").or_else(|| moment(&time, "created"));
     let time = Span { began, ended: moment(&time, "completed") };
     let (input, metadata, error) = (Some(&state.input), Some(&state.metadata), state.error.as_ref());
-    part(tool_part_id(&id), tool_payload(ToolReport { name: &name, display, input, metadata, status, time, error })?)
+    let content = Some(state.content.as_slice());
+    let report = ToolReport { name: &name, display, input, metadata, content, status, time, error };
+    part(tool_part_id(&id), tool_payload(report)?)
 }
 
 /// Nobody works on the calls in `messages` any more. What became of one that had begun is unknown, and one that was

@@ -19,6 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::InstallCall;
 use serde::Deserialize;
 
 use crate::timeline::Span;
@@ -255,6 +256,8 @@ pub struct CallFacts {
     pub purpose: Option<String>,
     /// Why it did not work, in the words of the tool.
     pub error: Option<String>,
+    /// What a call says that looks for an extension or installs one.
+    pub install: Option<Box<InstallCall>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
 }
@@ -350,11 +353,15 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, subagent } = report.facts;
+        let CallFacts { time, purpose, error, install, subagent } = report.facts;
         let facts = CallFacts {
             time,
             purpose: told(purpose),
             error: told(error),
+            install: install.filter(|_| redacted_reason.is_none()).map(|install| {
+                let name = card_text(&install.name, MAX_TOOL_TITLE_CHARS);
+                Box::new(InstallCall { name, ..*install })
+            }),
             subagent: subagent.filter(|_| redacted_reason.is_none()),
         };
         let summary = said(&report.summary);

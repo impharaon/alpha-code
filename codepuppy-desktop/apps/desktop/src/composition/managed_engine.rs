@@ -335,6 +335,8 @@ impl ManagedEngineConfig {
 struct Given {
     /// The platform's endpoint, while there is a credential that goes with it.
     platform: Option<EndpointUrl>,
+    /// Of the entries of the connectors; `None` where they could not be told.
+    connectors: Option<Sha256Digest>,
     /// Of the whole table; `None` for one without the entries of the connectors.
     table: Option<Sha256Digest>,
 }
@@ -406,6 +408,7 @@ impl CredentialSources {
     /// The credentials of `models` under the names the engine looks them up by, and those of
     /// `connectors`. `None` when two of them claim one name: one would be read for the other.
     fn table(&self, models: ModelAccess, connectors: Vec<CredentialRefEntry>) -> Option<(CredentialsTable, Given)> {
+        let of_connectors = CredentialsTable::new(connectors.clone()).ok()?.digest();
         let mut entries = connectors;
         let mut add = |name: &str, value| -> Option<()> {
             entries.push(CredentialRefEntry::new(self.path(name)?, value, CredentialUse::Inline).ok()?);
@@ -426,7 +429,7 @@ impl CredentialSources {
             add(PLATFORM_CREDENTIAL, access.credential.unwrap_or_else(|| Redacted::new(String::new())))?;
         }
         let table = CredentialsTable::new(entries).ok()?;
-        let given = Given { platform, table: Some(table.digest()) };
+        let given = Given { platform, connectors: Some(of_connectors), table: Some(table.digest()) };
         Some((table, given))
     }
 }
@@ -495,6 +498,8 @@ struct KnownEngine {
 struct Handed {
     /// The last one that was sent, which says nothing yet of what the engine works by.
     last: Given,
+    /// Those of its connectors in the one it was to load its configuration by last: it reads them only then.
+    loads: Option<Sha256Digest>,
     /// The number of the last one that was pushed.
     revision: u64,
     /// The word of the engine that it works by that one, until it was heard, and since when it is due.
@@ -632,7 +637,8 @@ impl KnownEngine {
         let revision = handed.revision.saturating_add(1);
         let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
         let pushed = Arc::new(pushed.map_err(|_| NoTable)?);
-        *handed = Handed { last: given, revision, receipt: Some((Arc::clone(&pushed), Instant::now())) };
+        (handed.last, handed.revision) = (given, revision);
+        handed.receipt = Some((Arc::clone(&pushed), Instant::now()));
         Ok(pushed)
     }
 
@@ -674,11 +680,12 @@ impl KnownEngine {
         }
     }
 
-    /// Whether it was sent the table that counts now, or nothing is sent to it any more.
+    /// Whether it was sent the table that counts now and was to load what its connectors have there, or nothing is sent to
+    /// it any more. Whoever sent it the table may have had another reason.
     fn was_told(&self, sources: &CredentialSources) -> bool {
         let handed = lock(&self.handed);
         match self.table(sources) {
-            Ok((_, given)) => handed.last == given || self.is_gone(),
+            Ok((_, given)) => handed.last == given && handed.loads == given.connectors || self.is_gone(),
             Err(NoTable) => self.is_gone(),
         }
     }
@@ -689,6 +696,8 @@ impl KnownEngine {
             match self.push(sources) {
                 Ok(pushed) if pushed.wait(CREDENTIALS_RECEIPT) == RevisionDelivery::Applied => {
                     let reload = HostNotice::Reload(EngineReload::Credentials { revision: pushed.revision() });
+                    let mut handed = lock(&self.handed);
+                    handed.loads = handed.last.connectors;
                     self.running.get().map(|(process, _)| process.notify(&reload));
                     return;
                 }
@@ -2037,7 +2046,9 @@ impl ManagedEngineActivator {
         let whole = connectors.is_ok();
         let table = sources.table(models, connectors.unwrap_or_default());
         let (credentials, mut given) = table.ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
-        given.table.take_if(|_| !whole);
+        if !whole {
+            (given.connectors, given.table) = (None, None);
+        }
         let mut known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
@@ -2053,7 +2064,7 @@ impl ManagedEngineActivator {
             opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
-            handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
+            handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
@@ -2774,7 +2785,12 @@ pub(crate) mod tests {
             opened: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
-            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            handed: Mutex::new(Handed {
+                last: Given { platform: None, connectors: None, table: None },
+                loads: None,
+                revision: 0,
+                receipt: None,
+            }),
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),

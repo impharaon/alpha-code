@@ -258,6 +258,46 @@ fn what_was_changed_after_a_press_without_an_answer_is_sent_as_it_is_now() {
     assert_eq!(left.request_id, unheard.request_id, "the first one is still to be asked about");
 }
 
+/// Changes of code are read from the project the user chooses. Without them nothing is sent, and the same changes of
+/// the same project are asked for again as they were when the cloud never answered for them.
+#[test]
+fn changes_of_code_go_out_as_they_are_in_the_project_and_the_same_ones_are_one_wish() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let (id, form) = TaskForm::catalog_entry(&published("cloud:code-review"), None).unwrap();
+    assert_eq!((id.as_str(), form.takes_changes(), form.fields.len()), ("cloud:code-review", true, 0));
+    let nothing = BTreeMap::new();
+    assert_eq!(form.lacks(&nothing), None, "there is nothing to fill in");
+    let lost = || Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout });
+    let taken = |name: &str| Ok(CloudAnswer::Accepted { job: job(name) });
+    let bare = form.prepare(&nothing, &h.account.current()).unwrap();
+    assert!(bare.lacks_changes() && bare.needs_folder());
+    assert_eq!(send(&h, &service, (bare.clone(), "/work/a"), lost()), Err(DomainError::InvalidCall));
+    assert_eq!(h.transport.send_count(), 0);
+
+    let in_folder = |folder: &str| CanonicalDirectory::new(folder).unwrap();
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    let first = bare.with_changes("-one\n+two\n", &in_folder("/work/a")).unwrap();
+    send(&h, &service, (first, "/work/a"), lost()).unwrap();
+    let body: Value = serde_json::from_slice(h.transport.sent(0).body()).unwrap();
+    assert_eq!((&body["kind"], &body["input"]), (&json!("code-review"), &json!({ "diff": "-one\n+two\n" })));
+    let unheard = service.activity(&account(1)).pop().unwrap();
+    let pressed = |changes: &str, folder: &str| {
+        let next = form.prepare_or_reask(&nothing, Some(&unheard), &h.account.current()).unwrap();
+        assert!(next.lacks_changes() && next.needs_folder(), "the user chooses again");
+        next.with_changes(changes, &in_folder(folder)).unwrap()
+    };
+    let key = |at: usize| h.transport.sent(at).idempotency_key().cloned();
+    send(&h, &service, (pressed("-one\n+three\n", "/work/a"), "/work/a"), taken("job_2")).unwrap();
+    send(&h, &service, (pressed("-one\n+two\n", "/work/b"), "/work/b"), taken("job_3")).unwrap();
+    send(&h, &service, (pressed("-one\n+two\n", "/work/a"), "/work/a"), taken("job_1")).unwrap();
+    assert!(
+        key(1) != key(0) && key(2) != key(0),
+        "other changes, and those of another project, are tasks of their own"
+    );
+    assert_eq!((key(3), service.activity(&account(1)).len()), (key(0), 3));
+}
+
 /// Two windows have the same form filled in alike and each a folder of its own. The first press gets no answer before
 /// the second one is sent: they stay two tasks, each with the folder it was pressed for.
 #[test]

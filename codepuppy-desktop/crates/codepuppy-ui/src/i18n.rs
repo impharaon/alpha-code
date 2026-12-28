@@ -1563,6 +1563,22 @@ messages! {
         zh: "没能打开这个文件夹，请重新选择。",
         en: "This folder could not be opened. Choose another one."
     }
+    CloudReviewStart = "cloud.review.start" { zh: "发送 Git 代码改动", en: "Send Git changes" }
+    CloudReviewProject = "cloud.review.project" {
+        zh: "选择要审查的项目目录",
+        en: "Pick the project directory to review"
+    }
+    CloudReviewScope = "cloud.review.scope" { zh: "审查范围: {}", en: "Review scope: {}" }
+    CloudReviewUncommitted = "cloud.review.uncommitted" { zh: "未提交的改动", en: "uncommitted changes" }
+    CloudReviewLastCommit = "cloud.review.last-commit" { zh: "最近一次提交", en: "last commit" }
+    CloudReviewNothing = "cloud.review.nothing" {
+        zh: "没有找到可审查的代码改动：当前没有未提交的改动，也没有可用的最近一次提交改动。",
+        en: "No code changes were found to review: there are no uncommitted changes or available changes from the most recent commit."
+    }
+    CloudReviewUnread = "cloud.review.unread" {
+        zh: "无法读取所选项目的 Git 改动。请确认选择的是 Git 仓库并且可以读取。",
+        en: "Git changes could not be read from the selected project. Make sure it is a readable Git repository."
+    }
     CloudKindResearch = "cloud.kind.research" { zh: "调研", en: "Research" }
     CloudKindReview = "cloud.kind.review" { zh: "代码审查", en: "Code review" }
     CloudKindDocs = "cloud.kind.docs" { zh: "写文档", en: "Documentation" }

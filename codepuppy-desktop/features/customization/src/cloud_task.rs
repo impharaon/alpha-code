@@ -179,6 +179,10 @@ pub struct CloudTaskView {
     pub verdict: Option<CloudTaskVerdict>,
     /// The platform said nothing of the cost, so the form says how it is charged.
     pub tells_cost: bool,
+    /// What its button says, where that is not that a task is started.
+    pub start: Option<Message>,
+    /// What the task works on, which nobody filled in.
+    pub works_on: Option<String>,
     /// What still has to be filled in.
     pub waits_for: Option<String>,
     pub step: CloudTaskStep,
@@ -376,7 +380,8 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
         children.push(account(index, &task.account));
     }
     children.extend(task.verdict.as_ref().filter(|_| !task.is_busy()).map(|own| verdict(index, own)));
-    let mut ways = beside(index, task);
+    let works_on = task.works_on.clone().map(|what| Text::new(of("works-on"), what).size(TextSize::Small).secondary());
+    let mut ways: Vec<Node> = works_on.into_iter().map(Node::from).chain(beside(index, task)).collect();
     if task.can_dismiss {
         ways.push(
             Button::ghost(format!("{DISMISS}#{index}"), Message::CommonClear).sm().press((DISMISS, index)).into(),
@@ -386,7 +391,7 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
         let label = match task.step {
             CloudTaskStep::Sending => Message::CloudTaskSending,
             CloudTaskStep::Running { .. } => Message::CloudTaskRunning,
-            CloudTaskStep::Open | CloudTaskStep::Done { .. } => Message::CloudTaskStart,
+            CloudTaskStep::Open | CloudTaskStep::Done { .. } => task.start.unwrap_or(Message::CloudTaskStart),
         };
         let start = Button::primary(cloud_task_start(index), label).enabled(task.is_open());
         let start = start.blocked(task.waits_for.clone().filter(|_| task.is_open()).map(ChoiceLabel::Text));

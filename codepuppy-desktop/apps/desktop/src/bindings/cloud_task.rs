@@ -10,7 +10,9 @@ use codepuppy_cloud::{
     TaskField, TaskForm, Verdict,
 };
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
+use codepuppy_platform::filesystem::ReviewOf;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, grouped};
+use codepuppy_workspace::GitError;
 use feature_customization::cloud_task::{
     CloudTaskCancel, CloudTaskControl, CloudTaskFailure, CloudTaskField, CloudTaskGate, CloudTaskStep,
     CloudTaskVerdict, CloudTaskView, CloudTaskWay,
@@ -31,6 +33,17 @@ pub(crate) fn unknown_send() -> CloudTaskFailure {
 
 pub(crate) fn no_folder() -> CloudTaskFailure {
     trouble(Message::CloudTaskNoFolder, None)
+}
+
+/// Why there are no changes of code to send; `None` when there is nothing that changed.
+pub(crate) fn no_changes(failure: Option<&GitError>) -> CloudTaskFailure {
+    let words = match failure {
+        None => Message::CloudReviewNothing,
+        Some(GitError::Missing) => Message::WorkspaceGitMissing,
+        Some(GitError::TooLarge) => Message::CloudTaskTooLarge,
+        Some(_) => Message::CloudReviewUnread,
+    };
+    trouble(words, None)
 }
 
 /// What a code of the platform means for whoever wants a task (`cloud-failure-copy.ts`).
@@ -69,16 +82,24 @@ pub(crate) fn stop_failure(came: &Stopping) -> Option<CloudTaskFailure> {
 
 /// What came of a task that was to be sent.
 pub(crate) enum Sent {
-    Taken(RequestId),
+    Taken {
+        request: RequestId,
+        /// Which changes of a project went with it, where it takes those.
+        reviewed: Option<ReviewOf>,
+    },
     Failed(CloudTaskFailure),
     /// Its account has left: nobody is there to be told.
     Left,
     Error(CloudError),
 }
 
-pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, catalog: &I18nCatalog) -> Sent {
+pub(crate) fn sent(
+    outcome: Result<DispatchOutcome, CloudError>,
+    reviewed: Option<ReviewOf>,
+    catalog: &I18nCatalog,
+) -> Sent {
     Sent::Failed(match outcome {
-        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken(request_id),
+        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken { request: request_id, reviewed },
         Ok(DispatchOutcome::Refused { failure, .. }) => refused(&failure),
         Ok(DispatchOutcome::NotReceived { .. }) => trouble(Message::CloudTaskUnreachable, None),
         Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Sent::Left,
@@ -367,6 +388,8 @@ pub(crate) fn standalone_view(run: &RunActivity, is_copied: bool, is_stop_asked:
         account: Vec::new(),
         verdict: None,
         tells_cost: false,
+        start: None,
+        works_on: None,
         waits_for: None,
         step,
         failure,
@@ -404,6 +427,14 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
         account: told.map(account).unwrap_or_default(),
         verdict: said.filter(|_| !page.is_quiet).and_then(|own| verdict(&own.said, catalog)),
         tells_cost: said.is_none_or(|own| own.said == AdmissionSaid::Nothing),
+        start: form.takes_changes().then_some(Message::CloudReviewStart),
+        works_on: page.reviewed.map(|of| {
+            let of = match of {
+                ReviewOf::Uncommitted => Message::CloudReviewUncommitted,
+                ReviewOf::LastCommit => Message::CloudReviewLastCommit,
+            };
+            catalog.filled(Message::CloudReviewScope, catalog.text(of))
+        }),
         waits_for,
         step,
         failure: page.failure.clone().or(came),

@@ -583,6 +583,13 @@ thread_local! {
     static TEST_SEEN_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Which changes [`WorkspaceGit::to_review`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewOf {
+    Uncommitted,
+    LastCommit,
+}
+
 /// The git changes of one workspace: what the working tree holds against what is staged.
 ///
 /// The user's own git runs in the workspace's directory with a named environment, so a `GIT_DIR` of
@@ -644,6 +651,24 @@ impl WorkspaceGit {
             found.insert(path, change);
         }
         Ok(found.into_values().collect())
+    }
+
+    /// What somebody is to look through: everything that is not committed, or the last commit where nothing is open.
+    /// `None` when there is neither. A file git was never told of is in neither, and is not handed on.
+    pub fn to_review(&self) -> Result<Option<(ReviewOf, String)>, GitError> {
+        self.inside_a_repository()?;
+        let compared = |what: &str| {
+            let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", what, "--"];
+            let (status, printed) = self.run(&args, GIT_READ_TIMEOUT)?;
+            Ok(status.success().then(|| String::from_utf8_lossy(&printed).into_owned()))
+        };
+        let open = compared("HEAD")?.ok_or(GitError::Refused)?;
+        if !open.trim().is_empty() {
+            return Ok(Some((ReviewOf::Uncommitted, open)));
+        }
+        // The first commit follows on none.
+        let last = compared("HEAD~1..HEAD")?.filter(|last| !last.trim().is_empty());
+        Ok(last.map(|last| (ReviewOf::LastCommit, last)))
     }
 
     /// The unified diff of one changed file. A file of bytes that are not text has no hunks.

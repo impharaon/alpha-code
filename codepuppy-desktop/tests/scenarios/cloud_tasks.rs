@@ -33,9 +33,9 @@ use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::tool_display::{OwnTools, TrustedBindingSet};
-use codepuppy_ui::Message;
 use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Message};
 use serde_json::{Value, json};
 
 use entrypoints::*;
@@ -45,12 +45,16 @@ use support::*;
 const WINDOW: (f32, f32) = (1280.0, 2600.0);
 /// What stands before the name of a cloud task in the key of its card.
 const ABILITY: &str = "customization/offer/package:cloud-tasks/";
-/// The forms of `package:cloud-tasks`, in the order of the page: a question, then code and the type of a document.
+/// The forms of `package:cloud-tasks`, in the order of the page: the review, which has no fields, then a question, then
+/// code and the type of a document.
+const REVIEW: &str = "cloud-task/start#0";
 const QUESTION: &str = "cloud-task/field-00";
 const CODE: &str = "cloud-task/field-01";
-const START: &str = "cloud-task/start#0";
-const START_DOCS: &str = "cloud-task/start#1";
-const CANCEL: &str = "cloud-task/cancel#0";
+const START: &str = "cloud-task/start#1";
+const START_DOCS: &str = "cloud-task/start#2";
+const CANCEL: &str = "cloud-task/cancel#1";
+const AGAIN: &str = "cloud-task/1:failure-way";
+const DISMISS: &str = "cloud-task/dismiss#1";
 const ACTIVITY: &str = "app/activity";
 const DISPATCH: &str = "POST /v1/cloud/jobs";
 const ADMISSION: &str = "GET /v1/cloud/account-status";
@@ -202,8 +206,8 @@ fn a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder()
     assert!(reads(&rt, &run.display().to_string()) && reads(&rt, "Three things."), "{:?}", drawn(&rt));
     let answer = std::fs::read_to_string(run.join("artifacts/answer.md")).unwrap();
     assert!(answer.starts_with("Three things.") && answer.contains("https://example.com/news"), "{answer}");
-    press(&mut rt, "cloud-task/file#0");
-    press(&mut rt, "cloud-task/file#1");
+    press(&mut rt, "cloud-task/file#1000");
+    press(&mut rt, "cloud-task/file#1001");
     settled(&mut rt);
     let opened = applications.0.lock().unwrap().clone();
     assert_eq!(opened, ["artifacts/answer.md", "artifacts/report.md"].map(|file| run.join(file)));
@@ -213,6 +217,76 @@ fn a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder()
     assert_eq!(dispatched(&world).len(), 2);
     assert_eq!(value(&rt, CODE), "fn main() {}");
     world.nothing_left_this_computer();
+}
+
+/// The changes of a project go out as git has them, what is not committed first and else the last commit, and the page
+/// says which. What there is no change to send of is said, and nothing is sent. A review nobody heard of is the same
+/// one when the same changes are chosen again.
+#[test]
+fn a_review_sends_the_changes_of_the_chosen_project_and_says_which() {
+    let world = World::new("cloud-review");
+    let (_host, mut rt) = opened_on(&world);
+    let home = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = home.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let choose = |rt: &mut Runtime<WindowShell>, folder: Option<&Path>| {
+        press(rt, REVIEW);
+        refresh(rt);
+        let (_, options) = rt.file_dialog().unwrap_or_else(|| panic!("no project is asked for: {:?}", page(rt)));
+        assert_eq!(options.title, said(rt, Message::CloudReviewProject));
+        rt.resolve_file_dialog(folder.map(Path::to_owned)).unwrap();
+        settled(rt);
+    };
+    let git = |args: &[&str]| {
+        let run = std::process::Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"])
+            .args(args)
+            .current_dir(&project)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{args:?}: {run:?}");
+    };
+    assert!(tells(&rt, Message::CloudReviewStart), "{:?}", page(&rt));
+    choose(&mut rt, None);
+    choose(&mut rt, Some(&project));
+    assert!(tells(&rt, Message::CloudReviewUnread), "a folder without git: {:?}", page(&rt));
+    git(&["init", "-q"]);
+    std::fs::write(project.join("main.rs"), "fn one() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    choose(&mut rt, Some(&project));
+    assert!(tells(&rt, Message::CloudReviewNothing), "{:?}", page(&rt));
+    assert_eq!(world.platform.count(DISPATCH), 0);
+
+    let scope = |rt: &Runtime<WindowShell>, of: Message| {
+        let catalog = I18nCatalog::new(host_of(rt).window(id_of(rt)).unwrap().locale);
+        reads(rt, &catalog.filled(Message::CloudReviewScope, catalog.text(of)))
+    };
+    std::fs::write(project.join("main.rs"), "fn two() {}\n").unwrap();
+    std::fs::write(project.join("notes.txt"), "mine alone\n").unwrap();
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost, Fate::Lost, Fate::Lost].into());
+    choose(&mut rt, Some(&project));
+    assert!(tells(&rt, Message::CloudTaskUnknownSend), "{:?}", page(&rt));
+    choose(&mut rt, Some(&project));
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), world.platform.count(DISPATCH)), (1, 4), "the same changes are one review");
+    let diff = sent[0]["input"]["diff"].as_str().unwrap();
+    assert!(diff.contains("-fn one() {}\n+fn two() {}\n") && !diff.contains("mine alone"), "{diff}");
+    assert_eq!(sent[0]["kind"], json!("code-review"));
+    assert!(scope(&rt, Message::CloudReviewUncommitted), "{:?}", page(&rt));
+    done(&world, "job_acct_a_1", vec![("art_report", "review.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+    assert!(tells(&rt, Message::CloudTaskDone), "{:?}", page(&rt));
+    let kept = project.join(".codepuppy/runs/job_acct_a_1/artifacts/review.md");
+    assert_eq!(std::fs::read(kept).unwrap(), REPORT);
+
+    git(&["commit", "-qam", "second"]);
+    choose(&mut rt, Some(&project));
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), sent[1]["input"]["diff"].as_str().unwrap().contains("+fn two() {}")), (2, true));
+    assert!(scope(&rt, Message::CloudReviewLastCommit), "{:?}", page(&rt));
 }
 
 /// Nobody hears whether the cloud took the task. It is asked for under its key until somebody does, and pressed
@@ -1117,7 +1191,7 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
         page(&rt)
     );
     assert!(
-        element(&rt, "cloud-task/0:failure-way").is_some() && tells(&rt, Message::CommonRetry),
+        element(&rt, AGAIN).is_some() && tells(&rt, Message::CommonRetry),
         "task page must offer the existing Retry button backed by hurry: {:?}",
         page(&rt)
     );
@@ -1136,7 +1210,7 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
     // Restore write permission and press the Retry button on the page WITHOUT advancing clock:
     // hurry() clears the 2s backoff immediately and delivers all files.
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
-    press(&mut rt, "cloud-task/0:failure-way");
+    press(&mut rt, AGAIN);
     settled(&mut rt);
 
     assert!(tells(&rt, Message::CloudTaskDone), "pressing Retry must deliver the due run: {:?}", page(&rt));
@@ -1244,17 +1318,16 @@ fn i45_partial_delivery_shows_arrived_pieces_keeps_form_free_and_recovers_retry_
     press(&mut rt, "app/package/all/package:cloud-tasks");
     settled(&mut rt);
 
-    let recovered_after_restart =
-        tells(&rt, Message::WorkspaceFileNoPermission) && element(&rt, "cloud-task/0:failure-way").is_some();
+    let recovered_after_restart = tells(&rt, Message::WorkspaceFileNoPermission) && element(&rt, AGAIN).is_some();
 
     // Restore readability on `blocked_second`; if Retry is recovered, press it right on the page.
     std::fs::set_permissions(&blocked_second, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let retried_after_restart = if element(&rt, "cloud-task/0:failure-way").is_some() {
-        press(&mut rt, "cloud-task/0:failure-way");
+    let retried_after_restart = if element(&rt, AGAIN).is_some() {
+        press(&mut rt, AGAIN);
         settled(&mut rt);
         tells(&rt, Message::CloudTaskDone)
             && !tells(&rt, Message::WorkspaceFileNoPermission)
-            && element(&rt, "cloud-task/0:failure-way").is_none()
+            && element(&rt, AGAIN).is_none()
             && std::fs::read(folder_one.join(".codepuppy/runs/job_acct_a_1/artifacts/art_second-second.md"))
                 .ok()
                 .as_deref()
@@ -1365,10 +1438,10 @@ fn i45_quota_exceeded_from_storage_surfaces_disk_full_on_page_and_recovers_on_re
         "#10: QuotaExceeded in WorkspaceFileStore must surface as Message::WorkspaceDiskFull on page: {:?}",
         page(&rt)
     );
-    assert!(element(&rt, "cloud-task/0:failure-way").is_some(), "Retry button must be shown");
+    assert!(element(&rt, AGAIN).is_some(), "Retry button must be shown");
 
     quota_exceeded.store(false, Ordering::SeqCst);
-    press(&mut rt, "cloud-task/0:failure-way");
+    press(&mut rt, AGAIN);
     settled(&mut rt);
 
     assert!(tells(&rt, Message::CloudTaskDone), "{:?}", page(&rt));
@@ -1412,12 +1485,12 @@ fn i46_p0_3_unheard_task_returns_on_page_after_restart_and_resends_same_key_and_
         "persisted input must be restored on the page after restart"
     );
     assert!(
-        element(&rt, "cloud-task/0:failure-way").is_some(),
+        element(&rt, AGAIN).is_some(),
         "page must offer Retry to ask again under the same idempotency key: {:?}",
         page(&rt)
     );
 
-    press(&mut rt, "cloud-task/0:failure-way");
+    press(&mut rt, AGAIN);
     settled(&mut rt);
     assert!(is_running(&rt), "asking again must reattach the accepted running job: {:?}", page(&rt));
     assert_eq!(
@@ -1468,10 +1541,10 @@ fn i46_p0_8_failed_delivery_stays_across_restart_with_reason_and_button_until_pu
         page(&rt)
     );
     assert!(reads(&rt, "Three things."), "arrived answer must stay shown across restart: {:?}", page(&rt));
-    assert!(element(&rt, "cloud-task/0:failure-way").is_some(), "Retry button must stay across restart");
-    assert!(element(&rt, "cloud-task/dismiss#0").is_some(), "put-aside button must be offered");
+    assert!(element(&rt, AGAIN).is_some(), "Retry button must stay across restart");
+    assert!(element(&rt, DISMISS).is_some(), "put-aside button must be offered");
 
-    press(&mut rt, "cloud-task/dismiss#0");
+    press(&mut rt, DISMISS);
     settled(&mut rt);
     assert!(!tells(&rt, Message::CloudTaskSaveFailed), "putting it aside clears the failed row: {:?}", page(&rt));
 

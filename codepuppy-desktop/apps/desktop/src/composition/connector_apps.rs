@@ -413,16 +413,68 @@ impl ConnectorApps {
     // ── the tasks ────────────────────────────────────────────────────────────────────────────
 
     /// Asks the engine of `generation` for the tasks of `chat`.
-    fn look_for_tasks(&self, generation: EngineGeneration, chat: &SessionId) {
+    fn look_for_tasks(self: &Arc<Self>, generation: EngineGeneration, chat: &SessionId) {
         let question = ConnectorQuestion::Tasks { session: chat.as_str().to_owned() };
         let tasks = self.ask(generation, &question, |_| self.engine.running_generation() == Some(generation));
         let Some(tasks) = tasks.and_then(|tasks| tasks.read_as::<Vec<ConnectorTask>>()) else { return };
-        let is_news = {
-            let mut state = lock(&self.state);
-            tasks.into_iter().fold(false, |news, task| state.tasks.put(generation, task) | news)
-        };
-        if is_news {
+        for task in tasks {
+            self.is_told(generation, task);
+        }
+    }
+
+    /// The engine of `generation` has `task`, which the user may want ended.
+    fn is_told(self: &Arc<Self>, generation: EngineGeneration, task: ConnectorTask) {
+        let id = task.owner.id();
+        if lock(&self.state).tasks.put(generation, task) {
             self.is_news();
+        }
+        self.tell_end(&id);
+    }
+
+    /// Has the connector of the task `id` told that the user wants it ended, if that is due.
+    fn tell_end(self: &Arc<Self>, id: &str) {
+        let Some((generation, owner)) = lock(&self.state).tasks.end_due(id) else { return };
+        let task = id.to_owned();
+        let tells = move |apps: &Arc<Self>| {
+            let question = ConnectorQuestion::CancelTask { owner };
+            let runs = || apps.engine.running_generation() == Some(generation);
+            let is_told = apps.ask(generation, &question, |_| runs()).is_some();
+            lock(&apps.state).tasks.end_answered(&task, is_told);
+            apps.is_news();
+            // It may have come back meanwhile.
+            apps.tell_end(&task);
+        };
+        if !self.beside("task", tells) {
+            lock(&self.state).tasks.end_failed(id);
+        }
+    }
+
+    /// Has an engine take up the task `id` of `chat` that the user wants ended. One is started for it if none runs.
+    fn take_up(self: &Arc<Self>, id: &str, chat: SessionId) {
+        let task = id.to_owned();
+        let takes_up = move |apps: &Arc<Self>| {
+            let demand = EngineDemand::user("conversation.connector");
+            let open =
+                |engine: &EngineConnectionHandle| (engine.identity().key.generation, engine.open_folder_of(&chat));
+            if let Some((generation, Ok(_))) = apps.engine.on_connection(demand, open) {
+                let is_known = || lock(&apps.state).tasks.is_of(&task, generation);
+                apps.patiently(
+                    generation,
+                    || !is_known(),
+                    || {
+                        apps.look_for_tasks(generation, &chat);
+                        is_known().then_some(())
+                    },
+                );
+                if is_known() {
+                    return;
+                }
+            }
+            lock(&apps.state).tasks.end_failed(&task);
+            apps.is_news();
+        };
+        if !self.beside("task", takes_up) {
+            lock(&self.state).tasks.end_failed(id);
         }
     }
 
@@ -474,9 +526,7 @@ impl ConnectorAppsPort for SharedApps {
         let is_of = |of: &Source, directory: &str| of.generation == generation && of.directory == directory;
         match news {
             ConnectorNews::TaskChanged { directory, task } => {
-                if lock(&self.0.state).tasks.put(generation, (*task).clone()) {
-                    self.0.is_news();
-                }
+                self.0.is_told(generation, (*task).clone());
                 if task.is_out_of_reach() {
                     self.0.reach(generation, directory, &task);
                 }
@@ -518,17 +568,14 @@ impl ConnectorAppsPort for SharedApps {
     }
 
     fn end_task(&self, id: &str) {
-        let Some(generation) = self.0.engine.running_generation() else { return };
         let Some(owner) = lock(&self.0.state).tasks.end(id) else { return };
-        let task = id.to_owned();
-        let asks = move |apps: &Arc<ConnectorApps>| {
-            let question = ConnectorQuestion::CancelTask { owner };
-            apps.ask(generation, &question, |_| apps.engine.running_generation() == Some(generation));
-            lock(&apps.state).tasks.end_answered(&task);
-            apps.is_news();
-        };
-        if !self.0.beside("task", asks) {
-            lock(&self.0.state).tasks.end_answered(id);
+        let runs = self.0.engine.running_generation();
+        match runs.filter(|runs| lock(&self.0.state).tasks.is_of(id, *runs)) {
+            Some(_) => self.0.tell_end(id),
+            None => match SessionId::new(owner.session) {
+                Ok(chat) => self.0.take_up(id, chat),
+                Err(_) => lock(&self.0.state).tasks.end_failed(id),
+            },
         }
     }
 

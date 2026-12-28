@@ -651,7 +651,7 @@ fn an_installation_in_the_fence_ends_with_its_engine() {
     left(true);
 }
 
-/// What RubyGems has, and loads, in a folder it installs into (`Gem::REPOSITORY_SUBDIRECTORIES`).
+/// What RubyGems has in a folder it installs into (`Gem::REPOSITORY_SUBDIRECTORIES`).
 const IN_GEMS: [&str; 7] = ["build_info", "cache", "doc", "extensions", "gems", "plugins", "specifications"];
 
 /// Where the installation or change `command` goes for a user who tells their tools `told`, with stand-ins for the

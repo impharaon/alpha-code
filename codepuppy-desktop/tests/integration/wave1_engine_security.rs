@@ -2714,6 +2714,8 @@ mod launch_inputs {
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
             codepuppy_permissions::egress_documents::{EgressDialResult, EgressLogRecord, EgressPassRecord, read_log},
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
+            codepuppy_permissions::free_writes::OpenPlace,
+            codepuppy_permissions::write_locations::WriteLocations,
             codepuppy_platform::proxy::Way as NetworkWay,
             codepuppy_session::timeline::ExecutionStatus,
             codepuppy_ui::components::Text,
@@ -3629,9 +3631,19 @@ mod launch_inputs {
             let (policy, layout) = (bench.root.compose().policy, bench.layout());
             let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
             let mut known: Value = serde_json::from_str(&read(layout.path(LayoutKey::WriteLocations))).unwrap();
-            known.as_object_mut().unwrap().remove("were_open").unwrap();
+            for allows_nothing in ["were_open", "asked_for"] {
+                known.as_object_mut().unwrap().remove(allows_nothing).unwrap();
+            }
             let documents = PolicyDocument::ALL.iter().map(|document| read(policy.path(*document)));
             documents.chain([known.to_string()]).collect()
+        }
+
+        /// Whether it is on record that a fence may have had `folder` open.
+        #[cfg(target_os = "macos")]
+        fn was_open(bench: &Bench, folder: &CanonicalDirectory) -> bool {
+            let known = std::fs::read(bench.layout().path(LayoutKey::WriteLocations)).unwrap();
+            let known: WriteLocations = serde_json::from_slice(&known).unwrap();
+            known.were_open().contains(&OpenPlace::Folder(folder.as_str().to_owned()))
         }
 
         /// BR-07, BR-09 and BR-10: the engine is told where the caches are, and its fence opens them and the places
@@ -3694,6 +3706,7 @@ mod launch_inputs {
             // The engine goes on with the fence it had, or never says: nothing was granted then.
             extension.takes_fences("failed");
             assert_eq!(grant(&one), Err(MutationFailure::definite(FenceGrantFailure::Refused)));
+            assert!(!was_open(&bench, &one), "it says that it has it closed");
             extension.takes_fences("silence");
             let unconfirmed = |outcome: &Result<(), MutationFailure<FenceGrantFailure>>| {
                 matches!(outcome, Err(MutationFailure::Ambiguous { cause: AmbiguousCause::Timeout, .. }))
@@ -3701,6 +3714,7 @@ mod launch_inputs {
             let waited = Instant::now();
             assert!(unconfirmed(&grant(&one)));
             assert!(waited.elapsed() < Duration::from_secs(8));
+            assert!(was_open(&bench, &one), "nobody knows");
             assert_eq!((told().len(), on_disk(&bench)), (2, said.clone()));
 
             // The same answer given again.

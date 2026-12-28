@@ -1791,7 +1791,7 @@ pub(super) mod tests {
         ] {
             let (request, call) = (ApprovalRequestId::new(command).unwrap(), PartId::new(command).unwrap());
             ask(&host, &session, command);
-            host.core.borrow().approvals.lock().bind_call(&request, Some(call.clone()));
+            host.core.borrow().approvals.lock().note(&request, |pending| pending.call = Some(call.clone()));
             let unconfirmed = ApprovalError::from(codepuppy_permissions::DomainError::ReplyUnconfirmed);
             assert_eq!(host.answer_approval(window, ApprovalAnswer::AllowAlways), Err(unconfirmed.into()));
             assert_eq!(

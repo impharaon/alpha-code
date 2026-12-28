@@ -19,6 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
+use serde::Deserialize;
 
 use crate::timeline::Span;
 
@@ -283,6 +284,32 @@ pub enum ToolProvenance {
     ThirdParty,
 }
 
+impl ToolProvenance {
+    const fn of(authority: &ToolAuthority, origin: ToolOrigin) -> Self {
+        match (authority, origin) {
+            (ToolAuthority::CodepuppyCloud { .. }, _) => Self::CodepuppyCloud,
+            (ToolAuthority::CodepuppyBundled { .. }, ToolOrigin::Mcp) => Self::Connector,
+            (ToolAuthority::CodepuppyBundled { .. }, _) => Self::Builtin,
+            (ToolAuthority::NotAsserted, ToolOrigin::Mcp | ToolOrigin::Plugin) => Self::ThirdParty,
+            (ToolAuthority::NotAsserted, ToolOrigin::Builtin | ToolOrigin::BuiltinV2 | ToolOrigin::Host) => {
+                Self::Builtin
+            }
+        }
+    }
+
+    /// Whose `tool` of `origin` is by the authority a request for it states. The gate asks before the call has a card,
+    /// and what it states there is what the card gets: it is verified alike.
+    pub fn stated(
+        origin: ToolOrigin,
+        tool: &CanonicalToolId,
+        stated: &serde_json::Value,
+        trusted: &TrustedToolBindings,
+    ) -> Self {
+        let claimed = ToolAuthority::deserialize(stated).unwrap_or(ToolAuthority::NotAsserted);
+        Self::of(&verify_authority(origin, tool, claimed, trusted), origin)
+    }
+}
+
 /// The card of one tool call as the timeline keeps it (ADR-041 `ToolDisplaySnapshotV1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolDisplaySnapshotV1 {
@@ -347,15 +374,7 @@ impl ToolDisplaySnapshotV1 {
 
     /// The badge for this card's verified authority and origin.
     pub const fn provenance(&self) -> ToolProvenance {
-        match (&self.authority, self.origin) {
-            (ToolAuthority::CodepuppyCloud { .. }, _) => ToolProvenance::CodepuppyCloud,
-            (ToolAuthority::CodepuppyBundled { .. }, ToolOrigin::Mcp) => ToolProvenance::Connector,
-            (ToolAuthority::CodepuppyBundled { .. }, _) => ToolProvenance::Builtin,
-            (ToolAuthority::NotAsserted, ToolOrigin::Mcp | ToolOrigin::Plugin) => ToolProvenance::ThirdParty,
-            (ToolAuthority::NotAsserted, ToolOrigin::Builtin | ToolOrigin::BuiltinV2 | ToolOrigin::Host) => {
-                ToolProvenance::Builtin
-            }
-        }
+        ToolProvenance::of(&self.authority, self.origin)
     }
 
     pub const fn is_metadata_only(&self) -> bool {

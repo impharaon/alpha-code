@@ -318,7 +318,9 @@ impl Containers {
             match *opening {
                 // Somebody is waiting for the same.
                 Some(until) if until > Instant::now() => until,
-                _ if may_open(around.is_asked_for, self.has_answered.load(Ordering::SeqCst)) && (self.plan.opens)() => {
+                _ if may_open(state, around.is_asked_for, self.has_answered.load(Ordering::SeqCst))
+                    && (self.plan.opens)() =>
+                {
                     *opening.insert(Instant::now() + OPENS_WITHIN)
                 }
                 _ => return Err(NotMade::docker(DockerFault::NotRunning)),

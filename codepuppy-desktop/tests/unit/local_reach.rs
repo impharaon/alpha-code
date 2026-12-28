@@ -524,6 +524,32 @@ fn docker_that_the_user_closed_is_opened_by_a_use_and_by_nothing_else() {
     assert_eq!(launches.close(), EndState::Ended);
 }
 
+/// Whether Docker is here could not be read. Nothing the engine does by itself opens it then; a use of the connector does.
+#[test]
+fn docker_that_may_not_be_here_is_opened_by_a_use_and_by_nothing_else() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bench = Bench::new("unclear");
+    let applications = bench.folder.join("Applications");
+    docker::installed_in(&applications);
+    let described = applications.join("Docker.app/Contents/Info.plist");
+    fs::set_permissions(&described, fs::Permissions::from_mode(0o000)).unwrap();
+    let (socket, playing) = (bench.socket(), Arc::new(Mutex::new(None)));
+    let played = Arc::clone(&playing);
+    let launches = bench.launches(bench.reach(move || {
+        let docker = PlayedDocker::at(&socket, calendar);
+        docker.change(has_image);
+        *lock(&played) = Some(docker);
+        true
+    }));
+    let opened = || bench.opened.load(Ordering::SeqCst);
+    let by_itself = is_started(&contain_beside(&launches, "by itself", &Engine::new(), false, &|_| false));
+    let before = opened();
+    let used = is_started(&contain(&launches, "used", &Engine::new()));
+    assert_eq!(((by_itself, before), (used, opened())), ((false, 0), (true, 1)));
+    assert_eq!(launches.close(), EndState::Ended);
+}
+
 /// Docker keeps the containers it had when it was quit.
 #[test]
 fn what_was_running_when_docker_was_quit_goes_once_it_answers_again() {

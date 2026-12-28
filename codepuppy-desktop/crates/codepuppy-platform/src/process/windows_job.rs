@@ -34,6 +34,7 @@ const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_MORE_DATA: i32 = 234;
+const ERROR_INVALID_WINDOW_HANDLE: i32 = 1400;
 
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -149,23 +150,29 @@ unsafe extern "system" {
 }
 
 unsafe extern "system" fn collect_visible_window_pid(hwnd: isize, lparam: isize) -> Bool {
-    let mut pid = 0u32;
-    // SAFETY: `hwnd` comes from `EnumWindows`, `pid` is writable, and `lparam` is `visible_window_pids`'s set.
-    if unsafe { IsWindowVisible(hwnd) } != 0 && {
-        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-        pid != 0
-    } {
-        // SAFETY: `EnumWindows` invokes this callback synchronously on the current thread.
-        unsafe { (&mut *(lparam as *mut BTreeSet<u32>)).insert(pid) };
+    // SAFETY: `hwnd` comes from `EnumWindows`.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
     }
+    let mut pid = 0u32;
+    // SAFETY: `pid` is writable.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    if tid == 0 || pid == 0 {
+        // A window that closed concurrently (`ERROR_INVALID_WINDOW_HANDLE`) is gone; any other
+        // error aborts `EnumWindows` so `visible_window_pids` reports `None` (unknown).
+        return Bool::from(io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_WINDOW_HANDLE));
+    }
+    // SAFETY: `EnumWindows` invokes this callback synchronously on the current thread.
+    unsafe { (&mut *(lparam as *mut BTreeSet<u32>)).insert(pid) };
     1
 }
 
-fn visible_window_pids() -> BTreeSet<u32> {
+/// Processes owning a visible top-level window, or `None` when enumeration failed (never an empty set).
+fn visible_window_pids() -> Option<BTreeSet<u32>> {
     let mut pids = BTreeSet::new();
     // SAFETY: `collect_visible_window_pid` only accesses `pids` during this synchronous call.
-    unsafe { EnumWindows(collect_visible_window_pid, (&raw mut pids) as isize) };
-    pids
+    let ok = unsafe { EnumWindows(collect_visible_window_pid, (&raw mut pids) as isize) };
+    (ok != 0).then_some(pids)
 }
 
 fn set_job_limit_flags(job: Handle, limit_flags: u32) -> io::Result<()> {
@@ -347,20 +354,25 @@ impl WindowsJob {
         None
     }
 
-    /// Live headless members of this job; takes `KILL_ON_JOB_CLOSE` off when only windowed ones remain.
+    /// Live headless members of this job, or `None` when the job or window list could not be read.
+    /// Clears `KILL_ON_JOB_CLOSE` whenever any live member owns a visible window or the window list
+    /// could not be read so closing the job handle never kills an unverified user window.
     fn headless_members(&self) -> Option<Vec<u32>> {
         if self.active_processes()? == 0 {
             return Some(Vec::new());
         }
-        let visible = visible_window_pids();
+        let Some(visible) = visible_window_pids() else {
+            let _ = set_job_limit_flags(self.job.0, 0);
+            return None;
+        };
         let live: Vec<u32> = self
             .job_pids()?
             .into_iter()
             .filter(|&p| self.open_in_job(p, PROCESS_QUERY_LIMITED_INFORMATION).is_some())
             .collect();
         let (headless, windowed): (Vec<u32>, Vec<u32>) = live.into_iter().partition(|p| !visible.contains(p));
-        if headless.is_empty() && !windowed.is_empty() {
-            let _ = set_job_limit_flags(self.job.0, 0);
+        if !windowed.is_empty() {
+            set_job_limit_flags(self.job.0, 0).ok()?;
         }
         Some(headless)
     }
@@ -369,14 +381,38 @@ impl WindowsJob {
         self.headless_members().is_none_or(|headless| !headless.is_empty())
     }
 
+    pub(super) fn kill_leader_if_headless(&self) -> io::Result<()> {
+        let Some(visible) = visible_window_pids() else {
+            let _ = set_job_limit_flags(self.job.0, 0);
+            return Err(io::Error::other("visible window list could not be read"));
+        };
+        if visible.contains(&self.leader_pid) {
+            let _ = set_job_limit_flags(self.job.0, 0);
+            return Ok(());
+        }
+        if let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+            && creation_ticks(h.0) == Some(self.leader_creation)
+        {
+            // SAFETY: `h.0` is verified in this job with matching creation ticks and confirmed headless.
+            if unsafe { TerminateProcess(h.0, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn signal(&self, force: bool, timeout: Duration) -> TreeSignal {
         match self.headless_members() {
             Some(headless) if headless.is_empty() => return TreeSignal::Gone,
-            None if force => return TreeSignal::Failed,
-            _ => {}
+            None => return TreeSignal::Failed,
+            Some(_) => {}
         }
         if !force {
-            if !visible_window_pids().contains(&self.leader_pid)
+            let Some(visible) = visible_window_pids() else {
+                let _ = set_job_limit_flags(self.job.0, 0);
+                return TreeSignal::Failed;
+            };
+            if !visible.contains(&self.leader_pid)
                 && let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION)
                 && creation_ticks(h.0) == Some(self.leader_creation)
             {

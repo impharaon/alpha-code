@@ -653,7 +653,7 @@ impl ProcessTree for SpawnedWindowsTree {
     }
 
     fn kill_leader(&mut self) -> io::Result<()> {
-        self.child.kill()
+        self.job.kill_leader_if_headless()
     }
 
     fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal {

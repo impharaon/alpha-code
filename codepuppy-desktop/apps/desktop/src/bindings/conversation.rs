@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, InboxItemId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
+    CanonicalDirectory, ConnectorCallRef, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, ToolLocation,
+    ToolOrigin,
 };
 use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -15,11 +16,13 @@ use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, FailureCause,
     PromptDelivery,
 };
+use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskStatus};
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
 use codepuppy_platform::package_managers::Work;
+use codepuppy_preview::connector_view_of;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -40,12 +43,12 @@ use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
-    ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
-    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
-    ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState, TimeView,
-    TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView,
-    TurnErrorView, TurnView, ViewProps, WaitsFor,
+    ConnectorCallView, ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl,
+    ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView,
+    InlineApprovalView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView,
+    ParentView, ProviderView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState,
+    TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView,
+    ToolSourceView, ToolStatusView, TurnErrorView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -307,13 +310,13 @@ fn model_name(models: &ModelsSnapshot, model: &EngineModelRef) -> String {
 }
 
 /// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
-fn timeline_row(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> TimelineRowView {
+fn timeline_row(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_writing: bool) -> TimelineRowView {
     TimelineRowView {
         part: row.part.id.clone(),
         message: row.message.id.clone(),
         is_users: row.message.role == MessageRole::User,
         begins_turn: row.begins_turn(),
-        item: timeline_item(row, calls, is_writing),
+        item: timeline_item(row, chat, calls, is_writing),
     }
 }
 
@@ -367,10 +370,69 @@ fn tool_card(
         },
         time: time(tool.facts.time),
         expanded: folds(tool).then(|| calls.opened.contains(id)),
+        connector_calls: Vec::new(),
+        tasks: Vec::new(),
     }
 }
 
-fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> TimelineItemView {
+/// A call of a connector in the `chat`, with the name of its view.
+fn connector_call(chat: &SessionId, call: &ConnectorCallRef) -> ConnectorCallView {
+    let view = call.view.as_ref().and_then(|_| connector_view_of(chat, &call.call_id));
+    ConnectorCallView {
+        call: call.call_id.clone(),
+        tool: sanitize(&call.tool, MAX_TOOL_TITLE_CHARS),
+        view: view.map(|view_id| PreviewResourceRef::McpAppView { view_id }),
+    }
+}
+
+/// The most characters a card has of what a connector says of a task.
+const MAX_TASK_WORDS: usize = 500;
+
+/// How `task` stands. What is over is over, whatever the connection is; of what goes on, the first that the user
+/// should know.
+fn task_view(task: &ConnectorTask) -> TaskView {
+    let words = |words: &Option<String>| {
+        let words = sanitize(words.as_deref()?, MAX_TASK_WORDS);
+        (!words.is_empty()).then_some(words)
+    };
+    let (is_done, status_message) = (task.status == TaskStatus::Completed, words(&task.status_message));
+    TaskView {
+        id: task.owner.id(),
+        state: match (task.status, task.connection) {
+            (TaskStatus::Completed, _) => TaskStateView::Done,
+            (TaskStatus::Failed, _) => TaskStateView::Failed,
+            (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
+            _ if task.cancel_requested => TaskStateView::Cancelling,
+            (TaskStatus::InputRequired, _) => TaskStateView::NeedsInput,
+            (_, TaskConnection::Reconnecting) => TaskStateView::Reconnecting,
+            (_, TaskConnection::NeedsAuth) => TaskStateView::NeedsSignIn,
+            (TaskStatus::Working, TaskConnection::Connected) => TaskStateView::Working,
+        },
+        percent: task.presentation.percent.filter(|_| !task.status.is_over()),
+        detail: match task.status {
+            TaskStatus::Completed | TaskStatus::Cancelled => None,
+            TaskStatus::Failed => status_message,
+            TaskStatus::Working | TaskStatus::InputRequired => words(&task.input_error).or(status_message),
+        },
+        result: if is_done { words(&task.presentation.result_summary) } else { None },
+        made: match is_done {
+            true => task.presentation.artifacts.iter().map(|made| sanitize(&made.name, MAX_TASK_WORDS)).collect(),
+            false => Vec::new(),
+        },
+    }
+}
+
+/// Puts each of `tasks` under the call it goes on after.
+pub fn show_tasks(rows: &mut [TimelineRowView], tasks: &[ConnectorTask]) {
+    for row in rows {
+        let TimelineItemView::ToolCard(card) = &mut row.item else { continue };
+        let calls = &card.connector_calls;
+        let of_it = tasks.iter().filter(|task| calls.iter().any(|call| call.call == task.owner.call));
+        card.tasks = of_it.map(task_view).collect();
+    }
+}
+
+fn timeline_item(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
             MessageRole::User => match codepuppy_session::said(&text.text) {
@@ -387,7 +449,10 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
             is_streaming: is_writing,
         },
         PartContent::ToolCall(call) => {
-            TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, row.message.facts.model.as_ref(), calls))
+            let model = row.message.facts.model.as_ref();
+            let card = tool_card(&row.part.id, &call.display, model, calls);
+            let connector_calls = call.display.facts.connector_calls.iter().map(|call| connector_call(chat, call));
+            TimelineItemView::ToolCard(ToolCardView { connector_calls: connector_calls.collect(), ..card })
         }
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
             url: attachment.url.clone(),
@@ -478,7 +543,7 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let shown = rows.into_iter().enumerate().map(|(index, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
-        timeline_row(row, calls, is_writing)
+        timeline_row(row, &viewport.session, calls, is_writing)
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -1292,7 +1357,7 @@ mod tests {
         let told = |rows: std::ops::Range<usize>| {
             let calls =
                 Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
-            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, calls, false));
+            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))
         };
@@ -1420,7 +1485,7 @@ mod tests {
             let models = ModelsSnapshot::initial(AccountEpoch::new(1));
             let calls =
                 Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
-            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, calls, false));
+            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
             let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             say_when_plans_return(&mut page, |_| 480, &I18nCatalog::new(Locale::ZhCn));
             assert_eq!(retries(&chat), Some(RetryView { attempt: 3, cause: Some(FailureCause::TooOften) }));
@@ -1569,6 +1634,44 @@ mod tests {
         let proven = AskerView::Own(Message::StepFromBuiltin);
         assert_eq!(asked(Some(Message::StepFromBuiltin)), uses("click", proven));
         assert_eq!(asked(None), uses("click", of("codepuppy-computer-use")));
+    }
+
+    #[test]
+    fn a_task_says_first_what_the_user_should_know_of_it() {
+        // As `McpTasks.viewOf` (`packages/core/src/mcp/tasks.ts`) tells it, with `change`.
+        let shown = |change: Value| {
+            let mut told = json!({
+                "owner": {
+                    "serverKey": "k", "taskId": "t", "sessionID": "ses_1", "messageID": "msg_1", "toolCallID": "c1",
+                },
+                "status": "working", "statusMessage": "第 2 页\n共 5 页", "transport": "connected", "cancelRequested": false,
+                "revision": 1,
+                "presentation": {
+                    "title": "draw", "serverName": "飞书", "progress": { "completed": 2, "total": 5 },
+                    "resultSummary": "画好了", "artifacts": [{ "name": "图.svg", "uri": "ui://x" }],
+                },
+            });
+            told.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            task_view(&serde_json::from_value(told).unwrap())
+        };
+        let working = shown(json!({}));
+        assert_eq!((working.id.as_str(), working.state, working.percent), ("k/t", TaskStateView::Working, Some(40)));
+        assert_eq!((working.detail.as_deref(), working.result, working.made.len()), (Some("第 2 页 共 5 页"), None, 0));
+        let state = |change| shown(change).state;
+        assert_eq!(state(json!({ "transport": "reconnecting" })), TaskStateView::Reconnecting);
+        assert_eq!(state(json!({ "transport": "needs-auth" })), TaskStateView::NeedsSignIn);
+        let waits = json!({ "status": "input_required", "transport": "needs-auth", "inputError": "答不了" });
+        assert_eq!((state(waits.clone()), shown(waits).detail.as_deref()), (TaskStateView::NeedsInput, Some("答不了")));
+        let ending = json!({ "status": "input_required", "cancelRequested": true });
+        assert_eq!(state(ending), TaskStateView::Cancelling);
+        // What is over is over, whatever was asked for before.
+        let done = shown(json!({ "status": "completed", "cancelRequested": true, "transport": "reconnecting" }));
+        assert_eq!((done.state, done.percent, done.detail), (TaskStateView::Done, None, None));
+        assert_eq!((done.result.as_deref(), done.made), (Some("画好了"), vec![String::from("图.svg")]));
+        let failed = shown(json!({ "status": "failed", "statusMessage": "纸用完了" }));
+        assert_eq!((failed.state, failed.detail.as_deref()), (TaskStateView::Failed, Some("纸用完了")));
+        assert_eq!((failed.result, failed.made.len()), (None, 0));
+        assert_eq!(state(json!({ "status": "cancelled" })), TaskStateView::Cancelled);
     }
 
     #[test]

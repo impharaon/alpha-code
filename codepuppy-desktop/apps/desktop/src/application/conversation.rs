@@ -1567,6 +1567,7 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::CancelTask(id) => return self.core.borrow_mut().end_connector_task(window, &id),
             ConversationAction::OpenBlock { info, source } => {
                 let mut core = self.core.borrow_mut();
                 return core.open_answer_block(window, info, &source);

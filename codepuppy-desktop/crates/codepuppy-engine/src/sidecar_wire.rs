@@ -49,6 +49,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::connector_runtime::ConnectorNews;
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
 mod connectors;
@@ -196,6 +197,8 @@ pub mod kind {
     pub const DOCUMENT_VERIFY_RECEIPT: &str = "codepuppy.document.runtime.verify.receipt";
     pub const DOCUMENT_CHECK_READY: &str = "codepuppy.document.check-ready";
     pub const DOCUMENT_CHECK_ADMISSION: &str = "codepuppy.document.check-admission";
+    // The connectors of the running engine (`packages/ext/host/main/mcp-runtime-message.ts`).
+    pub const CONNECTOR_EVENT: &str = "codepuppy.mcp-runtime.event";
 }
 
 /// Why a message could not be built, decoded or answered.
@@ -1757,6 +1760,8 @@ pub enum SidecarInbound {
     HubInstall(Box<HubInstallRequest>),
     SkillConsent(Box<SkillConsentRequest>),
     VideoUnderstand(Box<VideoUnderstandRequest>),
+    /// What happened at the connectors.
+    Connectors(Box<ConnectorNews>),
 }
 
 impl SidecarInbound {
@@ -1799,7 +1804,8 @@ impl SidecarInbound {
             | Self::CredentialsPublished(_)
             | Self::Reloaded(_)
             | Self::FenceRevised(_)
-            | Self::FolderReady(_) => return None,
+            | Self::FolderReady(_)
+            | Self::Connectors(_) => return None,
         })
     }
 }
@@ -1955,6 +1961,13 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             SidecarInbound::FenceRevised(FenceRevisionAnswer { revision, failure })
         }
         kind::PACKAGE_LOCATION_READY => SidecarInbound::FolderReady(uncorrelated(control)?),
+        kind::CONNECTOR_EVENT => {
+            #[derive(Deserialize)]
+            struct ConnectorEventBody {
+                event: ConnectorNews,
+            }
+            SidecarInbound::Connectors(Box::new(uncorrelated::<ConnectorEventBody>(control)?.event))
+        }
         kind::UNFENCE => SidecarInbound::Unfence(uncorrelated(control)?),
         kind::NETWORK_ACTIVITY => SidecarInbound::NetworkActivity(family2::<NetworkActivityBody>(control)?.into()),
         kind::NETWORK_SNAPSHOT => SidecarInbound::NetworkActivity(whole::<NetworkSnapshotBody>(control)?.into()),

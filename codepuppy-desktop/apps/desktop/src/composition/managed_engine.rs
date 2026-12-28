@@ -999,6 +999,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::Reloaded(_)
         | SidecarInbound::FenceRevised(_)
         | SidecarInbound::FolderReady(_)
+        | SidecarInbound::Connectors(_)
         | SidecarInbound::LaunchChanged(_)
         | SidecarInbound::LaunchEnded { .. }
         | SidecarInbound::PinnedFileCancelled { .. }
@@ -1162,6 +1163,11 @@ impl SidecarHost for EngineDesk {
                     engine.launches.ended(holding, &identity);
                 }
                 (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::Connectors(news), _) => {
+                    if let Some(answers) = self.answers.get() {
+                        answers.connectors_told(generation, *news);
+                    }
+                }
                 (SidecarInbound::CloudCallCancelled { request }, _) => {
                     if let Some(answers) = self.answers.get() {
                         answers.cancel_cloud_call(generation, request);

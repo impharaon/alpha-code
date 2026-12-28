@@ -201,7 +201,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     let said = CallFacts {
         time: span(1_000, 13_000),
         purpose: Some(String::from("列出文件 token=abc123")),
-        error: Some(crate::tool_result::error("no such file\nsk-0123456789")),
+        error: Some(Box::new(crate::tool_result::error("no such file\nsk-0123456789"))),
         cause: Some(Box::new(FailureCause::BrokeOff)),
         result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
@@ -214,6 +214,12 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             }),
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
+        connector_calls: vec![codepuppy_contracts::entities::ConnectorCallRef {
+            call_id: String::from("call_1"),
+            connector: String::from("飞书"),
+            tool: String::from("draw"),
+            view: None,
+        }],
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -241,11 +247,14 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         "a call that failed is still about something"
     );
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
-    assert_eq!(facts.error, Some(format!("no such file\nsk-{REDACTED}").as_str().into()));
+    assert_eq!(facts.error, Some(Box::new(format!("no such file\nsk-{REDACTED}").as_str().into())));
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!(facts.subagent, said.subagent);
     let (about, facts) = shown(ToolOrigin::Mcp);
-    assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
+    // Which calls they were is said of a stranger too: what goes on after one is told by that.
+    let connector_calls = said.connector_calls;
+    let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
+    assert_eq!((about.as_str(), facts), ("", nothing_else));
 }
 
 #[test]

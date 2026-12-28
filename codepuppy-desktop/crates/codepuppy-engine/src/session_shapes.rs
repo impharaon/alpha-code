@@ -337,7 +337,15 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, cause: cause.map(Box::new), result, subagent },
+        facts: CallFacts {
+            time,
+            purpose: purpose(input),
+            error: error.map(Box::new),
+            cause: cause.map(Box::new),
+            result,
+            subagent,
+            connector_calls: Vec::new(),
+        },
     }))
 }
 

@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod connector_view;
 mod content;
 mod convert;
 mod image;
@@ -33,6 +34,7 @@ mod service;
 mod sheet;
 
 pub use answer::{answer_block, answer_language};
+pub use connector_view::{call_of_view, connector_view_of};
 pub use content::{
     Carrier, ContentFacts, ContentKind, MediaFormat, OfficeFormat, PageFormat, RichBlockKind, classify, is_document,
     kind_of_extension, kind_of_media_type, opens_in_editor,

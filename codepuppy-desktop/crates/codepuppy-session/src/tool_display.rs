@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{
-    CanonicalToolId, RiskClassification, SessionId, ToolAuthority, ToolLocation, ToolOrigin,
+    CanonicalToolId, ConnectorCallRef, RiskClassification, SessionId, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -256,13 +256,16 @@ pub struct CallFacts {
     /// What it is for, in the words of the model.
     pub purpose: Option<String>,
     /// Why it did not work, in the words of the tool, as [`crate::tool_result::error`] has them.
-    pub error: Option<Excerpt<str>>,
+    pub error: Option<Box<Excerpt<str>>>,
     /// Why, as far as that is known.
     pub cause: Option<Box<FailureCause>>,
     /// What it gave, as [`crate::tool_result`] makes it for the tools whose steps show it.
     pub result: Option<Box<StepResult>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
+    /// The calls of connectors in it. They say who was called and nothing of what was said, so a card that hides that
+    /// has them too.
+    pub connector_calls: Vec<ConnectorCallRef>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -356,7 +359,7 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, cause, result, subagent } = report.facts;
+        let CallFacts { time, purpose, error, cause, result, subagent, connector_calls } = report.facts;
         let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
@@ -366,6 +369,7 @@ impl ToolDisplaySnapshotV1 {
             cause: cause.filter(|cause| is_shown || **cause == FailureCause::NotAnswered),
             result: result.filter(|_| is_shown),
             subagent: subagent.filter(|_| is_shown),
+            connector_calls,
         };
         let summary = said(&report.summary);
         Self {
@@ -423,7 +427,7 @@ impl ToolDisplaySnapshotV1 {
     /// under the same redaction. One that vouches for nothing has no text of its own and takes back
     /// none. A finished call never returns to running, and one that never ran is not unknown to the host because it is
     /// to the next engine.
-    pub fn merge_update(&mut self, later: Self) {
+    pub fn merge_update(&mut self, mut later: Self) {
         if self.status.is_terminal() && !later.status.is_terminal() {
             return;
         }
@@ -439,6 +443,10 @@ impl ToolDisplaySnapshotV1 {
         if !later.title.is_empty() {
             self.title = later.title;
         }
+        let connector_calls = match std::mem::take(&mut later.facts.connector_calls) {
+            none if none.is_empty() => std::mem::take(&mut self.facts.connector_calls),
+            calls => calls,
+        };
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts { cause: later.facts.cause, ..CallFacts::default() }),
             false => {
@@ -454,7 +462,7 @@ impl ToolDisplaySnapshotV1 {
                 (later.summary, CallFacts { subagent, result, ..later.facts })
             }
         };
-        (self.summary, self.facts) = (summary, CallFacts { time, ..facts });
+        (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, ..facts });
     }
 }
 

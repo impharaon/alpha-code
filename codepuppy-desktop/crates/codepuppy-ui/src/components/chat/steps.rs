@@ -174,7 +174,7 @@ pub struct TurnStep {
     pub detail: Vec<StepDetail>,
     pub is_open: Option<bool>,
     pub toggle: Option<UiIntent>,
-    pub places: Places<1>,
+    pub places: Places<2>,
 }
 
 impl TurnStep {
@@ -229,6 +229,8 @@ impl TurnStep {
     places! {
         /// The steps it stands for: several of one kind, one after another.
         fn steps => 0;
+        /// What stands under its line whether it is open or not: what goes on since, what there is to open.
+        fn under => 1;
     }
 
     /// Whether there is anything behind it.
@@ -291,6 +293,11 @@ impl TurnStep {
             let arrow = arrow(is_open, 11.0, palette.text_muted);
             if is_open { arrow } else { arrow.group_opacity(0.0, 1.0) }
         });
+        let under = self.places.at(1);
+        let under = (!under.is_empty()).then(|| {
+            let under = under.iter().map(|node| draw.host.node(node));
+            col().w_full().items_start().gap(6.0).pl(if is_sub { 0.0 } else { 22.0 }).mt(2.0).mb(6.0).children(under)
+        });
         let least = if is_sub { 24.0 } else { 26.0 };
         let mut line = row()
             .key(key)
@@ -321,12 +328,12 @@ impl TurnStep {
             line = line.fill(palette.warning.surface.color());
         }
         if !self.opens() {
-            return around(key, col().w_full().child(line.role(Role::Group.aria())));
+            return around(key, col().w_full().child(line.role(Role::Group.aria())).children(under));
         }
         let press = self.toggle.map_or_else(|| fold(draw, key, !is_open), |toggle| draw.press(toggle));
         line = step_ring(line.focusable(true).expanded(is_open), palette).hover_group_pointer();
         line = line.hover_fill(palette.overlay_hover.color()).press_on_return().on_press(press);
-        around(key, col().w_full().child(line).children(is_open.then(|| self.behind(draw))))
+        around(key, col().w_full().child(line).children(under).children(is_open.then(|| self.behind(draw))))
     }
 
     /// What it opens to.

@@ -2915,6 +2915,23 @@ messages! {
     StepRanInCloud = "step.ran.cloud" { zh: "云端", en: "Cloud" }
     StepPayerUser = "step.payer.user" { zh: "自带密钥", en: "Your own key" }
     StepModelInsteadOf = "step.model.instead-of" { zh: "未用 {}", en: "not {}" }
+    ConnectorTaskWorking = "connector.task.working" { zh: "正在后台处理…", en: "Working in the background…" }
+    ConnectorTaskProgress = "connector.task.progress" { zh: "进度 {}%", en: "Progress {}%" }
+    ConnectorTaskNeedsInput = "connector.task.needs-input" {
+        zh: "等待你补充信息",
+        en: "Waiting for more information from you"
+    }
+    ConnectorTaskReconnecting = "connector.task.reconnecting" { zh: "正在重新连接…", en: "Reconnecting…" }
+    ConnectorTaskNeedsSignIn = "connector.task.needs-sign-in" {
+        zh: "需要重新登录该服务",
+        en: "Sign in to this service again"
+    }
+    ConnectorTaskCancel = "connector.task.cancel" { zh: "取消", en: "Cancel" }
+    ConnectorTaskCancelling = "connector.task.cancelling" { zh: "正在取消…", en: "Cancelling…" }
+    ConnectorTaskDone = "connector.task.done" { zh: "已完成", en: "Done" }
+    ConnectorTaskFailed = "connector.task.failed" { zh: "未能完成", en: "Couldn’t finish" }
+    ConnectorTaskCancelled = "connector.task.cancelled" { zh: "已取消", en: "Cancelled" }
+    ConnectorViewOpen = "connector.view.open" { zh: "打开交互视图", en: "Open interactive view" }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }

@@ -451,6 +451,7 @@ impl HostEnvironment {
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
             preview_views: Some(Arc::new(previews)),
+            connector_apps: None,
             account_link: Some(ports.account_link),
             runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,

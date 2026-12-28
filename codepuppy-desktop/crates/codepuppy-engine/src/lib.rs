@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod client;
 pub mod configuration;
 pub mod connection;
+pub mod connector_runtime;
 pub mod instructions;
 pub mod jsonc;
 pub mod life;

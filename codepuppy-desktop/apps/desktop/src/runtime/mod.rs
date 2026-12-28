@@ -2,6 +2,8 @@
 //! background receipt and lease follows, the registry of on-demand resources with its idle reaper,
 //! and redacted diagnostics. It coordinates; it decides no business rule.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 pub mod diagnostics;
 pub mod due;
 pub mod idle_reaper;
@@ -24,3 +26,8 @@ pub use task_supervisor::{
     TaskSubmitError, Waker,
 };
 pub use write_gate::{Shut, WriteGate};
+
+/// What `mutex` keeps, also after somebody who held it panicked.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

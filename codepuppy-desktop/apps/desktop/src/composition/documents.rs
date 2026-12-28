@@ -34,6 +34,7 @@ pub(super) use self::office::{UnpackedOffice, unpacked_office};
 use self::projection::Projection;
 use super::pinned_files::{PinnedFile, PinnedFiles};
 use super::services::Services;
+use crate::runtime::lock;
 
 mod checks;
 mod office;
@@ -51,10 +52,6 @@ const OFFICE_FAMILY: &str = "libreoffice";
 /// The package that brings the skills for documents, and the one that leads to the others.
 const OFFICE_PACKAGE: &str = "package:office";
 const OFFICE_SKILL: &str = "office-docs";
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 fn text(path: &Path) -> Result<String, String> {
     path.to_str().map(str::to_owned).ok_or_else(|| String::from("a document path is not Unicode"))

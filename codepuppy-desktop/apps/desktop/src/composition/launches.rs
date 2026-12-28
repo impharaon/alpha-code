@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::primitives::{LeaseId, Redacted};
 use codepuppy_engine::sidecar_wire::{
@@ -25,6 +25,7 @@ use super::containers::{ContainerSurroundings, LinePipe};
 use super::local_reach::LocalReach;
 use super::pinned_files::{NotThere, PinnedFiles};
 use super::services::{Declared, Services};
+use crate::runtime::lock;
 
 /// The programs the launchers bring themselves, by what runs a package. What the user has of them never counts.
 const OF_UV: [&str; 4] = ["uv", "uvx", "python", "python3"];
@@ -90,10 +91,6 @@ pub(super) struct Launches {
     leaving: Mutex<HashMap<LaunchIdentity, Leaving>>,
     /// The requests for files that are not answered, each while its flag stands.
     wanted: Mutex<HashMap<u64, Arc<AtomicBool>>>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Launches {

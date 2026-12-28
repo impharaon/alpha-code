@@ -8,8 +8,7 @@
 use std::any::type_name;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use codepuppy_account::{EnvironmentKey, EnvironmentTier, GatewayError, ProcessEndpointOverrides};
@@ -66,8 +65,8 @@ use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, Conn
 use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
-use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
+use crate::runtime::{RuntimeDiagnostics, lock};
 
 /// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
 const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
@@ -409,7 +408,7 @@ impl HostEnvironment {
             browser: ports.browser,
             open: Mutex::default(),
             awaited: Mutex::default(),
-            changed: false.into(),
+            loaded: Mutex::default(),
             failed: Mutex::default(),
             titled: Mutex::default(),
         });
@@ -475,11 +474,11 @@ struct LaidOut(Mutex<Vec<(WebSurfaceHandle, bool)>>);
 
 impl LaidOut {
     fn note(&self, view: WebSurfaceHandle, is_drawn: bool) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((view, is_drawn));
+        lock(&self.0).push((view, is_drawn));
     }
 
     fn take(&self) -> Vec<(WebSurfaceHandle, bool)> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *lock(&self.0))
     }
 }
 
@@ -567,8 +566,8 @@ struct WalletPages {
     /// The windows that asked for the wallet and did not close since. The answer of the website comes later,
     /// and only these get one.
     awaited: Mutex<BTreeSet<WindowId>>,
-    /// Whether a page of the wallet was loaded since a window last asked.
-    changed: AtomicBool,
+    /// The surface whose page was loaded last, until its window asks.
+    loaded: Mutex<Option<WebSurfaceHandle>>,
     /// The surface whose page could not be loaded last, until its window asks.
     failed: Mutex<Option<WebSurfaceHandle>>,
     /// The surface whose page is called something new, and what, until its window asks.
@@ -583,45 +582,30 @@ struct OpenWallet {
 }
 
 impl WalletPages {
-    fn open(&self) -> MutexGuard<'_, Option<OpenWallet>> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn awaited(&self) -> MutexGuard<'_, BTreeSet<WindowId>> {
-        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn failed_last(&self) -> MutexGuard<'_, Option<WebSurfaceHandle>> {
-        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn titled_last(&self) -> MutexGuard<'_, Option<(WebSurfaceHandle, String)>> {
-        self.titled.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The surface `window` shows.
     fn shown_in(&self, window: WindowId) -> Option<WebSurfaceHandle> {
-        self.open().filter(|open| open.window == Some(window)).map(|open| open.surface)
+        lock(&self.open).filter(|open| open.window == Some(window)).map(|open| open.surface)
     }
 }
 
 impl PageEvents for WalletPages {
     /// Whatever did not come before, this page did.
     fn loaded(&self, handle: WebSurfaceHandle) {
-        self.failed_last().take_if(|failed| *failed == handle);
-        if self.open().is_some_and(|open| open.surface == handle) {
-            self.changed.store(true, Ordering::Release);
+        lock(&self.failed).take_if(|failed| *failed == handle);
+        // The pages beside a chat come here too.
+        if lock(&self.open).is_none_or(|open| open.surface == handle) {
+            *lock(&self.loaded) = Some(handle);
         }
     }
 
     /// It may come before the wallet is known here.
     fn failed(&self, handle: WebSurfaceHandle) {
-        *self.failed_last() = Some(handle);
+        *lock(&self.failed) = Some(handle);
     }
 
     /// It may come before the wallet is known here, too.
     fn titled(&self, handle: WebSurfaceHandle, title: &str) {
-        *self.titled_last() = Some((handle, title.to_owned()));
+        *lock(&self.titled) = Some((handle, title.to_owned()));
     }
 
     /// Another website's page opens in the user's browser. The launcher may take its time, and this is the
@@ -643,10 +627,11 @@ impl WalletSurface {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
         let url = website.map(|web| format!("{}{}", web.trim_end_matches('/'), session.page)).unwrap_or_default();
         // What became of the page before is no news of this one.
-        self.pages.failed_last().take();
+        *lock(&self.pages.failed) = None;
+        *lock(&self.pages.loaded) = None;
         let opened = self.carrier.open_wallet(epoch, &url, session);
         {
-            let mut open = self.pages.open();
+            let mut open = lock(&self.pages.open);
             // One that goes on with the new session stays where it is until it is given to another window.
             let window = |surface| open.filter(|open| open.surface == surface).and_then(|open| open.window);
             *open = opened.as_ref().ok().map(|surface| OpenWallet { surface: *surface, window: window(*surface) });
@@ -676,18 +661,18 @@ impl AccountEpochSink for WalletSurface {
 
 impl WalletPagePort for WalletSurface {
     fn await_wallet_page(&self, window: WindowId) {
-        self.pages.awaited().insert(window);
+        lock(&self.pages.awaited).insert(window);
     }
 
     fn is_awaited_in(&self, window: WindowId) -> bool {
-        self.pages.awaited().contains(&window)
+        lock(&self.pages.awaited).contains(&window)
     }
 
     /// The page is the one the session was handed over for. Without one there is no page of the account
     /// to show, here or anywhere else. A window that closed at the last moment gets none, and nobody else
     /// loses the one it has.
     fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError> {
-        let mut open = self.pages.open();
+        let mut open = lock(&self.pages.open);
         // Asked with the wallet held: a window that closes now takes it back afterwards.
         if !self.is_awaited_in(window) {
             if let Some(nobodys) = open.take_if(|open| open.window.is_none()) {
@@ -702,29 +687,28 @@ impl WalletPagePort for WalletSurface {
 
     fn draw_in(&self, window: WindowId, place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         // Not held for the carrier: it asks the web view, which may say at once that a page was loaded.
-        if let Some(surface) = self.pages.shown_in(window) {
-            // An account that went took its wallet along, and nothing is drawn any more.
-            self.carrier.set_bounds(surface, place.map(|(_, bounds)| bounds)).ok();
-            if let Some((container, _)) = place {
-                self.carrier.host(surface, container).ok();
-            }
+        let Some(surface) = self.pages.shown_in(window) else { return false };
+        // An account that went took its wallet along, and nothing is drawn any more.
+        self.carrier.set_bounds(surface, place.map(|(_, bounds)| bounds)).ok();
+        if let Some((container, _)) = place {
+            self.carrier.host(surface, container).ok();
         }
-        self.pages.changed.swap(false, Ordering::AcqRel)
+        lock(&self.pages.loaded).take_if(|loaded| *loaded == surface).is_some()
     }
 
     fn take_failure_in(&self, window: WindowId) -> bool {
         let shown = self.pages.shown_in(window);
-        shown.is_some_and(|shown| self.pages.failed_last().take_if(|failed| *failed == shown).is_some())
+        shown.is_some_and(|shown| lock(&self.pages.failed).take_if(|failed| *failed == shown).is_some())
     }
 
     fn take_title_in(&self, window: WindowId) -> Option<String> {
         let shown = self.pages.shown_in(window)?;
-        self.pages.titled_last().take_if(|(titled, _)| *titled == shown).map(|(_, title)| title)
+        lock(&self.pages.titled).take_if(|(titled, _)| *titled == shown).map(|(_, title)| title)
     }
 
     fn close_wallet_page(&self, window: WindowId) {
-        self.pages.awaited().remove(&window);
-        let closed = self.pages.open().take_if(|open| open.window == Some(window));
+        lock(&self.pages.awaited).remove(&window);
+        let closed = lock(&self.pages.open).take_if(|open| open.window == Some(window));
         if let Some(OpenWallet { surface, .. }) = closed {
             self.carrier.close(surface).ok();
         }
@@ -1005,6 +989,41 @@ mod tests {
         assert_eq!(account(BuildChannel::Prod, &base.join("link")), labels[0]);
         assert_ne!(account(BuildChannel::Beta, &one), labels[0]);
         sh("rm -r \"$1\"", base);
+    }
+
+    /// A window of the wallet closed before it heard that its page was loaded. The next one, whose page does not come,
+    /// hears nothing of that.
+    #[test]
+    fn a_page_that_was_loaded_is_no_news_of_the_window_after_its_own() {
+        let views = PlatformWebSurfaceBackend::new(std::env::temp_dir().join("cp-no-wallet"));
+        let origin = WebOrigin::parse("https://codepuppy.cn").unwrap();
+        let pages = Arc::new(WalletPages {
+            browser: Arc::new(NoNetwork),
+            open: Mutex::default(),
+            awaited: Mutex::default(),
+            loaded: Mutex::default(),
+            failed: Mutex::default(),
+            titled: Mutex::default(),
+        });
+        let wallet = WalletSurface {
+            carrier: Arc::new(ManagedWebSurfaceCarrier::new(views, Some(origin), FIRST_EPOCH)),
+            website: SignInEndpoints(Arc::default()),
+            pages: Arc::clone(&pages),
+        };
+        let [first, second] = [1, 2].map(WindowId::new);
+        let opens = |surface, window| {
+            *lock(&pages.open) = Some(OpenWallet { surface: WebSurfaceHandle(surface), window: Some(window) });
+        };
+        opens(1, first);
+        pages.loaded(WebSurfaceHandle(1));
+        assert_eq!([0; 2].map(|_| wallet.draw_in(first, None)), [true, false]);
+        pages.loaded(WebSurfaceHandle(1));
+        wallet.close_wallet_page(first);
+        assert!(!wallet.draw_in(second, None), "it has no page yet");
+        opens(2, second);
+        assert!(!wallet.draw_in(second, None), "its own was not loaded");
+        pages.loaded(WebSurfaceHandle(2));
+        assert!(wallet.draw_in(second, None));
     }
 
     /// Repair #3: tests the real Production assembly (`compose_for_profile(Production)`): account and

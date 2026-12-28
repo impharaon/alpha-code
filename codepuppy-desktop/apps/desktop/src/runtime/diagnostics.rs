@@ -20,7 +20,7 @@ use codepuppy_contracts::runtime::{
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::sidecar_wire::PermissionStep;
-use codepuppy_platform::system::log_files::LogPort;
+use codepuppy_platform::system::log_files::{LogPort, Record};
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
 use super::resource_registry::{AcquireError, ResourceKind};
@@ -181,6 +181,8 @@ pub struct RuntimeDiagnostics {
     entries: Mutex<Entries>,
     frame: FrameThreadWatch,
     log: OnceLock<Arc<dyn LogPort>>,
+    /// Of the last failure on the thread that draws.
+    failure: Mutex<Option<Arc<Record>>>,
 }
 
 fn keep<T>(entries: &mut VecDeque<T>, entry: T) {
@@ -212,6 +214,22 @@ impl RuntimeDiagnostics {
         if let Some(log) = self.log.get() {
             log.write(APPLICATION_LOG, &text());
         }
+    }
+
+    /// Writes down that something failed on this thread, as [`Self::note`] does. On the thread that draws it may be a
+    /// page, which says what became of the [record](Self::take_failure).
+    pub fn failed(&self, text: &str) {
+        let Some(log) = self.log.get() else { return };
+        if self.frame.on_frame_thread() {
+            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(log.keep(APPLICATION_LOG, text));
+        } else {
+            log.write(APPLICATION_LOG, text);
+        }
+    }
+
+    /// What was written down of the failure the thread that draws has just come out of.
+    pub fn take_failure(&self) -> Option<Arc<Record>> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     /// An engine printed `line`.

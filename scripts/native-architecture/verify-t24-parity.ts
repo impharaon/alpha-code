@@ -1740,15 +1740,6 @@ export const T24_MUTATIONS: Mutation[] = [
     },
     expects: "recovery action restore-latest-backup has no mapping",
   },
-  {
-    name: "a way out that nothing gives is passed off as verified",
-    change: (manifest) => {
-      const entry = entryOf(manifest.surfaces, "inline.surface-recovery")
-      entry.status = "verified"
-      delete entry.gap
-    },
-    expects: "surface inline.surface-recovery is verified and has nothing for retry-failure-save",
-  },
   // The entry is as it was, in the product and here, and nobody gets out of the failure by it any more.
   ...Object.entries(SURFACES).flatMap(([id, { recovers = {} }]) =>
     Object.entries(recovers).flatMap(([action, way]) =>

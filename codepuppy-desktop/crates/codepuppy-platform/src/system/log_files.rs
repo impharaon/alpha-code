@@ -4,14 +4,18 @@
 //!
 //! What is written is gone through before it reaches the disk: a log is handed on. Whoever writes never waits
 //! for a disk; lines that come faster than the disk takes them are counted and left out.
+//!
+//! Of most lines nobody hears whether the disk took them. Of a [`Record`] everybody can: it is saved once it survives
+//! a power cut, and else it is missing, also when nobody can say.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -33,6 +37,12 @@ pub trait LogPort: Send + Sync {
     /// Writes `text` into the log of `part`, soon. The caller waits for nothing.
     fn write(&self, part: &'static str, text: &str);
 
+    /// The same with something that has to be there: the record says what became of it.
+    fn keep(&self, part: &'static str, text: &str) -> Arc<Record>;
+
+    /// Writes `record` once more, under the time it was given first, unless it is there by now.
+    fn keep_again(&self, record: &Arc<Record>);
+
     /// The application is there for the user. Until then a start touches no disk for its log; what was given is
     /// written now, or when the run ends before.
     fn begin(&self);
@@ -50,12 +60,89 @@ pub trait LogPort: Send + Sync {
     fn go_on(&self);
 }
 
+/// What the disk made of a [`Record`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    Saved,
+    NotSaved,
+    /// It did not say in time.
+    Unknown,
+}
+
+/// Where a [`Record`] stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordStanding {
+    /// `None` while it is on its way to the disk.
+    pub kept: Option<Kept>,
+    /// It was missing, and was given to the disk once more.
+    pub is_given_again: bool,
+}
+
+impl RecordStanding {
+    /// Nobody can say that it is there. Of one that was only just given that is not said yet.
+    pub fn is_missing(self) -> bool {
+        self.kept.map_or(self.is_given_again, |kept| kept != Kept::Saved)
+    }
+}
+
+/// Something that has to be in the log, and what became of it.
+pub struct Record {
+    at: UtcTimestamp,
+    part: &'static str,
+    text: String,
+    state: Mutex<RecordState>,
+    answered: Condvar,
+}
+
+struct RecordState {
+    standing: RecordStanding,
+    /// The log has it in hand. It has it once at a time, so that it is never written twice.
+    is_out: bool,
+}
+
+impl Record {
+    fn state(&self) -> MutexGuard<'_, RecordState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn standing(&self) -> RecordStanding {
+        self.state().standing
+    }
+
+    /// What the disk made of it, for which this waits at most `within`. A later answer still counts.
+    pub fn settle(&self, within: Duration) -> Kept {
+        let is_on_its_way = |state: &mut RecordState| state.standing.kept.is_none();
+        let waited = self.answered.wait_timeout_while(self.state(), within, is_on_its_way);
+        let (mut state, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        *state.standing.kept.get_or_insert(Kept::Unknown)
+    }
+
+    /// The log is done with it.
+    fn answer(&self, kept: Kept) {
+        let mut state = self.state();
+        if std::mem::take(&mut state.is_out) {
+            state.standing.kept = Some(kept);
+            self.answered.notify_all();
+        }
+    }
+}
+
+/// A record the log has in hand. It is answered in any case: whoever drops it did not write it.
+struct Handed(Arc<Record>);
+
+impl Drop for Handed {
+    fn drop(&mut self) {
+        self.0.answer(Kept::NotSaved);
+    }
+}
+
 enum Order {
     Line {
         at: UtcTimestamp,
         part: &'static str,
         text: String,
     },
+    Keep(Handed),
     Begin,
     /// Answered as soon as its turn comes.
     Settle(SyncSender<()>),
@@ -86,6 +173,7 @@ impl LogFiles {
             run: root.join(name_of(begun)),
             begun,
             files: BTreeMap::new(),
+            shared: BTreeMap::new(),
             early: Some(Vec::new()),
             held_epoch: None,
             resume_epoch: Arc::clone(&resume_epoch),
@@ -107,6 +195,29 @@ impl LogFiles {
 impl LogPort for LogFiles {
     fn write(&self, part: &'static str, text: &str) {
         self.order(Order::Line { at: self.clock.now_utc(), part, text: text.to_owned() });
+    }
+
+    fn keep(&self, part: &'static str, text: &str) -> Arc<Record> {
+        let state = Mutex::new(RecordState { standing: RecordStanding::default(), is_out: true });
+        let (at, text) = (self.clock.now_utc(), text.to_owned());
+        let record = Arc::new(Record { at, part, text, state, answered: Condvar::new() });
+        self.order(Order::Keep(Handed(Arc::clone(&record))));
+        record
+    }
+
+    fn keep_again(&self, record: &Arc<Record>) {
+        let is_to_be_handed = {
+            let mut state = record.state();
+            state.standing.is_given_again = true;
+            if state.standing.kept == Some(Kept::Saved) {
+                return;
+            }
+            state.standing.kept = None;
+            !std::mem::replace(&mut state.is_out, true)
+        };
+        if is_to_be_handed {
+            self.order(Order::Keep(Handed(Arc::clone(record))));
+        }
     }
 
     fn begin(&self) {
@@ -170,12 +281,16 @@ fn name_of(begun: UtcTimestamp) -> String {
     whole.replace(['-', ':'], "")
 }
 
+/// `text` under the time it was given, gone through line by line.
+fn lines_of(at: UtcTimestamp, text: &str, shared: &mut SharedText) -> String {
+    let at = format_iso_utc(at);
+    text.lines().map(|line| format!("[{at}] {}\n", shared.scrub(line))).collect()
+}
+
 /// The file of one part.
 struct Part {
     file: File,
     size: u64,
-    /// A private key has several lines.
-    shared: SharedText,
 }
 
 /// What the thread of the log has.
@@ -184,6 +299,8 @@ struct Writer {
     run: PathBuf,
     begun: UtcTimestamp,
     files: BTreeMap<&'static str, Part>,
+    /// A private key has several lines.
+    shared: BTreeMap<&'static str, SharedText>,
     /// What was given before the log began.
     early: Option<Vec<(UtcTimestamp, &'static str, String)>>,
     held_epoch: Option<u64>,
@@ -202,7 +319,7 @@ impl Writer {
                 Order::Line { at, part, text } if self.early.as_ref().is_some_and(|early| early.len() < WAITING) => {
                     self.early.get_or_insert_default().push((at, part, text));
                 }
-                // A disk that takes nothing leaves nobody to tell: the application goes on without a log.
+                // Nobody asks what became of a line: the application goes on without a log.
                 Order::Line { at, part, text } if !self.is_held() => {
                     self.begin();
                     let lost = std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner));
@@ -211,7 +328,13 @@ impl Writer {
                     }
                     self.write(at, part, &text).ok();
                 }
-                Order::Line { .. } => {}
+                Order::Keep(record) if !self.is_held() => {
+                    self.begin();
+                    if self.keep(&record.0).is_ok() {
+                        record.0.answer(Kept::Saved);
+                    }
+                }
+                Order::Line { .. } | Order::Keep(_) => {}
                 Order::Begin => self.begin(),
                 Order::Settle(written) => {
                     self.begin();
@@ -241,23 +364,49 @@ impl Writer {
     }
 
     fn write(&mut self, at: UtcTimestamp, part: &'static str, text: &str) -> io::Result<()> {
+        let lines = lines_of(at, text, self.shared.entry(part).or_default());
+        self.append(part, &lines, |_| Ok(()))
+    }
+
+    /// Writes `record` and returns once it survives a power cut.
+    fn keep(&mut self, record: &Record) -> io::Result<()> {
+        // It goes into the file that has the name now: whoever emptied the folder removed the one that is open.
+        self.files.remove(record.part);
+        // It is whole, and never part of a key that was begun before it.
+        let lines = lines_of(record.at, &record.text, &mut SharedText::default());
+        self.append(record.part, &lines, File::sync_all)
+    }
+
+    /// Puts `lines` at the end of the file of `part`, where `confirm` finds them. What does not get through whole leaves
+    /// nothing behind: a part of it would run into what comes next, and it may be given again.
+    fn append(
+        &mut self,
+        part: &'static str,
+        lines: &str,
+        confirm: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let path = self.path(part);
         if self.files.get(part).is_some_and(|open| open.size >= LARGEST) {
             self.files.remove(part);
-            fs::rename(self.path(part), self.run.join(format!("{part}.old.log")))?;
+            fs::rename(&path, self.run.join(format!("{part}.old.log")))?;
         }
-        if !self.files.contains_key(part) {
-            fs::create_dir_all(&self.run)?;
-            restrict_directory_to_owner(&self.root)?;
-            let file = OpenOptions::new().create(true).append(true).open(self.path(part))?;
-            let size = file.metadata()?.len();
-            self.files.insert(part, Part { file, size, shared: SharedText::default() });
+        let open = match self.files.entry(part) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(closed) => {
+                fs::create_dir_all(&self.run)?;
+                restrict_directory_to_owner(&self.root)?;
+                let file = OpenOptions::new().create(true).append(true).open(path)?;
+                let size = file.metadata()?.len();
+                closed.insert(Part { file, size })
+            }
+        };
+        let written = open.file.write_all(lines.as_bytes()).and_then(|()| confirm(&open.file));
+        if written.is_ok() {
+            open.size = open.size.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
+        } else if open.file.metadata().is_ok_and(|about| about.len() > open.size) {
+            open.file.set_len(open.size).ok();
         }
-        let Some(open) = self.files.get_mut(part) else { return Ok(()) };
-        let at = format_iso_utc(at);
-        let lines = text.lines().map(|line| format!("[{at}] {}\n", open.shared.scrub(line))).collect::<String>();
-        open.file.write_all(lines.as_bytes())?;
-        open.size = open.size.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
-        Ok(())
+        written
     }
 
     fn path(&self, part: &str) -> PathBuf {
@@ -308,6 +457,7 @@ pub fn rotate_engine_log(folder: &Path, now: UtcTimestamp) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io::{BufRead, BufReader};
     use std::time::SystemTime;
 
     use codepuppy_contracts::ports::ManualClock;
@@ -432,6 +582,161 @@ mod tests {
         drop(log);
         let written = root.read(&format!("{run}/main.log"));
         assert!(written.ends_with("after\n") && !written.contains("meanwhile"), "{written}");
+    }
+
+    /// Longer than any disk of these cases takes to answer.
+    const SOON: Duration = Duration::from_secs(20);
+
+    fn stands(record: &Record) -> (Option<Kept>, bool, bool) {
+        let standing = record.standing();
+        (standing.kept, standing.is_given_again, standing.is_missing())
+    }
+
+    /// What has to be there is written once, under the time it was given, whatever kept the disk from taking it before.
+    #[test]
+    fn a_record_is_missing_until_it_is_in_its_file_and_is_there_once() {
+        let root = Root::new("record");
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(AT)));
+        let log = LogFiles::start(&root.0, clock.clone()).unwrap();
+        let file = format!("{RUN}/main.log");
+        // A folder in its place, as whatever else cannot be opened.
+        fs::create_dir_all(root.0.join(&file)).unwrap();
+        let record = log.keep("main", "a page failed for 13800138000");
+        assert_eq!((record.settle(SOON), stands(&record)), (Kept::NotSaved, (Some(Kept::NotSaved), false, true)));
+        clock.advance_millis(60_000);
+        log.keep_again(&record);
+        assert_eq!((record.settle(SOON), stands(&record)), (Kept::NotSaved, (Some(Kept::NotSaved), true, true)));
+
+        fs::remove_dir(root.0.join(&file)).unwrap();
+        log.hold();
+        log.keep_again(&record);
+        assert_eq!(record.settle(SOON), Kept::NotSaved, "whoever empties the folder has it alone");
+        log.go_on();
+        for _ in 0..2 {
+            log.keep_again(&record);
+            assert_eq!((record.settle(SOON), stands(&record)), (Kept::Saved, (Some(Kept::Saved), true, false)));
+        }
+        let line = "[2026-12-24T04:05:06.789Z] a page failed for [REDACTED]\n";
+        assert_eq!(root.read(&file), line);
+
+        // The file that was open is nobody's any more.
+        fs::remove_dir_all(root.0.join(RUN)).unwrap();
+        let next = log.keep("main", "another one");
+        assert_eq!((next.settle(SOON), stands(&next)), (Kept::Saved, (Some(Kept::Saved), false, false)));
+        assert_eq!(root.read(&file), "[2026-12-24T04:06:06.789Z] another one\n");
+    }
+
+    /// Nobody waits longer than they said for a disk that does not answer, and no yes is made of that. What it says
+    /// later still counts. A disk that takes a record and does not confirm it did not save it either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disk_that_does_not_answer_or_does_not_confirm_it_did_not_save_it() {
+        /// Whoever opens or fills this waits for somebody who reads it. A log in a case that failed would for ever.
+        struct Pipe(PathBuf);
+
+        impl Pipe {
+            fn read(&self) -> io::Result<File> {
+                File::options().read(true).write(true).open(&self.0)
+            }
+        }
+
+        impl Drop for Pipe {
+            fn drop(&mut self) {
+                let reads = self.read();
+                std::thread::spawn(move || io::copy(&mut reads?, &mut io::sink()));
+            }
+        }
+
+        let root = Root::new("silent");
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(AT)));
+        let log = LogFiles::start(&root.0, clock).unwrap();
+        let file = root.0.join(RUN).join("main.log");
+        fs::create_dir(root.0.join(RUN)).unwrap();
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&file).status().unwrap().success());
+        let pipe = Pipe(file.clone());
+        let record = log.keep("main", "a page failed");
+        assert_eq!(stands(&record), (None, false, false), "nobody can say yet");
+        assert_eq!((record.settle(Duration::from_millis(50)), record.standing().is_missing()), (Kept::Unknown, true));
+        log.keep_again(&record);
+        assert_eq!(stands(&record), (None, true, true), "it is on its way again");
+        assert_eq!(record.settle(Duration::from_millis(50)), Kept::Unknown);
+        for _ in 0..=WAITING {
+            log.write("main", "faster than the disk");
+        }
+        let last = log.keep("main", "nobody takes it");
+        assert_eq!(stands(&last), (Some(Kept::NotSaved), false, true), "nothing is left on its way");
+
+        let mut reads = BufReader::new(pipe.read().unwrap());
+        let until = Instant::now() + SOON;
+        while record.standing().kept == Some(Kept::Unknown) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(stands(&record), (Some(Kept::Saved), true, false));
+        let mut lines = [String::new(), String::new()];
+        for line in &mut lines {
+            reads.read_line(line).unwrap();
+        }
+        assert!(
+            lines[0].ends_with("] a page failed\n") && !lines[1].ends_with(&lines[0]),
+            "it is there once: {lines:?}"
+        );
+
+        drop(reads);
+        log.hold();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        log.go_on();
+        log.keep_again(&last);
+        assert_eq!(last.settle(SOON), Kept::NotSaved, "it took the line and did not confirm it");
+    }
+
+    /// A full disk takes a part of what it is given. That is taken back: half of it would run into the next line.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_full_disk_did_not_save_it_and_keeps_no_part_of_it() {
+        struct Disk(Root);
+
+        impl Drop for Disk {
+            fn drop(&mut self) {
+                hdiutil(&["detach", "-quiet", "-force"], &[&self.0.0.join("disk")]);
+            }
+        }
+
+        fn hdiutil(words: &[&str], paths: &[&Path]) -> bool {
+            let args = words.iter().map(Into::into).chain(paths.iter().map(Into::into)).collect();
+            let (program, timeout) = (Path::new("/usr/bin/hdiutil"), Duration::from_secs(60));
+            let run = crate::subprocess::ToolRun { program, args, stdin: Vec::new(), timeout, stdout_cap: 1024 };
+            crate::subprocess::run(run).is_ok_and(|done| done.status.success())
+        }
+
+        let root = Root::new("full-disk");
+        let (image, folder) = (root.0.join("disk.dmg"), root.0.join("disk"));
+        assert!(hdiutil(&["create", "-quiet", "-size", "2m", "-fs", "HFS+", "-volname", "check"], &[&image]));
+        assert!(hdiutil(&["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"], &[&folder, &image]));
+        let disk = Disk(root);
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(AT)));
+        let log = LogFiles::start(&folder, clock).unwrap();
+        log.write("main", "before");
+        log.settle(SOON);
+        let filler = folder.join("filler");
+        let mut fills = File::create(&filler).unwrap();
+        for size in [64 * 1024, 512, 1] {
+            while fills.write_all(&vec![1; size]).is_ok() {}
+        }
+        fills.sync_all().ok();
+        // Longer than what is left of the last block of its file.
+        let said = "a page failed ".repeat(600);
+        let record = log.keep("main", &said);
+        assert_eq!(record.settle(SOON), Kept::NotSaved);
+        let file = format!("disk/{RUN}/main.log");
+        let before = "[2026-12-24T04:05:06.789Z] before\n";
+        assert_eq!(disk.0.read(&file), before);
+
+        drop(fills);
+        fs::remove_file(&filler).unwrap();
+        log.keep_again(&record);
+        assert_eq!(record.settle(SOON), Kept::Saved);
+        assert_eq!(disk.0.read(&file), format!("{before}[2026-12-24T04:05:06.789Z] {said}\n"));
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod sleep;
 pub mod updates;
 
 use self::alerts::Alerts;
+use self::broken::BrokenPages;
 use self::chats::Chats;
 use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
@@ -114,8 +115,8 @@ pub(crate) struct SystemWindow {
     reads_news: bool,
     /// So is what this application is.
     reads_about: bool,
-    /// The pages that failed, by their place and the page the window showed.
-    broken: Vec<(Place, Surface)>,
+    /// The pages that failed.
+    broken: BrokenPages,
     /// Nothing else on the screen is in front of it.
     is_in_front: bool,
     /// The chats it showed or began, also those it left again.

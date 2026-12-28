@@ -159,7 +159,7 @@ fn a_stuck_log_writer_does_not_hang_clear_beyond_its_deadline() {
     use std::sync::mpsc;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_platform::system::log_files::LogPort;
+    use codepuppy_platform::system::log_files::{LogPort, Record};
 
     struct StuckLog {
         release: Mutex<mpsc::Receiver<()>>,
@@ -167,6 +167,10 @@ fn a_stuck_log_writer_does_not_hang_clear_beyond_its_deadline() {
 
     impl LogPort for StuckLog {
         fn write(&self, _: &'static str, _: &str) {}
+        fn keep(&self, _: &'static str, said: &str) -> Arc<Record> {
+            panic!("nothing fails here: {said}")
+        }
+        fn keep_again(&self, _: &Arc<Record>) {}
         fn begin(&self) {}
         fn settle(&self, _: Duration) {}
         fn hold(&self) {

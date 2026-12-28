@@ -285,13 +285,15 @@ export const SURFACES: Record<string, Binding> = {
     action: "unless_it_fails",
     proof: {
       says: [
-        "break_at(Some((Place::Page, step)));",
-        "press(&mut rt, broken::RELOAD_KEY);",
-        "assert!(shows(&rt, OF_THE_MODELS) && !shows(&rt, broken::BROKEN_KEY)",
+        "break_at(Some((place, step)));",
+        'says_soon(&mut rt, "错误记录保存失败");',
+        "press(&mut rt, save);",
+        'assert!(matches!(&saved[..], [line] if line.starts_with("[2026-12-24T04:05:06.000Z] panic at "))',
+        "press(&mut rt, reload);",
+        "assert!(!shows(&rt, broken::BROKEN_KEY) && !shows(&rt, broken::RAIL_KEY)",
       ],
     },
     seen: ["LazyEngine", "break_at", "job_error"],
-    says: { gap: "重新保存记录" },
     recovers: {
       "retry-engine": [
         {
@@ -310,11 +312,15 @@ export const SURFACES: Record<string, Binding> = {
       reloadRegion: [
         {
           file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
-          contains: ["nodes![home, reload(RELOAD_KEY)]", "nodes![reload(RELOAD_RAIL_KEY)]", ".press(RELOAD)"],
+          contains: [
+            "nodes![home, reload(RELOAD_KEY, record)]",
+            "nodes![reload(RELOAD_RAIL_KEY, record)]",
+            ".press(RELOAD)",
+          ],
         },
         {
           file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
-          contains: ["own.broken.retain(|(broken, _)| *broken != place)"],
+          contains: ["own.broken.retain(|(_, broken), _| *broken != place)"],
         },
       ],
       goHome: [
@@ -327,7 +333,23 @@ export const SURFACES: Record<string, Binding> = {
           contains: ["if matches!(intent, UiIntent::Command(broken::HOME)) { self.go_home(window) }"],
         },
       ],
-      "retry-failure-save": [],
+      "retry-failure-save": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
+          contains: ['missing(format!("{key}:record"), save, record)', ".actions(nodes![save.press(SAVE)])"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+          contains: ["core.save_record_again(window, place)", "log.keep_again(&record)"],
+        },
+        {
+          file: "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs",
+          contains: [
+            "self.order(Order::Keep(Handed(Arc::clone(record))))",
+            "self.append(record.part, &lines, File::sync_all)",
+          ],
+        },
+      ],
     },
   },
   "dev.surface-map": {

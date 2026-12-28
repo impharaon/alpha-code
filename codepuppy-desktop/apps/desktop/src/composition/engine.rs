@@ -82,6 +82,8 @@ pub const ENGINE_START_WAIT_MS: u32 = 60_000;
 const AUTOMATION_RUN: &str = "automation.run";
 /// A message of the user needs the engine.
 pub const CONVERSATION_SEND: &str = "conversation.send";
+/// What sums a chat up.
+const CONVERSATION_COMPACT: &str = "conversation.compact";
 /// How long a thread that waits for the work of an engine sleeps between two looks at it.
 const WORK_POLL: Duration = Duration::from_millis(10);
 
@@ -980,9 +982,11 @@ impl EngineDemand {
         self.subject != AUTOMATION_RUN
     }
 
-    /// A turn begins with it, of the user or of an automation, or something only reads.
+    /// A turn begins with it, of the user or of an automation, or something only reads. A summary calls the model as a
+    /// turn does.
     fn need(&self) -> Need {
-        if [CONVERSATION_SEND, AUTOMATION_RUN].contains(&self.subject) { Need::Turn } else { Need::Look }
+        let begins = [CONVERSATION_SEND, CONVERSATION_COMPACT, AUTOMATION_RUN].contains(&self.subject);
+        if begins { Need::Turn } else { Need::Look }
     }
 }
 
@@ -1572,12 +1576,16 @@ impl LazyEngine {
     }
 
     /// Asks for the engine and waits for it. Never on the UI thread. An engine that still has work is
-    /// used as it is: the thread that waits here may be the one that would hear of the end of it.
+    /// used as it is: the thread that waits here may be the one that would hear of the end of it. Only a turn of the
+    /// user never begins on one that takes nothing new: it waits for the next as [`Self::wait`] does.
     pub fn request_blocking(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<HeldEngine, AcquireError> {
         self.enter_on_demand();
         self.settle_losses();
         let key = Arc::new(self.key(demand.purpose)?);
-        self.outdated_at_work(&key, demand);
+        let is_a_turn = demand.need() == Need::Turn && demand.waits_for_earlier_work();
+        if self.outdated_at_work(&key, demand) && is_a_turn {
+            return self.wait(&StartingEngine::new(key, WaitsFor::EarlierWork { owner, demand }));
+        }
         let leased = match self.acquire(&key, owner, demand)? {
             Acquisition::Ready(leased) => leased,
             Acquisition::Waiting(waiter) => self.registry.wait(waiter)?,
@@ -1610,7 +1618,7 @@ impl LazyEngine {
         answer
     }
 
-    /// Runs `call` on the engine, starting it if needed.
+    /// Runs `call` on the engine, starting it if needed ([`Self::request_blocking`]).
     fn with_engine<T>(
         &self,
         demand: EngineDemand,
@@ -1717,8 +1725,8 @@ impl LazyEngine {
     /// Sends `submission` once on the engine `held` holds, by what is known of the command it goes out as
     /// ([`send_prepared`]). The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
-    /// the current one, and the receipt then says that no answer came; nor to one with a folder that was taken back
-    /// until now, and then it says that.
+    /// the current one, and the receipt then says that no answer came; nor to one that takes nothing new by now, and
+    /// then it says that.
     pub fn send(
         &self,
         held: HeldEngine,
@@ -1730,7 +1738,9 @@ impl LazyEngine {
             // Held before the prompt is sent: an engine may report the end of a short turn before it
             // answers the prompt that started it.
             let message = &submission.message_id;
-            if self.keeps_out_of_the_fence_of(engine.generation) {
+            let follows = self.follows_for(engine.generation, engine.instance, Need::Turn);
+            let takes_nothing_new = matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }));
+            if takes_nothing_new || self.keeps_out_of_the_fence_of(engine.generation) {
                 return PromptReceipt::held_back(HeldBack::OldFence);
             }
             if let Some(session) = &submission.session_id {
@@ -2340,7 +2350,7 @@ impl EngineControlPort for LazyEngine {
             EngineControl::Revert { .. } | EngineControl::Unrevert { .. } => {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
-            EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
+            EngineControl::Compact { .. } => self.with_engine(EngineDemand::user(CONVERSATION_COMPACT), ask).ok(),
             // One that is kept here moves to the next engine by itself and waits for nothing.
             EngineControl::SendNow(now)
                 if now.is_kept
@@ -2348,8 +2358,7 @@ impl EngineControlPort for LazyEngine {
             {
                 None
             }
-            // Goes to the running engine when it still takes work, or waits for its replacement when it does not.
-            EngineControl::SendNow(_) => self.with_up_to_date_engine(EngineDemand::user(CONVERSATION_SEND), ask).ok(),
+            EngineControl::SendNow(_) => self.with_engine(EngineDemand::user(CONVERSATION_SEND), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
             | EngineControl::CancelQueued { .. }

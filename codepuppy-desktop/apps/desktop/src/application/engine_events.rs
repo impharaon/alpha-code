@@ -1407,6 +1407,8 @@ mod tests {
         stops_until: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// Instances up to and including this id have a revoked folder still open.
         taken_back_from: AtomicU64,
+        /// And these still have a key the user removed.
+        key_removed_from: AtomicU64,
         /// Why the next starts fail, which are not counted.
         refuses: Mutex<VecDeque<StartFailure>>,
         /// The folders opened in its fence by each revision.
@@ -1517,7 +1519,12 @@ mod tests {
         }
 
         fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
-            aspect == Aspect::Folders && instance.0 <= self.0.taken_back_from.load(Ordering::SeqCst)
+            let through = |last: &AtomicU64| instance.0 <= last.load(Ordering::SeqCst);
+            match aspect {
+                Aspect::Folders => through(&self.0.taken_back_from),
+                Aspect::Account => through(&self.0.key_removed_from),
+                Aspect::Projects | Aspect::Packages | Aspect::Files => false,
+            }
         }
     }
 
@@ -3030,8 +3037,54 @@ mod tests {
             "rename" => EngineControl::Rename { session, name: String::from("a's own") },
             "delete" => EngineControl::Delete { session },
             "revert" => EngineControl::Revert { session, message: MessageId::new("msg_1").unwrap() },
+            "stop" => EngineControl::Interrupt { session, turn: None },
             _ => EngineControl::Unrevert { session },
         }
+    }
+
+    /// The user removes a key while another chat is still at work with it. What calls a model here waits for the engine
+    /// without that key: a summary does as well as a message, also one that was on its way by then. What only stops or
+    /// changes something goes to the engine that runs, at once.
+    #[test]
+    fn nothing_here_calls_a_model_on_an_engine_that_still_has_a_key_the_user_removed() {
+        const WAIT: [&str; 3] = ["compact", "send now", "a message"];
+        const DO_NOT: [&str; 5] = ["stop", "revert", "unrevert", "rename", "delete"];
+        let told = |engine: &Engine| {
+            let controls: Vec<_> = engine.controls.lock().unwrap().iter().map(|(of, _)| *of).collect();
+            let prompts: Vec<_> = engine.submitted_on.lock().unwrap().iter().map(|(of, _)| of.get()).collect();
+            [controls, prompts].concat()
+        };
+        let mut seen = Vec::new();
+        for kind in WAIT.into_iter().chain(DO_NOT) {
+            let (host, engine, window) = chat(&format!("removed-key-{}", kind.replace(' ', "-")));
+            let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+            let (other, first) = (session("ses_2"), lazy.running_generation().unwrap());
+            assert!(lazy.turn_started_in(&other, first));
+            let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
+            if kind == "a message" {
+                host.conversation_action(window, ConversationAction::EditDraft(String::from("hello"))).unwrap();
+                press(&host, window, "conversation/send");
+                until(&host, "it is on its way", || host.core.borrow().kernel.lanes.prompt.pending() > 1);
+            } else {
+                let control = control(kind, &host, window);
+                host.core.borrow_mut().send_control(Some(window), control).unwrap();
+            }
+            engine.key_removed_from.store(1, Ordering::SeqCst);
+            drop(is_busy);
+            // Long enough for what does not wait.
+            let since = Instant::now();
+            while told(&engine).is_empty() && since.elapsed() < Duration::from_millis(300) {
+                host.poll_background();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let while_at_work = told(&engine);
+            lazy.turn_ended_in(&other, first);
+            until(&host, kind, || !told(&engine).is_empty());
+            settle(&host);
+            seen.push((kind, while_at_work, told(&engine)));
+        }
+        let waits = WAIT.map(|kind| (kind, Vec::new(), vec![2]));
+        assert_eq!(seen, waits.into_iter().chain(DO_NOT.map(|kind| (kind, vec![1], vec![1]))).collect::<Vec<_>>());
     }
 
     /// The user signs out. Which chats there are is known by then, so that is no reason to start an engine for whoever is

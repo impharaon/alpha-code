@@ -312,6 +312,29 @@ fn the_registration_of_the_running_engine_is_kept_for_what_the_engine_was_starte
     assert_eq!(outside.engine.start_count(), 1);
 }
 
+/// The engine runs and sums the chat up. What is sent behind that waits for the end of it, and not for an engine.
+#[test]
+fn a_message_behind_a_summary_does_not_say_that_the_engine_starts() {
+    let root = TempRoot::new("send-behind-a-summary", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    press_send(&run.host, run.window, "hello");
+    run.has_sent(&outside, &["hello"]);
+    let summary = outside.engine.controls.hold();
+    let opens = OpenOnDrop(Arc::clone(&summary));
+    run.converse(ConversationAction::Compact);
+    press_send(&run.host, run.window, "and then this");
+    run.host.poll_background();
+    let says = format!("{:?}", run.host.page(run.window).unwrap().find(HELD));
+    assert!(says.contains(Message::ConversationFollows.key()), "{says}");
+    drop(opens);
+    run.has_sent(&outside, &["hello", "and then this"]);
+    assert!(!run.shows(HELD));
+    run.ends();
+}
+
 /// Both while it is not known which models there are and while the engine of a known one starts.
 #[test]
 fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {

@@ -8,7 +8,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::InboxItemId;
 use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, SendBlockReason};
-use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use codepuppy_models::{ChatChoice, MessageModel, SessionBinding};
 use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
@@ -131,11 +130,6 @@ impl ConversationScope {
 }
 
 impl HostCore {
-    pub(in crate::application) fn record_has_to_follow(&self, sub: &PromptSubmissionSnapshot) -> bool {
-        let before = sub.session_id.as_ref().and_then(|chat| self.conversation.snapshot().call_in(chat));
-        before.is_some() || may_call(sub) && self.kernel.lanes.free_command().is_none()
-    }
-
     pub(super) fn follow_started_chats(&mut self) {
         for started in self.conversation.session.take_started_chats() {
             self.kernel.redraw();
@@ -428,9 +422,8 @@ impl HostCore {
             self.conversation.session.note_engines(self.server.generation(), cur);
             let steps = {
                 let (snap, starting) = (self.conversation.snapshot(), self.conversation.is_starting());
-                let blocked = |_: &MessageId, r: &OutgoingRecord| {
-                    starting || snap.follows_a_turn(r) || self.record_has_to_follow(&r.submission)
-                };
+                let has_way = self.kernel.lanes.free_command().is_some();
+                let blocked = |_: &MessageId, r: &OutgoingRecord| starting || snap.has_to_follow(r, has_way);
                 let w = OutgoingWorld {
                     now_ms,
                     current_engine: cur,

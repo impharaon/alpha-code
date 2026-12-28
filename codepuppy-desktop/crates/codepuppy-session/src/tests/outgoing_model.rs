@@ -13,7 +13,7 @@
 mod commands;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -39,7 +39,7 @@ use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PromptReceipt, SessionService};
 use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
 use crate::{
-    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SessionEffect, SubmissionRecord,
+    AttachmentRef, Command, ControlFailure, DraftKey, ReconcileOutcome, SendWaits, SessionEffect, SubmissionRecord,
     SubmissionState, UnsentTexts,
 };
 
@@ -1178,6 +1178,22 @@ impl Walked for World {
         if rec.waits_for_user() && rec.chat_was != ChatWas::AtWork {
             return says("W: it waits for the user though nothing was at work before it");
         }
+        // The page says that it goes out by itself, or that it waits for the user, and so it is however long that takes.
+        let snapshot = self.sessions.snapshot();
+        if rec.place.is_here() && rec.active_step.is_none() && is_wanted(rec) && !asks_for_it(rec) {
+            let world = OutgoingWorld {
+                now_ms: u64::MAX - 1,
+                current_engine: None,
+                engines: &snapshot.engines,
+                may_start: Some(true),
+                blocked_by_call: &|_, rec| snapshot.has_to_follow(rec, true),
+            };
+            let goes_on = !plan_outgoing_steps(&BTreeMap::from([(id.clone(), rec.clone())]), &world).is_empty();
+            let says_so = snapshot.waits_in(&rec.key, true).map(|waits| waits == SendWaits::Engine);
+            if says_so != Some(goes_on) {
+                return says("W: the page does not say what it waits for");
+            }
+        }
         let is_on_the_disk =
             self.disk_digest.last().is_some_and(|(_, _, intact)| intact) || self.disk_digest.has_intact_draft;
         if !self.drop_wished && !rec.place.is_here() && !is_delivered && !is_on_the_disk {
@@ -1203,7 +1219,7 @@ impl Walked for World {
 }
 
 /// The next steps of `sessions` while `engine` runs. What is sent behind a command waits for it, as the application has
-/// it (`record_has_to_follow`).
+/// it ([`Snapshot::has_to_follow`]).
 fn planned(
     sessions: &SessionService,
     now_ms: u64,
@@ -1216,9 +1232,7 @@ fn planned(
         current_engine: engine.map(|generation| LiveEngine { generation, fence_taken_back: false }),
         engines: &snapshot.engines,
         may_start: Some(may_start),
-        blocked_by_call: &|_, rec| {
-            rec.submission.session_id.as_ref().is_some_and(|chat| snapshot.call_in(chat).is_some())
-        },
+        blocked_by_call: &|_, rec| snapshot.has_to_follow(rec, true),
     };
     let mut steps = plan_outgoing_steps(&snapshot.outgoing, &world);
     // An engine comes by itself here: that step only says which model it is.

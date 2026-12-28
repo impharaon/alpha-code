@@ -169,6 +169,9 @@ pub enum SubmissionState {
     /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
     /// that is held.
     Follows,
+    /// The message waits for the user, and nothing goes on with it by itself: it goes out with the next one. It is taken
+    /// back while there is nothing else to send.
+    Rests,
     Sending,
     /// The outcome is unknown: it is checked read-only and never resent automatically, so sending
     /// waits; the draft stays editable.
@@ -729,16 +732,18 @@ impl ViewProps {
 
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
-        let is_free = matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused);
+        let is_free =
+            matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused | SubmissionState::Rests);
         (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.waits() || self.helpers.iter().any(|helper| !helper.is_stopping)
+        let is_kept = self.waits() || self.submission == SubmissionState::Rests;
+        self.running() || is_kept || self.helpers.iter().any(|helper| !helper.is_stopping)
     }
 
-    /// Whether a message waits to be sent.
+    /// Whether a message waits to be sent, and goes out by itself.
     const fn waits(&self) -> bool {
         matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
     }

@@ -323,6 +323,7 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         ViewProps { submission: SubmissionState::Refused, ..typed("hi") },
         ViewProps { submission: SubmissionState::Held, ..typed("hi") },
         ViewProps { submission: SubmissionState::Follows, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Rests, ..typed("hi") },
         ViewProps { choosing_tier: true, os_sandbox: false, ..typed("hi") },
         ViewProps { plan: PlanView { is_on: true, locked: Some(text("现在不行")) }, tier: None, ..typed("hi") },
         ViewProps { elicitation: Some(question()), ..chat(Vec::new()) },
@@ -1238,6 +1239,21 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
         assert_eq!(intent_action(&emptied, ENTER), None);
         assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
     }
+}
+
+/// It says so where it stands. Nothing is at work for it, so the button sends what is written, and gives the message back
+/// where nothing is.
+#[test]
+fn a_message_that_waits_for_the_user_leaves_the_composer_free() {
+    let rests = ViewProps { submission: SubmissionState::Rests, ..typed("hi") };
+    let mut rt = runtime(&rests);
+    assert!(find(&rt, HELD).is_none() && find(&rt, STOP).is_none());
+    assert_eq!(does(&mut rt, &rests, SEND), Some(FeatureAction::Send));
+    let emptied = ViewProps { draft: String::new(), ..rests };
+    let mut rt = runtime(&emptied);
+    assert!(find(&rt, HELD).is_none() && find(&rt, SEND).is_none());
+    assert_eq!(does(&mut rt, &emptied, STOP), Some(FeatureAction::Stop));
+    assert_eq!(intent_action(&emptied, ENTER), None);
 }
 
 #[test]

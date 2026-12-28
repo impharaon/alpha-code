@@ -8,7 +8,18 @@ use codepuppy_contracts::entities::WindowId;
 
 use crate::outgoing::{ChatWas, may_call};
 use crate::timeline::{ExecutionStatus, SessionTimeline};
-use crate::{EngineControl, OutgoingRecord, Press, SessionService, Snapshot};
+use crate::{DraftKey, EngineControl, OutgoingRecord, Press, SessionService, Snapshot};
+
+/// What a message that waits here waits for, as the page says it and as [`crate::plan_outgoing_steps`] has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendWaits {
+    /// An engine, or the models that offers. One is asked for or on its way, and the message goes out by itself.
+    Engine,
+    /// The end of something that was pressed before it. It goes out by itself then.
+    Before,
+    /// The next message or press of the user in its chat. Nobody does anything for it until then.
+    User,
+}
 
 /// One such press, or another one that was made behind it in its chat, until the engine answered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +49,25 @@ impl Snapshot {
     pub fn follows_a_turn(&self, rec: &OutgoingRecord) -> bool {
         let chat = rec.submission.session_id.as_ref();
         self.turns.iter().any(|asked| asked.control.place_in() == chat && asked.after < rec.pressed)
+    }
+
+    /// Whether the message `rec` waits for the end of something in its chat, or is a command and there is no way for one
+    /// (`has_way`), for others are at work.
+    pub fn has_to_follow(&self, rec: &OutgoingRecord, has_way: bool) -> bool {
+        let chat = rec.submission.session_id.as_ref();
+        self.follows_a_turn(rec)
+            || chat.is_some_and(|chat| self.call_in(chat).is_some())
+            || may_call(&rec.submission) && !has_way
+    }
+
+    /// What the first message that waits here in the chat of `key` waits for. `None` when none waits.
+    pub fn waits_in(&self, key: &DraftKey, has_way: bool) -> Option<SendWaits> {
+        let rec = self.outgoing.values().find(|rec| rec.place.is_here() && rec.belongs_to_chat(key))?;
+        Some(match rec.waits_for_user() {
+            true => SendWaits::User,
+            false if self.has_to_follow(rec, has_way) => SendWaits::Before,
+            false => SendWaits::Engine,
+        })
     }
 
     /// How the chat of the message `rec` is as that is sent.

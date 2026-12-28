@@ -40,13 +40,13 @@ use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{DesktopHost, EngineActivatorPort, NoticeClicks, Notices, Place, Surface, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
-use codepuppy_ui::Message;
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::FeatureAction as ConversationAction;
 use feature_conversation::{
-    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, REJECTED, SEND, STOP, elicitation_page,
+    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, RECONCILING, REJECTED, SEND, STOP, elicitation_page,
 };
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
@@ -887,11 +887,10 @@ fn a_turn_that_ends_as_the_engine_is_started_anew_is_named_also_when_that_start_
     talk.quits();
 }
 
-/// A command was at work as the engine ended, and a message waited behind it. Nobody knows what the command left, so
-/// nothing goes out by itself any more: the message is shown until the user goes on, and goes out then, once.
-#[test]
-fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_not_by_itself() {
-    let mut talk = Talk::begun("lost-behind");
+/// A command was at work as the engine ended, and `and tell me` waited behind it. The next engine is there, nobody
+/// pressed since, and the message is shown.
+fn rests_behind_a_command(name: &str) -> Talk {
+    let mut talk = Talk::begun(name);
     talk.world.engine.end_turn(&talk.session);
     until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
     {
@@ -916,7 +915,14 @@ fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_no
     refresh(&mut talk.rt);
     assert_eq!(talk.world.engine.prompts_of("and tell me"), 0, "nobody pressed since");
     assert!(shows(&talk.rt, "and tell me"), "{:?}", drawn(&talk.rt));
+    talk
+}
 
+/// Nobody knows what a command left that was at work as the engine ended, so nothing goes out by itself any more: what
+/// waited behind it is shown until the user goes on, and goes out then, once.
+#[test]
+fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_not_by_itself() {
+    let mut talk = rests_behind_a_command("lost-behind");
     empty(&mut talk.rt, COMPOSER);
     fill(&mut talk.rt, COMPOSER, "go on");
     key(&mut talk.rt, Key::Enter, Mods::NONE);
@@ -930,6 +936,40 @@ fn a_message_that_waited_as_the_engine_ended_goes_out_with_the_next_press_and_no
     }
     assert_eq!(talk.world.engine.state().commanded.len(), 0, "nor did the command");
     talk.quits();
+}
+
+/// What waits for the user says so itself, and nothing says that it goes out by itself. With something else written the
+/// button sends, and both go out; with nothing it gives the message back into the input, from where it goes out once the
+/// user had it looked up what became of the command.
+#[test]
+fn a_message_that_waits_for_the_user_says_so_and_is_sent_or_given_back() {
+    let words = I18nCatalog::new(Locale::EnUs).text(Message::ConversationWaitsToGo);
+    let waits = |talk: &Talk| talk.rt.elements().iter().any(|info| info.text.as_deref() == Some(words));
+    for (name, more) in [("lost-rests", None), ("lost-rests-more", Some("go on"))] {
+        let mut talk = rests_behind_a_command(name);
+        assert_eq!((node(&talk.rt, HELD), waits(&talk)), (None, true), "{name}");
+        empty(&mut talk.rt, COMPOSER);
+        let buttons = |talk: &Talk| [SEND, STOP].map(|button| element(&talk.rt, button).is_some());
+        assert_eq!(buttons(&talk), [false, true], "{name}: there is nothing else to send");
+        if let Some(more) = more {
+            fill(&mut talk.rt, COMPOSER, more);
+        } else {
+            press(&mut talk.rt, STOP);
+            until(&mut talk.rt, "the message in the input", |rt| value(rt, COMPOSER) == "and tell me");
+            assert!(!waits(&talk));
+            press(&mut talk.rt, "conversation/reconcile");
+            until(&mut talk.rt, "what became of the command", |rt| node(rt, RECONCILING).is_none());
+        }
+        assert_eq!(buttons(&talk), [true, false], "{name}");
+        assert_eq!(talk.world.engine.prompts_of("and tell me"), 0, "{name}");
+        press(&mut talk.rt, SEND);
+        let sent: Vec<_> = ["and tell me"].into_iter().chain(more).collect();
+        until(&mut talk.rt, "every message", |_| sent.iter().all(|text| talk.world.engine.prompts_of(text) > 0));
+        talk.waits(60);
+        assert!(sent.iter().all(|text| talk.world.engine.prompts_of(text) == 1), "{name}: each goes out once");
+        assert_eq!(talk.world.engine.state().commanded.len(), 0, "{name}");
+        talk.quits();
+    }
 }
 
 /// A chat in which `go on` was sent through the host, which has written it down for the engine that runs and got no

@@ -15,7 +15,8 @@ use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::tool_display::{ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
     CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, FileVersion,
-    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
+    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, SendWaits, StartedChat, SubmissionRecord, UnsentTexts,
+    classify_attachment,
 };
 use codepuppy_ui::Message;
 use feature_account::AccountRead;
@@ -1198,8 +1199,9 @@ impl HostCore {
             props.approval = self.upload_card(window).map(|(_, card)| card);
         }
         match self.waiting_send(window) {
-            Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
-            Some(false) => props.submission = feature_conversation::SubmissionState::Held,
+            Some(SendWaits::Before) => props.submission = feature_conversation::SubmissionState::Follows,
+            Some(SendWaits::Engine) => props.submission = feature_conversation::SubmissionState::Held,
+            Some(SendWaits::User) => props.submission = feature_conversation::SubmissionState::Rests,
             None => {}
         }
         let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));
@@ -1261,16 +1263,9 @@ impl HostCore {
         snapshot.call_in(&snapshot.session_of(&self.draft_key(window)?)?)
     }
 
-    /// Whether the first message of the chat `window` shows that waits to be sent waits for a command. `None`
-    /// when none waits.
-    pub(super) fn waiting_send(&self, window: WindowId) -> Option<bool> {
-        let key = self.draft_key(window)?;
-        self.conversation
-            .snapshot()
-            .outgoing
-            .values()
-            .find(|rec| rec.place.is_here() && rec.belongs_to_chat(&key))
-            .map(|rec| self.record_has_to_follow(&rec.submission))
+    /// What the first message of the chat `window` shows that waits to be sent waits for. `None` when none waits.
+    pub(super) fn waiting_send(&self, window: WindowId) -> Option<SendWaits> {
+        self.conversation.snapshot().waits_in(&self.draft_key(window)?, self.kernel.lanes.free_command().is_some())
     }
 
     /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`

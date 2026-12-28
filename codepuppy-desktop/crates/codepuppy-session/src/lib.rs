@@ -68,6 +68,7 @@ pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
 pub use tool_display::{OwnTools, ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use turns::SendWaits;
 pub use unsent::UnsentTexts;
 pub use unsent::beside::SetAside;
 

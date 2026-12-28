@@ -63,6 +63,8 @@ fn media_is_classified_by_extension_then_mime_and_typescript_stays_code() {
     assert_eq!(classify_attachment("C:\\Media\\clip", "video/webm"), AttachmentClass::Media(MediaKind::Video));
     assert_eq!(classify_attachment("source.ts", "video/mp2t"), AttachmentClass::Code);
     assert_eq!(classify_attachment("截图.png", ""), AttachmentClass::Image);
+    assert_eq!(classify_attachment("架构图.SVG", "text/plain"), AttachmentClass::Drawing);
+    assert_eq!(classify_attachment("架构图", "image/svg+xml; charset=utf-8"), AttachmentClass::Drawing);
     assert_eq!(classify_attachment("报告.pdf", "application/pdf"), AttachmentClass::Document);
 }
 

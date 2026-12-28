@@ -25,7 +25,8 @@ pub struct KnownFiles<'a> {
 /// reads it.
 fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&str) -> bool) -> AttachmentChipView {
     let name = name.unwrap_or(url);
-    let is_picture = classify_attachment(name, mime) == AttachmentClass::Image;
+    let class = classify_attachment(name, mime);
+    let is_picture = matches!(class, AttachmentClass::Image | AttachmentClass::Drawing);
     let way = || {
         if is_read_here(name) { Message::ConversationAttachmentLocal } else { Message::ConversationAttachmentInline }
     };
@@ -33,7 +34,7 @@ fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&st
         url: url.to_owned(),
         name: name.to_owned(),
         // The line under the text tells how the pictures get to the model.
-        way: (!is_picture).then(way),
+        way: (class != AttachmentClass::Image).then(way),
         picture: is_picture.then_some(PictureView::Loading),
         ..AttachmentChipView::default()
     }

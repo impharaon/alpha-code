@@ -40,6 +40,7 @@ pub mod running_programs;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
+pub mod svg;
 pub mod system;
 pub mod wake;
 pub mod web_surface;

@@ -20,7 +20,9 @@ const VIDEO_EXTENSIONS: [&str; 14] =
 /// Audio file extensions recognised without a MIME type (`MEDIA_EXTENSIONS.audio`).
 const AUDIO_EXTENSIONS: [&str; 11] = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff", "aif", "wma", "amr"];
 /// Image extensions.
-const IMAGE_EXTENSIONS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "tiff", "svg"];
+const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "tiff"];
+/// The extension and the MIME type of a drawing.
+const DRAWING: (&str, &str) = ("svg", "image/svg+xml");
 /// Source code extensions.
 const CODE_EXTENSIONS: [&str; 24] = [
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "swift", "c", "h", "cpp", "hpp", "cs",
@@ -42,6 +44,8 @@ pub enum MediaKind {
 pub enum AttachmentClass {
     Media(MediaKind),
     Image,
+    /// A picture to whoever looks at it. The model gets the text it is written in.
+    Drawing,
     Code,
     Document,
 }
@@ -50,7 +54,7 @@ impl AttachmentClass {
     pub const fn media(self) -> Option<MediaKind> {
         match self {
             Self::Media(kind) => Some(kind),
-            Self::Image | Self::Code | Self::Document => None,
+            Self::Image | Self::Drawing | Self::Code | Self::Document => None,
         }
     }
 }
@@ -83,6 +87,9 @@ pub fn classify_attachment(name: &str, mime: &str) -> AttachmentClass {
         return AttachmentClass::Image;
     }
     let mime = mime.trim().to_ascii_lowercase();
+    if is(&[DRAWING.0]) || mime.starts_with(DRAWING.1) {
+        return AttachmentClass::Drawing;
+    }
     if mime.starts_with("video/") {
         AttachmentClass::Media(MediaKind::Video)
     } else if mime.starts_with("audio/") {

@@ -2027,6 +2027,40 @@ fn a_picture_that_moves_and_a_photo_taken_on_its_side_are_there_to_see() {
     quit(host, vec![rt]);
 }
 
+/// A drawing is there to see as well, drawn anew for where it is seen. The model gets the text it is written in, so the
+/// line about the pictures does not count it.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_drawing_is_seen_and_goes_along_as_text() {
+    let drawing = |size: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' {size}><path d='M0 0h40v30z'/></svg>");
+    let world = World::new("chat-drawing");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let path = PathBuf::from(world.directory().as_str()).join("plan.svg");
+    std::fs::write(&path, drawing("viewBox='0 0 40 30'")).unwrap();
+    attach(&mut rt, &path);
+    until(&mut rt, "the small drawing", |rt| seen(rt, &format!("{ATTACHED_FILES}#0")) == Some((40, 30)));
+    assert!(node(&rt, "conversation/composer:route").is_none(), "no picture goes to the model");
+    let session = sent(&world, &mut rt, "look at this");
+    let [file] = <[String; 1]>::try_from(sent_files(&rt)).unwrap();
+    assert_eq!(seen(&rt, &file), Some((40, 30)));
+    std::fs::write(&path, drawing("viewBox='0 0 10 10'")).unwrap();
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "the drawing that was sent", |rt| seen(rt, &file) == Some((40, 30)));
+    press(&mut rt, &format!("{file}:open"));
+    until(&mut rt, "the large drawing", |rt| {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        let large = page.component::<PictureDialog>(LARGE_PICTURE);
+        large.is_some_and(|large| (large.size, large.picture.width, large.picture.height) == ((40, 30), 80, 60))
+    });
+    quit(host, vec![rt]);
+}
+
 /// A document says what became of it: it waits for the assistant, was read, was left out as the turn ended, or cannot be
 /// read as nothing here does. A press asks for it in the composer, with the file and behind what is written there, and
 /// the user sends that.

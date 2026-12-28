@@ -49,7 +49,7 @@ pub use content::{
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use image::{
-    ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    DrawSvg, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
 };
 pub use integrity::{

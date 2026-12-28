@@ -2200,6 +2200,11 @@ fn a_file_says_how_it_gets_to_the_model() {
                 picture: Some(PictureView::Unseen),
                 ..file("file:///a/动图.gif", "动图.gif")
             },
+            // The model gets this one as the text it is written in.
+            AttachmentChipView {
+                way: Some(Message::ConversationAttachmentInline),
+                ..pictured((40, 30), file("file:///a/架构图.svg", "架构图.svg"))
+            },
         ],
         picture_route,
         ..chat(answered())
@@ -2207,7 +2212,7 @@ fn a_file_says_how_it_gets_to_the_model() {
     let props = attached(PictureRoute::Told);
     let mut rt = runtime(&props);
     let list = element(&rt, "conversation/composer:files");
-    assert_eq!((list.role, list.label.as_deref()), ("list", Some("4 个附件")));
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("5 个附件")));
     let at = |index: usize| format!("{ATTACHED_FILES}#{index}");
     let read_as = |rt: &Runtime<Window>, index: usize| read(rt, &at(index)).description().map(str::to_owned);
     assert_eq!([0, 3].map(|index| read_as(&rt, index)), [Some(text("本机读取 · 1.5 MB")), Some(text("2 KB"))]);

@@ -11,7 +11,7 @@ mod service;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
@@ -131,6 +131,8 @@ pub(crate) struct FakeStore {
     failure: Mutex<Option<MutationFailure<StorageFailure>>>,
     /// Nothing can be removed.
     keeps: AtomicBool,
+    /// The next write stands in the store until another thread comes here too.
+    meets: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl FakeStore {
@@ -144,6 +146,10 @@ impl FakeStore {
 
     pub(crate) fn keep(&self, keeps: bool) {
         self.keeps.store(keeps, Ordering::SeqCst);
+    }
+
+    pub(crate) fn meet(&self, other: &Arc<Barrier>) {
+        *self.meets.lock().unwrap() = Some(Arc::clone(other));
     }
 
     fn outcome(&self) -> Persisted {
@@ -162,6 +168,8 @@ impl Ports for Arc<FakeStore> {
             }
             CredentialRecord::Pkce(_) | CredentialRecord::ByokKeys(_) => (None, None),
         };
+        let other = self.meets.lock().unwrap().take();
+        other.map(|other| other.wait());
         let outcome = self.outcome();
         if outcome.is_ok() {
             self.events.lock().unwrap().push(StoreEvent::Stored { slot: record.slot(), epoch, refresh });

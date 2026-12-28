@@ -28,12 +28,13 @@ use codepuppy_platform::network::http::{HttpExchangePort, HttpRequest, HttpRespo
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{Button, StatusMark};
 use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_account::FeatureAction as AccountAction;
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::PickerAction;
 use packages::pid;
-use production::account_of;
+use production::{account_of, poll_until};
 use support::*;
 
 const VIDEO: &str = "package:video";
@@ -176,51 +177,70 @@ fn an_install_does_not_go_on_for_nobody_or_for_the_next_account() {
     }
 }
 
-/// The user saves an endpoint with its key and signs out right behind it: the key table was emptied, and
-/// nothing is put into it any more.
+/// The user saves an endpoint with its key, and right behind it signs out or clears the credentials. The key is theirs
+/// whoever is signed in: a sign-out leaves it, and the next start has it. A clear takes it, and nothing puts it back.
 #[test]
-fn no_key_of_an_endpoint_is_written_after_the_sign_out() {
-    let world = World::new("superseded-key");
-    let host = world.start();
-    let mut rt = window(&host, Surface::Account);
-    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
-    go(&mut rt, Surface::Models);
-    press(&mut rt, "models/picker");
-    let save = |rt: &mut Runtime<WindowShell>, id: &str| {
-        press(rt, "models/custom-add");
-        for (field, text) in [
-            ("models/custom-id", id),
-            ("models/custom-name", id),
-            ("models/custom-url", "https://lab.example.test/v1"),
-            ("models/custom-model", "lab-large"),
-            ("models/custom-key", "sk-a"),
-        ] {
-            fill(rt, field, text);
+fn a_key_of_an_endpoint_saved_right_before_the_sign_out_stays_and_right_before_a_clear_goes() {
+    for clears in [false, true] {
+        let world = World::new("superseded-key");
+        let host = world.start();
+        let mut rt = window(&host, Surface::Account);
+        sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let save = |rt: &mut Runtime<WindowShell>, id: &str| {
+            press(rt, "models/custom-add");
+            for (field, text) in [
+                ("models/custom-id", id),
+                ("models/custom-name", id),
+                ("models/custom-url", "https://lab.example.test/v1"),
+                ("models/custom-model", "lab-large"),
+                ("models/custom-key", "sk-a"),
+            ] {
+                fill(rt, field, text);
+            }
+            host.picker_action(id_of(rt), PickerAction::SaveCustomProvider).unwrap();
+        };
+        let keyed = |host: &DesktopHost| {
+            let keyed = host.account_service().unwrap().snapshot().byok_providers;
+            keyed.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>()
+        };
+
+        save(&mut rt, "my-lab");
+        if clears {
+            host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+            poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+        } else {
+            let epoch = host.account_snapshot().unwrap().epoch;
+            host.account_action(id_of(&rt), AccountAction::SignOut { epoch }).unwrap();
+            // Both are done before the host looks again.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while host.runtime_diagnostics().lane_loads()["account"].unread != 2 {
+                assert!(Instant::now() < deadline, "{:?}", host.runtime_diagnostics().lane_loads());
+                std::thread::yield_now();
+            }
         }
-        host.picker_action(id_of(rt), PickerAction::SaveCustomProvider).unwrap();
-    };
-    let service = host.account_service().unwrap();
-    let keyed = || service.snapshot().byok_providers.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>();
+        refresh(&mut rt);
+        let mut stored = if clears { Vec::new() } else { vec!["my-lab"] };
+        assert_eq!(keyed(&host), stored, "cleared: {clears}");
+        assert_eq!(account_of(&host), None);
+        let is_told = element(&rt, "models/custom-cancel").is_some();
+        assert!(clears || !is_told, "the form says that it was not saved");
 
-    save(&mut rt, "my-lab");
-    let epoch = host.account_snapshot().unwrap().epoch;
-    host.account_action(id_of(&rt), AccountAction::SignOut { epoch }).unwrap();
-    // Both are done before the host looks again.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while host.runtime_diagnostics().lane_loads()["account"].unread != 2 {
-        assert!(Instant::now() < deadline, "{:?}", host.runtime_diagnostics().lane_loads());
-        std::thread::yield_now();
-    }
-    refresh(&mut rt);
-    assert_eq!(keyed(), [] as [String; 0], "a key was written after the sign-out");
-    assert_eq!(account_of(&host), None);
+        // Whoever is there now keeps a key as before.
+        if is_told {
+            press(&mut rt, "models/custom-cancel");
+        }
+        save(&mut rt, "my-lab-2");
+        refresh(&mut rt);
+        stored.push("my-lab-2");
+        assert_eq!(keyed(&host), stored, "cleared: {clears}");
+        drop((rt, host));
 
-    // Whoever is there now keeps a key as before.
-    refresh(&mut rt);
-    if element(&rt, "models/custom-cancel").is_some() {
-        press(&mut rt, "models/custom-cancel");
+        let host = world.start();
+        let _window = window(&host, Surface::Models);
+        poll_until(&host, "the stored keys", |host| host.account_service().unwrap().are_keys_known());
+        assert_eq!(keyed(&host), stored, "cleared: {clears}, at the next start");
+        assert_eq!(account_of(&host), None);
     }
-    save(&mut rt, "my-lab-2");
-    refresh(&mut rt);
-    assert_eq!(keyed(), ["my-lab-2"]);
 }

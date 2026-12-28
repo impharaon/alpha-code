@@ -762,6 +762,8 @@ pub struct AutomationService {
     seen_since: BTreeMap<AutomationRunId, MonotonicInstant>,
     /// The runs that ended and nobody was told of.
     ended: Vec<EndedRun>,
+    /// Runs of an account that is away which the engine of now says it does not have.
+    not_here: BTreeSet<AutomationRunId>,
 }
 
 impl AutomationService {
@@ -1280,11 +1282,20 @@ impl AutomationService {
         unreachable!("u32 occurrence space exhausted")
     }
 
+    /// Whether `run` rests while `account` is signed in: it belongs to another one, and no turn of it can be at work.
+    /// It keeps its place in line until that account is back. One that is staged waits for its switch; one that was
+    /// being sent as this ended is known to rest once the engine says that it does not have it.
+    fn rests(&self, run: &RunRecord, account: Option<&AccountId>, account_known: bool) -> bool {
+        account_known
+            && !run.is_of_account(account)
+            && !self.is_unwanted(run)
+            && (run.phase == RunPhase::Staged || self.not_here.contains(&run.run_id))
+    }
+
     /// Whether any sent run occupies the engine for `account`, so the next one has to wait: it is to find what
-    /// that one leaves. A `Staged` run belonging to another account sits frozen in the inbox without running a
-    /// turn and does not block `account`. One whose turn is over and that only waits for the cloud is waited for
-    /// as long as its task lets a run work (timed monotonically so wall-clock setbacks cannot extend the wait),
-    /// and not at all once nobody wants it any more.
+    /// that one leaves. One that [`Self::rests`] does not block `account`. One whose turn is over and that only waits
+    /// for the cloud is waited for as long as its task lets a run work (timed monotonically so wall-clock setbacks
+    /// cannot extend the wait), and not at all once nobody wants it any more.
     fn is_taken_for(&self, clock: &dyn ClockPort, account: Option<&AccountId>, account_known: bool) -> bool {
         self.is_taken_at(clock.now_utc(), clock.monotonic(), account, account_known)
     }
@@ -1297,7 +1308,7 @@ impl AutomationService {
         account_known: bool,
     ) -> bool {
         self.document.runs.iter().filter(|run| run.phase.is_sent()).any(|run| {
-            if run.phase == RunPhase::Staged && !self.is_unwanted(run) && account_known && !run.is_of_account(account) {
+            if self.rests(run, account, account_known) {
                 return false;
             }
             let is_at_work = !run.waits_for_cloud(&BTreeSet::new(), true) || self.at_work.contains_key(&run.run_id);
@@ -1317,16 +1328,9 @@ impl AutomationService {
         self.document.runs.iter().any(|run| run.phase.is_sent())
     }
 
-    /// Whether a sent run needs following under `account`: running/pending-stage/unwanted runs, plus `Staged`
-    /// runs belonging to `account` (or before `account_known`). Another account's frozen `Staged` run rests.
+    /// Whether a sent run needs following under `account`: every one but those of another account that rest.
     pub fn has_unfinished_for(&self, account: Option<&AccountId>, account_known: bool) -> bool {
-        self.document.runs.iter().any(|run| {
-            run.phase.is_sent()
-                && (self.is_unwanted(run)
-                    || run.phase != RunPhase::Staged
-                    || !account_known
-                    || run.is_of_account(account))
-        })
+        self.document.runs.iter().any(|run| run.phase.is_sent() && !self.rests(run, account, account_known))
     }
 
     /// The cloud jobs unfinished runs wait for.
@@ -1709,7 +1713,10 @@ impl AutomationService {
         if self.task(id).is_none() {
             return Err(DomainError::UnknownAutomation);
         }
-        if self.document.runs.iter().any(|run| &run.automation == id && run.phase.is_sent()) {
+        let facts = ctx.unattended.start_facts();
+        let is_at_work =
+            |run: &RunRecord| run.phase.is_sent() && !self.rests(run, facts.account.as_ref(), facts.account_known);
+        if self.document.runs.iter().any(|run| &run.automation == id && is_at_work(run)) {
             return Err(DomainError::AlreadyRunning);
         }
         let slot = DueSlot { automation: id.clone(), slot: ctx.clock.now_utc(), catch_up: false, coalesced: 1 };
@@ -2453,6 +2460,7 @@ impl AutomationService {
     ) {
         if probe.has_it() {
             self.has_arrived(run_id);
+            self.not_here.remove(run_id);
         }
         let Some(run) = self.run(run_id) else { return };
         let current = ctx.unattended.current_account();
@@ -2483,6 +2491,7 @@ impl AutomationService {
         let next = match (probe, &run.phase) {
             (StagedProbe::Unreachable { .. }, _) => return,
             (StagedProbe::Absent, RunPhase::Staged | RunPhase::PendingStage) if !is_own_account && !is_unwanted => {
+                self.not_here.insert(run_id.clone());
                 return;
             }
             (StagedProbe::Absent, RunPhase::PendingStage) => RunPhase::Failed { reason: RunFailureReason::NotAdmitted },

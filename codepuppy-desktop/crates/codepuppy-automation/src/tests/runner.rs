@@ -2434,3 +2434,41 @@ fn the_pause_of_one_account_ends_no_run_of_another() {
         ([RunPhase::Cancelled, RunPhase::Queued], [RunPhase::Cancelled, RunPhase::Queued]),
     );
 }
+
+/// The application ended between the record of a run and its sending. Under another account nobody can say what
+/// became of it, and it kept the one place where work is done for ever.
+#[test]
+fn a_run_of_an_account_that_is_away_keeps_its_place_in_line_and_not_the_one_at_work() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let (acct_a, acct_b) = (AccountId::new("acct_a").unwrap(), AccountId::new("acct_b").unwrap());
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_a", CatchUpPolicy::SkipMissed));
+    service.upsert_task(hourly("auto_b", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    harness.engine.script_stage(StageScript::LoseReceiptNotAdmitted);
+    harness.engine.unreachable_for(1);
+    let of_a = started(&service.run_now(&automation("auto_a"), &harness.ctx()).unwrap()).0.clone();
+    assert_eq!(service.run(&of_a).unwrap().phase, RunPhase::PendingStage);
+
+    // The next start is one of another account, whose engine knows nothing of that run.
+    harness.engine.set_account(Some(acct_b.clone()));
+    harness.engine.restart();
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    service.recover_on_startup(&harness.ctx());
+    let looked = |service: &AutomationService| service.has_unfinished_for(Some(&acct_b), true);
+    let looks_on = looked(&service);
+    let of_b = started(&service.run_now(&automation("auto_b"), &harness.ctx()).unwrap()).0.clone();
+    let under_b = [&of_a, &of_b].map(|run| service.run(run).unwrap().phase.clone());
+    let again = service.run_now(&automation("auto_a"), &harness.ctx()).is_ok();
+    assert!(
+        matches!(&under_b, [RunPhase::PendingStage, RunPhase::Running { .. }]) && !looks_on && again,
+        "{under_b:?} looks_on={looks_on} again={again}"
+    );
+
+    // With its account it is looked up as any other: the engine has nothing of it, and it is not sent again.
+    harness.engine.set_account(Some(acct_a));
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!(service.run(&of_a).unwrap().phase, RunPhase::Failed { reason: RunFailureReason::NotAdmitted });
+    assert_eq!(harness.engine.stages.lock().unwrap().iter().filter(|sent| sent.staged.run_id == of_a).count(), 1);
+}

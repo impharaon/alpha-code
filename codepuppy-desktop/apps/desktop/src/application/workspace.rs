@@ -101,6 +101,7 @@ pub(super) struct WorkspaceScope {
     answers: answers::AnswerBlocks,
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
+    turn_files: codepuppy_workspace::TurnFiles,
     /// What is in no file yet, for the next run.
     kept: codepuppy_storage::Kept<codepuppy_workspace::UnsavedFiles>,
     /// The writes of the folder opened last and of the projects ([`HostCore::store_folders`]). What is not there yet they
@@ -389,6 +390,7 @@ impl WorkspaceScope {
             answers: answers::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
+            turn_files: codepuppy_workspace::TurnFiles::default(),
             kept: codepuppy_storage::Kept::new(unsaved),
             folder_writes: codepuppy_storage::WritePace::default(),
         }
@@ -700,6 +702,7 @@ impl HostCore {
         self.workspace.folders.forget();
         self.workspace.reviews.clear();
         self.workspace.produced.clear();
+        self.workspace.turn_files.clear();
         // Reads and views asked for before the clear are dropped; the closes below are kept so the
         // native views go.
         self.workspace.previews.effects.clear();

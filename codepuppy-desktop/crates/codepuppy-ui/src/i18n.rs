@@ -2486,6 +2486,10 @@ messages! {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
     }
+    ConversationTurnStays = "conversation.turn.stays" {
+        zh: "这一轮没有继续，可以再试一次",
+        en: "This turn didn’t continue. You can try again."
+    }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
     SubSession = "conversation.sub-session" { zh: "子会话", en: "Sub-session" }
     SubSessionOpen = "conversation.sub-session.open" { zh: "打开子对话", en: "Open sub-session" }
@@ -2805,6 +2809,9 @@ messages! {
     ConversationStepsEarlier = "conversation.steps.earlier" { zh: "前面还有 {} 步", en: "{} earlier steps" }
     ConversationStepsAt = "conversation.steps.at" { zh: "第 {} 步", en: "Step {}" }
     ConversationTurnNew = "conversation.turn.new" { zh: "新一轮", en: "New turn" }
+    ConversationTurnFiles = "conversation.turn.files" { zh: "本轮产出", en: "Files from this turn" }
+    ConversationTurnFilesOpen = "conversation.turn.files.open" { zh: "打开 {}", en: "Open {}" }
+    ConversationTurnFilesMore = "conversation.turn.files.more" { zh: "另有 {} 个文件", en: "{} more files" }
     ConversationTurnRunning = "conversation.turn.running" { zh: "正在生成", en: "Generating" }
     ConversationPrepares = "conversation.phase.prepares" { zh: "正在准备", en: "Starting" }
     ConversationAwaitsReply = "conversation.phase.awaits" { zh: "等待回复", en: "Waiting for a reply" }
@@ -2850,7 +2857,10 @@ messages! {
     StepExit = "step.exit" { zh: "退出 {}", en: "Exit {}" }
     StepNotAnswered = "step.not-answered" { zh: "没等到你批准", en: "Not approved in time" }
     StepNotFound = "step.not-found" { zh: "没找到", en: "Nothing found" }
+    StepYouChose = "step.you-chose" { zh: "你选了 {}", en: "You chose {}" }
     StepWentWrong = "step.went-wrong" { zh: "工具执行失败", en: "Tool run failed" }
+    StepOpenChat = "step.open-chat" { zh: "打开子会话", en: "Open subsession" }
+    StepOpenFile = "step.open-file" { zh: "在面板打开", en: "Open in panel" }
     StepCopyError = "step.error.copy" { zh: "复制错误信息", en: "Copy error details" }
     StepShowMore = "step.show-more" { zh: "显示更多", en: "Show more" }
     StepNotOpened = "step.not-opened" { zh: "没打开", en: "Couldn't open" }

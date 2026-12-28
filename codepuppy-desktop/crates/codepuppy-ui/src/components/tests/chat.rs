@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use codepuppy_contracts::session::{ChangedRow, Excerpt, FileFate, LineChange, SentComment, StepFile};
+use codepuppy_contracts::session::{
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, LineChange, SentComment, StepFile,
+};
 use rune::clipboard;
 
 use super::*;
@@ -394,6 +396,25 @@ fn a_change_shows_its_lines_and_files_what_became_of_them() {
     }
 }
 
+/// What the user chose is told apart also for who does not see it.
+#[test]
+fn an_answered_question_shows_its_options_and_which_were_chosen() {
+    let asked = AnsweredQuestion {
+        question: text("哪一天？"),
+        options: vec![(text("周一"), false), (text("周五"), true)],
+        own: vec![text("晚上也行")],
+    };
+    let step = step("test/run", "问了你", "哪一天？").detail(vec![StepDetail::Answers([asked].into())]);
+    let mut rt = window(nodes![handled(nodes![step])]);
+    press_at(&mut rt, "test/steps");
+    press_at(&mut rt, "test/run");
+    for words in ["哪一天？", "周一", "周五", "晚上也行"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
+    let is_said = |words: &str| rt.elements().iter().any(|info| info.label.as_deref() == Some(words));
+    assert!(is_said("你选了 周五") && is_said("你选了 晚上也行") && !is_said("你选了 周一"));
+}
+
 #[test]
 fn a_page_that_keeps_a_step_open_is_told_of_a_press() {
     let kept = |is_open| {
@@ -540,8 +561,14 @@ fn what_a_turn_ended_with_is_said_with_its_way_on() {
     let empty = empty.way("test/again", text("修改后再试"), "sample.again");
     let kept = Markdown::new("test/kept", "计划表在 `src/billing`");
     let compacted = CompactionNote::new("test/compacted", text("上下文已压缩"), text("保留要点"), Some(kept));
-    let file = ProducedFile::new("test/file", "对比.pdf").press("sample.open");
-    let mut rt = window(nodes![failed, empty, compacted, file]);
+    let file =
+        ProducedFile::new("test/file", "对比.pdf").label("打开 docs/对比.pdf").size("48 KB").press("sample.open");
+    let gone = ProducedFile::new("test/gone", "旧.md").lines((0, 12));
+    let mut rt = window(nodes![failed, empty, compacted, file, gone]);
+    assert_eq!(read(&rt, "test/file").label(), Some("打开 docs/对比.pdf"));
+    for words in ["对比.pdf", "48 KB", "旧.md", "−12"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
     assert_eq!(read(&rt, "test/failed").role(), A11yRole::Alert);
     assert_eq!(read(&rt, "test/empty").role(), A11yRole::Status);
     assert_eq!(read(&rt, "test/compacted").is_expanded(), Some(false));

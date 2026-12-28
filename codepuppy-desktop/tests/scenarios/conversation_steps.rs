@@ -23,6 +23,7 @@ use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::AnsweredQuestion;
 use codepuppy_desktop::composition::managed_engine::EngineInstall;
 use codepuppy_desktop::{DesktopHost, HostSeams, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
@@ -32,7 +33,7 @@ use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use feature_conversation::SEND;
+use feature_conversation::{ELICITATION_SUBMIT, SEND, elicitation_options};
 use production::CountingEngine;
 use serde_json::json;
 use support::*;
@@ -130,6 +131,32 @@ fn the_step_that_waits_for_the_user_is_the_one_that_is_asked_about() {
     press(&mut chat.rt, &card("allow-once"));
     chat.ends_with("both ran");
     assert_eq!(states(&chat.rt), [Some(TurnStepState::Done); 2]);
+    chat.quits();
+}
+
+/// The model asks the user. Once that is answered its step says what was chosen, and opens to what there was.
+#[test]
+fn a_question_the_user_answered_can_be_read_again_in_its_step() {
+    let machine = Machine::new("steps-question");
+    let mut chat = Chat::begin(&machine, PermissionTier::Auto);
+    let options = json!([
+        { "label": "Friday", "description": "The end of the week" },
+        { "label": "Monday", "description": "The start of it" },
+    ]);
+    let question = json!({ "questions": [{ "question": "Which day?", "header": "Day", "options": options }] });
+    machine.gateway.calls_next("call_1", "question", &question);
+    machine.gateway.says_next("the day is known");
+    chat.sends("plan the week");
+    chat.wait("the question", |rt| element(rt, ELICITATION_SUBMIT).is_some());
+    choose(&mut chat.rt, elicitation_options(0), "Friday");
+    press(&mut chat.rt, ELICITATION_SUBMIT);
+    chat.ends_with("the day is known");
+    let step = Chat::step(&chat.rt, "call_1").unwrap();
+    assert_eq!((step.state, step.object.as_deref()), (TurnStepState::Done, Some("Which day?")));
+    assert_eq!(step.end, ["You chose Friday".to_owned().into()]);
+    let options = vec![("Friday".to_owned(), true), ("Monday".to_owned(), false)];
+    let answered = AnsweredQuestion { question: "Which day?".to_owned(), options, own: Vec::new() };
+    assert_eq!(step.detail[0], StepDetail::Answers([answered].into()));
     chat.quits();
 }
 

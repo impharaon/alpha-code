@@ -83,7 +83,9 @@ impl HostCore {
         props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
-            props.turns = conversation_binding::turns(&props, timeline, models, hour);
+            let folder = state.chat.as_ref().map(|chat| &chat.directory);
+            let files = |opened: &_, made: &[_]| self.files_of_turn(timeline.session_id(), opened, (folder, made));
+            props.turns = conversation_binding::turns(&props, timeline, models, hour, files);
             conversation_binding::say_when_plans_return(&mut props, |at| self.shell.offset_at(at), &catalog);
         }
         if let Some(session) = &props.session {

@@ -254,13 +254,15 @@ pub struct SubagentFacts {
 pub struct CallFacts {
     pub time: Span,
     /// What it is for, in the words of the model.
-    pub purpose: Option<String>,
+    pub purpose: Option<Box<str>>,
     /// Why it did not work, in the words of the tool, as [`crate::tool_result::error`] has them.
     pub error: Option<Box<Excerpt<str>>>,
     /// Why, as far as that is known.
     pub cause: Option<Box<FailureCause>>,
     /// What it gave, as [`crate::tool_result`] makes it for the tools whose steps show it.
     pub result: Option<Box<StepResult>>,
+    /// The files it made or wrote as a whole, where its record says so.
+    pub made: Option<Box<Vec<String>>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
     /// The calls of connectors in it. They say who was called and nothing of what was said, so a card that hides that
@@ -358,16 +360,17 @@ impl ToolDisplaySnapshotV1 {
             Some(_) => String::new(),
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
-        let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, cause, result, subagent, connector_calls } = report.facts;
+        let told = |text: Box<str>| Some(said(&text).into_boxed_str()).filter(|text| !text.is_empty());
+        let CallFacts { time, purpose, error, cause, result, made, subagent, connector_calls } = report.facts;
         let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
-            purpose: told(purpose),
+            purpose: purpose.and_then(told),
             error: error.filter(|error| is_shown && !error.is_empty()),
             // That nobody allowed it is no word of the tool.
             cause: cause.filter(|cause| is_shown || **cause == FailureCause::NotAnswered),
             result: result.filter(|_| is_shown),
+            made: made.filter(|_| is_shown),
             subagent: subagent.filter(|_| is_shown),
             connector_calls,
         };
@@ -459,7 +462,8 @@ impl ToolDisplaySnapshotV1 {
                     (prev, next) => next.or(prev),
                 };
                 let result = later.facts.result.or(self.facts.result.take());
-                (later.summary, CallFacts { subagent, result, ..later.facts })
+                let made = later.facts.made.or(self.facts.made.take());
+                (later.summary, CallFacts { subagent, result, made, ..later.facts })
             }
         };
         (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, ..facts });

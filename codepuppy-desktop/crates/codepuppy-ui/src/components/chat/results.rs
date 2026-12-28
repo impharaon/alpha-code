@@ -5,15 +5,17 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use codepuppy_contracts::session::{ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile};
+use codepuppy_contracts::session::{
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile,
+};
 use rune::text::SpanBox;
 use rune::{ColorSpan, El, GrowthSpec, TextStyle, col, el, row};
 
-use super::super::UiIntent;
 use super::super::badge::{BadgeLook, drawn_badge};
 use super::super::changes::counts;
 use super::super::draw::{Draw, rest};
 use super::super::layout::{TextSize, Weight};
+use super::super::{Role, UiIntent};
 use super::messages::way;
 use super::steps::{StepIcon, fold};
 use crate::i18n::Message;
@@ -144,6 +146,33 @@ pub(super) fn files(draw: &Draw<'_>, key: &str, files: &Excerpt<[StepFile]>) -> 
         file_row(draw, badge, &file.path, changed)
     });
     col().w_full().px(8.0).py(6.0).children(list.into_iter().flatten())
+}
+
+/// What the user was asked, each question over its options and what the user wrote. What they answered stands out.
+pub(super) fn answers(draw: &Draw<'_>, asked: &[AnsweredQuestion]) -> El {
+    let palette = draw.palette();
+    let option = |words: &str, is_chosen: bool| {
+        let (ink, weight, edge) = match is_chosen {
+            true => (palette.text_primary, Weight::Medium, palette.accent_border),
+            false => (palette.text_secondary, Weight::Regular, palette.border),
+        };
+        let pill = row().max_w_full().px(8.0).py(2.0).radius(radius::SM).border(1.0, edge.color());
+        let pill = pill.child(draw.words(words.to_owned(), TextSize::Caption, weight, ink));
+        if !is_chosen {
+            return pill;
+        }
+        // To who does not see it, too.
+        let said = draw.catalog.filled(Message::StepYouChose, words);
+        pill.fill(palette.accent_subtle.color()).role(Role::Group.aria()).label(said)
+    };
+    let question = |asked: &AnsweredQuestion| {
+        let options = asked.options.iter().map(|(words, is_chosen)| option(words, *is_chosen));
+        let options = options.chain(asked.own.iter().map(|words| option(words, true)));
+        let words = draw.words(asked.question.clone(), TextSize::Small, Weight::Regular, palette.text_primary);
+        let words = (!asked.question.is_empty()).then(|| words.selectable(true));
+        col().w_full().gap(6.0).children(words).child(row().w_full().gap(6.0).flex_wrap().children(options))
+    };
+    col().w_full().gap(10.0).px(12.0).py(9.0).children(asked.iter().map(question))
 }
 
 /// The path of a file, with what happened to it before it and how much of it changed at the end.

@@ -3,6 +3,7 @@
 
 use rune::{El, Icon, TxHandler, col, el, row};
 
+use super::super::changes::counts;
 use super::super::code::copy_button;
 use super::super::draw::{Draw, around, dot, outlined, ringed};
 use super::super::layout::{TextSize, Weight};
@@ -529,24 +530,36 @@ impl Part for CompactionNote {
 static PRODUCED: Icon = stroked!(
     "produced-file",
     "1.7",
-    r#"<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>"#
+    r#"<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>"#
 );
 
-/// A file that was made in a turn, under its answer. A press opens it beside the chat.
+/// The widest a file under an answer gets.
+const PRODUCED_WIDEST: f32 = 280.0;
+
+/// A file that was made or changed in a turn, under its answer. A press opens it beside the chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProducedFile {
     pub key: NodeKey,
     pub name: String,
+    /// What a press on it is called, where that is more than its name.
+    pub label: Option<String>,
+    /// How large it is, in words.
+    pub size: Option<String>,
+    /// How many lines came and went.
+    pub lines: Option<(u32, u32)>,
     pub press: Option<UiIntent>,
 }
 
 impl ProducedFile {
     pub fn new(key: impl Into<NodeKey>, name: impl Into<String>) -> ProducedFile {
-        ProducedFile { key: key.into(), name: name.into(), press: None }
+        ProducedFile { key: key.into(), name: name.into(), label: None, size: None, lines: None, press: None }
     }
 
     with! {
+        fn label(label: impl Into<String>) => label = Some(label.into());
+        fn size(size: impl Into<String>) => size = Some(size.into());
+        fn lines(lines: (u32, u32)) => lines = Some(lines);
         /// What a press sends. Without one the file only is named.
         fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
     }
@@ -571,16 +584,21 @@ impl Part for ProducedFile {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let (ink, weight) = match self.press {
-            Some(_) => (palette.accent, Weight::Medium),
-            None => (palette.text_secondary, Weight::Regular),
-        };
-        let file = row().key(&*self.key).max_w_full().items_center().gap(7.0).py(5.0).pr(10.0).pl(8.0);
-        let file = file.radius(radius::MD).label(self.name.clone());
-        let file = file.child(rune::icon(&PRODUCED, 14.0).color(ink.color()).shrink_by(0.0).a11y_hidden());
-        let file = file.child(draw.line(self.name.clone(), TextSize::Small, weight, ink));
+        let ink = if self.press.is_some() { palette.text_primary } else { palette.text_secondary };
+        let file = row().key(&*self.key).max_w(PRODUCED_WIDEST).h(36.0).items_center().gap(8.0).pr(10.0).pl(8.0);
+        let file = file.radius(radius::MD).border(1.0, palette.border.color()).fill(palette.panel_background.color());
+        let file = file.label(self.label.clone().unwrap_or_else(|| self.name.clone()));
+        let sign = rune::icon(&PRODUCED, 16.0).color(palette.text_muted.color());
+        let file = file.child(sign.shrink_by(0.0).a11y_hidden());
+        let file = file.child(draw.line(self.name.clone(), TextSize::Small, Weight::Regular, ink));
+        let size = self.size.as_ref().map(|size| {
+            let words = draw.label(size.clone(), TextSize::Caption, Weight::Regular, palette.text_muted);
+            words.nowrap().shrink_by(0.0).font_features([(*b"tnum", 1)])
+        });
+        let lines = self.lines.map(|(came, went)| counts(draw, TextSize::Caption, came, went));
+        let file = file.children(size).children(lines);
         let Some(press) = self.press else { return file.role("none") };
-        let file = file.role(Role::Button.aria()).focusable(true).hover_fill(palette.accent_subtle.color());
+        let file = file.role(Role::Button.aria()).focusable(true).hover_fill(palette.muted_background.color());
         step_ring(file, palette).press_on_return().on_press(draw.press(press))
     }
 }

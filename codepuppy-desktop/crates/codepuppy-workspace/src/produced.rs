@@ -9,7 +9,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use crate::files::FolderDisk;
 
 /// The folder document tools work in. What lies there is not finished.
-const WORK_FOLDER: &str = ".document-output";
+pub(crate) const WORK_FOLDER: &str = ".document-output";
 
 /// A file a tool call wrote, as the record of the call has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ fn produced_files(
 }
 
 /// `path` from `folder` on, or nothing when it does not lie below it.
-fn below(folder: &CanonicalDirectory, path: &str) -> Option<String> {
+pub(crate) fn below(folder: &CanonicalDirectory, path: &str) -> Option<String> {
     let root = folder.as_str().trim_end_matches('/');
     let path = match path.strip_prefix('/') {
         Some(_) => path.strip_prefix(root)?.strip_prefix('/')?,

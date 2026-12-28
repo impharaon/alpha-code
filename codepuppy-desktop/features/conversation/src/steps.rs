@@ -2,18 +2,18 @@
 //! line, and all of them stand behind one that says how much it was. While the turn runs that one says what it
 //! is at.
 
-use codepuppy_contracts::session::{FailureCause, StepResult};
+use codepuppy_contracts::session::{AnsweredQuestion, FailureCause, StepResult};
 use codepuppy_ui::components::{
     Align, Button, Loader, Markdown, Meter, Stack, StepDetail, StepIcon, StepsNow, Text, TextSize, TurnStep,
     TurnStepState, TurnSteps,
 };
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node, UiIntent};
 
 use crate::failure;
 use crate::turns::{item_key, mark, written};
 use crate::{
-    CONNECTOR_TASKS, LINKS, STEPS, SubagentModelView, TaskStateView, TaskView, TimeView, TimelineItemView,
-    TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
+    CONNECTOR_TASKS, FeatureAction, LINKS, OPENS, STEPS, SubagentModelView, TaskStateView, TaskView, TimeView,
+    TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -262,9 +262,30 @@ fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
         (Some(StepResult::Pages(pages)), _) if !pages.all.is_empty() => {
             Some(StepDetail::Pages { pages: pages.clone(), list: LINKS, from: mark(&row.part) })
         }
+        (Some(StepResult::Answers(asked)), _) if !asked.is_empty() => Some(StepDetail::Answers(asked.clone())),
         (_, Message::StepCommand) => about.map(|line| StepDetail::Command { line, wrote: "".into() }),
         _ => about.map(StepDetail::Output),
     }
+}
+
+/// What `card` leads to and what that is called: the chat of the subagent it sent out, or the file it wrote.
+pub(crate) fn opens(card: &ToolCardView) -> Option<(Message, FeatureAction)> {
+    let does = known(card)?.1;
+    let is_over = !matches!(card.status, ToolStatusView::Running | ToolStatusView::Waiting);
+    match does {
+        Message::StepTask => Some((Message::StepOpenChat, FeatureAction::OpenChat(*card.chat.clone()?))),
+        Message::StepEdit | Message::StepWrite if is_over => {
+            let file = card.summary.as_deref().filter(|path| !path.is_empty())?;
+            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(file))))
+        }
+        _ => None,
+    }
+}
+
+/// The link that leads to the file at `path`, whatever is in its name.
+pub(crate) fn link_to(path: &str) -> String {
+    let path = path.replace('%', "%25").replace('?', "%3F").replace('#', "%23");
+    if path.starts_with('/') { path } else { format!("./{path}") }
 }
 
 /// What the line of `card` opens to.
@@ -297,8 +318,24 @@ fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
             .into(),
         )
     });
+    let open = opens(card).map(|(words, _)| StepDetail::Open {
+        words: words.into(),
+        press: UiIntent::Choose { listbox: OPENS, index: mark(&row.part) },
+    });
     let origin = StepDetail::Origin(origin(card, catalog).into());
-    about.into_iter().chain(why).chain(model).chain(hidden).chain([origin]).collect()
+    about.into_iter().chain(why).chain(model).chain(hidden).chain(open).chain([origin]).collect()
+}
+
+/// What the user answered, at the end of a line: so much of it that the line stays one.
+fn chosen(asked: &AnsweredQuestion, catalog: &I18nCatalog) -> Option<ChoiceLabel> {
+    const LETTERS: usize = 48;
+    let answers = asked.answers().collect::<Vec<_>>().join(catalog.text(Message::CommonListSeparator));
+    let answers = answers.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = match answers.char_indices().nth(LETTERS) {
+        Some((end, _)) => format!("{}…", &answers[..end]),
+        None => answers,
+    };
+    (!shown.is_empty()).then(|| catalog.filled(Message::StepYouChose, &shown).into())
 }
 
 /// What a connector goes on with, keyed `key`: how it stands, what there is to know and, until it is over, what ends
@@ -408,6 +445,7 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
             (words, None, Some(catalog.filled(Message::StepExit, &code.to_string()).into()))
         }
         Some(StepResult::Changed { added, removed, .. }) => (words, Some((*added, *removed)), None),
+        Some(StepResult::Answers(asked)) => (words, None, asked.first().and_then(|asked| chosen(asked, catalog))),
         // How many there are says more than that there are some.
         Some(StepResult::Files(files)) if known(card).is_some_and(|(_, does)| does == Message::StepPatch) => {
             let lines = files.all.iter().filter_map(|file| file.fate);

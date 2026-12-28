@@ -231,7 +231,7 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 | `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .model(..) .kept((level, words)) .used(..)`. |
 | `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
 | `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |
-| `ProducedFile::new(key, name).press(..)` | A document the answer made. |
+| `ProducedFile::new(key, name).size(..).press(..)` | A file a turn made or changed. |
 | `ChatNotice::new(key, words)` | A chat that is read, cannot be read or is empty: `.busy() .hint(..) .retry(..)`. |
 
 ### Files

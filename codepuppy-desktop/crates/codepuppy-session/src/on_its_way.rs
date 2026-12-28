@@ -478,8 +478,8 @@ impl SessionService {
     /// `prepared` was not sent, as far as anybody knows: it is a draft again, whole, but for what the engine said
     /// meanwhile that it has. That is in the composer it came from when nothing is written there or, when that
     /// window is closed, in one where its chat is open. What was written since stays as it is; the message is
-    /// [set aside](crate::unsent::beside) then. One the user does not want any more is nowhere. Returns the composer it
-    /// is in or beside.
+    /// [set aside](crate::unsent::beside) then. One the user does not want any more is nowhere, and neither is one nobody
+    /// wrote: that a turn goes on is pressed again. Returns the composer it is in or beside.
     pub(crate) fn put_back(&mut self, prepared: PreparedPrompt) -> DraftKey {
         let is_admitted = |earlier: &&Unclear| self.snapshot.stays_there(&earlier.submission.message_id);
         let admitted: Vec<_> = prepared.unclear.iter().filter(is_admitted).collect();
@@ -490,6 +490,10 @@ impl SessionService {
         }
         let is_wanted = |rec: &OutgoingRecord| rec.wish != OutgoingWish::Drop;
         let left = left.filter(|_| self.snapshot.outgoing.get(&prepared.submission.message_id).is_none_or(is_wanted));
+        if left.is_some() {
+            self.snapshot.is_with_no_engine(&prepared.submission.message_id);
+        }
+        let left = left.filter(|left| !left.confirmed.only_goes_on());
         let (key, message) = (&prepared.key, &prepared.submission.message_id);
         let to = self.open_draft(key).or_else(|| self.free_composer(key)).unwrap_or_else(|| key.clone());
         if let Some(PreparedPrompt { confirmed, comments, repeats, .. }) = left {

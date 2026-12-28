@@ -212,6 +212,11 @@ impl SessionTimeline {
         self.messages.list.iter().inspect(|_| self.messages.visits.count(1))
     }
 
+    /// How many messages there are, and which is the last one: known without a look at what is in any of them.
+    pub fn extent(&self) -> (usize, Option<&MessageId>) {
+        (self.messages.list.len(), self.messages.list.last().map(|message| &message.id))
+    }
+
     /// The ids of what the user said there, the last one first. Only those that are taken are looked at.
     pub(crate) fn said_from_the_last(&self) -> impl Iterator<Item = &str> + Clone {
         let messages = self.messages.list.iter().rev().inspect(|_| self.messages.visits.count(1));

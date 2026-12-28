@@ -9,7 +9,7 @@ use super::{Composer, DraftId, KeptDraft, set};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned};
 use crate::on_its_way::Repeated;
 use crate::outgoing::OutgoingWish;
-use crate::{Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, unsent};
+use crate::{Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, SubmissionRecord, unsent};
 
 /// A message that is set aside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,16 +121,21 @@ impl SessionService {
     }
 
     /// The composer of `key` says in `words` that the last turn is to go on, with the tier, the model and the agent that
-    /// are chosen there; what the user has there is given back with [`Self::lower`]. `runs_on` is the model it shows.
+    /// are chosen there; what the user has there is given back with [`Self::lower`]. `runs_on` is the model it shows. When
+    /// it was the last thing that was said there and nobody heard of it, this is that message once more.
     pub fn lift_to_go_on(&mut self, key: &DraftKey, words: &str, runs_on: Option<ModelPick>) {
         let agent = self.snapshot.drafts.get(key).and_then(|draft| draft.agent.clone());
         let (tier, pick) =
             (self.snapshot.chosen_tiers.get(key).copied(), self.snapshot.picked_models.get(key).cloned());
+        let is_it = |sent: &&SubmissionRecord| sent.is_unknown() && sent.confirmed.only_goes_on();
+        let before = self.snapshot.latest_submission(key).filter(is_it);
+        let made_of = before.map(|sent| sent.submission.message_id.clone());
         self.put_by(key, runs_on, None);
         set(&mut self.snapshot.chosen_tiers, key, tier);
         set(&mut self.snapshot.picked_models, key, pick);
         let mentions = vec![Mention { written: words.to_owned(), of: Mentioned::GoesOn }];
-        self.snapshot.drafts.insert(key.clone(), Draft { text: words.to_owned(), agent, mentions, ..Draft::default() });
+        let says = Draft { text: words.to_owned(), agent, mentions, made_of, ..Draft::default() };
+        self.snapshot.drafts.insert(key.clone(), says);
     }
 
     /// What is in the composer of `key` is out of the way of `message`.

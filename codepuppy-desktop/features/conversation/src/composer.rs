@@ -196,6 +196,9 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
         SubmissionState::Refused => {
             ComposerNotice::new(REJECTED, Message::ConversationRejected).look(NoticeLook::Failed)
         }
+        SubmissionState::TurnStays => {
+            ComposerNotice::new(REJECTED, Message::ConversationTurnStays).look(NoticeLook::Failed)
+        }
         SubmissionState::Held => waits(HELD, Message::ConversationHeld),
         SubmissionState::Follows => waits(HELD, Message::ConversationFollows),
         // Of one that rests the message itself says that it waits.

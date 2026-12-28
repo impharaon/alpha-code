@@ -4,8 +4,7 @@
 use codepuppy_contracts::entities::{MessageId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_ui::components::{
-    AnswerFoot, AttachmentChip, AttachmentState, CompactionNote, Divider, Markdown, ModeDot, ProducedFile,
-    QuestionBubble, Stack,
+    AnswerFoot, AttachmentChip, AttachmentState, CompactionNote, Divider, Markdown, ModeDot, QuestionBubble, Stack,
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
@@ -13,10 +12,11 @@ use crate::comments::cards;
 use crate::composer::{look, name};
 use crate::ending::{Ending, rests};
 use crate::failure::again as tried_again;
+use crate::files;
 use crate::steps::{self, Course};
 use crate::{
-    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
-    TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
+    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, LINKS, SendingView, TimelineItemView,
+    TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -25,7 +25,7 @@ pub(crate) const NUMBER: usize = u32::MAX as usize;
 const LONGEST: usize = 900;
 
 /// A part without its words: 32 bits (FNV-1a).
-fn digest(id: &str) -> u32 {
+pub(crate) fn digest(id: &str) -> u32 {
     id.bytes().fold(0x811c_9dc5, |digest: u32, byte| (digest ^ u32::from(byte)).wrapping_mul(0x0100_0193))
 }
 
@@ -281,9 +281,6 @@ fn turn(
         }
     }
     nodes.extend(done.iter().filter_map(|row| match &row.item {
-        TimelineItemView::Artifact { label, .. } => {
-            Some(ProducedFile::new(item_key(&row.part), label.clone()).press((FILES, mark(&row.part))).into())
-        }
         TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
         _ => None,
     }));
@@ -298,6 +295,7 @@ fn turn(
         });
         nodes.push(foot(&key, &texts.collect::<Vec<_>>(), facts, catalog));
     }
+    nodes.extend(rows.first().filter(|_| is_over).and_then(|first| files::node(&key, first, facts, catalog)));
     nodes.extend(ending.map(|ending| ending.notice(&key, can_go_on, catalog).into()));
     Stack::column(key).gap(16).children(nodes).into()
 }

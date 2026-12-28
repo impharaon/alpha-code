@@ -87,6 +87,15 @@ pub(super) fn result_of(
                 Some((text(task, "content")?, state))
             })))
         }
+        "question" => {
+            let answers = items(metadata.get("answers"));
+            let asked = items(input.get("questions")).iter().enumerate().map(|(index, asked)| {
+                let options = items(asked.get("options")).iter().filter_map(|option| text(option, "label"));
+                let answers = items(answers.get(index)).iter().filter_map(Value::as_str);
+                (text(asked, "question").unwrap_or_default(), options.collect(), answers.collect())
+            });
+            Some(tool_result::answered(asked))
+        }
         _ => None,
     }
 }
@@ -125,7 +134,11 @@ fn page_of_heading(line: &str) -> Option<(&str, Option<&str>)> {
 
 /// The files a tool says it changed (`packages/schema/src/file-diff.ts`).
 fn changed_files(metadata: &Value) -> &[Value] {
-    metadata.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+    items(metadata.get("files"))
+}
+
+fn items(list: Option<&Value>) -> &[Value] {
+    list.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
 }
 
 /// How many lines of `file` came and went.

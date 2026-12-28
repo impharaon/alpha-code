@@ -187,7 +187,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。任务结束的系统通知还不看设置页里的开关。"
+      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。任务结束的系统通知和声音按设置页里的开关发出。候选包上只走过让模型填好任务再新建，改、停、删和全部暂停没有走过。"
     },
     {
       "id": "inline.composer",
@@ -256,9 +256,19 @@
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/features/conversation/src/turns.rs",
         "codepuppy-desktop/features/conversation/src/steps.rs",
+        "codepuppy-desktop/features/conversation/src/files.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/turn_files.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/timeline.rs"
       ],
-      "requiredSymbols": ["Markdown", "TimelineItemView", "SessionTimeline", "TurnSteps", "markdown_link"],
+      "requiredSymbols": [
+        "Markdown",
+        "TimelineItemView",
+        "SessionTimeline",
+        "TurnSteps",
+        "TurnFiles",
+        "ProducedFile",
+        "markdown_link"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
@@ -266,12 +276,22 @@
         "codepuppy-desktop/tests/integration/native_files.rs::a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_else",
         "codepuppy-desktop/crates/codepuppy-ui/src/components/tests/markdown.rs::the_button_of_code_copies_it_and_says_so_for_a_moment",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::an_old_message_is_edited_and_sent_again",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_that_was_stopped_goes_on_with_a_press",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_the_engine_does_not_let_go_on_is_offered_again_and_nothing_is_written_for_the_user",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_step_opens_the_file_it_wrote_and_the_chat_it_began",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_that_is_over_lists_the_files_it_changed_and_opens_them",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_in_a_folder_without_version_control_lists_the_documents_it_made",
+        "codepuppy-desktop/tests/scenarios/conversation_steps.rs::a_question_the_user_answered_can_be_read_again_in_its_step",
+        "codepuppy-desktop/features/conversation/src/tests.rs::a_step_that_changed_files_opens_to_what_it_changed",
+        "codepuppy-desktop/features/conversation/src/tests.rs::a_search_opens_to_what_it_found_and_a_page_opens_from_there",
+        "codepuppy-desktop/features/conversation/src/tests.rs::a_turn_that_failed_says_what_is_wrong_and_offers_what_helps",
+        "codepuppy-desktop/features/conversation/src/tests.rs::the_tasks_of_the_assistant_stand_over_the_composer",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::an_edited_message_takes_the_place_of_what_followed"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。",
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。用斜杠命令发出的消息仍按展开后的提示词显示，没有命令名和参数。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项。",
       "absentInNative": ["DiagramFrame"]
     },
     {
@@ -289,12 +309,14 @@
         "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_problem_is_listed_wherever_the_user_looks_until_it_is_solved",
         "codepuppy-desktop/tests/scenarios/diagnosis.rs::both_are_a_button_of_the_page_which_says_how_it_went",
         "codepuppy-desktop/tests/scenarios/own_updates.rs::the_page_of_the_runtimes_has_the_version_and_the_same_check",
-        "codepuppy-desktop/features/settings/src/full/tests.rs::every_section_validates_resolves_and_renders_accessibly"
+        "codepuppy-desktop/features/settings/src/full/tests.rs::every_section_validates_resolves_and_renders_accessibly",
+        "codepuppy-desktop/features/settings/src/full/tests.rs::every_part_of_the_computer_says_how_it_stands_and_what_can_be_done",
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_sound_is_tried_before_it_is_kept"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，还没有文档转换组件、本地语音识别模型和命令行工具三行。通知开关、「显示自定义助手」和「更新后显示版本说明」只保存，没有功能读取它们；提示音还不能试听。没有存储占用。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，也有文档转换组件、本地语音识别模型和命令行工具三行，能下载、停止和重试。通知开关、「显示自定义助手」和「更新后显示版本说明」都起作用，提示音能试听。没有存储占用。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",
@@ -393,7 +415,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "恢复窗口和设置修复可用；扩展账本的备份与恢复没有页面入口。候选包上没有打开过恢复窗口。"
+      "gap": "恢复窗口和设置修复可用；扩展账本的备份与恢复没有页面入口，正式版的页面上也没有。候选包上没有打开过恢复窗口。"
     },
     {
       "id": "inline.surface-recovery",
@@ -541,20 +563,14 @@
         "cloud-git-diff"
       ],
       "unservedChannels": [
-        "cloud-artifacts",
-        "cloud-artifact-download",
         "cloud-artifact-download-cancel",
         "cloud-artifact-progress",
-        "cloud-save-run",
-        "cloud-run-saved",
-        "cloud-run-retry",
         "run-artifacts-list",
         "run-artifact-inspect",
         "run-artifact-read",
         "run-artifact-verify",
         "run-artifacts-usage",
         "run-artifact-save-copy",
-        "run-artifact-open-external",
         "run-artifact-quick-look",
         "activity-snapshot",
         "activity-update",
@@ -569,6 +585,7 @@
       ],
       "requiredSymbols": ["CloudToolCall", "DispatchOutcome", "draft_passes", "follow_runs", "answer_upload"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::a_generated_image_is_charged_once_and_saved_where_the_model_asked",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::the_first_task_the_user_sends_to_the_cloud_is_their_consent_for_its_project",
@@ -578,7 +595,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "云端任务只由模型的工具调用发起，用户没有派发表单。状态靠轮询。已完成的运行不能列出、下载、另存或重试产物，只有生成的图片会自动保存。没有云端代码审查，也没有合并各类任务的活动列表。云端由测试服务应答，没有产生过真实付费任务。从窗口只看过自动运行派发的任务（④）。项目同意、生成图片和应答丢失后的核对只在宿主替身上验过（③）。",
+      "gap": "云端任务由模型的工具调用发起，也能在扩展包的页面上填表派发。状态靠轮询。任务完成后，产物自动存进用户选的文件夹，在表单下面逐个打开，没取成的能重试；不能另存一份、不能快速查看，也看不到取回的进度。没有云端代码审查，也没有合并各类任务的活动列表。云端由测试服务应答，没有产生过真实付费任务。从窗口看过填表派发的任务和自动运行派发的任务（④）。项目同意、生成图片和应答丢失后的核对只在宿主替身上验过（③）。",
       "absentInNative": ["quick_look", "cloud_git_diff"]
     },
     {
@@ -664,7 +681,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "清单每半小时更新一次。取不到时继续用旧清单，页面写明原因和旧清单的时间，可以重试，这些只走过测试平台（④）。输入框旁还没有这条提示。"
+      "gap": "清单每半小时更新一次。取不到时继续用旧清单，页面写明原因和旧清单的时间，可以重试，这些只走过测试平台（④）。「未恢复问题」里也有这一条和「重试」，输入框旁还没有。"
     },
     {
       "id": "ipc.byok",
@@ -732,7 +749,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "自定义端点能加、改、测试、停用、删除，也能写明模型是否收图片。候选包上走过添加和使用，其余只走过测试服务（④）。局域网里的 http 地址还不能用。"
+      "gap": "自定义端点能加、改、测试、停用、删除，也能写明模型是否收图片。候选包上走过添加和使用，其余只走过测试服务（④）。局域网里的 http 地址和正式版一样不接受，表单会写明原因。"
     },
     {
       "id": "ipc.session",
@@ -1554,11 +1571,7 @@
         "ext-rollback",
         "ext-project-residuals-check",
         "ext-project-residuals-clean",
-        "extensions-diagnostics",
-        "runtimes-status",
-        "runtimes-install",
-        "runtimes-cancel",
-        "runtimes-changed"
+        "extensions-diagnostics"
       ],
       "inProcessChannels": [
         "ext-reload-request",
@@ -1604,7 +1617,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。没有代次回滚、残留清理、占用查看和诊断导出。文档转换组件和本地语音识别模型的状态、下载和停止已经接好，设置的“运行环境”页还没有显示这两行。项目信任给出后不能在页面上收回。",
+      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。没有占用查看和诊断导出。文档转换组件和本地语音识别模型在设置的「运行环境」里，能看状态、下载和停止。代次回滚、残留清理和收回项目信任没有按钮，正式版的页面上也没有。",
       "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。",
       "absentInNative": ["residuals_check", "list_generations"]
     },
@@ -1671,7 +1684,6 @@
         "ext-sources-search-progress"
       ],
       "unservedChannels": [
-        "extensions-discover-external-candidates",
         "ext-prepare-plugin-source",
         "ext-preflight-package-source",
         "ext-sources-search",
@@ -1685,6 +1697,7 @@
       ],
       "requiredSymbols": ["read_import", "import_file", "LocalFile"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model",
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered",
@@ -1693,8 +1706,8 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能按路径导入一个连接器配置、技能文件夹或代理文件。不会扫描其他工具的配置，不能搜索来源，也不能从 Git、npm 或市场安装。候选包上只走过连接器配置。",
-      "absentInNative": ["discover_external", "external_candidate"]
+      "gap": "能按路径导入一个连接器配置、技能文件夹或代理文件，也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。不能搜索来源，也不能从 Git、npm 或市场安装。候选包上只走过连接器配置。",
+      "absentInNative": ["sources_search", "preflight_package_source"]
     },
     {
       "id": "ipc.connectors",
@@ -1967,8 +1980,6 @@
       ],
       "unservedChannels": [
         "build-identity",
-        "codepuppy-contract-health",
-        "codepuppy-contract-failure",
         "get-pinch-zoom-enabled",
         "set-pinch-zoom-enabled",
         "pinch-zoom-enabled-changed"
@@ -2034,7 +2045,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明、启动恢复窗口也可用，版本号在「关于」里。没有契约不兼容提示。触控板双指缩放没有做：正式版默认关着，也没有地方能打开它。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明、启动恢复窗口也可用，版本号在「关于」里。平台的模型清单看不懂时，「未恢复问题」里写明需要更新 Code Puppy。触控板双指缩放没有做：正式版默认关着，也没有地方能打开它。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
       "absentInNative": ["pinch_zoom"]
     },
@@ -2094,7 +2105,6 @@
       "family": "settings/wipe/feedback/cli",
       "channels": ["install-cli"],
       "legacySourceFiles": ["packages/ui-mac/src/main/cli-installer.ts"],
-      "unservedChannels": ["install-cli"],
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs",
@@ -2103,6 +2113,7 @@
       ],
       "requiredSymbols": ["CommandLineTool", "search_path", "install_command_line"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_from_its_row",
         "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write",
         "codepuppy-desktop/tests/scenarios/own_program.rs::a_system_without_such_a_command_has_nothing_to_show",
         "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs::the_command_opens_the_folder_it_is_given",
@@ -2110,7 +2121,7 @@
       ],
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "能查看、安装和修复终端里的 `codepuppy` 命令行工具，别的程序的同名文件不会被覆盖。设置的「运行环境」还没有这一行，用户现在点不到。",
+      "gap": "能查看、安装和修复终端里的 `codepuppy` 命令行工具，别的程序的同名文件不会被覆盖。它在设置的「运行环境」里有一行。只在测试的文件夹里装过，没有在候选包上走过。",
       "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write"
     }
   ],
@@ -2778,6 +2789,7 @@
       ],
       "requiredSymbols": ["CommandLineTool", "search_path", "install_command_line"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_from_its_row",
         "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write",
         "codepuppy-desktop/tests/scenarios/own_program.rs::a_system_without_such_a_command_has_nothing_to_show",
         "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs::the_command_opens_the_folder_it_is_given",
@@ -2785,7 +2797,7 @@
       ],
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "命令行工具安装器已经接到宿主，只在 macOS 上有。设置的「运行环境」还没有这一行，用户现在点不到。",
+      "gap": "命令行工具安装器已经接到宿主，只在 macOS 上有。入口是设置的「运行环境」里的一行。只在测试的文件夹里装过，没有在候选包上走过。",
       "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write"
     },
     {

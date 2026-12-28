@@ -20,9 +20,7 @@ mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{
-    EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
-};
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, PartId, SessionId, TurnId, WindowId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::FailureCause;
 
@@ -88,13 +86,6 @@ impl AttachmentPart {
     }
 }
 
-/// A produced file the user can reopen in the preview.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArtifactReceiptPart {
-    pub label: String,
-    pub preview: PreviewResourceRef,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactionSummaryPart {
     pub summary: String,
@@ -123,7 +114,6 @@ pub enum PartContent {
     Reasoning(ReasoningPart),
     ToolCall(ToolCallPart),
     Attachment(AttachmentPart),
-    ArtifactReceipt(ArtifactReceiptPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
     Stopped(StoppedPart),
@@ -138,7 +128,6 @@ pub enum PartPayload {
     Reasoning(ReasoningPart),
     ToolCall(ReportedToolCall),
     Attachment(AttachmentPart),
-    ArtifactReceipt(ArtifactReceiptPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
     Stopped(StoppedPart),
@@ -154,7 +143,6 @@ impl PartPayload {
                 PartContent::ToolCall(ToolCallPart { display: ToolDisplaySnapshotV1::from_report(report, trusted) })
             }
             Self::Attachment(part) => PartContent::Attachment(part),
-            Self::ArtifactReceipt(part) => PartContent::ArtifactReceipt(part),
             Self::CompactionSummary(part) => PartContent::CompactionSummary(part),
             Self::TurnError(part) => PartContent::TurnError(part),
             Self::Stopped(part) => PartContent::Stopped(part),

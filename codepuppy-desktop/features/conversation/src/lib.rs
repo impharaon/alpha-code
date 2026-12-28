@@ -11,6 +11,7 @@ mod composer;
 mod elicitation;
 mod ending;
 mod failure;
+mod files;
 mod helpers;
 mod models;
 mod record;
@@ -74,6 +75,8 @@ const LINKS: &str = "conversation/links";
 /// The blocks of an answer that open by themselves.
 const FIGURES: &str = "conversation/figures";
 const FILES: &str = "conversation/files";
+/// What a step made or began.
+const OPENS: &str = "conversation/opens";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
 /// The card of the approval that waits.
@@ -191,6 +194,8 @@ pub enum SubmissionState {
     /// The engine definitely refused the last send and nothing was sent. The page says so and the
     /// user may edit the draft or send it again.
     Refused,
+    /// The same of a press that has the last turn go on, which nobody wrote. It can be pressed again.
+    TurnStays,
 }
 
 /// Whether the session runs a turn.
@@ -342,6 +347,8 @@ pub struct ToolCardView {
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,
+    /// The chat of the subagent it sent out.
+    pub chat: Option<Box<SessionId>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -413,11 +420,6 @@ pub enum TimelineItemView {
     },
     ToolCard(ToolCardView),
     Attachment(AttachmentChipView),
-    /// A produced file the user can reopen in the preview.
-    Artifact {
-        label: String,
-        preview: PreviewResourceRef,
-    },
     CompactionSummary {
         summary: String,
     },
@@ -478,6 +480,25 @@ pub struct TurnView {
     pub kept: Option<u64>,
     /// Whether the last answer is whole.
     pub is_whole: bool,
+    /// The files it left.
+    pub files: Vec<TurnFileView>,
+}
+
+/// A file a turn made or changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFileView {
+    /// The way to it from the folder of the chat.
+    pub path: String,
+    pub name: String,
+    pub much: Option<FileMuch>,
+    pub opens: bool,
+}
+
+/// How large a file is, or how many of its lines came and went where it is not there any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMuch {
+    Bytes(u64),
+    Lines { added: u32, removed: u32 },
 }
 
 /// Where the timeline is scrolled.
@@ -1334,10 +1355,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
-        UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
-            TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
+        UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
+            TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),
             _ => None,
         },
+        UiIntent::Choose { listbox: FILES, index } => {
+            let (row, number) = props.pressed(index)?;
+            files::pressed(props.turns.get(&row.message)?, number).map(FeatureAction::OpenLink)
+        }
         // Where the user scrolled is no action of the page (see `scroll_intent`).
         UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }

@@ -257,19 +257,20 @@ impl ToolDisplays {
     }
 }
 
-/// What a card says about the call's input: the first member that names its subject.
-fn input_summary(input: Option<&Value>) -> String {
+/// What a card says about the call's input: the first member that names its subject, or the first thing it asks the user.
+pub(crate) fn input_summary(input: Option<&Value>) -> String {
     const SUBJECTS: [&str; 9] =
         ["command", "filePath", "path", "pattern", "query", "url", "description", "name", "prompt"];
     let input = input.unwrap_or(&Value::Null);
-    SUBJECTS.iter().find_map(|subject| text(input, subject)).unwrap_or_default().to_owned()
+    let asked = || text(input.get("questions")?.get(0)?, "question");
+    SUBJECTS.iter().find_map(|subject| text(input, subject)).or_else(asked).unwrap_or_default().to_owned()
 }
 
 /// What the model says a command is for.
-fn purpose(input: Option<&Value>) -> Option<String> {
+fn purpose(input: Option<&Value>) -> Option<Box<str>> {
     let input = input?;
     text(input, "command")?;
-    text(input, "description").map(str::to_owned)
+    text(input, "description").map(Box::from)
 }
 
 /// Which model a subagent worked on and the one asked for that was not used.
@@ -372,6 +373,9 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let is_ours = is_engines || is_clouds;
     let cause = words.and_then(|words| failure::of_call(words, metadata, input, is_ours));
     let error = words.map(tool_result::error);
+    let made = display.filter(|_| status == ToolCallStatus::Completed);
+    let made = made.map(|display| writes::made_by(display, (input, metadata, content.unwrap_or_default())));
+    let made = made.filter(|made| !made.is_empty()).map(Box::new);
     let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let subagent = is_subagent
@@ -396,6 +400,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             error: error.map(Box::new),
             cause: cause.map(Box::new),
             result,
+            made,
             subagent,
             connector_calls: connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect(),
         },

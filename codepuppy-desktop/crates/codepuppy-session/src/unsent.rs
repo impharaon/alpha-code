@@ -929,6 +929,12 @@ impl Snapshot {
         self.is_admitted(id) && !self.outgoing.get(id).is_some_and(|rec| self.may_be_out(rec))
     }
 
+    /// `id` is not sent any more, also when an engine that is gone said that it has it.
+    pub(crate) fn is_with_no_engine(&mut self, id: &MessageId) {
+        self.admitted.values_mut().for_each(|messages| messages.retain(|message| message != id));
+        self.sent_files.remove(id);
+    }
+
     /// Whether no engine may have `rec` any more: it is on its way out, or that engine is gone.
     pub(crate) fn may_be_out(&self, rec: &OutgoingRecord) -> bool {
         rec.is_taken_out() || rec.place.engine().is_some_and(|engine| self.engines.is_gone(engine))
@@ -1298,9 +1304,6 @@ impl SessionService {
         (draft, comments, repeats): (Draft, Claim, Vec<Repeated>),
         to: &DraftKey,
     ) -> DraftId {
-        // Also when an engine that is gone said that it has it.
-        self.snapshot.admitted.values_mut().for_each(|messages| messages.retain(|message| message != &sent.message_id));
-        self.snapshot.sent_files.remove(&sent.message_id);
         let own = repeats.iter().fold(draft.text.as_str(), |rest, before| before.since(rest).unwrap_or(rest));
         let own = Repeated::new(sent.message_id.clone(), own.to_owned());
         let back: Vec<Repeated> = repeats.into_iter().chain([own]).collect();

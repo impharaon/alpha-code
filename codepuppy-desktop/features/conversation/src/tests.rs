@@ -3,10 +3,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::entities::{ArtifactId, CloudJobId, McpAppViewId};
+use codepuppy_contracts::entities::McpAppViewId;
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_contracts::session::{
-    ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
+    AnsweredQuestion, ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
 };
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
@@ -69,6 +69,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         cause: None,
         result: None,
         work_model: None,
+        chat: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -110,13 +111,6 @@ fn unallowed(part: &str, name: &str, about: &str) -> TimelineRowView {
     row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Waiting)))
 }
 
-fn artifact() -> PreviewResourceRef {
-    PreviewResourceRef::RunArtifact {
-        job_id: CloudJobId::new("job_1").unwrap(),
-        artifact_id: ArtifactId::new("art_1").unwrap(),
-    }
-}
-
 /// All of the chat `ses_1` that has `rows`.
 fn chat(rows: Vec<TimelineRowView>) -> ViewProps {
     let newest = rows.iter().rev().find(|row| row.is_users).map(|row| row.message.to_string());
@@ -130,6 +124,20 @@ fn chat(rows: Vec<TimelineRowView>) -> ViewProps {
     let whole = TurnView { is_whole: true, ..TurnView::default() };
     props.turns = props.begin_turns().map(|row| (row.message.clone(), whole.clone())).collect();
     props
+}
+
+/// `props`, of which the turn `msg_1` left `files`.
+fn left_behind(mut props: ViewProps, files: Vec<TurnFileView>) -> ViewProps {
+    props.turns.get_mut(&message("msg_1")).unwrap().files = files;
+    props
+}
+
+fn left(path: &str, much: Option<FileMuch>, opens: bool) -> TurnFileView {
+    TurnFileView { path: text(path), name: text(path.rsplit('/').next().unwrap()), much, opens }
+}
+
+fn minutes() -> Vec<TurnFileView> {
+    vec![left("out/会议纪要.docx", Some(FileMuch::Bytes(48_000)), true)]
 }
 
 /// A turn that thought, read, asked others and failed at one of them, and what it came to.
@@ -147,7 +155,6 @@ fn answered() -> Vec<TimelineRowView> {
         row("search", TimelineItemView::ToolCard(search)),
         row("lookup", TimelineItemView::ToolCard(lookup)),
         said("answer", "会议有三个结论，见[纪要](https://example.com/notes)。"),
-        row("made", TimelineItemView::Artifact { label: text("会议纪要.docx"), preview: artifact() }),
     ]
 }
 
@@ -569,6 +576,7 @@ fn timed() -> ViewProps {
         tokens: Some(24_000),
         kept: Some(72),
         is_whole: true,
+        files: Vec::new(),
     };
     let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };
     let turns = BTreeMap::from([(message("msg_1"), first), (message("msg_2"), second)]);
@@ -683,6 +691,45 @@ fn a_step_that_changed_files_opens_to_what_it_changed() {
 }
 
 #[test]
+fn a_question_that_was_answered_says_what_the_user_chose_and_opens_to_all_there_was() {
+    let question = |question: &str, options: &[(&str, bool)], own: &[&str]| AnsweredQuestion {
+        question: text(question),
+        options: options.iter().map(|(words, is_chosen)| (text(words), *is_chosen)).collect(),
+        own: own.iter().map(|own| text(own)).collect(),
+    };
+    let step = |part: &str, about: &str, all: Vec<AnsweredQuestion>| {
+        let done = card("question", ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
+        row(part, TimelineItemView::ToolCard(gave(StepResult::Answers(all.into()), done)))
+    };
+    let wordy = "先写结果，".repeat(20);
+    let mut rt = runtime(&chat(vec![
+        asked("msg_1", "写周报"),
+        step(
+            "both",
+            "给谁看？",
+            vec![
+                question("给谁看？", &[("负责人", true), ("项目组", true), ("所有人", false)], &[]),
+                question("什么时候要？", &[("周五", false)], &[]),
+            ],
+        ),
+        said("aside", "好的。"),
+        step("own", "怎么写？", vec![question("怎么写？", &[], &[&wordy])]),
+        said("answer", "写好了。"),
+    ]));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert_eq!(label(&rt, "conversation/item-both"), "问了你 给谁看？ 你选了 负责人、项目组");
+    let own = label(&rt, "conversation/item-own");
+    assert!(own.starts_with("问了你 怎么写？ 你选了 先写结果") && own.ends_with('…'), "{own}");
+    for part in ["both", "own"] {
+        press(&mut rt, &format!("conversation/item-{part}"));
+    }
+    let words = words(&rt);
+    for wanted in ["给谁看？", "负责人", "项目组", "所有人", "什么时候要？", "周五", &wordy] {
+        assert!(words.iter().any(|words| words == wanted), "{wanted} in {words:?}");
+    }
+}
+
+#[test]
 fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
     let file = |path: &str| StepFile { path: text(path), fate: None };
     let files = |all: Vec<StepFile>| StepResult::Files(Excerpt { first: all.len(), all: all.into(), is_cut: false });
@@ -735,6 +782,44 @@ fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
     settle(&mut rt);
     press(&mut rt, "conversation/item-web:detail-0:all");
     assert!(shows(&rt, "第 9 页"), "{:?}", words(&rt));
+}
+
+/// A step leads to the file it wrote and to the chat of the subagent it sent out, whatever is in the name of the file.
+#[test]
+fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
+    let used = |part: &str, name: &str, about: &str, status| {
+        row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
+    };
+    let mut task = card("subagent", ToolSourceView::Builtin, Some("核对数字"), ToolStatusView::Done);
+    task.chat = Some(Box::new(SessionId::new("ses_child").unwrap()));
+    let props = chat(vec![
+        asked("msg_1", "改一下"),
+        used("edit", "edit", "docs/100% #1?.md", ToolStatusView::Done),
+        used("write", "write", "/work/out.md", ToolStatusView::Error),
+        used("read", "read", "a.md", ToolStatusView::Done),
+        row("task", TimelineItemView::ToolCard(task)),
+        used("lost", "subagent", "没开始", ToolStatusView::Error),
+        said("answer", "好了"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    // Calls of one kind stand behind one line.
+    press(&mut rt, "conversation/item-task:group");
+    let mut leads = |part: &str| {
+        press(&mut rt, &format!("conversation/item-{part}"));
+        let open = rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":open"))?;
+        assert!(open.starts_with(&format!("conversation/item-{part}:")), "{open}");
+        let found = Some((label(&rt, &open), does(&mut rt, &props, &open).unwrap()));
+        press(&mut rt, &format!("conversation/item-{part}"));
+        found
+    };
+    let file = |link: &str| Some((text("在面板打开"), FeatureAction::OpenLink(text(link))));
+    assert_eq!(leads("edit"), file("./docs/100%25 %231%3F.md"));
+    assert_eq!(leads("write"), file("/work/out.md"));
+    assert_eq!(leads("read"), None);
+    let child = FeatureAction::OpenChat(SessionId::new("ses_child").unwrap());
+    assert_eq!(leads("task"), Some((text("打开子会话"), child)));
+    assert_eq!(leads("lost"), None, "nobody was sent out");
 }
 
 /// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.
@@ -1445,24 +1530,57 @@ fn the_tasks_of_the_assistant_stand_over_the_composer() {
     assert!(find(&runtime(&ViewProps { tasks: Vec::new(), ..props }), TASKS).is_none());
 }
 
+/// The files of a turn stand under its answer once it is over, whatever became of it. One that is gone is named and has
+/// no press.
+#[test]
+fn a_turn_that_is_over_lists_the_files_it_left() {
+    let key = |at: usize| format!("conversation/turn-msg_1:files:{at}");
+    let gone = FileMuch::Lines { added: 0, removed: 12 };
+    let files = vec![
+        left("src/main.rs", Some(FileMuch::Bytes(2_048)), true),
+        left("docs/旧.md", Some(gone), false),
+        left("out/对比.docx", None, true),
+    ];
+    let props = left_behind(chat(answered()), files);
+    let mut rt = runtime(&props);
+    assert!(
+        shows(&rt, "本轮产出") && ["main.rs", "2 KB", "旧.md", "−12", "对比.docx"].iter().all(|text| shows(&rt, text))
+    );
+    assert_eq!([0, 1, 2].map(|at| label(&rt, &key(at))), ["打开 src/main.rs", "docs/旧.md", "打开 out/对比.docx"]);
+    assert_eq!(does(&mut rt, &props, &key(0)), Some(FeatureAction::OpenLink(text("./src/main.rs"))));
+    assert_ne!(element(&rt, &key(1)).role, "button");
+    let (foot, first) = (element(&rt, "conversation/turn-msg_1:foot"), element(&rt, &key(0)));
+    assert!(foot.rect[1] < first.rect[1], "under the answer");
+
+    let is_listed = |props: &ViewProps| shows(&runtime(props), "本轮产出");
+    assert!(!is_listed(&ViewProps { execution: ExecutionView::Running, ..props.clone() }), "it still writes");
+    assert!(!is_listed(&chat(answered())), "a turn without files has no list");
+    let stopped = [asked("msg_1", "写一份"), row("stop", TimelineItemView::Stopped { by_user: true })];
+    assert!(is_listed(&left_behind(chat(stopped.into()), minutes())), "a turn that was stopped left them as well");
+
+    let many = (0..30).map(|at| left(&format!("{at}.md"), None, true)).collect();
+    let rt = runtime(&left_behind(chat(answered()), many));
+    assert!(find(&rt, &key(23)).is_some() && find(&rt, &key(24)).is_none() && shows(&rt, "另有 6 个文件"));
+}
+
 /// A press only carries a number, and other rows may stand there by the time it arrives.
 #[test]
 fn a_press_in_a_message_means_what_it_was_drawn_for() {
-    let props = chat(answered());
+    let props = left_behind(chat(answered()), minutes());
     let mut rt = runtime(&props);
     let edit = press(&mut rt, "conversation/item-msg_1:text:0:edit").unwrap();
     let link = UiIntent::Choose { listbox: LINKS, index: turns::mark(&PartId::new("answer").unwrap()) };
-    let file = press(&mut rt, "conversation/item-made").unwrap();
+    let file = press(&mut rt, "conversation/turn-msg_1:files:0").unwrap();
     let presses = [edit, link, file];
     let wants = [
         FeatureAction::EditMessage(message("msg_1")),
         FeatureAction::OpenLink(text("https://example.com/notes")),
-        FeatureAction::OpenPreview(artifact()),
+        FeatureAction::OpenLink(text("./out/会议纪要.docx")),
     ];
     assert_eq!(presses.map(|press| intent_action(&props, press)), wants.clone().map(Some));
 
     let earlier = [asked("msg_0", "先说一件事"), said("first", "好的。")];
-    let moved = chat(earlier.into_iter().chain(answered()).collect());
+    let moved = left_behind(chat(earlier.into_iter().chain(answered()).collect()), minutes());
     assert_eq!(presses.map(|press| intent_action(&moved, press)), wants.map(Some), "after others came before it");
     let gone = chat(vec![asked("msg_9", "别的"), said("other", "见[这里](https://example.com)")]);
     assert_eq!(presses.map(|press| intent_action(&gone, press)), [None, None, None]);
@@ -1623,7 +1741,6 @@ fn an_approval_stands_over_the_composer_and_holds_nothing_up() {
 
     // The rest of the page goes on, and each button of the card means one thing.
     assert_eq!(intent_action(&props, ENTER), Some(FeatureAction::Send));
-    assert_eq!(does(&mut rt, &props, "conversation/item-made"), Some(FeatureAction::OpenPreview(artifact())));
     assert_eq!(does(&mut rt, &props, STOP), Some(FeatureAction::Stop));
     for (part, answer) in [
         ("allow-once", ApprovalAnswer::AllowOnce),
@@ -1807,6 +1924,20 @@ fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
     assert_eq!(intent_action(&edited, ENTER), Some(FeatureAction::Send));
     let empty = ViewProps { draft: text("  "), ..refused };
     assert_eq!(intent_action(&empty, ENTER), None);
+}
+
+/// Nobody wrote that the turn goes on, so nothing is said of a draft, and the button is there as before.
+#[test]
+fn a_turn_that_did_not_go_on_says_so_and_offers_it_again() {
+    let stopped = row("msg_2", TimelineItemView::Stopped { by_user: true });
+    let props =
+        ViewProps { submission: SubmissionState::TurnStays, total_rows: 1, timeline: vec![stopped], ..typed("") };
+    let mut rt = runtime(&props);
+    assert_eq!(element(&rt, REJECTED).role, "alert");
+    assert!(shows(&rt, "这一轮没有继续，可以再试一次") && !shows(&rt, "草稿"));
+    let elements = rt.elements().into_iter();
+    let button = elements.filter_map(|info| info.key).find(|key| key.ends_with(":go-on")).unwrap();
+    assert_eq!(does(&mut rt, &props, &button), Some(FeatureAction::GoOn));
 }
 
 #[test]

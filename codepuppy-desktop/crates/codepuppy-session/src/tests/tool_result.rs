@@ -1,12 +1,12 @@
 //! What a tool gave, as its step shows it.
 
 use codepuppy_contracts::session::{
-    ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile, StepResult,
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile, StepResult,
 };
 
 use crate::tool_display::REDACTED;
 use crate::tool_result::{
-    changed, error, files_changed, files_found, lines_found, pages_found, said_of_failure, written, wrote,
+    answered, changed, error, files_changed, files_found, lines_found, pages_found, said_of_failure, written, wrote,
 };
 
 fn output(text: &str) -> Excerpt<str> {
@@ -52,6 +52,26 @@ fn an_error_keeps_its_lines_and_loses_its_secrets() {
     assert_eq!(&*said.all, format!("fatal: unable to access\n  https://{REDACTED}@host/x.git"));
     let long = error(&"Error: no such file\n".repeat(400));
     assert_eq!((long.first().chars().count(), long.all.chars().count() > 7_000), (4_000, true));
+}
+
+/// A question is read to its end, and no key the user typed as an answer is kept.
+#[test]
+fn an_answered_question_keeps_what_was_chosen_and_no_secret() {
+    let long = "说明 ".repeat(300);
+    let asked = [(&*long, vec!["是", "否"], vec!["否"]), ("用哪个钥匙？", Vec::new(), vec!["token=hunter2"])];
+    let StepResult::Answers(all) = answered(asked) else { panic!() };
+    let first = AnsweredQuestion {
+        question: long.trim().to_owned(),
+        options: vec![(String::from("是"), false), (String::from("否"), true)],
+        own: Vec::new(),
+    };
+    let second = AnsweredQuestion {
+        question: String::from("用哪个钥匙？"),
+        options: Vec::new(),
+        own: vec![format!("token={REDACTED}")],
+    };
+    assert_eq!(*all, [first, second]);
+    assert_eq!(all[0].answers().collect::<Vec<_>>(), ["否"]);
 }
 
 fn line(change: LineChange, number: u32, text: &str) -> ChangedRow {

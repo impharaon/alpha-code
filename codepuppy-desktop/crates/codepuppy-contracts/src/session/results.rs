@@ -62,6 +62,26 @@ pub enum StepResult {
     Pages(Excerpt<[FoundPage]>),
     /// The tasks the assistant plans to do for the chat, all of them.
     Tasks(Arc<[PlannedTask]>),
+    /// What the user was asked, all of it, and what they answered.
+    Answers(Arc<[AnsweredQuestion]>),
+}
+
+/// A question the assistant asked, once the user answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnsweredQuestion {
+    pub question: String,
+    /// What there was to choose, and whether the user chose it.
+    pub options: Vec<(String, bool)>,
+    /// What the user wrote that was none of these.
+    pub own: Vec<String>,
+}
+
+impl AnsweredQuestion {
+    /// All the user answered.
+    pub fn answers(&self) -> impl Iterator<Item = &str> {
+        let chosen = self.options.iter().filter(|(_, is_chosen)| *is_chosen).map(|(words, _)| words);
+        chosen.chain(&self.own).map(String::as_str)
+    }
 }
 
 /// A task the assistant plans to do.

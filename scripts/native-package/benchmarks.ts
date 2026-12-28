@@ -65,9 +65,12 @@ export interface Run {
 export interface Measured {
   /** What the run was told to have. `found` is what was there. */
   population: Population
+  /** The packages that come with the application, as the list inside it names them. */
+  preinstalled?: string[]
   /** The engine that answered, as the test program started it. */
   engine: { source: string; entry: string }
-  found: { installed: Population; connectorsKnownToTheEngine: number; connectorsStarted: number }
+  /** `preinstalled` are those of the packages that come with the application that were installed. */
+  found: { installed: Population; preinstalled?: string[]; connectorsKnownToTheEngine: number; connectorsStarted: number }
   milestones: Record<string, number>
   durationsMs: Record<string, number>
   loopbackObservedMs: Record<string, number>
@@ -204,7 +207,7 @@ export function cell(population: Population, start: Start, runs: readonly Run[])
 export type Cell = ReturnType<typeof cell>
 
 export interface Report {
-  /** Since 2 every run says what it ran; since 3 the desktop looks nothing up before a send. */
+  /** Since 2 every run says what it ran, and since 4 which packages come with the application; since 3 the desktop looks nothing up before a send. */
   schemaVersion: number
   machine: { platform: string }
   timingGate: string
@@ -231,7 +234,7 @@ function ranProblems({ schemaVersion, machine, candidate, raw = [] }: Report) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   const { bundleSha256, testProgramSha256, engine, buildId, sdkMode } = candidate ?? {}
-  expect(schemaVersion === 2 || schemaVersion === 3, `the report has the version ${schemaVersion}`)
+  expect([2, 3, 4].includes(schemaVersion), `the report has the version ${schemaVersion}`)
   expect(candidate?.platform && machine?.platform === candidate.platform, `a package for ${candidate?.platform} was measured on ${machine?.platform}`)
   expect(candidate?.build === "release", `it was measured on a ${candidate?.build} build`)
   for (const [what, digest] of Object.entries({ package: bundleSha256, "test program": testProgramSha256 })) expect(SHA256.test(digest ?? ""), `the digest of the ${what} is ${digest}`)
@@ -268,17 +271,20 @@ export function standing(report: Report, candidate: Subject): Standing {
 }
 
 /** Why one run is no proof of its cell. Everything here is read from what the run itself saw, not from what it was summed up to. */
-function runProblems(population: Population, { failure, timedOut, measured }: Run, entry: string, spans: typeof SPANS, engineSpans: boolean) {
+function runProblems(population: Population, { failure, timedOut, measured }: Run, entry: string, spans: typeof SPANS, engineSpans: boolean, named: boolean) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   if (failure || timedOut || !measured) return [`it failed: ${failure ?? "nothing was measured"}`]
-  const { engine: started, found, connections, counters, zeroPerRun, zeroPerRunParts } = measured
+  const { engine: started, found, preinstalled = [], connections, counters, zeroPerRun, zeroPerRunParts } = measured
   expect(started?.source === "candidate" && started.entry?.endsWith(entry), `the engine that answered is ${JSON.stringify(started)}, and not a candidate's`)
   expect(isDeepStrictEqual(measured.population, population), `it was told to have ${JSON.stringify(measured.population)}`)
   expect(isDeepStrictEqual(found?.installed, population), `it had ${JSON.stringify(found?.installed)}`)
   expect(found?.connectorsKnownToTheEngine === population.connectors, `the engine knew ${found?.connectorsKnownToTheEngine} connectors of ${population.connectors}`)
   expect(found?.connectorsStarted === 0, `${found?.connectorsStarted} connectors were started`)
-  expect(counters?.manifestScans === population.plugins + population.connectors, `${counters?.manifestScans} manifests were read`)
+  expect(!named || measured.preinstalled, "it does not say which packages come with the application")
+  expect(isDeepStrictEqual(found?.preinstalled ?? [], preinstalled), `of ${JSON.stringify(preinstalled)}, which come with the application, it had ${JSON.stringify(found?.preinstalled)}`)
+  const packages = population.plugins + population.connectors + preinstalled.length
+  expect(counters?.manifestScans === packages, `${counters?.manifestScans} manifests were read of ${packages} packages`)
 
   const { engine, gateway } = connections ?? {}
   expect(engine && engine.accepted === engine.requests + engine.eventStreams + engine.bridgeChecks, `the connections to the engine are ${JSON.stringify(engine)}`)
@@ -336,7 +342,7 @@ export function reportProblems(report: Report) {
       const numbers = new Set(runs.map((run) => run.run))
       expect(runs.length >= contract.minimumRuns && numbers.size === runs.length, `${name}: ${numbers.size} runs, and it takes ${contract.minimumRuns}`)
       expect(runs.length === report.runsPerCell, `${name}: ${runs.length} runs, and the report says ${report.runsPerCell}`)
-      for (const run of runs) problems.push(...runProblems(population, run, packagedEntry(report), spansOf(report.schemaVersion), report.engineSpans !== undefined).map((problem) => `${name}, run ${run.run}: ${problem}`))
+      for (const run of runs) problems.push(...runProblems(population, run, packagedEntry(report), spansOf(report.schemaVersion), report.engineSpans !== undefined, report.schemaVersion >= 4).map((problem) => `${name}, run ${run.run}: ${problem}`))
       expect(isDeepStrictEqual(plain(cell(population, start, runs)), plain(one)), `${name}: the cell is not what its raw runs come to`)
     }
   expect(cells.length === POPULATIONS.length * contract.startup.length, `${cells.length} cells`)

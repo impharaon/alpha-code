@@ -167,6 +167,18 @@ try {
   } finally {
     await proxy.close()
   }
+  // One command runs under a profile of its own, and that alone: neither the next one of its call nor another call does. What
+  // runs without a fence keeps running without one.
+  const own = origin("ses_root", "build")
+  host.within(own, input.revision)
+  assert.equal(await run(own, write(join(input.outside, "own-fence"))), "landed")
+  assert.equal(await run(own, write(join(input.outside, "after-own-fence"))), "EPERM")
+  const closed = origin("ses_root", "build")
+  host.within(closed, input.revision.replaceAll(input.outside, "/nowhere"))
+  assert.equal(await run(closed, write(join(input.outside, "own-closed-fence"))), "EPERM")
+  const free = origin()
+  host.within(free, input.profile)
+  assert.equal(await run(free, write(join(input.outside, "own-free"))), "landed")
   // A long-running connector keeps its old kernel profile. New ones get the ready revision.
   const old = spawn(
     process.execPath,

@@ -1,6 +1,6 @@
 import { readPreinstallSeed } from "./first-party-seed"
 import { resourcesRoot } from "./runtime-resources"
-import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
+import bundledSnapshot from "../../../ext/resources/catalog-v2/snapshot.json"
 import { packagesStoreForRead } from "./packages-store/service"
 import { advanceCatalogSnapshot, type SignedCatalogSnapshot } from "./catalog-channels"
 import { BUILTIN_CATALOG_PUBKEY_B64, catalogVersionLess, readCachedTrust, readChannelLastKnownGood, refreshChannelCatalog, verifyCatalogSnapshot, type ChannelClientDeps, type ChannelName, type DecodedCatalog, type FailureClass } from "./catalog-channels"

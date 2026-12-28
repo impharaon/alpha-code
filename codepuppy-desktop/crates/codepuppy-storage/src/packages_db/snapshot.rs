@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::Sha256Hasher;
+use codepuppy_extensions::key::{engine_project_key, package_folder, part_folder};
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value};
 
@@ -39,20 +39,6 @@ pub struct RuntimeSnapshotInputs<'a> {
     /// Entries that cannot run now (an official connector without its runtime); they stay installed
     /// and are published disabled.
     pub unavailable_entries: &'a HashSet<EntryKey>,
-}
-
-/// `sha256` hex of `text`, cut to the 32 characters the published layout names directories with.
-fn short_hex(text: &str) -> String {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(text.as_bytes());
-    let mut hex = hasher.finalize().to_hex();
-    hex.truncate(32);
-    hex
-}
-
-/// The published `packageKey(scope, scopeKey, packageId)`.
-pub(super) fn package_key(scope: &str, scope_key: &str, package_id: &str) -> String {
-    short_hex(&format!("{scope}\n{scope_key}\n{package_id}"))
 }
 
 fn text(path: &Path) -> Result<String, PackagesDbError> {
@@ -179,17 +165,16 @@ impl PackagesDb {
         let revision: i64 =
             connection
                 .query_row("SELECT count(*) FROM tx_log WHERE state IN ('committed', 'done')", [], |row| row.get(0))?;
-        let mut trust = connection.prepare(
-            "SELECT scope_key, project_path, decision FROM project_trust WHERE prompt_version = ?1 ORDER BY scope_key",
-        )?;
+        let mut trust = connection
+            .prepare("SELECT project_path, decision FROM project_trust WHERE prompt_version = ?1 ORDER BY scope_key")?;
         let project_trust = trust
             .query_map(params![inputs.trust_prompt_version], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .map(|row| {
-                let (scope_key, project_path, decision) = row?;
+                let (project_path, decision) = row?;
                 let decision = TrustDecision::from_column(&decision).ok_or(PackagesDbError::Integrity)?;
-                Ok(RuntimeProjectTrust { scope_key, project_path, decision })
+                Ok(RuntimeProjectTrust { scope_key: engine_project_key(&project_path), project_path, decision })
             })
             .collect::<Result<Vec<_>, PackagesDbError>>()?;
         let enabled_skill_dirs = self.enabled_skill_dirs(&packages)?;
@@ -213,7 +198,7 @@ impl PackagesDb {
             Some(Value::Array(entries)) => entries.clone(),
             _ => return Err(PackagesDbError::Integrity),
         };
-        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        let host_plugin = LedgerComponentKind::HostPlugin.word();
         let kind_of = |entry: &Value| entry.get("kind").and_then(Value::as_str).map(str::to_owned);
         let mut grants_statement = connection.prepare(
             "SELECT capability FROM grants WHERE pkg = ?1 AND manifest_digest = ?2
@@ -268,7 +253,7 @@ impl PackagesDb {
             let available =
                 !inputs.unavailable_entries.contains(&EntryKey { package: key.clone(), entry_id: entry_id.clone() });
             entries.push(RuntimeEntry {
-                host_name: HOST_NAMED.iter().any(|named| named.column() == kind).then(|| component.name.clone()),
+                host_name: HOST_NAMED.iter().any(|named| named.word() == kind).then(|| component.name.clone()),
                 enabled: enabled && component.enabled && available,
                 tripped: component.tripped,
                 host_code,
@@ -372,7 +357,7 @@ impl PackagesDb {
         }
         let runtime_digest = parse_digest(component.runtime_digest.as_deref().ok_or(PackagesDbError::Integrity)?)?;
         let runtime_root = self.runtime.join(runtime_digest.to_hex());
-        let load_target = runtime_root.join(".entries").join(short_hex(entry_id));
+        let load_target = runtime_root.join(".entries").join(part_folder(entry_id));
         Ok(HostCodeBinding::Copy {
             source_key,
             policy_resources,
@@ -384,22 +369,22 @@ impl PackagesDb {
 
     /// `<engine skills>/<package key>/<entry digest>` of every live skill, in snapshot order.
     fn enabled_skill_dirs(&self, packages: &[RuntimePackage]) -> Result<Vec<EnabledSkillDir>, PackagesDbError> {
-        let skill = LedgerComponentKind::Skill.column();
+        let skill = LedgerComponentKind::Skill.word();
         let mut dirs = Vec::new();
         for package in packages {
-            let (scope, scope_key, dir_scope) = match &package.scope {
-                RuntimeScope::Global => ("global", "", SkillDirScope::Global),
-                RuntimeScope::Project { scope_key, .. } => {
-                    ("project", scope_key.as_str(), SkillDirScope::Project { scope_key: scope_key.clone() })
-                }
+            // The engine finds the folder by the key it is told for the project.
+            let key = package.scope.engine_key();
+            let dir_scope = match &key {
+                None => SkillDirScope::Global,
+                Some(key) => SkillDirScope::Project { scope_key: key.clone() },
             };
-            let leaf_root = self.engine_skills.join(package_key(scope, scope_key, &package.package_id));
+            let leaf_root = self.engine_skills.join(package_folder(key.as_deref(), &package.package_id));
             for entry in package.entries.iter().filter(|entry| entry.live()) {
                 if entry.entry.get("kind").and_then(Value::as_str) != Some(skill) {
                     continue;
                 }
                 let id = entry.entry.get("id").and_then(Value::as_str).ok_or(PackagesDbError::Integrity)?;
-                dirs.push(EnabledSkillDir { scope: dir_scope.clone(), dir: text(&leaf_root.join(short_hex(id)))? });
+                dirs.push(EnabledSkillDir { scope: dir_scope.clone(), dir: text(&leaf_root.join(part_folder(id)))? });
             }
         }
         Ok(dirs)

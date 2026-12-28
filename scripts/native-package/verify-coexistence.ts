@@ -26,7 +26,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { receiptOf } from "../native-architecture/records"
 import { homeVariables } from "../test-isolation/home"
-import { filesBelow } from "./build-candidate"
+import { filesBelow } from "./bundle-files"
 import { APP_IDS, DATA_ROOTS, DESKTOP_CRATE, appBundle, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
 import { buildEngineRuntime, repository } from "./engine-runtime"
@@ -194,15 +194,16 @@ async function olderClientBuild() {
 /**
  * The built client in `packages`, as it was built and on the modules of this checkout. Outside of a package the client looks for its
  * resources two folders above the file `resourcesRoot()` was built into, and that file lies one folder deeper than it expects
- * (`packages/ui-mac/src/main/runtime-resources.ts`). The two links are what it then looks for; the checkout stays without them.
+ * (`packages/ui-mac/src/main/runtime-resources.ts`). The three links are what it then looks for; the checkout stays without them.
  */
 function stagedClient(packages: string) {
   const [client, extension] = [join(packages, "ui-mac"), join(packages, "ext")]
   for (const folder of [client, extension]) mkdirSync(folder, { recursive: true })
   for (const name of ["package.json", "out", "resources", "native"]) run("/bin/cp", ["-c", "-R", join(uiMac, name), client])
-  run("/bin/cp", ["-c", "-R", join(repository, "packages/ext/dist"), extension])
+  for (const name of ["dist", "resources", "native", "out", "dist-video", "dist-cua-mcp"]) run("/bin/cp", ["-c", "-R", join(repository, "packages/ext", name), extension])
   symlinkSync(join(uiMac, "node_modules"), join(client, "node_modules"))
   symlinkSync("../resources", join(client, "out/resources"))
+  symlinkSync("../ext", join(client, "ext"))
   symlinkSync(".", join(client, "out/out"))
   return client
 }

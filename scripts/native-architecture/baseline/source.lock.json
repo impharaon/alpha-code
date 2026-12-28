@@ -1,18 +1,25 @@
 {
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
-  "commit": "f953509f1b3ababb9ea5f3a28f184e1c5cabafdb",
+  "planSource": "docs/specs/codepuppy-native-upgrade/plan.md",
+  "planSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
+  "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
+  "designSha256": "86e7caa122df4068128903c2339b030d7566d73a8cf677dbbcf1ca78af22e773",
+  "commit": "486a1cd6235fa54c9a1051659ce83e36ba0819ec",
   "files": {
-    "architecture.json": "a84751d28e20e17f864d5548d765f68b03309790f4b38f93af38854b8461b644",
-    "contracts.json": "cbee9d0bf17dd433aa739b15aacbfd6ac5f2c243cfa1698c93506395f0cdc6ca",
+    "architecture.json": "9fa8ba45a0e51b0859f42a6b2c10530270293ec6b0e9f2c2230cfab03eca417c",
+    "contracts.json": "773d732c7e323e8caec7f95ff99b380f6ac84e41475a4415f6bf6f73d331b2a0",
     "recovery.json": "b12109f03206005ce008146181907ebef55eef89d29b1b68896d78f68e5abc7d",
-    "settings.example.json": "57657c40ddbc7d38dc87111e4aa6473de9d320a5e6e632c5209db62d1d701fa5",
-    "verify_contracts.mjs": "0cb263d1fce445ed21f8d8d06134fee081b30e7c5e7f25a153854856b9e8ad3b",
-    "runtime-components.json": "95149d7ff82719bf56db83f130f91f410208d222717a2e1c411ae0c2d1ce5224",
+    "settings.example.json": "a0ede942e3616e94045f37a0e8686d9b74616ee346e2e0e919712be7458de053",
+    "verify_contracts.mjs": "94a7d377740bee476d5a0256c623a395e9ea870a1a046617f5425a1ee49aeba6",
+    "runtime-components.json": "b406189b8f9d272dcbd15a63f64c06705c8b73f3fe26c3ebfe1066fae17160fc",
     "runtime-resources.json": "13fe328d4a1ae5cf3d9870aef241a4f8b1b79ac77c4705648dd38d975185c905",
     "runtime-transitions.json": "31a76afe82f8658ccdd7e6b7f116cf82ac6d53ef432c45567baabbe7dc0038bf",
     "runtime-benchmarks.json": "8aa891edf2dbe2e3da7129ce445dd919237b39ef888c751018e13412837d1835",
-    "module-standards.json": "48aad235ff40914505b4f2d5670be0868c3a0f67276584c23e4f426cb8fd1ec9",
+    "module-standards.json": "87eacec83e28d89a77d2fa9d11ce3fa409eea9c75e6e1fa202e4e6c7f2e2b68c",
     "capability-wiring.json": "0f7af79d054f66b589bb85a816a08597d4d796c5cd49c11b8fe9f7b4b1c2d00f",
-    "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb"
+    "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb",
+    "permission-acceptance.json": "4c9c3824b76dd808a4b4fb3d6bcb723b104defc6fbe6e30aa13b30765c3ebe64",
+    "permission-evidence.schema.json": "a1d089ecc56d3433cc3e3870d14084d14eaa0ff3227ddc3381912966981b6e1c",
+    "plan-tables.json": "d35c7b9d11db82fdc05fa3fc46922ead494604d94bee3cc113ab01f2f29e3dfd"
   }
 }

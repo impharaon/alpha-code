@@ -75,7 +75,8 @@ export type SidecarControlMessage =
 
 /** sidecar → main 的全部消息(#613:ready 携带注入失败与 prewarm 结局,形状在 sidecar-ready-message.ts)。 */
 export type SidecarMessage =
-  | { type: "engine.heartbeat"; refusals: RuntimePluginRefusal[] }
+  /** `revision`:包插件列表在本进程里最近一次送达的那一版;读不到列表时没有。 */
+  | { type: "engine.heartbeat"; refusals: RuntimePluginRefusal[]; revision?: number }
   | HostCodeBeginRequest
   | HostCodeSettle
   | { type: "plugin-mcp-proxies-ready"; revision: number }

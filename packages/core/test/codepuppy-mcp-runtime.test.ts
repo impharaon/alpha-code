@@ -1092,7 +1092,7 @@ describe("#1653: a server waiting out its backoff", () => {
 })
 
 // ── #1565 with the shipped manifest (#1666 Unit E) ───────────────────────────────────────────────────────────────
-// The real bundled tools.json and server.py (packages/ui-mac/resources/office-mcp), the command shape main writes
+// The real bundled tools.json and server.py (packages/ext/resources/office-mcp), the command shape main writes
 // (ui-mac office-advisories codepuppyOfficeInstallCommand: {codepuppyResources} slots and the {workspace} marker), and
 // the same command after the extension replaced the marker with the folder (packages/ext/src/policy/index.ts).
 // Red if the template comparison stops accepting the substituted folder (the engine would see no declaration), or if

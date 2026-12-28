@@ -11,6 +11,7 @@ publish.workspace = true
 codepuppy-contracts = { workspace = true }
 rune = { workspace = true }
 rune-headless = { workspace = true }
+rune-markdown = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,122 +1,11 @@
-//! AC-14: one projection decides every package's runtime state; uncommitted and quarantined
-//! packages never reach the engine.
+//! AC-14: whoever asks for an install gets the same answer.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use codepuppy_contracts::entities::{PackageId, ProjectId};
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::entities::PackageId;
 
 use super::*;
 use crate::sha256::sha256;
-
-fn installed(name: &str, scope: InstallScope, enabled: bool) -> InstalledPackage {
-    InstalledPackage {
-        id: PackageId::new(format!("opencode:{name}")).unwrap(),
-        scope,
-        content: ContentDigest::new(sha256(name.as_bytes())),
-        enabled,
-    }
-}
-
-fn ready(package: InstalledPackage) -> PackageRuntimeInputs {
-    PackageRuntimeInputs {
-        loaded: Some(package.content),
-        package,
-        commit: LedgerCommit::Committed,
-        trust: ProjectTrustState::NotRequired,
-        consent: McpSkillConsentState::NotRequired,
-        quarantine: QuarantineState::Clear,
-        connector: ConnectorHealth::NotApplicable,
-    }
-}
-
-fn project() -> InstallScope {
-    InstallScope::Project { project_id: ProjectId::new("prj_1").unwrap() }
-}
-
-#[test]
-fn uncommitted_and_quarantined_packages_are_excluded_from_the_runtime() {
-    let active = ready(installed("active", InstallScope::Global, true));
-    let mut uncommitted = ready(installed("prepared", InstallScope::Global, true));
-    uncommitted.commit = LedgerCommit::Uncommitted;
-    let mut tripped = ready(installed("tripped", InstallScope::Global, true));
-    tripped.quarantine = QuarantineState::Tripped {
-        reason: TripReason::RepeatedCrashThreshold,
-        tripped_at: UtcTimestamp::from_epoch_millis(1),
-        attempts: 2,
-    };
-    let projection = project_runtime(&[tripped.clone(), uncommitted.clone(), active.clone()]);
-    assert_eq!(projection.runtime_packages(), vec![&active.package]);
-    assert_eq!(projection.state_of(&uncommitted.package), None, "an uncommitted row does not exist for readers");
-    assert_eq!(
-        projection.state_of(&tripped.package),
-        Some(PackageRuntimeState::Quarantined(TripReason::RepeatedCrashThreshold))
-    );
-}
-
-#[test]
-fn each_gate_maps_to_one_state_in_a_fixed_precedence() {
-    let base = ready(installed("p", project(), true));
-    let mut cases: Vec<(PackageRuntimeInputs, PackageRuntimeState)> = Vec::new();
-
-    let mut disabled = base.clone();
-    disabled.package.enabled = false;
-    disabled.quarantine = QuarantineState::Tripped {
-        reason: TripReason::ImportCrash,
-        tripped_at: UtcTimestamp::from_epoch_millis(1),
-        attempts: 1,
-    };
-    cases.push((disabled, PackageRuntimeState::Disabled));
-
-    let mut untrusted = base.clone();
-    untrusted.trust = ProjectTrustState::Undecided;
-    untrusted.connector = ConnectorHealth::NeedsAuth;
-    cases.push((untrusted, PackageRuntimeState::NeedsConsent));
-
-    let mut denied = base.clone();
-    denied.trust = ProjectTrustState::Trusted;
-    denied.consent = McpSkillConsentState::Denied;
-    cases.push((denied, PackageRuntimeState::NeedsConsent));
-
-    let mut auth = base.clone();
-    auth.trust = ProjectTrustState::Trusted;
-    auth.connector = ConnectorHealth::NeedsAuth;
-    cases.push((auth, PackageRuntimeState::NeedsAuth));
-
-    let mut reload = base.clone();
-    reload.trust = ProjectTrustState::Trusted;
-    reload.loaded = Some(ContentDigest::new(sha256(b"older")));
-    cases.push((reload, PackageRuntimeState::PendingReload));
-
-    let mut active = base.clone();
-    active.trust = ProjectTrustState::Trusted;
-    active.consent = McpSkillConsentState::Granted;
-    active.connector = ConnectorHealth::Connected;
-    cases.push((active, PackageRuntimeState::Active));
-
-    for (inputs, expected) in cases {
-        assert_eq!(project_package_state(&inputs), Some(expected), "{inputs:?}");
-    }
-
-    let global_ignores_project_trust =
-        PackageRuntimeInputs { trust: ProjectTrustState::Denied, ..ready(installed("g", InstallScope::Global, true)) };
-    assert_eq!(project_package_state(&global_ignores_project_trust), Some(PackageRuntimeState::Active));
-}
-
-#[test]
-fn a_pending_reload_is_handed_to_the_next_generation_and_the_order_is_stable() {
-    let mut pending = ready(installed("b", InstallScope::Global, true));
-    pending.loaded = None;
-    let project_row = ready(installed("a", project(), true));
-    let mut trusted_project = project_row.clone();
-    trusted_project.trust = ProjectTrustState::Trusted;
-    let global_a = ready(installed("a", InstallScope::Global, true));
-    let projection = project_runtime(&[pending.clone(), trusted_project.clone(), global_a.clone()]);
-    let ids: Vec<&InstalledPackage> = projection.packages.iter().map(|row| &row.package).collect();
-    assert_eq!(ids, vec![&global_a.package, &trusted_project.package, &pending.package]);
-    assert_eq!(projection.runtime_packages().len(), 3);
-    assert_eq!(projection.state_of(&pending.package), Some(PackageRuntimeState::PendingReload));
-}
 
 #[test]
 fn an_install_is_decided_by_what_is_asked_for_and_not_by_who_asks() {
@@ -131,7 +20,7 @@ fn an_install_is_decided_by_what_is_asked_for_and_not_by_who_asks() {
         removed_since: false,
         held: None,
     };
-    let held = |name: &str, consent| Some(HeldPackage { digest: digest(name), consent });
+    let held = |name: &str, consent| Some(HeldPackage { digest: digest(name), consent, is_published: true });
     let granted = held("this", McpSkillConsentState::Granted);
     let cases = [
         (fresh, Decision::Goes),
@@ -157,9 +46,11 @@ fn an_install_is_decided_by_what_is_asked_for_and_not_by_who_asks() {
         assert_eq!(decide_install(&inputs), decision, "{inputs:?}");
     }
     for consent in [Consent::None, Consent::Package, Consent::Definition] {
-        for runs_code in [false, true] {
-            let again = InstallInputs { runs_code, consent, held: granted, ..fresh };
-            assert_eq!(decide_install(&again), Decision::IsThere, "whoever asks: {again:?}");
+        for (runs_code, is_published) in [(false, true), (true, true), (false, false), (true, false)] {
+            let held = granted.map(|held| HeldPackage { is_published, ..held });
+            let again = InstallInputs { runs_code, consent, held, ..fresh };
+            let decision = if is_published { Decision::IsThere } else { Decision::Unpublished };
+            assert_eq!(decide_install(&again), decision, "whoever asks: {again:?}");
         }
     }
 }
@@ -174,4 +65,77 @@ fn one_package_for_two_projects_is_two_installs() {
     assert_eq!(subject(Some("/work/a"), "1"), subject(Some("/work/a"), "1"));
     let all = [subject(None, "1"), subject(Some("/work/a"), "1"), subject(Some("/work/b"), "1"), subject(None, "2")];
     assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
+}
+
+#[test]
+fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
+    let subject = |digest: &str| InstallSubject {
+        id: PackageId::new("package:notes").unwrap(),
+        digest: sha256(digest.as_bytes()),
+        project: None,
+    };
+    let (a, b, a_back) = (AccountEpoch::new(1), AccountEpoch::new(2), AccountEpoch::new(3));
+    let id_a = Some(AccountId::new("acct_alice").unwrap());
+    let id_b = Some(AccountId::new("acct_bob").unwrap());
+    let (one, two) = (subject("1"), subject("2"));
+    let mut accounts = InstallAccount::default();
+
+    assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::SameInstall);
+    assert_eq!(accounts.relation(a, &two, a, &one), InstallRelation::Different);
+    assert_eq!(accounts.relation(b, &one, a, &one), InstallRelation::OtherAccount);
+    assert_eq!(accounts.may_confirm(a, a), AccountStanding::Current);
+    assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
+
+    assert!(accounts.changed(a, None, id_a.clone(), false));
+    assert!(!accounts.changed(a, None, id_a.clone(), false));
+    assert_eq!(accounts.standing(a), AccountStanding::Current);
+    assert!(!accounts.has_ended_notice());
+
+    // Account changes to B while A had a waiting card: everything owned by A is gone, B sees no notice.
+    assert!(accounts.changed(b, id_a.clone(), id_b.clone(), true));
+    assert_eq!(accounts.standing(a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(a, a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
+    assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::OtherAccount);
+    assert_eq!(accounts.standing(b), AccountStanding::Current);
+    assert!(!accounts.has_ended_notice());
+    assert!(!accounts.take_ended_notice());
+
+    // Account A signs back in under a new epoch: its old card from epoch 1 stays gone, and it is told ONCE.
+    assert!(accounts.changed(a_back, id_b, id_a, false));
+    assert_eq!(accounts.standing(a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(a_back, a), AccountStanding::Gone);
+    assert!(accounts.has_ended_notice());
+    assert!(accounts.take_ended_notice());
+    assert!(!accounts.has_ended_notice());
+    assert!(!accounts.take_ended_notice());
+    assert_eq!(accounts.standing(a_back), AccountStanding::Current);
+}
+
+#[test]
+fn removal_tracker_distinguishes_packages_scopes_and_generations() {
+    use codepuppy_contracts::entities::{InstallScope, ProjectId};
+
+    let global_a = PackageKey { id: PackageId::new("local:aaaa").unwrap(), scope: InstallScope::Global };
+    let project_a = PackageKey {
+        id: PackageId::new("local:aaaa").unwrap(),
+        scope: InstallScope::Project { project_id: ProjectId::new("proj-1").unwrap() },
+    };
+    let global_b = PackageKey { id: PackageId::new("local:bbbb").unwrap(), scope: InstallScope::Global };
+
+    let mut tracker = RemovalTracker::default();
+    let stamp_a0 = tracker.stamp(&global_a);
+    let stamp_proj0 = tracker.stamp(&project_a);
+    let stamp_b0 = tracker.stamp(&global_b);
+    assert!(!tracker.removed_since(&global_a, stamp_a0));
+
+    tracker.record_removal(global_a.clone());
+    assert!(tracker.removed_since(&global_a, stamp_a0));
+    assert!(!tracker.removed_since(&project_a, stamp_proj0), "project scope is independent of global removal");
+    assert!(!tracker.removed_since(&global_b, stamp_b0), "other packages are unaffected");
+
+    let stamp_a1 = tracker.stamp(&global_a);
+    assert!(!tracker.removed_since(&global_a, stamp_a1), "a fresh request after removal sees current generation");
+    tracker.record_removal(global_a.clone());
+    assert!(tracker.removed_since(&global_a, stamp_a1));
 }

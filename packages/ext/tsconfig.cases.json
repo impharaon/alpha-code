@@ -2,6 +2,6 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "allowImportingTsExtensions": true },
-  "include": ["src/**/*.cases.ts", "src/**/*.d.ts"],
+  "include": ["src/**/*.cases.ts", "src/**/*.d.ts", "host/virtual-modules.d.ts"],
   "exclude": []
 }

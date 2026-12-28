@@ -2,10 +2,14 @@
 //! (`ArtifactDescriptorV1`) and never carries its bytes; they are read once, from the path the
 //! descriptor gives, and used only when they are the ones it describes.
 
+use std::path::Path;
+
+use codepuppy_contracts::entities::RequestId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
 use crate::DomainError;
+use crate::delivery::LocalIoFailure;
 
 /// Largest file the cloud hands out (`ARTIFACT_MAX_BYTES` of
 /// `packages/ui-mac/src/shared/cloud-artifact-descriptor.ts`).
@@ -45,7 +49,7 @@ pub struct ArtifactRef {
 impl ArtifactRef {
     /// Reads a descriptor. One that says neither the size nor the digest of its bytes cannot be
     /// checked and is refused, as is one whose bytes are anywhere but under its own id.
-    fn decode(descriptor: &Value) -> Option<Self> {
+    pub(crate) fn decode(descriptor: &Value) -> Option<Self> {
         let text = |name: &str| descriptor.get(name).and_then(Value::as_str);
         let id = text("id").filter(|id| {
             id.starts_with("art_")
@@ -73,6 +77,14 @@ impl ArtifactRef {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub const fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    pub const fn sha256(&self) -> Option<Sha256Digest> {
+        self.sha256
     }
 
     /// Where its bytes are read, below the cloud endpoint.
@@ -120,5 +132,67 @@ impl GeneratedImage {
             })
         };
         read().ok_or(DomainError::ContractIncompatible)
+    }
+
+    /// Default project-relative output path when the caller named no `save_to`.
+    pub fn default_relative_path(artifact: &ArtifactRef) -> String {
+        format!(".codepuppy/runs/{}/artifacts/image.png", artifact.id())
+    }
+
+    /// Canonical `ImageGenerationResult` reply JSON once `bytes` are saved at `saved_path`.
+    pub fn saved_document(&self, saved_path: &Path, bytes: &[u8]) -> String {
+        serde_json::json!({
+            "saved_path": saved_path,
+            "width": self.width,
+            "height": self.height,
+            "sha256": Sha256Digest::hash_bytes(bytes).to_hex(),
+        })
+        .to_string()
+    }
+}
+
+/// A generated image that lies where it belongs now. Only the delivery that put it there gives one
+/// ([`crate::CloudJobService::deliver_generated_image`]), so it is the proof for the answer that goes with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedImage {
+    pub(crate) request_id: RequestId,
+    /// `ImageGenerationResult`, which says where it is.
+    pub(crate) document: String,
+}
+
+impl SavedImage {
+    pub fn document(&self) -> &str {
+        &self.document
+    }
+}
+
+/// Platform fact reported when writing a verified generated image into a project fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageSaveFailure {
+    pub code: &'static str,
+    pub why: String,
+    /// Present when the failure is a retryable local filesystem problem; `None` when the path
+    /// itself is outside the project and cannot succeed without changing the request.
+    pub local: Option<LocalIoFailure>,
+}
+
+impl ImageSaveFailure {
+    pub fn outside(why: impl Into<String>) -> Self {
+        Self { code: "output-path-outside-project", why: why.into(), local: None }
+    }
+
+    pub fn not_a_file(why: impl Into<String>) -> Self {
+        use crate::delivery::DiskFailure;
+        Self { code: "disk", why: why.into(), local: Some(LocalIoFailure::Write(DiskFailure::ParentBlocked)) }
+    }
+
+    pub fn io(kind: std::io::ErrorKind, why: impl Into<String>) -> Self {
+        use crate::delivery::DiskFailure;
+        let disk = match kind {
+            std::io::ErrorKind::PermissionDenied => DiskFailure::PermissionDenied,
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => DiskFailure::NoSpace,
+            _ => DiskFailure::Other,
+        };
+        Self { code: "disk", why: why.into(), local: Some(LocalIoFailure::Write(disk)) }
     }
 }

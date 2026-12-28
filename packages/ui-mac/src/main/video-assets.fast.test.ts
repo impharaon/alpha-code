@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
-import pins from "../../resources/pinned-files.json"
-import lock from "../../resources/video-runtime/build.lock.json"
-import licences from "../../resources/video-runtime/licenses.json"
-import { defaultOcrPins, firstVideoPins, videoRecipes } from "../../resources/video-mcp/asset-recipes"
+import pins from "../../../ext/resources/pinned-files.json"
+import lock from "../../../ext/resources/video-runtime/build.lock.json"
+import licences from "../../../ext/resources/video-runtime/licenses.json"
+import { defaultOcrPins, firstVideoPins, videoRecipes } from "../../../ext/resources/video-mcp/asset-recipes"
 
 // Fast PR layer: selected files and download arithmetic, no downloads/builds.
 test("first complete zh/en preparation includes every speech role and target codec, without turbo or extra scripts", () => {

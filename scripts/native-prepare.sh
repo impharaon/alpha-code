@@ -89,16 +89,16 @@ if [ ! -f packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node ]; t
     exit 1
   }
 fi
-LAUNCHERS=packages/ui-mac/native/connector-launchers/build/mac-arm64
-LAUNCHER_LOCK=packages/ui-mac/resources/connector-launchers/lock.json
-if [ "$(uname -m)" = arm64 ] && [ -f packages/ui-mac/scripts/build-connector-launchers.ts ] && [ ! -f "$LAUNCHERS/runtime.json" ]; then
+LAUNCHERS=packages/ext/native/connector-launchers/build/mac-arm64
+LAUNCHER_LOCK=packages/ext/resources/connector-launchers/lock.json
+if [ "$(uname -m)" = arm64 ] && [ -f packages/ext/scripts/build-connector-launchers.ts ] && [ ! -f "$LAUNCHERS/runtime.json" ]; then
   rm -rf "$LAUNCHERS"
   if [ "$MAIN" != "$TARGET" ] && [ -f "$MAIN/$LAUNCHERS/runtime.json" ] && cmp -s "$LAUNCHER_LOCK" "$MAIN/$LAUNCHER_LOCK"; then
     echo "▶ 从主 checkout 复制连接器启动器(同一 lock)"
     mkdir -p "$(dirname "$LAUNCHERS")" && { cp -Rc "$MAIN/$LAUNCHERS" "$LAUNCHERS" 2>/dev/null || { rm -rf "$LAUNCHERS"; cp -R "$MAIN/$LAUNCHERS" "$LAUNCHERS"; }; }
   else
     echo "▶ 按 lock 预构建连接器启动器(uv + Node)"
-    (cd packages/ui-mac && bun ./scripts/build-connector-launchers.ts)
+    (cd packages/ext && bun ./scripts/build-connector-launchers.ts)
   fi
   if [ ! -f "$LAUNCHERS/runtime.json" ]; then
     rm -rf "$LAUNCHERS"

@@ -204,6 +204,7 @@
     "host-code-supervisor": "codepuppy-extensions",
     "memory-projection": "codepuppy-workspace",
     "terminal-lease": "codepuppy-workspace",
+    "workspace-files": "codepuppy-workspace",
     "preview-identity": "codepuppy-preview",
     "local-schedule": "codepuppy-automation",
     "cloud-reconciliation": "codepuppy-cloud",
@@ -314,7 +315,15 @@
       "partitions": {"kind": "web-carrier", "writer": "web-surface-carrier"},
       "engineScratchCwd": {"kind": "engine-managed"},
       "packageManagers": {"kind": "engine-managed"},
-      "opencode": {"kind": "engine-managed"}
+      "opencode": {"kind": "engine-managed"},
+      "cloudState": {"kind": "directory", "path": "state/cloud", "nativeOnly": true},
+      "cloudPendingRuns": {"kind": "state", "path": "state/cloud/pending-runs.json", "writer": "cloud-reconciliation", "nativeOnly": true},
+      "approvalDecisions": {"kind": "state", "path": "state/fence/decisions.json", "writer": "approval-receipt", "nativeOnly": true},
+      "fileCommits": {"kind": "state", "path": "state/file-commits.json", "writer": "workspace-files", "nativeOnly": true},
+      "drafts": {"kind": "state", "path": "state/drafts.json", "writer": "message-projection", "nativeOnly": true},
+      "unsavedFiles": {"kind": "state", "path": "state/unsaved-files.json", "writer": "workspace-files", "nativeOnly": true},
+      "signedOut": {"kind": "state", "path": "state/signed-out.json", "writer": "account-epoch", "nativeOnly": true},
+      "memory": {"kind": "state", "path": "state/memory", "writer": "memory-projection", "nativeOnly": true}
     }
   },
   "authority": {

@@ -36,13 +36,14 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key};
 use codepuppy_desktop::waiting::{QUIT, WaitingWindow};
 use codepuppy_desktop::{Surface, WindowShell};
 use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance, host_target};
 use codepuppy_ui::host::{ElementInfo, Env};
-use codepuppy_ui::{ColorMode, Locale, action_list_key};
+use codepuppy_ui::{ColorMode, Locale};
 use entrypoints::*;
-use feature_conversation::{CHATS, CHATS_BUTTON, COMPOSER, NEW_CHAT};
+use feature_conversation::COMPOSER;
 use production::CountingKeys;
 use screen::{CARETS, COMMAND_KEY, Picture, RETURN, Screen, Shown, Window};
 use serde_json::json;
@@ -115,11 +116,11 @@ fn the_slice(case: &'static str, home: std::path::PathBuf) {
     // A folder and a look are not what the scene is about, so no real window is open for them.
     let mut rt = opened(host.open_window(Surface::Workspace).headless(VIEWPORT, Env::new(false, 2.0)));
     fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
-    press(&mut rt, "workspace/choose");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+    press(&mut rt, "workspace/open-folder");
+    until(&mut rt, "the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-appearance");
-    press(&mut rt, "settings/theme-option#1");
+    press(&mut rt, "settings/theme#0");
     host.close_window(id_of(&rt));
     drop(rt);
 
@@ -183,7 +184,14 @@ impl Slice {
     }
 
     fn go(&self, surface: Surface) {
-        self.window.click(surface.tab_key());
+        if surface == Surface::Models {
+            // No entry leads there: its command does.
+            self.window.ask(|shell, _| {
+                shell.host().run_command(shell.window(), codepuppy_ui::Command::SurfaceModels).unwrap()
+            });
+        } else {
+            self.window.click(surface.tab_key());
+        }
         self.window.until("the page", |_| {
             self.window.ask(|shell, _| shell.host().window(shell.window()).unwrap().surface) == surface
         });
@@ -254,12 +262,13 @@ impl Slice {
         if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
             self.wrong.push(format!("{}-02-composing: {CANDIDATES}", self.prefix));
         }
+        // Not drawn without a window here: that has the keyboard nowhere, so the letters would count as left, and
+        // letters that are left stay in the field.
         self.look("02-composing", Light);
-        self.is_drawn_alike_without_it();
-        assert_ne!(empty.differs_from(&self.drawn_without_it()), BTreeMap::new(), "a change of the page shows");
         self.window.writes(ASKED);
         self.window.until("the draft", |drawn| says(drawn, ASKED));
         assert_eq!(self.draft(), ASKED);
+        assert_ne!(empty.differs_from(&self.drawn_without_it()), BTreeMap::new(), "a change of the page shows");
 
         // Nobody is signed in: nothing is sent, the window says why, and the text stays.
         self.window.click("conversation/send");
@@ -296,21 +305,22 @@ impl Slice {
         self.keyboard_to_the_composer();
         self.window.writes(STAYS);
         self.window.until("the draft", |drawn| says(drawn, STAYS));
-        self.window.click(NEW_CHAT);
+        let chat = self.window.ask(|shell, _| shell.host().chat(shell.window()).unwrap().session.unwrap());
+        self.window.click(NEW_CHAT_KEY);
         self.window.until("a new chat", |drawn| !says(drawn, STAYS) && !says(drawn, ANSWER[0]));
         assert_eq!(self.draft(), "");
-        self.window.click(CHATS_BUTTON);
-        self.window.until("the past chats", |drawn| has(drawn, &action_list_key(CHATS, 0, "open")));
+        let row = chat_key(&chat);
+        self.window.until("the past chats", |drawn| has(drawn, &row));
         self.look("07-past-chats", Light);
-        self.window.click(&action_list_key(CHATS, 0, "open"));
+        self.window.click(&row);
         self.window.until("the draft", |drawn| says(drawn, STAYS) && says(drawn, ANSWER[2]));
         self.look("08-draft-stayed", Light);
 
         self.go(Surface::Settings);
         self.window.click("settings/tab-appearance");
-        self.window.until("the looks", |drawn| has(drawn, "settings/theme-option#2"));
+        self.window.until("the looks", |drawn| has(drawn, "settings/theme#1"));
         self.look("09-settings", Light);
-        self.window.click("settings/theme-option#2");
+        self.window.click("settings/theme#1");
         self.window.until("the dark look", |_| {
             self.window.ask(|shell, _| shell.host().presented(shell.window()).unwrap().theme.mode) == Dark
         });

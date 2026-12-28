@@ -3,8 +3,8 @@ import { createHash } from "node:crypto"
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { buildOfficeRuntime } from "../../scripts/build-office-runtime"
-import { installDocumentPackages } from "../../scripts/build-document-assets"
+import { buildOfficeRuntime } from "../../../ext/scripts/build-office-runtime"
+import { installDocumentPackages } from "../../../ext/scripts/build-document-assets"
 import { unpackOfficePackage } from "../../test-component/office-package-fixture"
 import { officePythonPath } from "../../../ext/host/shared/document-resources"
 import { createDocumentPreviewConverter, createDocumentRenderer } from "../../../ext/src/document-render"
@@ -67,7 +67,7 @@ exit 0
     })
     const render = createDocumentRenderer({
       ...f.input,
-      renderScript: join(import.meta.dir, "../../resources/document-runtime/render_document.py"),
+      renderScript: join(import.meta.dir, "../../../ext/resources/document-runtime/render_document.py"),
       execute: undefined,
     })
     const environmentOf = { templates: join(f.input.assets, "templates"), nodeModules: modules }
@@ -150,7 +150,7 @@ exit 0
       python,
       assets: o.input.assets,
       documentRuntimeRoot: o.input.documentRuntimeRoot,
-      renderScript: join(import.meta.dir, "../../resources/document-runtime/render_document.py"),
+      renderScript: join(import.meta.dir, "../../../ext/resources/document-runtime/render_document.py"),
     })
     const jobs = join(o.input.documentRuntimeRoot, "jobs")
     const listJobs = () => {

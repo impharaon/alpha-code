@@ -4,19 +4,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
 use codepuppy_contracts::storage::StorageFailure;
 
 use super::activity::Held;
-use super::{Harness, epoch, job};
+use super::{Harness, account, epoch, job};
 use crate::activity::JobPhase;
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, UploadConsentLedger};
 use crate::video_archive::{SourceRange, VideoAnswer, VideoAsk, VideoFailure, VideoState};
-use crate::{AccountEpochPort, CloudContext, CloudTransportPort, Command, DomainError};
+use crate::{AccountEpochPort, AccountNow, CloudContext, CloudTransportPort, DomainError};
 
 const CLIP: &[u8] = b"clip.mp4";
 
@@ -136,6 +135,28 @@ fn a_question_is_found_by_its_request_id_after_a_restart_and_answered_without_pa
     assert!(!asked.h.storage.text(CloudStateFile::PendingRuns).contains("hello"), "no answer is written down");
 }
 
+/// Nothing of it is left in the cloud: the call that paid for it hears so and pays no second time, and whoever asks
+/// anew is not held up by it.
+#[test]
+fn a_question_whose_job_the_cloud_does_not_know_is_over_for_its_call_and_may_be_asked_anew() {
+    let asked = Asked::new();
+    asked.h.transport.answer(accepted("job_1"));
+    let id = asked.start(&asked.started(), "a").unwrap();
+    let jobs = asked.started();
+    asked.h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
+    assert_eq!(asked.follow(&jobs, "a", &id), Err(DomainError::Refused(CloudFailure::NotFound)));
+    let gone = VideoState::Failed { code: String::from("not-found") };
+    for jobs in [&jobs, &asked.started()] {
+        assert_eq!(asked.follow(jobs, "a", &id), Ok(gone.clone()));
+        assert_eq!(asked.start(jobs, "a").unwrap().state, gone);
+    }
+    assert_eq!((asked.sent(), jobs.runs().len()), ([1, 1, 0], 1));
+
+    asked.h.transport.answer(accepted("job_2"));
+    assert_eq!(asked.start(&jobs, "b").unwrap().state, running("job_2", None));
+    assert_eq!((asked.sent(), jobs.runs().len()), ([2, 1, 0], 2));
+}
+
 #[test]
 fn a_job_is_not_asked_about_more_than_once_a_second() {
     let asked = Asked::new();
@@ -162,7 +183,7 @@ fn only_the_call_that_asked_and_only_under_its_account_hears_of_a_question() {
     asked.h.account.switch_to(2);
     assert_eq!(asked.follow(&jobs, "a", &id), Err(DomainError::StaleEpoch));
     assert_eq!(asked.cancel(&jobs, "a", &id), Err(DomainError::StaleEpoch));
-    assert!(jobs.unwanted(epoch(2)).is_empty() && jobs.unwanted(epoch(1)).is_empty());
+    assert!(jobs.unwanted(&account(2)).is_empty() && jobs.unwanted(&account(1)).is_empty());
     assert_eq!(asked.sent(), [1, 0, 0], "the job of account 1 is not touched with the token of account 2");
 }
 
@@ -173,7 +194,7 @@ fn an_account_that_changes_while_a_clip_is_uploaded_gets_neither_the_job_nor_the
     asked.h.transport.answer(accepted("job_1"));
     let jobs = asked.started();
     assert_eq!(asked.start(&jobs, "a"), Err(DomainError::StaleEpoch));
-    assert!(jobs.runs()[0].is_frozen() && jobs.runs()[0].job() == Some(&job("job_1")));
+    assert_eq!((&jobs.runs()[0].account, jobs.runs()[0].job()), (&account(1), Some(&job("job_1"))));
 
     // An answer of the first account is no answer for the second.
     let asked = Asked::new();
@@ -183,7 +204,7 @@ fn an_account_that_changes_while_a_clip_is_uploaded_gets_neither_the_job_nor_the
     asked.h.transport.answer(status("job_1", "completed", &answer()));
     asked.follow(&jobs, "a", &id).unwrap();
     asked.h.account.switch_to(2);
-    assert_eq!(asked.follow(&jobs, "a", &id), Err(DomainError::UnknownRequest));
+    assert_eq!(asked.follow(&jobs, "a", &id), Err(DomainError::StaleEpoch));
     assert_eq!(asked.start(&jobs, "a"), Err(DomainError::UploadConsentMissing));
 }
 
@@ -202,7 +223,7 @@ fn a_job_two_calls_wait_for_is_stopped_when_the_last_gives_up() {
     assert_eq!(asked.follow(&jobs, "a", &a), Ok(VideoState::Cancelled));
     asked.h.transport.answer(status("job_1", "cancelling", "null"));
     assert_eq!(asked.cancel(&jobs, "b", &b), Ok(VideoState::Cancelled));
-    assert_eq!((asked.sent(), jobs.unwanted(epoch(1))), ([1, 1, 1], Vec::new()));
+    assert_eq!((asked.sent(), jobs.unwanted(&account(1))), ([1, 1, 1], Vec::new()));
 }
 
 #[test]
@@ -216,13 +237,13 @@ fn a_cancel_the_cloud_did_not_hear_is_kept_and_one_that_came_too_late_loses_no_a
     assert_eq!(asked.cancel(&jobs, "a", &id), Ok(VideoState::Cancelled));
     assert_eq!(asked.sent(), [1, 1, 1], "its status is read back, and the cancel is not sent twice");
     let jobs = asked.started();
-    assert_eq!(jobs.unwanted(epoch(1)), [job("job_1")], "also after a restart");
+    assert_eq!(jobs.unwanted(&account(1)), [job("job_1")], "also after a restart");
 
     // By then the job had an answer, which is paid for: whoever asks next gets it.
     asked.h.transport.answer(status("job_1", "completed", "null"));
     asked.h.transport.answer(status("job_1", "completed", &answer()));
     jobs.stop(&job("job_1"), &asked.planner(), &asked.h.ctx()).unwrap();
-    assert!(jobs.runs().is_empty() && jobs.unwanted(epoch(1)).is_empty());
+    assert!(jobs.runs().is_empty() && jobs.unwanted(&account(1)).is_empty());
     assert_eq!(asked.follow(&jobs, "a", &id), Ok(VideoState::Cancelled));
     assert!(matches!(asked.start(&jobs, "b").unwrap().state, VideoState::Answered { cached: true, .. }));
     assert_eq!(asked.sent()[0], 1);
@@ -315,7 +336,7 @@ fn a_refused_question_is_not_kept_and_its_code_is_one_an_engine_reads() {
     let named = |code: &str| CloudFailure::InvalidRequest { code: Some(code.to_owned()) };
     for (refusal, code) in [
         (CloudFailure::Unauthorized, "unauthorized"),
-        (CloudFailure::PaymentRequired, "payment-required"),
+        (CloudFailure::PaymentRequired { code: None }, "payment-required"),
         (named("video_input_exceeds_upstream"), "video_input_exceeds_upstream"),
         (named("Not.A:Code"), "cloud_failed"),
         (CloudFailure::InvalidRequest { code: None }, "cloud_failed"),
@@ -334,11 +355,11 @@ struct Meanwhile<'a> {
 }
 
 impl AccountEpochPort for Meanwhile<'_> {
-    fn current_epoch(&self) -> AccountEpoch {
+    fn current(&self) -> AccountNow {
         if self.nth.fetch_sub(1, Ordering::SeqCst) == 1 {
             (self.happens)();
         }
-        self.account.current_epoch()
+        self.account.current()
     }
 }
 
@@ -395,7 +416,7 @@ fn a_question_that_ended_meanwhile_is_followed_even_before_its_answer_is_in_memo
 }
 
 #[test]
-fn what_an_earlier_account_was_answered_leaves_the_disk_with_it() {
+fn what_an_account_was_answered_is_its_own_also_after_a_restart() {
     let asked = Asked::new();
     asked.h.transport.answer(accepted("job_1"));
     let jobs = asked.started();
@@ -404,16 +425,18 @@ fn what_an_earlier_account_was_answered_leaves_the_disk_with_it() {
     asked.follow(&jobs, "a", &id).unwrap();
     assert!(jobs.runs().is_empty() && asked.h.storage.text(CloudStateFile::PendingRuns).contains("job_1"));
 
-    asked.h.account.switch_to(2);
-    jobs.apply(Command::AccountChanged(epoch(2)), &asked.h.ctx()).unwrap();
-    let on_disk = asked.h.storage.text(CloudStateFile::PendingRuns);
-    assert!(!on_disk.contains("job_1"), "{on_disk}");
-
-    // After a restart the account signed in may have the number the earlier one had.
-    asked.h.account.switch_to(1);
+    // The one that signs in next may have the number it had, and pays for its own answer.
+    asked.h.account.becomes(1, Some(account(2)));
     asked.h.transport.answer(accepted("job_2"));
     let own = asked.start(&asked.started(), "a").unwrap();
     assert_eq!((own.state, asked.sent()), (running("job_2", None), [2, 1, 0]));
+
+    // The first one gets what it paid for.
+    asked.h.account.becomes(1, Some(account(1)));
+    asked.h.transport.answer(status("job_1", "completed", &answer()));
+    let again = asked.start(&asked.started(), "a").unwrap();
+    assert!(matches!(&again.state, VideoState::Answered { job: by, .. } if *by == job("job_1")), "{again:?}");
+    assert_eq!(asked.sent(), [2, 2, 0]);
 }
 
 #[test]

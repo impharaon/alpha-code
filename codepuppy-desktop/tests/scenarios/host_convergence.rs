@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_account::Edition;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration, SessionId, ToolOrigin,
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, InboxItemId,
+    SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -58,6 +59,15 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Waits for `count` calls at `gate` while `host` goes on, as the application has it do whenever a lane is done with
+/// something and twice a second: a message leaves once it is written down.
+fn wait_for_calls(host: &DesktopHost, gate: &StepGate, count: usize) {
+    wait_until("the call", || {
+        host.poll_background();
+        gate.entered() >= count
+    });
+}
+
 /// A shell call of the workspace at `directory`, as the engine asks about it.
 fn shell_facts(directory: &CanonicalDirectory, command: &str) -> ApprovalFacts {
     ApprovalFacts {
@@ -91,11 +101,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -219,7 +227,7 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     host.flush_background();
     let shown = |status: &PreviewStatus| match status {
         PreviewStatus::Ready(ready) => match &ready.body {
-            PreviewBody::Text { text, .. } => Some(text.clone()),
+            PreviewBody::Text { text, .. } => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -227,10 +235,10 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     let pane = host.preview_pane(id).unwrap();
     assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
 
-    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    // Leaving that workspace takes its file off the pane, and its tab with it.
     assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
     host.flush_background();
-    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::Empty);
 }
 
 #[test]
@@ -268,8 +276,8 @@ fn closing_a_window_gives_back_only_the_leases_it_held() {
     assert!(host.workspaces_snapshot().open.iter().all(|open| open.id != workspace));
 }
 
-/// Decisions queued under an account that has gone land after the switch: nothing they carry is
-/// shown under the account that replaced it, between them or after them.
+/// Two decisions are on their way when their account goes: the engine gets the one it is asked for by then and never the
+/// one that waits. Nothing they carry is shown under the account that replaced it, between them or after them.
 #[test]
 fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_cards_back() {
     let root = TempRoot::new("c1-stale", BuildChannel::Dev);
@@ -307,15 +315,15 @@ fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_ca
     host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
     assert!(pending(&host).is_empty(), "nothing of the earlier account can be answered");
 
-    // A lands while B is still on its way: its view of the desk is the earlier account's.
-    gate.release(1);
-    gate.wait_entered(2);
-    host.poll_background();
-    assert!(pending(&host).is_empty(), "a decision of the earlier account brought its cards back");
-    assert_eq!(host.job_error(window), None, "and reports nothing to the account that replaced it");
+    // A lands: its view of the desk is the earlier account's. B is not begun any more.
     gate.open();
-    host.flush_background();
-    assert!(pending(&host).is_empty());
+    wait_until("the end of both", || {
+        host.poll_background();
+        assert!(pending(&host).is_empty(), "a decision of the earlier account brought its cards back");
+        host.pending_background_jobs() == 0
+    });
+    assert_eq!(gate.entered(), 1, "an answer was given for an account that had gone");
+    assert_eq!(host.job_error(window), None, "and reports nothing to the account that replaced it");
     assert!(!enabled(&host), "a change of the data root's own ledger is shown once the switch settled");
 
     // The desk decides under the new account: a new request is shown and answered.
@@ -374,11 +382,11 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     // The automations have a lane of their own: a run is started while the decisions still wait.
     let staging = inbox.hold();
     let id = AutomationId::new("auto-full").unwrap();
-    host.automation_action(w2, AutomationAction::RunNow(id.clone())).unwrap();
+    host.automation_action(w2, AutomationAction::RunNow(id)).unwrap();
     staging.wait_entered(1);
     assert_eq!((load("automation").running, load("decision")), (1, full));
-    let toggle = AutomationAction::SetEnabled { id, enabled: true };
-    (1..PLACES).for_each(|_| host.automation_action(w2, toggle.clone()).unwrap());
+    let elsewhere = SessionId::new("ses_elsewhere").unwrap();
+    (1..PLACES).for_each(|_| host.automation_cloud_job(&elsewhere, elsewhere_report()).unwrap());
 
     // The next answer is refused at once: the card and the draft stay and the window says why.
     let refused = Some(HostError::Busy(TaskSubmitError::QueueFull));
@@ -404,6 +412,13 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     assert!(pending(&host).is_empty());
     let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
     assert_eq!(answered, asked.iter().map(|name| request(name)).collect::<Vec<_>>());
+}
+
+/// What the cloud says of a job that no automation here has: work for the lane of the automations that changes
+/// nothing.
+fn elsewhere_report() -> LinkedCloudJob {
+    let job = CloudJobId::new("job_elsewhere").unwrap();
+    LinkedCloudJob { job, state: CloudJobState::Running, steps: None }
 }
 
 /// Files that are read when the gate lets them.
@@ -544,7 +559,7 @@ fn a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits(
     assert_eq!(ends["drafts"], serde_json::json!(["first", "second"]), "and neither is gone");
 
     // The next start finds the one answer nobody heard of.
-    let unresolved = root.compose().approval_journal.load().unwrap();
+    let unresolved = root.compose().approval_journal.look().read;
     assert_eq!(unresolved.into_keys().collect::<Vec<_>>(), [request("apr_03")]);
 }
 
@@ -568,15 +583,6 @@ fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
     asked.iter().for_each(|name| ask(&host, name, &session, &directory));
 
     let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
-    let mut taken = 0;
-    for turn in 0..1_024 {
-        let set = AutomationAction::SetEnabled { id: AutomationId::new("auto-many").unwrap(), enabled: turn % 2 == 0 };
-        taken += usize::from(host.automation_action(window, set).is_ok());
-        assert!(load("automation").held() <= PLACES, "{:?}", load("automation"));
-    }
-    assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");
-    wait_until("the changes are made", || load("automation").unread == PLACES);
-
     // Two prompts, the first of which gets no answer.
     let unanswered = prompts.hold();
     let writers = ["first", "second"].map(|text| {
@@ -585,7 +591,20 @@ fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
         host.conversation_action(window, ConversationAction::Send).unwrap();
         window
     });
-    unanswered.wait_entered(1);
+    // The first one is with the engine, the second behind it. From here on nobody looks any more.
+    wait_until("the prompts on their way", || {
+        host.poll_background();
+        unanswered.entered() == 1 && host.session_snapshot().submissions.len() == 2
+    });
+    let elsewhere = SessionId::new("ses_elsewhere").unwrap();
+    let mut taken = 0;
+    for _ in 0..1_024 {
+        taken += usize::from(host.automation_cloud_job(&elsewhere, elsewhere_report()).is_ok());
+        assert!(load("automation").held() <= PLACES, "{:?}", load("automation"));
+    }
+    assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");
+    wait_until("the changes are made", || load("automation").unread == PLACES);
+
     let gate = replies.hold();
     let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
     assert_eq!((0..asked.len()).filter(|_| allow().is_ok()).count(), PLACES);
@@ -637,6 +656,7 @@ fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
     let directory = host.chat(window).unwrap().directory;
     ask(&host, "apr_died", &session, &directory);
     ask(&host, "apr_next", &session, &directory);
+    host.flush_background();
 
     let gate = replies.hold();
     replies.die.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -808,11 +828,11 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
 
     let gate = transport.hold();
     press_only(&mut rt1, "models/send");
-    gate.wait_entered(1);
+    wait_for_calls(&host, &gate, 1);
     let admitted =
         |host: &DesktopHost| host.session_snapshot().admitted.values().flatten().cloned().collect::<Vec<_>>();
     assert!(admitted(&host).is_empty(), "the press did not wait for the engine");
-    assert_eq!(host.draft(w1), "take your time", "the draft stays until the engine admitted it");
+    assert_eq!((host.draft(w1).as_str(), on_its_way(&host, w1)), ("", vec![String::from("take your time")]));
     assert_eq!(host.job_error(w1), None);
 
     // Window two types and draws, and takes an approval request, while the prompt is on its way.
@@ -828,9 +848,14 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
     ask(&host, "apr_meanwhile", &session, &host.chat(w2).unwrap().directory);
     assert_eq!(pending(&host), [request("apr_meanwhile")]);
     assert!(admitted(&host).is_empty(), "an engine event does not wait for the prompt either");
-    // Pressing send again sends nothing again: this very prompt is already on its way.
+    // Pressing send again sends nothing again: this very prompt is already on its way, and is all that is left
+    // once what window two typed is kept on the disk.
     press_only(&mut rt1, "models/send");
-    assert_eq!((host.pending_background_jobs(), host.job_error(w1)), (1, None));
+    wait_until("the end of everything but the prompt", || {
+        host.poll_background();
+        host.pending_background_jobs() == 1
+    });
+    assert_eq!(host.job_error(w1), None);
 
     gate.open();
     host.flush_background();
@@ -843,7 +868,8 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
 }
 
 /// A send the prompt queue cannot take leaves the draft where it was and says so; when the worker
-/// ends, every prompt it had accepted stays checkable and none is sent again.
+/// ends, every prompt it had accepted stays checkable and none is sent again on its own: what was typed since stays in
+/// the composer, and each of them is there again, whole and in its order, once that is empty.
 #[test]
 fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again() {
     let root = TempRoot::new("c1-prompts", BuildChannel::Dev);
@@ -859,7 +885,7 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     let gate = transport.hold();
     type_in(String::from("first"));
     host.conversation_action(window, ConversationAction::Send).unwrap();
-    gate.wait_entered(1);
+    wait_for_calls(&host, &gate, 1);
     let mut waiting = 0;
     let refused = loop {
         type_in(format!("waiting {waiting}"));
@@ -867,6 +893,10 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
             Ok(()) => waiting += 1,
             Err(error) => break error,
         }
+        wait_until("its place in the queue", || {
+            host.poll_background();
+            host.session_snapshot().submissions.len() == waiting + 1
+        });
         assert!(waiting <= 1000, "the queue is bounded");
     };
     assert_eq!(refused, HostError::Busy(TaskSubmitError::QueueFull));
@@ -886,13 +916,25 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     assert_eq!(session.unsettled().count(), accepted, "each stays open for the read-only check");
     assert!(session.admitted.is_empty());
     assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
-    // What the user sends next goes out: another worker is there.
-    let next = format!("waiting {waiting}");
-    assert_eq!(host.draft(window), next);
-    host.conversation_action(window, ConversationAction::Send).unwrap();
-    host.flush_background();
+    // What the user sends next goes out: another worker is there. The one is in the composer, the others are beside it.
+    let said = [format!("waiting {waiting}"), String::from("first")].into_iter();
+    let said: Vec<String> = said.chain((0..waiting).map(|at| format!("waiting {at}"))).collect();
+    for (at, next) in said.iter().enumerate() {
+        let (key, session) = (host.draft_key(window).unwrap(), host.session_snapshot());
+        let beside = session.set_aside(&key);
+        assert_eq!(
+            (beside.len(), host.draft(window).as_str()),
+            (said.len() - at.max(1), if at == 0 { next } else { "" })
+        );
+        let action = beside.first().filter(|_| at > 0).map_or(ConversationAction::Send, |aside| {
+            assert_eq!(aside.said.text, *next);
+            ConversationAction::SteerQueued(InboxItemId::new(aside.message.as_str()).unwrap())
+        });
+        host.conversation_action(window, action).unwrap();
+        host.flush_background();
+    }
     let sent: Vec<String> = transport.submitted().into_iter().map(|sent| sent.text).collect();
-    assert_eq!(sent, [String::from("first"), next]);
+    assert_eq!((sent[0].as_str(), &sent[1..]), ("first", &said[..]));
     assert_eq!(host.draft(window), "");
 }
 
@@ -917,7 +959,7 @@ fn a_prompt_answered_after_an_account_switch_is_checked_by_its_id_and_not_sent_a
     host.conversation_action(window, ConversationAction::EditDraft(String::from("under account a"))).unwrap();
     let gate = transport.hold();
     host.conversation_action(window, ConversationAction::Send).unwrap();
-    gate.wait_entered(1);
+    wait_for_calls(&host, &gate, 1);
     host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
     gate.open();
     host.flush_background();
@@ -951,7 +993,7 @@ fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_i
         host.conversation_action(stays, ConversationAction::EditDraft(String::from("not sent"))).unwrap();
         let gate = transport.hold();
         host.conversation_action(window, ConversationAction::Send).unwrap();
-        gate.wait_entered(1);
+        wait_for_calls(&host, &gate, 1);
         match gone {
             "engine" => host.session_stream_reconnected(EngineGeneration::new(GENERATION.get() + 1)),
             "folder" => {
@@ -985,7 +1027,7 @@ fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_i
 }
 
 /// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of
-/// the first, whose draft is gone by then, is named in the window; the second starts the session the
+/// the first is named in the window, whose composer has its text again; the second starts the session the
 /// window shows; the third follows it there and is admitted once, whoever reports it first.
 #[test]
 fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() {
@@ -1006,26 +1048,41 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     assert_eq!(host.job_error(window), None);
 
     gate.release(2);
-    gate.wait_entered(3);
+    wait_for_calls(&host, &gate, 3);
     host.poll_background();
     let sent = transport.submitted();
     assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
     assert_eq!(host.job_error(window), Some(HostError::PromptRefused(DefiniteSendError::InvalidRequest)));
     assert_eq!(host.chat(window).unwrap().session, sent[1].session_id);
-    assert_eq!(host.draft(window), "three", "the draft of the prompt still on its way moved along");
+    let session = sent[1].session_id.clone().unwrap();
+    let reported = |seq: u64| {
+        let message_id = sent[usize::try_from(seq).unwrap()].message_id.clone();
+        let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+        LiveEvent { generation: GENERATION, seq: EventSeq::new(seq), event }
+    };
+    // The engine says that it has the second one.
+    assert_eq!(host.session_live_event(session.clone(), reported(1)), LiveOutcome::Applied);
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", vec![String::from("three")]));
 
     // The event stream reports the third before its own answer arrives.
-    let session = sent[1].session_id.clone().unwrap();
-    let message_id = sent[2].message_id.clone();
-    let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
-    let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(1), event };
-    assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
-    assert_eq!(host.draft(window), "");
+    assert_eq!(host.session_live_event(session.clone(), reported(2)), LiveOutcome::Applied);
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", Vec::new()));
     let settled = host.session_snapshot();
     assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);
-    assert!(settled.submissions.is_empty() && settled.latest.is_empty());
+    // What is left is the refused one, which the composer has as it was sent.
+    let left: Vec<_> = settled.submissions.keys().collect();
+    assert_eq!((left, settled.latest.len()), (vec![&sent[0].message_id], 0));
     gate.open();
     host.flush_background();
     assert_eq!(host.session_snapshot(), settled, "its own answer changes nothing more");
     assert_eq!(transport.submitted().len(), 3);
+
+    // Sent once more it is that message still, and nothing is left then.
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    host.flush_background();
+    let again = transport.submitted().split_off(3);
+    let ids: Vec<_> = again.iter().map(|sent| (&sent.message_id, sent.text.as_str())).collect();
+    assert_eq!(ids, [(&sent[0].message_id, "one")]);
+    let settled = host.session_snapshot();
+    assert!(settled.submissions.is_empty() && settled.latest.is_empty());
 }

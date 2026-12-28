@@ -24,7 +24,7 @@ import { publishConnectorLaunchHost } from "@opencode/util/codepuppy-connector-l
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-local-reach-")))
 const STATE = path.join(ROOT, "engine-state")
 
-const { Effect, Layer, Stream } = await import("effect")
+const { Effect, Fiber, Layer, Stream } = await import("effect")
 const { Document, Info } = await import("@opencode/schema/config")
 const { ConfigMCP } = await import("@opencode/schema/config/mcp")
 const { Config } = await import("@opencode/core/config")
@@ -42,6 +42,7 @@ const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodeP
 const { AbsolutePath } = await import("@opencode/core/schema")
 const { State } = await import("@opencode/core/state")
 const { KeyedMutex } = await import("@opencode/core/effect/keyed-mutex")
+const { TestClock } = await import("effect/testing")
 const { hostEnvironmentLayer } = await import("./fixture/environment")
 const { mcpServices, mcpTarget } = await import("./fixture/codepuppy-mcp-services")
 const { location } = await import("./fixture/location")
@@ -158,24 +159,27 @@ const learningStopped = (server: string, index: number) =>
   until(Effect.sync(() => (launchesOf(server)[index]?.revoked ? launchesOf(server)[index] : undefined)), `${server} learning launch stopped`)
 
 /** One McpConnection over a given host, started and stopped in its own scope. */
-const startOnce = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: NonNullable<import("@opencode/core/mcp/connection").McpConnection.Input["localLaunch"]>["packagePreparation"]) =>
-  Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+type Preparation = NonNullable<import("@opencode/core/mcp/connection").McpConnection.Input["localLaunch"]>["packagePreparation"]
+const startOnce = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: Preparation) => Effect.runPromise(starting(host, config, packagePreparation))
+const starting = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: Preparation) =>
+  Effect.scoped(Effect.gen(function* () {
     const environment = yield* Environment.Service
     const scope = yield* Effect.scope
     const failures: unknown[] = []
+    const codes: (string | undefined)[] = []
     const connection = McpConnection.make({
       spec: { name: "reach", target: mcpTarget(config), directory: ROOT }, endpointLoads: KeyedMutex.makeUnsafe<string>(), environment, scope, fetch: globalThis.fetch,
       authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unused"), complete: () => Effect.void },
       lock: (effect) => effect, callbacks: (effect) => Effect.runFork(effect), fork: (effect) => Effect.runFork(effect),
       localLaunch: { sidecarGeneration: "7", runtimeRoot: launchers.runtimeRoot, secrets: [], host, ...(packagePreparation ? { packagePreparation } : {}) },
-      events: { connecting: Effect.void, connected: Effect.void, failed: (status: unknown) => Effect.sync(() => void failures.push(status)), settled: Effect.void, closed: () => Effect.void, changed: () => Effect.void },
+      events: { connecting: Effect.void, connected: Effect.void, failed: (status: unknown, _refusal: unknown, cause?: { code: string }) => Effect.sync(() => void (failures.push(status), codes.push(cause?.code))), settled: Effect.void, closed: () => Effect.void, changed: () => Effect.void },
     })
     yield* connection.start
     const tools = connection.tools?.map((tool) => tool.name)
     const text = connection.client ? (yield* connection.client.callTool({ name: "echo", args: { text: "through" } })).content : undefined
     yield* connection.stop
-    return { tools, text, failures }
-  })).pipe(Effect.provide(hostEnvironmentLayer)))
+    return { tools, text, failures, codes }
+  })).pipe(Effect.provide(hostEnvironmentLayer))
 
 describe("one grant site: the launch the connection spawns carries the host's reach grant", () => {
   test("a native command (hub_create's node server.js) and a package runner's prepared launch both get it, for their exact argv", async () => {
@@ -239,6 +243,86 @@ describe("one grant site: the launch the connection spawns carries the host's re
   })
 })
 
+// The far end is main's: a real MCP server process per start, as main proxies what a container writes.
+describe("what became of a container is told as of any other connector", () => {
+  const image = "example/image@sha256:" + "a".repeat(64)
+  const docker = new ConfigMCP.Local({ type: "local", command: ["docker", image] } as never)
+  const contained = (environment: Record<string, string>) => {
+    const runs = { started: 0, released: 0 }
+    const host: ConnectorLaunchHost = {
+      ...published,
+      container: async () => {
+        runs.started++
+        const child = spawn(process.execPath, [FIXTURE], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...environment } })
+        const messages: ((message: string) => void)[] = []
+        const ends: ((end: { exitCode?: number; stderrTail: string }) => void)[] = []
+        let stderrTail = ""
+        child.stderr!.on("data", (chunk) => { stderrTail += chunk })
+        child.stdin!.on("error", () => {}) // it may have ended
+        createInterface({ input: child.stdout! }).on("line", (line) => { for (const listener of messages) listener(line) })
+        child.on("close", (code) => { for (const listener of ends) listener({ exitCode: code ?? undefined, stderrTail }) })
+        const channel: ConnectorChannel = {
+          send: (message) => void child.stdin!.write(message + "\n"),
+          close: () => void child.stdin!.end(),
+          onMessage: (listener) => void messages.push(listener),
+          onEnd: (listener) => void ends.push(listener),
+        }
+        let released = false
+        return { launch: { runner: "container", key: "container", command: ["docker", image], channel }, release: () => { if (!released) runs.released++; released = true; child.kill() } }
+      },
+    }
+    return { host, runs }
+  }
+
+  test("one that ends before it answers is told by its exit code, not as a closed connection", async () => {
+    const { host, runs } = contained({ CODEPUPPY_MCP_EXIT_STDERR: "the key sk-SECRET is wrong" })
+    const result = await startOnce(host, docker)
+    expect(result.failures).toEqual([{ status: "failed", error: "MCP server process exited with code 3" }])
+    expect(result.codes).toEqual(["spawn_failed"])
+    expect(runs).toEqual({ started: 2, released: 2 })
+  })
+
+  test("a server that ends at the version probe is started once more without it, as one on this computer is", async () => {
+    const { host, runs } = contained({ CODEPUPPY_MCP_EXIT_ON_PROBE: "1" })
+    expect(await startOnce(host, docker)).toMatchObject({ tools: ["echo"], text: [{ type: "text", text: "through" }], failures: [] })
+    expect(runs).toEqual({ started: 2, released: 2 })
+  })
+
+  test("what is missing for a container has a code of its own", async () => {
+    for (const [failure, code] of [
+      [{ kind: "docker", state: "not-installed" }, "docker_missing"],
+      [{ kind: "docker", state: "not-running" }, "docker_stopped"],
+      [{ kind: "download", detail: "no route to host" }, "download_failed"],
+      [{ kind: "unknown", detail: "container create: 500" }, "spawn_failed"],
+    ] as const) {
+      const result = await startOnce({ ...published, container: async () => { throw failure } }, docker)
+      expect(result.codes).toEqual([code])
+    }
+  })
+
+  test("a container on its way is announced as such, and is given back at once when nobody waits for it", async () => {
+    const phases: string[] = []
+    let waiting: AbortSignal | undefined
+    const asked = Promise.withResolvers<void>()
+    const host: ConnectorLaunchHost = {
+      ...published,
+      changed: (snapshot) => { phases.push(snapshot.state.phase === "preparing" && "detail" in snapshot.state.progress ? snapshot.state.progress.detail! : snapshot.state.phase) },
+      container: (_identity, _requested, by) => {
+        waiting = by?.signal
+        asked.resolve()
+        return new Promise(() => {}) // an image of a gigabyte
+      },
+    }
+    const start = Effect.runFork(starting(host, docker))
+    await asked.promise
+    expect(phases).toContain("Preparing container")
+    expect(waiting?.aborted).toBe(false)
+    // The user switches the connector off.
+    await Effect.runPromise(Fiber.interrupt(start))
+    expect(waiting?.aborted).toBe(true)
+  })
+})
+
 describe("an app bridge that changed restarts its connector in place", () => {
   const launchFile = file("bridge-launch.json")
   testEffect(mcpLayer({ bridge: local({ CODEPUPPY_MCP_LAUNCH_FILE: launchFile }) })).live("two concurrent uses after the app reopened restart it once and both answer", () =>
@@ -283,6 +367,89 @@ describe("an app bridge that changed restarts its connector in place", () => {
       expect(yield* echo("late", "works")).toBe("works")
       expect(launchesOf("late")).toHaveLength(learned + 1)
       expect(launchOf(lateLaunch).grant).toBe(launchesOf("late").at(-1)!.grant)
+    }),
+  )
+})
+
+// The host opens Docker for a start somebody waits for, and for no other once the user closed it. Red if a start the
+// engine makes by itself is told as one of the user, if the connector leaves the chat with Docker, or if its next use
+// does not say that it is one.
+describe("Docker that the user closed", () => {
+  const image = "example/closed@sha256:" + "b".repeat(64)
+  const docker = { isOpen: true, opened: 0, asked: [] as (boolean | undefined)[], running: undefined as ReturnType<typeof spawn> | undefined }
+  const [listed, called] = [file("closed-tools.json"), file("closed-calls")]
+  const inputSchema = { type: "object" }
+  fs.writeFileSync(listed, JSON.stringify(["echo", "slow"].map((name) => ({ name, description: name, inputSchema }))))
+  published.container = async (_identity, _requested, by) => {
+    docker.asked.push(by?.asked)
+    if (!docker.isOpen && !by?.asked) throw { kind: "docker", state: "not-running" }
+    if (!docker.isOpen) docker.opened++
+    docker.isOpen = true
+    const child = spawn(process.execPath, [FIXTURE], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, CODEPUPPY_MCP_TOOLS_FILE: listed, CODEPUPPY_MCP_CALL_LOG: called } })
+    docker.running = child
+    child.stdin!.on("error", () => {}) // it may have ended
+    const lines = createInterface({ input: child.stdout! })
+    const channel: ConnectorChannel = {
+      send: (message) => void child.stdin!.write(message + "\n"),
+      close: () => void child.stdin!.end(),
+      onMessage: (listener) => void lines.on("line", listener),
+      onEnd: (listener) => void child.on("close", (code) => listener({ exitCode: code ?? undefined, stderrTail: "" })),
+    }
+    return { launch: { runner: "container", key: "container", command: ["docker", image], channel }, release: () => void child.kill() }
+  }
+  const starts = (count: number) => until(Effect.sync(() => (docker.asked.length >= count ? true : undefined)), `start ${count}`)
+  const failed = until(statusOf("closed").pipe(Effect.map((status: any) => (status?.status === "failed" ? status : undefined))), "failed")
+  const quits = Effect.sync(() => {
+    docker.isOpen = false
+    docker.running!.kill("SIGKILL")
+  })
+
+  testEffect(mcpLayer({ closed: new ConfigMCP.Local({ type: "local", command: ["docker", image] } as never) })).effect("stays closed until its connector is used or tested", () =>
+    Effect.gen(function* () {
+      yield* starts(1)
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("closed/echo") ? true : undefined))), "its tools")
+      expect(yield* echo("closed", "first")).toBe("first")
+      expect(docker.asked[0]).toBe(false) // it was made to learn its tools
+      const used = docker.asked.length
+
+      yield* quits
+      yield* failed
+      yield* TestClock.adjust("30 seconds")
+      yield* starts(used + 1)
+      const stopped: any = yield* until(statusOf("closed").pipe(Effect.map((status: any) => (status?.error?.startsWith("[codepuppy:docker_stopped]") ? status : undefined))), "named")
+      expect(stopped.status).toBe("failed")
+      yield* TestClock.adjust("15 minutes")
+      yield* Effect.promise(() => Bun.sleep(300))
+      expect({ asked: docker.asked.slice(used), opened: docker.opened }).toEqual({ asked: [false], opened: 0 })
+
+      // The chat still has it, and its next use is what opens Docker.
+      expect(yield* toolNames).toContain("closed/echo")
+      expect(yield* echo("closed", "again")).toBe("again")
+      expect({ asked: docker.asked.slice(used), opened: docker.opened }).toEqual({ asked: [false, true], opened: 1 })
+
+      yield* quits
+      yield* failed
+      yield* (yield* Mcp.Service).connect("closed") // the user tests it
+      expect({ asked: docker.asked.slice(used), opened: docker.opened }).toEqual({ asked: [false, true, true], opened: 2 })
+      expect((yield* statusOf("closed"))?.status).toBe("connected")
+    }),
+  )
+
+  testEffect(mcpLayer({ off: new ConfigMCP.Local({ type: "local", command: ["docker", image] } as never) })).live("switched off in the middle of a call, the call ends with its container and nothing of it is offered", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("off/slow") ? true : undefined))), "its tools")
+      const underWay = yield* Effect.forkChild(mcp.callTool({ server: "off", name: "slow", args: { ms: 600_000 } }).pipe(Effect.exit))
+      yield* until(Effect.sync(() => (fs.existsSync(called) && fs.readFileSync(called, "utf8").includes("slow") ? true : undefined)), "the call")
+      const container = docker.running!
+      yield* mcp.disconnect("off")
+      const ended = yield* Fiber.join(underWay).pipe(Effect.timeout("20 seconds"))
+      expect(ended._tag).toBe("Failure")
+      yield* until(Effect.sync(() => (container.exitCode !== null || container.signalCode !== null ? true : undefined)), "its container is gone")
+      expect(yield* toolNames).not.toContain("off/slow")
+      const made = docker.asked.length
+      expect((yield* mcp.callTool({ server: "off", name: "echo", args: { text: "x" } }).pipe(Effect.exit))._tag).toBe("Failure")
+      expect(docker.asked).toHaveLength(made)
     }),
   )
 })

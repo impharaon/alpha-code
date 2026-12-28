@@ -4,6 +4,7 @@ import { Error } from "@opencode/plugin/promise/tool"
 import type { Tool } from "../../schema/src/tool"
 import { networkEgressNote } from "./context-injection"
 import type { Plugin } from "@opencode/plugin"
+import { createRunning, type Location, type RunningCommand } from "./policy/running"
 import { activitySession, networkActivityKey, parseNetworkActivity, sessionRefKey, type EgressNotice, type SessionRef, type NetworkActivity, type NetworkActivityReply, type NetworkInbound, type NetworkOutbound } from "../host/shared/network-egress-wire"
 
 // Core shallow-copies results before execute.after. An invocation-local marker survives that
@@ -30,10 +31,7 @@ export function createNetworkEgress(deps: {
   send(build: (id: number) => NetworkInbound): Promise<NetworkActivityReply | undefined>
   log(line: string): void
 }) {
-  const activities = new Map<string, NetworkActivity>()
   const notices = new Map<string, Map<string, EgressNotice>>()
-  const endedShells = new Set<string>()
-  const locations = new Map<string, AbortController>()
   let generation: number | undefined
   let seq = 0
   let queue = Promise.resolve()
@@ -41,21 +39,24 @@ export function createNetworkEgress(deps: {
   const wireActivity = (activity: NetworkActivity): NetworkActivity => activity.kind === "tool"
     ? { ...activity, ref: { ...activity.ref, generation: generation ?? 0 } }
     : { ...activity, session: { ...activity.session, generation: generation ?? 0 } }
+  const wireCommand = ({ shellID, sessionID, locations }: RunningCommand): NetworkActivity =>
+    ({ kind: "shell", session: { generation: generation ?? 0, directory: locations[0]!.directory, sessionID }, shellID })
+  // While nobody said where a command runs there is no whole report: the host goes on knowing that it does not know.
   const synchronize = () => {
     queue = queue.then(async () => {
-      if (generation === undefined) return
+      if (generation === undefined || running.unowned().length) return
       const current = generation
-      const reply = await deps.send((id) => ({ type: "codepuppy.network.snapshot", id, seq: ++seq, generation: current, activities: [...activities.values()].map(wireActivity) }))
+      const activities = [...[...running.calls.values()].map((call) => wireActivity(call.activity)), ...running.commands().map(wireCommand)]
+      const reply = await deps.send((id) => ({ type: "codepuppy.network.snapshot", id, seq: ++seq, generation: current, activities }))
       if (!reply?.ok) deps.log("network egress: full activity snapshot unavailable")
     }).catch(() => { deps.log("network egress: full activity snapshot failed") })
     return queue
   }
-  const update = (op: "enter" | "leave", activity: NetworkActivity) => {
-    const key = networkActivityKey({ ...wireActivity(activity) })
-    if (op === "enter") activities.set(key, activity)
-    else activities.delete(key)
+  const update = (op: "enter" | "leave", activity: NetworkActivity, isComplete = true) => {
     queue = queue.then(async () => {
       if (generation === undefined) return
+      // A number left out tells the host that something is missing: it takes nothing as complete until the next whole report.
+      if (!isComplete) seq++
       const reply = await deps.send((id) => ({ type: "codepuppy.network.activity", id, seq: ++seq, op, activity: wireActivity(activity) }))
       if (!reply?.ok) {
         deps.log("network egress: activity delivery unavailable")
@@ -64,6 +65,7 @@ export function createNetworkEgress(deps: {
     }).catch(() => { deps.log("network egress: activity delivery failed"); void synchronize() })
     return queue
   }
+  const running = createRunning((op, command) => void update(op, wireCommand(command), command.isKnown))
   // `#1757`:每个请求按它最后一次通知的态与原因取已登记的那一句;同一句只说一次。
   const notesFor = (session: SessionRef, requests: string[]) => {
     const current = notices.get(sessionRefKey(session))
@@ -95,16 +97,11 @@ export function createNetworkEgress(deps: {
     const metadata = { ...original, [RESULT_NOTICE]: { session, requests, hadMetadata: original !== undefined } }
     return { ...value, metadata }
   }
-  const shell = (directory: string, sessionID: string, shellID: string) => parseNetworkActivity({ kind: "shell", session: { generation: generation ?? 0, directory, sessionID }, shellID })
   return {
     receive(message: NetworkOutbound) {
       if (message.type === "codepuppy.network.attached") {
         if (generation !== message.generation) notices.clear()
         generation = message.generation
-        // IDs stay stable when attach arrives after an enter was observed.
-        const previous = [...activities.values()]
-        activities.clear()
-        previous.forEach((item) => { const activity = wireActivity(item); activities.set(networkActivityKey(activity), activity) })
         void synchronize()
         return true
       }
@@ -172,46 +169,23 @@ export function createNetworkEgress(deps: {
       for (const text of notesFor(session, [...current.keys()])) event.system.push({ type: "text", text })
       consume(session, [...current.keys()])
     },
-    async run(directory: string, tool: string, context: Record<string, unknown>, execute: () => Promise<unknown>) {
+    async run(directory: string, tool: string, context: Record<string, unknown>, execute: () => Promise<unknown>, location: Location = { directory }) {
       const activity = parseNetworkActivity({ kind: "tool", invocationID: randomUUID(), ref: { generation: generation ?? 0, directory, sessionID: context.sessionID, messageID: context.messageID, callID: context.id }, tool })
-      if (!activity) return execute()
+      if (activity?.kind !== "tool") return execute()
+      running.calls.set(activity.invocationID, { activity, location, ended: new Set() })
       await update("enter", activity)
       const outcome = await Promise.resolve().then(execute).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }))
-      try {
-        const result = outcome.ok ? outcome.value : undefined
-        const metadata = result && typeof result === "object" && "metadata" in result ? result.metadata as { status?: unknown; shellID?: unknown } : undefined
-        if (metadata?.status === "running" && typeof metadata.shellID === "string") {
-          const running = shell(directory, activitySession(activity).sessionID, metadata.shellID)
-          if (running && !endedShells.has(metadata.shellID)) await update("enter", running)
-        }
-      } finally {
-        await update("leave", activity)
-      }
+      const metadata = outcome.ok ? (outcome.value as { metadata?: { status?: unknown; shellID?: unknown } } | undefined)?.metadata : undefined
+      if (metadata?.status === "running" && typeof metadata.shellID === "string")
+        running.began({ shellID: metadata.shellID, sessionID: activity.ref.sessionID, callID: activity.ref.callID, locations: [location], isKnown: true })
+      running.returned(activity.invocationID)
+      await update("leave", activity)
       if (!outcome.ok) throw stamp(activity, outcome.error, true)
       return stamp(activity, outcome.value, false)
     },
     watch(context: Plugin.Context) {
-      const directory = context.location.directory
-      locations.get(directory)?.abort()
-      const controller = new AbortController()
-      locations.set(directory, controller)
       void synchronize()
-      void (async () => {
-        for await (const event of context.event.subscribe({ types: ["shell.created", "shell.exited", "shell.deleted"], signal: controller.signal })) {
-          if (event.type === "shell.created") {
-            const info = event.data.info
-            if (typeof info.metadata.sessionID !== "string" || endedShells.has(info.id)) continue
-            const activity = shell(event.location?.directory ?? directory, info.metadata.sessionID, info.id)
-            if (activity) await update("enter", activity)
-            continue
-          }
-          endedShells.add(event.data.id)
-          for (const activity of activities.values()) {
-            if (activity.kind === "shell" && activity.shellID === event.data.id) await update("leave", activity)
-          }
-        }
-      })().catch(() => { if (!controller.signal.aborted) deps.log("network egress: shell event stream unavailable") })
-      return () => { if (locations.get(directory) === controller) locations.delete(directory); controller.abort() }
+      return running.watch(context)
     },
     settled: () => queue,
   }

@@ -11,7 +11,7 @@ use codepuppy_contracts::models::{
     ModelKey, ModelSource, ProviderId, ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
 use codepuppy_ui::{
-    ActionListButton, Choice, ChoiceLabel, Command, I18nCatalog, Locale, Message, Node, Tone, UiIntent,
+    ActionListButton, Choice, ChoiceLabel, Command, DrawnFor, I18nCatalog, Locale, Message, Node, Tone, UiIntent,
 };
 
 use crate::Readiness;
@@ -38,6 +38,7 @@ const CUSTOM_ENABLED_KEY: &str = "models/custom-enabled";
 const CUSTOM_DISABLED_KEY: &str = "models/custom-disabled";
 const CUSTOM_ADD_KEY: &str = "models/custom-add";
 const CUSTOM_DAMAGED_KEY: &str = "models/custom-damaged";
+const UNREAD_KEY: &str = "models/unread";
 const CUSTOM_REPAIR_KEY: &str = "models/custom-repair";
 const BYOK_SECTION_KEY: &str = "models/byok";
 const BYOK_CONFIGURED_KEY: &str = "models/byok-configured";
@@ -151,7 +152,7 @@ pub enum RecoveryLink {
     OpenAccount,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PickerProps {
     pub readiness: Readiness,
     pub rows: Vec<PickerRow>,
@@ -163,6 +164,8 @@ pub struct PickerProps {
     /// The active variant; `None` is the model's default level.
     pub variant: Option<ReasoningVariantId>,
     pub send_block: Option<SendBlockReason>,
+    /// The selected model is one of a provider whose key the user has not entered, or not any more.
+    pub misses_key: bool,
     pub recovery: Option<RecoveryLink>,
     pub custom_providers: Vec<CustomProviderRow>,
     /// Every built-in provider; empty until it is known which of them have a key.
@@ -171,6 +174,8 @@ pub struct PickerProps {
     pub form: Option<CustomProviderForm>,
     /// The file of the custom endpoints is damaged: none can be saved before it is set aside.
     pub is_custom_damaged: bool,
+    /// That file, or that of the keys, could not be read: what is missing here may be there.
+    pub is_unread: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +203,28 @@ pub enum PickerAction {
     EditByokKey(ProviderId),
     SaveByokKey,
     RemoveByokKey(ProviderId),
+}
+
+impl PickerAction {
+    /// What of the page it was pressed on it counts for. The own services and their keys are the user's, whoever is
+    /// signed in, and each is named.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Select(_) | Self::SelectVariant(_) => &[DrawnFor::Chat],
+            Self::SetSearchQuery(_)
+            | Self::AddCustomProvider
+            | Self::EditCustomProvider(_)
+            | Self::SetCustomProviderProtocol(_)
+            | Self::SaveCustomProvider
+            | Self::CancelCustomProvider
+            | Self::ToggleCustomProvider { .. }
+            | Self::RemoveCustomProvider(_)
+            | Self::RepairCustomProviders
+            | Self::EditByokKey(_)
+            | Self::SaveByokKey
+            | Self::RemoveByokKey(_) => &[],
+        }
+    }
 }
 
 /// An edit typed into the focused search field.
@@ -308,6 +335,8 @@ fn custom_list(props: &PickerProps, enabled: bool) -> Option<Node> {
 
 fn custom_section(props: &PickerProps) -> Node {
     let mut children: Vec<Node> = [true, false].into_iter().filter_map(|enabled| custom_list(props, enabled)).collect();
+    let unread = || Node::Alert { key: UNREAD_KEY, message: Message::AppRecordUnreadable.key() };
+    children.extend(props.is_unread.then(unread));
     if props.is_custom_damaged {
         children.push(Node::Alert { key: CUSTOM_DAMAGED_KEY, message: Message::ModelsCustomDamaged.key() });
         children.push(Node::Button {
@@ -395,7 +424,7 @@ pub(crate) fn view_picker(props: &PickerProps) -> Node {
         children.push(variant_node(props));
     }
     if let Some(reason) = props.send_block {
-        children.push(Node::Alert { key: BLOCKED_KEY, message: Message::send_block(reason).key() });
+        children.push(Node::Alert { key: BLOCKED_KEY, message: Message::send_block(reason, props.misses_key).key() });
         if let Some(link) = props.recovery {
             children.push(recovery_node(RECOVERY_KEY, link));
         }
@@ -415,7 +444,7 @@ pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Opt
     match intent {
         UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::AddCustomProvider),
         UiIntent::Command(REPAIR_CUSTOM_PROVIDERS_COMMAND) => Some(PickerAction::RepairCustomProviders),
-        UiIntent::Command(_) | UiIntent::Placed { .. } => None,
+        UiIntent::Command(_) | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
         UiIntent::Choose { listbox: VARIANT_KEY, index } => match index.checked_sub(1) {
             None => Some(PickerAction::SelectVariant(None)),
             Some(position) => {

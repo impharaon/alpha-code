@@ -242,6 +242,14 @@ impl MasterKeyStore for OsMasterKeyStore {
     }
 }
 
+/// What a key store is that gave no answer: where its tool did not start, nobody was asked.
+fn unanswered(error: RunError) -> SealError {
+    match error {
+        RunError::Spawn(_) => SealError::NotAsked,
+        RunError::TimedOut | RunError::Wait(_) => SealError::Unavailable,
+    }
+}
+
 fn keychain_find(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
     let mut args = vec![
         OsString::from("find-generic-password"),
@@ -255,7 +263,7 @@ fn keychain_find(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel) ->
         args.push(keychain.as_os_str().to_os_string());
     }
     let output = run(ToolRun { program: tool, args, stdin: Vec::new(), timeout: KEY_STORE_TIMEOUT, stdout_cap: 4096 })
-        .map_err(|_| SealError::Unavailable)?;
+        .map_err(unanswered)?;
     if output.status.code() == Some(SECURITY_ITEM_NOT_FOUND) {
         return Ok(None);
     }
@@ -291,7 +299,7 @@ fn keychain_add(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel, key
         timeout: KEY_STORE_TIMEOUT,
         stdout_cap: 4096,
     })
-    .map_err(|_| SealError::Unavailable)?;
+    .map_err(unanswered)?;
     if output.status.success() { Ok(()) } else { Err(SealError::Unavailable) }
 }
 
@@ -326,9 +334,7 @@ fn dpapi_run(tool: &Path, protect: bool, input: &[u8]) -> Result<Vec<u8>, SealEr
         timeout: KEY_STORE_TIMEOUT,
         stdout_cap: 64 * 1024,
     })
-    .map_err(|error| match error {
-        RunError::Spawn(_) | RunError::TimedOut | RunError::Wait(_) => SealError::Unavailable,
-    })?;
+    .map_err(unanswered)?;
     if !output.status.success() {
         return Err(if protect { SealError::Unavailable } else { SealError::Unreadable });
     }
@@ -371,17 +377,28 @@ pub struct PlatformCredentialSealer {
     store: Arc<dyn MasterKeyStore>,
     label: KeyStoreLabel,
     source: Arc<dyn SecretSource>,
+    purpose: Option<String>,
 }
 
 impl fmt::Debug for PlatformCredentialSealer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PlatformCredentialSealer").field("label", &self.label).finish_non_exhaustive()
+        f.debug_struct("PlatformCredentialSealer")
+            .field("label", &self.label)
+            .field("purpose", &self.purpose)
+            .finish_non_exhaustive()
     }
 }
 
 impl PlatformCredentialSealer {
     pub fn new(store: Arc<dyn MasterKeyStore>, label: KeyStoreLabel, source: Arc<dyn SecretSource>) -> Self {
-        Self { store, label, source }
+        Self { store, label, source, purpose: None }
+    }
+
+    /// Derives purpose-separated encryption and authentication keys from the filed master key so a
+    /// value sealed for one purpose can never be opened for another, even under the same master key.
+    pub fn with_purpose(mut self, purpose: impl Into<String>) -> Self {
+        self.purpose = Some(purpose.into());
+        self
     }
 }
 
@@ -390,13 +407,23 @@ impl CredentialSealer for PlatformCredentialSealer {
         let key = self.store.load_or_create_key(&self.label, self.source.as_ref())?;
         let mut nonce = [0u8; NONCE_BYTES];
         self.source.fill(&mut nonce).map_err(|_| SealError::Unavailable)?;
-        Ok(seal_with_key(&key, &nonce, plaintext))
+        Ok(seal_with_key(&key, self.purpose.as_deref(), &nonce, plaintext))
     }
 
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
         // A missing key cannot open anything; it is never created on the read path.
         let key = self.store.load_key(&self.label)?.ok_or(SealError::Unreadable)?;
-        open_with_key(&key, sealed)
+        open_with_key(&key, self.purpose.as_deref(), sealed)
+    }
+
+    fn open_many(&self, sealed: &[Vec<u8>]) -> Result<Vec<Result<Vec<u8>, SealError>>, SealError> {
+        if sealed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(key) = self.store.load_key(&self.label)? else {
+            return Ok(vec![Err(SealError::Unreadable); sealed.len()]);
+        };
+        Ok(sealed.iter().map(|bytes| open_with_key(&key, self.purpose.as_deref(), bytes)).collect())
     }
 }
 
@@ -405,11 +432,12 @@ struct DerivedKeys {
     mac: [u8; 32],
 }
 
-fn derive(key: &MasterKey) -> DerivedKeys {
-    DerivedKeys {
-        encryption: hmac_sha256(key.expose_secret(), &[ENCRYPTION_KEY_INFO]),
-        mac: hmac_sha256(key.expose_secret(), &[MAC_KEY_INFO]),
-    }
+fn derive(key: &MasterKey, purpose: Option<&str>) -> DerivedKeys {
+    let derive_one = |info: &[u8]| match purpose {
+        None => hmac_sha256(key.expose_secret(), &[info]),
+        Some(purpose) => hmac_sha256(key.expose_secret(), &[info, b"\0", purpose.as_bytes()]),
+    };
+    DerivedKeys { encryption: derive_one(ENCRYPTION_KEY_INFO), mac: derive_one(MAC_KEY_INFO) }
 }
 
 /// XORs `data` with the keystream of `nonce`: block `i` is HMAC-SHA256(key, nonce || i_be64).
@@ -422,8 +450,8 @@ fn apply_keystream(encryption_key: &[u8; 32], nonce: &[u8], data: &mut [u8]) {
     }
 }
 
-fn seal_with_key(key: &MasterKey, nonce: &[u8; NONCE_BYTES], plaintext: &[u8]) -> Vec<u8> {
-    let keys = derive(key);
+fn seal_with_key(key: &MasterKey, purpose: Option<&str>, nonce: &[u8; NONCE_BYTES], plaintext: &[u8]) -> Vec<u8> {
+    let keys = derive(key, purpose);
     let mut out = Vec::with_capacity(ENVELOPE_HEADER.len() + NONCE_BYTES + plaintext.len() + TAG_BYTES);
     out.extend_from_slice(&ENVELOPE_HEADER);
     out.extend_from_slice(nonce);
@@ -435,7 +463,7 @@ fn seal_with_key(key: &MasterKey, nonce: &[u8; NONCE_BYTES], plaintext: &[u8]) -
     out
 }
 
-fn open_with_key(key: &MasterKey, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+fn open_with_key(key: &MasterKey, purpose: Option<&str>, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
     let minimum = ENVELOPE_HEADER.len() + NONCE_BYTES + TAG_BYTES;
     if sealed.len() < minimum {
         return Err(SealError::Unreadable);
@@ -445,7 +473,7 @@ fn open_with_key(key: &MasterKey, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
     if header != ENVELOPE_HEADER {
         return Err(SealError::Unreadable);
     }
-    let keys = derive(key);
+    let keys = derive(key, purpose);
     if !constant_time_eq(&hmac_sha256(&keys.mac, &[authenticated]), tag) {
         return Err(SealError::Unreadable);
     }

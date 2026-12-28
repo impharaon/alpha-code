@@ -1,0 +1,88 @@
+--- a/src/macos/FSEventsBackend.cc
++++ b/src/macos/FSEventsBackend.cc
+@@ -190,6 +190,24 @@
+     stopStream((FSEventStreamRef)streamRef, CFRunLoopGetCurrent());
+     watcher->state = nullptr;
+   }
++}
++
++// Stops a stream on the thread of its callbacks. For every event the system looks its stream up and holds on to it only just before the
++// callback: stopped from another thread it would be freed in between.
++void stopWatcher(WatcherRef watcher, CFRunLoopRef runLoop) {
++  auto stopped = std::make_shared<Signal>();
++  CFRunLoopPerformBlock(runLoop, kCFRunLoopDefaultMode, ^ {
++    auto stateGuard = watcher->state;
++    State* s = static_cast<State*>(stateGuard.get());
++    // There is none when the folder was deleted: the callback has stopped its stream itself.
++    if (s != nullptr) {
++      stopStream(s->stream, runLoop);
++      watcher->state = nullptr;
++    }
++    stopped->notify();
++  });
++  CFRunLoopWakeUp(runLoop);
++  stopped->wait();
+ }
+
+ void checkWatcher(WatcherRef watcher) {
+@@ -246,6 +264,12 @@
+
+   FSEventStreamSetExclusionPaths(stream, exclusions);
+
++  // The callback reads both, and the first one can come before the start returns.
++  auto stateGuard = watcher->state;
++  State* s = static_cast<State*>(stateGuard.get());
++  s->tree = std::make_shared<DirTree>(watcher->mDir);
++  s->stream = stream;
++
+   FSEventStreamScheduleWithRunLoop(stream, mRunLoop, kCFRunLoopDefaultMode);
+   bool started = FSEventStreamStart(stream);
+
+@@ -256,17 +280,19 @@
+     FSEventStreamRelease(stream);
+     throw WatcherError("Error starting FSEvents stream", watcher);
+   }
+-
+-  auto stateGuard = watcher->state;
+-  State* s = static_cast<State*>(stateGuard.get());
+-  s->tree = std::make_shared<DirTree>(watcher->mDir);
+-  s->stream = stream;
+ }
+
+ void FSEventsBackend::start() {
+   mRunLoop = CFRunLoopGetCurrent();
+   CFRetain(mRunLoop);
+
++  // A run loop ends when nothing is left in it, as when the only watched folder was deleted, and stopWatcher would wait for this one
++  // forever. A source that does nothing keeps it until the backend goes.
++  CFRunLoopSourceContext context = {};
++  CFRunLoopSourceRef idle = CFRunLoopSourceCreate(NULL, 0, &context);
++  CFRunLoopAddSource(mRunLoop, idle, kCFRunLoopDefaultMode);
++  CFRelease(idle);
++
+   // Unlock once run loop has started.
+   CFRunLoopPerformBlock(mRunLoop, kCFRunLoopDefaultMode, ^ {
+     notifyStarted();
+@@ -314,9 +340,7 @@
+
+   startStream(watcher, id);
+   watcher->wait();
+-  stopStream(s->stream, mRunLoop);
+-
+-  watcher->state = nullptr;
++  stopWatcher(watcher, mRunLoop);
+ }
+
+ // This function is called by Backend::watch which takes a lock on mMutex
+@@ -329,10 +353,5 @@
+
+ // This function is called by Backend::unwatch which takes a lock on mMutex
+ void FSEventsBackend::unsubscribe(WatcherRef watcher) {
+-  auto stateGuard = watcher->state;
+-  State* s = static_cast<State*>(stateGuard.get());
+-  if (s != nullptr) {
+-    stopStream(s->stream, mRunLoop);
+-    watcher->state = nullptr;
+-  }
++  stopWatcher(watcher, mRunLoop);
+ }

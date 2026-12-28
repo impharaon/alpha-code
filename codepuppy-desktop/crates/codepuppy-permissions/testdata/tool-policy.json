@@ -1,0 +1,46 @@
+{
+  "about": "What tools go by, held to by both that decide it: ToolInventory of codepuppy-permissions and resolveToolPolicy of packages/ext (policy/tool-policy-wire.test.ts).",
+  "rules": [
+    {"selector": {"level": "class", "class": "builtin"}, "key": "[\"class\",\"builtin\"]", "id": "class:builtin"},
+    {"selector": {"level": "class", "class": "codepuppy-bundled"}, "key": "[\"class\",\"codepuppy-bundled\"]", "id": "class:codepuppy-bundled"},
+    {"selector": {"level": "class", "class": "codepuppy-cloud"}, "key": "[\"class\",\"codepuppy-cloud\"]", "id": "class:codepuppy-cloud"},
+    {"selector": {"level": "class", "class": "third-party-mcp"}, "key": "[\"class\",\"third-party-mcp\"]", "id": "class:third-party-mcp"},
+    {"selector": {"level": "class", "class": "plugin"}, "key": "[\"class\",\"plugin\"]", "id": "class:plugin"},
+    {"selector": {"level": "service", "source": "mcp", "origin": "http://a.test:80"}, "key": "[\"service\",\"mcp\",\"http://a.test:80\"]", "id": "service:mcp:http://a.test:80"},
+    {"selector": {"level": "service", "source": "builtin-v2", "origin": ""}, "key": "[\"service\",\"builtin-v2\",\"\"]", "id": "service:builtin-v2:"},
+    {"selector": {"level": "tool", "canonical": "mcp:a%3Ab:read"}, "key": "[\"tool\",\"mcp:a%3Ab:read\"]", "id": "tool:mcp:a%3Ab:read"}
+  ],
+  "tools": {
+    "own": {"class": "builtin", "canonical": "builtin::read", "identity": {"source": "builtin", "origin": "", "name": "read"}, "authority": {"kind": "not-asserted"}},
+    "bundled": {"class": "codepuppy-bundled", "canonical": "mcp:codepuppy-word:read_docx", "identity": {"source": "mcp", "origin": "codepuppy-word", "name": "read_docx"}, "authority": {"kind": "codepuppy-bundled", "bindingId": "mcp:codepuppy-word", "evidenceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "cloud": {"class": "codepuppy-cloud", "canonical": "mcp:alpha:web_search", "identity": {"source": "mcp", "origin": "alpha", "name": "web_search"}, "authority": {"kind": "codepuppy-cloud", "bindingId": "mcp:alpha", "evidenceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "server": {"class": "third-party-mcp", "canonical": "mcp:notes:read", "identity": {"source": "mcp", "origin": "notes", "name": "read"}, "authority": {"kind": "not-asserted"}, "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "unbound": {"class": "third-party-mcp", "canonical": "mcp:notes:read", "identity": {"source": "mcp", "origin": "notes", "name": "read"}, "authority": {"kind": "not-asserted"}},
+    "plugin": {"class": "plugin", "canonical": "plugin:probe:run", "identity": {"source": "plugin", "origin": "probe", "name": "run"}, "authority": {"kind": "not-asserted"}, "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  },
+  "cases": [
+    {"case": "nothing is chosen for a tool of the engine", "tool": "own", "state": "enabled"},
+    {"case": "nothing is chosen for one of Code Puppy's own servers", "tool": "bundled", "state": "ask"},
+    {"case": "nothing is chosen for a tool of the cloud", "tool": "cloud", "state": "ask"},
+    {"case": "nothing is chosen for a server of the user", "tool": "server", "state": "ask"},
+    {"case": "nothing is chosen for a plugin", "tool": "plugin", "state": "ask"},
+    {"case": "the kind is chosen", "tool": "own", "project": [{"selector": {"level": "class", "class": "builtin"}, "state": "ask"}], "state": "ask"},
+    {"case": "a kind that is let through names nobody", "tool": "server", "project": [{"selector": {"level": "class", "class": "third-party-mcp"}, "state": "enabled"}], "state": "enabled"},
+    {"case": "another kind is chosen", "tool": "server", "project": [{"selector": {"level": "class", "class": "plugin"}, "state": "enabled"}], "state": "ask"},
+    {"case": "the service comes before its kind", "tool": "server", "project": [{"selector": {"level": "class", "class": "third-party-mcp"}, "state": "enabled"}, {"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "disabled"}], "state": "disabled"},
+    {"case": "another service is chosen", "tool": "server", "project": [{"selector": {"level": "service", "source": "mcp", "origin": "files"}, "state": "disabled"}], "state": "ask"},
+    {"case": "the tool comes before its service", "tool": "server", "project": [{"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "enabled", "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"selector": {"level": "tool", "canonical": "mcp:notes:read"}, "state": "disabled"}], "state": "disabled"},
+    {"case": "the service is the one that was let through", "tool": "server", "project": [{"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "enabled", "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "state": "enabled"},
+    {"case": "the service has changed since it was let through", "tool": "server", "project": [{"selector": {"level": "class", "class": "third-party-mcp"}, "state": "enabled"}, {"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "enabled", "bindingDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}], "state": "ask"},
+    {"case": "nobody can check the service any more", "tool": "unbound", "project": [{"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "enabled", "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "state": "ask"},
+    {"case": "a service of the cloud goes by its evidence", "tool": "cloud", "project": [{"selector": {"level": "service", "source": "mcp", "origin": "alpha"}, "state": "enabled", "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "state": "enabled"},
+    {"case": "the tool has changed since it was let through", "tool": "server", "project": [{"selector": {"level": "tool", "canonical": "mcp:notes:read"}, "state": "enabled", "bindingDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}], "state": "ask"},
+    {"case": "the project has no choice, every place has one", "tool": "server", "project": [], "everywhere": [{"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "disabled"}], "state": "disabled"},
+    {"case": "the kind in the project comes before the tool in every place", "tool": "server", "project": [{"selector": {"level": "class", "class": "third-party-mcp"}, "state": "ask"}], "everywhere": [{"selector": {"level": "tool", "canonical": "mcp:notes:read"}, "state": "enabled", "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}], "state": "ask"},
+    {"case": "the tool in every place comes before its service there", "tool": "server", "project": [], "everywhere": [{"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "enabled", "bindingDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"selector": {"level": "tool", "canonical": "mcp:notes:read"}, "state": "disabled"}], "state": "disabled"},
+    {"case": "what every place let through has changed", "tool": "server", "project": [], "everywhere": [{"selector": {"level": "service", "source": "mcp", "origin": "notes"}, "state": "enabled", "bindingDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}], "state": "ask"},
+    {"case": "the document of the project is damaged", "tool": "own", "project": "damaged", "everywhere": [{"selector": {"level": "class", "class": "builtin"}, "state": "enabled"}], "state": "disabled"},
+    {"case": "the document of every place is damaged and is what counts", "tool": "own", "project": [], "everywhere": "damaged", "state": "disabled"},
+    {"case": "the document of every place is damaged and the project has a choice", "tool": "own", "project": [{"selector": {"level": "class", "class": "builtin"}, "state": "ask"}], "everywhere": "damaged", "state": "ask"}
+  ]
+}

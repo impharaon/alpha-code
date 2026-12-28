@@ -12,7 +12,7 @@ use codepuppy_contracts::entities::{CloudJobId, MessageId, WorkspaceId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 
-use crate::DraftKey;
+use crate::{AttachmentRef, DraftKey};
 
 /// Video file extensions recognised without a MIME type (`MEDIA_EXTENSIONS.video`).
 const VIDEO_EXTENSIONS: [&str; 14] =
@@ -59,6 +59,11 @@ fn extension_of(name: &str) -> Option<String> {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())
 }
+
+/// The largest file that goes along whole. The engine refuses the message with a larger one
+/// (`packages/core/src/session/prompt.ts`), and the released client took none
+/// (`packages/ext/host/shared/attachment-path.ts`). A clip is read where it is, however long.
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Classifies an attachment by its file name, then its MIME type (`mediaKindOf`). A `.ts` file is
 /// TypeScript even when labelled `video/mp2t`.
@@ -202,8 +207,9 @@ fn framed_body(text: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaPrefetchCoordinator {
     entries: BTreeMap<PrefetchKey, PrefetchEntry>,
-    /// Draft attachments whose file is being read; the content address is not known yet.
-    reading: BTreeSet<PrefetchHolder>,
+    /// Draft attachments whose file is being read, each with the composer it is read for; the content address is not
+    /// known yet.
+    reading: BTreeMap<PrefetchHolder, DraftKey>,
 }
 
 impl MediaPrefetchCoordinator {
@@ -224,47 +230,38 @@ impl MediaPrefetchCoordinator {
 
     /// Whether the file of a draft attachment is still being read.
     pub fn is_reading(&self, draft: &DraftKey, url: &str) -> bool {
-        self.reading.iter().any(|holder| &holder.draft == draft && holder.url == url)
+        self.reading.keys().any(|holder| &holder.draft == draft && holder.url == url)
     }
 
-    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the
-    /// same window and workspace its attachment moved to when a new chat became a session.
-    pub fn reading_draft(&self, asked: &DraftKey, url: &str) -> Option<DraftKey> {
-        if self.is_reading(asked, url) {
-            return Some(asked.clone());
-        }
-        self.reading
-            .iter()
-            .find(|holder| {
-                holder.url == url && holder.draft.window == asked.window && holder.draft.workspace == asked.workspace
-            })
-            .map(|holder| holder.draft.clone())
+    /// The composers that wait for the file `url` read for `asked`: that one, and whichever has the file from there by
+    /// now.
+    pub fn reading_drafts(&self, asked: &DraftKey, url: &str) -> Vec<DraftKey> {
+        let waits = self.reading.iter().filter(|(holder, of)| holder.url == url && *of == asked);
+        waits.map(|(holder, _)| holder.draft.clone()).collect()
     }
 
     /// Marks the file of a draft attachment as being read, or as read.
     pub(crate) fn set_reading(&mut self, draft: &DraftKey, url: &str, reading: bool) {
         let holder = PrefetchHolder { draft: draft.clone(), url: url.to_owned() };
         if reading {
-            self.reading.insert(holder);
+            self.reading.insert(holder, draft.clone());
         } else {
             self.reading.remove(&holder);
         }
     }
 
-    /// The attachments of `from` belong to `to` from now on, with their transcripts.
-    pub(crate) fn rebind(&mut self, from: &DraftKey, to: &DraftKey) {
-        let moved = |holders: &mut BTreeSet<PrefetchHolder>| {
-            *holders = std::mem::take(holders)
-                .into_iter()
-                .map(
-                    |holder| {
-                        if &holder.draft == from { PrefetchHolder { draft: to.clone(), ..holder } } else { holder }
-                    },
-                )
-                .collect();
-        };
-        self.entries.values_mut().for_each(|entry| moved(&mut entry.holders));
-        moved(&mut self.reading);
+    /// Of the files `of` that `from` holds `to` holds the same from now on, but for one it holds as it is there.
+    pub(crate) fn share(&mut self, from: &DraftKey, to: &DraftKey, of: &BTreeSet<String>) {
+        let is_new = |url: &String| !self.is_reading(to, url) && self.held_by(to, url).is_none();
+        for url in of.iter().filter(|url| is_new(url)).cloned().collect::<Vec<_>>() {
+            let [theirs, ours] = [from, to].map(|draft| PrefetchHolder { draft: draft.clone(), url: url.clone() });
+            if let Some(asked) = self.reading.get(&theirs).cloned() {
+                self.reading.insert(ours.clone(), asked);
+            }
+            if let Some(entry) = self.entries.values_mut().find(|entry| entry.holders.contains(&theirs)) {
+                entry.holders.insert(ours);
+            }
+        }
     }
 
     /// Registers a media attachment. A new content address starts a transcript; a known one is
@@ -300,8 +297,8 @@ impl MediaPrefetchCoordinator {
 
     /// Releases the attachments of `draft` that are not in `kept`. A prefetch left without holders
     /// that was never sent is cancelled.
-    pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<&str>) -> Vec<PrefetchEffect> {
-        self.reading.retain(|holder| &holder.draft != draft || kept.contains(holder.url.as_str()));
+    pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<String>) -> Vec<PrefetchEffect> {
+        self.reading.retain(|holder, _| &holder.draft != draft || kept.contains(holder.url.as_str()));
         self.release_where(|_, holder| &holder.draft == draft && !kept.contains(holder.url.as_str()))
     }
 
@@ -376,10 +373,11 @@ impl MediaPrefetchCoordinator {
         }
     }
 
-    /// Marks every prefetch `draft` holds as sent with `message`, so it is no longer an orphan.
-    pub fn mark_sent(&mut self, draft: &DraftKey, message: &MessageId) {
+    /// Marks the prefetches `draft` holds for `files` as sent with `message`, so they are no orphans any more.
+    pub fn mark_sent(&mut self, draft: &DraftKey, message: &MessageId, files: &[AttachmentRef]) {
+        let is_sent = |holder: &PrefetchHolder| files.iter().any(|file| file.url == holder.url);
         for entry in self.entries.values_mut() {
-            if entry.holders.iter().any(|holder| &holder.draft == draft) {
+            if entry.holders.iter().any(|holder| &holder.draft == draft && is_sent(holder)) {
                 entry.sent_with.insert(message.clone());
             }
         }

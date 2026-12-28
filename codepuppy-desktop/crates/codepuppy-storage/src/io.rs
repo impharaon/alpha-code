@@ -1,10 +1,12 @@
 //! Side-effect-free reads and atomic durable writes (R4).
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 
 /// Operating-system hardening the writer needs but may not implement itself: owner-only
@@ -16,6 +18,10 @@ pub trait WriteHardening: Send + Sync {
     fn restrict_to_owner(&self, path: &Path) -> io::Result<()>;
     /// Makes a completed rename in `directory` durable.
     fn sync_directory(&self, directory: &Path) -> io::Result<()>;
+    /// Has the files `one` and `other` change places in one step. Not every system and file system can.
+    fn exchange(&self, _one: &Path, _other: &Path) -> io::Result<()> {
+        Err(io::Error::from(ErrorKind::Unsupported))
+    }
 }
 
 /// Maximum number of exclusive temporary names tried before giving up.
@@ -52,6 +58,65 @@ pub fn read_raw(path: &Path) -> Result<RawReadOutcome, StorageFailure> {
     Ok(RawReadOutcome::Bytes(bytes))
 }
 
+/// The names of all that is in `folder`; one that is not there has nothing in it. A list that broke off is none:
+/// whoever went by it would take what it does not name for gone.
+pub(crate) fn names_in(folder: &Path) -> Result<Vec<OsString>, StorageFailure> {
+    let entries = match fs::read_dir(folder) {
+        Err(_) if is_gone(folder) => return Ok(Vec::new()),
+        entries => entries.map_err(|error| classify(&error))?.map(|entry| entry.map(|entry| entry.file_name())),
+    };
+    #[cfg(test)]
+    let entries = crate::test_support::breaking_off(entries);
+    entries.collect::<io::Result<_>>().map_err(|error| classify(&error))
+}
+
+/// One file by its name, with what it holds or why nobody can look into it.
+pub type NamedRead = (String, Result<RawReadOutcome, StorageFailure>);
+
+/// Reads every file that lies in `folder` itself. `None` when there is no such folder.
+pub fn read_files(folder: &Path) -> Result<Option<Vec<NamedRead>>, StorageFailure> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        entries => entries.map_err(|error| classify(&error))?,
+    };
+    let read = entries.map(|entry| {
+        let entry = entry.map_err(|error| classify(&error))?;
+        Ok((entry.file_name().to_string_lossy().into_owned(), read_raw(&entry.path())))
+    });
+    let is_file = |read: &Result<NamedRead, _>| !matches!(read, Ok((_, Err(StorageFailure::NotAFile))));
+    read.filter(is_file).collect::<Result<_, _>>().map(Some)
+}
+
+/// Whether nothing is at `path` for certain. A look that is refused does not say that, nor does a link on the way that
+/// leads nowhere for now, as to a disk that is not connected.
+pub fn is_gone(path: &Path) -> bool {
+    let is_there = |path: &Path| fs::symlink_metadata(path).map(|_| ());
+    match is_there(path) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        _ => return false,
+    }
+    let mut above = path.ancestors().skip(1).filter(|above| !above.as_os_str().is_empty());
+    above.find(|above| is_there(above).is_ok()).is_none_or(Path::exists)
+}
+
+/// What changes about a file whenever it is written: when that was and how long it is, or that it is not there. It is
+/// looked at without being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileMark(Option<(SystemTime, u64)>);
+
+impl FileMark {
+    pub fn of(path: &Path) -> Self {
+        let file = fs::metadata(path).ok();
+        Self(file.and_then(|file| Some((file.modified().ok()?, file.len()))))
+    }
+}
+
+/// When `path` was written last; `None` for one that is not there or does not say.
+pub fn written_at(path: &Path) -> Option<UtcTimestamp> {
+    let since = fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok().map(UtcTimestamp::from_epoch_millis)
+}
+
 fn temp_name(target: &Path, attempt: u32) -> Option<PathBuf> {
     let name = target.file_name()?.to_str()?;
     Some(target.with_file_name(format!(".{name}.tmp-{}-{attempt}", std::process::id())))
@@ -80,19 +145,7 @@ pub fn write_durable(
     confidentiality: Confidentiality,
     hardening: &dyn WriteHardening,
 ) -> Result<(), MutationFailure<StorageFailure>> {
-    write_durable_if(path, bytes, confidentiality, hardening, || Ok(()))
-}
-
-/// [`write_durable`] of a file that `may_replace` still lets go: it is asked last, when only the rename is
-/// left, and its refusal is `Definite`.
-pub(crate) fn write_durable_if<E: From<StorageFailure>>(
-    path: &Path,
-    bytes: &[u8],
-    confidentiality: Confidentiality,
-    hardening: &dyn WriteHardening,
-    may_replace: impl FnOnce() -> Result<(), E>,
-) -> Result<(), MutationFailure<E>> {
-    let failed = |failure: StorageFailure| MutationFailure::definite(E::from(failure));
+    let failed = MutationFailure::definite;
     let parent = path.parent().ok_or_else(|| failed(StorageFailure::NotAFile))?;
     if let Ok(metadata) = fs::metadata(path)
         && !metadata.is_file()
@@ -109,13 +162,10 @@ pub(crate) fn write_durable_if<E: From<StorageFailure>>(
         file.sync_all()
     })();
     drop(file);
-    let replaced = staged
-        .map_err(|error| classify(&error).into())
-        .and_then(|()| may_replace())
-        .and_then(|()| fs::rename(&temp, path).map_err(|error| classify(&error).into()));
+    let replaced = staged.and_then(|()| fs::rename(&temp, path)).map_err(|error| classify(&error));
     if let Err(error) = replaced {
         let _ = fs::remove_file(&temp);
-        return Err(MutationFailure::definite(error));
+        return Err(failed(error));
     }
     hardening.sync_directory(parent).map_err(|_| MutationFailure::Ambiguous {
         correlation_id: path.display().to_string(),

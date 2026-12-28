@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, test } from "bun:test"
 import { join } from "node:path"
 import { statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
-import { buildOfficeRuntime, installOfficeExcel } from "../../scripts/build-office-runtime"
+import { buildOfficeRuntime, installOfficeExcel } from "../../../ext/scripts/build-office-runtime"
 import { officePythonPath } from "../../../ext/host/shared/document-resources"
 // Build (or reuse) the runtime like office-mcp.test.ts: a fresh clone has no native/office-runtime, and
 // installOfficeExcel only syncs the Excel module into a runtime that must already exist.
@@ -324,7 +324,7 @@ assert expression('=A1+1') != expression('=A1+2')
 
 test("vendoring refuses a missing adaptation anchor instead of silently dropping the save guard", () => run(`
 import runpy
-module=runpy.run_path(${JSON.stringify(join(import.meta.dir, "../../scripts/vendor-office-excel.py"))})
+module=runpy.run_path(${JSON.stringify(join(import.meta.dir, "../../../ext/scripts/vendor-office-excel.py"))})
 replace=module['replace_source']
 source='temp_path.replace(path)'
 assert replace(source,source,'guarded_save()')=='guarded_save()'

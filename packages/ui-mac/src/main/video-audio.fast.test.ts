@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { coverAudio, SAMPLE_RATE, composeSegments, timedText, speakerAt } from "../../resources/video-mcp/audio"
+import { coverAudio, SAMPLE_RATE, composeSegments, timedText, speakerAt } from "../../../ext/resources/video-mcp/audio"
 
 test("audio coverage retains no-VAD speech, continuous speech and the shortest tail exactly once", () => {
   for (const count of [1, 137, SAMPLE_RATE * 61 + 37]) {

@@ -19,17 +19,19 @@ use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::pipe_frame::PipeFrame;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_platform::process::ProcessGroupTracker;
 use serde::Serialize;
 
 use crate::client::wire::lock;
 use crate::multiplexer::{
-    DiagnosticRing, InboundControl, MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome,
+    DiagnosticRing, InboundControl, MultiplexerLimits, MuxError, MuxEvent, PipeMultiplexer, RequestOutcome,
 };
 use crate::sidecar_wire::{
-    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, EngineRuntime, FatalStartupError, FenceRevision,
-    HostNotice, HostReply, InboundRequestLedger, PermissionStep, ReplyTicket, SidecarInbound, SidecarReady,
-    StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
-    decode_permission_step, kind, send_reply,
+    CredentialsReply, CredentialsSnapshot, EngineRuntime, FatalStartupError, FenceRevision, HostNotice, HostReply,
+    InboundRequestLedger, PermissionStep, PinnedFileProgress, ProcessGroupNotice, ReplyTicket, SidecarInbound,
+    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError,
+    answer_model_suggestion, decode_inbound, decode_permission_step, decode_process_group, kind, send_progress,
+    send_reply,
 };
 
 use super::SidecarHost;
@@ -65,18 +67,57 @@ impl std::fmt::Debug for SidecarReply {
 }
 
 impl SidecarReply {
+    /// The id of the request, by which the engine takes it back.
+    pub const fn request(&self) -> u64 {
+        self.ticket.request_id()
+    }
+
+    /// Tells the engine how its request for a file goes on. The answer is still to come.
+    pub fn progress(&self, progress: &PinnedFileProgress) -> Result<(), WireError> {
+        let mut state = self.shared.state();
+        let State { mux, ledger, .. } = &mut *state;
+        let frame = send_progress(mux, ledger, &self.ticket, progress)?;
+        state.queue(&frame);
+        Ok(())
+    }
+
     /// Refused when the answer is of another kind than the request, or the engine that asked is
     /// gone.
     pub fn send(self, reply: &HostReply) -> Result<(), WireError> {
+        self.queue(reply, None)
+    }
+
+    /// [`Self::send`] for an answer whose sender has to know that the engine has it: returns once all of it is in the
+    /// pipe. Refused also when the engine goes before that, or takes nothing more.
+    ///
+    /// Waits for the engine, so never on the thread that reads what it sends.
+    pub fn hand_over(self, reply: &HostReply) -> Result<ReplyWritten, WireError> {
+        let (written, receipt) = mpsc::channel();
+        self.queue(reply, Some(written))?;
+        // The writer drops what it could not write, and everything behind it.
+        receipt.recv().map(ReplyWritten).map_err(|_| WireError::Mux(MuxError::Retired))
+    }
+
+    fn queue(self, reply: &HostReply, written: Option<Sender<()>>) -> Result<(), WireError> {
         if let HostReply::Credentials(CredentialsReply::Current(credentials)) = reply {
             self.shared.keep_out(credentials.secrets());
         }
         let mut state = self.shared.state();
         let State { mux, ledger, .. } = &mut *state;
         let frame = send_reply(mux, ledger, self.ticket, reply)?;
-        state.queue(&frame);
+        state.queue_for(&frame, written);
         Ok(())
     }
+}
+
+/// The proof that an answer went into the pipe of the engine, which only [`SidecarReply::hand_over`] gives.
+#[derive(Debug)]
+pub struct ReplyWritten(());
+
+/// One frame on its way into the pipe, and whoever waits until it is in there.
+struct Outgoing {
+    bytes: Vec<u8>,
+    written: Option<Sender<()>>,
 }
 
 /// A request of the host that the engine has not answered yet.
@@ -236,14 +277,13 @@ struct State {
     /// What the engine said to each revision someone waits for.
     revisions: HashMap<(Revised, u64), Option<RevisionDelivery>>,
     /// `None` once nothing more may be written; the engine then reads the end of its input.
-    writer: Option<Sender<Vec<u8>>>,
+    writer: Option<Sender<Outgoing>>,
     calls: Option<Sender<Arrival>>,
     started: Startup,
     /// Outcomes of the host's requests, for as long as someone waits for them.
     outcomes: HashMap<u64, Option<RequestOutcome>>,
     /// Requests of the host that ended without their answer.
     unconfirmed: usize,
-    heartbeat: Option<EngineHeartbeat>,
     heartbeats: u64,
     /// Streams someone holds or is about to be given, by channel.
     streams: HashMap<u32, Inbox>,
@@ -253,9 +293,14 @@ struct State {
 
 impl State {
     fn queue(&self, frame: &PipeFrame) {
+        self.queue_for(frame, None);
+    }
+
+    /// Whoever waits for `written` hears of a frame that does not go out by the end of that channel.
+    fn queue_for(&self, frame: &PipeFrame, written: Option<Sender<()>>) {
         // Every frame the multiplexer makes is encodable; a closed queue means the engine is gone.
         if let (Some(writer), Ok(bytes)) = (&self.writer, frame.encode()) {
-            let _ = writer.send(bytes);
+            let _ = writer.send(Outgoing { bytes, written });
         }
     }
 }
@@ -267,6 +312,9 @@ struct Shared {
     output: Mutex<DiagnosticRing>,
     /// Everything secret this engine was given, kept out of its output that is retained.
     secrets: Mutex<Vec<Redacted<String>>>,
+    /// Detached process groups started by this engine process.
+    groups: ProcessGroupTracker,
+    host: Arc<dyn SidecarHost>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -292,6 +340,7 @@ impl Shared {
                 line = line.replace(part, "[REDACTED]");
             }
         }
+        self.host.printed(self.generation, &line);
         lock(&self.output).push(&line);
     }
 
@@ -326,11 +375,24 @@ impl Shared {
     }
 
     fn route(self: &Arc<Self>, state: &mut State, control: &InboundControl) {
+        if control.kind == kind::PROCESS_GROUP {
+            return match decode_process_group(control) {
+                Ok(ProcessGroupNotice::Start { pid, pgid }) => self.groups.observe_start(pid, pgid),
+                Ok(ProcessGroupNotice::Exit { pid }) => self.groups.observe_exit(pid),
+                Err(error) => self.note(&format!("a process group was not taken: {error}")),
+            };
+        }
         if control.kind == kind::PERMISSION_STEP {
             return match (decode_permission_step(control), &state.calls) {
                 (Ok(step), Some(calls)) => drop(calls.send(Arrival::Step(step))),
                 (Ok(_), None) => {}
                 (Err(error), _) => self.note(&format!("an engine diagnostic was not taken: {error}")),
+            };
+        }
+        if control.kind == kind::MODEL_SUGGESTION {
+            return match answer_model_suggestion(&mut state.mux, control) {
+                Ok(frame) => state.queue(&frame),
+                Err(error) => self.note(&format!("a suggested model was not judged: {error}")),
             };
         }
         let inbound = match decode_inbound(control) {
@@ -352,10 +414,9 @@ impl Shared {
                 }
                 return;
             }
-            SidecarInbound::Heartbeat(beat) => {
-                state.heartbeat = Some(*beat);
+            SidecarInbound::Heartbeat(_) => {
                 state.heartbeats += 1;
-                return;
+                None
             }
             SidecarInbound::UnattendedAck(ack) => {
                 return match state.unattended.accept_ack(ack) {
@@ -494,13 +555,18 @@ enum Arrival {
 }
 
 impl Link {
-    /// Starts pumping `pipes` for `generation`.
-    pub fn open(generation: EngineGeneration, pipes: Pipes) -> Result<(Self, Calls), WireError> {
+    /// Starts pumping `pipes` for `generation`. `host` hears what is printed.
+    pub fn open(
+        generation: EngineGeneration,
+        pipes: Pipes,
+        host: Arc<dyn SidecarHost>,
+        groups: ProcessGroupTracker,
+    ) -> Result<(Self, Calls), WireError> {
         let mut mux = PipeMultiplexer::new(MultiplexerLimits::DEFAULT)?;
         mux.begin_generation(generation)?;
         let mut ledger = InboundRequestLedger::new();
         ledger.begin_generation(generation);
-        let (writer, frames) = mpsc::channel::<Vec<u8>>();
+        let (writer, frames) = mpsc::channel::<Outgoing>();
         let (calls, received) = mpsc::channel();
         let shared = Arc::new(Shared {
             generation,
@@ -514,7 +580,6 @@ impl Link {
                 started: Startup::Waiting,
                 outcomes: HashMap::new(),
                 unconfirmed: 0,
-                heartbeat: None,
                 heartbeats: 0,
                 streams: HashMap::new(),
                 next_stream: stream::FIRST_CHANNEL,
@@ -523,14 +588,20 @@ impl Link {
             changed: Condvar::new(),
             output: Mutex::new(DiagnosticRing::new(DIAGNOSTIC_LINES)),
             secrets: Mutex::default(),
+            groups,
+            host,
         });
         let link = Self { shared };
         let Pipes { mut stdin, stdout, stderr } = pipes;
         let (reader, output) = (Arc::clone(&link.shared), Arc::clone(&link.shared));
         let pumping = spawn("engine-pipe-write", move || {
-            for bytes in frames {
+            for Outgoing { bytes, written } in frames {
                 if stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_err() {
                     return;
+                }
+                if let Some(written) = written {
+                    // Whoever gave up waiting needs no receipt.
+                    let _ = written.send(());
                 }
             }
         })
@@ -680,10 +751,6 @@ impl Link {
 
     pub fn unconfirmed(&self) -> usize {
         self.shared.state().unconfirmed
-    }
-
-    pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
-        self.shared.state().heartbeat
     }
 
     pub fn heartbeats(&self) -> u64 {

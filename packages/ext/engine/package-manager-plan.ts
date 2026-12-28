@@ -74,6 +74,9 @@ export function planPackageManagerExecution(input: {
       const parsed = assignment(raw, current, "prefix")
       return parsed ? assigned(current, parsed) : current
     }, state)
+    // `command -v` asks where a program is and runs none.
+    const before = leaf.words.slice(leaf.command, leaf.builtin).map((raw) => raw.value)
+    if (before.some((value, at) => /^-\w*[vV]/.test(value) && before.slice(0, at).findLast((name) => !name.startsWith("-")) === "command")) return { success: state, failure: state }
     let index = leaf.builtin
     if (word(leaf.words[index]?.raw ?? "", state) === "env") {
       index++

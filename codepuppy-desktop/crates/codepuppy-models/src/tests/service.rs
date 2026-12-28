@@ -8,12 +8,16 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, ModelSource, PreflightBlockReason, ResolvedModel,
     SelectedInvalidReason, SendBlockReason,
 };
+use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::primitives::UtcTimestamp;
 
 use super::catalog_wire::{BYOK_PRODUCER, V4_PRODUCER, fixture_text};
 use super::{Chat, PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
+use crate::KeptOffer;
 use crate::catalog_wire::{ProviderProtocol, byok_adapter, decode_model_catalog_v4};
 use crate::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1, CustomProvidersV1};
 use crate::recovery::ModelRecoveryAction;
+use crate::refresh::{Event, FetchFailure, ListFailure};
 use crate::resolve::send_verdict;
 use crate::service::{AccountFacts, CatalogFacts, StoredModels};
 use crate::{
@@ -46,7 +50,7 @@ fn facts(generation: u64, models: Vec<EngineModelRef>) -> EngineModelsSnapshot {
 }
 
 fn account(epoch: u64, logged_in: bool, account_usable: bool, verified: bool) -> AccountFacts {
-    AccountFacts { epoch: AccountEpoch::new(epoch), logged_in, account_usable, verified }
+    AccountFacts { epoch: AccountEpoch::new(epoch), account: None, logged_in, account_usable, verified }
 }
 
 fn catalog_facts(configured: &[&str], local_keyed: &[&str]) -> CatalogFacts {
@@ -55,6 +59,7 @@ fn catalog_facts(configured: &[&str], local_keyed: &[&str]) -> CatalogFacts {
         catalog: Some(catalog()),
         configured_providers: configured.iter().map(|p| pid(p)).collect(),
         local_keyed_byok_providers: local_keyed.iter().map(|p| pid(p)).collect(),
+        ..CatalogFacts::default()
     }
 }
 
@@ -554,10 +559,6 @@ fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
     assert_eq!((default_id(snapshot), snapshot.send_block), (Some("deepseek-chat"), None));
     let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
     assert_eq!((default_id(snapshot), snapshot.send_block), (Some("glm-4.5-air"), None));
-    // Not even the user's own default runs on a key that is gone.
-    let preferred = Some(mref("deepseek-byok", "deepseek-chat"));
-    let snapshot = models.apply(Command::PreferenceChanged(preferred)).unwrap();
-    assert_eq!(default_id(snapshot), Some("glm-4.5-air"));
     let snapshot = models.apply(keys(&[])).unwrap();
     assert_eq!(snapshot.default, DefaultResolution::Wait, "all the engine registered needs a key that is gone");
     assert_eq!(snapshot.preflight_recovery(), Some(ModelRecoveryAction::GuideLoginOrByokSetup));
@@ -581,7 +582,7 @@ fn a_choice_is_resolved_by_the_default_it_brings() {
     models.apply(Command::PreferenceChanged(Some(mref("deepseek-byok", "deepseek-chat")))).unwrap();
     let on = |saved: Option<SavedDefault>| {
         let resolved = models.models.snapshot_for(&ChatChoice { saved, ..ChatChoice::default() });
-        (default_id(&resolved).map(str::to_owned), resolved.source)
+        (resolved.executable_target.map(|target| target.model_id.as_str().to_owned()), resolved.source)
     };
     let saved = |model: &str| (Some(model.to_owned()), Some(ChoiceSource::SavedDefault));
     assert_eq!(on(None), saved("deepseek-chat"));
@@ -616,10 +617,8 @@ fn endpoints() -> CustomProvidersV1 {
 
 /// What an earlier run left: both catalogs as their producers write them, the endpoints and one key.
 fn stored() -> StoredModels {
-    let catalogs = StoredModels::of_catalogs(
-        Some(fixture_text(V4_PRODUCER).as_bytes()),
-        Some(fixture_text(BYOK_PRODUCER).as_bytes()),
-    );
+    let platform = KeptOffer::file(None, Some(fixture_text(V4_PRODUCER).as_bytes())).unwrap();
+    let catalogs = StoredModels::of_catalogs(Some(&platform), Some(fixture_text(BYOK_PRODUCER).as_bytes()));
     assert!(catalogs.platform.is_some() && catalogs.byok.is_some());
     let configured_byok = Some([pid("deepseek"), pid("my-openai")].into());
     StoredModels { custom: Some(endpoints()), configured_byok, ..catalogs }
@@ -686,17 +685,21 @@ fn ac07_damaged_stored_catalogs_stay_unknown_and_never_move_a_pick_to_the_platfo
         assert!(text.contains(from), "{from}");
         text.replacen(from, to, 1).into_bytes()
     };
+    let kept = |catalog: &[u8]| KeptOffer::file(Some("a"), Some(catalog)).unwrap();
     let mut damaged: Vec<(Vec<u8>, Vec<u8>)> = vec![
         (Vec::new(), Vec::new()),
         (b"{}".to_vec(), b"[]".to_vec()),
+        (kept(b"{}"), b"[]".to_vec()),
         (vec![0xff, 0xfe, 0x00], vec![0x80; 64]),
         // Another generation is none of this build's (ADR-039#catalog).
         (
-            other(platform, "\"schema_version\": 4", "\"schema_version\": 3"),
+            kept(&other(platform, "\"schema_version\": 4", "\"schema_version\": 3")),
             other(byok, "\"schema_version\": 2", "\"schema_version\": 1"),
         ),
-        (byok.as_bytes().to_vec(), platform.as_bytes().to_vec()),
+        (kept(byok.as_bytes()), platform.as_bytes().to_vec()),
     ];
+    let platform = &String::from_utf8(kept(platform.as_bytes())).unwrap();
+    assert!(StoredModels::of_catalogs(Some(platform.as_bytes()), None).platform.is_some());
     let cut = |text: &str, tenth: usize| text.as_bytes()[..text.len() * tenth / 10].to_vec();
     damaged.extend((1..10).map(|tenth| (cut(platform, tenth), cut(byok, tenth))));
 
@@ -842,22 +845,74 @@ fn a_pick_goes_before_the_session_and_the_session_before_the_saved_default() {
     assert_eq!((of(snapshot), snapshot.send_target()), ((Some(ChoiceSource::Session), platform(sonnet)), gone));
 }
 
-/// A saved default that cannot run now is passed over, and the source says so. It counts again as soon as
-/// it can run.
+/// The saved default of a service of the user's own is theirs like a pick: without its key, its model or the
+/// service it stays, says why, and never becomes a model of the platform, which costs money. It runs as soon as it
+/// can.
 #[test]
-fn a_saved_default_that_cannot_run_is_no_saved_default_until_it_can() {
-    let (mut chat, source) = service(Ok(facts(1, engine_with_proxy())));
-    chat.refresh().unwrap();
-    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
-    chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
-    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref("deepseek", "deepseek-chat")))).unwrap();
+fn a_saved_default_of_the_users_own_never_becomes_a_paid_model() {
+    let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    let (mut models, source) = paid_service(engine_with_proxy());
+    models.apply(keys(&[])).unwrap();
+    let kept = |snapshot: &Snapshot, model: &ModelKey| {
+        assert_one_verdict(snapshot);
+        assert_eq!((snapshot.source, snapshot.chat_model()), (Some(ChoiceSource::SavedDefault), Some(model)));
+        assert_eq!(snapshot.executable_target, None, "never the platform's default instead");
+    };
+    let gone = Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone));
+
+    let snapshot = models.apply(Command::PreferenceChanged(Some(own.engine_ref()))).unwrap();
+    kept(snapshot, &own);
+    assert_eq!((snapshot.send_block, &snapshot.missing_key), (gone, &Some(pid("zhipuai"))), "and whose key is missing");
+
+    // The key is there and the engine does not list the model yet, or not any more.
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    kept(snapshot, &own);
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    source.set(Ok(facts(2, [engine_with_proxy(), vec![own.engine_ref()]].concat())));
+    let snapshot = models.refresh().unwrap();
+    assert_eq!((snapshot.source, snapshot.executable_target.as_ref()), (Some(ChoiceSource::SavedDefault), Some(&own)));
+    assert_eq!(snapshot.send_block, None);
+
+    // The key goes while the engine that was started with it runs on.
+    let snapshot = models.apply(keys(&["deepseek"])).unwrap();
+    kept(snapshot, &own);
+    assert_eq!(snapshot.send_block, gone);
+
+    // A service they removed, or that has no key.
+    models.apply(Command::CustomProvidersChanged(endpoints())).unwrap();
+    for (service, model) in [("removed", "x"), ("no-key", "gpt-5.4")] {
+        let theirs = key(ModelSource::Custom, service, model);
+        let snapshot = models.apply(Command::PreferenceChanged(Some(theirs.engine_ref()))).unwrap();
+        kept(snapshot, &theirs);
+        assert_eq!(snapshot.send_block, gone, "{service}");
+    }
+
+    // A pick goes before it, and so does the model of a session. Without a saved one the platform's counts.
+    let fable = key(ModelSource::Platform, PLATFORM, "claude-fable-5");
+    let snapshot = models.pick(fable.clone());
+    assert_eq!((snapshot.source, snapshot.executable_target.as_ref()), (Some(ChoiceSource::Explicit), Some(&fable)));
+    models.choice.explicit = None;
+    let snapshot = models.apply(Command::PreferenceChanged(None)).unwrap();
     assert_eq!(
         (snapshot.source, default_id(snapshot)),
         (Some(ChoiceSource::PlatformDefault), Some("deepseek-v4-flash"))
     );
-    source.set(Ok(facts(2, [engine_with_proxy(), engine_with_ds()].concat())));
-    let snapshot = chat.refresh().unwrap();
-    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::SavedDefault), Some("deepseek-chat")));
+}
+
+/// A saved default of the platform that cannot run now is passed over for what the user has set up, and the source
+/// says so. It counts again as soon as it can run.
+#[test]
+fn a_saved_default_of_the_platform_is_passed_over_until_it_can_run() {
+    let registered = [engine_with_proxy(), vec![mref("zhipuai-byok", "glm-4.5-air")]].concat();
+    let (mut chat, _) = service(Ok(facts(1, registered)));
+    chat.refresh().unwrap();
+    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    chat.apply(keys(&["zhipuai"])).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref(PLATFORM, "claude-fable-5")))).unwrap();
+    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::PlatformDefault), Some("glm-4.5-air")));
+    let snapshot = chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::SavedDefault), Some("claude-fable-5")));
 }
 
 /// A session of an earlier run whose model nobody read yet: a prompt names none, and the engine goes on
@@ -892,4 +947,193 @@ fn the_last_used_model_orders_the_list_and_decides_nothing() {
     let after = chat.apply(Command::LastUsed(sonnet)).unwrap();
     assert_eq!(ids(after), ["claude-sonnet-5", "claude-fable-5", "deepseek-v4-flash"]);
     assert_eq!(Snapshot { choices: before.choices.clone(), ..after.clone() }, before);
+}
+
+#[test]
+fn message_model_keeps_what_the_press_had_and_never_changes_payer() {
+    let reasoner = mref("deepseek-byok", "deepseek-v4-pro");
+    let chat_byok = mref("deepseek-byok", "deepseek-chat");
+    let zhipu = mref("zhipuai-byok", "glm-4.5-air");
+    let picked = key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-pro");
+    let high = var("高");
+
+    // Before lists/registrations are read (`!is_known()`), the message keeps its pressed model & variant and waits.
+    let mut unread = crate::ModelsService::started(
+        Box::new(Asleep),
+        AccountEpoch::new(1),
+        &account(1, true, true, true),
+        &catalog_facts(&[], &[]),
+        false,
+        true,
+    );
+    assert!(!unread.is_known());
+    let asked_pick = ChatChoice::for_chat(Some((&picked, Some(&high))), None, false, None);
+    assert_eq!(unread.message_model(&asked_pick, None), ((Some(reasoner.clone()), Some(high.clone())), None));
+    let asked_own_default = ChatChoice::for_chat(None, None, false, Some(reasoner.clone()));
+    assert_eq!(unread.message_model(&asked_own_default, None), ((Some(reasoner.clone()), None), None));
+
+    // Once known, a chosen, bound or own-default message whose model is gone is held back with its reason.
+    let _ = unread.handle(crate::Event::CustomEndpointsRestored {
+        ticket: unread.endpoints_restore_ticket(),
+        switches_off: None,
+        document: Ok(None),
+    });
+    let reg_ticket = unread.begin_registration_lookup(AccountEpoch::new(1), true, true, 0).unwrap();
+    let _ = unread.handle(crate::Event::RegistrationRead {
+        ticket: reg_ticket,
+        current_seen: 0,
+        found: Ok(facts(1, [engine_with_proxy(), vec![chat_byok.clone(), zhipu.clone()]].concat())),
+    });
+    unread.apply(keys(&["deepseek", "zhipuai"])).unwrap();
+    assert!(unread.is_known());
+
+    let unregistered = Some(Err(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    for asked in
+        [asked_pick.clone(), ChatChoice::for_chat(None, Some((&reasoner, None)), false, None), asked_own_default]
+    {
+        let (_, verdict) = unread.message_model(&asked, Some((&reasoner, None)));
+        assert_eq!(verdict, unregistered, "{asked:?}");
+    }
+
+    // An unchosen automatic default follows today's default only on the same provider, never to another payer/provider.
+    let unchosen = ChatChoice::for_chat(None, None, false, None);
+    unread.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    assert_eq!(unread.message_model(&unchosen, Some((&reasoner, None))), ((Some(chat_byok), None), Some(Ok(()))));
+
+    // If `deepseek` loses its key while the platform or another BYOK provider could run, it holds back with ProviderGone.
+    unread.apply(keys(&["zhipuai"])).unwrap();
+    unread.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let gone = Some(Err(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+    assert_eq!(unread.message_model(&unchosen, Some((&reasoner, None))), ((Some(reasoner), None), gone));
+}
+
+/// The models of the platform with their picker facts, whether there is a list with their prices, and its day.
+fn platform_offer(chat: &Chat) -> (Vec<(String, bool)>, bool, Option<UtcTimestamp>) {
+    let rows = chat.models.snapshot().choices.iter().filter(|choice| choice.key.source == ModelSource::Platform);
+    let rows = rows.map(|choice| (choice.key.model_id.as_str().to_owned(), choice.traits.is_some())).collect();
+    (rows, chat.models.catalog_facts().platform_list.is_some(), chat.models.platform_at())
+}
+
+/// The models, prices and picker facts of the platform and the day they are of are those of the account they were sent
+/// for, whether they came in this run or an earlier one kept them. While nobody is signed in they stay to look at.
+#[test]
+fn what_the_platform_offered_one_account_is_never_shown_as_the_offer_of_the_next() {
+    let of = |epoch, who: Option<&str>| {
+        let facts = account(epoch, who.is_some(), who.is_some(), true);
+        Command::AccountFactsArrived(AccountFacts { account: who.map(str::to_owned), ..facts })
+    };
+    let day = UtcTimestamp::from_epoch_millis(1_000);
+    let nothing = (Vec::new(), false, None);
+    let started = |kept_for: Option<&str>| {
+        let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+        chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+        chat.apply(Command::AccountFactsArrived(account(1, false, false, false))).unwrap();
+        chat.apply(keys(&["moonshot"])).unwrap();
+        chat.apply(Command::CustomProvidersChanged(CustomProvidersV1::new(Vec::new()).unwrap())).unwrap();
+        read_kept(&mut chat, kept_for, day);
+        chat
+    };
+    let offered = platform_offer(&started(Some("a")));
+    assert!(!offered.0.is_empty() && offered.0.iter().all(|(_, has_facts)| *has_facts));
+    assert_eq!((offered.1, offered.2), (true, Some(day)), "it is there before it is known who is signed in");
+
+    let mut chat = started(Some("a"));
+    let mut then = |epoch, who| {
+        chat.apply(of(epoch, who)).unwrap();
+        let direct = chat.snapshot().choices.iter().filter(|choice| choice.key.source == ModelSource::Byok).count();
+        assert!(direct > 0, "what runs on a key of the user is there for every account");
+        platform_offer(&chat)
+    };
+    assert_eq!(then(3, None), offered, "a sign-out takes nothing away");
+    assert_eq!(then(4, Some("a")), offered, "whoever comes back has it again");
+    assert_eq!(then(5, None), offered);
+    assert_eq!(then(6, Some("b")), nothing, "the next account");
+    assert_eq!(then(7, None), nothing);
+    // The next start shows the file before it knows who is signed in: it is not to find what `a` was offered.
+    let looks = |chat: &mut Chat| chat.models.handle(Event::EndPlatformList).unwrap().keep_platform_bytes;
+    let mut chat = started(Some("a"));
+    assert_eq!(looks(&mut chat), None);
+    chat.apply(of(2, Some("b"))).unwrap();
+    assert_eq!(looks(&mut chat), KeptOffer::file(Some("b"), None));
+    assert_eq!(looks(&mut chat), None, "once");
+
+    // The file is read, or read once more, when it is known who is signed in.
+    for (who, sees) in [("a", &offered), ("b", &nothing)] {
+        let mut chat = started(None);
+        chat.apply(of(2, Some(who))).unwrap();
+        assert_eq!(platform_offer(&chat), nothing, "a list that names nobody is of nobody");
+        read_kept(&mut chat, Some("a"), day);
+        assert_eq!(&platform_offer(&chat), sees, "{who}");
+        let kept = KeptOffer::file(Some("a"), Some(fixture_text(V4_PRODUCER).as_bytes())).unwrap();
+        let stored = StoredModels::of_catalogs(Some(&kept), None);
+        chat.apply(Command::StoredModelsArrived(stored)).unwrap();
+        assert_eq!(&platform_offer(&chat).0, &sees.0, "{who}");
+    }
+
+    let mut list = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+    list.models.truncate(2);
+    let mut chat = started(None);
+    chat.apply(of(8, Some("a"))).unwrap();
+    chat.apply(Command::PlatformCatalogArrived(list)).unwrap();
+    chat.apply(of(8, Some("a"))).unwrap();
+    assert_eq!(platform_offer(&chat).0.len(), 2, "its own stays with it");
+    chat.apply(of(9, Some("b"))).unwrap();
+    assert_eq!(platform_offer(&chat), nothing, "one account right after the other");
+}
+
+/// The start reads the file an earlier run kept for `account`, written on `day`.
+fn read_kept(chat: &mut Chat, account: Option<&str>, day: UtcTimestamp) {
+    let read = Event::StoredPlatformCatalogRead {
+        ticket: chat.models.stored_catalog_ticket(),
+        bytes: KeptOffer::file(account, Some(fixture_text(V4_PRODUCER).as_bytes())),
+        written_at: Some(day),
+    };
+    chat.models.handle(read).unwrap();
+}
+
+/// Until the list of the account that just signed in is there, nobody knows whether the automatic default is one of the
+/// platform. It is not taken for no model, and not for one the user pays a provider for.
+#[test]
+fn the_automatic_default_waits_for_the_list_of_who_signed_in() {
+    let direct = mref("deepseek-byok", "deepseek-v4-pro");
+    let platform = mref(PLATFORM, crate::service::DEFAULT_PLATFORM_MODEL);
+    let (mut chat, _) = service(Ok(facts(1, vec![platform.clone(), direct.clone()])));
+    chat.models.configure_start(false, false, AccountEpoch::new(1));
+    chat.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+    chat.apply(Command::CustomProvidersChanged(CustomProvidersV1::new(Vec::new()).unwrap())).unwrap();
+    chat.apply(keys(&["deepseek"])).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let list = fixture_text(V4_PRODUCER).as_bytes().to_vec();
+    chat.apply(Command::PlatformCatalogArrived(decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap())).unwrap();
+    chat.refresh().unwrap();
+    let runs = |chat: &Chat, choice: &ChatChoice| {
+        let ((model, _), verdict) = chat.models.message_model(choice, None);
+        verdict.map(|verdict| verdict.map(|()| model))
+    };
+    let automatic = ChatChoice::default();
+    assert_eq!(runs(&chat, &automatic), Some(Ok(Some(platform.clone()))));
+
+    let next = AccountFacts { account: Some(String::from("b")), ..account(2, true, true, true) };
+    chat.apply(Command::AccountFactsArrived(next)).unwrap();
+    let at = |seconds: u64| MonotonicInstant::from_nanos(seconds * 1_000_000_000);
+    let begun = Event::BeginPlatformList { epoch: AccountEpoch::new(2), now: at(1) };
+    let ticket = chat.models.handle(begun).unwrap().fetch_platform.unwrap();
+    assert_eq!(runs(&chat, &automatic), None, "it waits");
+    let picked = ChatChoice { explicit: Some(key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-pro")), ..automatic };
+    assert_eq!(runs(&chat, &picked), Some(Ok(Some(direct.clone()))), "what was picked waits for nothing");
+    let saved = ChatChoice { saved: Some(Some(direct.clone())), ..ChatChoice::default() };
+    assert_eq!(runs(&chat, &saved), Some(Ok(Some(direct.clone()))), "nor does what was saved");
+    assert!(matches!(chat.models.snapshot_for(&saved).default, DefaultResolution::Model(_)));
+
+    let answer = |chat: &mut Chat, ticket, result| {
+        let now_utc = UtcTimestamp::from_epoch_millis(5_000);
+        chat.models.handle(Event::PlatformCatalogFetched { ticket, now: at(5), now_utc, result }).unwrap()
+    };
+    // It does not come: what else there is runs, as for an account that never had one.
+    let failed = Err(FetchFailure { failure: ListFailure::Server, is_passing: false });
+    assert!(answer(&mut chat, ticket, failed).changed);
+    assert_eq!(runs(&chat, &ChatChoice::default()), Some(Ok(Some(direct))));
+    let ticket = chat.models.ensure_platform_ticket(AccountEpoch::new(2));
+    answer(&mut chat, ticket, Ok(list));
+    assert_eq!(runs(&chat, &ChatChoice::default()), Some(Ok(Some(platform))));
 }

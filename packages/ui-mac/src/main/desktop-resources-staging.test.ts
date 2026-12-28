@@ -4,7 +4,7 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { BundledResource, BundledRuntimeManifest } from "../../scripts/bundled-runtimes.manifest"
+import type { BundledResource, BundledRuntimeManifest } from "../../../ext/scripts/bundled-runtimes.manifest"
 import { DesktopResourcesError, materializeDesktopResources } from "../../scripts/desktop-resources"
 
 const roots: string[] = []

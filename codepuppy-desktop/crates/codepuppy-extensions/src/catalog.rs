@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,6 +16,7 @@ use serde_json::Value;
 use crate::admission::InstallRefusal;
 use crate::decoder::integer;
 use crate::definition::PackageDefinition;
+use crate::facts::PackageFacts;
 use crate::package_validator::{KERNEL_REVISION, package_id_form};
 
 const CATALOG_SCHEMA: &str = "codepuppy.plugin-catalog.v2";
@@ -46,6 +48,8 @@ pub struct CatalogPackage {
     pub definition: PackageDefinition,
     /// `None` for a package without files to fetch.
     pub payload: Option<PayloadRef>,
+    /// What its definition tells of it and its parts.
+    pub facts: PackageFacts,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,7 +146,72 @@ fn package(envelope: EnvelopeWire, needed: u64) -> Result<CatalogPackage, Instal
         }),
         _ => return Err(unreadable("payload")),
     };
-    Ok(CatalogPackage { definition, payload })
+    Ok(CatalogPackage { definition, payload, facts: PackageFacts::of(&envelope.manifest) })
+}
+
+/// How long a verified catalog check remains fresh for an open Customization Center (10 minutes).
+pub const CATALOG_KEPT_NANOS: u64 = 10 * 60 * 1_000_000_000;
+
+/// Reading state of the remote catalog as judged from cached shelf availability and last check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogReadingState {
+    Known,
+    Loading,
+    Failed,
+}
+
+/// Pure freshness state machine for periodic catalog refresh when the Customization page opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CatalogFreshness {
+    last: Option<(MonotonicInstant, bool)>,
+}
+
+impl CatalogFreshness {
+    pub fn record(&mut self, at: MonotonicInstant, is_good: bool) {
+        self.last = Some((at, is_good));
+    }
+
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// Whether a catalog refresh is due when the page is open (`was_open` = already open on the
+    /// prior turn): first open always fetches; reopening after failure or after [`CATALOG_KEPT_NANOS`]
+    /// fetches again.
+    pub fn is_due(&self, was_open: bool, now: MonotonicInstant) -> bool {
+        match self.last {
+            None => true,
+            Some((at, is_good)) => !was_open && (!is_good || now.saturating_elapsed_since(at) > CATALOG_KEPT_NANOS),
+        }
+    }
+
+    /// Reading state shown while the catalog is absent or present.
+    pub const fn reading(&self, has_shelf: bool) -> CatalogReadingState {
+        match (has_shelf, self.last) {
+            (true, _) => CatalogReadingState::Known,
+            (false, None | Some((_, true))) => CatalogReadingState::Loading,
+            (false, Some((_, false))) => CatalogReadingState::Failed,
+        }
+    }
+}
+
+/// Summary verdict after a manual catalog refresh for the active scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogSummary {
+    UpToDate,
+    NotListed(usize),
+    UpdatesFound(usize),
+}
+
+impl CatalogSummary {
+    /// Prefers reporting available updates over withdrawn listings; up-to-date when neither applies.
+    pub const fn of(updates: usize, withdrawn: usize) -> Self {
+        match (updates, withdrawn) {
+            (0, 0) => Self::UpToDate,
+            (0, gone) => Self::NotListed(gone),
+            (newer, _) => Self::UpdatesFound(newer),
+        }
+    }
 }
 
 #[cfg(test)]

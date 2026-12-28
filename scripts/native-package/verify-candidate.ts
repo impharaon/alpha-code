@@ -14,10 +14,11 @@ import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { release } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join, posix, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { homeVariables } from "../test-isolation/home"
-import { filesBelow } from "./build-candidate"
+import { filesBelow, programsOf } from "./bundle-files"
+import { checkServices } from "./services"
 import {
   APP_IDS,
   DATA_ROOTS,
@@ -39,6 +40,8 @@ import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES } from "./release"
 
 /** What a data root holds after a start (`crates/codepuppy-storage/src/layout.rs`). */
 const LAYERS = ["settings.json", "config.jsonc", "credentials", "state", "cache", "runtimes", "opencode", "engine-scratch-cwd", "logs"]
+/** What a start may make in the home beside `Library`. */
+const HOME_FOLDERS = ["code-puppy", ".config", ".local", ".local/bin"]
 /** Where the desktop writes the instructions of its engine (`LayoutKey::Identity`, `LayoutKey::Behavior`). */
 const [INSTRUCTIONS, IDENTITY, BEHAVIOR] = ["state/engine", "codepuppy-identity.md", "codepuppy-behavior.md"]
 
@@ -46,21 +49,29 @@ const run = (command: string, args: string[], cwd = "/") => execFileSync(command
 export const problems: string[] = []
 export const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
 
-/** Every library a Mach-O file of the bundle loads. */
+/** Every library a Mach-O file of the bundle loads, and those that are neither of macOS nor in the bundle. */
 export function linked(files: readonly BundleFile[], bundle: string) {
-  const programs = files.filter((file) => processors(file.bytes).length > 0)
+  const programs = programsOf(files)
+  const own = new Set(files.map((file) => file.path))
+  /** Whether `name`, as the file at `path` spells it, is a file of the bundle. Such a file says from where it looks for others. */
+  const inside = (path: string, name: string) => {
+    const from = (spelled: string) => spelled.match(/^@(?:loader|executable)_path(\/.*)?$/) && posix.join(dirname(path), spelled.replace(/^@\w+\/?/, ""))
+    const searched = () => [...run("otool", ["-arch", "all", "-l", join(bundle, path)]).matchAll(/cmd LC_RPATH\n.*\n\s*path (.*) \(offset/g)].map((found) => from(found[1]!))
+    const places = name.startsWith("@rpath/") ? searched().map((folder) => folder && posix.join(folder, name.slice("@rpath/".length))) : [from(name)]
+    return places.some((place) => place && own.has(place))
+  }
   const libraries = programs.flatMap((file) => {
     // A line of its own names the file and, where there are several, the processor. What it is called and what it loads follow it.
     const said = (what: string) => run("otool", ["-arch", "all", what, join(bundle, file.path)]).split("\n").filter((line) => line && !line.endsWith(":"))
-    const own = said("-D")
+    const names = said("-D")
     const loaded = said("-L").map((line) => line.trim().split(" (")[0]!)
-    return loaded.filter((name) => !own.includes(name)).map((name) => ({ file: file.path, name }))
+    return loaded.filter((name) => !names.includes(name)).map((name) => ({ file: file.path, name }))
   })
-  const outside = libraries.filter(({ name }) => !/^(\/usr\/lib|\/System\/Library)\//.test(name))
+  const outside = libraries.filter(({ file, name }) => !/^(\/usr\/lib|\/System\/Library)\//.test(name) && !inside(file, name))
   return {
     programs: programs.map((file) => file.path),
     libraries: [...new Set(libraries.map((library) => library.name))].sort(),
-    problems: [...new Set(outside.map(({ file, name }) => `${file} loads ${name}, which is no part of macOS`))],
+    problems: [...new Set(outside.map(({ file, name }) => `${file} loads ${name}, which is neither a part of macOS nor of the application`))],
   }
 }
 
@@ -191,6 +202,7 @@ async function main() {
   const { channel } = candidate
   const developer = developerFolders()
   run("codesign", ["--verify", "--deep", "--strict", bundle])
+  await checkServices(engineDirectory(bundle))
   const links = linked(files, bundle)
   problems.push(...links.problems)
   if (problems.length > 0) throw new Error(`the candidate is not run:\n${problems.join("\n")}`)
@@ -246,10 +258,11 @@ async function main() {
     const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(DATA_ROOTS[channel], APP_IDS[channel])}/`))
     expect(strays.length === 0, `files outside of the data root: ${strays.join(", ")}`)
     const layers = [...new Set(ours.map((path) => path.slice(root.length + 1).split("/")[0]!))].sort()
-    // Beside `Library` the engine makes one folder for work without a project (ADR-025#workspace). Nothing is in it yet.
+    // Beside `Library` stand the folder for work without a project (ADR-025#workspace) and the two above what the fence protects,
+    // which nothing in the fence can make (`free_places.rs`). Nothing is in them yet.
     const entries = readdirSync(home).sort()
-    const others = entries.filter((entry) => entry !== "Library")
-    expect(others.length <= 1 && others.every((entry) => readdirSync(join(home, entry)).length === 0), `the home holds ${entries.join(", ")}`)
+    const folders = readdirSync(home, { recursive: true, encoding: "utf8" }).filter((path) => !/^Library(\/|$)/.test(path)).sort()
+    expect(folders.every((path) => HOME_FOLDERS.includes(path)), `the home holds ${folders.join(", ")}`)
     expect(layers.every((layer) => LAYERS.includes(layer)), `the data root holds ${layers.join(", ")}`)
     expect(!existsSync(dataRoot) || (statSync(dataRoot).mode & 0o777) === 0o700, "others can read the data root")
     const taken = ours.filter((path) => readFileSync(join(home, path)).includes("older-client"))

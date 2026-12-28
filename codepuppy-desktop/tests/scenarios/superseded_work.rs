@@ -25,14 +25,16 @@ use codepuppy_contracts::entities::InstallScope;
 use codepuppy_desktop::application::extensions_host::CustomizationServices;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_platform::network::http::{HttpExchangePort, HttpRequest, HttpResponse, TransportFailure};
+use codepuppy_ui::Message;
+use codepuppy_ui::components::{Button, StatusMark};
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, action_list_key};
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_account::FeatureAction as AccountAction;
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::PickerAction;
 use packages::pid;
-use production::account_of;
+use production::{account_of, poll_until};
 use support::*;
 
 const VIDEO: &str = "package:video";
@@ -81,11 +83,22 @@ fn window(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
 }
 
 /// Shows the catalog in the window and returns the key that installs [`VIDEO`].
-fn offered(rt: &mut Runtime<WindowShell>) -> String {
-    press(rt, "customization/tab-connectors");
-    press(rt, "customization/refresh");
-    let at = entries(rt, "customization/catalog").iter().position(|offer| offer == "Audio and video").unwrap();
-    action_list_key("customization/catalog", at, "install")
+fn video_offered(rt: &mut Runtime<WindowShell>) -> String {
+    show_catalog(rt);
+    install_key(rt, "Audio and video")
+}
+
+/// Whether the card of `install` says that it is being installed.
+fn is_installing(rt: &Runtime<WindowShell>, install: &str) -> bool {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    page.component::<StatusMark>(install).is_some()
+}
+
+/// Whether the page says that it looks for what is new. It has a word for that once something is installed.
+fn is_checking(rt: &Runtime<WindowShell>) -> bool {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let check = page.component::<Button>("customization/refresh");
+    check.is_some_and(|check| check.label == Message::CustomizationChecking.into())
 }
 
 fn is_installed(host: &DesktopHost) -> bool {
@@ -100,28 +113,28 @@ fn an_answer_ends_what_it_was_asked_for_and_not_what_the_window_waits_for_since(
         let world = World::new("superseded-notice");
         let (host, network, package) = start(&world);
         let mut rt = window(&host, Surface::Customization);
-        let install = offered(&mut rt);
+        let install = video_offered(&mut rt);
         let (download, refresh_of) = (network.hold(&package), network.hold(METADATA));
         press_only(&mut rt, &install);
         until(&mut rt, "the download", |_| download.entered() == 1);
         host.customization_action(id_of(&rt), CustomizationAction::RefreshCatalog).unwrap();
         until(&mut rt, "the refresh", |_| refresh_of.entered() == 1);
-        let waits = Some(Message::CommonLoading.key());
-        assert_eq!(says(&rt, "customization/notice"), waits);
+        assert!(is_installing(&rt, &install));
 
         if download_first {
             download.open();
             until(&mut rt, "the package", |rt| is_installed(host_of(rt)));
+            assert!(is_checking(&rt), "the catalog was not read yet");
         } else {
             let idle = || host.runtime_diagnostics().lane_loads()["cloud"].held() == 0;
             refresh_of.open();
             until(&mut rt, "the catalog", |_| idle());
+            assert!(is_installing(&rt, &install), "the package is not there yet");
         }
-        assert_eq!(says(&rt, "customization/notice"), waits, "download first: {download_first}");
         download.open();
         refresh_of.open();
         refresh(&mut rt);
-        assert!(is_installed(&host) && says(&rt, "customization/notice") != waits);
+        assert!(is_installed(&host) && !is_installing(&rt, &install) && !is_checking(&rt));
         assert_eq!((download.overstayed(), refresh_of.overstayed()), (0, 0));
     }
 }
@@ -135,7 +148,7 @@ fn an_install_does_not_go_on_for_nobody_or_for_the_next_account() {
         let mut rt = window(&host, Surface::Account);
         sign_in(&world, &mut rt, "account/sign-in", "acct_a");
         go(&mut rt, Surface::Customization);
-        let install = offered(&mut rt);
+        let install = video_offered(&mut rt);
         let download = network.hold(&package);
         press_only(&mut rt, &install);
         until(&mut rt, "the download", |_| download.entered() == 1);
@@ -155,7 +168,7 @@ fn an_install_does_not_go_on_for_nobody_or_for_the_next_account() {
         download.open();
         refresh(&mut rt);
         assert!(!is_installed(&host), "the next account ({next:?}) asked for nothing");
-        assert_eq!((says(&rt, "customization/notice"), host.job_error(id_of(&rt))), (None, None));
+        assert_eq!((page_says(&rt), host.job_error(id_of(&rt))), (None, None));
         assert_eq!(download.overstayed(), 0);
 
         // Who is there now installs it as before.
@@ -164,52 +177,70 @@ fn an_install_does_not_go_on_for_nobody_or_for_the_next_account() {
     }
 }
 
-/// The user saves an endpoint with its key and signs out right behind it: the key table was emptied, and
-/// nothing is put into it any more.
+/// The user saves an endpoint with its key, and right behind it signs out or clears the credentials. The key is theirs
+/// whoever is signed in: a sign-out leaves it, and the next start has it. A clear takes it, and nothing puts it back.
 #[test]
-fn no_key_of_an_endpoint_is_written_after_the_sign_out() {
-    let world = World::new("superseded-key");
-    let host = world.start();
-    let mut rt = window(&host, Surface::Account);
-    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
-    go(&mut rt, Surface::Models);
-    press(&mut rt, "models/picker");
-    let save = |rt: &mut Runtime<WindowShell>, id: &str| {
-        press(rt, "models/custom-add");
-        for (field, text) in [
-            ("models/custom-id", id),
-            ("models/custom-name", id),
-            ("models/custom-url", "https://lab.example.test/v1"),
-            ("models/custom-model", "lab-large"),
-            ("models/custom-key", "sk-a"),
-        ] {
-            fill(rt, field, text);
+fn a_key_of_an_endpoint_saved_right_before_the_sign_out_stays_and_right_before_a_clear_goes() {
+    for clears in [false, true] {
+        let world = World::new("superseded-key");
+        let host = world.start();
+        let mut rt = window(&host, Surface::Account);
+        sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let save = |rt: &mut Runtime<WindowShell>, id: &str| {
+            press(rt, "models/custom-add");
+            for (field, text) in [
+                ("models/custom-id", id),
+                ("models/custom-name", id),
+                ("models/custom-url", "https://lab.example.test/v1"),
+                ("models/custom-model", "lab-large"),
+                ("models/custom-key", "sk-a"),
+            ] {
+                fill(rt, field, text);
+            }
+            host.picker_action(id_of(rt), PickerAction::SaveCustomProvider).unwrap();
+        };
+        let keyed = |host: &DesktopHost| {
+            let keyed = host.account_service().unwrap().snapshot().byok_providers;
+            keyed.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>()
+        };
+
+        save(&mut rt, "my-lab");
+        if clears {
+            host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+            poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+        } else {
+            let epoch = host.account_snapshot().unwrap().epoch;
+            host.account_action(id_of(&rt), AccountAction::SignOut { epoch }).unwrap();
+            // Both are done before the host looks again.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while host.runtime_diagnostics().lane_loads()["account"].unread != 2 {
+                assert!(Instant::now() < deadline, "{:?}", host.runtime_diagnostics().lane_loads());
+                std::thread::yield_now();
+            }
         }
-        host.picker_action(id_of(rt), PickerAction::SaveCustomProvider).unwrap();
-    };
-    let service = host.account_service().unwrap();
-    let keyed = || service.snapshot().byok_providers.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>();
+        refresh(&mut rt);
+        let mut stored = if clears { Vec::new() } else { vec!["my-lab"] };
+        assert_eq!(keyed(&host), stored, "cleared: {clears}");
+        assert_eq!(account_of(&host), None);
+        let is_told = element(&rt, "models/custom-cancel").is_some();
+        assert!(clears || !is_told, "the form says that it was not saved");
 
-    save(&mut rt, "my-lab");
-    let epoch = host.account_snapshot().unwrap().epoch;
-    host.account_action(id_of(&rt), AccountAction::SignOut { epoch }).unwrap();
-    // Both are done before the host looks again.
-    let ended = |lane| host.runtime_diagnostics().lane_loads()[lane].unread == 1;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !(ended("host") && ended("account")) {
-        assert!(Instant::now() < deadline, "{:?}", host.runtime_diagnostics().lane_loads());
-        std::thread::yield_now();
-    }
-    refresh(&mut rt);
-    assert_eq!(keyed(), [] as [String; 0], "a key was written after the sign-out");
-    assert_eq!(account_of(&host), None);
+        // Whoever is there now keeps a key as before.
+        if is_told {
+            press(&mut rt, "models/custom-cancel");
+        }
+        save(&mut rt, "my-lab-2");
+        refresh(&mut rt);
+        stored.push("my-lab-2");
+        assert_eq!(keyed(&host), stored, "cleared: {clears}");
+        drop((rt, host));
 
-    // Whoever is there now keeps a key as before.
-    refresh(&mut rt);
-    if element(&rt, "models/custom-cancel").is_some() {
-        press(&mut rt, "models/custom-cancel");
+        let host = world.start();
+        let _window = window(&host, Surface::Models);
+        poll_until(&host, "the stored keys", |host| host.account_service().unwrap().are_keys_known());
+        assert_eq!(keyed(&host), stored, "cleared: {clears}, at the next start");
+        assert_eq!(account_of(&host), None);
     }
-    save(&mut rt, "my-lab-2");
-    refresh(&mut rt);
-    assert_eq!(keyed(), ["my-lab-2"]);
 }

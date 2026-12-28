@@ -116,6 +116,12 @@ fn risk_follows_the_1314_rule_table() {
         ("read a sibling with a shared prefix", facts(ApprovalAction::Read, &["/work/repository/x"]), Mid),
         ("read home", facts(ApprovalAction::Read, &["~/notes"]), Mid),
         ("read credentials", facts(ApprovalAction::Read, &["/Users/a/.ssh/id_ed25519"]), High),
+        (
+            "read the keys of a cloud tool",
+            facts(ApprovalAction::Read, &["/Users/a/.config/gcloud/credentials.db"]),
+            High,
+        ),
+        ("read the settings of others", facts(ApprovalAction::Read, &["/Users/a/.config/gh/config.yml"]), Mid),
         ("read system accounts", facts(ApprovalAction::Read, &["/etc/shadow"]), High),
         ("write inside", facts(ApprovalAction::Write, &["src/lib.rs"]), Mid),
         ("write outside", facts(ApprovalAction::Write, &["/tmp/x"]), High),
@@ -133,6 +139,7 @@ fn risk_follows_the_1314_rule_table() {
         ("networked shell", shell("curl", &["curl https://x.test"]), High),
         ("destructive piece after a benign head", shell("ls", &["ls", "sudo rm -rf /"]), High),
         ("shell naming credentials", shell("cat", &["cat ~/.aws/credentials"]), High),
+        ("a cloud tool itself", shell("gcloud", &["gcloud info"]), Mid),
         ("package install", facts(ApprovalAction::PackageInstall, &["left-pad"]), Mid),
         ("outbound https", facts(outbound(OutboundTransport::Https), &[]), Mid),
         ("outbound cleartext", facts(outbound(OutboundTransport::Cleartext), &[]), High),
@@ -157,4 +164,36 @@ fn risk_follows_the_1314_rule_table() {
     assert!(path_within("/work/repo/a", WORKSPACE) && path_within(WORKSPACE, WORKSPACE));
     assert!(!path_within("/work/repository", WORKSPACE));
     assert!(path_within("C:\\work\\repo\\a", "C:/work/repo"));
+}
+
+#[test]
+fn risk_from_metadata_is_the_single_judge_with_safe_fallback() {
+    use RiskClassification::{High, Low, Mid};
+    let valid = |level: &str, kind: &str| {
+        serde_json::json!({
+            "codepuppyRisk": { "version": 1, "level": level, "kind": kind, "rules": ["r1"] }
+        })
+    };
+    assert_eq!(risk_from_metadata(&valid("low", "workspace-read")), Some(Low));
+    assert_eq!(risk_from_metadata(&valid("medium", "shell")), Some(Mid));
+    assert_eq!(risk_from_metadata(&valid("high", "exfiltration")), Some(High));
+    assert_eq!(risk_from_metadata(&valid("critical", "exfiltration")), Some(High));
+    assert_eq!(risk_from_metadata(&valid("critical", "unknown")), Some(High));
+
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({ "codepuppyRisk": "low" }),
+        serde_json::json!({ "codepuppyRisk": null }),
+        serde_json::json!({ "codepuppyRisk": { "version": 2, "level": "low", "kind": "shell", "rules": [] } }),
+        serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "none", "kind": "shell", "rules": [] } }),
+        serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "low", "kind": "benign", "rules": [] } }),
+        serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "low", "kind": "shell" } }),
+    ] {
+        assert_eq!(risk_from_metadata(&bad), None, "{bad}");
+    }
+
+    let mcp = mcp_facts(1);
+    assert_eq!(effective_risk(&mcp, Some(High)), High);
+    assert_eq!(effective_risk(&mcp, Some(Low)), Low);
+    assert_eq!(effective_risk(&mcp, None), Mid);
 }

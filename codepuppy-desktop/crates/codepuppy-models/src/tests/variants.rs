@@ -137,9 +137,16 @@ fn switching_to_a_model_without_the_variant_resets_it() {
             catalog: Some(catalog()),
             configured_providers: Vec::new(),
             local_keyed_byok_providers: Vec::new(),
+            ..CatalogFacts::default()
         }))
         .unwrap();
-    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    let account = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: true,
+        account_usable: true,
+        verified: true,
+    };
     models.apply(Command::AccountFactsArrived(account)).unwrap();
 
     let snapshot = models.pick(platform("claude-sonnet-5"));

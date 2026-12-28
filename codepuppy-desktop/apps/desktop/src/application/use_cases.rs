@@ -2,8 +2,11 @@
 //! a receipt or another use case asks for it. Only this list names them all. What they are made of is in
 //! their own files, so changing one of them changes nothing here.
 
+use codepuppy_contracts::settings::SettingsAuthority;
+
 use super::receipts::{Effects, Settle, Standing};
 use super::*;
+use crate::shell::SystemAsk;
 
 /// What one use case keeps in a window.
 pub(super) trait WindowPart: Default + 'static {
@@ -45,7 +48,7 @@ pub(super) trait UseCase: Sized + 'static {
 pub(super) struct OwnOnly(());
 
 /// What a use case has of the host: its state and what it keeps in the windows. Of a window it sees
-/// besides which page, folder and chat it is in.
+/// besides which page, folder and chat it is in and what it showed last, and says how it looks.
 pub(super) struct Own<'a, S: UseCase> {
     state: &'a mut S,
     windows: &'a mut WindowManager,
@@ -86,11 +89,6 @@ impl<S: UseCase> Own<'_, S> {
         self.windows.contains_key(&window)
     }
 
-    /// Whether `window` says why something it asked for failed.
-    pub(super) fn is_told(&self, window: WindowId) -> bool {
-        self.windows.get(&window).is_some_and(|state| state.job_error.is_some())
-    }
-
     /// Whether `window` shows the page `surface` now.
     pub(super) fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -98,6 +96,38 @@ impl<S: UseCase> Own<'_, S> {
 
     pub(super) fn chat(&self, window: WindowId) -> Option<&ChatSlot> {
         self.windows.get(&window)?.chat.as_ref()
+    }
+
+    /// What `window` showed in its last frame.
+    pub(super) fn presented(&self, window: WindowId) -> Option<&Presented> {
+        self.windows.get(&window)?.presented.as_deref()
+    }
+
+    /// Something changed that `window` alone shows.
+    pub(super) fn redraw(&mut self, window: WindowId) {
+        self.windows.redraw(window);
+    }
+
+    /// `window` shows the settings `shown`: its next edit is based on them.
+    pub(super) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
+        self.windows.settings_shown(window, shown);
+    }
+
+    /// `window` is in the other of light and dark for now; `saved` is the scheme of the settings.
+    pub(super) fn turn_scheme(&mut self, window: WindowId, saved: Option<ThemeChoice>) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.switch_scheme(saved);
+        }
+    }
+
+    /// `window` is not switched to a scheme of its own any more.
+    pub(super) fn follow_scheme(&mut self, window: WindowId) {
+        self.windows.follow_scheme(window);
+    }
+
+    /// Something of the chat `session` is new: the windows that are in it are drawn again.
+    pub(super) fn redraw_chat(&mut self, session: &SessionId) {
+        self.windows.redraw_chat(session);
     }
 }
 
@@ -112,6 +142,8 @@ macro_rules! use_cases {
             Tell { window: WindowId, error: HostError },
             /// Every window on the page `surface` says it.
             TellPage { surface: Surface, error: HostError },
+            /// `window` has the system do `ask`.
+            AskSystem { window: WindowId, ask: SystemAsk },
             $($(#[$doc])* $case($effect),)+
         }
 
@@ -169,6 +201,7 @@ macro_rules! use_cases {
             pub(super) fn carry(&mut self, effect: HostEffect) -> Result<(), HostError> {
                 match effect {
                     HostEffect::Tell { window, error } => self.windows.tell(window, error),
+                    HostEffect::AskSystem { window, ask } => self.windows.ask_system(window, ask),
                     HostEffect::TellPage { surface, error } => {
                         for window in self.windows.on_page(surface) {
                             self.windows.tell(window, error.clone());
@@ -184,14 +217,23 @@ macro_rules! use_cases {
 
 use_cases! {
     Settings(SettingsScope, SettingsWindow, SettingsEffect): settings, settings_effect;
-    Account(AccountScope, (), AccountEffect): account, account_effect;
+    Account(AccountScope, AccountWindow, AccountEffect): account, account_effect;
     Engine(ServerScope, (), EngineEffect): server, engine_effect;
     Models(ModelsScope, ModelsWindow, ModelsEffect): models, models_effect;
     Conversation(ConversationScope, ConversationWindow, ConversationEffect): conversation, conversation_effect;
     Approvals(ApprovalHost, ApprovalsWindow, ApprovalsEffect): approvals, approvals_effect;
     Extensions(ExtensionsScope, CustomizationWindow, ExtensionsEffect): extensions, extensions_effect;
     Automation(AutomationScope, AutomationWindow, AutomationEffect): automation, automation_effect;
-    Cloud(CloudScope, (), CloudEffect): cloud, cloud_effect;
+    Cloud(CloudScope, CloudWindow, CloudEffect): cloud, cloud_effect;
     Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
-    DataClear(ClearScope, (), ClearDone): data_clear, clear_effect;
+    /// Changes a chat of the sidebar, or takes in how the windows were arranged.
+    Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
+    Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
+    /// A site was taken back.
+    Sites(SitesScope, SitesWindow, SitesEffect): sites, sites_effect;
+    /// The rules of the tools were changed.
+    ToolRules(ToolRulesScope, ToolRulesWindow, ToolRulesEffect): tool_rules, tool_rules_effect;
+    DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
+    System(SystemScope, SystemWindow, SystemEffect): system, system_effect;
+    Runtimes(RuntimesScope, (), RuntimesEffect): runtimes, runtimes_effect;
 }

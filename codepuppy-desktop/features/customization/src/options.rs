@@ -1,10 +1,9 @@
-//! What the package of the selected entry lets the user set, as a form: a text field for a text or a
-//! number, a switch for a yes or no, and one button that saves what was changed. The star is for what the
-//! package cannot do without.
+//! What the package that is shown lets the user set, as a form: a text field for a text or a number, a switch
+//! for a yes or no, and one button that saves what was changed.
 
-use codepuppy_ui::{Choice, Message, Node, UiIntent};
+use codepuppy_ui::components::{Button, Dialog, SettingRow, Text, TextField};
 
-use crate::{FeatureAction, ItemRef, ViewProps};
+use super::*;
 
 /// How many options have fields. No published package comes near it; what a package has beyond them is
 /// shown and not edited here.
@@ -20,26 +19,20 @@ const HIDDEN: &str = "••••••";
 
 /// The keys of the controls of one option, by its index.
 struct FieldKeys {
-    title: &'static str,
-    help: &'static str,
-    options: &'static str,
-    option: &'static str,
+    switch: &'static str,
     input: &'static str,
 }
 
 macro_rules! field_keys {
     ($($field:literal)+) => {
         [$(FieldKeys {
-            title: concat!("customization/option-", $field, ":title"),
-            help: concat!("customization/option-", $field, ":help"),
-            options: concat!("customization/option-", $field, ":options"),
-            option: concat!("customization/option-", $field, ":option"),
+            switch: concat!("customization/option-", $field, ":switch"),
             input: concat!("customization/option-", $field, ":input"),
         },)+]
     };
 }
 
-const KEYS: [FieldKeys; FIELDS] = field_keys!(
+static KEYS: [FieldKeys; FIELDS] = field_keys!(
     "00" "01" "02" "03" "04" "05" "06" "07" "08" "09" "10" "11"
     "12" "13" "14" "15" "16" "17" "18" "19" "20" "21" "22" "23"
 );
@@ -51,7 +44,7 @@ pub const fn option_input(index: usize) -> &'static str {
 
 /// The key of the switch of the option at `index`.
 pub const fn option_switch(index: usize) -> &'static str {
-    KEYS[index % FIELDS].options
+    KEYS[index % FIELDS].switch
 }
 
 /// The index of the option whose text field is keyed `key`.
@@ -105,67 +98,51 @@ impl OptionRow {
     fn is_on(&self) -> bool {
         self.shown() == "true"
     }
-
-    fn starred(&self) -> String {
-        if self.required { format!("{} *", self.title) } else { self.title.clone() }
-    }
 }
 
 fn has_changes(rows: &[OptionRow]) -> bool {
     rows.iter().take(FIELDS).any(|row| row.draft.is_some())
 }
 
-fn field(row: &OptionRow, keys: &FieldKeys) -> Vec<Node> {
-    let help = || (!row.help.trim().is_empty()).then(|| Node::Text { key: keys.help, text: row.help.clone() });
+fn field(row: &OptionRow, keys: &'static FieldKeys) -> Node {
+    let help = (!row.help.trim().is_empty()).then(|| row.help.clone());
     if row.kind == OptionKind::Switch {
-        let choices = vec![Choice::text(keys.option, row.starred(), row.is_on(), true)];
-        let message = Message::CustomizationOptionsLabel.key();
-        return help().into_iter().chain([Node::Listbox { key: keys.options, message, choices }]).collect();
+        return SettingRow::switch(keys.switch, row.title.clone(), row.is_on(), (keys.switch, 0))
+            .description(help)
+            .into();
     }
-    let mut nodes = vec![Node::Text { key: keys.title, text: row.starred() }];
-    nodes.extend(help());
-    nodes.push(Node::TextInput {
-        key: keys.input,
-        label_message: Message::CustomizationOptionsLabel.key(),
-        value: row.shown().to_owned(),
-        placeholder_message: Message::CustomizationOptionsLabel.key(),
-        editable: true,
-    });
-    nodes
+    let field = TextField::new(keys.input, row.title.clone(), row.shown()).hint(help).submit(SAVE_COMMAND);
+    if row.required { field.required().into() } else { field.into() }
 }
 
-pub(crate) fn node(rows: &[OptionRow]) -> Option<Node> {
+/// The form of the package `name` with the options `rows`.
+pub(crate) fn dialog(name: &str, rows: &[OptionRow]) -> Option<Node> {
     let line = |row: &OptionRow| {
         let shown = if row.shown().is_empty() { "—" } else { row.shown() };
-        format!("{}: {shown}", row.starred())
+        format!("{}: {shown}", row.title)
     };
-    let mut children: Vec<Node> = rows.iter().zip(&KEYS).flat_map(|(row, keys)| field(row, keys)).collect();
+    let mut children: Vec<Node> = rows.iter().zip(&KEYS).map(|(row, keys)| field(row, keys)).collect();
     let beyond: Vec<String> = rows.iter().skip(FIELDS).map(line).collect();
     if !beyond.is_empty() {
-        children.push(Node::Text { key: OPTIONS_BEYOND, text: beyond.join("\n") });
+        children.push(Text::new(OPTIONS_BEYOND, beyond.join("\n")).muted().into());
     }
-    children.push(Node::Button {
-        key: OPTIONS_SAVE,
-        message: Message::CustomizationOptionsSave.key(),
-        command: SAVE_COMMAND,
-        enabled: has_changes(rows),
-    });
-    (!rows.is_empty()).then(|| Node::Section {
-        key: "customization/options",
-        title_message: Message::CustomizationOptionsLabel.key(),
-        children,
-    })
+    let cancel = Button::ghost("customization/options-cancel", Message::CommonCancel).press(CLOSE_DIALOG);
+    let save = Button::primary(OPTIONS_SAVE, Message::CustomizationOptionsSave).enabled(has_changes(rows));
+    let dialog = Dialog::new("customization/options", Message::CustomizationOptionsOpen).description(name.to_owned());
+    let dialog = dialog.close(CLOSE_DIALOG).children(children).footer(nodes![cancel, save.press(SAVE_COMMAND)]);
+    (!rows.is_empty()).then(|| dialog.into())
 }
 
-/// What a press on the form of `item` asks for.
-pub(crate) fn intent_action(props: &ViewProps, item: &ItemRef, intent: UiIntent) -> Option<FeatureAction> {
+/// What a press on the form asks for.
+pub(crate) fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    let (_, package) = props.package().filter(|_| props.dialog == Some(PageDialog::Options))?;
     match intent {
         UiIntent::Command(SAVE_COMMAND) => {
-            has_changes(&props.options).then(|| FeatureAction::SaveOptions(item.clone()))
+            has_changes(&props.options).then(|| FeatureAction::SaveOptions(package.item.clone()))
         }
         UiIntent::Choose { listbox, index: 0 } => {
             let mut rows = props.options.iter().zip(&KEYS);
-            let (row, _) = rows.find(|(row, keys)| row.kind == OptionKind::Switch && keys.options == listbox)?;
+            let (row, _) = rows.find(|(row, keys)| row.kind == OptionKind::Switch && keys.switch == listbox)?;
             Some(FeatureAction::SwitchOption { key: row.key.clone(), on: !row.is_on() })
         }
         _ => None,

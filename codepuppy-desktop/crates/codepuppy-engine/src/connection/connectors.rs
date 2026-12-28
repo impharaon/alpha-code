@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
-use super::history::{EngineReadError, at, find_in_folder, read};
+use super::history::{EngineReadError, at, find_in_folder, read, read_list};
 use crate::client::EngineRequest;
 use crate::session_shapes::text;
 
@@ -35,6 +35,8 @@ pub struct EngineConnector {
     folder: Option<String>,
     /// What a sign-in with its service is started on.
     integration: Option<String>,
+    /// What the engine says about it when it is not connected, as it says it.
+    why: Option<String>,
 }
 
 /// How long the parts of a connection with a connector may take; the engine's own limits where nothing is said.
@@ -78,6 +80,8 @@ impl std::fmt::Debug for LocalConnector {
 pub struct ConnectorSignIn {
     /// The page the user signs in on.
     pub page: String,
+    /// Whether the address the browser ended at [can be handed in](EngineConnectionHandle::hand_in_page).
+    pub takes_page: bool,
     integration: String,
     attempt: String,
     folder: Option<String>,
@@ -91,20 +95,36 @@ impl std::fmt::Debug for ConnectorSignIn {
 }
 
 /// How far a sign-in is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignInState {
     Pending,
     Complete,
-    /// The service refused it.
-    Failed,
+    /// The service refused it, with what the engine says about that.
+    Failed(String),
     /// Nobody finished it in time.
     Expired,
+}
+
+/// Why a sign-in did not begin.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SignInRefusal {
+    #[error(transparent)]
+    Read(#[from] EngineReadError),
+    /// The service wanted none, with what the engine says about that.
+    #[error("the service did not begin the sign-in")]
+    NotBegun(String),
 }
 
 impl EngineConnector {
     /// Whether the engine can sign in with its service.
     pub const fn signs_in(&self) -> bool {
         self.integration.is_some()
+    }
+
+    /// What the engine says about it when it is not connected. A code stands before the words where the engine
+    /// knows what it was (`packages/schema/src/codepuppy-net-failure.ts`).
+    pub fn why(&self) -> Option<&str> {
+        self.why.as_deref()
     }
 }
 
@@ -127,7 +147,8 @@ fn connector_of(name: &str, folder: Option<&str>, server: &Value) -> Result<Engi
         _ => return Err(EngineReadError::Malformed),
     };
     let integration = text(server, "integrationID").map(str::to_owned);
-    Ok(EngineConnector { state, name: name.to_owned(), folder: folder.map(str::to_owned), integration })
+    let why = server.get("status").and_then(|status| text(status, "error")).map(str::to_owned);
+    Ok(EngineConnector { state, name: name.to_owned(), folder: folder.map(str::to_owned), integration, why })
 }
 
 impl EngineConnectionHandle {
@@ -258,30 +279,81 @@ impl EngineConnectionHandle {
         self.done(&request)
     }
 
-    /// Starts a sign-in with the service of `connector`. `Refused` when there is none to sign in to.
-    pub fn start_sign_in(&self, connector: &EngineConnector) -> Result<ConnectorSignIn, EngineReadError> {
-        let (folder, id) = (connector.folder.as_deref(), connector.integration.as_deref());
-        let id = id.ok_or(EngineReadError::Refused)?;
-        let integration = read(self, &at(EngineRequest::get(&["api", "integration", id]), folder))?;
-        let methods = integration.pointer("/data/methods").and_then(Value::as_array);
+    /// What the engine knows about signing in with the service of `connector`. `Refused` when there is none to
+    /// sign in to.
+    fn integration(&self, connector: &EngineConnector) -> Result<(String, Value), EngineReadError> {
+        let id = connector.integration.clone().ok_or(EngineReadError::Refused)?;
+        let request = at(EngineRequest::get(&["api", "integration", &id]), connector.folder.as_deref());
+        let integration = read(self, &request)?.get_mut("data").map(Value::take);
+        Ok((id, integration.ok_or(EngineReadError::Malformed)?))
+    }
+
+    /// The sign-ins the engine keeps for the service of `connector`, by their ids. `usable` leaves those out it
+    /// says something is wrong with.
+    fn sign_ins_of(&self, connector: &EngineConnector, usable: bool) -> Result<Vec<String>, EngineReadError> {
+        let (_, integration) = self.integration(connector)?;
+        let held = integration.get("connections").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
+        let is_sign_in = |held: &&Value| {
+            text(held, "type") == Some("credential")
+                && text(held, "method") == Some("oauth")
+                && !(usable && held.get("status").is_some_and(|status| !status.is_null()))
+        };
+        Ok(held.iter().filter(is_sign_in).filter_map(|held| text(held, "id").map(str::to_owned)).collect())
+    }
+
+    /// Whether the engine is signed in with the service of `connector`.
+    pub fn is_signed_in(&self, connector: &EngineConnector) -> Result<bool, EngineReadError> {
+        self.sign_ins_of(connector, true).map(|held| !held.is_empty())
+    }
+
+    /// Has the engine forget how it is signed in with the service of `connector`, and with that the client it
+    /// registered there: the next sign-in registers one anew. Nothing of another service goes.
+    pub fn sign_out(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        for held in self.sign_ins_of(connector, false)? {
+            self.done(&EngineRequest::delete(&["api", "credential", &held]))?;
+        }
+        Ok(())
+    }
+
+    /// Starts a sign-in with the service of `connector`.
+    pub fn start_sign_in(&self, connector: &EngineConnector) -> Result<ConnectorSignIn, SignInRefusal> {
+        let folder = connector.folder.as_deref();
+        let (id, integration) = self.integration(connector)?;
+        let methods = integration.get("methods").and_then(Value::as_array);
         let methods = methods.ok_or(EngineReadError::Malformed)?;
         let method = methods.iter().find(|method| text(method, "type") == Some("oauth"));
         let method = method.and_then(|method| text(method, "id")).ok_or(EngineReadError::Refused)?;
-        let path = ["api", "integration", id, "connect", "oauth"];
-        let started = read(self, &at(EngineRequest::post(&path, &json!({ "methodID": method })), folder))?;
-        let told = |field: &str| started.get("data").and_then(|attempt| text(attempt, field)).map(str::to_owned);
+        let path = ["api", "integration", &id, "connect", "oauth"];
+        let request = at(EngineRequest::post(&path, &json!({ "methodID": method })), folder);
+        let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
+        let started = answer.json::<Value>().ok_or(EngineReadError::Malformed)?;
+        if !answer.is_success() {
+            return Err(SignInRefusal::NotBegun(text(&started, "message").unwrap_or_default().to_owned()));
+        }
+        let started = started.get("data").ok_or(EngineReadError::Malformed)?;
+        let told = |field: &str| text(started, field).map(str::to_owned);
         let (Some(attempt), Some(page)) = (told("attemptID"), told("url")) else {
-            return Err(EngineReadError::Malformed);
+            return Err(EngineReadError::Malformed.into());
         };
-        Ok(ConnectorSignIn { page, integration: id.to_owned(), attempt, folder: connector.folder.clone() })
+        let takes_page = started.get("paste").and_then(Value::as_bool).unwrap_or_default();
+        Ok(ConnectorSignIn { page, takes_page, integration: id, attempt, folder: connector.folder.clone() })
+    }
+
+    /// Hands in the address the browser ended `sign_in` at, for one that did not find its way back. How the
+    /// sign-in ends is in its [state](Self::sign_in_state).
+    pub fn hand_in_page(&self, sign_in: &ConnectorSignIn, address: &str) -> Result<(), EngineReadError> {
+        let path = ["api", "integration", &sign_in.integration, "connect", "oauth", &sign_in.attempt, "complete"];
+        let request = EngineRequest::post(&path, &json!({ "code": address }));
+        self.done(&at(request, sign_in.folder.as_deref()))
     }
 
     pub fn sign_in_state(&self, sign_in: &ConnectorSignIn) -> Result<SignInState, EngineReadError> {
         let answer = read(self, &sign_in.request(EngineRequest::get))?;
+        let why = || answer.pointer("/data/message").and_then(Value::as_str).unwrap_or_default().to_owned();
         match answer.get("data").and_then(|status| text(status, "status")) {
             Some("pending") => Ok(SignInState::Pending),
             Some("complete") => Ok(SignInState::Complete),
-            Some("failed") => Ok(SignInState::Failed),
+            Some("failed") => Ok(SignInState::Failed(why())),
             Some("expired") => Ok(SignInState::Expired),
             _ => Err(EngineReadError::Malformed),
         }
@@ -291,6 +363,22 @@ impl EngineConnectionHandle {
     /// stays.
     pub fn cancel_sign_in(&self, sign_in: &ConnectorSignIn) -> Result<(), EngineReadError> {
         self.done(&sign_in.request(EngineRequest::delete))
+    }
+
+    /// Has the engine remove every sign-in it keeps, whichever folder it was made in. Whether none is left, as
+    /// the engine says afterwards.
+    pub fn forget_sign_ins(&self) -> Result<bool, EngineReadError> {
+        for kept in self.sign_ins()? {
+            // One that stays is seen below, and the others go all the same.
+            self.done(&EngineRequest::delete(&["api", "credential", &kept])).ok();
+        }
+        Ok(self.sign_ins()?.is_empty())
+    }
+
+    /// The sign-ins the engine keeps, by their ids alone: what they hold comes with them and is dropped here.
+    fn sign_ins(&self) -> Result<Vec<String>, EngineReadError> {
+        let kept = read_list(self, &EngineRequest::get(&["api", "credential"]))?;
+        kept.iter().map(|kept| text(kept, "id").map(str::to_owned).ok_or(EngineReadError::Malformed)).collect()
     }
 
     /// Sends `request` once; its answer has nothing to say but that it was done.

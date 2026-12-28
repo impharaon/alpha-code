@@ -11,7 +11,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { RIPGREP_LICENSE_FILES, installRipgrep, readRipgrepPin } from "../../scripts/build-ripgrep"
+import { RIPGREP_LICENSE_FILES, installRipgrep, readRipgrepPin } from "../../../ext/scripts/build-ripgrep"
 
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })))

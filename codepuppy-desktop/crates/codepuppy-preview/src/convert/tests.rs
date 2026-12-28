@@ -393,3 +393,53 @@ fn a_pdf_that_goes_in_circles_comes_to_an_end() {
     let circle = pdf_of(&[catalog, "<< /Kids [3 0 R] >>", page, &form], "");
     assert_eq!(convert_within(limits, OfficeFormat::Pdf, &circle).unwrap().pages.len(), 1);
 }
+
+/// The archive with the header in front of its part `name` damaged: the part is listed, and nothing of it unpacks.
+fn damaged(archive: &[u8], name: &str) -> Vec<u8> {
+    let mut damaged = archive.to_vec();
+    let named = archive.windows(name.len()).position(|bytes| bytes == name.as_bytes()).unwrap();
+    assert_eq!(&damaged[named - 30..named - 26], b"PK\x03\x04", "{name}");
+    damaged[named - 30] = 0;
+    damaged
+}
+
+/// A sheet or a slide that cannot be unpacked is not an empty one, and one that is named and not there neither.
+#[test]
+fn a_part_that_cannot_be_unpacked_is_never_shown_as_an_empty_page() {
+    let missing = [OfficeAdvisory::TextOnly, OfficeAdvisory::TextOmitted];
+    for (format, sample, part, page) in [
+        (OfficeFormat::Xlsx, OPENPYXL, "xl/worksheets/sheet2.xml", 1),
+        (OfficeFormat::Pptx, PYTHON_PPTX, "ppt/slides/slide1.xml", 0),
+    ] {
+        let whole = convert(format, sample).unwrap();
+        let mut rest = text_of(&whole);
+        rest[page] = "";
+        let converted = convert(format, &damaged(sample, part)).unwrap();
+        assert_eq!((text_of(&converted), &converted.advisories[..]), (rest, &missing[..]), "{part}");
+    }
+    // The cells still say how much; the words they share are gone.
+    let numbers = convert(OfficeFormat::Xlsx, &damaged(XLSXWRITER, "xl/sharedStrings.xml")).unwrap();
+    assert_eq!(numbers.advisories, missing);
+    assert!(numbers.pages[0].text.contains("42"));
+    // Without what leads to its sheets or slides nothing of a document can be shown.
+    for (format, sample, part) in [
+        (OfficeFormat::Xlsx, OPENPYXL, "xl/_rels/workbook.xml.rels"),
+        (OfficeFormat::Pptx, PYTHON_PPTX, "ppt/_rels/presentation.xml.rels"),
+    ] {
+        assert_eq!(convert(format, &damaged(sample, part)), Err(ConversionError::Unreadable), "{part}");
+    }
+    let workbook = "<workbook><sheets><sheet name=\"A\" r:id=\"r1\"/></sheets></workbook>";
+    let leads =
+        "<Relationships><Relationship Id=\"r1\" Target=\"worksheets/a.xml\" Type=\"/worksheet\"/></Relationships>";
+    for named in
+        [&[("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", leads)][..], &[("xl/workbook.xml", workbook)]]
+    {
+        assert_eq!(convert(OfficeFormat::Xlsx, &stored(named)).unwrap().advisories, missing);
+    }
+    // How a text document looks is not its text: without its styles, or what leads to them, all of that is there.
+    for part in ["word/styles.xml", "word/_rels/document.xml.rels", "_rels/.rels"] {
+        let converted = convert(OfficeFormat::Docx, &damaged(PYTHON_DOCX, part)).unwrap();
+        assert_eq!(converted.advisories, [OfficeAdvisory::TextOnly], "{part}");
+        assert!(converted.pages[0].text.contains("First bold & plain text"), "{part}");
+    }
+}

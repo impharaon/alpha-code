@@ -12,6 +12,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
 use crate::admission::{self, InstallRefusal, LedgerEntryKind};
+use crate::local_app::NeededApp;
 use crate::package_validator::{ArchiveEntry, ArchiveNode};
 
 /// One component a definition declares.
@@ -29,6 +30,53 @@ pub struct PackageText {
     pub description: String,
 }
 
+/// The texts of a package in every language it has them in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageTexts {
+    own: PackageText,
+    localized: BTreeMap<String, PackageText>,
+}
+
+impl PackageTexts {
+    /// Those of the definition `value`; `None` for one without a name.
+    pub fn of(value: &Value) -> Option<Self> {
+        let name = string(value, "name")?;
+        let presentation = value.get("presentation");
+        let own = PackageText {
+            name: presentation.and_then(|shown| string(shown, "displayName")).unwrap_or(name),
+            description: string(value, "description").unwrap_or_default(),
+        };
+        let localized = presentation
+            .and_then(|shown| shown.get("locales"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(language, shown)| {
+                let text = PackageText {
+                    name: string(shown, "displayName").unwrap_or_else(|| own.name.clone()),
+                    description: string(shown, "description").unwrap_or_else(|| own.description.clone()),
+                };
+                (language.clone(), text)
+            })
+            .collect();
+        Some(Self { own, localized })
+    }
+
+    /// The texts in `language` (`zh`, `en`), or the package's own when it has no translation.
+    pub fn text(&self, language: &str) -> &PackageText {
+        self.localized.get(language).unwrap_or(&self.own)
+    }
+}
+
+/// The commands no published package may have in place of the application's own (`acceptedCatalogPackage` of
+/// `packages/ui-mac/src/main/packages-store/catalog.ts`).
+pub(crate) const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
+
+/// Whether `name` is one of the built-in commands owned by this application.
+pub fn is_builtin_command(name: &str) -> bool {
+    OWN_COMMANDS.contains(&name)
+}
+
 /// A package definition as an installer reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageDefinition {
@@ -42,10 +90,11 @@ pub struct PackageDefinition {
     pub tree: Vec<ArchiveEntry>,
     pub entries: Vec<DefinitionEntry>,
     pub connectors: Vec<ConnectorDefinition>,
+    /// The entries that run in the cloud, whole: what each asks for is the cloud's to read.
+    pub cloud: Vec<Value>,
     /// Whether installing it lets its code run inside the engine (ADR-040#host-code).
     pub host_code: bool,
-    text: PackageText,
-    localized: BTreeMap<String, PackageText>,
+    texts: PackageTexts,
 }
 
 fn string(value: &Value, field: &str) -> Option<String> {
@@ -68,7 +117,7 @@ impl PackageDefinition {
             return Err(unreadable("materialization"));
         }
         let id = string(value, "id").and_then(|id| PackageId::new(id).ok()).ok_or(unreadable("id"))?;
-        let name = string(value, "name").ok_or(unreadable("name"))?;
+        let texts = PackageTexts::of(value).ok_or(unreadable("name"))?;
         let entries = array(value, "entries")
             .iter()
             .map(|entry| {
@@ -83,24 +132,6 @@ impl PackageDefinition {
         let digest = string(value, "treeDigest")
             .and_then(|digest| Sha256Digest::parse_prefixed(&digest).ok())
             .ok_or(unreadable("treeDigest"))?;
-        let presentation = value.get("presentation");
-        let text = PackageText {
-            name: presentation.and_then(|shown| string(shown, "displayName")).unwrap_or(name),
-            description: string(value, "description").unwrap_or_default(),
-        };
-        let localized = presentation
-            .and_then(|shown| shown.get("locales"))
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .map(|(language, shown)| {
-                let text = PackageText {
-                    name: string(shown, "displayName").unwrap_or_else(|| text.name.clone()),
-                    description: string(shown, "description").unwrap_or_else(|| text.description.clone()),
-                };
-                (language.clone(), text)
-            })
-            .collect();
         Ok(Self {
             id,
             version: string(value, "version").unwrap_or_default(),
@@ -110,15 +141,24 @@ impl PackageDefinition {
             tree: admission::archive_tree(array(value, "tree"))?,
             entries,
             connectors: connector_definitions(array(value, "entries"), array(value, "secrets")),
+            cloud: cloud_entries(array(value, "entries")).cloned().collect(),
             host_code: value.pointer("/risk/hostCode").and_then(Value::as_bool).ok_or(unreadable("risk"))?,
-            text,
-            localized,
+            texts,
         })
+    }
+
+    /// [`InstallRefusal::NameIsOurs`] for a published package with a command the application brings itself.
+    pub fn check_names(&self) -> Result<(), InstallRefusal> {
+        let is_ours = |entry: &&DefinitionEntry| {
+            entry.kind == LedgerEntryKind::Command && OWN_COMMANDS.contains(&entry.name.as_str())
+        };
+        let taken = self.entries.iter().find(is_ours);
+        taken.map_or(Ok(()), |entry| Err(InstallRefusal::NameIsOurs(entry.name.clone())))
     }
 
     /// The texts in `language` (`zh`, `en`), or the definition's own when it has no translation.
     pub fn text(&self, language: &str) -> &PackageText {
-        self.localized.get(language).unwrap_or(&self.text)
+        self.texts.text(language)
     }
 
     /// Digests of the files the package installs, which advisories may name.
@@ -144,7 +184,7 @@ pub enum ConnectorEndpoint {
     /// A local process.
     Stdio { command: Vec<Option<String>> },
     /// A local process that works inside an app installed on this computer.
-    LocalApp { bundle_id: String },
+    LocalApp { bundle_id: String, command: Vec<Option<String>> },
     /// One container image, run through the Docker Engine API.
     Container { image: String },
 }
@@ -193,13 +233,11 @@ fn endpoint(entry: &Value) -> ConnectorEndpoint {
     if let Some(image) = entry.pointer("/container/image").and_then(Value::as_str) {
         return ConnectorEndpoint::Container { image: image.to_owned() };
     }
-    let app = ["/appEndpoints/bundleId", "/localApp/bundleId"]
-        .into_iter()
-        .find_map(|pointer| entry.pointer(pointer).and_then(Value::as_str));
-    if let Some(bundle_id) = app {
-        return ConnectorEndpoint::LocalApp { bundle_id: bundle_id.to_owned() };
+    let command = array(entry, "command").iter().map(literal).collect();
+    match NeededApp::of(entry) {
+        Some(app) => ConnectorEndpoint::LocalApp { bundle_id: app.identifier.to_owned(), command },
+        None => ConnectorEndpoint::Stdio { command },
     }
-    ConnectorEndpoint::Stdio { command: array(entry, "command").iter().map(literal).collect() }
 }
 
 fn login(entry: &Value) -> Option<LoginNeed> {
@@ -208,6 +246,11 @@ fn login(entry: &Value) -> Option<LoginNeed> {
         service_id: string(need, "serviceId").unwrap_or_default(),
         server_url: string(need, "serverUrl").unwrap_or_default(),
     })
+}
+
+/// Those of `entries` that run in the cloud.
+pub fn cloud_entries<'a>(entries: impl IntoIterator<Item = &'a Value>) -> impl Iterator<Item = &'a Value> {
+    entries.into_iter().filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("cloud"))
 }
 
 /// The connectors among a definition's (or a runtime snapshot's) `entries`, with the `secrets` of

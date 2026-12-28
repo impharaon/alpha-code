@@ -1,7 +1,7 @@
 // #1882 R-04(DESIGN desktop-build-and-delivery-tiers §4.4):desktop 资源根的唯一解析。纯路径派生:不 import scripts、
 // Electron 或测试库,不探测文件系统,不在一种来源缺件时回退到另一种来源。组装由 scripts/desktop-resources.ts 负责。
 import { join } from "node:path"
-import type { DesktopTarget } from "./desktop-target.ts"
+import type { DesktopTarget } from "../../../ext/host/shared/desktop-target.ts"
 export type { DesktopTarget }
 
 /** Generated / staged resource tree, relative to packages/ui-mac (ignored; mirrors the packaged Resources layout). */
@@ -30,7 +30,7 @@ export function resolveDesktopResources(input: { source: DesktopResourceSource; 
   const { source } = input
   if (input.target.platform !== "darwin" && input.target.platform !== "win32") throw new Error(`no desktop resources for ${String((input.target as { platform: unknown }).platform)}`)
   // Tracked inputs only: no generated descriptor, so document/launcher bootstraps never reach native/*/build.
-  if (source.kind === "source-only") return { resourcesRoot: join(source.packageDir, "resources") }
+  if (source.kind === "source-only") return { resourcesRoot: join(source.packageDir, "../ext/resources") }
   const root = source.kind === "development-build" ? join(source.packageDir, GENERATED_RESOURCES_DIR) : source.resourcesRoot
   return {
     resourcesRoot: root,

@@ -4,6 +4,7 @@
 // (packages/opencode/src/permission/codepuppy-tool-inventory.ts).
 import { canonicalToolIdentity, type ToolAuthority } from "../../../schema/src/tool-identity"
 import {
+  classDefaultState,
   classifyTool,
   parseToolPolicyDocument,
   selectorKey,
@@ -23,7 +24,7 @@ import {
 import type { PermissionRule } from "./managed"
 import { effectiveFor } from "./gate"
 import type { ToolFacts } from "./identity"
-import { ToolPolicyWriteError, type ToolPolicySnapshot, type ToolPolicyStore, type ToolPolicyTargetScope } from "./resolver"
+import { defaultToolState, ToolPolicyWriteError, type ToolPolicySnapshot, type ToolPolicyStore, type ToolPolicyTargetScope } from "./resolver"
 
 /** §3: a dynamic tool with no applicable broad override is "newly discovered" in Settings. */
 const DYNAMIC_CLASSES = new Set<ToolClass>(["third-party-mcp", "plugin"])
@@ -68,6 +69,7 @@ export function buildInventory(
     }
     const subject: ToolPolicySubject = { identity: facts.identity, authority: facts.authority, bindingDigest: facts.bindingDigest }
     const effective = effectiveFor(facts, snapshot, ruleset)
+    const baseDefault = defaultToolState(cls, subject, snapshot.packageLimits)
     const toolRecord = bySelector.get(selectorKey({ level: "tool", canonical }))
     const writeDigest = facts.authority.kind === "codepuppy-cloud" ? facts.authority.evidenceDigest : facts.bindingDigest
     const tool: ToolPolicyInventoryToolV1 = {
@@ -78,6 +80,7 @@ export function buildInventory(
       ...(writeDigest !== undefined ? { bindingDigest: writeDigest } : {}),
       effective: { state: effective.state, action: effective.action, reason: effective.reason as ToolPolicyInventoryToolV1["effective"]["reason"] },
       ...(toolRecord !== undefined ? { record: toolRecord } : {}),
+      ...(baseDefault !== classDefaultState(cls) ? { defaultState: baseDefault } : {}),
       newlyDiscovered: DYNAMIC_CLASSES.has(cls) && !records.some((record) => selectorMatches(record.selector, subject)),
       ...riskHints(facts.annotations),
       ...displayTitle(facts),

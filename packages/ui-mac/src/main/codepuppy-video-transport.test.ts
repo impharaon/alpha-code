@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import path from "node:path"
 import { dispatchVideoUpload, videoFits } from "./codepuppy-video-transport"
-import { fileDigest } from "../../resources/video-mcp/cache"
+import { fileDigest } from "../../../ext/resources/video-mcp/cache"
 import { createVideoUploadSnapshot } from "./codepuppy-upload-manifest"
 import { guardCloudEnvelope } from "./cloud-envelope-guard"
 const vendor = path.resolve(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor")

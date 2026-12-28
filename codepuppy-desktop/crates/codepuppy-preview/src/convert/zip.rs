@@ -65,6 +65,11 @@ impl<'a> Archive<'a> {
         self.entries.keys().copied()
     }
 
+    /// Whether the archive lists `name`, readable or not.
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
     /// The unpacked part `name`, at most `limit` bytes of it.
     pub(super) fn part(&self, name: &str, limit: usize, cancel: &CancellationToken) -> Option<Inflated> {
         let entry = self.entries.get(name).filter(|entry| !entry.encrypted)?;

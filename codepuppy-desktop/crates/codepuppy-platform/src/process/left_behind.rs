@@ -2,132 +2,181 @@
 //! ends it: it was noted, or it carries a mark on its command line that nothing else has.
 //!
 //! A process id says nothing by itself: the system gives it to another process once the first one has
-//! gone. With the time it was started at it does, so nothing is ever signalled that is not one of these.
+//! gone. With its exact kernel birth stamp (and boot identity across reboots) it does, and that stamp is
+//! re-verified right before every signal, so nothing is ever signalled on a rounded time window or guess.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, signal_group, signal_tool, signal_windows_tree};
-use crate::subprocess::{RunOutput, ToolRun, run, windows_system_tool};
-
-/// Between two looks whether they have gone.
-const LOOK_EVERY: Duration = Duration::from_millis(50);
-
-/// How far a noted start may be from what the system says: it counts whole seconds, and a note is
-/// written a moment after the start.
-const SAME_START_MS: u64 = 5_000;
+use super::{
+    EndState, ProcessStamp, SIGNAL_TIMEOUT, StampLook, TrackedGroup, current_boot_id, end_groups, process_stamp,
+};
+#[cfg(windows)]
+use crate::subprocess::windows_system_tool;
+use crate::subprocess::{RunOutput, ToolRun, run};
 
 /// The most a look at the system may print: the command lines of everything this user runs.
 const PRINTED_CAP: usize = 16 * 1024 * 1024;
 
+/// How often, and after how long, one is asked for again whose command line was not told. Of a process that goes on the
+/// system tells it again after a millisecond or two; one that ends just then never says it.
+#[cfg(any(unix, test))]
+const ASKED_AGAIN: (usize, Duration) = (20, Duration::from_millis(5));
+
 /// The leader of a tree this computer runs, as another process finds it again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StartedProcess {
     pid: u32,
-    /// Milliseconds since the Unix epoch.
-    started_ms: u64,
+    stamp: ProcessStamp,
+    boot: Option<String>,
 }
 
 impl StartedProcess {
-    /// The process `pid`, which was started just now.
+    /// Captures `pid`'s exact kernel birth stamp while it runs.
+    pub(crate) fn of(pid: u32) -> Option<Self> {
+        match process_stamp(pid) {
+            StampLook::Runs(stamp) => Some(Self::born(pid, stamp)),
+            StampLook::Gone | StampLook::Unsaid => None,
+        }
+    }
+
+    fn born(pid: u32, stamp: ProcessStamp) -> Self {
+        Self { pid, stamp, boot: current_boot_id() }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
     pub(crate) fn now(pid: u32) -> Self {
-        Self { pid, started_ms: now_ms() }
+        Self::of(pid).expect("process is running")
     }
 
     pub(crate) const fn pid(&self) -> u32 {
         self.pid
     }
 
-    /// Whether there is no process group of this id.
-    fn leads_nothing(&self) -> bool {
-        let args = ["-0", "--", &format!("-{}", self.pid)].map(OsString::from).to_vec();
-        signal_tool(Path::new("/bin/kill"), args, SIGNAL_TIMEOUT).is_some_and(|code| code != 0)
+    fn is_from_earlier_boot(&self, now_boot: Option<&str>) -> bool {
+        self.boot.as_deref().zip(now_boot).is_some_and(|(recorded, current)| recorded != current)
     }
 
-    fn signal(&self, force: bool) -> TreeSignal {
-        if cfg!(target_os = "windows") {
-            signal_windows_tree(self.pid, u128::from(self.started_ms), force, SIGNAL_TIMEOUT)
-        } else {
-            signal_group(self.pid, force, SIGNAL_TIMEOUT)
-        }
+    fn tracked(&self) -> TrackedGroup {
+        TrackedGroup::from_recorded(self.pid, self.stamp)
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(now.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Ends the tree of every one of `left` that still runs: it is asked to, and killed once `grace` is over.
-/// `false` when one of them may still run.
-pub(crate) fn end_left_behind(left: &[StartedProcess], grace: Duration) -> bool {
-    for (force, within) in [(false, grace), (true, REAP_TIMEOUT)] {
-        // Without a look at the system nothing is signalled. They may still end by themselves.
-        for process in still_running(left).unwrap_or_default() {
-            process.signal(force);
-        }
-        let deadline = Instant::now() + within;
-        loop {
-            if have_gone(left) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(LOOK_EVERY);
-        }
-    }
-    false
-}
-
-fn have_gone(left: &[StartedProcess]) -> bool {
-    match still_running(left) {
-        Some(running) => running.is_empty(),
-        // Nobody says when they were started, but where no process has the id none of them runs.
-        None => !cfg!(target_os = "windows") && left.iter().all(StartedProcess::leads_nothing),
-    }
-}
-
-/// Which of `left` run. `None` when the system does not say.
-fn still_running(left: &[StartedProcess]) -> Option<Vec<StartedProcess>> {
-    let running = started_at(left)?;
-    let runs = |process: &&StartedProcess| {
-        running.get(&process.pid).is_some_and(|started| started.abs_diff(process.started_ms) <= SAME_START_MS)
-    };
-    Some(left.iter().filter(runs).copied().collect())
+/// Ends the tree of every one of `left` that still runs: it is asked to, and killed once `grace` is over
+/// (counted after the terminate request was sent).
+pub(crate) fn end_left_behind(left: &[StartedProcess], grace: Duration) -> EndState {
+    let now_boot = current_boot_id();
+    let of_this_boot = left.iter().filter(|process| !process.is_from_earlier_boot(now_boot.as_deref()));
+    end_groups(&of_this_boot.map(StartedProcess::tracked).collect::<Vec<_>>(), grace)
 }
 
 /// The leaders of a tree that were started with `mark` on their command line and run, except those this process
-/// started. `None` when the system does not say.
+/// started. `None` when the system does not say, of all of them.
 pub(crate) fn started_with(mark: &str) -> Option<Vec<StartedProcess>> {
-    let found = if cfg!(target_os = "windows") {
-        // The one that looks, which has it as well, is one of those.
-        let own = std::process::id();
-        windows_started_at(&format!("$_.ParentProcessId -ne {own} -and \"$($_.CommandLine)\".Contains('{mark}')"))?
-    } else {
-        let printed = print(Path::new("/bin/ps"), &["xww", "-o", "pid=,ppid=,pgid=,stat=,etime=,command="])?;
-        let now = now_ms();
-        let left = |row: &str| marked(row, mark, std::process::id(), now);
-        printed.status.success().then(|| rows(&printed.stdout, left))?
-    };
-    Some(found.into_iter().map(|(pid, started_ms)| StartedProcess { pid, started_ms }).collect())
+    found(|| marked_leaders(mark), process_stamp)
 }
 
-/// A row of `ps -o pid=,ppid=,pgid=,stat=,etime=,command=` at `now`, if it is of a leader with `mark` that
-/// `own` did not start.
-fn marked(row: &str, mark: &str, own: u32, now: u64) -> Option<(u32, u64)> {
-    let mut fields = row.split_whitespace();
-    let (pid, parent, group) = (fields.next()?, fields.next()?, fields.next()?);
-    if pid != group || parent == own.to_string() || !row.contains(mark) {
-        return None;
+/// The processes that `list` names, by what `look` says of each. A row says nothing of when its process was born, and
+/// the id may be another one's by the time that is looked up: a row is of the process that was born the same before
+/// and after it. `None` when that could not be read of one of them, or was not so: it may still run.
+fn found(mut list: impl FnMut() -> Option<Vec<u32>>, look: impl Fn(u32) -> StampLook) -> Option<Vec<StartedProcess>> {
+    let mut before = BTreeMap::new();
+    for pid in list()? {
+        match look(pid) {
+            StampLook::Runs(stamp) => _ = before.insert(pid, stamp),
+            StampLook::Gone => {}
+            StampLook::Unsaid => return None,
+        }
     }
-    started_of(&format!("{pid} {} {}", fields.next()?, fields.next()?), now)
+    if before.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut found = Vec::new();
+    for pid in list()? {
+        match (before.get(&pid), look(pid)) {
+            (Some(before), StampLook::Runs(stamp)) if stamp.matches(*before) => {
+                found.push(StartedProcess::born(pid, stamp));
+            }
+            (_, StampLook::Gone) => {}
+            (_, StampLook::Runs(_) | StampLook::Unsaid) => return None,
+        }
+    }
+    Some(found)
+}
+
+/// The ids of the leaders with `mark` on their command line that this process did not start.
+fn marked_leaders(mark: &str) -> Option<Vec<u32>> {
+    let own = std::process::id();
+    #[cfg(windows)]
+    {
+        // The one that looks, which has it as well, is one of those.
+        windows_marked_pids(&format!("$_.ParentProcessId -ne {own} -and \"$($_.CommandLine)\".Contains('{mark}')"))
+    }
+    #[cfg(unix)]
+    {
+        let list = |of: &[&str]| {
+            let (all, some) = (["xww", "-o", ROW], ["-ww", "-o", ROW, "-p", &of.join(",")]);
+            let printed = print(Path::new("/bin/ps"), if of.is_empty() { &all[..] } else { &some[..] })?;
+            // It fails where none of those it is asked for is there any more.
+            let is_said = printed.status.success() || !of.is_empty();
+            is_said.then(|| String::from_utf8_lossy(&printed.stdout).into_owned())
+        };
+        leaders(list, mark, own)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (mark, own);
+        None
+    }
+}
+
+/// What is asked of every process.
+#[cfg(unix)]
+const ROW: &str = "pid=,ppid=,pgid=,stat=,command=";
+
+/// The live leaders with `mark` that `own` did not start, by the rows `list` prints: of all, or of those it is given.
+/// `None` when it does not say.
+#[cfg(any(unix, test))]
+fn leaders(list: impl Fn(&[&str]) -> Option<String>, mark: &str, own: u32) -> Option<Vec<u32>> {
+    let (mut found, mut rows) = (Vec::new(), list(&[])?);
+    for _ in 0..ASKED_AGAIN.0 {
+        let of: Vec<_> = rows.lines().filter_map(|row| leader(row, own)).collect();
+        let marked = of.iter().filter(|(_, command)| command.contains(mark));
+        found.extend(marked.filter_map(|(pid, _)| pid.parse::<u32>().ok()));
+        // Where the system does not tell the command line `ps` has the name of the program in its place, in brackets.
+        let untold: Vec<_> = of.iter().filter(|(_, command)| command.starts_with('(')).map(|(pid, _)| *pid).collect();
+        if untold.is_empty() {
+            break;
+        }
+        std::thread::sleep(ASKED_AGAIN.1);
+        rows = list(&untold)?;
+    }
+    Some(found)
+}
+
+/// The id and the command line of the row of a live leader that `own` did not start.
+#[cfg(any(unix, test))]
+fn leader(row: &str, own: u32) -> Option<(&str, &str)> {
+    let mut rest = row.trim();
+    let mut field = || {
+        let (field, behind) = rest.split_once(char::is_whitespace)?;
+        rest = behind.trim_start();
+        Some(field)
+    };
+    let (pid, parent, group, stat) = (field()?, field()?, field()?, field()?);
+    let is_one = pid == group && parent != own.to_string() && !stat.starts_with('Z');
+    is_one.then_some((pid, rest))
 }
 
 fn print(program: &Path, args: &[&str]) -> Option<RunOutput> {
@@ -136,69 +185,29 @@ fn print(program: &Path, args: &[&str]) -> Option<RunOutput> {
     run(tool).ok().filter(|printed| !printed.truncated)
 }
 
-/// When each process PowerShell finds `which` true of was started.
-fn windows_started_at(which: &str) -> Option<BTreeMap<u32, u64>> {
+#[cfg(windows)]
+fn windows_marked_pids(which: &str) -> Option<Vec<u32>> {
     let script = format!(
         "$ErrorActionPreference='Stop';\
          Get-CimInstance Win32_Process | Where-Object {{ {which} }} | \
-         ForEach-Object {{ \"$($_.ProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())\" }}"
+         ForEach-Object {{ \"$($_.ProcessId)\" }}"
     );
     let powershell = windows_system_tool("WindowsPowerShell\\v1.0\\powershell.exe");
     let printed = print(&powershell, &["-NoProfile", "-NonInteractive", "-Command", &script])?;
-    let row = |line: &str| {
-        let (pid, started) = line.split_once(' ')?;
-        Some((pid.parse().ok()?, started.trim().parse().ok()?))
-    };
-    printed.status.success().then(|| rows(&printed.stdout, row))
-}
-
-/// When each process that has the id of one of `of` was started.
-fn started_at(of: &[StartedProcess]) -> Option<BTreeMap<u32, u64>> {
-    let ids = of.iter().map(|process| process.pid.to_string()).collect::<Vec<_>>().join(",");
-    if cfg!(target_os = "windows") {
-        return windows_started_at(&format!("@({ids}) -contains $_.ProcessId"));
-    }
-    // It ends with 1 when it knows none of them, and prints nothing then.
-    let printed = print(Path::new("/bin/ps"), &["-o", "pid=,stat=,etime=", "-p", &ids])?;
-    let now = now_ms();
-    Some(rows(&printed.stdout, |line| started_of(line, now)))
-}
-
-fn rows(printed: &[u8], row: impl Fn(&str) -> Option<(u32, u64)>) -> BTreeMap<u32, u64> {
-    String::from_utf8_lossy(printed).lines().filter_map(|line| row(line.trim())).collect()
-}
-
-/// A row of `ps -o pid=,stat=,etime=` at `now`. A process that ended and was not reaped yet (`Z`) runs
-/// nothing.
-fn started_of(row: &str, now: u64) -> Option<(u32, u64)> {
-    let mut fields = row.split_whitespace();
-    let pid = fields.next()?.parse().ok()?;
-    if fields.next()?.starts_with('Z') {
+    if !printed.status.success() {
         return None;
     }
-    Some((pid, now.saturating_sub(elapsed_seconds(fields.next()?)?.saturating_mul(1_000))))
-}
-
-/// `[[days-]hours:]minutes:seconds`.
-fn elapsed_seconds(printed: &str) -> Option<u64> {
-    let (days, time) = printed.split_once('-').unwrap_or(("0", printed));
-    let within = time.split(':').try_fold(0, |larger, part| Some(larger * 60 + part.parse::<u64>().ok()?));
-    Some(days.parse::<u64>().ok()? * 86_400 + within?)
+    Some(String::from_utf8_lossy(&printed.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::*;
+    use std::cell::Cell;
+    use std::thread;
+    use std::time::Instant;
 
-    #[test]
-    fn the_time_a_process_runs_is_read_in_every_length() {
-        for (printed, seconds) in
-            [("00:07", 7), ("12:34", 754), ("01:00:00", 3_600), ("08-06:44:38", 8 * 86_400 + 24_278), ("x", 0)]
-        {
-            assert_eq!(elapsed_seconds(printed).unwrap_or_default(), seconds, "{printed}");
-        }
-    }
+    use super::*;
 
     /// A process nobody noted is found by its mark and ended with what it runs. Its own children are not, nor
     /// is one that only repeats the mark for the leader of its tree.
@@ -223,20 +232,53 @@ mod tests {
             }
         };
         assert_eq!(found.iter().map(StartedProcess::pid).collect::<Vec<_>>(), [left]);
-        assert!(end_left_behind(&found, Duration::from_secs(20)));
+        assert_eq!(end_left_behind(&found, Duration::from_secs(20)), EndState::Ended);
         assert_eq!(started_with(&mark), Some(Vec::new()));
         between.wait().unwrap();
 
-        let row = |fields: &str| marked(&format!("{fields} 00:02 node --eval // {mark}\\012"), &mark, 7, 10_000);
-        assert_eq!(row("41 1 41 S"), Some((41, 8_000)));
+        let row = |fields: &str| {
+            let found = leaders(|_| Some(format!("{fields} node --eval // {mark}\\012")), &mark, 7);
+            found.unwrap().first().copied()
+        };
+        assert_eq!(row("41 1 41 S"), Some(41));
         assert_eq!(row("42 41 41 S"), None, "the leader ends it");
         assert_eq!(row("43 7 43 S"), None, "this process started it");
         assert_eq!(row("44 1 44 Z"), None, "it has ended");
-        assert_eq!(marked("45 1 45 S 00:02 node --eval // codepuppy-test:other", &mark, 7, 10_000), None);
+        let other = |_: &[&str]| Some(String::from("45 1 45 S node --eval // codepuppy-test:other"));
+        assert_eq!(leaders(other, &mark, 7), Some(Vec::new()));
     }
 
-    /// Only the process that was noted is ended. One that has its id now and was started at another time is
-    /// somebody else's, and one that ended has nothing left to end.
+    /// For a moment macOS does not tell the command line of a process that runs all the while (`EIO` of
+    /// `KERN_PROCARGS2`), and `ps` prints the name of the program instead. The rows are those of an engine and of two
+    /// others on 2026-12-28, 37 ms apart, with the group and the parent an engine has that was left behind. It is found.
+    #[test]
+    fn one_whose_command_line_is_not_told_at_once_is_asked_for_again() {
+        const MARK: &str = "codepuppy-root:cbe608e03d32ef2a7134aa7470ffc479";
+        let told =
+            format!("15447 1 15447 S    /usr/local/bin/bun --eval // {MARK}\\012// Engine end of the private pipe");
+        let first = "15447 1 15447 S    (bun)\n15759 1 15759 S    (sleep)\n15767 14554 15767 R    (ps)\n";
+        let asked = Cell::new(0);
+        let found = leaders(
+            |of| {
+                asked.set(asked.get() + 1);
+                match of {
+                    [] => Some(first.to_owned()),
+                    // The other two have ended.
+                    ["15447", "15759", "15767"] => Some(told.clone()),
+                    _ => panic!("{of:?}"),
+                }
+            },
+            MARK,
+            7,
+        );
+        assert_eq!((found, asked.get()), (Some(vec![15447]), 2));
+        // Whatever goes on not saying it is none of ours, and holds nobody up.
+        assert_eq!(leaders(|_| Some(String::from("46 1 46 ?E   (Other)")), MARK, 7), Some(Vec::new()));
+    }
+
+    /// Only the process that was noted is ended. One that has its id now and was started even a tick or
+    /// half a second earlier/later (inside the former 5-second window) is somebody else's, and one that
+    /// ended has nothing left to end.
     #[cfg(unix)]
     #[test]
     fn only_what_was_noted_is_ended() {
@@ -247,16 +289,58 @@ mod tests {
         };
         let (mut left, mut other) = (sleeper(), sleeper());
         let noted = StartedProcess::now(left.id());
-        assert_eq!(still_running(&[noted]), Some(vec![noted]));
-        let earlier = StartedProcess { started_ms: now_ms() - 60_000, ..StartedProcess::now(other.id()) };
+        assert_eq!(noted.tracked().state(), EndState::StillThere);
+        let other_now = StartedProcess::now(other.id());
+        // Half a second (and 1 tick) off: well inside the old 5-second window, yet a different incarnation.
+        let slightly_off = StartedProcess {
+            stamp: ProcessStamp {
+                abstime: other_now.stamp.abstime.map(|t| t.saturating_sub(1)),
+                start_us: other_now.stamp.start_us.saturating_sub(500_000),
+            },
+            ..other_now.clone()
+        };
+        let different_boot = StartedProcess { boot: Some(String::from("earlier-boot")), ..other_now };
         // It is this process that has to reap it.
         let reaped = thread::spawn(move || left.wait().unwrap());
-        assert!(end_left_behind(&[noted, earlier], Duration::from_secs(20)));
+        let left = [noted.clone(), slightly_off, different_boot];
+        assert_eq!(end_left_behind(&left, Duration::from_secs(20)), EndState::Ended);
         assert!(!reaped.join().unwrap().success(), "it was asked to end");
-        assert!(end_left_behind(&[noted], Duration::ZERO), "nothing is left of it");
-        assert!(noted.leads_nothing());
-        assert!(other.try_wait().unwrap().is_none(), "a process that was started at another time was ended");
+        assert_eq!(end_left_behind(&[noted], Duration::ZERO), EndState::Ended, "nothing is left of it");
+        assert_eq!(other.try_wait().unwrap(), None, "a process that was started at another time was ended");
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    /// What the system lists and then cannot describe may still run, and an id that somebody else has by then is not
+    /// ended for it: neither look has found out what runs.
+    #[test]
+    fn a_look_that_could_not_read_all_of_it_has_found_nothing_out() {
+        let born = |ticks| StampLook::Runs(ProcessStamp { abstime: Some(ticks), start_us: ticks });
+        let pids = |found: Option<Vec<StartedProcess>>| {
+            found.map(|found| found.iter().map(StartedProcess::pid).collect::<Vec<_>>())
+        };
+        let both = || Some(vec![41, 42]);
+        assert_eq!(pids(found(both, |_| born(7))), Some(vec![41, 42]));
+        assert_eq!(pids(found(both, |pid| if pid == 41 { StampLook::Gone } else { born(7) })), Some(vec![42]));
+        assert_eq!(pids(found(both, |pid| if pid == 41 { StampLook::Unsaid } else { born(7) })), None);
+        assert_eq!(pids(found(|| None, |_| born(7))), None);
+        // One that ends while it is looked at, and one whose id goes to another process then.
+        let looks = Cell::new(0);
+        let changing = |then: StampLook| {
+            looks.set(0);
+            pids(found(
+                || Some(vec![41]),
+                |_| {
+                    looks.set(looks.get() + 1);
+                    if looks.get() == 1 { born(7) } else { then }
+                },
+            ))
+        };
+        assert_eq!(changing(StampLook::Gone), Some(Vec::new()));
+        assert_eq!(changing(StampLook::Unsaid), None);
+        assert_eq!(changing(born(8)), None, "a process that was not listed would be ended");
+        // One that appears between the two was not looked at before.
+        let mut lists = [vec![41], vec![41, 42]].into_iter();
+        assert_eq!(pids(found(|| lists.next(), |_| born(7))), None);
     }
 }

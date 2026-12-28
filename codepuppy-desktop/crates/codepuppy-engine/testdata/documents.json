@@ -1,0 +1,455 @@
+{
+  "toHost": {
+    "python-environment": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "python-environment",
+        "location": {
+          "directory": "/u/repo",
+          "workspaceID": "wrk_1"
+        }
+      }
+    },
+    "environment": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "environment",
+        "caller": {
+          "location": {
+            "directory": "/u/repo"
+          },
+          "sessionID": "ses_1"
+        }
+      }
+    },
+    "render-page": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "chromiumRender",
+        "input": {
+          "caller": {
+            "location": {
+              "directory": "/u/repo"
+            },
+            "sessionID": "ses_1"
+          },
+          "checkId": "check-2",
+          "revision": 0,
+          "request": {
+            "kind": "design",
+            "path": "/u/repo/海报.html",
+            "outputPath": "/u/repo/海报.png",
+            "viewport": {
+              "width": 800,
+              "height": 600
+            }
+          },
+          "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "defer": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "defer",
+        "input": {
+          "id": "check-1",
+          "location": {
+            "directory": "/u/repo"
+          },
+          "sessionID": "ses_1",
+          "notificationID": "msg_9",
+          "request": {
+            "kind": "docx",
+            "path": "/u/repo/报告.docx",
+            "dpi": 144.5,
+            "templatePath": "/u/repo/模板.docx"
+          },
+          "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifact": {
+            "checkId": "check-1",
+            "kind": "docx",
+            "sourcePath": "/u/repo/报告.docx",
+            "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "artifactPath": "/u/repo/报告.docx",
+            "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "revision": 0,
+          "state": "waiting-runtime"
+        }
+      }
+    },
+    "record-check": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "recordCheck",
+        "input": {
+          "caller": {
+            "location": {
+              "directory": "/u/repo"
+            },
+            "sessionID": "ses_1"
+          },
+          "checkId": "check-1",
+          "report": {
+            "checkId": "check-1",
+            "renderId": "render-1",
+            "revision": 0,
+            "final": true,
+            "inspectedPages": [
+              1
+            ],
+            "uninspected": [
+              {
+                "page": 2,
+                "reason": "没有时间"
+              }
+            ],
+            "observations": [
+              {
+                "page": 1,
+                "detail": "标题太靠下"
+              }
+            ],
+            "fixes": [
+              "上移标题"
+            ],
+            "remaining": [],
+            "formulaCheck": {
+              "recalculationId": "calc-1",
+              "errors": [
+                {
+                  "sheet": "表1",
+                  "cell": "B2",
+                  "formula": "=1/0",
+                  "error": "#DIV/0!"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "verify-register": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "verify-register",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11"
+      }
+    },
+    "verify-unregister": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "verify-unregister",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11"
+      }
+    },
+    "ready-register": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "ready-register",
+        "location": {
+          "directory": "/u/repo"
+        }
+      }
+    },
+    "ready-unregister": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "ready-unregister",
+        "location": {
+          "directory": "/u/repo"
+        }
+      }
+    },
+    "user-files": {
+      "type": "codepuppy.document.host.request",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "request": {
+        "operation": "user-files",
+        "input": {
+          "caller": {
+            "location": {
+              "directory": "/u/repo"
+            },
+            "sessionID": "ses_1"
+          },
+          "templatePath": "/u/repo/模板.docx"
+        }
+      }
+    },
+    "cancel": {
+      "type": "codepuppy.document.host.cancel",
+      "id": 7,
+      "sidecarGeneration": 1
+    },
+    "tried": {
+      "type": "codepuppy.document.runtime.verify.receipt",
+      "receipt": {
+        "taskId": "task-1",
+        "sidecarGeneration": 1,
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "pinId": "libreoffice/darwin-arm64/26.8.3",
+        "pinSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "status": "completed",
+        "version": "26.8.3",
+        "pdfPath": "/u/U/runtimes/document-runtime/jobs/j/probe.pdf",
+        "pdfSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "pageCount": 1
+      }
+    },
+    "try-failed": {
+      "type": "codepuppy.document.runtime.verify.receipt",
+      "receipt": {
+        "taskId": "task-1",
+        "sidecarGeneration": 1,
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "pinId": "libreoffice/darwin-arm64/26.8.3",
+        "pinSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "status": "failed",
+        "reason": "invalid-result",
+        "detail": "no PDF",
+        "exitCode": null,
+        "stderr": ""
+      }
+    },
+    "try-cancelled": {
+      "type": "codepuppy.document.runtime.verify.receipt",
+      "receipt": {
+        "taskId": "task-1",
+        "sidecarGeneration": 1,
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "pinId": "libreoffice/darwin-arm64/26.8.3",
+        "pinSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "status": "cancelled",
+        "reason": "location-disposed"
+      }
+    },
+    "admitted": {
+      "type": "codepuppy.document.check-admission",
+      "sidecarGeneration": 1,
+      "location": {
+        "directory": "/u/repo"
+      },
+      "admission": {
+        "status": "admitted",
+        "checkId": "check-1",
+        "notificationID": "msg_9"
+      }
+    },
+    "chat-gone": {
+      "type": "codepuppy.document.check-admission",
+      "sidecarGeneration": 1,
+      "location": {
+        "directory": "/u/repo"
+      },
+      "admission": {
+        "status": "session-missing",
+        "checkId": "check-1"
+      }
+    }
+  },
+  "toEngine": {
+    "done": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": null
+    },
+    "python-environment": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": {
+        "CODEPUPPY_DOCUMENT_HOST": "/u/U/runtimes/document-runtime/python-host/1/6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11/host.json"
+      }
+    },
+    "environment": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": {
+        "python": "/app/engine/office-runtime/bin/python3",
+        "node": "/app/engine/node/bin/node",
+        "nodeModules": "/app/engine/document-assets/node_modules",
+        "skills": "/u/U/skills/office-docs",
+        "templates": "/app/engine/document-assets/templates",
+        "fonts": "/app/engine/document-assets/fonts",
+        "workRoot": "/u/repo/.document-output",
+        "renderState": {
+          "phase": "preparing",
+          "stage": "download",
+          "received": 5,
+          "total": 10
+        },
+        "pythonEnvironment": {
+          "CODEPUPPY_DOCUMENT_HOST": "/u/U/runtimes/document-runtime/python-host/1/6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11/host.json"
+        }
+      }
+    },
+    "user-files": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": [
+        {
+          "via": "attachment",
+          "messageID": "msg_1",
+          "path": "/u/repo/.codepuppy/attachments/a/模板.docx",
+          "size": 18,
+          "reader": "word"
+        },
+        {
+          "via": "message-path",
+          "messageID": "msg_2",
+          "path": "/u/repo/模板.docx"
+        }
+      ]
+    },
+    "not-rendered": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": {
+        "status": "failed",
+        "code": "source-changed",
+        "detail": "the page changed"
+      }
+    },
+    "refused": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": false,
+      "detail": "the folder is not writable"
+    },
+    "extracting": {
+      "type": "codepuppy.document.runtime.changed",
+      "sidecarGeneration": 1,
+      "sequence": 2,
+      "state": {
+        "phase": "preparing",
+        "stage": "extract"
+      }
+    },
+    "ready": {
+      "type": "codepuppy.document.runtime.changed",
+      "sidecarGeneration": 1,
+      "sequence": 3,
+      "state": {
+        "phase": "ready",
+        "version": "26.8.3",
+        "executable": "/u/U/runtimes/document-runtime/libreoffice/darwin-arm64/26.8.3/LibreOffice/Contents/MacOS/soffice"
+      }
+    },
+    "failed": {
+      "type": "codepuppy.document.runtime.changed",
+      "sidecarGeneration": 1,
+      "sequence": 4,
+      "state": {
+        "phase": "failed",
+        "failure": {
+          "kind": "unknown",
+          "detail": "no PDF"
+        }
+      }
+    },
+    "verify": {
+      "type": "codepuppy.document.runtime.verify",
+      "task": {
+        "taskId": "task-1",
+        "sidecarGeneration": 1,
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "pinId": "libreoffice/darwin-arm64/26.8.3",
+        "pinSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "kind": "libreoffice",
+        "runtimeRoot": "/u/U/runtimes/document-runtime/libreoffice/.staging-1",
+        "jobRoot": "/u/U/runtimes/document-runtime/jobs/j"
+      }
+    },
+    "verify-cancel": {
+      "type": "codepuppy.document.runtime.verify.cancel",
+      "ref": {
+        "taskId": "task-1",
+        "sidecarGeneration": 1,
+        "registrationId": "6f0f7a52-0d1c-4d0c-9a44-1c5e9f0e2a11",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "pinId": "libreoffice/darwin-arm64/26.8.3",
+        "pinSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "check-ready": {
+      "type": "codepuppy.document.check-ready",
+      "sidecarGeneration": 1,
+      "check": {
+        "id": "check-1",
+        "location": {
+          "directory": "/u/repo"
+        },
+        "sessionID": "ses_1",
+        "notificationID": "msg_9",
+        "request": {
+          "kind": "docx",
+          "path": "/u/repo/报告.docx",
+          "dpi": 144.5,
+          "templatePath": "/u/repo/模板.docx"
+        },
+        "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "artifact": {
+          "checkId": "check-1",
+          "kind": "docx",
+          "sourcePath": "/u/repo/报告.docx",
+          "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactPath": "/u/repo/报告.docx",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "revision": 0,
+        "state": "admitting"
+      }
+    }
+  }
+}

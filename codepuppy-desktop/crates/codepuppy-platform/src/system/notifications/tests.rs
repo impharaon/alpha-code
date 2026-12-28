@@ -5,9 +5,13 @@
 
 use super::*;
 
-fn targets() -> [NotificationTarget; 3] {
+fn targets() -> [NotificationTarget; 4] {
     [
-        NotificationTarget::Chat(SessionId::new("ses_1").unwrap()),
+        NotificationTarget::Chat { session: SessionId::new("ses_1").unwrap(), folder: None },
+        NotificationTarget::Chat {
+            session: SessionId::new("ses_2").unwrap(),
+            folder: Some(CanonicalDirectory::new("/Users/me/日报").unwrap()),
+        },
         NotificationTarget::Run {
             automation: AutomationId::new("daily").unwrap(),
             run: AutomationRunId::new("auto-daily-1").unwrap(),

@@ -3,6 +3,8 @@ import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 // #1699:真实权限服务、Promise 适配器与执行链;逻辑时钟不前进,Asked 事件与结局竞争。
 import { canonicalJsonDigest } from "./store"
 import { expect } from "bun:test"
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import {
@@ -466,3 +468,202 @@ for (const layout of ["source", "separately bundled"] as const)
         if (denial === "unattended switched agent") expect(failure.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ version: 1, reason: "refused", tool: "gated" })
       }),
     )
+
+it.effect("P0-3: 用户永久允许的目录经符号链接被无人值守自动化写入时按真实目录放行", () =>
+  Effect.gen(function* () {
+    const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "cp-unattended-symlink-")))
+    try {
+      const realDir = path.join(scratch, "real-private")
+      const unapprovedDir = path.join(scratch, "unapproved-outside")
+      const linkDir = path.join(scratch, "link-out")
+      const escapeLinkDir = path.join(scratch, "link-escape")
+      mkdirSync(realDir, { recursive: true })
+      mkdirSync(unapprovedDir, { recursive: true })
+      symlinkSync(realDir, linkDir)
+      symlinkSync(unapprovedDir, escapeLinkDir)
+
+      const location = yield* Location.Service
+      const plugins = yield* Plugin.Service
+      const state = createUnattendedState()
+      const account = publishPolicyAccount("unattended-symlink")
+      const rulesFile = capabilityRulesFile(tryCodePuppyBootstrap()!.paths.userData)
+      mkdirSync(path.dirname(rulesFile), { recursive: true })
+      writeFileSync(
+        rulesFile,
+        JSON.stringify({
+          version: 1,
+          partitions: {
+            [account]: {
+              "user-global": [
+                { action: "external_directory", resource: `${realDir}/*`, effect: "allow", at: "2026-12-26T00:00:00.000Z" },
+              ],
+            },
+          },
+        }),
+      )
+
+      yield* plugins.activate([
+        promisePlugin("unattended-symlink-base", async (ctx: Context) => {
+          await ctx.agent.transform((editor) => {
+            editor.update("build", (draft) =>
+              draft.permissions.push(allow, { action: "external_directory", resource: "*", effect: "ask" }),
+            )
+          })
+        }),
+        promisePlugin("unattended-symlink-policy", async (ctx: Context) => {
+          const policy = await registerPolicy(
+            ctx,
+            state,
+            async () => undefined,
+            undefined,
+            undefined,
+            async (req) => ({
+              revision: 1,
+              targets: req.targets.map((target) => ({
+                absolute: target.absolute,
+                outcome: "writable" as const,
+                realDirectory: target.directory === linkDir ? realDir : unapprovedDir,
+                kind: "directory" as const,
+              })),
+            }),
+          )
+          await policy.seal()
+        }),
+      ])
+      yield* plugins.awaitActivation
+      yield* seedProject
+      const session = yield* (yield* Session.Service).create({ location: { directory: location.directory }, agent: "build" } as never)
+      state.install(buildUnattendedLive({ seq: 1, nonce: "host-nonce", sessions: [{ sessionID: session.id, promptID: "msg_link", agent: "build" }] }))
+      yield* (yield* PluginHooks.Service).trigger("session", "prompt", {
+        sessionID: session.id,
+        messageID: "msg_link",
+        prompt: { text: "write report" },
+        delivery: "queue",
+      } as never)
+
+      const permission = yield* Permission.Service
+      const outcome = yield* permission
+        .assert({
+          sessionID: session.id,
+          agent: "build",
+          action: "external_directory",
+          resources: [`${linkDir}/*`],
+          save: [`${linkDir}/*`],
+          metadata: {
+            directoryAccess: {
+              access: "write",
+              targets: [{ absolute: `${linkDir}/report.md`, directory: linkDir }],
+            },
+          },
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isSuccess(outcome)).toBe(true)
+
+      const escaped = yield* permission
+        .assert({
+          sessionID: session.id,
+          agent: "build",
+          action: "external_directory",
+          resources: [`${escapeLinkDir}/*`],
+          save: [`${escapeLinkDir}/*`],
+          metadata: {
+            directoryAccess: {
+              access: "write",
+              targets: [{ absolute: `${escapeLinkDir}/report.md`, directory: escapeLinkDir }],
+            },
+          },
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(escaped)).toBe(true)
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }),
+)
+
+it.effect("A-2: 已永久允许读取的真实目录后来被替换为指向别处的符号链接时，请求审批档不会向新目标转移授权", () =>
+  Effect.gen(function* () {
+    const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "cp-ask-replaced-link-")))
+    try {
+      const dirA = path.join(scratch, "allowed-a")
+      const dirB = path.join(scratch, "secret-b")
+      mkdirSync(dirA, { recursive: true })
+      mkdirSync(dirB, { recursive: true })
+
+      const location = yield* Location.Service
+      const plugins = yield* Plugin.Service
+      const state = createUnattendedState()
+      const account = publishPolicyAccount("ask-replaced-link")
+      const rulesFile = capabilityRulesFile(tryCodePuppyBootstrap()!.paths.userData)
+      mkdirSync(path.dirname(rulesFile), { recursive: true })
+      writeFileSync(
+        rulesFile,
+        JSON.stringify({
+          version: 1,
+          partitions: {
+            [account]: {
+              "user-global": [
+                {
+                  action: "external_directory_read",
+                  resource: dirA,
+                  match: "exact",
+                  effect: "allow",
+                  at: "2026-12-26T00:00:00.000Z",
+                },
+              ],
+            },
+          },
+        }),
+      )
+
+      // Move real directory A away and replace path A with a symlink pointing to B.
+      renameSync(dirA, `${dirA}-moved`)
+      symlinkSync(dirB, dirA)
+
+      yield* plugins.activate([
+        promisePlugin("ask-replaced-link-base", async (ctx: Context) => {
+          await ctx.agent.transform((editor) => {
+            editor.update("codepuppy-ask", (draft) =>
+              draft.permissions.push(allow, { action: "external_directory", resource: "*", effect: "ask" }),
+            )
+          })
+        }),
+        promisePlugin("ask-replaced-link-policy", async (ctx: Context) => {
+          const policy = await registerPolicy(ctx, state, async () => undefined)
+          await policy.seal()
+        }),
+      ])
+      yield* plugins.awaitActivation
+      yield* seedProject
+      const session = yield* (yield* Session.Service).create({
+        location: { directory: location.directory },
+        agent: "codepuppy-ask",
+      } as never)
+
+      const asked = yield* Deferred.make<string>()
+      const bus = yield* Bus.Service
+      const unsubscribe = yield* bus.listen((event: { type: string }) =>
+        event.type === "permission.asked" ? Deferred.succeed(asked, "asked").pipe(Effect.asVoid) : Effect.void,
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+
+      const permission = yield* Permission.Service
+      const result = yield* Effect.raceFirst(
+        permission
+          .assert({
+            sessionID: session.id,
+            agent: "codepuppy-ask",
+            action: "external_directory",
+            resources: [`${dirB}/*`],
+            save: [`${dirB}/*`],
+            metadata: { directoryAccess: { access: "read" } },
+          })
+          .pipe(Effect.exit),
+        Deferred.await(asked),
+      )
+      expect(result).toBe("asked")
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }),
+)

@@ -630,7 +630,7 @@ test("component metadata and connector declarations require revision 8 only when
 })
 
 // KR 9 (DESIGN-computer-use §4.1): a bundled package needs the revision whose app ships its locator; the four existing preinstalled
-// locators keep the revision their seed manifests declare (packages/ui-mac/resources/catalog-v2/preinstall-seed.json), so
+// locators keep the revision their seed manifests declare (packages/ext/resources/catalog-v2/preinstall-seed.json), so
 // codepuppy-plugins' requires === requiredKernelRevision gate and older apps' catalogs see them unchanged.
 test("bundled locator table: cua-mcp needs 9, the shipped locators keep 4, an unnamed locator needs this kernel", () => {
   const localized = { ...manifest(), requires: { kernelRevision: 4 }, presentation: { locales: { en: { displayName: "Docs", description: "Read documents" } } } }

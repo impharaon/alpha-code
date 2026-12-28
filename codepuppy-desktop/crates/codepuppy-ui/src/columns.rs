@@ -118,19 +118,26 @@ impl Columns {
         }
     }
 
+    /// The sidebar is as the user left it the last time: closed or not, and `width` wide if they sized it.
+    pub fn arrange_sidebar(&mut self, is_closed: bool, width: Option<f32>) {
+        self.is_sidebar_closed = is_closed;
+        self.sidebar_width = width.unwrap_or(SIDEBAR_DEFAULT_WIDTH).max(SIDEBAR_MIN_WIDTH);
+    }
+
     /// The user drags `column` to `width`, and gets as much of it as the window has room for. A window made
-    /// narrower later shows it narrower and does not change that.
-    pub fn resize(&mut self, column: Column, width: f32) {
+    /// narrower later shows it narrower and does not change that. Whether the user has it another way now.
+    pub fn resize(&mut self, column: Column, width: f32) -> bool {
         // The rail stands beside the chat alone, and what the sidebar can have is the same everywhere.
         let width = width.round().min(self.most(column, true));
         if width == self.width(column, true) {
             // It is that wide, or would be wider than a window this narrow shows.
-            return;
+            return false;
         }
         match column {
             Column::Sidebar => self.sidebar_width = width.max(SIDEBAR_MIN_WIDTH),
             Column::Rail => self.rail_width = width.max(RAIL_MIN_WIDTH),
         }
+        true
     }
 
     /// The window is `width` wide now. A column folds when its room is just gone: one the user opened in a
@@ -294,6 +301,12 @@ mod tests {
         window.resize(Column::Sidebar, 380.0);
         window.fit(1600.0);
         assert_eq!(window.width(Column::Sidebar, true), 500.0, "it was at its most, which is no new width");
+
+        let mut next = columns(900.0);
+        next.arrange_sidebar(false, Some(500.0));
+        assert_eq!(next.width(Column::Sidebar, true), 372.0);
+        next.fit(1600.0);
+        assert_eq!(next.width(Column::Sidebar, true), 500.0, "as the user left it the last time");
     }
 
     #[test]

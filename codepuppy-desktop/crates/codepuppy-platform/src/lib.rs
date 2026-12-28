@@ -6,23 +6,37 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::AccountEpoch;
 
+pub mod addon_runners;
+pub mod applications;
+pub mod assets;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
 pub mod data_root;
+pub mod disk_image;
+pub mod docker;
 mod ed25519;
 pub mod fence;
 pub mod filesystem;
+pub mod foreign_sources;
 pub mod fs_identity;
 pub mod hardening;
+pub mod line_server;
+pub mod login_shell;
 pub mod network;
+pub mod own_files;
+pub mod package_managers;
 pub mod packaging;
+pub mod preview_read;
 pub mod process;
+pub mod programs;
 pub mod proxy;
 pub mod pty;
 pub mod redaction;
 pub mod release_manifest;
 pub mod repository;
+pub mod rpc_child;
+pub mod running_programs;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
@@ -37,8 +51,8 @@ pub use credentials::{
 };
 pub use crypto::{OsSecretSource, SecretSource};
 pub use data_root::{
-    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
-    xdg_environment,
+    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, UserFolders, default_data_root, native_data_dir,
+    prepare_channel_root, updates_dir, user_folders, user_home,
 };
 pub use ed25519::Ed25519Verifier;
 pub use fence::{
@@ -46,37 +60,48 @@ pub use fence::{
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
 pub use filesystem::{
-    DEFAULT_PREVIEW_CHUNK_BYTES, PlatformFolderGit, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory,
+    DEFAULT_PREVIEW_CHUNK_BYTES, PlacesSought, PlatformFolderGit, PlatformWorkspaceFs, find_place, make_directory,
+    own_folder, plan_directory, planned_path, restat_directory, restat_within,
 };
+pub use foreign_sources::ForeignSourceEnv;
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
     resolve_contained_file,
 };
 pub use hardening::{
-    owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
-    windows_owner_only_acl_args,
+    exchange, make_executable, owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner,
+    sync_directory, windows_owner_only_acl_args,
 };
+pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
-    CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
-    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
-    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+    CurlFileFetcher, CurlHttpsClient, EndpointSource, FileFetch, FileFetchFailure, FileFetchPort, HttpExchangePort,
+    HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, ModelApi, PlatformAccountGateway,
+    PlatformCloudTransport, PlatformModelCatalog, ProbeFailure, ProbeTarget, ReconcileEndpoint, RequestError,
+    ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+};
+pub use package_managers::{
+    EnginePackageManagers, HomebrewInstallation, PackageLease, PackageManagerSetup, PackageManagers, PackageStop,
+    PlannedCommand, PlannedKind,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
+    installed_program, own_executable, packaged_resources,
 };
+pub use preview_read::PlatformPreviewReader;
 pub use process::{
-    ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
+    EndState, ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError,
+    SupervisedId,
 };
 pub use proxy::{
-    EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
-    PluginMcpConnector, ProxyFence, parse_request_head,
+    EgressDecision, EgressDecisionPort, EgressOutcome, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict,
+    LoopbackEndpoint, PluginMcpConnector, ProxyFence, parse_request_head,
 };
 pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
-pub use repository::VersionControl;
+pub use repository::{Unanswered, VersionControl};
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
 pub use single_instance::{
     ArrivedLaunch, HandedLaunch, InstanceClaim, LaunchReceipt, PendingLaunch, RootOwnership, RunningInstance,

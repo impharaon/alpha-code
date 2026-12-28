@@ -30,7 +30,7 @@ mock.module("./codepuppy-auth", () => ({
   refreshTokens: async () => ({ outcome: "transient-failure", generation: 0 }),
 }))
 
-const signedSnapshot = (await import("../../resources/catalog-v2/snapshot.json")).default
+const signedSnapshot = (await import("../../../ext/resources/catalog-v2/snapshot.json")).default
 const { channelBaseUrl, setCatalogChannelDefaultFetch } = await import("./catalog-channels")
 const { catalogChannelFetch } = await import("./main-cloud-http")
 type Snapshot = import("./catalog-channels").SignedCatalogSnapshot

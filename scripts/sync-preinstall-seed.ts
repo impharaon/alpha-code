@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 // `#1889` §4.4 item 3: maintainer-only lock update. Takes one codepuppy-plugins release (downloaded with gh, or a local
 // release directory), verifies it, and rewrites the preinstall seed committed into the app:
-//   packages/ui-mac/resources/first-party-plugins.lock.json
-//   packages/ui-mac/resources/catalog-v2/preinstall-seed.json
-//   packages/ui-mac/resources/catalog-v2/packages/<id>-<sha256>.zip
+//   packages/ext/resources/first-party-plugins.lock.json
+//   packages/ext/resources/catalog-v2/preinstall-seed.json
+//   packages/ext/resources/catalog-v2/packages/<id>-<sha256>.zip
 // The build never needs cross-repository credentials: it ships what this script committed.
 //
 //   bun scripts/sync-preinstall-seed.ts --release <tag>
@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { FIRST_PARTY_LOCK_PATH, FIRST_PARTY_RELEASE_REPOSITORY, PREINSTALL_SEED_PATH, SEED_ZIP_DIR, seedFromRelease, verifyPreinstallSeedIntegrity, type SeedFromRelease } from "../packages/ui-mac/src/main/first-party-seed"
 
-const RESOURCES = resolve(import.meta.dir, "../packages/ui-mac/resources")
+const RESOURCES = resolve(import.meta.dir, "../packages/ext/resources")
 
 /** Writes the seed, lock and ZIP set; removes ZIPs the new lock no longer pins. Returns the integrity problems after writing. */
 export function writePreinstallSeed(resourcesRoot: string, result: SeedFromRelease) {

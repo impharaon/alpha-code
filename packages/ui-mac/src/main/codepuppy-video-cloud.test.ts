@@ -1,12 +1,12 @@
 import { Flock } from "@opencode/util/flock"
-import { preparedVideoPath } from "../../resources/video-mcp/prepare"
+import { preparedVideoPath } from "../../../ext/resources/video-mcp/prepare"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdtemp, mkdir, copyFile, realpath, rm, readFile, readdir, symlink } from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
 import { createMainVideoService } from "./codepuppy-video-cloud"
 import { createMainUploadService } from "./codepuppy-upload"
-import { fileDigest, publish, writeJson } from "../../resources/video-mcp/cache"
+import { fileDigest, publish, writeJson } from "../../../ext/resources/video-mcp/cache"
 import type { VideoCall, VideoCloudRequest, VideoCloudState } from "../../../ext/host/shared/video-understanding"
 import type { CloudJobStatus } from "../preload/types"
 import { decodeContract } from "@codepuppy/contracts-consumer"
@@ -446,7 +446,7 @@ test("a start receipt lost before the first query never subscribes or prevents a
 
 test("cancel intent remains durable when full-body progress persistence is still in flight",async()=>{
  const {spyOn}=await import("bun:test")
- const cache=await import("../../resources/video-mcp/cache")
+ const cache=await import("../../../ext/resources/video-mcp/cache")
  const write=cache.writeJson,blocked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),persisted=Promise.withResolvers<void>(),response=Promise.withResolvers<void>()
  let held=false
  const spy=spyOn(cache,"writeJson").mockImplementation(async(file,value)=>{

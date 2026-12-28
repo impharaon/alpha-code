@@ -13,7 +13,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-res="$root/packages/ui-mac/resources"
+res="$root/packages/ext/resources"
 # `#1115`:频道图标是**生成物** —— scripts/copy-icons.ts 在 prebuild 里把
 # codepuppy-desktop/apps/desktop/icons/<channel>/ 铺进 $res/icons,内容随 OPENCODE_CHANNEL 变,已移出版本控制。
 # CI 的 seed-assets job 跑的是裸 checkout(不构建)⇒ 本守卫只能断言它的**输入**。
@@ -40,7 +40,7 @@ for retired in bundled-packages skills agents factory-skills; do
   if [ -e "$res/$retired" ]; then echo "::error::#1889/#1895: retired resources/$retired reappeared"; fail=1; fi
 done
 need_file "$res/NOTICE.txt"               # B15 MIT / third-party attribution — license compliance
-need_file "$res/entitlements.plist"       # mac signing entitlements
+need_file "$root/packages/ui-mac/resources/entitlements.plist"       # mac signing entitlements
 # `#1115`:此处原为 `need_file "$res/icons/icon.icns"`,而那份字节是 copy-icons.ts 的产物。
 # 移出版本控制后它在裸 checkout 上不存在,断言产物会让这道门恒红;改断言**输入**,
 # 并按频道逐个点名 —— 原来只罩得住「碰巧躺在 resources/ 里的那一个频道」。
@@ -53,7 +53,7 @@ done
 # 离线 seed(内置 catalog 快照)或 package:office 里 office-docs 技能的推荐面。社区 Excel 不再有审计锁定安装路径:
 # Desktop 的随包退役事实必须在场,出厂技能必须明说不可安装。签名快照在 alpha-web#155
 # 落地前可以如实保留 mcp:excel 字节;快照只能由 sync-catalog-snapshot.mjs 刷新,本守卫不改写它。
-seed_catalog="$root/packages/ui-mac/resources/catalog-v2/snapshot.json"
+seed_catalog="$root/packages/ext/resources/catalog-v2/snapshot.json"
 # `#1895`:office-docs 的 SKILL.md 只在 package:office 种子 ZIP 里;按清单树解包(逐文件核对摘要)后读出来再判。
 office_skill="$(mktemp "${TMPDIR:-/tmp}/office-docs-skill.XXXXXX")"
 trap 'rm -f "$office_skill"' EXIT

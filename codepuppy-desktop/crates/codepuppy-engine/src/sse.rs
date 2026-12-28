@@ -12,16 +12,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, SessionId, ToolOrigin,
+    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, PartId, SessionId,
+    ToolAuthority, ToolOrigin,
 };
 use codepuppy_contracts::primitives::EpochFence;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
+use codepuppy_session::Helper;
 use codepuppy_session::timeline::LiveEvent;
+use serde::Deserialize;
 
 use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
 use crate::connection::DirectoryRefusal;
+use crate::session_shapes::tool_part_id;
 
+mod phase;
 pub(crate) mod projector;
 
 use self::projector::EventProjector;
@@ -131,6 +136,8 @@ pub struct EngineApproval {
     pub directory: Result<CanonicalDirectory, DirectoryRefusal>,
     pub action: String,
     pub resources: Vec<String>,
+    /// What "always allow" saves for this request, as the engine stated it (`save` of `Permission.Request`).
+    pub save: Vec<String>,
     /// The tool call that asks.
     pub source: Option<ApprovalSource>,
     /// What the tool added, as the engine sent it.
@@ -147,16 +154,53 @@ impl EngineApproval {
         named.filter_map(canonical_identity).next()
     }
 
+    /// Whether the request is on the identity axis (`metadata.policy` present as an object).
+    pub fn has_policy(&self) -> bool {
+        self.metadata.get("policy").is_some_and(serde_json::Value::is_object)
+    }
+
     /// Why the gate of the extension asks (`askedBy`, `packages/ext/src/policy/gate.ts`). `None` when it is
     /// not the gate that asks; what it says that this build does not know is [`AskedBy::Unknown`].
     pub fn asked_by(&self) -> Option<AskedBy> {
-        self.metadata.get("policy")?;
+        if !self.has_policy() {
+            return None;
+        }
         Some(match self.gate("askedBy") {
             Some("policy") => AskedBy::Policy,
             Some("ruleset") => AskedBy::Rule,
             Some("install") => AskedBy::Install,
             _ => AskedBy::Unknown,
         })
+    }
+
+    /// The canonical tool identity carried by `metadata.policy.canonical`, when present.
+    pub fn policy_canonical(&self) -> Option<&str> {
+        self.gate("canonical").filter(|value| !value.trim().is_empty())
+    }
+
+    /// The binding digest carried by `metadata.policy.bindingDigest`, when present.
+    pub fn binding_digest(&self) -> Option<&str> {
+        self.gate("bindingDigest").filter(|value| !value.trim().is_empty())
+    }
+
+    /// Who brings the tool, as the extension found it from the files of its server and states it with every request
+    /// (`confirm` of `packages/ext/src/policy/gate.ts`, and the evaluation of the others in `index.ts`). Nobody is
+    /// vouched for where it says nothing this build knows.
+    pub fn authority(&self) -> ToolAuthority {
+        let said = self.metadata.get("authority").and_then(|said| ToolAuthority::deserialize(said).ok());
+        said.unwrap_or(ToolAuthority::NotAsserted)
+    }
+
+    /// The project directory carried by `metadata.policy.directory`, when present.
+    pub fn policy_directory(&self) -> Option<&str> {
+        self.gate("directory").filter(|value| !value.trim().is_empty())
+    }
+
+    /// Whether a shell is to run what this names: the engine asks for its own action, the gate of the extension
+    /// by the name of the tool.
+    pub fn is_of_a_shell(&self) -> bool {
+        self.action == "shell"
+            || matches!(self.tool(), Some((ToolOrigin::Builtin, tool)) if tool.as_str().ends_with(":shell"))
     }
 
     fn gate(&self, field: &str) -> Option<&str> {
@@ -210,6 +254,13 @@ pub struct ApprovalSource {
     pub call: String,
 }
 
+impl ApprovalSource {
+    /// The part that shows the call in its chat.
+    pub fn part(&self) -> Option<PartId> {
+        PartId::new(tool_part_id(&self.call)).ok()
+    }
+}
+
 /// A question of a connector or a hook that the engine waits for an answer to (`form.*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineElicitation {
@@ -249,10 +300,12 @@ pub enum EngineLiveNotification {
         session: SessionId,
     },
     ApprovalAsked(EngineApproval),
-    /// The request was answered, here or by another client.
+    /// The request was answered, here or by another client, or nobody did in time.
     ApprovalSettled {
         request: ApprovalRequestId,
         session: SessionId,
+        /// Whether the call goes on; `None` when the engine does not say so in a word this build knows.
+        is_allowed: Option<bool>,
     },
     ElicitationAsked(EngineElicitation),
     /// Nobody waits for the answer any more: it was given, here or by another client, or the question was
@@ -278,6 +331,22 @@ pub enum EngineLiveNotification {
     },
     /// The registered models may have changed.
     ModelsChanged,
+    /// A connector does not work as it did: the engine is to be asked how they are.
+    ConnectorsChanged,
+    /// A conversation or a project came or went that no event here describes: they are to be listed again.
+    ChatsChanged,
+    /// The engine made a session that works for another one.
+    HelperStarted(Helper),
+    /// The conversation `session` is called `name` from now on.
+    ChatRenamed {
+        session: SessionId,
+        name: String,
+    },
+    /// The conversation `session` was deleted or put away.
+    ChatGone {
+        session: SessionId,
+        is_deleted: bool,
+    },
     /// Nothing follows.
     Closed {
         reason: SubscriptionEnd,
@@ -598,7 +667,11 @@ impl Shared {
     }
 
     fn deliver(&self, frame: &SseFrame) {
-        let event = serde_json::from_str::<serde_json::Value>(&frame.data).unwrap_or_default();
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+            // Nobody knows what it said, so it is missing like one that never came.
+            let cursor = lock(&self.state).cursor.clone();
+            return self.publish(&EngineLiveNotification::GapDetected { cursor });
+        };
         // The engine sends no `id:` lines today; its events carry their id themselves.
         let id = frame.id.as_deref().or_else(|| event.get("id").and_then(serde_json::Value::as_str));
         let projected = lock(&self.projector).project(&event);

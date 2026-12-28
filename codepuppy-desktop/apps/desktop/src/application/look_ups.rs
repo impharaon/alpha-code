@@ -51,7 +51,7 @@ impl HostCore {
         if self.kernel.is_over {
             return Err(TaskSubmitError::Superseded);
         }
-        let (ticket, work) = self.ticketed(job.into(), false);
+        let (ticket, work) = self.ticketed(job.into());
         self.kernel.look_ups.waiting.push_back(Waiting { of, ticket, work });
         self.begin_look_ups();
         Ok(())
@@ -100,7 +100,7 @@ impl HostCore {
     pub(super) fn finish_look_ups(&mut self) {
         while self.kernel.lanes.request.iter().any(|lane| lane.pending() > 0) {
             for lane in LaneName::REQUESTS {
-                let ended = self.lane(lane).finish();
+                let ended = self.kernel.lane(lane).finish();
                 self.absorb_jobs(ended);
             }
         }

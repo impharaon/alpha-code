@@ -2,7 +2,7 @@ import type { EnginePurpose } from "../../../ext/host/shared/host-code"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import type { ManagedPinnedFilesResult } from "@opencode/util/codepuppy-connector-launch"
 import type { PinnedFileId } from "@opencode/util/codepuppy-pinned-files"
-import { codecExecutable, codecRecipeId } from "../../resources/video-mcp/assets"
+import { codecExecutable, codecRecipeId } from "../../../ext/resources/video-mcp/assets"
 import { VIDEO_DECLARATION_ID } from "../../../ext/host/shared/video-service"
 const environments = new Map<EnginePurpose, { root: string | undefined; ffprobe: ((signal: AbortSignal) => Promise<string | undefined>) | undefined }>()
 /**

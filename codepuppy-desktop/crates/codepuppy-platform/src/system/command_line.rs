@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::SystemFailure;
 use super::new_file::put_in_place;
@@ -31,10 +32,10 @@ pub trait CommandLinePort: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandLineState {
-    /// `on_path` is false when a terminal does not look in its folder.
+    /// `on_path` is whether a terminal looks in its folder. `None` when the shell of the user did not say.
     Ready {
         file: PathBuf,
-        on_path: bool,
+        on_path: Option<bool>,
     },
     Missing,
     /// It is ours, but opens another copy of the application or cannot be run.
@@ -43,21 +44,28 @@ pub enum CommandLineState {
     Taken(PathBuf),
 }
 
+/// The `PATH` of a terminal, as it is now. `None` when nobody can say.
+type SearchPath = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The script in the folder for the programs of one user.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CommandLineTool {
     bundle: Option<PathBuf>,
     folder: PathBuf,
-    search_path: String,
+    search_path: SearchPath,
 }
 
 impl CommandLineTool {
-    /// `program` is the running application, `folder` is `~/.local/bin` and `search_path` the `PATH` of a
-    /// terminal.
-    pub fn new(program: &Path, folder: PathBuf, search_path: String) -> Self {
+    /// `program` is the running application, `folder` is `~/.local/bin` and `search_path` says the `PATH` of a
+    /// terminal, which nobody asks for while there is no command.
+    pub fn new(
+        program: &Path,
+        folder: PathBuf,
+        search_path: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
         let is_bundle = |part: &&Path| part.extension().is_some_and(|extension| extension == "app");
         let bundle = program.ancestors().find(is_bundle).filter(|_| host_target() == HostTarget::MacOs);
-        Self { bundle: bundle.map(Path::to_path_buf), folder, search_path }
+        Self { bundle: bundle.map(Path::to_path_buf), folder, search_path: Arc::new(search_path) }
     }
 
     fn file(&self) -> PathBuf {
@@ -95,7 +103,8 @@ impl CommandLinePort for CommandLineTool {
         match there.filter(|text| text.lines().any(|line| line == MARKER)) {
             None => Ok(CommandLineState::Taken(file)),
             Some(ours) if ours == script && is_runnable(&file) => {
-                let on_path = std::env::split_paths(&self.search_path).any(|folder| folder == self.folder);
+                let looks_there = |path: String| std::env::split_paths(&path).any(|folder| folder == self.folder);
+                let on_path = (self.search_path)().map(looks_there);
                 Ok(CommandLineState::Ready { file, on_path })
             }
             Some(_) => Ok(CommandLineState::Broken),
@@ -170,7 +179,9 @@ mod tests {
 
         fn tool(&self, application: &str) -> CommandLineTool {
             let search_path = format!("/usr/bin:{}", self.folder().display());
-            CommandLineTool::new(&self.0.join(application).join("Contents/MacOS/x"), self.folder(), search_path)
+            CommandLineTool::new(&self.0.join(application).join("Contents/MacOS/x"), self.folder(), move || {
+                Some(search_path.clone())
+            })
         }
 
         fn allow(&self, file: &Path, mode: u32) {
@@ -193,14 +204,17 @@ mod tests {
         old.install().unwrap();
         assert_eq!(tool.state(), Ok(CommandLineState::Broken), "it opens another copy");
         tool.install().unwrap();
-        let ready = Ok(CommandLineState::Ready { file: file.clone(), on_path: true });
+        let ready = Ok(CommandLineState::Ready { file: file.clone(), on_path: Some(true) });
         assert_eq!(tool.state(), ready);
         home.allow(&file, 0o644);
         assert_eq!(tool.state(), Ok(CommandLineState::Broken), "it cannot be run");
         tool.install().unwrap();
         assert_eq!(tool.state(), ready);
-        let elsewhere = CommandLineTool { search_path: String::from("/usr/bin:/bin"), ..tool.clone() };
-        assert_eq!(elsewhere.state(), Ok(CommandLineState::Ready { file, on_path: false }));
+        for (said, on_path) in [(Some("/usr/bin:/bin"), Some(false)), (None, None)] {
+            let search_path = Arc::new(move || said.map(str::to_owned));
+            let elsewhere = CommandLineTool { search_path, ..tool.clone() };
+            assert_eq!(elsewhere.state(), Ok(CommandLineState::Ready { file: file.clone(), on_path }));
+        }
         tool.remove().unwrap();
         tool.remove().unwrap();
         assert_eq!(tool.state(), Ok(CommandLineState::Missing));
@@ -223,7 +237,7 @@ mod tests {
         home.allow(&home.folder(), 0o500);
         assert_eq!(tool.install(), Err(SystemFailure::NotPermitted));
         home.allow(&home.folder(), 0o700);
-        let bare = CommandLineTool::new(&home.0.join("target/debug/x"), home.folder(), String::new());
+        let bare = CommandLineTool::new(&home.0.join("target/debug/x"), home.folder(), || None);
         assert_eq!(bare.state(), Err(SystemFailure::Unsupported), "no bundle to open");
     }
 

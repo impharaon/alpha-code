@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::primitives::Redacted;
 use serde_json::{Map, Value, json};
 
+use crate::foreign_import::FOREIGN_FINGERPRINT_OPTION;
+
 /// What an option takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingKind {
@@ -52,6 +54,20 @@ pub struct EnteredSettings {
     pub options: BTreeMap<String, Value>,
     /// By the id the definition gives each credential.
     pub secrets: BTreeMap<String, Redacted<String>>,
+}
+
+impl EnteredSettings {
+    /// What is saved of it, each option as JSON, for a package that has the options `kept`. One that was imported from
+    /// another tool is by a credential the user entered no longer what it was there, so what it was compared by goes.
+    pub fn saved_over(
+        self,
+        kept: &BTreeMap<String, Value>,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, Redacted<String>>) {
+        let imported = Some(FOREIGN_FINGERPRINT_OPTION.to_owned()).filter(|own| kept.contains_key(own));
+        let imported = imported.filter(|_| !self.secrets.is_empty()).map(|own| (own, json!("")));
+        let options = self.options.into_iter().chain(imported);
+        (options.map(|(option, value)| (option, value.to_string())).collect(), self.secrets)
+    }
 }
 
 fn text(value: &Value, field: &str) -> String {
@@ -178,6 +194,9 @@ pub fn read_entered(
             }
             Kept::Secret { id, option } => {
                 let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+                if value.len() > crate::secrets::MAX_SECRET_BYTES {
+                    return Err(invalid());
+                }
                 if let Some(option) = option {
                     entered.options.insert(option.clone(), json!({ "secret": id }));
                 }
@@ -257,5 +276,27 @@ mod tests {
             assert_eq!(refused, Err(SettingRefusal::Invalid("Limit".to_owned())), "{wrong}");
         }
         assert_eq!(read(&[("option:gone", "x")]), Err(SettingRefusal::Unknown));
+        let exact_max = "k".repeat(crate::secrets::MAX_SECRET_BYTES);
+        assert!(read(&[("option:key", &exact_max)]).is_ok());
+        let too_large = "k".repeat(crate::secrets::MAX_SECRET_BYTES + 1);
+        assert_eq!(read(&[("option:key", &too_large)]), Err(SettingRefusal::Invalid("Key".to_owned())));
+    }
+
+    #[test]
+    fn a_key_of_the_users_own_ends_what_an_import_was_compared_by() {
+        let (options, secrets) = package();
+        let all = settings(Some(&options), &secrets);
+        let imported = BTreeMap::from([(FOREIGN_FINGERPRINT_OPTION.to_owned(), json!("ab"))]);
+        let saved = |key: &str, typed: &str, kept: &BTreeMap<String, Value>| {
+            let typed = BTreeMap::from([(key.to_owned(), Redacted::new(typed.to_owned()))]);
+            read_entered(&all, &typed).unwrap().saved_over(kept).0
+        };
+        let row = |option: &str, value: &str| (option.to_owned(), value.to_owned());
+        assert_eq!(
+            saved("secret:need_own", "mine", &imported),
+            BTreeMap::from([row(FOREIGN_FINGERPRINT_OPTION, "\"\"")])
+        );
+        assert_eq!(saved("secret:need_own", "mine", &BTreeMap::new()), BTreeMap::new(), "this one was not imported");
+        assert_eq!(saved("option:limit", "20", &imported), BTreeMap::from([row("limit", "20")]));
     }
 }

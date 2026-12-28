@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtemp, copyFile, rm, writeFile, readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { sourceOf, requireRange, sourceFile, mediaInfo } from "../../resources/video-mcp/source"
-import { fail, mediaFailure, type VideoRuntime } from "../../resources/video-mcp/runtime"
+import { sourceOf, requireRange, sourceFile, mediaInfo } from "../../../ext/resources/video-mcp/source"
+import { fail, mediaFailure, type VideoRuntime } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-source-"))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -45,7 +45,7 @@ test("a real failing probe distinguishes truncated known media from a plain text
 })
 
 test("source read-modify-write serializes concurrent alias updates",async()=>{
- const {updateSource}=await import("../../resources/video-mcp/source")
+ const {updateSource}=await import("../../../ext/resources/video-mcp/source")
  const source=await sourceOf({kind:"path",path:path.join(import.meta.dir,"fixtures/video/speech-en.wav")},runtime)
  const count=source.aliases.length,gate=Promise.withResolvers<void>(),entered=Promise.withResolvers<void>()
  const first=updateSource(source.sourceId,runtime,async current=>{entered.resolve();await gate.promise;return {...current!,aliases:[...current!.aliases,{path:"first-alias",identity:"first"}]}})

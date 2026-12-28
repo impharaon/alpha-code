@@ -72,7 +72,7 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
     expect(result.ok).toBe(true)
     const command = server.command as string[]
     expect(command.at(-1)).toBe(WORKSPACE_MARKER)
-    expect(command.at(-3)).toBe(fs.realpathSync(path.resolve(import.meta.dir, "../../resources/office-mcp/server.py")))
+    expect(command.at(-3)).toBe(fs.realpathSync(path.resolve(import.meta.dir, "../../../ext/resources/office-mcp/server.py")))
   })
 
   test("remote configs fail closed; a concrete or missing workspace argument is replaced by the marker (card tokens are not consumed, #1564)", () => {
@@ -97,7 +97,7 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
   // #1564 AC1:alpha-web 签名目录里的四张卡片今天仍是 uv 命令(样本 = test-fixtures/catalog-v2/producer.json 的
   // installSpec.command,经 planner 把 {codepuppyResources} 解成资源根之后交给本闸)。落盘的只能是 main 模板。
   test("a catalog card that still carries the uv command persists main's bundled-runtime template", () => {
-    const resources = fs.realpathSync(path.resolve(import.meta.dir, "../../resources"))
+    const resources = fs.realpathSync(path.resolve(import.meta.dir, "../../../ext/resources"))
     const cards = {
       word: ["uv", "run", "--no-project", "--with", "python-docx==1.2.0", `${resources}/office-mcp/server.py`, "word", "{workspace}"],
       excel: ["uv", "run", "--no-project", "--with", "openpyxl==3.1.5", `${resources}/office-mcp/server.py`, "excel", "{workspace}"],
@@ -118,7 +118,7 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
 // 没有 bin/python3。写进命令的、就绪判断查的,都是这台机器上真有的那一个。
 describe("Office runtime interpreter per platform", () => {
   test("on Windows the written command runs office-runtime/python.exe and passes the safety check", () => {
-    const resources = fs.realpathSync(path.resolve(import.meta.dir, "../../resources"))
+    const resources = fs.realpathSync(path.resolve(import.meta.dir, "../../../ext/resources"))
     const server = { type: "local", command: codepuppyOfficeInstallCommand("word") } as Record<string, unknown>
     expect(applyMcpWritePolicy("codepuppy-word", server, "win32").ok).toBe(true)
     expect((server.command as string[])[0]).toBe(path.join(resources, "office-runtime", "python.exe"))
@@ -153,7 +153,7 @@ describe("Office runtime interpreter per platform", () => {
 // digest 必须与命令里那个被解出来的路径**同一次**取得,否则中间还留着一个「解的是 A、哈的是 B」
 // 的缝。
 describe("REQ-105 #319 — bundled Office artifact digest", () => {
-  const bundledServer = path.resolve(import.meta.dir, `../../resources/${BUNDLED_OFFICE_SERVER_PATH}`)
+  const bundledServer = path.resolve(import.meta.dir, `../../../ext/resources/${BUNDLED_OFFICE_SERVER_PATH}`)
 
   test("a passing Alpha Office verdict carries the content address of the bytes it just canonicalized", () => {
     const server = { type: "local", command: codepuppyOfficeInstallCommand("excel") } as Record<string, unknown>

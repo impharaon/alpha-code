@@ -7,7 +7,8 @@ import { promisify } from "node:util"
 import { Arch, type Configuration, type MacOsTargetName } from "electron-builder"
 
 import { assertMacTargetArch, resolveMacTargetArch } from "./scripts/target-arch"
-import { bundledRuntimes, type DesktopTarget } from "./scripts/bundled-runtimes.manifest"
+import type { DesktopTarget } from "../ext/host/shared/desktop-target"
+import { bundledRuntimes } from "./scripts/bundled-runtimes.manifest"
 import { bundledResourceMappings, verifyBundledRuntimes } from "./scripts/bundled-runtimes"
 import { assertReleaseSource } from "./scripts/release-source"
 import { isReleaseBuild } from "./scripts/build-identity"
@@ -110,7 +111,7 @@ const packedResources = (
 const getBase = (appId: string): Configuration => ({
   artifactName: `${RELEASE_FILE}-\${os}-\${arch}.\${ext}`,
   // MIT requires OpenCode's copyright + permission notice ship with the app (B15 / D10);
-  // full text in resources/NOTICE.txt, also surfaced via app.setAboutPanelOptions.
+  // full text in packages/ext/resources/NOTICE.txt, also surfaced via app.setAboutPanelOptions.
   copyright: "© 2025 opencode (MIT). Code Puppy fork build.",
   directories: {
     output: "dist",
@@ -162,9 +163,9 @@ const getBase = (appId: string): Configuration => ({
     signIgnore: [`/codepuppy-fence/${PACKAGE_MANAGER_HELPER}$`],
     identity: shouldSign ? (process.env.CODEPUPPY_SIGN_IDENTITY ?? undefined) : "-",
     sign: async (options) => {
-      const { finalizeVideoSignatures } = await import("./scripts/video-runtime-artifacts")
-      const { connectorNodeSigningOptions, finalizeLauncherSignatures } = await import("./src/shared/connector-launchers-manifest")
-      const { cuaDriverSigningOptions, finalizeCuaSignatures } = await import("./scripts/build-cua-runtime")
+      const { finalizeVideoSignatures } = await import("../ext/scripts/video-runtime-artifacts")
+      const { connectorNodeSigningOptions, finalizeLauncherSignatures } = await import("../ext/host/shared/connector-launchers-manifest")
+      const { cuaDriverSigningOptions, finalizeCuaSignatures } = await import("../ext/scripts/cua-runtime-artifacts")
       // Resolve through the declared electron-builder dependency; retain its
       // signer, identity, entitlements, retry policy and child-before-parent order.
       const require = createRequire(import.meta.url)
@@ -178,10 +179,10 @@ const getBase = (appId: string): Configuration => ({
             finalizeVideoSignatures(path.join(options.app, "Contents/Resources"))
             finalizeCuaSignatures(path.join(options.app, "Contents/Resources"), "darwin")
           }
-          const node = connectorNodeSigningOptions(file, options.app, path.join(packageDir, "resources/connector-node-entitlements.plist"))
+          const node = connectorNodeSigningOptions(file, options.app, path.join(packageDir, "../ext/resources/connector-node-entitlements.plist"))
           if (node) return { ...options.optionsForFile?.(file), ...node }
           // DESIGN-computer-use §6: the bundled cua-driver carries only Apple Events (browser/app automation), not the host's set.
-          const cua = cuaDriverSigningOptions(file, options.app, path.join(packageDir, "resources/cua-driver-entitlements.plist"))
+          const cua = cuaDriverSigningOptions(file, options.app, path.join(packageDir, "../ext/resources/cua-driver-entitlements.plist"))
           if (cua) return { ...options.optionsForFile?.(file), ...cua }
           return options.optionsForFile?.(file) ?? {}
         },
@@ -235,9 +236,9 @@ const getBase = (appId: string): Configuration => ({
     const resourcesDir = packedResources(context, target)
     if (target.platform === "win32") {
       // Windows has no parent resource seal: refresh the inventories here; on macOS the sign callback does it before the outer seal.
-      const { finalizeVideoSignatures } = await import("./scripts/video-runtime-artifacts")
-      const { finalizeLauncherSignatures } = await import("./src/shared/connector-launchers-manifest")
-      const { finalizeCuaSignatures } = await import("./scripts/build-cua-runtime")
+      const { finalizeVideoSignatures } = await import("../ext/scripts/video-runtime-artifacts")
+      const { finalizeLauncherSignatures } = await import("../ext/host/shared/connector-launchers-manifest")
+      const { finalizeCuaSignatures } = await import("../ext/scripts/cua-runtime-artifacts")
       finalizeLauncherSignatures(resourcesDir)
       finalizeVideoSignatures(resourcesDir)
       finalizeCuaSignatures(resourcesDir, "win32")

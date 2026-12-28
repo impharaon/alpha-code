@@ -155,15 +155,27 @@ async function generatedImageBytes(claim: { path: string; sha256: string }): Pro
 const withContent = (message: MessageLike, content: unknown[]) => new message.constructor({ ...message, content })
 
 export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
-  /** 自动转写不是工具调用:挂在本次请求的会话上,调用标识写明是自动识图(main 只用它记日志)。 */
-  const autoCall = (sessionID: string): CloudCallContext => ({
+  /** 自动转写不是工具调用:按原回合与图片哈希生成稳定调用身份,交由 cloud 域去重与对账。 */
+  const autoCall = (sessionID: string, originTurn = 0, imageHash?: string): CloudCallContext => ({
     directory: deps.directory,
     sessionID,
     agent: "codepuppy-auto-vision",
-    callID: "auto-vision",
-    messageID: "auto-vision",
+    callID: imageHash ? `auto-vision:${originTurn}:${imageHash.slice(0, 16)}` : "auto-vision",
+    messageID: originTurn > 0 ? `turn-${originTurn}` : "auto-vision",
   })
   const sessions = new Map<string, VisionSession>()
+  let accountEpoch = 0
+  let wasReady = false
+  const currentAccountKey = (): string => {
+    const state = deps.bridge.cloudAccess()?.state
+    if (state === "ready") {
+      wasReady = true
+    } else if (wasReady) {
+      wasReady = false
+      accountEpoch += 1
+    }
+    return String(accountEpoch)
+  }
   const documentReads = new Map<string, Map<string, string>>()
   /**
    * 本进程里这个会话的生图工具真的写下过的文件(会话 → `sha256\0绝对路径`),由 cloud_image_generate 执行完时报来
@@ -204,11 +216,11 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
 
   return {
     /** P2 / P4:登记簿重建 + 拒绝结果的替换(所有模型)+ 看不了图时把图换成转写块、追加说明。绝不抛(抛出会打死这次请求)。 */
-    async context(event: ContextEvent): Promise<void> {
+    async context(event: ContextEvent, signal?: AbortSignal): Promise<void> {
       try {
         const session = sessionFor(event.sessionID)
         const readPaths = new Map<string, string>()
-        type Slot = { message: number; part: number; item?: number; entry: VisionImageEntry; name?: string; path?: string; frame?: { reference: VideoFrameReference; text: string } }
+        type Slot = { message: number; part: number; item?: number; originTurn: number; entry: VisionImageEntry; name?: string; path?: string; frame?: { reference: VideoFrameReference; text: string } }
         const slots: Slot[] = []
         const replaced = new Map<number, unknown[]>()
         const contentOf = (index: number) => replaced.get(index) ?? ((event.messages[index] as MessageLike).content as unknown[])
@@ -234,8 +246,11 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
             if (bytes) generated.set(String(part.id), { base64: bytes.toString("base64"), path: claim.path })
           }
         }
+        let userTurn = 0
         event.messages.forEach((raw, m) => {
           const message = raw as MessageLike
+          if (message.role === "user") userTurn += 1
+          const originTurn = Math.max(userTurn, 1)
           if (!Array.isArray(message.content)) return
           message.content.forEach((value, p) => {
             const part = value as Part
@@ -244,7 +259,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
               const filename = typeof part.filename === "string" ? part.filename : undefined
               const entry = image ? session.register({ base64: image.base64, label: filename }) : undefined
               if (entry) fromHistory.add(entry.hash)
-              if (entry) slots.push({ message: m, part: p, entry, name: filename })
+              if (entry) slots.push({ message: m, part: p, originTurn, entry, name: filename })
               return
             }
             if (part.type === "tool-call" && toolName(part) === "read") {
@@ -286,7 +301,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
                 const reference = { sourceId: parsed.data.sourceId, frameId: frame.id, actualMs: frame.actualMs }
                 const entry = session.registerFrame({ base64, label: frame.id, path: frame.path }, reference)
                 fromHistory.add(entry.hash)
-                slots.push({ message: m, part: p, item: items.indexOf(image), entry, frame: { reference, text: frame.ocr.text } })
+                slots.push({ message: m, part: p, item: items.indexOf(image), originTurn, entry, frame: { reference, text: frame.ocr.text } })
               })
               return
             }
@@ -296,18 +311,26 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
               const base64 = dataUrlBase64(item.uri)
               const entry = base64 ? session.register({ base64, path: readPaths.get(String(part.id)) }) : undefined
               if (entry) fromHistory.add(entry.hash)
-              if (entry) slots.push({ message: m, part: p, item: i, entry, path: readPaths.get(String(part.id)) })
+              if (entry) slots.push({ message: m, part: p, item: i, originTurn, entry, path: readPaths.get(String(part.id)) })
             })
           })
         })
         for (const hash of fromHistory) onlyGenerated.delete(hash)
         const sees = (await deps.seesImages(event.model)) === true
+        const accountKey = currentAccountKey()
         if (!sees && slots.length > 0) {
-          const td = { access: cloudVisionAccess(deps.bridge, autoCall(event.sessionID)), log: deps.error }
           for (const slot of slots) if (!slot.frame) await warmTranscript(session, slot.entry)
-          const blocks = await Promise.all(slots.map((slot) => slot.frame
-            ? renderWrapper(VIDEO_OCR_ID, { label: safeDelimiters(`${slot.frame.reference.frameId} · ${slot.frame.reference.actualMs} ms · source ${slot.frame.reference.sourceId}`), body: safeDelimiters(slot.frame.text) })
-            : transcribeEntry(session, slot.entry, td, slot.name)))
+          const blocks = await Promise.all(slots.map((slot) => {
+            if (slot.frame)
+              return renderWrapper(VIDEO_OCR_ID, { label: safeDelimiters(`${slot.frame.reference.frameId} · ${slot.frame.reference.actualMs} ms · source ${slot.frame.reference.sourceId}`), body: safeDelimiters(slot.frame.text) })
+            const td = {
+              access: cloudVisionAccess(deps.bridge, autoCall(event.sessionID, slot.originTurn, slot.entry.hash)),
+              log: deps.error,
+              accountKey,
+              signal,
+            }
+            return transcribeEntry(session, slot.entry, td, slot.name, `auto:${slot.originTurn}`)
+          }))
           await Promise.all(slots.filter((slot) => !slot.frame).map((slot) => persistTranscript(session, slot.entry)))
           slots.forEach((slot, index) => {
             const next = [...contentOf(slot.message)]
@@ -416,7 +439,12 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
           const frameMetadata = frame ? { [VIDEO_FRAME_KEY]: frame } : {}
           if (frame) await context.progress(frameMetadata)
           await warmTranscript(session, entry, question)
-          const outcome = await describeEntry(session, entry, { access, signal: context.signal, log: deps.error }, question)
+          const outcome = await describeEntry(
+            session,
+            entry,
+            { access, signal: context.signal, log: deps.error, accountKey: currentAccountKey() },
+            question,
+          )
           context.signal.throwIfAborted()
           for (const [file, sha256] of documentReads.get(context.sessionID) ?? [])
             if (sha256 === entry.hash)
@@ -464,5 +492,6 @@ export type CloudVisionHooks = ReturnType<typeof createCloudVisionHooks>
 function visionToolError(outcome: Extract<VisionOutcome, { ok: false }>, metadata?: Record<string, unknown>): Error {
   if (outcome.failure) return cloudToolError(outcome.failure, metadata)
   if (outcome.kind === "not-logged-in") return cloudToolError(NOT_AUTHENTICATED, metadata)
-  return cloudToolError({ ok: false, code: outcome.kind, message: outcome.detail, next: "none" }, metadata)
+  const certainty = outcome.kind === "network" || outcome.kind === "provider" ? "outcome-unknown" : "not-run"
+  return cloudToolError({ ok: false, code: outcome.kind, message: outcome.detail, certainty, next: "none" }, metadata)
 }

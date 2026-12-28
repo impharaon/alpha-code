@@ -6,6 +6,9 @@ import {
   type DeclaredFirstParty,
   type PinnedFilesCallPreparation,
   type PreparedLaunch,
+  isConnectorLaunchFailure,
+  type ConnectorLaunchFailure,
+  type ContainerLaunch,
 } from "@opencode/util/codepuppy-connector-launch"
 import { registerPinnedFilesHandler } from "./codepuppy-pinned-files.js"
 export * as McpClient from "./client.js"
@@ -64,6 +67,7 @@ import {
   Queue,
   Schedule,
   Schema,
+  type Scope,
   Semaphore,
   Stream,
   type Types,
@@ -89,7 +93,7 @@ import { McpTasks } from "./tasks.js"
 import { codecFor } from "../tool/runtime.js"
 import { McpStdio } from "./stdio.js"
 import { McpSocketClient } from "./socket-client.js"
-import { classifyStartFailure, nameStartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
+import { classifyStartFailure, launchFailureCode, nameStartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { requestStepUp } from "./codepuppy-step-up.js" // codepuppy(I-01)
 import { parseFailureCode, withFailureCode, EGRESS_DIAL_FAILURE_STATUS, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1564)
 import { governedCredentialFetch, isGovernedMcpEntry } from "@opencode/plugin/alpha-cloud-authority" // codepuppy(#1562)
@@ -492,6 +496,8 @@ export interface ConnectOptions {
   readonly managedFirstParty?: { binding: ManagedFirstPartyBinding; declaration: DeclaredFirstParty }
   /** Host-private result of package preparation, completed before connection startup begins. */
   readonly prepared?: PreparedLaunch
+  /** codepuppy(DESIGN-connector-local-reach §4.4): ends the container of `prepared` and runs another one like it. */
+  readonly containAgain?: Effect.Effect<ContainerLaunch, ConnectorLaunchFailure, Scope.Scope>
   /** codepuppy(DESIGN-connector-local-reach §4.4): a native command's one-launch reach grant, over its configured environment. */
   readonly grantEnvironment?: Readonly<Record<string, string>>
   /** Experimental: declares MCP Events, a beta extension, and exposes `Connection.events` for a 2026-07-28 server that offers them. */
@@ -827,14 +833,39 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     if (target.type === "attached") return yield* initialize(target.transport, protocol)
     if (target.type === "local") {
       const prepared = options.prepared
+      // Some legacy servers exit on the auto probe's unknown request (Python SDK 1.3 does), so respawn for initialize.
+      // A shared connection (no roots) can't be legacy, so the pool opens its own private one instead.
+      const endedAtProbe = (error: unknown) =>
+        protocol === "auto" &&
+        options.roots !== false &&
+        error instanceof SdkError &&
+        (error.code === SdkErrorCode.ConnectionClosed || error.code === SdkErrorCode.EraNegotiationFailed)
       // codepuppy(DESIGN-connector-local-reach §4.4): main runs a container connector and proxies its stdio over this channel; the
       // two stdio accessors let the SDK's protocol probe treat it as stdio (same reason as stdio.ts).
       if (prepared?.runner === "container") {
-        const channel = prepared.channel
-        const socket = McpSocketClient.make({ send: (text) => channel.send(text), close: () => channel.close() })
-        channel.onMessage((message) => socket.deliver(message))
-        channel.onEnd(() => socket.ended())
-        return yield* initialize(Object.assign(socket, { pid: null, stderr: null }), protocol)
+        const run = ({ channel }: ContainerLaunch, protocol: ConfigMCP.Protocol) => {
+          let closing = false
+          const close = () => {
+            closing = true
+            channel.close()
+          }
+          const socket = McpSocketClient.make({ send: (text) => channel.send(text), close })
+          channel.onMessage((message) => socket.deliver(message))
+          channel.onEnd(({ exitCode, stderrTail }) => {
+            // An end nobody asked for says how, in the words of stdio.ts for a process of this computer.
+            const exited = exitCode === undefined ? "MCP server process exited" : `MCP server process exited with code ${exitCode}`
+            const output = stderrTail.trim()
+            if (!closing) socket.onerror?.(new Error(output ? `${exited}: ${output}` : exited))
+            socket.ended()
+          })
+          return initialize(Object.assign(socket, { pid: null, stderr: null }), protocol)
+        }
+        return yield* run(prepared, protocol).pipe(
+          Effect.catchIf(
+            (error) => options.containAgain !== undefined && endedAtProbe(error),
+            () => options.containAgain!.pipe(Effect.flatMap((next) => run(next, "legacy"))),
+          ),
+        )
       }
       const [command, ...args] = prepared?.command ?? [target.command, ...target.args]
       const environment = yield* Environment.Service
@@ -869,18 +900,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           ),
           Effect.flatMap((transport) => initialize(transport, protocol)),
         )
-      // Some legacy servers exit on the auto probe's unknown request (Python SDK 1.3 does), so respawn for initialize.
-      // A shared connection (no roots) can't be legacy, so the pool opens its own private one instead.
-      return yield* spawn(protocol).pipe(
-        Effect.catchIf(
-          (error) =>
-            protocol === "auto" &&
-            options.roots !== false &&
-            error instanceof SdkError &&
-            (error.code === SdkErrorCode.ConnectionClosed || error.code === SdkErrorCode.EraNegotiationFailed),
-          () => spawn("legacy"),
-        ),
-      )
+      return yield* spawn(protocol).pipe(Effect.catchIf(endedAtProbe, () => spawn("legacy")))
     }
     const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
     const logged = yield* McpOAuth.loggedFetch({ server, directory: options.directory })
@@ -1551,6 +1571,13 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
   }
 
   const error = Cause.squash(exit.cause)
+  // codepuppy(DESIGN-connector-local-reach §4.4): the second container of a server that ended at the probe did not come to be.
+  if (isConnectorLaunchFailure(error))
+    return yield* nameStartFailure(new ConnectError({ server, message: error.kind }), {
+      code: launchFailureCode(error),
+      reconnect: false,
+      failure: error,
+    })
   const cause = negotiated(error)
   // A server that refuses a token it just saw refreshed needs a new login; connecting again would refresh in a loop.
   if (

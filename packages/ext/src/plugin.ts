@@ -1,8 +1,10 @@
 import { NEUTRALIZED_MCP_SERVER } from "../host/main/mcp-default-deny"
+import { declaredAddonCommands } from "../host/shared/extension-runtime-snapshot"
 import { readRuntimeSnapshot, runtimeSnapshotCache } from "../host/shared/extension-runtime-snapshot-read"
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
 import { registerPackageInvocations } from "./plugin-package-invocation"
+import { registerWorkModels } from "./work-model"
 import { createPackageLanguageServices, languageResultText, type LanguageFileResult } from "./plugin-package-language"
 import { registerPackageStyles } from "./plugin-package-styles"
 import { aliasPluginMcpTools } from "./plugin-package-tools"
@@ -15,6 +17,7 @@ import { delimiter, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Plugin } from "@opencode/plugin"
 import { codepuppyBootstrap, routePlatformUrl } from "../../util/src/codepuppy-bootstrap"
+import { installedProgramFolders } from "./policy/install-approval"
 import { registerPolicy } from "./policy/index"
 import { registerUpstreamRehome } from "./upstream-rehome"
 import {
@@ -29,7 +32,7 @@ import { loadProjectPlugins, projectPluginContext, trackMcpNamespaces } from "./
 import { applyPromptTakeover } from "./codepuppy-prompts"
 import { applyFactoryDeny, factoryDeniedSkills } from "./factory-deny"
 import { rebrandSystem } from "./prompt-rebrand"
-import { platformRequestCredentialHeader } from "./platform-credential-header"
+import { currentPlatformRequestCredentialHeader } from "./platform-credential-header"
 import { EXTERNAL_DIRECTORY_AGENTS, externalDirectoryRules, placeAfterBase } from "./external-directory-rule"
 import { codePuppyWebSearchFailureOf, searchExa } from "./exa-websearch"
 import { estimateRequestTokens, fitOutputBudget } from "./output-budget"
@@ -72,6 +75,7 @@ import { inProcessEngine } from "../host/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../host/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
 import { registerLocationView } from "./location-view"
+import { awaitStop } from "./stopped-subagents"
 import { documentPythonEnvironmentRequest } from "./document-python-request"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
@@ -156,7 +160,7 @@ export const CodePuppyExt: Plugin.Plugin = {
     processState().managedMcpNames.set(bootstrap.paths.globalRoot, seenMcp)
     for (const pkg of readRuntimeSnapshot(bootstrap.paths.globalRoot)?.packages ?? []) for (const item of pkg.entries) if (item.entry.kind === "mcp" && item.hostName) seenMcp.add(item.hostName)
     // SPEC-engine-config-fence BR-03:工具策略文档由 main 写 —— 有 parentPort 时桥给出 main 的写者(DESIGN-engine-config-fence §4.5)
-    const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.resolveInstallSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope, () => processState().hubBridge.cloudAccess()?.host, processState().executionBindings)
+    const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.resolveInstallSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope, () => processState().hubBridge.cloudAccess()?.host, processState().executionBindings, processState().hubBridge.packageFolders)
     const directory = context.location.directory
     const { hubBridge, reloads } = processState()
     const registration = {}
@@ -191,13 +195,28 @@ export const CodePuppyExt: Plugin.Plugin = {
         const index = runtimeSnapshotCache().get(root)
         const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root, index), index?.allowSet, project.status === "project" ? project.directory : undefined,
           (path) => { try { return statSync(path).isDirectory() } catch { return false } })
+        // What was installed in a folder on no PATH of the user is found too, by the next command and in every chat.
+        for (const folder of installedProgramFolders()) if (!bins.includes(folder)) bins.push(folder)
         const pathKey = Object.keys(event.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
         if (bins.length) event.env[pathKey] = [...(event.env[pathKey] ? [event.env[pathKey]] : []), ...bins].join(delimiter)
       })
       // The prepared-Shell seam exists only in the engine build (scripts/build-engine.ts, drift fails that build);
       // an engine loaded from source keeps its original Shell spawn.
       const shell = context.shell as typeof context.shell & Partial<Parameters<typeof delegatePackageManagerShell>[0]>
-      if (process.platform === "darwin" && processParentPort() && typeof shell.delegatePreparedShell === "function") await delegatePackageManagerShell(shell as Parameters<typeof delegatePackageManagerShell>[0], hubBridge)
+      if (process.platform === "darwin" && processParentPort() && typeof shell.delegatePreparedShell === "function") {
+        const { planPackageManagerExecution, packageManagerExecutionSource } = await import("../engine/package-manager-plan")
+        await delegatePackageManagerShell(shell as Parameters<typeof delegatePackageManagerShell>[0], hubBridge, {
+          plan: (input) => planPackageManagerExecution({
+            ...input,
+            manager: "homebrew",
+            // The shell starts with its physical working directory as PWD (design §10 C-2).
+            cwd: canonicalRoots(input.cwd).at(-1)!,
+            env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+            addons: declaredAddonCommands(readRuntimeSnapshot(codepuppyBootstrap().paths.globalRoot)),
+          }),
+          source: packageManagerExecutionSource,
+        })
+      }
       const projectRootFor = (target: string): ProjectRoot | null => {
         const identity = projectDirectoryIdentity(target)
         return identity.status === "project" ? identity : null
@@ -282,10 +301,12 @@ export const CodePuppyExt: Plugin.Plugin = {
       if (hubBridge.available) void hubBridge.refreshCloudAccess().catch(() => undefined)
       const releaseCloudRuns = subscribeCloudRuns(context, hubBridge)
       cleanups.push(releaseCloudRuns)
-      const packageHooks = await registerPackageHooks(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, log: error, policy, unattended: hubBridge.unattended })
+      const packageHooks = await registerPackageHooks(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, log: error, policy, unattended: hubBridge.unattended, counts: hubBridge.suggestionCounts })
       const releasePackageSessions = hubBridge.onPackageSession(message => packageHooks.receiveSession(message))
       cleanups.push(async () => { releasePackageSessions(); await packageHooks.dispose() })
-      const packageInvocations = await registerPackageInvocations(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, policy, log: error, hooks: packageHooks })
+      const packageInvocations = await registerPackageInvocations(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, policy, log: error, hooks: packageHooks, counts: hubBridge.suggestionCounts })
+      // After the package agents, whose calls it sees as well.
+      await registerWorkModels(context, { counts: hubBridge.suggestionCounts, ownPackageModel: packageInvocations.ownModel })
       cleanups.push(() => packageInvocations.dispose())
       // Design §4.11 / S-02: package language servers start lazily from real file tool calls and app preview opens.
       const languages = createPackageLanguageServices({ root: bootstrap.paths.globalRoot, directory, projectRoot: () => projectRootFor(directory)?.directory, report: status => hubBridge.languageStatus(status), log: error })
@@ -377,7 +398,10 @@ export const CodePuppyExt: Plugin.Plugin = {
       // 入参取四者的公共部分(`SessionRequest`:sessionID / model / system / messages / options);回调不读 tools / result,
       // agent 只在带它的三条(context / compaction / generate)上读,给助手的采样参数用(#1700)。
       const rebrandWarned = new Set<string>()
-      const assembleRequest = async (event: Omit<Parameters<Parameters<typeof context.session.hook<"title">>[1]>[0], "result">) => {
+      const assembleRequest = async (
+        event: Omit<Parameters<Parameters<typeof context.session.hook<"title">>[1]>[0], "result">,
+        call?: { readonly signal: AbortSignal },
+      ) => {
         // REQ-062 T1(路线A,ADR-015):系统提示词品牌转写 —— 精选子串对;失败 = 上游原样(外观级退化),绝不伤及请求。
         if (!bootstrap.switches.promptRebrandDisabled) {
           try {
@@ -393,7 +417,7 @@ export const CodePuppyExt: Plugin.Plugin = {
           }
         }
         // `#1419`:登记簿重建、审核拒绝结果的替换;看不了图 ⇒ 图换成转写块并追加一段登记过的说明(绝不抛)。
-        await vision.context(event)
+        await vision.context(event, call?.signal)
         // I11':暂存附件部件换成登记过的读取指令(绝不抛)。
         await attachments.context(event)
         // #1700 BR-04:助手自己的 temperature / top_p —— 引擎把它们存在 agent 的 `request.body`(项目助手由 applyAgents 写,用户全局配置里的
@@ -410,6 +434,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         // `#1669` R17:点名过助手的用户消息后面追加登记过的派发指令(绝不抛)。
         await mentions.context(event)
       }
+      await context.session.hook("context", (event, call) => awaitStop(event, call.signal))
       await context.session.hook("context", (event) => {
         if (bootstrap.network.egressProxy) processState().hubBridge.network.context(context.location.directory, event)
       })
@@ -458,8 +483,10 @@ export const CodePuppyExt: Plugin.Plugin = {
       // REQ-236 `#1562`:平台代理节点的凭据每次请求现读,续期热应用不必重启引擎;读不到就抛,请求不发出。
       // 写在 http.request:2.x 的路由层在 model.request 之后才按 apiKey 写 Authorization(packages/ai/src/route/auth.ts),
       // 那里加的头会被注入的占位 apiKey 盖掉;http.request 拿到的是鉴权之后、即将发出的请求(#1662 parity B4)。
-      await context.session.hook("http.request", (event) => {
-        const authorization = platformRequestCredentialHeader({ requestURL: event.request.url, platform: bootstrap.platform })
+      await context.session.hook("http.request", async (event) => {
+        const authorization = await currentPlatformRequestCredentialHeader({
+          requestURL: event.request.url, platform: bootstrap.platform, signal: event.request.signal,
+        })
         if (!authorization) return
         event.request.headers.set("authorization", authorization)
         const url = routePlatformUrl(event.request.url, bootstrap.platform.modelProxyBaseURL, bootstrap.platform.directModelProxyBaseURL, bootstrap.platform.routeRef)

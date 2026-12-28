@@ -4,7 +4,7 @@ import { CONTEXT_INJECTIONS, networkEgressNote } from "./context-injection"
 const DENIED_NOTE = networkEgressNote("denied", "user-denied")
 const WAITING_NOTE = networkEgressNote("waiting")
 import { activitySession } from "../host/shared/network-egress-wire"
-import { expect, test } from "bun:test"
+import { afterEach, expect, setSystemTime, test } from "bun:test"
 import { createHubBridge, type HubPort } from "./hub-bridge"
 import { createNetworkEgressActivity } from "../host/main/network-egress-activity"
 import type { NetworkOutbound } from "../host/shared/network-egress-wire"
@@ -19,6 +19,10 @@ import { Session } from "../../core/src/session.ts"
 import { TestLLM } from "../../ai/src/testing"
 import { separatelyBundledNetworkEgress } from "./engine-runtime.harness"
 import * as sourceEgress from "./network-egress"
+import { running } from "./policy/running"
+import { engineProcess } from "./policy/running.harness"
+
+afterEach(() => void setSystemTime())
 
 function connected() {
   const activity = createNetworkEgressActivity()
@@ -225,16 +229,17 @@ for (const layout of ["source", "separately bundled"] as const)
       expect(followUp.includes(JSON.stringify(DENIED_NOTE).slice(1, -1))).toBe(injected)
     }))
 
-// `#1757`:给模型的说明按这次通知的态与原因各一句,五句都在注入清单里登记(两个 sink 各一条),不拼字符串。
-test("#1757 五种情形各一句、彼此不同，且每句都已登记在系统与工具失败两处", () => {
+// `#1757`:给模型的说明按这次通知的态与原因各一句,六句都在注入清单里登记(两个 sink 各一条),不拼字符串。
+test("#1757 六种情形各一句、彼此不同，且每句都已登记在系统与工具失败两处", () => {
   const situations = [
     networkEgressNote("waiting"),
     networkEgressNote("denied", "user-denied"),
     networkEgressNote("denied", "non-public"),
+    networkEgressNote("denied", "this-computer"),
     networkEgressNote("timed-out"),
     networkEgressNote("unavailable"),
   ]
-  expect(new Set(situations).size).toBe(5)
+  expect(new Set(situations).size).toBe(6)
   const registered = (sink: string) => new Set(CONTEXT_INJECTIONS.filter((fragment) => fragment.sink === sink && fragment.kind === "text").map((fragment) => (fragment as { text: string }).text))
   for (const sentence of situations) {
     expect(registered("system").has(sentence)).toBe(true)
@@ -242,13 +247,16 @@ test("#1757 五种情形各一句、彼此不同，且每句都已登记在系�
   }
   expect(networkEgressNote("denied", "user-denied")).toContain("拒绝")
   expect(networkEgressNote("denied", "non-public")).toContain("公网")
+  // 在哪里放行:档位的名字就是界面上的那个(`permission.tier.ask`)。
+  expect(networkEgressNote("denied", "non-public")).toContain("「请求审批」")
+  expect(networkEgressNote("denied", "this-computer")).toContain("自己的电脑")
 })
 
 test("#1757 被拒的结果按最后一次通知的原因取句：用户拒绝与非公网分得开", async () => {
   const c = connected()
   await c.bridge.network.settled()
   const failure = () => new Tool.Error({ message: "fetch failed" })
-  const deniedWith = async (requestID: string, detail: "user-denied" | "non-public") => {
+  const deniedWith = async (requestID: string, detail: "user-denied" | "non-public" | "this-computer") => {
     let caught: unknown
     try {
       await c.bridge.network.run("/project", "webfetch", { sessionID: "ses_a", messageID: "msg_a", id: requestID }, async () => {
@@ -264,4 +272,254 @@ test("#1757 被拒的结果按最后一次通知的原因取句：用户拒绝�
   }
   expect(await deniedWith("r_user", "user-denied")).toBe(`fetch failed\n\n${networkEgressNote("denied", "user-denied")}`)
   expect(await deniedWith("r_private", "non-public")).toBe(`fetch failed\n\n${networkEgressNote("denied", "non-public")}`)
+  expect(await deniedWith("r_here", "this-computer")).toBe(`fetch failed\n\n${networkEgressNote("denied", "this-computer")}`)
 })
+
+packageIt.live("two Locations watching shells: only the Location owning the session reports shell start and end", () => Effect.gen(function* () {
+  const { mkdtempSync, realpathSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+  const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+  const { join } = yield* Effect.promise(() => import("node:path"))
+  const { LocationServiceMap } = yield* Effect.promise(() => import("../../core/src/location-service-map.ts"))
+  const { Shell } = yield* Effect.promise(() => import("../../core/src/shell.ts"))
+
+  const defaultDir = (yield* Location.Service).directory
+  const projectDir = realpathSync(mkdtempSync(join(tmpdir(), "cp-egress-loc-")))
+  yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(projectDir, { recursive: true, force: true })))
+
+  const sent: Array<{ op: string; directory: string; shellID: string }> = []
+  const egress = sourceEgress.createNetworkEgress({
+    send: async (build) => {
+      const msg = build(1)
+      if (msg.type === "codepuppy.network.activity" && msg.activity.kind === "shell")
+        sent.push({ op: msg.op, directory: msg.activity.session.directory, shellID: msg.activity.shellID })
+      return { type: "codepuppy.network.activity.reply", id: 1, seq: msg.seq, ok: true }
+    },
+    log: () => {},
+  })
+  egress.receive({ type: "codepuppy.network.attached", generation: 1 })
+
+  const sdk = yield* SdkPlugins.Service
+  const cleanups: Array<() => void> = []
+  yield* Effect.addFinalizer(() => Effect.sync(() => cleanups.forEach((fn) => fn())))
+  yield* sdk.register(PluginPromise.fromPromise({
+    id: "network-egress-two-locations",
+    setup(context) {
+      const stop = egress.watch(context)
+      cleanups.push(stop)
+      return stop
+    },
+  }))
+
+  const locations = yield* LocationServiceMap.Service
+  // Boot the default Location first, then the project Location.
+  yield* Effect.gen(function* () {
+    yield* (yield* Plugins.Service).awaitActivation
+  }).pipe(Effect.provide(locations.get({ directory: defaultDir })))
+
+  let createdShellID = ""
+  yield* Effect.gen(function* () {
+    yield* (yield* Plugins.Service).awaitActivation
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      location: { directory: projectDir as never },
+      title: "Two locations",
+      agent: "build" as never,
+    } as never)
+    const shell = yield* Shell.Service
+    const info = yield* shell.create({
+      command: "sleep 0.05",
+      cwd: projectDir,
+      shell: "/bin/sh",
+      metadata: { sessionID: session.id },
+    })
+    createdShellID = info.id
+    yield* shell.wait(info.id)
+  }).pipe(Effect.provide(locations.get({ directory: projectDir as never })))
+
+  // Allow both Location event loops to drain shell.created and shell.exited.
+  yield* Effect.sleep("80 millis")
+  yield* Effect.promise(() => egress.settled())
+
+  expect(sent).toEqual([
+    { op: "enter", directory: projectDir, shellID: createdShellID },
+    { op: "leave", directory: projectDir, shellID: createdShellID },
+  ])
+}))
+
+packageIt.live("the engine's own order: a Location that closes takes its commands with it, and one whose extension is loaded again keeps them", () => Effect.gen(function* () {
+  const { mkdtempSync, realpathSync, rmSync } = yield* Effect.promise(() => import("node:fs"))
+  const { tmpdir } = yield* Effect.promise(() => import("node:os"))
+  const { join } = yield* Effect.promise(() => import("node:path"))
+  const { LocationServiceMap } = yield* Effect.promise(() => import("../../core/src/location-service-map.ts"))
+  const { Shell } = yield* Effect.promise(() => import("../../core/src/shell.ts"))
+  const project = { directory: realpathSync(mkdtempSync(join(tmpdir(), "cp-egress-close-"))) as never }
+  yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(project.directory, { recursive: true, force: true })))
+
+  const sent: string[] = []
+  const egress = sourceEgress.createNetworkEgress({
+    send: async (build) => {
+      const message = build(1)
+      if (message.type === "codepuppy.network.activity" && message.activity.kind === "shell") sent.push(`${message.op} ${message.activity.shellID}`)
+      return { type: "codepuppy.network.activity.reply", id: 1, seq: message.seq, ok: true }
+    },
+    log: () => {},
+  })
+  egress.receive({ type: "codepuppy.network.attached", generation: 1 })
+  const sdk = yield* SdkPlugins.Service
+  const loaded: string[] = []
+  const load = sdk.register(PluginPromise.fromPromise({
+    id: "network-egress-closing",
+    setup(context) {
+      loaded.push(context.location.directory)
+      return egress.watch(context)
+    },
+  }))
+  const until = (holds: () => boolean) => Effect.repeat(Effect.sleep("5 millis"), { while: () => !holds() }).pipe(Effect.timeout("20 seconds"))
+
+  yield* load
+  const locations = yield* LocationServiceMap.Service
+  const start = (location: { directory: never }) => Effect.gen(function* () {
+    yield* (yield* Plugins.Service).awaitActivation
+    const session = yield* (yield* Session.Service).create({ location, agent: "build" } as never)
+    return (yield* (yield* Shell.Service).create({ command: "sleep 60", cwd: location.directory, shell: "/bin/sh", metadata: { sessionID: session.id } })).id
+  }).pipe(Effect.provide(locations.get(location)))
+  const [kept, closed] = [yield* start({ directory: (yield* Location.Service).directory as never }), yield* start(project)]
+  yield* until(() => sent.length === 2)
+  expect(sent).toEqual([`enter ${kept}`, `enter ${closed}`])
+
+  const before = loaded.length
+  yield* load
+  yield* until(() => loaded.length === before + 2)
+  yield* Effect.promise(() => egress.settled())
+  expect(sent.slice(2)).toEqual([])
+
+  yield* locations.invalidate(project)
+  yield* until(() => sent.length > 2)
+  expect(sent.slice(2)).toEqual([`leave ${closed}`])
+}))
+
+/** A chat that is asked, in `/a`, and one in Auto beside it, in `/c`, with a call at work: it is asked only for what runs of the first. */
+async function beside() {
+  const engine = engineProcess()
+  await engine.chat("ses_ask", "/a", "ask")
+  await engine.chat("ses_auto", "/c", "allow")
+  const a = await engine.open("/a")
+  const c = await engine.open("/c")
+  const auto = engine.call(c, "ses_auto", "call_1")
+  /** Whether the next connection asks, once the host has the next whole report. */
+  const asks = async () => {
+    await engine.settled()
+    await engine.call("/c", "ses_auto", "call_2").done()
+    await engine.settled()
+    return !(await engine.passes())
+  }
+  expect(await asks()).toBe(false)
+  return { engine, a, c, auto, asks }
+}
+
+test("a command of which nobody says where it runs asks until its end, wherever its chat goes and whichever Location it is in then closes", async () => {
+  const { engine, a, asks } = await beside()
+  const b = await engine.open("/b")
+  engine.start("sh_own", a, "ses_ask", { saidBy: "nobody" })
+  // Its chat is in /b before anybody hears of the move.
+  engine.sessions.get("ses_ask")!.directory = "/b"
+  expect(await asks()).toBe(true)
+  engine.move("ses_ask", "/b")
+  await engine.close(b)
+  expect([engine.shells.has("sh_own"), await asks()]).toEqual([true, true])
+  engine.end("sh_own")
+  expect(await asks()).toBe(false)
+})
+
+test("a command of which nobody says where it runs is over when every Location is closed that was open when it began", async () => {
+  const { engine, a, c, auto, asks } = await beside()
+  engine.start("sh_own", a, "ses_ask", { saidBy: "nobody" })
+  await engine.settled()
+  await engine.close(a)
+  expect(await asks()).toBe(true)
+  engine.evict(c)
+  engine.call(await engine.open("/c"), "ses_auto", "call_1")
+  expect(await asks()).toBe(true)
+  await auto.done()
+  await engine.close(c)
+  expect(await asks()).toBe(false)
+})
+
+for (const saidBy of ["Location", "event", "nobody"] as const)
+  test(`an old and a new opening of one folder are two: a command of the new one asks after the old one closed (its start is said by ${saidBy})`, async () => {
+    const { engine, a, asks } = await beside()
+    const step = engine.call(a, "ses_ask", "call_1")
+    engine.evict(a)
+    const next = await engine.open("/a")
+    engine.start("sh_own", next, "ses_ask", { saidBy })
+    await engine.settled()
+    await step.done()
+    await engine.close(a)
+    expect([engine.shells.has("sh_own"), await asks()]).toEqual([true, true])
+    await engine.close(next)
+    // Only who says where it runs can say that it is over with that.
+    expect(await asks()).toBe(saidBy !== "Location")
+    engine.end("sh_own")
+    expect(await asks()).toBe(false)
+  })
+
+for (const isHeard of [true, false])
+  test(`a result that says "running" late does not begin a command again whose end was ${isHeard ? "heard" : "heard before its start"}, however many others ended since`, async () => {
+    const { engine, asks } = await beside()
+    const call = engine.call("/a", "ses_ask", "call_1")
+    engine.start("sh_quick", "/a", "ses_ask", { callID: "call_1", isHeard, saidBy: "event" })
+    engine.end("sh_quick")
+    for (let other = 0; other < 1_030; other++) engine.publish("shell.exited", { id: `sh_${other}` })
+    expect(await asks()).toBe(true)
+    await call.done({ status: "running", shellID: "sh_quick" })
+    expect([running().commands(), await asks()]).toEqual([[], false])
+  })
+
+test("a Location takes its own commands with it when it closes, and none when its extension alone is loaded again", async () => {
+  const { engine, a, asks } = await beside()
+  const call = engine.call("/a", "ses_ask", "call_1")
+  engine.start("sh_a", "/a", "ses_ask", { callID: "call_1" })
+  engine.start("sh_own", "/a", "ses_ask")
+  engine.start("sh_c", "/c", "ses_auto", { callID: "call_1" })
+  await engine.settled()
+  await call.done()
+  await engine.loadAgain(a)
+  await engine.settled()
+  expect(engine.shellsAtHost().toSorted()).toEqual(["/a sh_a", "/a sh_own", "/c sh_c"])
+
+  await engine.close(a)
+  expect([await asks(), engine.shellsAtHost()]).toEqual([false, ["/c sh_c"]])
+  await engine.open("/a")
+  expect([await asks(), engine.shellsAtHost()]).toEqual([false, ["/c sh_c"]])
+})
+
+for (const isHeardByBoth of [false, true])
+  test(`a Location that is opened again while a step of the old one goes on keeps its commands apart (the engine says that it closes the old one ${isHeardByBoth ? "after" : "before"} that)`, async () => {
+    const engine = engineProcess()
+    await engine.chat("ses_old", "/a", "allow")
+    await engine.chat("ses_new", "/a", "allow")
+    const old = await engine.open("/a")
+    const step = engine.call(old, "ses_old", "call_1")
+    if (!isHeardByBoth) engine.evict(old)
+    const next = await engine.open("/a")
+    if (isHeardByBoth) engine.evict(old)
+    // The same names in another chat: only the call that runs says which of the two has it.
+    const other = engine.call(next, "ses_new", "call_1")
+    engine.start("sh_old", old, "ses_old", { callID: "call_1", saidBy: "event" })
+    engine.start("sh_new", next, "ses_new", { callID: "call_1", saidBy: "event" })
+    await engine.settled()
+    // The extension is loaded again in both. The step keeps the old one, so what that runs goes on.
+    await engine.loadAgain(old)
+    await engine.loadAgain(next)
+    await engine.settled()
+    expect(engine.shellsAtHost()).toEqual(["/a sh_old", "/a sh_new"])
+    await step.done({ status: "running", shellID: "sh_old" })
+    await engine.close(old)
+    await engine.settled()
+    expect(engine.shellsAtHost()).toEqual(["/a sh_new"])
+    // Also when nothing else is at work in the new one: what was said of the old one is not said of this.
+    await other.done({ status: "running", shellID: "sh_new" })
+    await engine.loadAgain(next)
+    await engine.settled()
+    expect(engine.shellsAtHost()).toEqual(["/a sh_new"])
+  })

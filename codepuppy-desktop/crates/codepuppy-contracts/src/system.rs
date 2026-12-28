@@ -15,6 +15,9 @@ pub enum SystemFailure {
     /// What it was asked for is not there, or not any more.
     #[error("it is not there")]
     Gone,
+    /// Something else has the name by now.
+    #[error("the name is taken")]
+    Taken,
     /// The disk is full or fails.
     #[error("the device is full or fails")]
     Device,
@@ -30,6 +33,7 @@ impl From<&io::Error> for SystemFailure {
             Kind::PermissionDenied | Kind::ReadOnlyFilesystem => Self::NotPermitted,
             Kind::Unsupported => Self::Unsupported,
             Kind::NotFound | Kind::NotADirectory => Self::Gone,
+            Kind::AlreadyExists => Self::Taken,
             Kind::StorageFull | Kind::QuotaExceeded | Kind::FileTooLarge => Self::Device,
             // What a failing disk answers has no kind of its own.
             _ if error.raw_os_error() == Some(EIO) => Self::Device,
@@ -59,6 +63,7 @@ mod tests {
             (io::ErrorKind::ReadOnlyFilesystem, SystemFailure::NotPermitted),
             (io::ErrorKind::Unsupported, SystemFailure::Unsupported),
             (io::ErrorKind::NotFound, SystemFailure::Gone),
+            (io::ErrorKind::AlreadyExists, SystemFailure::Taken),
             (io::ErrorKind::StorageFull, SystemFailure::Device),
             (io::ErrorKind::QuotaExceeded, SystemFailure::Device),
             (io::ErrorKind::Other, SystemFailure::Unknown),

@@ -76,6 +76,9 @@ EXCLUDED_PREFIXES = (
     # #1775: real Mach-O / PE header samples extracted from the built native libraries;
     # provenance and digest are recorded beside these binary-only fixtures.
     "packages/ui-mac/src/main/fixtures/video/native-headers/",
+    # 原生客户端侧栏里产品标志的裸 RGBA 像素(40×40,每像素四字节,透明处就是零),渲染器直接吃这些字节。
+    # 只登记这一个文件,不放行 `.rgba` 后缀。
+    "codepuppy-desktop/crates/codepuppy-ui/assets/brand-mark-40.rgba",
     # 云端产物的真实生产采样:文件名是云端 artifact id(无扩展名,所以 BINARY_SUFFIXES 罩不住),
     # 内容是云端返回的真 PNG 字节,用来断言宿主落地的文件是真 PNG。不是源文件,不能改写。
     "packages/ui-mac/test-component/fixtures/cloud-artifacts/",

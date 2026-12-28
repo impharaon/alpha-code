@@ -4,14 +4,14 @@ use codepuppy_contracts::entities::{CanonicalToolId, RiskClassification, ToolAut
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use super::session;
-use super::timeline::{live, mid, pid};
+use super::timeline::{history, live, message, mid, pid};
 use crate::Command;
 use crate::service::SessionService;
-use crate::timeline::{PartContent, PartPayload, TimelineEvent};
+use crate::timeline::{HistoryExecution, HistoryPart, MessageRole, PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
-    MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, REDACTED, RedactionReason, ReportedToolCall, ToolCallStatus,
-    ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings, sanitize,
-    scrub_secrets, verify_authority,
+    CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, OwnTools, REDACTED, RedactionReason, ReportedToolCall,
+    ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings,
+    sanitize, scrub_secrets, verify_authority,
 };
 
 const CLOUD_BINDING: &str = "native:codepuppy-cloud";
@@ -78,6 +78,7 @@ fn report_of(id: &str, origin: ToolOrigin, claimed_authority: ToolAuthority) -> 
         status: ToolCallStatus::Running,
         title: String::from("云端搜索"),
         summary: String::from("query: 季度营收 password=hunter2"),
+        facts: CallFacts::default(),
     }
 }
 
@@ -224,6 +225,60 @@ fn verified_first_party_authorities_keep_their_badge_and_content() {
     assert_eq!((builtin.provenance(), builtin.redacted_reason), (ToolProvenance::Builtin, None));
 }
 
+/// What comes with the application is told by the lists it carries: whatever version of it ran the call, wherever
+/// the application lay, and whichever of its connectors it was. No list makes another tool one of them, not under
+/// the very binding of one, and none is one that does not claim to be.
+#[test]
+fn a_tool_that_comes_with_the_application_is_its_own_in_every_version_and_no_other_is() {
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    let own = TrustedToolBindings::of(OwnTools {
+        of_the_cloud: names(&["cloud_web_search"]),
+        of_the_extension: names(&["cloud_web_search", "codepuppy_document"]),
+        of_connectors: names(&["read_docx"]),
+    });
+    let shown = |id: &str, origin, claim: ToolAuthority| {
+        let card = ToolDisplaySnapshotV1::from_report(report_of(id, origin, claim), &own);
+        (card.provenance(), card.is_metadata_only())
+    };
+    let cloud =
+        |byte, id: &str| ToolAuthority::CodepuppyCloud { binding_id: id.to_owned(), evidence_digest: digest(byte) };
+    let bundled =
+        |byte, id: &str| ToolAuthority::CodepuppyBundled { binding_id: id.to_owned(), evidence_digest: digest(byte) };
+    let (plugin, mcp) = (ToolOrigin::Plugin, ToolOrigin::Mcp);
+    const EXTENSION: &str = "plugin:codepuppy-ext";
+    const DOCUMENT: &str = "plugin:%2FApplications%2FCode Puppy.app%2Fserver.js:codepuppy_document";
+    const WORD: &str = "mcp:codepuppy-word:read_docx";
+    // The digests of an earlier version and of this one.
+    for byte in [0x11, 0x22] {
+        assert_eq!(shown(CLOUD_SEARCH, plugin, cloud(byte, CLOUD_BINDING)), (ToolProvenance::CodepuppyCloud, false));
+        for id in [DOCUMENT, "plugin:%2FUsers%2Fann%2FCode Puppy.app%2Fserver.js:codepuppy_document"] {
+            assert_eq!(shown(id, plugin, bundled(byte, EXTENSION)), (ToolProvenance::Builtin, false), "{id}");
+        }
+        assert_eq!(shown(WORD, mcp, bundled(byte, "mcp:codepuppy-word")), (ToolProvenance::Connector, false));
+    }
+    for (id, origin, claim) in [
+        // One that is not listed, or not as what it says it is.
+        ("plugin:codepuppy-cloud:cloud_tidy", plugin, cloud(0x11, CLOUD_BINDING)),
+        ("plugin:%2Fserver.js:codepuppy_tidy", plugin, bundled(0x11, EXTENSION)),
+        ("mcp:codepuppy-word:write_anything", mcp, bundled(0x11, "mcp:codepuppy-word")),
+        (DOCUMENT, plugin, cloud(0x11, CLOUD_BINDING)),
+        (CLOUD_SEARCH, plugin, bundled(0x11, EXTENSION)),
+        // One of another owner that is called the same.
+        ("plugin:%2Fserver.js:cloud_web_search", plugin, cloud(0x11, CLOUD_BINDING)),
+        ("mcp:search:cloud_web_search", mcp, cloud(0x11, CLOUD_BINDING)),
+        ("mcp:docs:read_docx", mcp, bundled(0x11, "mcp:codepuppy-word")),
+        ("mcp:docs:codepuppy_document", mcp, bundled(0x11, EXTENSION)),
+        // The right one with what vouches for another, for nothing or without any evidence.
+        (DOCUMENT, plugin, bundled(0x11, "mcp:codepuppy-word")),
+        (WORD, mcp, bundled(0x11, "mcp:")),
+        (WORD, mcp, bundled(0, "mcp:codepuppy-word")),
+        (WORD, mcp, ToolAuthority::NotAsserted),
+        (DOCUMENT, plugin, ToolAuthority::NotAsserted),
+    ] {
+        assert_eq!(shown(id, origin, claim.clone()), (ToolProvenance::ThirdParty, true), "{id} by {claim:?}");
+    }
+}
+
 #[test]
 fn honest_third_party_cards_are_metadata_only() {
     let card = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Mcp, ToolAuthority::NotAsserted), &trusted());
@@ -298,4 +353,75 @@ fn the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance() 
     let card = card_of(&sessions);
     assert_eq!((card.origin, card.authority.clone()), (ToolOrigin::Plugin, cloud(0xab)));
     assert_eq!(card.status, ToolCallStatus::Completed);
+}
+
+/// An engine that finds a call of the one before it knows no more of whose tool that was: the provenance is stored with
+/// the end of a call. What the card says of it stays, and nothing of such a report is shown.
+#[test]
+fn a_report_that_vouches_for_nothing_says_only_how_the_call_stands() {
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::SetTrustedToolBindings { bindings: trusted() }).unwrap();
+    let mut card_after = |seq, origin, claim, status| {
+        sessions.apply_live_event(session("ses_1"), live(1, seq, tool_event(origin, claim, status)));
+        card_of(&sessions)
+    };
+    let ours = card_after(1, ToolOrigin::Plugin, cloud(0xab), ToolCallStatus::Running);
+    assert!(!ours.summary.is_empty() && !ours.is_metadata_only());
+    let later = card_after(2, ToolOrigin::Plugin, ToolAuthority::NotAsserted, ToolCallStatus::Unknown);
+    assert_eq!(later, ToolDisplaySnapshotV1 { status: ToolCallStatus::Unknown, ..ours });
+}
+
+/// The user was still asked about each of these calls as the engine ended. Only the host knows that: the engines after it
+/// say of every call that had begun that nobody knows what became of it.
+#[test]
+fn a_call_the_user_was_still_asked_about_never_ran() {
+    use ToolCallStatus::{Completed, NotRun, Running, Unknown};
+    let calls = [
+        ("builtin::shell", ToolOrigin::Builtin, Running, [NotRun; 2]),
+        ("mcp:search:web_search", ToolOrigin::Mcp, Running, [NotRun; 2]),
+        ("builtin::execute", ToolOrigin::Builtin, Running, [Running, Unknown]),
+        ("builtin::generate_image", ToolOrigin::Builtin, Running, [Running, Unknown]),
+        ("plugin:notes:tidy", ToolOrigin::Plugin, Running, [Running, Unknown]),
+        ("builtin::read", ToolOrigin::Builtin, Completed, [Completed; 2]),
+    ];
+    let reported = |id: &str, origin, status| {
+        PartPayload::ToolCall(ReportedToolCall { status, ..report_of(id, origin, ToolAuthority::NotAsserted) })
+    };
+    let mut sessions = SessionService::new();
+    let stands = |sessions: &SessionService| {
+        let timeline = sessions.snapshot().timeline(&session("ses_1")).unwrap();
+        let parts = &timeline.message(&mid("msg_1")).unwrap().parts;
+        let status = |id: &str| match &parts.iter().find(|part| part.id == pid(id)).unwrap().content {
+            PartContent::ToolCall(call) => call.display.status,
+            other => panic!("{other:?}"),
+        };
+        calls.map(|(id, ..)| status(id))
+    };
+    let gives_up = |sessions: &mut SessionService, first: u64| {
+        for (seq, (id, origin, status, _)) in (first..).zip(calls) {
+            let part = reported(id, origin, if status == Running { Unknown } else { status });
+            let event = TimelineEvent::PartUpserted { message_id: mid("msg_1"), part_id: pid(id), part };
+            sessions.apply_live_event(session("ses_1"), live(2, seq, event));
+        }
+    };
+    for (seq, (id, origin, status, _)) in (1..).zip(calls) {
+        let part = reported(id, origin, status);
+        let event = TimelineEvent::PartUpserted { message_id: mid("msg_1"), part_id: pid(id), part };
+        sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+    }
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    let asked = calls.iter().map(|(id, ..)| pid(id)).collect();
+    sessions.apply(Command::EndUnanswered { session: session("ses_1"), calls: asked }).unwrap();
+    assert_eq!(stands(&sessions), calls.map(|(.., [at_once, _])| at_once));
+
+    // What the next engine has of them, and what it says as the chat goes on.
+    let kept = calls.map(|(id, origin, status, _)| {
+        let status = if status == Running { Unknown } else { status };
+        HistoryPart { id: pid(id), payload: reported(id, origin, status) }
+    });
+    let told = history(2, 1, vec![message("msg_1", MessageRole::Assistant, kept.into())], HistoryExecution::CutOff);
+    sessions.apply(Command::ApplyHistory { session: session("ses_1"), snapshot: told }).unwrap();
+    assert_eq!(stands(&sessions), calls.map(|(.., [_, later])| later));
+    gives_up(&mut sessions, 2);
+    assert_eq!(stands(&sessions), calls.map(|(.., [_, later])| later));
 }

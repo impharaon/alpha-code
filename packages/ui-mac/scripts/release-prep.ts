@@ -30,7 +30,7 @@ import {
 import { runReleaseCli } from "./release-verify"
 
 const UI_MAC = "packages/ui-mac"
-const CATALOG_SNAPSHOT = "packages/ui-mac/resources/catalog-v2/snapshot.json"
+const CATALOG_SNAPSHOT = "packages/ext/resources/catalog-v2/snapshot.json"
 const CATALOG_METADATA = "packages/ui-mac/src/renderer/extensions/codepuppy-catalog.snapshot.json"
 const PREFLIGHT_TESTS = ["src/main/old-name-scan.test.ts"]
 

@@ -1,0 +1,699 @@
+//! What a window does with the automations: which one it shows, what it writes, and which of its presses are
+//! on their way. A setting is saved as it is chosen, and its row says what became of that.
+
+use std::path::PathBuf;
+
+use codepuppy_automation::{
+    CloudWish, NewTaskDraft, PendingScheduleQuestion, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
+    TaskSettingChange, TaskSummary,
+};
+use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_ui::ChoiceLabel;
+use feature_automation::{DetailTab, Row, Setting, TaskFilter, TextInput};
+
+use super::in_cloud::in_ledger_change;
+use super::*;
+use crate::windows::PageTextField;
+
+/// A press that is on its way. The control that made it waits as long.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    PauseAll,
+    Login,
+    Enable(AutomationId),
+    Run(AutomationId),
+    Stop(AutomationRunId),
+    Remove(AutomationId),
+    /// The change with this ticket.
+    Save(u64),
+    /// The new automation is made.
+    Make,
+    /// A model reads what the new automation is told.
+    Ask,
+}
+
+impl Press {
+    /// The press that `action` is, for one whose control waits until it is done. What makes, saves or asks
+    /// something first looks whether there is anything to do, and begins its press itself.
+    pub(super) fn of(action: &AutomationAction) -> Option<Self> {
+        match action {
+            AutomationAction::SetEnabled { id, .. } => Some(Self::Enable(id.clone())),
+            AutomationAction::RunNow(id) => Some(Self::Run(id.clone())),
+            AutomationAction::CancelRun(run) => Some(Self::Stop(run.clone())),
+            AutomationAction::Delete(id) => Some(Self::Remove(id.clone())),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) type Change = TaskSettingChange;
+
+const fn row_of(change: &Change) -> Row {
+    match change {
+        Change::When(_) => Row::When,
+        Change::InCloud(_) => Row::Place,
+        Change::Project(_) => Row::Project,
+        Change::Notify(_) => Row::Notify,
+        Change::Limit(_) => Row::Limit,
+        Change::Name(_) => Row::Name,
+        Change::Prompt(_) => Row::Prompt,
+    }
+}
+
+pub(crate) type Saving = SavingState<HostError>;
+pub(crate) type RowEdit = RowEditState<Change, HostError>;
+
+/// The page of one automation in a window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TaskPage {
+    pub(crate) tab: DetailTab,
+    edits: TaskPageEdits<Row, Change, HostError>,
+}
+
+impl std::ops::Deref for TaskPage {
+    type Target = TaskPageEdits<Row, Change, HostError>;
+    fn deref(&self) -> &Self::Target {
+        &self.edits
+    }
+}
+
+impl std::ops::DerefMut for TaskPage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.edits
+    }
+}
+
+impl TaskPage {
+    pub(crate) fn rows(&self, now: MonotonicInstant) -> impl Iterator<Item = (Row, &RowEdit)> {
+        self.edits.active_rows(now)
+    }
+
+    fn typed(&mut self, row: Row) -> &mut Option<String> {
+        if row == Row::Name { &mut self.edits.name } else { &mut self.edits.prompt }
+    }
+
+    pub(super) fn take_back(&mut self, left: Self) {
+        if self.edits.of.is_none() {
+            self.tab = left.tab;
+            self.edits.take_back(left.edits);
+        }
+    }
+
+    fn forget_typed(&mut self, row: Row) {
+        *self.typed(row) = None;
+        self.edits.rows.remove(&row);
+    }
+}
+
+pub(crate) type Asked = PendingScheduleQuestion;
+
+/// The automation a window is about to make.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NewTask {
+    pub(crate) draft: NewTaskDraft,
+    /// The sentence a model reads now.
+    pub(super) question: Option<Asked>,
+    pub(crate) failure: Option<ChoiceLabel>,
+}
+
+impl std::ops::Deref for NewTask {
+    type Target = NewTaskDraft;
+    fn deref(&self) -> &Self::Target {
+        &self.draft
+    }
+}
+
+impl std::ops::DerefMut for NewTask {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.draft
+    }
+}
+
+impl NewTask {
+    pub(super) fn taken_back(self) -> Self {
+        Self { question: None, ..self }
+    }
+
+    pub(super) fn hear(&mut self, sentence: String) {
+        if self.draft.hear(sentence) {
+            self.question = None;
+        }
+        self.failure = None;
+    }
+}
+
+/// What the page of a window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page<'a> {
+    Unread,
+    Unreadable,
+    /// There are automations, and none of them is where the list looks.
+    NoneHere,
+    New,
+    Task(&'a TaskSummary),
+}
+
+impl AutomationWindow {
+    /// Where the list looks.
+    pub(crate) const fn filter(&self) -> TaskFilter {
+        self.filter
+    }
+
+    /// The new automation, once something of it was written or chosen.
+    pub(crate) const fn new_automation(&self) -> Option<&NewTask> {
+        self.new.as_ref()
+    }
+
+    pub(crate) const fn selected(&self) -> Option<&AutomationId> {
+        self.selected.as_ref()
+    }
+
+    /// What the page shows: the new automation while one is written or there is no other, and otherwise the
+    /// selected one, or the first of the list.
+    pub(crate) fn shown<'a>(&self, view: &'a AutomationView) -> Page<'a> {
+        let Some(Summary { tasks, .. }) = view.summary() else { return Page::Unreadable };
+        if !view.is_read() {
+            return Page::Unread;
+        }
+        if self.new.is_some() || tasks.is_empty() {
+            return Page::New;
+        }
+        let is_listed = |task: &&TaskSummary| self.filter.has(task.is_in_cloud);
+        let selected = tasks.iter().filter(is_listed).find(|task| Some(&task.id) == self.selected.as_ref());
+        let first = || tasks.iter().find(is_listed);
+        selected.or_else(first).map_or(Page::NoneHere, Page::Task)
+    }
+
+    /// The page of the automation `id`, as the window left it.
+    pub(crate) fn page(&self, id: &AutomationId) -> Option<&TaskPage> {
+        Some(&self.page).filter(|page| page.of.as_ref() == Some(id))
+    }
+
+    fn page_mut(&mut self, id: &AutomationId) -> &mut TaskPage {
+        if self.page.of.as_ref() != Some(id) {
+            self.page = TaskPage::default();
+            self.page.of = Some(id.clone());
+        }
+        &mut self.page
+    }
+
+    /// Goes to the automation `id`; `is_listed` says whether the list has it now.
+    fn select(&mut self, id: AutomationId, is_listed: bool) {
+        if !is_listed {
+            self.filter = TaskFilter::All;
+        }
+        (self.selected, self.new) = (Some(id), None);
+    }
+
+    /// Whether a model reads the sentence of the new automation, or is being asked to.
+    pub(crate) fn asks_model(&self) -> bool {
+        self.waits_for(&Press::Ask) || self.new.as_ref().is_some_and(|new| new.question.is_some())
+    }
+
+    pub(crate) fn waits_for(&self, press: &Press) -> bool {
+        self.under_way.contains(press)
+    }
+
+    pub(super) fn begin(&mut self, press: Press) {
+        self.under_way.push(press);
+    }
+
+    fn end(&mut self, press: &Press) {
+        self.under_way.retain(|other| other != press);
+        if let Press::Save(ticket) = press {
+            self.page.fail_if_under_way(*ticket, || HostError::OperationRefused(Message::CommonSaveFailed));
+        }
+    }
+
+    fn save(&mut self, id: &AutomationId, change: Change, saving: Saving) -> u64 {
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let row = row_of(&change);
+        self.page_mut(id).record_save(row, ticket, change, saving);
+        ticket
+    }
+}
+
+/// Why something was not done, for the place it was asked for.
+pub(super) fn words(error: &HostError) -> ChoiceLabel {
+    status_binding::window_error(error).into()
+}
+
+impl Own<'_, AutomationScope> {
+    /// `press` of `window` came to its end, however it ended.
+    pub(super) fn end_press(&mut self, window: Option<WindowId>, press: Option<&Press>) {
+        let (Some(window), Some(press)) = (window, press) else { return };
+        if let Some(part) = self.window(window) {
+            part.end(press);
+        }
+    }
+
+    pub(super) fn saved(&mut self, window: WindowId, ticket: u64, result: Result<(), HostError>) -> Option<HostError> {
+        let now = self.clock.monotonic();
+        self.window(window)?.page.settle_ticket(ticket, now, result, TaskSettingChange::saved_text)
+    }
+
+    /// The new automation `id` of `window` is there, or could not be made. A failure nobody shows is returned.
+    pub(super) fn made(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        result: Result<(), HostError>,
+    ) -> Option<HostError> {
+        let service = self.view.service();
+        let is_made = service.is_some_and(|service| service.task(&id).is_some());
+        let in_cloud = service.is_some_and(|service| service.shown_in_cloud(&id));
+        let part = self.window(window)?;
+        if is_made {
+            let is_listed = part.filter.has(in_cloud);
+            part.select(id, is_listed);
+            return result.err();
+        }
+        match (&mut part.new, result) {
+            (Some(new), Err(error)) => new.failure = Some(words(&error)),
+            (None, Err(error)) => return Some(error),
+            (_, Ok(())) => {}
+        }
+        None
+    }
+
+    /// Keeps the opened report text `text` of `automation` while `window` (or another opener) stays open.
+    pub(super) fn keep_report(
+        &mut self,
+        window: WindowId,
+        automation: AutomationId,
+        resource: PreviewResourceRef,
+        text: String,
+    ) {
+        let Some(token) = self.window(window).map(|part| part.report_token(&resource)) else { return };
+        self.reports.insert(resource, automation, token, text);
+    }
+
+    /// Records `window` as an additional holder of an already-cached report.
+    pub(super) fn attach_report(&mut self, window: WindowId, resource: &PreviewResourceRef) {
+        if let Some(token) = self.window(window).map(|part| part.report_token(resource)) {
+            self.reports.attach(resource, token);
+        }
+    }
+
+    /// Drops cached reports whose window closed, whose task was deleted, or whose run was pruned.
+    pub(super) fn prune_reports(&mut self) {
+        self.prune_cached_reports();
+        for window in self.windows() {
+            let Some((scope, part)) = self.both(window) else { continue };
+            part.opened_reports.retain(|(resource, _)| scope.reports.contains_live(resource));
+        }
+    }
+
+    /// No window shows the automation `id` any more.
+    pub(super) fn left_by_all(&mut self, id: &AutomationId) {
+        for window in self.windows() {
+            if let Some(part) = self.window(window) {
+                part.selected.take_if(|shown| shown == id);
+                if part.page.of.as_ref() == Some(id) {
+                    part.page = TaskPage::default();
+                }
+            }
+        }
+        self.prune_reports();
+    }
+
+    /// Changes what `window` keeps of the automations.
+    pub(super) fn on_page(&mut self, window: WindowId, change: impl FnOnce(&mut AutomationWindow)) {
+        if let Some(part) = self.window(window) {
+            change(part);
+        }
+    }
+
+    /// Changes the page of the automation `id`, which a press in `window` was made on and it still shows.
+    pub(super) fn on_shown_page(&mut self, window: WindowId, id: &AutomationId, change: impl FnOnce(&mut TaskPage)) {
+        let Some((scope, part)) = self.both(window) else { return };
+        if matches!(part.shown(&scope.view), Page::Task(task) if task.id == *id) {
+            change(part.page_mut(id));
+        }
+    }
+
+    /// Whether `press` of `window` begins now; `false` while the same press is still on its way.
+    pub(super) fn begins(&mut self, window: WindowId, press: &Press) -> Result<bool, HostError> {
+        let part = self.window(window).ok_or(HostError::UnknownWindow)?;
+        if part.waits_for(press) {
+            return Ok(false);
+        }
+        part.begin(press.clone());
+        self.redraw(window);
+        Ok(true)
+    }
+
+    /// `begun` is how `press` of `window` began. One that did not is over.
+    pub(super) fn has_begun(
+        &mut self,
+        window: WindowId,
+        press: &Press,
+        begun: Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if begun.is_err() {
+            self.end_press(Some(window), Some(press));
+        }
+        begun
+    }
+}
+
+impl HostCore {
+    /// What the window writes for an automation and is keyed `key`, when its page has that field now.
+    pub(in crate::application) fn automation_text(
+        &self,
+        window: WindowId,
+        key: &str,
+    ) -> Option<(PageTextField, String)> {
+        self.windows.get(&window).filter(|state| state.shows(Surface::Automations))?;
+        self.kept_automation_text(window, key)
+    }
+
+    /// [`Self::automation_text`], whether the window shows the automations or not.
+    pub(in crate::application) fn kept_automation_text(
+        &self,
+        window: WindowId,
+        key: &str,
+    ) -> Option<(PageTextField, String)> {
+        let input = TextInput::from_key(key)?;
+        let part = self.windows.get(&window)?.parts.automation();
+        let text = match (part.shown(self.automations()), input) {
+            (Page::New, TextInput::Sentence) => part.new.as_ref().map(|new| new.sentence.clone()).unwrap_or_default(),
+            (Page::Task(task), TextInput::Name) => {
+                let typed = part.page(&task.id).and_then(|page| page.name.clone());
+                typed.unwrap_or_else(|| task.name.clone())
+            }
+            (Page::Task(task), TextInput::Prompt) => {
+                let typed = part.page(&task.id).and_then(|page| page.prompt.clone());
+                let saved = || self.automations().service()?.task(&task.id).map(|task| task.prompt.clone());
+                typed.or_else(saved)?
+            }
+            _ => return None,
+        };
+        Some((PageTextField::Automation(input), text))
+    }
+
+    /// `window` typed `text` into the field `input`.
+    pub(in crate::application) fn type_automation(&mut self, window: WindowId, input: TextInput, text: String) {
+        let shown = self.shown_automation(window);
+        let mut own = self.own::<AutomationScope>();
+        let Some(part) = own.window(window) else { return };
+        let row = match input {
+            TextInput::Sentence => return part.new_task().hear(text),
+            TextInput::Name => Row::Name,
+            TextInput::Prompt => Row::Prompt,
+        };
+        if let Some(id) = shown {
+            let page = part.page_mut(&id);
+            // What was wrong with the text before is not with this one.
+            page.rows.remove(&row);
+            *page.typed(row) = Some(text);
+        }
+    }
+
+    /// The keyboard left the text keyed `key` of the automation `id` with `letters` composed in it. They are part of
+    /// it now, and it is saved as any text that is left.
+    pub(in crate::application) fn finish_automation_text(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        key: &str,
+        letters: &str,
+    ) {
+        let task = self.automations().service().and_then(|service| service.task(&id));
+        let text = task.zip(TextInput::from_key(key)).and_then(|(task, input)| match input {
+            TextInput::Name => Some((Row::Name, input, task.name.clone())),
+            TextInput::Prompt => Some((Row::Prompt, input, task.prompt.clone())),
+            TextInput::Sentence => None,
+        });
+        // One that was removed takes nothing.
+        let Some((row, input, saved)) = text else { return };
+        let mut own = self.own::<AutomationScope>();
+        let Some(part) = own.window(window) else { return };
+        let typed = part.page_mut(&id).typed(row);
+        let current = typed.take().unwrap_or(saved);
+        *typed = Some(input::typed_in(PageTextField::Automation(input), current, letters));
+        if let Err(error) = self.save_automation_text(window, id, row) {
+            self.windows.tell(window, error);
+        }
+    }
+
+    /// The automation a command in `window` is about: the one its page was drawn with. Where that page was never
+    /// drawn, the one it would show.
+    pub(in crate::application) fn pressed_automation(&self, window: WindowId) -> Option<AutomationId> {
+        let drawn = self.windows.get(&window)?.pressed(|drawn| drawn.page.as_ref()?.automations());
+        drawn.map_or_else(|| self.shown_automation(window), |drawn| drawn.automation().cloned())
+    }
+
+    /// The automation the page of `window` shows.
+    pub(in crate::application) fn shown_automation(&self, window: WindowId) -> Option<AutomationId> {
+        match self.windows.get(&window)?.parts.automation().shown(self.automations()) {
+            Page::Task(task) => Some(task.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// `window` goes to the automation `id`; `None` leaves it where it is.
+    pub(in crate::application) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
+        let Some(id) = id else { return };
+        let in_cloud = self.automations().service().is_some_and(|service| service.shown_in_cloud(&id));
+        if let Some(part) = self.own::<AutomationScope>().window(window) {
+            let is_listed = part.filter.has(in_cloud);
+            part.select(id, is_listed);
+        }
+        self.windows.redraw(window);
+    }
+
+    /// `window` makes no new automation after all. Without any other there is nothing to go back to here.
+    pub(super) fn leave_new_automation(&mut self, window: WindowId) {
+        self.own::<AutomationScope>().on_page(window, |part| part.new = None);
+        let has_none = self.automations().service().is_none_or(|service| service.tasks().next().is_none());
+        if has_none {
+            self.switch_surface(window, Surface::Conversation);
+        }
+    }
+
+    /// Makes the automation `window` wrote.
+    pub(super) fn make_automation(&mut self, window: WindowId) -> Result<(), HostError> {
+        // An unreadable ledger takes no further automation.
+        self.automations().readable()?;
+        let minted =
+            self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
+        let minted = minted.map_err(|_| HostError::RandomSource)?;
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let locale = state.summary.locale;
+        let new = state.parts.automation().new.clone().unwrap_or_default();
+        let id = new.id.clone().unwrap_or(minted);
+        let templates = automation_binding::templates(locale).map(|template| (template.name, template.sentence));
+        let anchor = self.kernel.clock.now_utc();
+        let Some(built) = new.build_task(id.clone(), anchor, templates, locale == Locale::ZhCn) else {
+            return Ok(());
+        };
+        let Ok(task) = built else {
+            self.own::<AutomationScope>().on_page(window, |part| {
+                part.new_task().failure = Some(Message::AutomationPromptBlank.into());
+            });
+            return Ok(());
+        };
+        let project = new.project_in(self.chat_folder(window));
+        // 自动 stays None in the ledger and is resolved anew at every start; an explicit saved default is kept.
+        let model = saved_default(&self.settings.shared_snapshot());
+        let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
+        self.own::<AutomationScope>().on_page(window, |part| part.new_task().failure = None);
+        if !self.own::<AutomationScope>().begins(window, &Press::Make)? {
+            return Ok(());
+        }
+        self.own::<AutomationScope>().on_page(window, |part| part.new_task().id = Some(id.clone()));
+        let wish = CloudWish::Make { task: Box::new(task), project, options, in_cloud: new.in_cloud };
+        let begun = self.in_turn(window, Press::Make, wish);
+        self.own::<AutomationScope>().has_begun(window, &Press::Make, begun).or_else(|error| {
+            self.own::<AutomationScope>().on_page(window, |part| part.new_task().failure = Some(words(&error)));
+            Ok(())
+        })
+    }
+
+    /// `window` chose `setting` for the automation `id`, or for the new one.
+    pub(super) fn set_automation(
+        &mut self,
+        window: WindowId,
+        id: Option<AutomationId>,
+        setting: Setting,
+    ) -> Result<(), HostError> {
+        if setting == Setting::Project {
+            self.own::<AutomationScope>().on_page(window, |part| part.asks_folder = Some(id));
+            return Ok(());
+        }
+        let Some(id) = id else {
+            self.own::<AutomationScope>().on_page(window, |part| {
+                let new = part.new_task();
+                match setting {
+                    Setting::When(choice) => new.choose(automation_binding::plan_value(choice)),
+                    Setting::InCloud(in_cloud) => new.in_cloud = in_cloud,
+                    Setting::Notify(notify) => new.notify = notify,
+                    Setting::Project | Setting::Limit(_) => {}
+                }
+                new.failure = None;
+            });
+            return Ok(());
+        };
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let service = self.automations().service().filter(|service| service.task(&id).is_some());
+        let service = service.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
+        let now = self.kernel.clock.monotonic();
+        let shown = automation_binding::Settings::of(service, &id, state.parts.automation().page(&id), now);
+        let change = match setting {
+            Setting::When(choice) => {
+                let plan = shown.plan.choose(automation_binding::plan_value(choice));
+                plan.filter(|plan| *plan != shown.plan).map(Change::When)
+            }
+            Setting::InCloud(in_cloud) => (in_cloud != shown.in_cloud).then_some(Change::InCloud(in_cloud)),
+            Setting::Notify(notify) => Some(Change::Notify(notify)),
+            Setting::Limit(limit) => (limit != shown.max_minutes).then_some(Change::Limit(limit)),
+            Setting::Project => None,
+        };
+        change.map_or(Ok(()), |change| self.save_automation(window, id, change))
+    }
+
+    /// Saves the text of `row` as `window` typed it, when that is another one.
+    pub(super) fn save_automation_text(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        row: Row,
+    ) -> Result<(), HostError> {
+        let task = self.automations().service().and_then(|service| service.task(&id));
+        let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
+        let saved = if row == Row::Name { task.name.clone() } else { task.prompt.clone() };
+        let mut own = self.own::<AutomationScope>();
+        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
+        let page = part.page_mut(&id);
+        let Some(typed) = page.typed(row).as_ref().map(|typed| typed.trim().to_owned()) else { return Ok(()) };
+        if typed == saved {
+            page.forget_typed(row);
+            return Ok(());
+        }
+        let (change, blank) = match row {
+            Row::Name => (Change::Name(typed.clone()), Message::AutomationNameBlank),
+            _ => (Change::Prompt(typed.clone()), Message::AutomationPromptBlank),
+        };
+        if typed.is_empty() {
+            part.save(&id, change, Saving::Failed(HostError::OperationRefused(blank)));
+            return Ok(());
+        }
+        self.save_automation(window, id, change)
+    }
+
+    /// Saves again what `row` could not save.
+    pub(super) fn save_automation_again(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        row: Row,
+    ) -> Result<(), HostError> {
+        let now = self.kernel.clock.monotonic();
+        let mut own = self.own::<AutomationScope>();
+        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
+        let change = part.page(&id).and_then(|page| page.chosen(row, now)).cloned();
+        change.map_or(Ok(()), |change| self.save_automation(window, id, change))
+    }
+
+    /// Saves `change` of the automation `id`. Its row says how that goes, and why it did not.
+    fn save_automation(&mut self, window: WindowId, id: AutomationId, change: Change) -> Result<(), HostError> {
+        self.automations().readable()?;
+        let mut own = self.own::<AutomationScope>();
+        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
+        let ticket = part.save(&id, change.clone(), Saving::UnderWay);
+        // Every change has a ticket of its own, so the control that made one never waits.
+        part.begin(Press::Save(ticket));
+        let press = Press::Save(ticket);
+        let begun = if change.is_told_to_the_cloud() {
+            self.in_turn(window, press.clone(), CloudWish::Save { id, change })
+        } else {
+            self.automation_job(AutomationJob {
+                window: Some(window),
+                press: Some(press.clone()),
+                change: in_ledger_change(move |service, ctx| service.update_task(&id, change.edit(), ctx)),
+                settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
+            })
+        };
+        let mut own = self.own::<AutomationScope>();
+        let told = own.has_begun(window, &press, begun).err().and_then(|error| own.saved(window, ticket, Err(error)));
+        told.map_or(Ok(()), Err)
+    }
+
+    /// Opens the chat of `run`, which is one of its project.
+    pub(super) fn open_run_chat(&mut self, window: WindowId, run: &AutomationRunId) -> Result<(), HostError> {
+        let service = self.automations().service();
+        let chat = service.and_then(|service| service.run(run)?.chat());
+        let known = chat.map(|(session, project)| (session.clone(), project.clone()));
+        let (session, project) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownRun))?;
+        self.go_to_folder(window, project, Some(session));
+        Ok(())
+    }
+
+    /// Has `window` work in `folder`, where the user went from the page, in the chat `session` or a new one.
+    pub(super) fn go_to_folder(&mut self, window: WindowId, folder: CanonicalDirectory, session: Option<SessionId>) {
+        let directory = Some(folder.as_str().to_owned());
+        let route = DeepLinkRoute::OpenChat { directory, session_id: session, prompt: None };
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.opening.push_back(Opening::Link { route, by_user: true });
+        }
+        self.open_waiting(window);
+    }
+
+    /// Has the windows that show automations drawn again when a run went on for another second or a row was
+    /// saved a while ago. Also drops cached reports whose windows, tasks or runs are gone.
+    pub(super) fn keep_automations_current(&mut self) {
+        self.automation.prune_cached_reports();
+        let (now, utc) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
+        let counts = self.automations().has_unfinished().then(|| utc.epoch_millis() / 1000);
+        for window in self.windows.ids() {
+            let Some(state) = self.windows.get(&window) else { continue };
+            let is_shown = state.shows(Surface::Automations);
+            let mut own = self.own::<AutomationScope>();
+            let Some((scope, part)) = own.both(window) else { continue };
+            if !part.opened_reports.is_empty() {
+                part.opened_reports.retain(|(resource, _)| scope.reports.contains_live(resource));
+            }
+            let rows_changed = part.page.prune_expired(now);
+            let counted = std::mem::replace(&mut part.counted, counts);
+            if is_shown && (counted != counts || rows_changed) {
+                self.windows.redraw(window);
+            }
+        }
+    }
+}
+
+impl DesktopHost {
+    /// For which automation `window` has the user choose a folder now; the inner `None` is the new one.
+    pub(crate) fn take_project_question(&self, window: WindowId) -> Option<Option<AutomationId>> {
+        self.core.borrow_mut().own::<AutomationScope>().window(window)?.asks_folder.take()
+    }
+
+    /// The dialog for the folder of `id` was closed: with a folder, without one, or it never came.
+    pub(crate) fn project_chosen(
+        &self,
+        window: WindowId,
+        id: Option<AutomationId>,
+        chosen: Result<Option<PathBuf>, SystemFailure>,
+    ) {
+        let mut core = self.core.borrow_mut();
+        let folder = match chosen {
+            Ok(None) => return,
+            Ok(Some(folder)) => CanonicalDirectory::new(folder.to_string_lossy()).map_err(|_| HostError::NoWorkspace),
+            Err(_) => Err(HostError::OperationRefused(Message::AppOperationFailed)),
+        };
+        let done = folder.and_then(|folder| {
+            let Some(id) = id else {
+                core.own::<AutomationScope>().on_page(window, |part| part.new_task().project = Some(folder));
+                return Ok(());
+            };
+            core.save_automation(window, id, Change::Project(folder))
+        });
+        if let Err(error) = done {
+            core.windows.tell(window, error);
+        }
+        core.windows.redraw(window);
+    }
+}

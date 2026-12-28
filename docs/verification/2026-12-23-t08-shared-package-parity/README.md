@@ -16,7 +16,7 @@ last_reviewed: 2026-12-23
 ## 结论
 
 <!-- 结论开始：由 t08-evidence.json 的 consumers 生成，t08-consumers.ts 逐字核对 -->
-**对语料里的每一例，`@codepuppy/kernel` 与 Rust 桌面的 `codepuppy-extensions` 给出同一个摘要、同一个准入结果和同一组拒绝原因，10 处具名差异除外。** 这是这两者在语料范围内的等价。引擎 `ext` 的快照读取器只核对了其中 28 份定义，与前两者不等价。
+**对语料里的每一例，`@codepuppy/kernel` 与 Rust 桌面的 `codepuppy-extensions` 给出同一个摘要、同一个准入结果和同一组拒绝原因，9 处具名差异除外。** 这是这两者在语料范围内的等价。引擎 `ext` 的快照读取器只核对了其中 28 份定义，与前两者不等价。
 
 | 消费者 | 跑过什么 | 没跑什么 |
 | --- | --- | --- |
@@ -93,7 +93,6 @@ gate slot -- cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --
 | --- | --- | --- | --- |
 | 分平台可执行文件 | 接受 | 拒绝 `platformTrees` | 桌面准入还没有对应的模型 |
 | 链接到本机目录的包 | 接受 | 拒绝 `materialization` | 没有可核对的内容树 |
-| 云端任务 | 接受 | 目录可见，安装时拒绝 `entries` | 共享契约没有云端组件 |
 | 非 ASCII 文件名的排序与码位顺序不同，如韩文与汉字并列 | 接受 | `PathCollationUnsupported` | 排序需要完整的 Unicode 排序表，桌面不猜 |
 | 只差大小写的两个路径 | 接受 | `CaseCollision` | 在不区分大小写的磁盘上会互相覆盖 |
 | 路径里有控制字符 | 接受 | `InvalidArchivePath` | Windows 存不下 |

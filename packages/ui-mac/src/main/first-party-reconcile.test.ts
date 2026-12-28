@@ -55,7 +55,7 @@ test("channel 1: a fresh seed package is installed enabled, every component on, 
 test("channel 1: the shipped seed adds package:computer-use, enabled, to an installation that already has the four earlier packages", async () => {
   // `#2010` slice B: the committed seed and its ZIPs, not a fixture. Starting the new app over the previous four-package
   // installation installs the fifth package with every component on and leaves the four untouched.
-  const resources = join(import.meta.dir, "../../resources")
+  const resources = join(import.meta.dir, "../../../ext/resources")
   const seed = readPreinstallSeed(resources)
   const readSeedFiles = (item: PreinstallSeedPackage) => seedPackageFiles(resources, item)
   const earlier = seed.packages.filter(item => item.id !== COMPUTER_USE_PACKAGE_ID)

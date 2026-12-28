@@ -12,9 +12,9 @@ use codepuppy_account::{
     AccountService, DomainError as AccountError, PkceCallback, RouteSelection, Snapshot as AccountSnapshot,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, ContentDigest,
-    EngineGeneration, MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId,
-    SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, AccountId, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, EngineGeneration,
+    MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, SurfaceMode, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{EngineModelRef, ModelKey};
@@ -36,36 +36,40 @@ use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSourc
 use codepuppy_preview::NativeBounds;
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
-    PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
-    Snapshot as SessionSnapshot, SubmitOutcome, TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
+    PrefetchKey, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline, Snapshot as SessionSnapshot,
+    TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{
     AppStateFileStore, AppStateWriteError, ApprovalDecisionJournalStore, CustomProvidersDocumentError,
-    CustomProvidersDocumentV1, DataRootWiper, ExtensionRuntimeSnapshotStore, app_state_revision,
+    CustomProvidersDocumentV1, DataRootWiper, ExtensionRuntimeSnapshotStore,
 };
 use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, KeyPlatform};
 use codepuppy_ui::{
     Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
 };
 use codepuppy_workspace::{
-    AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
-    Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
-    Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
+    AppStateCommand, AppStateDocument, ClearError, ClearLevel, ClearPhase, Command as WorkspaceCommand, DeepLinkError,
+    DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot,
+    WorkspaceService,
 };
+#[cfg(test)]
+use codepuppy_workspace::{ClearSubsystem, DataClearCoordinator};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction, TimelineScroll};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction, SearchEdit, SendNotice};
-use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab, SettingsTextField};
+use feature_settings::{FeatureAction as SettingsAction, ProblemView, SettingsSectionTab, SettingsTextField};
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use crate::bindings::account::{self as account_binding, AccountGateway, GatewayError, NONCE_BYTES, VERIFIER_BYTES};
 use crate::bindings::automation as automation_binding;
 use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
-use crate::bindings::models::{self as models_binding, SendCheck};
+use crate::bindings::models as models_binding;
+#[cfg(test)]
+use crate::bindings::models::SendCheck;
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, WindowSettings};
 use crate::bindings::sidebar::{self as sidebar_binding, Sidebar, SidebarTarget};
 use crate::bindings::status as status_binding;
@@ -75,8 +79,7 @@ use crate::composition::account_link::{AccountFactsSource, CatalogFeedPort};
 use crate::composition::egress::EngineEgress;
 use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
-    DesktopMemory, DesktopWorkspaces, HostWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, SharedClock,
-    SharedRegistration, WorkspaceRoots,
+    DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
 };
 use crate::composition::uploads::UploadShelf;
 use crate::composition::{
@@ -85,11 +88,12 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, WriteGate,
+    DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
 
+use self::account::menu::AccountWindow;
 use self::account::{AccountEffect, AccountScope, AccountStart};
 use self::approval_desk::{
     ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
@@ -99,29 +103,40 @@ use self::approvals::{ApprovalHost, ApprovalsEffect, ApprovalsWindow};
 use self::automation::{AutomationEffect, AutomationScope, AutomationWindow};
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::ScheduleTicker;
+use self::cloud::tasks::CloudWindow;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
 use self::customization::{ExtensionsEffect, ExtensionsScope};
-use self::data_clear::{ClearDone, ClearScope};
+pub(crate) use self::customization::{ProjectAnswer, ProjectQuestion};
+use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
-use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
+use self::extensions_host::{CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
+use self::notices::Notices;
 use self::pages::{Drawing, Place};
+use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
+use self::runtimes::{RuntimesEffect, RuntimesScope};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
+use self::shell::{ShellEffect, ShellScope, ShellWindow};
+use self::sites::{SitesEffect, SitesScope, SitesWindow};
 use self::startup::StagedStart;
+use self::system::{SystemEffect, SystemScope, SystemWindow};
+use self::tool_rules::{ToolRulesEffect, ToolRulesScope, ToolRulesWindow};
 use self::use_cases::{Own, WindowPart, put_back};
 use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
-mod account;
+pub(crate) mod account;
 pub mod approval_desk;
 pub(crate) mod approvals;
-mod automation;
+pub(crate) mod automation;
 pub mod automation_host;
+pub mod automation_wakes;
 pub(crate) mod background;
-mod cloud;
+mod begin;
+pub(crate) mod cloud;
 mod conversation;
 mod customization;
 mod data_clear;
@@ -129,32 +144,45 @@ mod engine_events;
 pub mod extensions_host;
 mod frame;
 mod input;
+mod kept;
 mod kernel;
 mod links;
 mod local_import;
 mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
+pub mod notices;
 pub(crate) mod pages;
+mod palette;
+mod problems;
 mod receipts;
+mod runtimes;
 mod settings;
 pub(crate) mod settings_writer;
+mod shell;
 mod sidebar;
 mod sidecar_answers;
+mod sites;
 pub mod startup;
+pub mod system;
+pub(crate) mod tool_rules;
 mod use_cases;
 mod web_views;
 mod window;
 mod workspace;
 
-pub(crate) use customization::CustomizationWindow;
+pub(crate) use account::wallet::WalletFrame;
+pub use customization::ForeignSourceEnv;
+pub(crate) use customization::{CustomizationWindow, ForeignFailure, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
+pub(crate) use models::ServiceTest;
 pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
-pub use startup::{BackgroundPlan, BackgroundResume};
+pub use startup::{BackgroundPlan, BackgroundResume, Woken};
+pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;
-pub use workspace::{PreviewViewsPort, WorkspaceFacts};
+pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -173,8 +201,8 @@ pub struct EpochPropagation {
     pub revoked_tunnels: usize,
     /// Approval requests shown under the previous account that can no longer be decided.
     pub withdrawn_approvals: usize,
-    /// Cloud runs of earlier accounts that are now frozen.
-    pub frozen_cloud_runs: usize,
+    /// Cloud runs that wait until their own account signs in again.
+    pub waiting_cloud_runs: usize,
     /// Preview reads and native views the previous account's grants no longer cover.
     pub preview_effects: Vec<codepuppy_preview::Effect>,
 }
@@ -201,6 +229,8 @@ pub enum LinkOutcome {
     SigningIn,
 }
 
+pub use codepuppy_storage::data_clear::{ClearLeftBehind, ClearPart, ClearWriterKind};
+
 /// Failure of a forwarded action. Every case leaves the domains as they were.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HostError {
@@ -222,6 +252,12 @@ pub enum HostError {
     Memory(#[from] codepuppy_workspace::MemoryError),
     #[error(transparent)]
     Clear(#[from] ClearError),
+    #[error("writers did not stop before clear deadline: {0:?}")]
+    ClearNotStopped(BTreeSet<ClearWriterKind>),
+    #[error("some cleared parts stayed on this computer: {0:?}")]
+    ClearStayed(ClearLeftBehind),
+    #[error("{0}; some cleared parts stayed on this computer: {1:?}")]
+    ClearStayedAfter(Box<Self>, ClearLeftBehind),
     #[error("the window has no chat workspace")]
     NoWorkspace,
     #[error(transparent)]
@@ -258,6 +294,8 @@ pub enum HostError {
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
     PromptRefused(DefiniteSendError),
+    #[error("a file does not go along with a message: {0:?}")]
+    FileRefused(codepuppy_session::RefusedFile),
     #[error("the background worker ended before the action finished; whether it took effect is not known")]
     Interrupted,
     #[error("the custom endpoint document could not be saved")]
@@ -295,7 +333,13 @@ struct HostCore {
     automation: AutomationScope,
     cloud: CloudScope,
     workspace: WorkspaceScope,
+    shell: ShellScope,
+    palette: PaletteScope,
+    sites: SitesScope,
+    tool_rules: ToolRulesScope,
     data_clear: ClearScope,
+    system: SystemScope,
+    runtimes: RuntimesScope,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -318,8 +362,7 @@ impl DesktopHost {
             clock,
             ids,
             credentials,
-            credential_files,
-            restored,
+            mut sign_in,
             tier,
             process_endpoints,
             gateway,
@@ -327,6 +370,7 @@ impl DesktopHost {
             memory,
             app_state,
             wiper,
+            engine_database,
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -344,17 +388,23 @@ impl DesktopHost {
             runtime_snapshot,
             custom_providers,
             policy,
+            projects,
             approval_journal,
             protected,
             roots,
             automations,
             cloud_state,
+            unsent_texts,
+            unsaved_files,
             preview_reader,
             engine,
             workspace_fs,
             workspace_disk,
+            user_files,
+            system,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start: order,
         } = parts;
@@ -363,13 +413,16 @@ impl DesktopHost {
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
-        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale } = config;
+        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale: system_language } = config;
+        let (locale, is_language_known) = settings::picked_language(&app_state, system_language);
+        let language = (system_language, is_language_known);
         let is_staged = order == StartOrder::AfterFirstFrame;
         if is_staged {
             // Whether someone is signed in is not known until the credential files are read.
             facts.verified = false;
         }
-        let (restored, unreadable) = restored.unwrap_or_default();
+        let restored = if is_staged { None } else { sign_in.run(clock.monotonic()) }.unwrap_or_default();
+        let restored = codepuppy_account::RestoredAccount { unreadable: sign_in.unreadable().to_vec(), ..restored };
         let is_restoring = restored.auth.is_some();
         // The identity settles first; every scope below starts under it.
         let account = AccountScope::start(AccountStart {
@@ -378,7 +431,6 @@ impl DesktopHost {
             tier,
             epoch: facts.epoch,
             restored,
-            unreadable,
             settings: Arc::clone(&settings),
             process: process_endpoints,
             link: account_link,
@@ -392,7 +444,8 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
-        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics, &writes);
+        let data_clear = ClearScope::start(wiper, &engine_database);
+        let settings = SettingsScope::start(settings, app_state.clone(), memory, language, &diagnostics, &writes);
         let models = ModelsScope::start(
             ModelsStart {
                 registration,
@@ -429,10 +482,13 @@ impl DesktopHost {
             account.connection(),
             Arc::clone(&ids),
             Arc::clone(&clock),
+            Arc::clone(&workspace_disk.store),
         );
         if !is_staged {
             cloud.read_here(account.epoch());
         }
+        let shell = ShellScope::start(app_state.clone());
+        let system = SystemScope::start(system, user_files.system.clone(), app_state.clone());
         let workspace = WorkspaceStart {
             folders: workspace_fs,
             pty,
@@ -440,32 +496,42 @@ impl DesktopHost {
             default_directory,
             disk: workspace_disk,
             app_state,
+            projects,
+            user_files,
+            unsaved: unsaved_files,
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
         };
         let mut core = HostCore {
+            windows: WindowManager::new(Arc::clone(&diagnostics)),
             kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
-            start: StagedStart::new(order, credential_files),
+            start: StagedStart::new(order, sign_in),
             links: DeepLinkQueue::default(),
-            windows: WindowManager::default(),
             settings,
             account,
             server: ServerScope::start(engine_generation, prompts, engine_control, engine),
             models,
-            conversation: ConversationScope::default(),
+            conversation: ConversationScope::start(unsent_texts, is_staged),
             approvals: ApprovalHost::start(fence.clone(), approval_journal, replies, policy, protected),
             extensions,
             automation,
             cloud,
             workspace: WorkspaceScope::start(workspace, &fence),
-            data_clear: ClearScope::start(wiper),
+            shell,
+            palette: PaletteScope::default(),
+            sites: SitesScope::default(),
+            tool_rules: ToolRulesScope::default(),
+            data_clear,
+            system,
+            runtimes: RuntimesScope::start(runtimes),
         };
+        core.settle_before_engines();
         if !is_staged {
+            let protected = Arc::clone(core.approvals.protected());
+            core.workspace.start_with_unsaved(&protected);
             core.load_custom_providers();
         }
-        let snapshot = core.settings.shared_snapshot();
-        core.sync_preference(&snapshot);
         // A restored sign-in is the account's current state: every subscriber hears it before the
         // first frame. Without one, the configured start facts stay as they are.
         if is_restoring {
@@ -506,15 +572,6 @@ impl HostCore {
         let chat = self.windows.get(&window)?.chat.as_ref()?;
         let open = self.workspace.snapshot().open.into_iter().find(|open| open.id == chat.workspace)?;
         Some((open.project, open.id, open.directory))
-    }
-
-    /// The account epoch `window` showed, or the current one before its first frame.
-    pub(super) fn shown_epoch(&self, window: WindowId) -> AccountEpoch {
-        let current = self.account.service().map_or(self.account.epoch(), |account| account.snapshot().epoch);
-        self.windows
-            .get(&window)
-            .and_then(|state| state.presented.as_ref())
-            .map_or(current, |presented| presented.account_epoch)
     }
 }
 

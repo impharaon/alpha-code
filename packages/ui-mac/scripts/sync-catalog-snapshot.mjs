@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Signed V2 snapshots are verified by the desktop channel consumer and the kernel, never reparsed here.
-import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
@@ -25,10 +25,10 @@ try {
     return new Response(readFileSync(file))
   } : fetch
   // R-08: the verified in-repo snapshot is the rollback baseline; an older remote set is rejected, never written back.
-  await seedCatalogBaseline(root, store, resolve(import.meta.dirname, "../resources/catalog-v2/snapshot.json"))
+  await seedCatalogBaseline(root, store, resolve(import.meta.dirname, "../../ext/resources/catalog-v2/snapshot.json"))
   const result = await refreshChannelCatalog(root, "stable", { fetchImpl, store, baseUrl: CHANNEL_BASE_URL })
   if (result.source !== "remote") throw Error(result.error ?? "Verified V2 snapshot unavailable")
-  const directory = resolve(import.meta.dirname, "../resources/catalog-v2")
+  const directory = resolve(import.meta.dirname, "../../ext/resources/catalog-v2")
   mkdirSync(directory, { recursive: true })
   const target = join(directory, "snapshot.json")
   const metadata = resolve(import.meta.dirname, "../src/renderer/extensions/codepuppy-catalog.snapshot.json")
@@ -38,5 +38,7 @@ try {
     writeFileSync(target, bytes)
     writeFileSync(metadata, JSON.stringify({ version: result.version, packages: result.catalog.usable.length, sha256: result.sha256, snapshotDigest: result.snapshotDigest, source: CHANNEL_BASE_URL, fetchedAt: result.fetchedAt }, null, 2) + "\n")
   }
+  // The native client is built without this package, so the same publication lies with it.
+  copyFileSync(target, resolve(import.meta.dirname, "../../../codepuppy-desktop/apps/desktop/assets/catalog.json"))
   console.log(`Verified V2 snapshot ${result.version}: ${result.catalog.usable.length} packages`)
 } finally { await store.close() }

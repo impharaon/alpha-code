@@ -17,6 +17,7 @@ use codepuppy_contracts::entities::{
     TurnId, WorkspaceId,
 };
 use codepuppy_contracts::layout::CloudStateFile;
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
@@ -33,7 +34,7 @@ use codepuppy_preview::{
 use codepuppy_storage::PolicyDocument;
 
 use crate::fixtures::{CountingSecrets, ScriptedGateway};
-use crate::support::{StepGate, claim, environment};
+use crate::support::{BYOK, PLATFORM, StepGate, SwitchableRegistration, claim, environment};
 
 // ── engine session controls ─────────────────────────────────────────────────────────────────
 
@@ -480,7 +481,7 @@ impl World {
 
 /// The host of `composition`'s data root, built through the same composition path as the binary:
 /// only the network, the engine, the randomness and the clock differ.
-pub fn start_host(composition: &Composition, config: HostConfig, world: &World) -> DesktopHost {
+pub fn start_host(composition: &Composition, mut config: HostConfig, world: &World) -> DesktopHost {
     let mut environment = environment(world.prompts.clone());
     environment.gateway = Arc::clone(&world.gateway) as Arc<dyn AccountGateway>;
     environment.secrets = Arc::new(CountingSecrets::default());
@@ -492,6 +493,11 @@ pub fn start_host(composition: &Composition, config: HostConfig, world: &World) 
     environment.cloud_transport = world.cloud.clone().map(|port| port as Arc<dyn CloudTransportPort>);
     environment.preview_reader = world.reader.clone();
     environment.customization = world.customization.clone();
+    if world.inbox.is_some() && !config.account.logged_in {
+        config.catalog.configured_providers.push(ProviderId::new(BYOK).unwrap());
+        environment.registration =
+            Some(Box::new(SwitchableRegistration::ready(&[(PLATFORM, "fable"), (BYOK, "deepseek-chat")])));
+    }
     let host = composition.desktop_host(config, environment);
     host.answer_launches(claim(composition.layout.root())).unwrap();
     host

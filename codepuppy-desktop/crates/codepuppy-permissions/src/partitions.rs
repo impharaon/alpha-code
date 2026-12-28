@@ -1,22 +1,24 @@
 //! Where what the user allowed for good counts: for whom, and in which project (EP-11).
 //!
-//! The document is shared with the extension of the engine, which looks a call up under the engine's own
-//! name of the project (`policyWorkspace` of `packages/ext/src/policy/index.ts`). This desktop names
-//! projects its own way. A rule of a project is therefore kept under both names, and counts only while it is
-//! under both. The caller says what the engine calls the project.
+//! A rule of a project is kept under two names of it. This desktop's is that of the folder it was opened as: under it
+//! a rule holds there, whatever the engine calls the project, and this desktop answers a request by no other. The
+//! engine's, which the caller says, is another one after the first commit and after a remote was added, and the
+//! worktrees and copies of one repository all have it. The extension of the engine reads this document as well and
+//! looks a call up under both (`isSaved` of `packages/ext/src/policy/index.ts`): what was allowed while a repository
+//! had such a name, it lets through in those too.
 //!
-//! The engine's name can change with the repository, and nobody can tell it while the folder is not there.
-//! The document therefore keeps every name a rule of the project was saved under, and a rule is taken back
-//! under all of them. Two projects of this desktop can have one name with the engine: worktrees of one
-//! repository, or a folder that was moved. What is taken back in one of them is taken back in all.
+//! Nobody can tell the engine's name while the folder is not there. The document therefore keeps every name a
+//! rule of the project was saved under, and a rule is taken back under all of them: what is taken back in one of
+//! the projects that share a name is taken back in all.
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::fingerprint::ApprovalFacts;
+use crate::press::Needed;
 use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, PolicyPartition, PolicySelector,
-    RulesDocumentError, WorkspacePartition,
+    RuleEffect, RulesDocumentError, SHELL_ACTION, SavedAt, WorkspacePartition,
 };
 
 /// The action of an entry that says what else a project is called. No engine asks for it.
@@ -70,6 +72,62 @@ pub fn partitions_of(
     [own].into_iter().chain(engines).collect()
 }
 
+/// One saved capability grant listed for a window's active project and user-global partitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedGrant {
+    pub action: String,
+    pub resource: String,
+    pub is_everywhere: bool,
+    pub saved_at: SavedAt,
+}
+
+/// The project and user-global partitions a window lists and takes rules back from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RulePartitions {
+    /// Those of its project, under every name of it.
+    pub of_project: Vec<PolicyPartition>,
+    pub everywhere: Vec<PolicyPartition>,
+}
+
+impl RulePartitions {
+    pub fn of(&self, is_everywhere: bool) -> &[PolicyPartition] {
+        if is_everywhere { &self.everywhere } else { &self.of_project }
+    }
+
+    /// What `document` allows here: in the project first, then everywhere.
+    pub fn listed(&self, document: &CapabilityRulesDocument) -> Vec<ListedGrant> {
+        let of = |partitions, is_everywhere| {
+            document.grants_in(partitions).into_iter().map(move |grant| ListedGrant {
+                action: grant.action.clone(),
+                resource: grant.resource.clone(),
+                is_everywhere,
+                saved_at: grant.saved_at.clone(),
+            })
+        };
+        of(&self.of_project, false).chain(of(&self.everywhere, true)).collect()
+    }
+}
+
+/// What one save needs in [`CapabilityRulesDocument`]: the grants it added, and those that were there already.
+pub type AddedCapabilityRules = Needed<(PolicyPartition, CapabilityGrant)>;
+
+impl AddedCapabilityRules {
+    /// Shell commands in `self` that are still present in `document` as added by this decision,
+    /// paired with their shared-name partition sets so allowed install locations can be removed too.
+    pub fn shell_commands_to_unstage(&self, document: &CapabilityRulesDocument) -> Vec<(Vec<PolicyPartition>, String)> {
+        let mut out: Vec<(Vec<PolicyPartition>, String)> = Vec::new();
+        for (partition, grant) in &self.added {
+            if grant.action == SHELL_ACTION && document.grants_for(partition).contains(grant) {
+                let aliases = document.sharing_a_name(std::slice::from_ref(partition));
+                if !out.iter().any(|(known_parts, cmd)| known_parts == &aliases && cmd == &grant.resource) {
+                    out.push((aliases, grant.resource.clone()));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Where the document keeps what else the project of `own` is called: a workspace beside its own, which no
 /// engine looks anything up in.
 fn names_of(own: &PolicyPartition) -> Option<PolicyPartition> {
@@ -102,6 +160,93 @@ impl CapabilityRulesDocument {
             }
         }
         Ok(())
+    }
+
+    /// What `rules` need across `partitions`: the grants to add, and those of the same `(action, resource)` that are
+    /// there, which stay as they are. Nothing is changed.
+    pub fn needs(
+        &self,
+        partitions: &[PolicyPartition],
+        rules: &[CapabilityRule],
+    ) -> Result<AddedCapabilityRules, RulesDocumentError> {
+        let mut next = self.clone();
+        let mut needed = AddedCapabilityRules::default();
+        let mut keep = |partition: &PolicyPartition, grant: &CapabilityGrant| {
+            let there = next.grants_for(partition).iter().find(|there| there.key() == grant.key()).cloned();
+            match there {
+                // One that could not be saved is refused all the same.
+                Some(there) => {
+                    CapabilityRulesDocument::default().upsert(partition, grant.clone().into())?;
+                    needed.found.push((partition.clone(), there));
+                }
+                None => {
+                    next.upsert(partition, grant.clone().into())?;
+                    needed.added.push((partition.clone(), grant.clone()));
+                }
+            }
+            Ok::<_, RulesDocumentError>(())
+        };
+        for rule in rules {
+            let CapabilityRule {
+                selector: PolicySelector::Capability(grant),
+                effect: RuleEffect::Allow,
+                binding_evidence_digest: None,
+            } = rule
+            else {
+                return Err(RulesDocumentError::NotPersistable);
+            };
+            partitions.iter().try_for_each(|partition| keep(partition, grant))?;
+            let Some((own, others)) = partitions.split_first() else { continue };
+            let Some(names) = names_of(own) else { continue };
+            for other in others {
+                let named = CapabilityGrant {
+                    action: NAMED.to_owned(),
+                    resource: other.workspace.key().to_owned(),
+                    exact: true,
+                    saved_at: grant.saved_at.clone(),
+                };
+                keep(&names, &named)?;
+            }
+        }
+        Ok(needed)
+    }
+
+    /// Adds what of `needed` was not there, unless something of the same `(action, resource)` came since.
+    pub fn add(&mut self, needed: &AddedCapabilityRules) -> Result<(), RulesDocumentError> {
+        for (partition, grant) in &needed.added {
+            if !self.grants_for(partition).iter().any(|there| there.key() == grant.key()) {
+                self.upsert(partition, grant.clone().into())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rolls back only the grants in `added` that still stand as written by that decision, preserving
+    /// any grant that existed beforehand or was saved independently afterwards.
+    pub fn rollback_added(&mut self, added: &AddedCapabilityRules) -> bool {
+        let mut changed = false;
+        for (partition, grant) in &added.added {
+            if grant.action == NAMED {
+                continue;
+            }
+            if self.grants_for(partition).contains(grant) {
+                changed |= self.remove(partition, &PolicySelector::Capability(grant.clone()));
+            }
+        }
+        for (names_partition, named_grant) in &added.added {
+            if named_grant.action != NAMED {
+                continue;
+            }
+            let Ok(alias_id) = ProjectId::new(&named_grant.resource) else { continue };
+            let alias = PolicyPartition {
+                account: names_partition.account.clone(),
+                workspace: WorkspacePartition::Project { project_id: alias_id },
+            };
+            if self.grants_for(&alias).is_empty() && self.grants_for(names_partition).contains(named_grant) {
+                changed |= self.remove(names_partition, &PolicySelector::Capability(named_grant.clone()));
+            }
+        }
+        changed
     }
 
     /// What else the project of `own` was called as rules of it were saved.
@@ -141,7 +286,7 @@ impl CapabilityRulesDocument {
     }
 
     /// `partitions` with every project that shares a name with theirs, under all the names of each.
-    fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
+    pub fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
         let mut every = partitions.to_vec();
         let mut looked_at = 0;
         while let Some(partition) = every.get(looked_at).cloned() {
@@ -155,10 +300,15 @@ impl CapabilityRulesDocument {
         every
     }
 
-    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions`: under
-    /// every name of it, or it was taken back under one of them.
+    /// Whether the user allowed the call `facts` state for good in the project kept in `partitions` ([`partitions_of`]).
+    /// They said so of its folder: only the first, this desktop's name of that, tells. Others have the engine's too.
     pub fn remembers_in(&self, partitions: &[PolicyPartition], facts: &ApprovalFacts) -> bool {
-        !partitions.is_empty() && partitions.iter().all(|partition| self.remembers(partition, facts))
+        partitions.first().is_some_and(|own| self.remembers(own, facts))
+    }
+
+    /// Whether what they allowed there, told in the same way, covers all `resources` of capability `action`.
+    pub fn remembers_action_in(&self, partitions: &[PolicyPartition], action: &str, resources: &[String]) -> bool {
+        partitions.first().is_some_and(|own| self.remembers_action(own, action, resources))
     }
 
     /// What is allowed in any of `partitions`, whatever else their projects were called, each action and
@@ -190,6 +340,16 @@ impl CapabilityRulesDocument {
             {
                 self.take_out(&names, |entry| entry.action == NAMED);
             }
+        }
+        removed
+    }
+
+    /// [`Self::take_back`] for everything that is allowed in any of `partitions`.
+    pub fn clear(&mut self, partitions: &[PolicyPartition]) -> bool {
+        let grants: Vec<_> = self.grants_in(partitions).into_iter().cloned().collect();
+        let mut removed = false;
+        for grant in grants {
+            removed |= self.take_back(partitions, &grant.action, &grant.resource);
         }
         removed
     }
@@ -261,8 +421,6 @@ mod tests {
             partitions_of(&project("prj_1"), Some(&other), named("engine-1")),
             partitions_of(&project("prj_1"), None, named("engine-1")),
             partitions_of(&project("prj_2"), Some(&one), named("engine-2")),
-            // The same folder under another name of the engine: the user is asked again.
-            partitions_of(&project("prj_1"), Some(&one), named("engine-2")),
             partitions_of(&ApprovalScope::User, Some(&one), named("engine-1")),
             Vec::new(),
         ] {
@@ -275,13 +433,39 @@ mod tests {
         assert_eq!(document, CapabilityRulesDocument::default());
     }
 
+    /// Ruled 2026-12-27: "always in this project" holds for its folder, and does not end when the engine calls the
+    /// project something else, after the first commit or after a remote was added. The user is not asked again.
     #[test]
-    fn a_rule_that_is_gone_under_one_name_counts_no_more() {
-        let mine = partitions_of(&project("prj_1"), None, named("engine-1"));
+    fn a_rule_holds_in_its_folder_whatever_the_engine_calls_the_project_and_is_listed_and_taken_back_there() {
+        let called = |name: Option<&str>| partitions_of(&project("prj_1"), None, name.and_then(named));
         let (facts, rule) = command("ls");
         let mut document = CapabilityRulesDocument::default();
-        document.upsert(&mine[0], rule).unwrap();
-        assert!(!document.remembers_in(&mine, &facts));
+        document.save(&called(Some("its-folder")), &[rule]).unwrap();
+        let after = [Some("first-commit"), Some("remote"), None].map(called);
+        let holds = |document: &CapabilityRulesDocument| {
+            after.each_ref().map(|at| (document.remembers_in(at, &facts), document.grants_in(at).len()))
+        };
+        assert_eq!(holds(&document), [(true, 1); 3]);
+        // A copy with the same remote has the engine's name of it, which the rule was never saved under.
+        let copy = partitions_of(&project("prj_2"), None, named("remote"));
+        assert!(!document.remembers_in(&copy, &facts) && document.grants_in(&copy).is_empty());
+        assert!(document.take_back(&after[1], "shell", "ls"));
+        assert_eq!((holds(&document), document), ([(false, 0); 3], CapabilityRulesDocument::default()));
+    }
+
+    /// Ruled 2026-12-27: it never holds for another folder. One that has the engine's name of the project as well, a
+    /// copy with the same remote, asks the user itself, also about what was allowed while both were called that.
+    #[test]
+    fn a_rule_answers_no_request_of_another_folder_the_engine_calls_the_same() {
+        let of = |folder: &str| partitions_of(&project(folder), None, named("remote"));
+        let (facts, rule) = command("ls");
+        let mut document = CapabilityRulesDocument::default();
+        document.save(&of("prj_1"), &[rule]).unwrap();
+        let resources = [String::from("ls")];
+        let holds = |at: &[PolicyPartition]| {
+            (document.remembers_in(at, &facts), document.remembers_action_in(at, "shell", &resources))
+        };
+        assert_eq!(["prj_1", "prj_2"].map(|folder| holds(&of(folder))), [(true, true), (false, false)]);
     }
 
     #[test]
@@ -314,8 +498,7 @@ mod tests {
         assert_eq!(document, CapabilityRulesDocument::default());
     }
 
-    /// A rule counts only while it is under both names. Gone under one, it is not left under the other for a
-    /// project nobody looks at.
+    /// Gone under one name, a rule is not left under the other for a project nobody looks at.
     #[test]
     fn a_rule_is_taken_back_from_every_project_that_shares_a_name_with_the_engine() {
         let called = |project_id: &str, name: &str| partitions_of(&project(project_id), None, named(name));
@@ -348,8 +531,19 @@ mod tests {
             assert_eq!(partitions_of(&passing, None, named("engine-1")), []);
         }
         let everywhere = partition_of(&ApprovalScope::User, None).unwrap();
-        assert_eq!(partitions_of(&ApprovalScope::User, None, named("engine-1")), [everywhere]);
+        assert_eq!(partitions_of(&ApprovalScope::User, None, named("engine-1")), std::slice::from_ref(&everywhere));
         let without = partitions_of(&project("prj_1"), None, None);
         assert_eq!(without, [partition_of(&project("prj_1"), None).unwrap()], "the engine has no project for it");
+
+        let mut document = CapabilityRulesDocument::default();
+        let proj_parts = partitions_of(&project("prj_1"), None, named("engine-1"));
+        let user_parts = vec![everywhere];
+        document.save(&proj_parts, &[command("cargo test").1]).unwrap();
+        document.save(&user_parts, &[command("ls").1]).unwrap();
+        let rp = RulePartitions { of_project: proj_parts.clone(), everywhere: user_parts.clone() };
+        assert_eq!(rp.of(false), proj_parts.as_slice());
+        assert_eq!(rp.of(true), user_parts.as_slice());
+        let listed: Vec<_> = rp.listed(&document).into_iter().map(|g| (g.resource, g.is_everywhere)).collect();
+        assert_eq!(listed, [(String::from("cargo test"), false), (String::from("ls"), true)]);
     }
 }

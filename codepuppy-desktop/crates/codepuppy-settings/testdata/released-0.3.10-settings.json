@@ -1,0 +1,58 @@
+{
+	"v": 1,
+	"ui": {
+		"general": {
+			"autoSave": true,
+			"releaseNotes": true,
+			"followup": "steer",
+			"showFileTree": false,
+			"showNavigation": false,
+			"showSearch": false,
+			"showStatus": false,
+			"showTerminal": false,
+			"showReasoningSummaries": true,
+			"shellToolPartsExpanded": false,
+			"editToolPartsExpanded": false,
+			"showSessionProgressBar": true,
+			"showCustomAgents": false,
+			"openFilesWith": "",
+			"mobileTitlebarPosition": "bottom",
+			"shouldDisplayTabsToast": false
+		},
+		"appearance": {
+			"fontSize": 18,
+			"mono": "JetBrains Mono",
+			"sans": "",
+			"terminal": ""
+		},
+		"keybinds": {
+			"session.new": "mod+shift+n"
+		},
+		"permissions": {
+			"autoApprove": true
+		},
+		"memory": {
+			"inject": true,
+			"maxItems": 8
+		},
+		"models": {
+			"newChat": ""
+		},
+		"notifications": {
+			"agent": true,
+			"permissions": true,
+			"errors": false
+		},
+		"sounds": {
+			"agentEnabled": true,
+			"agent": "staplebops-01",
+			"permissionsEnabled": true,
+			"permissions": "staplebops-02",
+			"errorsEnabled": true,
+			"errors": "nope-03"
+		}
+	},
+	"desktop": {},
+	"updater": {},
+	"endpoints": {}
+}

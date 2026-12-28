@@ -3,8 +3,8 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { createVideoRuntime, preparedFilesResult, videoInvocation } from "../../resources/video-mcp/assets"
-import { mediaFailure } from "../../resources/video-mcp/runtime"
+import { createVideoRuntime, preparedFilesResult, videoInvocation } from "../../../ext/resources/video-mcp/assets"
+import { mediaFailure } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-assets-"))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -87,7 +87,7 @@ test("preparation failures retain disk, cancellation and unavailable categories 
 
 test("SDK nested preparation stays associated with the original call and propagates cancellation", async () => {
   const { Client, InMemoryTransport } = await import("@modelcontextprotocol/client")
-  const { createVideoServer } = await import("../../resources/video-mcp/server")
+  const { createVideoServer } = await import("../../../ext/resources/video-mcp/server")
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   const server = createVideoServer(invocation)
   const client = new Client({ name: "video-asset-host", version: "1" })
@@ -163,7 +163,7 @@ test("processing recipes ignore unrelated bundled bytes and post-signing digests
  }
  const first=await inventory("before-signing"),second=await inventory("after-signing")
  expect(second.recipe).toEqual(first.recipe)
- const pins=(await import("../../resources/pinned-files.json")).default
+ const pins=(await import("../../../ext/resources/pinned-files.json")).default
  const downloader=pins.files.find(pin=>pin.family === "ffmpeg" && pin.target === `${process.platform}-${process.arch}`)!
  const original=downloader.sha256
  try{
@@ -185,7 +185,7 @@ test("#2021 speech results recognized before digital-silence handling are recogn
  const native={speech:{native:"speech-build"},frames:{ocr:"ocr-build"}}
  await writeFile(path.join(root,"runtime.json"),JSON.stringify({platform,files:{},components:{},buildIdentities:native}))
  const runtime=await createVideoRuntime(invocation,{signal:new AbortController().signal,meta:undefined,ensure:async()=>({ok:false,error:"network"})})
- const pins=(await import("../../resources/pinned-files.json")).default
+ const pins=(await import("../../../ext/resources/pinned-files.json")).default
  // The recipe 0.3.8/0.3.9 published their persistent results under (one algorithm id for every kind).
  const before=(kind:"speech"|"frames"|"media",algorithm="video-local-v1")=>digest(JSON.stringify({algorithm,pins:pins.files.filter(pin=>(pin.target === "any" || pin.target === platform) && (kind === "speech" ? pin.family === "speech-model" : pin.family === "ffmpeg" || kind === "frames" && platform === "win32-x64" && pin.family === "ocr-model")).map(pin=>[pin.id,pin.sha256]),native:kind === "media" ? {} : native[kind]}))
  expect(runtime.recipe.speech).not.toBe(before("speech"))

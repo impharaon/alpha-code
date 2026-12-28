@@ -52,6 +52,19 @@ fn the_published_catalog_reads_whole() {
 }
 
 #[test]
+fn a_package_carries_its_entries_that_run_in_the_cloud_whole() {
+    let payload = published();
+    let catalog = read(&payload).unwrap();
+    let tasks = &find(&catalog, "package:cloud-tasks").definition;
+    let ids: Vec<&str> = tasks.cloud.iter().filter_map(|entry| entry["id"].as_str()).collect();
+    assert_eq!(ids, ["cloud:code-review", "cloud:research", "cloud:docs"]);
+    let entries = payload["packages"].as_array().unwrap().iter().find(|own| own["id"] == "package:cloud-tasks");
+    let entries = entries.unwrap()["manifest"]["entries"].as_array().unwrap();
+    assert!(tasks.cloud.iter().all(|entry| entries.contains(entry)));
+    assert!(find(&catalog, "package:github").definition.cloud.is_empty());
+}
+
+#[test]
 fn a_newer_package_is_named_and_never_interpreted() {
     let mut payload = published();
     payload["packages"][0]["minKernelRevision"] = json!(KERNEL_REVISION + 1);
@@ -164,4 +177,47 @@ fn refused_id(corpus: &Value, envelope: &Value) -> PackageId {
     let case = corpus["cases"].as_array().unwrap().iter().find(|case| case["name"] == envelope["case"]).unwrap();
     let manifest: Value = serde_json::from_str(&crate::tests::corpus::text(corpus, case)).unwrap();
     PackageId::new(envelope.get("id").unwrap_or(&manifest["id"]).as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn catalog_freshness_refreshes_on_first_open_after_failure_and_after_ten_minutes_only() {
+    let ten_minutes_nanos: u64 = 10 * 60 * 1_000_000_000;
+    let t0 = MonotonicInstant::from_nanos(1_000);
+    let mut freshness = CatalogFreshness::default();
+    assert_eq!(freshness.reading(false), CatalogReadingState::Loading);
+    assert_eq!(freshness.reading(true), CatalogReadingState::Known);
+    assert!(freshness.is_due(false, t0));
+    assert!(freshness.is_due(true, t0));
+
+    freshness.record(t0, true);
+    assert_eq!(freshness.reading(false), CatalogReadingState::Loading);
+    let at_boundary = false;
+    let past_boundary = true;
+    assert_eq!(freshness.is_due(false, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos)), at_boundary);
+    assert_eq!(
+        freshness.is_due(false, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos + 1)),
+        past_boundary
+    );
+    assert_eq!(
+        freshness.is_due(true, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos + 1)),
+        at_boundary,
+        "staying on an already-open page must not auto-refetch"
+    );
+
+    freshness.record(t0, false);
+    assert_eq!(freshness.reading(false), CatalogReadingState::Failed);
+    assert_eq!(freshness.reading(true), CatalogReadingState::Known);
+    assert!(freshness.is_due(false, t0), "reopening after a failed check retries immediately");
+    assert!(!freshness.is_due(true, t0));
+
+    freshness.reset();
+    assert!(freshness.is_due(false, t0));
+}
+
+#[test]
+fn catalog_summary_prefers_updates_over_withdrawn_and_reports_up_to_date_when_both_zero() {
+    assert_eq!(CatalogSummary::of(0, 0), CatalogSummary::UpToDate);
+    assert_eq!(CatalogSummary::of(0, 2), CatalogSummary::NotListed(2));
+    assert_eq!(CatalogSummary::of(3, 0), CatalogSummary::UpdatesFound(3));
+    assert_eq!(CatalogSummary::of(2, 5), CatalogSummary::UpdatesFound(2));
 }

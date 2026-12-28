@@ -31,16 +31,3 @@ fn channels_resolve_disjoint_roots_and_engine_storage() {
     assert_ne!(a, b);
     assert!(a.starts_with(scenario_path(&["dev"])) && b.starts_with(scenario_path(&["beta"])));
 }
-
-#[test]
-fn packaged_xdg_storage_is_partitioned_by_channel() {
-    let roots = EngineStorageRoots::Xdg {
-        data_home_base: scenario_path(&["home", ".local", "share"]),
-        cache_home_base: scenario_path(&["home", ".cache"]),
-        state_home_base: scenario_path(&["home", ".local", "state"]),
-    };
-    let prod = codepuppy_desktop::compose(&layout(BuildChannel::Prod, "prod"), &roots).unwrap();
-    let beta = codepuppy_desktop::compose(&layout(BuildChannel::Beta, "beta"), &roots).unwrap();
-    assert_ne!(prod.engine_storage.database, beta.engine_storage.database);
-    assert!(prod.engine_storage.config.starts_with(scenario_path(&["prod"])));
-}

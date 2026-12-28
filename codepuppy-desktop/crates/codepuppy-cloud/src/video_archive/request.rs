@@ -7,7 +7,7 @@
 //! about the same clip share one job, which is stopped when the last of them gives up. A call only
 //! hears about what it asked itself, under the account it asked with.
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,8 @@ impl VideoAsk {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndedVideo {
     pub request_id: RequestId,
-    pub epoch: AccountEpoch,
+    /// Whose it is.
+    pub account: AccountId,
     pub job: CloudJobId,
     pub video: VideoSource,
     /// Digest of the question.
@@ -57,25 +58,37 @@ pub struct EndedVideo {
 }
 
 /// What a video question is: whose, about which footage, and the digest of what is asked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Question {
-    pub epoch: AccountEpoch,
+    pub account: AccountId,
     pub video: VideoSource,
     pub body_digest: Sha256Digest,
 }
 
 impl Question {
-    pub fn of(epoch: AccountEpoch, call: &CloudToolCall) -> Option<Self> {
-        Some(Self { epoch, video: call.video?, body_digest: Sha256Digest::hash_bytes(&call.body) })
+    pub fn of(account: &AccountId, call: &CloudToolCall) -> Option<Self> {
+        let body_digest = Sha256Digest::hash_bytes(&call.body);
+        Some(Self { account: account.clone(), video: call.video?, body_digest })
     }
 
+    /// `call` as the account that is signed in asks it.
+    pub fn now(call: &CloudToolCall, ctx: &CloudContext<'_>) -> Result<Self, DomainError> {
+        let account = ctx.account.current().id.ok_or(DomainError::Refused(CloudFailure::Unauthorized))?;
+        Self::of(&account, call).ok_or(DomainError::InvalidCall)
+    }
+
+    /// Whether `run` asks it and may still have an answer.
     pub fn is_run(&self, run: &PendingRun) -> bool {
-        (run.epoch, run.video, run.body_digest) == (self.epoch, Some(self.video), self.body_digest) && !run.is_frozen()
+        !run.is_lost() && self.is_asked_by(run)
+    }
+
+    fn is_asked_by(&self, run: &PendingRun) -> bool {
+        (&run.account, run.video, run.body_digest) == (&self.account, Some(self.video), self.body_digest)
     }
 
     pub fn is_answered(&self, ended: &EndedVideo) -> bool {
         ended.failure.is_none()
-            && (ended.epoch, ended.video, ended.body_digest) == (self.epoch, self.video, self.body_digest)
+            && (&ended.account, ended.video, ended.body_digest) == (&self.account, self.video, self.body_digest)
     }
 
     /// Whether asking it again would pay a second time: a run asks it, or it was answered.
@@ -114,6 +127,38 @@ pub struct VideoStanding {
     /// Finds the question again, also after a restart.
     pub request_id: RequestId,
     pub state: VideoState,
+}
+
+impl VideoStanding {
+    /// Projects a domain [`VideoStanding`] into the engine tool result for `gives_up` (`Cancel`)
+    /// under a transport with `looks_up` request-id reconciliation.
+    pub fn into_tool_result(self, gives_up: bool, looks_up: bool) -> Result<Self, VideoFailure> {
+        match self.state {
+            VideoState::Unconfirmed if !looks_up => Err(VideoFailure::OutcomeUnknown),
+            VideoState::NotReceived => Err(VideoFailure::Unavailable),
+            VideoState::Failed { code } if code == VideoFailure::Cancelled.code() => Err(VideoFailure::Cancelled),
+            VideoState::Failed { code } => Err(VideoFailure::Cloud(code)),
+            VideoState::Cancelled if !gives_up => Err(VideoFailure::Cancelled),
+            _ => Ok(self),
+        }
+    }
+}
+
+impl CloudToolCall {
+    /// Builds a validated cut-clip video question call, refusing empty questions or invalid cuts.
+    pub fn cut_video_question(
+        question: &str,
+        model: Option<&str>,
+        clip: &[u8],
+        range: SourceRange,
+    ) -> Result<Self, VideoFailure> {
+        if question.is_empty() {
+            return Err(VideoFailure::InvalidRequest("question must not be empty"));
+        }
+        Self::video_question(question, model)
+            .with_cut(clip, range)
+            .map_err(|refusal| VideoFailure::InvalidRequest(refusal.message))
+    }
 }
 
 /// A clip the media service of the app cut out of a video, as the engine names it.
@@ -204,7 +249,7 @@ impl From<CloudFailure> for VideoFailure {
         let code = match refusal {
             CloudFailure::Unauthorized => return Self::Unauthorized,
             CloudFailure::ContractIncompatible => return Self::ContractIncompatible,
-            CloudFailure::PaymentRequired => "payment-required",
+            CloudFailure::PaymentRequired { .. } => "payment-required",
             CloudFailure::Forbidden => "forbidden",
             CloudFailure::RateLimited => "rate-limited",
             CloudFailure::NotFound => "not-found",
@@ -257,12 +302,28 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
-        let question = Question::of(ctx.account.current_epoch(), call).ok_or(DomainError::InvalidCall)?;
+        let question = Question::now(call, ctx)?;
+        let is_lost_to = |run: &PendingRun| {
+            run.is_lost() && question.is_asked_by(run) && run.asked_by.iter().any(|ask| ask.caller == Some(caller))
+        };
+        if let Some(lost) = self.runs().into_iter().find(is_lost_to) {
+            // This very call paid for it, and does not pay a second time.
+            return self.video_standing(caller, &lost.request_id, ctx);
+        }
         match self.ask(Some(caller), call, clip, planner, ctx) {
             Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
                 return Err(DomainError::Refused(failure));
             }
+            Ok(VideoAnswer::Open(DispatchOutcome::NotReceived { request_id })) => {
+                if let Some(joined) = self.join(&question, Some(caller), ctx)? {
+                    return self.video_standing(caller, &joined, ctx);
+                }
+                return Ok(VideoStanding { request_id, state: VideoState::NotReceived });
+            }
             Ok(VideoAnswer::Open(DispatchOutcome::DiscardedStaleEpoch { .. })) => return Err(DomainError::StaleEpoch),
+            Ok(VideoAnswer::Open(DispatchOutcome::CancelledBeforeSend)) => {
+                return Ok(VideoStanding { request_id: ctx.ids.mint_request_id()?, state: VideoState::Cancelled });
+            }
             Ok(VideoAnswer::Open(DispatchOutcome::Answered { .. } | DispatchOutcome::ReceivedWithoutResult { .. })) => {
                 return Err(DomainError::ContractIncompatible);
             }
@@ -283,7 +344,6 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
-        self.fence(ctx.account.current_epoch(), ctx.storage);
         let standing = self.video_standing(caller, request_id, ctx)?;
         let heard = match &standing.state {
             VideoState::Unconfirmed => self.reconcile(request_id, ctx).map(drop),
@@ -312,27 +372,11 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
-        self.fence(ctx.account.current_epoch(), ctx.storage);
         self.video_standing(caller, request_id, ctx)?;
         if let Some(job) = self.give_up(caller, request_id, ctx) {
             self.stop(&job, planner, ctx).ok();
         }
         self.video_standing(caller, request_id, ctx)
-    }
-
-    /// Jobs of `epoch` nobody waits for any more that the cloud is not stopping yet.
-    pub fn unwanted(&self, epoch: AccountEpoch) -> Vec<CloudJobId> {
-        let ledger = self.ledger();
-        let given_up = |run: &&PendingRun| {
-            run.epoch == epoch && !run.asked_by.is_empty() && run.asked_by.iter().all(|ask| ask.gave_up)
-        };
-        let accepted = |run: &PendingRun| match &run.state {
-            PendingState::Accepted { job, .. } if ledger.phases.get(job) != Some(&JobPhase::Cancelling) => {
-                Some(job.clone())
-            }
-            _ => None,
-        };
-        ledger.document.runs.iter().filter(given_up).filter_map(accepted).collect()
     }
 
     /// Adds `caller` to those who wait for the answer to `question`, if it was asked before. Returns
@@ -346,7 +390,8 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<Option<RequestId>, DomainError> {
         let (request_id, before) = {
-            let document = &mut self.ledger().document;
+            let mut ledger = self.ledger();
+            let document = &mut ledger.document;
             let found = match document.runs.iter_mut().find(|run| question.is_run(run)) {
                 Some(run) => Some((&run.request_id, &mut run.asked_by)),
                 None => {
@@ -356,7 +401,12 @@ impl CloudJobService {
             };
             let Some((request_id, asked_by)) = found else { return Ok(None) };
             let before = match asked_by.iter_mut().find(|ask| ask.caller == caller) {
-                Some(ask) if !ask.gave_up => return Ok(Some(request_id.clone())),
+                Some(ask) if !ask.gave_up => {
+                    let id = request_id.clone();
+                    drop(ledger);
+                    self.flush_best_effort(ctx.storage);
+                    return Ok(Some(id));
+                }
                 Some(ask) => Some(std::mem::replace(ask, VideoAsk::of(caller))),
                 None => {
                     asked_by.push(VideoAsk::of(caller));
@@ -429,7 +479,7 @@ impl CloudJobService {
         request_id: &RequestId,
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
-        let current = ctx.account.current_epoch();
+        let now = ctx.account.current();
         // `None` for a call that did not ask it, otherwise whether it gave up.
         let gave_up = |asked_by: &[VideoAsk]| {
             asked_by
@@ -443,11 +493,14 @@ impl CloudJobService {
             let ledger = self.ledger();
             if let Some(run) = ledger.document.runs.iter().find(|run| run.request_id == *request_id) {
                 let gave_up = gave_up(&run.asked_by)?;
-                if run.epoch != current || run.is_frozen() {
+                if !now.is(&run.account) {
                     return Err(DomainError::StaleEpoch);
                 }
                 return standing(match &run.state {
                     _ if gave_up => VideoState::Cancelled,
+                    _ if run.is_lost() => {
+                        VideoState::Failed { code: VideoFailure::from(CloudFailure::NotFound).code().to_owned() }
+                    }
                     PendingState::Accepted { job, .. } => {
                         VideoState::Running { job: job.clone(), phase: ledger.phases.get(job).copied() }
                     }
@@ -462,13 +515,13 @@ impl CloudJobService {
         if gave_up(&ended.asked_by)? {
             return standing(VideoState::Cancelled);
         }
-        if ended.epoch != current {
+        if !now.is(&ended.account) {
             return Err(DomainError::StaleEpoch);
         }
         if let Some(code) = ended.failure {
             return standing(VideoState::Failed { code });
         }
-        let kept = self.video().answer(ended.epoch, &ended.video, Some(ended.body_digest)).cloned();
+        let kept = self.video().answer(&ended.account, &ended.video, Some(ended.body_digest)).cloned();
         standing(match kept {
             Some(transcript) => VideoState::Answered {
                 transcript,

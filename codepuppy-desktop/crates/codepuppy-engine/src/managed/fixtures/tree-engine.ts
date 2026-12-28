@@ -1,12 +1,14 @@
 // The engine of this repository behind the desktop's bridge, for the live tests of the desktop. It
 // follows `packages/ext/host/main/sidecar.ts` step by step with that file's own modules, on Bun and
 // from source: the bootstrap gate, the credential table, the configuration built from the data root
-// and `@codepuppy/ext`, without which it does not report ready either. Left out is what needs built
+// and `@codepuppy/ext`, without which it does not report ready either. What its build has a request for
+// a folder outside of the project say is said here too: what it is for. Left out is what needs built
 // files or the desktop's own process: the fence, connector launchers, remote-skill consent and the
 // proxy environment.
 import * as fs from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { projectDirectoryAccessSource, sources } from "../../../../../../packages/ext/engine/file-access-transform"
 import { injectCodePuppyConfig } from "../../../../../../packages/ext/host/main/codepuppy-config-injection"
 import { withEngineAuthorization } from "../../../../../../packages/ext/host/main/engine-authorization"
 import { engineProjectTrust } from "../../../../../../packages/ext/host/main/engine-project-trust"
@@ -17,18 +19,31 @@ import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../.
 import { createCredentialRequester, publishAcknowledged } from "../../../../../../packages/ext/host/main/sidecar-credentials"
 import { assertExtPluginActive } from "../../../../../../packages/ext/host/main/sidecar-ext-ready"
 import { prewarmInitialLocation } from "../../../../../../packages/ext/host/main/sidecar-location-prewarm"
+import { startHeartbeat } from "../../../../../../packages/ext/host/main/sidecar-heartbeat"
 import { sidecarNativeSources } from "../../../../../../packages/ext/host/main/sidecar-native-sources"
 import { parseSidecarCommand, type StartCommand } from "../../../../../../packages/ext/host/main/sidecar-protocol"
 import { buildReadyMessage } from "../../../../../../packages/ext/host/main/sidecar-ready-message"
 import { stopSidecarEngine, type StoppableEngine } from "../../../../../../packages/ext/host/main/sidecar-stop"
 import { readRuntimeSnapshot } from "../../../../../../packages/ext/host/shared/extension-runtime-snapshot-read"
 import { createPackageManagerEnvironmentRequester, installPackageManagerEnvironment } from "../../../../../../packages/ext/host/shared/package-manager-environment"
-import { bindRuntimePluginHost, createRuntimePluginHost, runtimePluginRefusals } from "../../../../../../packages/plugin/src/codepuppy-runtime-plugins"
+import { bindRuntimePluginHost, createRuntimePluginHost } from "../../../../../../packages/plugin/src/codepuppy-runtime-plugins"
 import {
   installCodePuppyCredentialSource,
   installCodePuppyInlineConfigSource,
   publishCodePuppyCredentials,
 } from "../../../../../../packages/util/src/codepuppy-credentials"
+
+// `packages/ext/scripts/build-engine.ts` does the same to these files. Without it nobody hears whether a tool reads
+// or writes there, and all of it passes for reading.
+Bun.plugin({
+  name: "directory-access",
+  setup(build) {
+    build.onLoad({ filter: new RegExp(`/packages/core/src/(?:${sources.join("|")})\\.ts$`) }, async ({ path }) => ({
+      contents: projectDirectoryAccessSource(await Bun.file(path).text(), path)!,
+      loader: "ts",
+    }))
+  },
+})
 
 const port = (process as any).parentPort
 const post = (message: unknown) => port.postMessage(message)
@@ -42,8 +57,10 @@ async function start(command: StartCommand) {
     const { paths } = bootstrap
     publishCodePuppyCredentials(command.credentials)
     installCodePuppyCredentialSource(() => credentials.pull())
+    const goesBy = startHeartbeat(post, paths.globalRoot)
     const snapshot = command.runtimeSnapshot ??
       readRuntimeSnapshot(paths.globalRoot) ?? { v: 1 as const, revision: 0, packages: [], projectTrust: [], enabledSkillDirs: [] }
+    goesBy(snapshot.revision)
     const hostCode = createHostCodeRequester(post)
     port.on("message", (event: { data: unknown }) => hostCode.receive(event.data as never))
     bindRuntimePluginHost(
@@ -98,7 +115,6 @@ async function start(command: StartCommand) {
     await ext
     await assertExtPluginActive(inProcess!, paths.initialDirectory, paths.extPlugin)
     post(buildReadyMessage(injection, prewarmed))
-    post({ type: "engine.heartbeat", refusals: runtimePluginRefusals() })
   } catch (error) {
     post({ type: "error", error: { message: error instanceof Error ? error.message : String(error) } })
     setImmediate(() => process.exit(1))
@@ -127,6 +143,8 @@ port.on("message", (event: { data: unknown }) => {
   const command = parsed.command
   if (command.type === "start") return void start(command)
   if (command.type === "stop") return void stop()
+  // It works under none, so another one is in force for it at once.
+  if (command.type === "fence-revision") return post({ type: "fence-revision-ack", revision: command.revision })
   if (command.type !== "credentials") return
   if ("revision" in command) publishAcknowledged(command, post)
   else if ("id" in command) credentials.receive(command)

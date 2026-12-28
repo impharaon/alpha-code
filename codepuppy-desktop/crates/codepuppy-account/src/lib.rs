@@ -2,9 +2,10 @@
 //! `account-epoch`, `credential-use`, `endpoint-routing`). Design §4.5.
 //!
 //! [`environments`] holds the locked `EnvironmentsV1` registry and the four-tier endpoint
-//! resolver; [`claims`] the typed account models; [`credentials`] the purpose-keyed, redacted
-//! credential tables; [`service`] the [`AccountService`] state machine with the account-epoch
-//! fence and the single-flight renewal coalescer; [`gateway`] the sign-in network need
+//! resolver; [`claims`] the typed account models; [`overview`] what the account has, for display;
+//! [`credentials`] the purpose-keyed, redacted credential tables; [`service`] the
+//! [`AccountService`] state machine with the account-epoch fence and the single-flight renewal
+//! coalescer, and `renewal` when credentials are renewed ahead of their end; [`gateway`] the sign-in network need
 //! ([`AccountGateway`]) and the PKCE encoding; [`sealing`] the key-store need
 //! ([`CredentialSealer`]). The domain performs no I/O: time comes from a `ClockPort`, every
 //! durable write goes through [`Ports`], and `codepuppy-platform` implements the two needs.
@@ -14,15 +15,20 @@ pub mod claims;
 pub mod credentials;
 pub mod environments;
 pub mod gateway;
+pub mod overview;
+pub mod reads;
+mod renewal;
 pub mod sealing;
 pub mod service;
+pub mod wallet_flow;
 
 use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::primitives::{MutationFailure, Redacted};
+use codepuppy_contracts::primitives::{MutationFailure, Redacted, Sha256Digest};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 pub use claims::{
@@ -30,24 +36,25 @@ pub use claims::{
     TokenClaimsV1,
 };
 pub use credentials::{
-    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
-    CredentialRevision, CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope,
-    TokenPurpose,
+    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, ChangedKeys, CredentialError, CredentialGeneration,
+    CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, HeldKey, IssuedCredentials, KeyMark, KeySource,
+    PkceChallengeState, PlatformPurposeScope, ServiceAt, StagedServiceKey, StoredKeys, TokenPurpose,
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
-    EnvironmentTier, EnvironmentsError, EnvironmentsV1, ModelRoute, ProcessEndpointOverrides, RegistryPolicy,
-    RouteMode, RouteSelection,
+    EnvironmentTier, EnvironmentsError, EnvironmentsV1, GITHUB_RELAY_HOST, ModelRoute, ProcessEndpointOverrides,
+    RegistryPolicy, RouteMode, RouteSelection,
 };
 pub use gateway::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, WalletSession, base64url,
     code_challenge,
 };
+pub use overview::{AccountOverview, ActivePlan, QuotaWindow};
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
-    AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels, RefreshFailure,
-    RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, StoredAuth,
-    StoredKeysReader,
+    AccountOrigin, AccountReading, AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange,
+    PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
+    SignInChange, SignInGrant, SignInLeft, SignInOutcome, StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.
@@ -107,13 +114,39 @@ pub enum Command {
     RemoveByokKey {
         provider: ProviderId,
     },
-    SetEnvSecret {
-        name: EnvSecretName,
-        value: Redacted<String>,
+    /// Stores the key of a service the user added, for that address and no other. A key it has at another one
+    /// stays until [`Self::KeepServiceKeys`]: the service may still be stored with that address.
+    SetServiceKey {
+        service: ServiceAt,
+        api_key: Redacted<String>,
     },
-    RemoveEnvSecret {
-        name: EnvSecretName,
+    /// The service was not stored with the key `stored`: `before` is its key again, unless it has another by now.
+    UndoServiceKey {
+        service: ServiceAt,
+        stored: Redacted<String>,
+        before: Option<Redacted<String>>,
     },
+    /// Forgets the keys of all services but these.
+    KeepServiceKeys(BTreeSet<ServiceAt>),
+    /// Stages a new or moved service key on disk under `op` without exposing it before the endpoint document commits.
+    StageServiceKey {
+        op: u64,
+        service: ServiceAt,
+        fingerprint: Sha256Digest,
+        api_key: Option<Redacted<String>>,
+        move_from: Option<ServiceAt>,
+    },
+    /// Promotes operation `op`'s staged service key into active `services`, dropping any superseded `replaced` address.
+    CommitStagedServiceKey {
+        op: u64,
+        replaced: Option<ServiceAt>,
+    },
+    /// Aborts operation `op`'s staged service key without touching active `services`.
+    AbortStagedServiceKey {
+        op: u64,
+    },
+    /// Reconciles staged and active service keys against committed `(ServiceAt -> fingerprint)` entries on disk.
+    ReconcileServiceKeys(BTreeMap<ServiceAt, Sha256Digest>),
     /// Account status fetched under `expected_epoch`; a stale epoch is dropped.
     RecordAccountStatus {
         expected_epoch: AccountEpoch,
@@ -202,7 +235,6 @@ pub enum CredentialRecord<'a> {
     },
     Pkce(&'a PkceChallengeState),
     ByokKeys(&'a ByokKeyTable),
-    EnvAllowlist(&'a AllowedEnvSecrets),
 }
 
 impl CredentialRecord<'_> {
@@ -211,7 +243,6 @@ impl CredentialRecord<'_> {
             Self::Auth { .. } => CredentialSlot::Auth,
             Self::Pkce(_) => CredentialSlot::Pkce,
             Self::ByokKeys(_) => CredentialSlot::ByokKeys,
-            Self::EnvAllowlist(_) => CredentialSlot::EnvAllowlist,
         }
     }
 }
@@ -226,6 +257,10 @@ pub trait Ports: Any + Send + Sync {
     fn store(&self, record: CredentialRecord<'_>) -> Persisted;
     /// Removes the slot; removing an absent slot succeeds.
     fn clear(&self, slot: CredentialSlot) -> Persisted;
+    /// Notes apart from the slot that the sign-in which lies there now is over, for one that could not be removed. It is
+    /// about no other one, whatever epochs they have; the next one gets `epoch` or a later one. The note goes with it, or
+    /// with the next one that is stored.
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted;
     /// Keeps the last accepted login discovery for the next start (a rebuildable cache, not a
     /// credential). Best effort: the in-memory discovery stays authoritative when this fails.
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted;

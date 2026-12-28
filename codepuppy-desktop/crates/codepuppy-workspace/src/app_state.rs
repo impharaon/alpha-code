@@ -12,13 +12,14 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::models::ModelKey;
+use codepuppy_contracts::models::{ModelKey, ProviderId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_contracts::window::WindowRestoreV1;
 use serde::{Deserialize, Serialize};
 
+use crate::layout::{LayoutChange, SidebarLayoutV1};
 use crate::sha256::revision_of;
 
 /// Document version marker; only `1` is accepted.
@@ -44,6 +45,15 @@ impl From<AppStateVersion> for u8 {
     }
 }
 
+/// A language the interface is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InterfaceLanguage {
+    #[serde(rename = "zh-CN")]
+    Chinese,
+    #[serde(rename = "en-US")]
+    English,
+}
+
 /// App-shell state of one channel data root. Unknown members are refused, which keeps other
 /// domains' records (cloud pending runs among them) out of this document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,11 +64,26 @@ pub struct AppStateV1 {
     pub onboarding_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_workspace: Option<CanonicalDirectory>,
+    /// Every folder the user worked in, the last one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_workspaces: Vec<CanonicalDirectory>,
     #[serde(default)]
     pub surface_diagnostics_opt_in: bool,
     /// Where the window that was used last left off.
     #[serde(default, skip_serializing_if = "left_nothing")]
     pub window: WindowRestoreV1,
+    #[serde(default, skip_serializing_if = "SidebarLayoutV1::is_default")]
+    pub sidebar: SidebarLayoutV1,
+    /// The model endpoints of the user that are switched off. The file of the endpoints is read by others too
+    /// and has no place for that.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub services_off: BTreeSet<ProviderId>,
+    /// The one the user picked; without one it is that of the system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<InterfaceLanguage>,
+    /// The version of the application that ran here last: one that is newer than it says what is new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -72,6 +97,14 @@ pub enum AppStateCommand {
     SetLastActiveWorkspace(Option<CanonicalDirectory>),
     SetSurfaceDiagnostics(bool),
     SetSelectedModel(Option<ModelKey>),
+    ChangeSidebar(LayoutChange),
+    /// Switches a model endpoint of the user off, or on again.
+    SetServiceOff {
+        service: ProviderId,
+        is_off: bool,
+    },
+    SetLanguage(InterfaceLanguage),
+    SetLastVersion(String),
 }
 
 impl AppStateV1 {
@@ -80,9 +113,20 @@ impl AppStateV1 {
         let mut next = self.clone();
         match command {
             AppStateCommand::CompleteOnboarding => next.onboarding_completed = true,
-            AppStateCommand::SetLastActiveWorkspace(directory) => next.last_active_workspace = directory,
+            AppStateCommand::SetLastActiveWorkspace(directory) => {
+                if let Some(directory) = &directory {
+                    next.recent_workspaces.retain(|recent| recent != directory);
+                    next.recent_workspaces.insert(0, directory.clone());
+                }
+                next.last_active_workspace = directory;
+            }
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
+            AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
+            AppStateCommand::SetServiceOff { service, is_off: true } => drop(next.services_off.insert(service)),
+            AppStateCommand::SetServiceOff { service, is_off: false } => drop(next.services_off.remove(&service)),
+            AppStateCommand::SetLanguage(language) => next.language = Some(language),
+            AppStateCommand::SetLastVersion(version) => next.last_version = Some(version),
         }
         next
     }
@@ -169,9 +213,14 @@ impl ClearGeneration {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClearAbortReason {
     SubsystemFailedToQuiesce(ClearSubsystem),
-    QuiesceTimedOut { pending: Vec<ClearSubsystem> },
+    QuiesceTimedOut {
+        pending: Vec<ClearSubsystem>,
+    },
     Cancelled,
     WipeFailed,
+    /// Everything stored went, and the system still has the jobs that start the application when something is
+    /// due.
+    WakesLeft,
 }
 
 /// Where a clear is.
@@ -368,16 +417,20 @@ impl DataClearCoordinator {
         Ok(&self.phase)
     }
 
-    /// The storage adapter finished the authorized wipe.
-    pub fn finish(&mut self, authorization: WipeAuthorization, wiped: bool) -> Result<&ClearPhase, ClearError> {
+    /// The storage adapter finished the authorized wipe, or this is what it left.
+    pub fn finish(
+        &mut self,
+        authorization: WipeAuthorization,
+        wiped: Result<(), ClearAbortReason>,
+    ) -> Result<&ClearPhase, ClearError> {
         self.fenced(authorization.generation)?;
         if !matches!(self.phase, ClearPhase::Wiping { .. }) {
             return Err(ClearError::WrongPhase);
         }
-        self.phase = if wiped {
-            ClearPhase::Completed { generation: authorization.generation, level: authorization.level }
-        } else {
-            ClearPhase::Aborted { generation: authorization.generation, reason: ClearAbortReason::WipeFailed }
+        let WipeAuthorization { generation, level } = authorization;
+        self.phase = match wiped {
+            Ok(()) => ClearPhase::Completed { generation, level },
+            Err(reason) => ClearPhase::Aborted { generation, reason },
         };
         Ok(&self.phase)
     }
@@ -409,16 +462,28 @@ mod tests {
         let state = AppStateV1::default()
             .apply(AppStateCommand::CompleteOnboarding)
             .apply(AppStateCommand::SetLastActiveWorkspace(Some(CanonicalDirectory::new("/Users/a/repo").unwrap())))
-            .apply(AppStateCommand::SetSurfaceDiagnostics(true));
+            .apply(AppStateCommand::SetSurfaceDiagnostics(true))
+            .apply(AppStateCommand::SetLanguage(InterfaceLanguage::English));
         let encoded = encode_app_state(&state).unwrap();
         let text = String::from_utf8(encoded.clone()).unwrap();
         assert_eq!(
             text,
-            "{\n  \"v\": 1,\n  \"onboardingCompleted\": true,\n  \"lastActiveWorkspace\": \"/Users/a/repo\",\n  \"surfaceDiagnosticsOptIn\": true\n}\n"
+            "{\n  \"v\": 1,\n  \"onboardingCompleted\": true,\n  \"lastActiveWorkspace\": \"/Users/a/repo\",\n  \"recentWorkspaces\": [\n    \"/Users/a/repo\"\n  ],\n  \"surfaceDiagnosticsOptIn\": true,\n  \"language\": \"en-US\"\n}\n"
         );
         assert_eq!(decode_app_state(&RawReadOutcome::Bytes(encoded)).state(), state);
         let cleared = state.apply(AppStateCommand::SetLastActiveWorkspace(None));
         assert!(!String::from_utf8(encode_app_state(&cleared).unwrap()).unwrap().contains("lastActiveWorkspace"));
+    }
+
+    #[test]
+    fn a_folder_worked_in_again_is_the_first_of_the_recent_ones_and_a_closed_one_stays_among_them() {
+        let folder = |name: &str| CanonicalDirectory::new(format!("/work/{name}")).unwrap();
+        let mut state = AppStateV1::default();
+        for command in [Some(folder("a")), Some(folder("b")), Some(folder("c")), Some(folder("a")), None] {
+            state = state.apply(AppStateCommand::SetLastActiveWorkspace(command));
+        }
+        assert_eq!(state.last_active_workspace, None);
+        assert_eq!(state.recent_workspaces, [folder("a"), folder("c"), folder("b")]);
     }
 
     #[test]
@@ -429,6 +494,7 @@ mod tests {
             r#"{"v":2}"#,
             r#"{"onboardingCompleted":true}"#,
             r#"{"v":1,"lastActiveWorkspace":"relative/dir"}"#,
+            r#"{"v":1,"language":"fr-FR"}"#,
             "{not json",
         ] {
             let document = decode_app_state(&bytes(text));
@@ -462,7 +528,7 @@ mod tests {
         let authorization = coordinator.authorize_wipe(generation).unwrap();
         assert_eq!((authorization.generation(), authorization.level()), (generation, ClearLevel::Data));
         assert_eq!(coordinator.authorize_wipe(generation), Err(ClearError::WrongPhase), "authorized once");
-        coordinator.finish(authorization, true).unwrap();
+        coordinator.finish(authorization, Ok(())).unwrap();
         assert_eq!(coordinator.phase(), &ClearPhase::Completed { generation, level: ClearLevel::Data });
     }
 
@@ -545,7 +611,7 @@ mod tests {
         drain_all(&mut coordinator, second, clock.monotonic());
         let authorization = coordinator.authorize_wipe(second).unwrap();
         assert_eq!(coordinator.cancel(second), Err(ClearError::WrongPhase), "a running wipe cannot be cancelled");
-        coordinator.finish(authorization, false).unwrap();
+        coordinator.finish(authorization, Err(ClearAbortReason::WipeFailed)).unwrap();
         assert_eq!(
             coordinator.phase(),
             &ClearPhase::Aborted { generation: second, reason: ClearAbortReason::WipeFailed }

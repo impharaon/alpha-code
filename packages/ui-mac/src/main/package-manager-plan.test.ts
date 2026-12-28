@@ -44,6 +44,9 @@ test("H1 plans only executable brew words with source spans and deterministic va
   expect(plan("export PATH=$(echo hidden); brew --prefix")).toEqual([])
   expect(plan("time brew --prefix")[0].wrapper).toBe("time")
   expect(plan("noglob exec brew --prefix", "/bin/zsh")[0].exec).toBe(true)
+  // Asking where brew is runs no brew: the shell answers that itself.
+  for (const lookup of ["command -v brew", "command -V brew", "command -pv brew", "command -v brew || echo missing"]) expect(plan(lookup)).toEqual([])
+  expect(plan("command -p brew --prefix")).toHaveLength(1)
   expect(plan("/opt/homebrew/bin/brew --prefix")[0].program).toBe("/opt/homebrew/bin/brew")
   // PowerShell-class shells (ShellSelect.ps) are not POSIX: no rewrite, the original spawn runs.
   expect(plan("brew --prefix", "/usr/local/bin/pwsh")).toEqual([])

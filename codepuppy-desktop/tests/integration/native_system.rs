@@ -15,10 +15,9 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
-use codepuppy_ui::system::{KeptAwake, LoginItemPort, LoginItemState, SystemLoginItem};
+use codepuppy_ui::system::{LoginItemPort, LoginItemState, SystemLoginItem};
 
 const ROLE: &str = "CODEPUPPY_SYSTEM_CHECK_ROLE";
-const ON_THIS_SCREEN: &str = "CODEPUPPY_LOGIN_ITEM_CHECK";
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A folder with a bundle the system hears of; it forgets it afterwards.
@@ -116,33 +115,12 @@ fn an_application_is_not_started_at_login_before_it_is_turned_on() {
 
 /// The system tells the user of it, so it runs only where somebody asked for that.
 #[test]
+#[ignore = "macOS tells the user of a new login item: run it by its name, with --ignored, where that may be seen"]
 fn an_application_is_turned_on_and_off_again() {
-    if std::env::var_os(ON_THIS_SCREEN).is_none() {
-        return;
-    }
     let bundle = Bundle::new("turned");
     let program = bundle.holds_this_program("com.tide.codepuppy.adapter-check.turned");
     let said = said_as_an_application(&program, "turn");
     assert!(said.contains("turn: "), "it took its part: {said}");
-}
-
-#[test]
-fn the_computer_stays_awake_as_long_as_work_runs() {
-    let why = format!("CodePuppy check {}", std::process::id());
-    let is_held = || {
-        let held = Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
-        let held = String::from_utf8_lossy(&held.stdout).into_owned();
-        let mut lines = held.lines().filter(|line| line.contains(&why));
-        lines.next().map(|line| line.contains("PreventUserIdleSystemSleep"))
-    };
-    assert_eq!(is_held(), None);
-    let work = KeptAwake::hold(&why).unwrap();
-    let more = KeptAwake::hold(&why).unwrap();
-    assert_eq!(is_held(), Some(true), "the computer, not its screen");
-    drop(work);
-    assert_eq!(is_held(), Some(true), "other work still runs");
-    drop(more);
-    assert_eq!(is_held(), None);
 }
 
 /// The application writes down what it is asked to open.

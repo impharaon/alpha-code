@@ -6,7 +6,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import {
-  bundledRuntimes,
   isRuntimeFileExcluded,
   runtimeFilterPatterns,
   runtimeOnlyFiles,
@@ -15,9 +14,10 @@ import {
   type BundledResource,
   type BundledRuntimeManifest,
   type DesktopTarget,
-} from "../../scripts/bundled-runtimes.manifest"
+} from "../../../ext/scripts/bundled-runtimes.manifest"
+import { bundledRuntimes } from "../../scripts/bundled-runtimes.manifest"
 import { bundledResourceMappings, verifyBundledRuntimes } from "../../scripts/bundled-runtimes"
-import { retainPackagedVideoInventory } from "../../scripts/video-runtime-artifacts"
+import { retainPackagedVideoInventory } from "../../../ext/scripts/video-runtime-artifacts"
 
 const packageDir = resolve(import.meta.dir, "../..")
 const repoPackages = resolve(packageDir, "..")
@@ -67,7 +67,7 @@ test("cua-driver: one resource per target with the executable and both licenses,
     expect(selectBundledBuilds({ manifest: bundledRuntimes, target }).some((node) => node.id === "cua-runtime")).toBe(true)
     // The bridge ships beside it; the declaration generator runs after both (its digests cover them).
     const bridge = selectBundledResources({ manifest: bundledRuntimes, target }).find((item) => item.destination === "cua-mcp")!
-    expect([bridge.source, [...bridge.requiredFiles]]).toEqual(["dist-cua-mcp", ["server.js", "tools-schema.json"]])
+    expect([bridge.source, [...bridge.requiredFiles]]).toEqual(["../ext/dist-cua-mcp", ["server.js", "tools-schema.json"]])
     const ids = selectBundledBuilds({ manifest: bundledRuntimes, target }).map((node) => node.id)
     expect(ids.indexOf("cua-runtime")).toBeLessThan(ids.indexOf("cua-mcp"))
     expect(ids.indexOf("cua-mcp")).toBeLessThan(ids.indexOf("office-mcp-tools"))
@@ -116,10 +116,10 @@ test("the manifest loads under plain node and its static import closure has no c
     return [...seen].map((file) => relative(repoPackages, file))
   }
   // The manifest's only type edge is the pure shared target leaf.
-  const typeEdges = [...readFileSync(join(packageDir, "scripts/bundled-runtimes.manifest.ts"), "utf8").matchAll(/^\s*(?:import|export)\s+type\s[^\n]*from\s+"([^"]+)"/gm)].map((match) => match[1])
-  expect(typeEdges).toEqual(["../src/shared/desktop-target.ts"])
-  expect(readFileSync(join(packageDir, "src/shared/desktop-target.ts"), "utf8")).not.toMatch(/^\s*import\s/m)
-  for (const entry of ["scripts/bundled-runtimes.manifest.ts", "scripts/target-arch.ts", "scripts/video-runtime-artifacts.ts"]) {
+  const typeEdges = [...readFileSync(join(repoPackages, "ext/scripts/bundled-runtimes.manifest.ts"), "utf8").matchAll(/^\s*(?:import|export)\s+type\s[^\n]*from\s+"([^"]+)"/gm)].map((match) => match[1])
+  expect(typeEdges).toEqual(["../host/shared/desktop-target.ts"])
+  expect(readFileSync(join(repoPackages, "ext/host/shared/desktop-target.ts"), "utf8")).not.toMatch(/^\s*import\s/m)
+  for (const entry of ["scripts/bundled-runtimes.manifest.ts", "scripts/target-arch.ts", "../ext/scripts/video-runtime-artifacts.ts"]) {
     const files = closure(join(packageDir, entry))
     expect(files.filter((file) => file.startsWith("core/") || file.startsWith("ui-mac/src/main/"))).toEqual([])
     // util may appear only as an import-free layout leaf, never its runtime chain.
@@ -129,31 +129,32 @@ test("the manifest loads under plain node and its static import closure has no c
 })
 
 test("mappings come from the manifest, with declared and nested node_modules roots and relocated runtime filters", () => {
-  const dir = temp()
-  write(join(dir, "native/video-runtime/build/mac-arm64/node_modules/a/node_modules/b/index.js"))
-  write(join(dir, "native/video-runtime/build/mac-arm64/node_modules/a/test/node_modules/c/index.js"))
-  write(join(dir, "native/connector-launchers/build/mac-arm64/node/lib/node_modules/npm/node_modules/semver/index.js"))
+  // The services lie in the package beside this one.
+  const dir = join(temp(), "ui-mac")
+  write(join(dir, "../ext/native/video-runtime/build/mac-arm64/node_modules/a/node_modules/b/index.js"))
+  write(join(dir, "../ext/native/video-runtime/build/mac-arm64/node_modules/a/test/node_modules/c/index.js"))
+  write(join(dir, "../ext/native/connector-launchers/build/mac-arm64/node/lib/node_modules/npm/node_modules/semver/index.js"))
   const { extraResources, asarUnpack } = bundledResourceMappings({ manifest: bundledRuntimes, target: mac, packageDir: dir })
   const find = (to: string) => extraResources.find((mapping) => mapping.to === to)
 
-  expect(find("video-mcp/node_modules/")?.from).toBe("native/video-runtime/build/mac-arm64/node_modules/")
+  expect(find("video-mcp/node_modules/")?.from).toBe("../ext/native/video-runtime/build/mac-arm64/node_modules/")
   expect(find("video-mcp/node_modules/a/node_modules/")).toBeDefined()
   // A nested root inside an excluded test tree is not mapped back in.
   expect(find("video-mcp/node_modules/a/test/node_modules/")).toBeUndefined()
   expect(find("connector-launchers/node/lib/node_modules/npm/")).toBeDefined()
   expect(find("connector-launchers/node/lib/node_modules/npm/node_modules/")).toBeDefined()
   // Declared subtrees are mapped even when the build output is absent (beforePack checks presence).
-  expect(find("document-assets/node_modules/")?.from).toBe("native/document-assets/build/node_modules/")
-  expect(find("office-runtime/")?.from).toBe("native/office-runtime/build/arm64/")
+  expect(find("document-assets/node_modules/")?.from).toBe("../ext/native/document-assets/build/node_modules/")
+  expect(find("office-runtime/")?.from).toBe("../ext/native/office-runtime/build/arm64/")
   expect(find("office-runtime/")?.filter).toEqual(["**/*", ...runtimeOnlyFiles.exclude.map((pattern) => `!${pattern}`)])
   expect(find("video-mcp/node_modules/")?.filter).toContain("!**/*.ts")
   expect(find("skills/")?.filter).toBeUndefined()
-  expect(find("pinned-files.json")?.from).toBe("resources/pinned-files.json")
+  expect(find("pinned-files.json")?.from).toBe("../ext/resources/pinned-files.json")
   expect(find("codepuppy-fence/")).toBeDefined()
   expect(asarUnpack).toEqual(["out/main/chunks/assets/**", "out/main/execution-file-worker.js"])
 
   const windows = bundledResourceMappings({ manifest: bundledRuntimes, target: win, packageDir: dir }).extraResources
-  expect(windows.find((mapping) => mapping.to === "office-runtime/")?.from).toBe("native/office-runtime/build/win32-x64/")
+  expect(windows.find((mapping) => mapping.to === "office-runtime/")?.from).toBe("../ext/native/office-runtime/build/win32-x64/")
   expect(windows.find((mapping) => mapping.to === "connector-launchers/node/node_modules/npm/")).toBeDefined()
   expect(windows.some((mapping) => mapping.to === "codepuppy-fence/" || mapping.to === "ripgrep/")).toBe(false)
 })
@@ -194,7 +195,7 @@ test("pack stages reject a missing required file and a required file the runtime
 // DESIGN-computer-use §6 on Windows: electron-builder Authenticode-signs every .exe while it copies extraResources, before afterPack
 // (app-builder-lib winPackager createTransformerForExtraFiles); the declaration digest is sealed in afterSign.
 test("cua-driver pack stages: win32 afterPack accepts an exe signed during copy; afterSign needs the sealed digest; mac afterPack still compares", async () => {
-  const { finalizeCuaSignatures } = await import("../../scripts/build-cua-runtime")
+  const { finalizeCuaSignatures } = await import("../../../ext/scripts/cua-runtime-artifacts")
   const sha256 = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex")
   const pack = (target: DesktopTarget, executable: string, header: Uint8Array) => {
     const dir = temp()

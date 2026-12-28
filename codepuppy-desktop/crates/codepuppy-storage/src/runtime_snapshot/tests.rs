@@ -15,12 +15,14 @@ use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, HostCodeA
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_extensions::recovery::StoredQuarantine;
+use codepuppy_extensions::supervisor::{Trip, TripReason};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::packages_db::{
-    ComponentRecord, DesiredState, GrantRecord, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind,
-    LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord, QuarantinedPackage,
+    ComponentRecord, DesiredState, GrantRecord, LedgerComponentKind, LedgerScope, Materialization, PackageInstall,
+    PackageKey, ProjectTrustRecord,
 };
 use crate::test_support::{Counting, Root, published_script, repo, root};
 use crate::{EntryKey, ExtensionRuntimeSnapshotStore, PackagesDb, RuntimeSnapshotInputs, TxOp};
@@ -175,6 +177,11 @@ fn ledger(name: &str) -> Ledger {
     installed(&db, &install(&seed_manifest("package:dev-kit"), project_scope()));
     installed(&db, &install(&host_code_manifest(), LedgerScope::Global));
     configure(&layout, "acme:dev-kit-hooks");
+    trust_project(&db);
+    Ledger { _root: root, layout, hardening, db }
+}
+
+fn trust_project(db: &PackagesDb) {
     let (project, path) = project();
     let trust = db
         .record_project_trust_tx(&ProjectTrustRecord {
@@ -186,7 +193,6 @@ fn ledger(name: &str) -> Ledger {
         })
         .unwrap();
     db.finish(trust, AT).unwrap();
-    Ledger { _root: root, layout, hardening, db }
 }
 
 fn inputs<'a>(plugin_data: &'a Path, unavailable: &'a HashSet<EntryKey>) -> RuntimeSnapshotInputs<'a> {
@@ -252,7 +258,7 @@ fn the_real_reader_accepts_the_published_snapshot_without_a_diagnostic() {
         json!([
             ["package:dev-kit", "global"],
             ["package:video", "global"],
-            ["package:dev-kit", "project-7f"],
+            ["package:dev-kit", engine_project_key("/Users/a/project")],
             ["acme:dev-kit-hooks", "global"]
         ])
     );
@@ -265,7 +271,11 @@ fn the_real_reader_accepts_the_published_snapshot_without_a_diagnostic() {
     assert_eq!(read["mcp"], json!([{ "name": "codepuppy-video", "enabled": false }]));
     assert_eq!(
         read["projectTrust"],
-        json!([{ "scopeKey": "project-7f", "projectPath": "/Users/a/project", "decision": "trusted" }])
+        json!([{
+            "scopeKey": engine_project_key("/Users/a/project"),
+            "projectPath": "/Users/a/project",
+            "decision": "trusted"
+        }])
     );
     let scoped = read["scoped"].as_array().unwrap();
     assert!(scoped.iter().any(|row| row["kind"] == "agent"
@@ -291,6 +301,49 @@ fn the_real_reader_accepts_the_published_snapshot_without_a_diagnostic() {
             && runtime_root.starts_with(ledger.layout.path(LayoutKey::Runtime).to_str().unwrap())
     );
     assert_eq!(plugin.host_name, None, "host plugins are not addressed by name");
+}
+
+/// The engine knows a project by the hash of its folder. Under any other key it takes no project for trusted, and
+/// runs no code of a package that is installed for one.
+#[test]
+fn the_engine_finds_the_trust_and_the_code_of_a_project_by_its_folder() {
+    const SCRIPT: &str = r#"
+import { createHash } from "node:crypto"
+import { readRuntimeSnapshot, skillProjectionLeaf } from "./host/shared/extension-runtime-snapshot-read.ts"
+import { createRuntimePluginHost } from "../plugin/src/codepuppy-runtime-plugins.ts"
+const snapshot = readRuntimeSnapshot(process.env.SNAPSHOT_ROOT)
+const directory = "/Users/a/project"
+const key = createHash("sha256").update(directory).digest("hex")
+const no = async () => ({ ok: false, code: "runtime-unavailable" })
+const host = createRuntimePluginHost({ purpose: "interactive", snapshot, begin: no, settle: async () => {} })
+const code = snapshot.packages.find((pkg) => pkg.scope !== "global" && pkg.hostCode)
+const plugin = code.entries.find((item) => item.hostCode)
+const admit = (directory) => host.admit({ target: plugin.hostCode.loadTarget, directory })
+const skills = snapshot.packages.filter((pkg) => pkg.scope !== "global")
+  .flatMap((pkg) => pkg.entries.filter((item) => item.entry.kind === "skill").map((item) => skillProjectionLeaf(pkg, item.entry.id)))
+console.log(JSON.stringify({
+  trusted: snapshot.projectTrust.some((row) => row.scopeKey === key && row.projectPath === directory && row.decision === "trusted"),
+  here: await admit(directory),
+  elsewhere: await admit("/Users/a/other"),
+  skills: skills.every((leaf) => snapshot.enabledSkillDirs.some((row) => row.dir.endsWith("/" + leaf) && row.scope.scopeKey === key)),
+}))
+"#;
+    let (_root, layout, hardening) = root("snapshot-project-key");
+    let db = PackagesDb::open(&layout, hardening.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    installed(&db, &install(&host_code_manifest(), project_scope()));
+    trust_project(&db);
+    let plugin_data = layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let store = ExtensionRuntimeSnapshotStore::new(&layout, hardening);
+    let proof = db.recover_incomplete_transactions(AT).unwrap();
+    store.publish_typed(proof.proof(), &snapshot).unwrap();
+
+    let read = published_script(SCRIPT, &[("SNAPSHOT_ROOT", store.path().parent().unwrap())]);
+    assert_eq!((&read["trusted"], &read["skills"]), (&json!(true), &json!(true)), "{read}");
+    assert_eq!((&read["here"]["kind"], &read["elsewhere"]["kind"]), (&json!("admitted"), &json!("refused")), "{read}");
+    // It names the package by that key again when it asks to run it.
+    assert_eq!(read["here"]["scopeKey"], snapshot.packages[0].scope.engine_key().unwrap());
 }
 
 #[test]
@@ -319,34 +372,31 @@ fn a_quarantine_survives_restart_and_keeps_the_host_plugin_out_of_the_live_set()
     assert!(plugin_live(&ledger.db.runtime_snapshot(&inputs(&plugin_data, &none)).unwrap()));
     assert_eq!(ledger.db.load_quarantined_packages(), Ok(Vec::new()));
 
-    // A package without host code cannot be quarantined; an unknown package is not installed.
+    // There is nothing to hold back of a package without host code, nor of one that is gone.
     let video_key = key(&seed_manifest("package:video"), &LedgerScope::Global);
-    let quarantine = |package: PackageKey| HostCodeQuarantine {
+    let gone = PackageKey { id: PackageId::new("acme:gone").unwrap(), ..video_key.clone() };
+    let trip = |package: PackageKey| Trip {
         package,
-        reason: HostCodeTripReason::EngineExit,
+        reason: TripReason::RepeatedCrashThreshold,
         attempts: vec![HostCodeAttemptId::new("attempt-1").unwrap()],
         at: AT,
     };
-    assert_eq!(
-        ledger.db.record_host_code_quarantine_tx(&quarantine(video_key)).unwrap_err(),
-        crate::PackagesDbError::InvalidInput
-    );
-    let committed = ledger.db.record_host_code_quarantine_tx(&quarantine(host_key.clone())).unwrap();
+    for package in [video_key, gone] {
+        assert!(matches!(ledger.db.record_host_code_quarantine_tx(&trip(package)), Ok(None)));
+    }
+    let committed = ledger.db.record_host_code_quarantine_tx(&trip(host_key.clone())).unwrap().unwrap();
     assert!(committed.after_commit().runtime_snapshot, "the engine must stop loading it");
     ledger.db.finish(committed, AT).unwrap();
     // A second report does not move the first trip.
-    let later = HostCodeQuarantine {
-        at: UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 60_000),
-        ..quarantine(host_key.clone())
-    };
-    ledger.db.finish(ledger.db.record_host_code_quarantine_tx(&later).unwrap(), AT).unwrap();
+    let later = Trip { at: UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 60_000), ..trip(host_key.clone()) };
+    ledger.db.finish(ledger.db.record_host_code_quarantine_tx(&later).unwrap().unwrap(), AT).unwrap();
 
     // After a restart the same quarantine is read back and the snapshot keeps it out of the live set.
     let reopened = PackagesDb::open(&ledger.layout, ledger.hardening.clone()).unwrap();
     reopened.recover_incomplete_transactions(AT).unwrap();
-    let expected = QuarantinedPackage {
+    let expected = StoredQuarantine {
         package: host_key.clone(),
-        reason: HostCodeTripReason::EngineExit,
+        reason: TripReason::SidecarUnexpectedExit,
         tripped_at: AT,
         crash_count: 1,
     };

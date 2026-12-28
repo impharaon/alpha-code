@@ -1,16 +1,23 @@
 //! Permissions domain: approval receipts, tool policy, project trust, fences, egress and
 //! computer-use policy. Design §4.3, R4.
 //!
-//! A persistent approval is written to the policy document first; only after that commit
-//! succeeds is a single `once` reply sent to the engine, under the same request lock
-//! ([`PermissionsService`] is a single writer: every decision runs to its end before the next).
+//! Every decision goes one way: it is on record first, with all it is to write, then what it allows for good is written
+//! to its document, then a single `once` reply is sent to the engine, under the same request lock
+//! ([`PermissionsService`] is a single writer: every decision runs to its end before the next). It is on record until the
+//! engine took it or everything it wrote is taken back, whoever is there to see to that.
 //!
-//! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
+//! Modules: [`press`] (that record, and what else the presses on a card changed),
+//! [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
 //! policy evaluator), [`partitions`] (for whom and where a saved rule counts), [`protected`] (the one
-//! list of protected locations), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
+//! list of protected locations), [`directory_fence`] (directory-write approval), [`free_writes`] and
+//! [`write_locations`] (what is written without a question), [`installs`] (what the word of the user for an
+//! installation opens, and which one runs outside of the fence), [`egress_cua`] (egress
 //! passes and computer-use grants),
-//! [`egress_documents`] (the remembered sites and the pass log), [`tool_policy`] (the document of
-//! the user's tool settings), [`unfence`] (when one tool call may leave the fence) and
+//! [`egress_documents`] (the remembered sites and the pass log), [`egress_held`] (the state machine of
+//! connections held at the egress proxies), [`egress_notice`] (what the engine is told of a
+//! connection that waits or was refused), `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
+//! the user's tool settings), [`tool_inventory`] (every tool with the rule it goes by), [`unfence`] (when
+//! one tool call may leave the fence), [`network_activity`] (when its connections need no question) and
 //! [`approval_reply`] (the engine reply port and which answers a card may offer).
 #![forbid(unsafe_code)]
 
@@ -18,14 +25,28 @@ pub mod approval_reply;
 pub mod directory_fence;
 pub mod egress_cua;
 pub mod egress_documents;
+pub mod egress_held;
+pub mod egress_notice;
 pub mod fingerprint;
+pub mod free_writes;
+pub mod installs;
+pub mod network_activity;
 pub mod partitions;
+pub mod press;
 pub mod protected;
+mod public_suffix;
 pub mod rules;
+pub mod tool_inventory;
 pub mod tool_policy;
 pub mod unfence;
+pub mod write_locations;
 
-pub use approval_reply::{ApprovalReplyPort, can_remember};
+pub use approval_reply::{
+    ApprovalChoice, ApprovalReplyPort, FolderAccess, PolicyBasis, RememberBasis, RememberPlan, can_remember,
+    can_remember_request, remember_plan, remembers_all_project_edits,
+};
+pub use press::{Decision, DecisionsOnDisk, PolicyWriteDelta, UnconfirmedDecision, UnconfirmedDecisions};
+pub use public_suffix::is_public_name;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,22 +57,42 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
+use crate::directory_fence::DirectoryApprovalPorts;
+
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub receipts: Vec<ApprovalReceipt>,
     /// Requests shown to the user and not yet decided, with the fingerprint they were shown with.
     pub pending: BTreeMap<ApprovalRequestId, PermissionFingerprint>,
-    /// Decisions whose `once` reply may or may not have reached the engine. Until the same
-    /// decision is replayed and settles, no other decision on the request is accepted.
-    pub awaiting: BTreeMap<ApprovalRequestId, AwaitingReconciliation>,
-    /// Rejections whose reply may or may not have reached the engine. Until the rejection is
-    /// replayed and settles, no decision on the request is accepted.
-    pub awaiting_rejections: BTreeMap<ApprovalRequestId, AwaitingRejection>,
     /// Pending requests asked as directory writes. Only
     /// [`PermissionsService::decide_directory_write`] decides them, because only it re-stats the
     /// target's real path and `(device, inode)` before anything is released.
     pub directory_writes: BTreeSet<ApprovalRequestId>,
+    /// The decisions nobody confirmed yet, each with what the presses on its card changed.
+    pub changes: BTreeMap<ApprovalRequestId, press::PressChange>,
+    /// The disk may say something else of them.
+    pub is_disk_behind: bool,
+    /// It may say more of them, which could not be read so far.
+    pub is_disk_closed: bool,
+}
+
+impl Snapshot {
+    /// Whether a card waits for the answer again that the engine may have had.
+    pub fn waits_for_the_same_answer(&self) -> bool {
+        self.changes.iter().any(|(request, change)| change.is_awaited && self.pending.contains_key(request))
+    }
+
+    /// Whether something is to be taken back that was changed for a request nobody waits for any more, the disk is to hear
+    /// what became of one, or nobody could read yet what an earlier run left.
+    pub fn has_leftovers(&self) -> bool {
+        self.is_disk_behind || self.is_disk_closed || self.changes.values().any(press::PressChange::is_over)
+    }
+
+    /// The decision about `request` that nobody confirmed yet, with what it wrote.
+    pub fn unconfirmed(&self, request: &ApprovalRequestId) -> Option<&UnconfirmedDecision> {
+        self.changes.get(request).map(|change| &change.record)
+    }
 }
 
 /// What an asked request lets the engine do once approved.
@@ -63,40 +104,6 @@ pub enum RequestKind {
     /// A write into a directory the fence does not yet allow; decided only through
     /// [`PermissionsService::decide_directory_write`].
     DirectoryWrite,
-}
-
-/// A decision whose reply outcome is unknown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AwaitingReconciliation {
-    pub decision_id: DecisionId,
-    pub scope: ApprovalScope,
-    pub fingerprint: PermissionFingerprint,
-    pub fence: EpochFence,
-}
-
-/// A rejection whose reply outcome is unknown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AwaitingRejection {
-    /// The fingerprint the request was shown with.
-    pub fingerprint: PermissionFingerprint,
-    /// The fence the rejection was sent under; a replay sends it under the same one.
-    pub fence: EpochFence,
-}
-
-/// The durable state of one request's decision, recorded through [`Ports::record_decision_state`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DecisionState {
-    /// Written before the reply is sent: after a crash or an unconfirmed reply, only this exact
-    /// decision may be replayed.
-    AwaitingReconciliation(AwaitingReconciliation),
-    /// A rejection was sent and its arrival is not confirmed: only the rejection may be replayed,
-    /// and no approval is accepted meanwhile.
-    RejectionAwaitingReconciliation(AwaitingRejection),
-    /// The reply was confirmed.
-    Settled(ApprovalReceipt),
-    /// The engine refused the reply, a rejection was confirmed, or the request's identity ended;
-    /// nothing is awaited.
-    Cleared,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,11 +126,10 @@ pub enum Command {
     },
     Reject {
         request: ApprovalRequestId,
+        /// As that of [`Self::Decide`].
+        decision: DecisionId,
         fence: EpochFence,
     },
-    /// Nobody waits for `request` any more: it was answered elsewhere or its deadline passed. It can
-    /// no longer be decided, and nothing is replied.
-    Withdrawn(ApprovalRequestId),
     /// The account epoch, engine generation or workspace changed.
     FenceAdvanced(EpochFence),
 }
@@ -164,21 +170,25 @@ pub enum DomainError {
 
 /// Policy persistence and the engine replies.
 pub trait Ports: Send + Sync {
-    fn persist_policy(
+    /// What an answer that allows `scope` has to add to the policy, and what of it is there. Nothing is written.
+    fn plan_policy(
         &self,
         scope: &ApprovalScope,
         fingerprint: &PermissionFingerprint,
-    ) -> Result<(), MutationFailure<StorageFailure>>;
+    ) -> Result<PolicyWriteDelta, StorageFailure>;
+    /// Adds what `delta` says was not there.
+    fn persist_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Takes back exactly what `delta` says was added, as far as that stands.
+    fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>>;
     /// The single `once` reply. A persistent scope never reaches the engine as `always`.
     fn reply_once(&self, request: &ApprovalRequestId, fence: &EpochFence) -> Result<(), MutationFailure<DomainError>>;
     fn reply_reject(&self, request: &ApprovalRequestId, fence: &EpochFence)
     -> Result<(), MutationFailure<DomainError>>;
-    /// Durably records a request's decision state (write-ahead before the reply).
-    fn record_decision_state(
-        &self,
-        request: &ApprovalRequestId,
-        state: &DecisionState,
-    ) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Reads what the disk has of the decisions nobody confirmed, but for what was read before.
+    fn look(&self) -> DecisionsOnDisk;
+    /// Puts `decisions` on the disk, all in one write and in the place of those that were read there. After a crash that is all
+    /// that is known of them.
+    fn record_decision_state(&self, decisions: &UnconfirmedDecisions) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
 /// Scopes that outlive the engine process and therefore go to the policy document first.
@@ -192,9 +202,9 @@ pub(crate) enum Admission {
     /// The same decision already settled: its receipt, no port call.
     Settled(ApprovalReceipt),
     /// A new decision on a pending request.
-    Fresh(AwaitingReconciliation),
+    Fresh(Decision),
     /// The same decision again after an unconfirmed reply: reply again, persist nothing.
-    Reconciling(AwaitingReconciliation),
+    Reconciling(Decision),
 }
 
 /// The single writer of approval decisions for one application instance.
@@ -237,50 +247,57 @@ impl PermissionsService {
                     RequestKind::Generic => self.snapshot.directory_writes.remove(&request),
                     RequestKind::DirectoryWrite => self.snapshot.directory_writes.insert(request.clone()),
                 };
+                self.is_asked(&request);
                 self.snapshot.pending.insert(request, fingerprint);
                 Ok(None)
             }
             Command::Decide { request, decision, fingerprint, scope, fence } => {
                 self.decide(&request, &decision, &fingerprint, &scope, &fence, ports, clock).map(Some)
             }
-            Command::Reject { request, fence } => {
-                self.reject(&request, &fence, ports)?;
-                Ok(None)
-            }
-            Command::Withdrawn(request) => {
-                self.snapshot.pending.remove(&request);
-                self.snapshot.directory_writes.remove(&request);
+            Command::Reject { request, decision, fence } => {
+                self.reject(&request, &decision, &fence, ports, None)?;
                 Ok(None)
             }
             Command::FenceAdvanced(fence) => {
                 if fence != self.fence {
                     // Requests shown under the previous identity can no longer be decided, and
                     // the engine generation that might have received an unconfirmed reply is gone.
-                    self.snapshot.pending.clear();
-                    self.snapshot.directory_writes.clear();
-                    let awaiting = std::mem::take(&mut self.snapshot.awaiting).into_keys();
-                    let rejections = std::mem::take(&mut self.snapshot.awaiting_rejections).into_keys();
-                    for request in awaiting.chain(rejections) {
-                        // A record left at "awaiting" only keeps refusing a decision that can no
-                        // longer be made; it never releases anything.
-                        ports.record_decision_state(&request, &DecisionState::Cleared).ok();
-                    }
+                    self.nobody_answers_any_more();
                     self.fence = fence;
+                    self.record(ports).ok();
                 }
                 Ok(None)
             }
         }
     }
 
+    /// The decision that an answer to `request` repeats that `allows` this: `None` when it is a decision of its own. What
+    /// may have reached the engine is only ever sent again, under the id it had, also after a restart; any other answer
+    /// waits until it settled. What failed here before the engine was told holds no other answer up.
+    pub fn repeats(
+        &self,
+        request: &ApprovalRequestId,
+        allows: Option<&ApprovalScope>,
+    ) -> Result<Option<DecisionId>, DomainError> {
+        let Some(change) = self.snapshot.changes.get(request) else { return Ok(None) };
+        let earlier = &change.record.decision;
+        match (allows, &earlier.allows) {
+            // Whether it is the same answer is seen as it is decided.
+            (Some(_), Some(_)) if change.is_awaited => Ok(Some(earlier.id.clone())),
+            (Some(scope), Some(allowed)) if scope == allowed => Ok(Some(earlier.id.clone())),
+            _ if !change.is_awaited => Ok(None),
+            (None, None) => Ok(Some(earlier.id.clone())),
+            _ => Err(DomainError::DecisionPendingReconciliation),
+        }
+    }
+
     /// True when `decision` already belongs to a different request: a decision id is minted for
     /// one request and cannot approve another.
     fn decision_used_elsewhere(&self, request: &ApprovalRequestId, decision: &DecisionId) -> bool {
-        self.snapshot.receipts.iter().any(|receipt| &receipt.decision_id == decision && &receipt.request_id != request)
-            || self
-                .snapshot
-                .awaiting
-                .iter()
-                .any(|(other, awaiting)| &awaiting.decision_id == decision && other != request)
+        let is_known = |(other, id): (&ApprovalRequestId, &DecisionId)| id == decision && other != request;
+        let receipts = self.snapshot.receipts.iter().map(|receipt| (&receipt.request_id, &receipt.decision_id));
+        let changes = self.snapshot.changes.iter().map(|(request, change)| (request, &change.record.decision.id));
+        receipts.chain(changes).any(is_known)
     }
 
     /// The side-effect-free part of every decision: idempotent replay first; a decision id used
@@ -300,21 +317,17 @@ impl PermissionsService {
         if self.decision_used_elsewhere(request, decision) {
             return Err(DomainError::DecisionReused);
         }
-        if self.snapshot.awaiting_rejections.contains_key(request) {
-            // The rejection may already have reached the engine.
-            return Err(DomainError::DecisionPendingReconciliation);
-        }
-        let candidate = AwaitingReconciliation {
-            decision_id: decision.clone(),
-            scope: scope.clone(),
+        let candidate = Decision {
+            id: decision.clone(),
+            allows: Some(scope.clone()),
             fingerprint: *fingerprint,
             fence: fence.clone(),
         };
-        let replaying = match self.snapshot.awaiting.get(request) {
-            Some(awaiting) if *awaiting == candidate => true,
-            Some(_) => return Err(DomainError::DecisionPendingReconciliation),
-            None => false,
-        };
+        let awaited = self.snapshot.changes.get(request).filter(|change| change.is_awaited);
+        if awaited.is_some_and(|awaited| awaited.record.decision != candidate) {
+            // That one, which may be a rejection, may already have reached the engine.
+            return Err(DomainError::DecisionPendingReconciliation);
+        }
         if !fence.admits(&self.fence) {
             return Err(DomainError::StaleFence);
         }
@@ -323,58 +336,45 @@ impl PermissionsService {
             Some(shown) if shown != fingerprint => return Err(DomainError::FingerprintMismatch),
             Some(_) => {}
         }
-        Ok(if replaying { Admission::Reconciling(candidate) } else { Admission::Fresh(candidate) })
+        Ok(if awaited.is_some() { Admission::Reconciling(candidate) } else { Admission::Fresh(candidate) })
     }
 
-    /// Records the decision (unless replaying), sends exactly one `once` reply and settles.
+    /// Sends exactly one `once` reply for the `decision` on record, which allows `scope`, and settles.
     pub(crate) fn reply_and_settle(
         &mut self,
         request: &ApprovalRequestId,
-        candidate: AwaitingReconciliation,
-        replaying: bool,
+        scope: &ApprovalScope,
+        decision: Decision,
         ports: &dyn Ports,
+        folders: Option<&dyn DirectoryApprovalPorts>,
         clock: &dyn ClockPort,
     ) -> Result<ApprovalReceipt, DomainError> {
-        // Write-ahead: the decision is durable before the reply can reach the engine.
-        if !replaying
-            && ports.record_decision_state(request, &DecisionState::AwaitingReconciliation(candidate.clone())).is_err()
-        {
-            return Err(DomainError::SaveFailed);
-        }
-        match ports.reply_once(request, &candidate.fence) {
+        match ports.reply_once(request, &decision.fence) {
             Ok(()) => {}
             Err(MutationFailure::Ambiguous { .. }) => {
-                self.snapshot.awaiting.insert(request.clone(), candidate);
+                self.sent(request);
                 return Err(DomainError::ReplyUnconfirmed);
             }
-            Err(MutationFailure::Definite { .. }) => {
-                self.snapshot.awaiting.remove(request);
-                // The durable record may stay at "awaiting"; that only refuses other decisions.
-                ports.record_decision_state(request, &DecisionState::Cleared).ok();
-                return Err(DomainError::ReplyRefused);
-            }
+            Err(MutationFailure::Definite { error }) => return Err(self.not_taken(request, &error, ports, folders)),
         }
         let receipt = ApprovalReceipt {
-            decision_id: candidate.decision_id,
+            decision_id: decision.id,
             request_id: request.clone(),
-            fingerprint: candidate.fingerprint,
-            scope: candidate.scope,
+            fingerprint: decision.fingerprint,
+            scope: scope.clone(),
             decided_at: clock.now_utc(),
-            fence: candidate.fence,
+            fence: decision.fence,
         };
-        self.snapshot.awaiting.remove(request);
-        self.snapshot.pending.remove(request);
-        self.snapshot.directory_writes.remove(request);
+        self.settle(request);
         self.snapshot.receipts.push(receipt.clone());
-        // The reply is confirmed. If this record fails, the durable state stays at "awaiting" and
-        // a restart settles it by replaying this same decision.
-        ports.record_decision_state(request, &DecisionState::Settled(receipt.clone())).ok();
+        // The reply is confirmed. What the disk does not take now it is told again.
+        self.record(ports).ok();
         Ok(receipt)
     }
 
     /// Decides one request: idempotent replay first; a request awaiting reconciliation accepts
-    /// only the same decision again; then fence and fingerprint checks; then "persist policy,
-    /// record the decision, then exactly one `once` reply".
+    /// only the same decision again; then fence and fingerprint checks; then "record the decision,
+    /// persist the policy, then exactly one `once` reply".
     #[allow(clippy::too_many_arguments, reason = "one decision is these facts together")]
     pub fn decide(
         &mut self,
@@ -391,66 +391,64 @@ impl PermissionsService {
             // The shown fingerprint alone would skip the real-path and `(device, inode)` re-stat.
             return Err(DomainError::DirectoryWriteNeedsIdentityCheck);
         }
-        match admission {
-            Admission::Settled(receipt) => Ok(receipt),
-            Admission::Reconciling(candidate) => self.reply_and_settle(request, candidate, true, ports, clock),
-            Admission::Fresh(candidate) => {
-                if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {
-                    // Whether the failure is definite or ambiguous, the engine is not released: a
-                    // retry re-persists the same policy before the single reply.
-                    return Err(DomainError::SaveFailed);
+        let decision = match admission {
+            Admission::Settled(receipt) => return Ok(receipt),
+            Admission::Reconciling(decision) => decision,
+            Admission::Fresh(_) if self.is_over(request) => return Err(self.end(request, ports, None)),
+            Admission::Fresh(decision) => {
+                let added = self.begin(request, &decision, ports, None)?;
+                if is_persistent(scope)
+                    && let Err(error) = self.write_down(request, &added, ports)
+                {
+                    self.give_up(request, ports, None);
+                    return Err(error);
                 }
-                self.reply_and_settle(request, candidate, false, ports, clock)
+                decision
             }
-        }
+        };
+        self.reply_and_settle(request, scope, decision, ports, None, clock)
     }
 
-    /// Rejects one request with exactly one `reject` reply. When its arrival is not confirmed,
-    /// the rejection is recorded as awaiting reconciliation and only the same rejection is
-    /// accepted again; its replay settles the request.
-    fn reject(
+    /// Rejects one request with exactly one `reject` reply, after everything was taken back that an earlier answer to
+    /// it changed. When its arrival is not confirmed, the rejection is recorded as awaiting reconciliation and only the
+    /// same rejection is accepted again; its replay settles the request.
+    pub(crate) fn reject(
         &mut self,
         request: &ApprovalRequestId,
+        decision: &DecisionId,
         fence: &EpochFence,
         ports: &dyn Ports,
+        folders: Option<&dyn DirectoryApprovalPorts>,
     ) -> Result<(), DomainError> {
         if !fence.admits(&self.fence) {
             return Err(DomainError::StaleFence);
         }
-        if self.snapshot.awaiting.contains_key(request) {
-            return Err(DomainError::DecisionPendingReconciliation);
-        }
-        let candidate = match self.snapshot.awaiting_rejections.get(request) {
-            Some(awaiting) => awaiting.clone(),
-            None => match self.snapshot.pending.get(request) {
-                Some(fingerprint) => AwaitingRejection { fingerprint: *fingerprint, fence: fence.clone() },
-                None => return Err(DomainError::UnknownRequest),
-            },
+        let awaited = self.snapshot.changes.get(request).filter(|change| change.is_awaited);
+        let fence = match awaited.map(|awaited| &awaited.record.decision) {
+            Some(awaited) if awaited.allows.is_some() => return Err(DomainError::DecisionPendingReconciliation),
+            Some(awaited) => awaited.fence.clone(),
+            None => {
+                let fingerprint = *self.snapshot.pending.get(request).ok_or(DomainError::UnknownRequest)?;
+                if self.is_over(request) {
+                    return Err(self.end(request, ports, folders));
+                }
+                self.take_back(request, false, ports, folders)?;
+                let decision = Decision { id: decision.clone(), allows: None, fingerprint, fence: fence.clone() };
+                let record = UnconfirmedDecision::new(decision, PolicyWriteDelta::default());
+                self.put_on_record(request, record, ports)?;
+                fence.clone()
+            }
         };
-        match ports.reply_reject(request, &candidate.fence) {
+        match ports.reply_reject(request, &fence) {
             Ok(()) => {}
             Err(MutationFailure::Ambiguous { .. }) => {
-                // The record is what keeps an approval out after a restart; the rejection stays
-                // unconfirmed whether or not it was saved.
-                ports
-                    .record_decision_state(request, &DecisionState::RejectionAwaitingReconciliation(candidate.clone()))
-                    .ok();
-                self.snapshot.awaiting_rejections.insert(request.clone(), candidate);
+                self.sent(request);
                 return Err(DomainError::ReplyUnconfirmed);
             }
-            Err(MutationFailure::Definite { .. }) => {
-                if self.snapshot.awaiting_rejections.remove(request).is_some() {
-                    ports.record_decision_state(request, &DecisionState::Cleared).ok();
-                }
-                return Err(DomainError::ReplyRefused);
-            }
+            Err(MutationFailure::Definite { error }) => return Err(self.not_taken(request, &error, ports, folders)),
         }
-        let was_awaiting = self.snapshot.awaiting_rejections.remove(request).is_some();
-        self.snapshot.pending.remove(request);
-        self.snapshot.directory_writes.remove(request);
-        if was_awaiting {
-            ports.record_decision_state(request, &DecisionState::Cleared).ok();
-        }
+        self.withdraw(request, None);
+        self.record(ports).ok();
         Ok(())
     }
 }

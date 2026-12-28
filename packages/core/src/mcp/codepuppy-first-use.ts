@@ -23,11 +23,18 @@ import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
 import type { McpSkill } from "@opencode/util/codepuppy-skill-consent"
 import { Flock } from "@opencode/util/flock"
-import { Effect } from "effect"
+import { Context, Effect } from "effect"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type * as McpClient from "./client.js"
 import { ListSkillsResultSchema } from "./skills.js"
+
+/**
+ * Whether somebody waits for the start at hand: a use in a chat, or the user's own connect. Those the engine makes by
+ * itself (to learn a listing, to bring back one that ended) are not asked for. What a start may open on this computer
+ * depends on it: Docker that the user closed stays closed until a start is asked for.
+ */
+export const StartAsked = Context.Reference<boolean>("codepuppy/mcp/StartAsked", { defaultValue: () => false })
 
 export type RememberedTool = { readonly name: string; readonly inputSchema: { readonly type: "object"; readonly [key: string]: unknown } } & Record<string, unknown>
 type Named = { readonly name: string } & Record<string, unknown>

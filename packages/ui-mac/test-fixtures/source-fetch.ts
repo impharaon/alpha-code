@@ -1,5 +1,5 @@
 import { catalogFixture, producerArchive } from "./catalog-v2/fixture"
-import signedSnapshot from "../resources/catalog-v2/snapshot.json"
+import signedSnapshot from "../../ext/resources/catalog-v2/snapshot.json"
 import { decodePluginCatalogV2 } from "@codepuppy/kernel"
 import { join } from "node:path"
 import opencode from "../../ext/test-fixtures/plugin-helper/opencode/provenance.json"

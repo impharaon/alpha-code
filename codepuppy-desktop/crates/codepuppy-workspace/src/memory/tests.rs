@@ -432,3 +432,75 @@ fn the_context_limit_stays_within_what_the_engine_accepts() {
         assert_eq!(memory_context_limit(&settings(true, chosen)), format!("{{\"maxItems\":{written}}}\n"));
     }
 }
+
+#[test]
+fn worker_state_orders_jobs_keeps_newest_sync_and_backs_off_failed_refresh() {
+    let mut state = MemoryWorkerState::<u8, &'static str>::new();
+    assert_eq!(state.decide_refresh(true, false), Some(MemoryRefreshKind::Due));
+    state.note_refresh_queued();
+    assert_eq!(state.decide_refresh(true, true), None, "in-flight refresh suppresses duplicates");
+
+    // Failed refresh clears in-flight and backs off until rested, while newer refusal seq wins over older ok seq.
+    let batch = state.settle([SettledMemoryItem::RefreshFailed(MemorySyncRecord { seq: 1, result: Err("disk_full") })]);
+    assert_eq!(batch.context_sync, Some(MemorySyncRecord { seq: 1, result: Err("disk_full") }));
+    assert_eq!(state.decide_refresh(true, false), None, "failed refresh must wait until rested instead of spinning");
+    assert_eq!(state.decide_refresh(true, true), Some(MemoryRefreshKind::Due));
+
+    let s1 = state.next_job_seq();
+    let s2 = state.next_job_seq();
+    let j2 = MemoryJobRecord {
+        purpose: 2,
+        scope: MemoryScope::UserPrivate,
+        request: MemoryRequest::Edit { expected: RevisionToken::of_bytes(b"r2"), text: String::from("- [x] two") },
+    };
+    // Refuse seq 2 locally BEFORE seq 1 finishes on the worker so unsorted output would be [2, 1].
+    state.note_job_refused(MemoryDoneRecord::failed(s2, j2, "queue_full"));
+    state.note_refresh_refused(5, "queue_full");
+    let done1 = MemoryDoneRecord {
+        purpose: 1,
+        seq: s1,
+        scope: MemoryScope::UserPrivate,
+        saved_text: Some(String::from("- [x] one")),
+        result: Err("conflict"),
+    };
+    let settled =
+        state.settle([SettledMemoryItem::Job { done: done1, sync: Some(MemorySyncRecord { seq: 4, result: Ok(()) }) }]);
+    assert_eq!(settled.jobs.iter().map(|j| j.seq).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(settled.jobs[1].saved_text.as_deref(), Some("- [x] two"));
+    assert_eq!(
+        settled.context_sync,
+        Some(MemorySyncRecord { seq: 5, result: Err("queue_full") }),
+        "older unread completion (seq 4) must not overwrite newer refusal (seq 5)"
+    );
+}
+
+#[test]
+fn apply_dispatches_read_edit_confirm_and_dismiss_under_revisions() {
+    let memory = service();
+    let scope = MemoryScope::UserPrivate;
+    let proposed = memory.propose(&scope, "prefer domain state").unwrap().projection;
+    let cid = proposed.candidates[0].id.clone();
+    let (saved, confirmed) = memory.apply(&scope, MemoryRequest::Confirm { expected: proposed.revision, id: cid });
+    let confirmed = confirmed.unwrap();
+    assert_eq!((saved, confirmed.text.as_str()), (None, "- prefer domain state\n"));
+
+    let (saved, edited) = memory
+        .apply(&scope, MemoryRequest::Edit { expected: confirmed.revision, text: String::from("- prefer pure state") });
+    assert_eq!(
+        (saved.as_deref(), edited.unwrap().text.as_str()),
+        (Some("- prefer pure state"), "- prefer pure state\n")
+    );
+
+    let proposed2 = memory.propose(&scope, "discard me").unwrap().projection;
+    let dismiss_id = proposed2.candidates[0].id.clone();
+    let (saved_dismiss, dismissed) =
+        memory.apply(&scope, MemoryRequest::Dismiss { expected: proposed2.revision, id: dismiss_id });
+    let dismissed = dismissed.unwrap();
+    assert_eq!(
+        (saved_dismiss, dismissed.candidates.len(), dismissed.text.as_str()),
+        (None, 0, "- prefer pure state\n")
+    );
+
+    let (_, read_now) = memory.apply(&scope, MemoryRequest::Read);
+    assert_eq!(read_now.unwrap().text, "- prefer pure state\n");
+}

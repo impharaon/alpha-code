@@ -1,5 +1,7 @@
 //! Storage port data shared by domains and the storage adapter (design §4.7, R4).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 /// Result of a side-effect-free read: the file is absent, or these are its exact bytes.
@@ -16,6 +18,34 @@ impl std::fmt::Debug for RawReadOutcome {
             Self::Missing => f.write_str("Missing"),
             Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
         }
+    }
+}
+
+/// Which files of a document could not be read. One that is always written whole may lie in several, each with a number,
+/// and one with a higher number was written later. What could not be read is never written over: what is known goes to a
+/// later one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unread(BTreeSet<u32>);
+
+impl Unread {
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn has(&self, number: u32) -> bool {
+        self.0.contains(&number)
+    }
+
+    /// The same with the file `number`.
+    #[must_use]
+    pub fn with(mut self, number: u32) -> Self {
+        self.0.insert(number);
+        self
+    }
+
+    /// Their numbers, the lowest first.
+    pub fn numbers(&self) -> impl DoubleEndedIterator<Item = u32> {
+        self.0.iter().copied()
     }
 }
 
@@ -49,4 +79,16 @@ pub enum StorageFailure {
     KeyStoreUnavailable,
     #[error("the storage operation failed")]
     Other,
+}
+
+/// What becomes of a value that was `read`, is `typed` now and was `stored` by somebody else meanwhile: whatever one
+/// of the two made of it. `None` when both changed it, each in its own way: that is for the user to look at.
+pub fn joined<T: PartialEq>(read: T, typed: T, stored: T) -> Option<T> {
+    if typed == stored || stored == read {
+        Some(typed)
+    } else if typed == read {
+        Some(stored)
+    } else {
+        None
+    }
 }

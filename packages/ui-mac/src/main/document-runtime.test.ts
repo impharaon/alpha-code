@@ -109,7 +109,7 @@ test("Python projection is live before state notifications and invalidated befor
   const f = fixture()
   // Actual Plugin.Context.location is Location.Info and includes project; the file contract is only Location.Ref.
   Object.assign(f.location, { project: { id: "global", directory: f.location.directory, canonical: f.location.directory } })
-  const runtime = createDocumentRuntime({ ...f.input, resources: join(import.meta.dir, "../../resources") })
+  const runtime = createDocumentRuntime({ ...f.input, resources: join(import.meta.dir, "../../../ext/resources") })
   runtimes.push(runtime)
   const unregister = runtime.subscribeRuntimeVerify(f.location, f.completed, "python-registration")
   const environment = runtime.pythonEnvironment(f.location)
@@ -244,7 +244,7 @@ test("a published runtime that fails verification is re-extracted once and then 
 
 test("publishing the Python environment for an enabled connector does not begin LibreOffice preparation", async () => {
   const f = fixture()
-  const runtime = createDocumentRuntime({ ...f.input, resources: join(import.meta.dir, "../../resources") }); runtimes.push(runtime)
+  const runtime = createDocumentRuntime({ ...f.input, resources: join(import.meta.dir, "../../../ext/resources") }); runtimes.push(runtime)
   runtime.subscribeRuntimeVerify(f.location, f.completed)
   const query = spyOn(runtime, "query")
   try {

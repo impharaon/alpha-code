@@ -79,7 +79,7 @@ import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector
 import type { PinnedFilesCallPreparation } from "@opencode/util/codepuppy-connector-launch"
 import { LOCAL_RESTART_LIMIT, reconnectDelay, type StartFailure } from "./codepuppy-startup.js"
 import { recordStepUpScope, withStepUpScope, scopeUnion } from "./codepuppy-step-up.js" // codepuppy(I-01)
-import { listedSkills, listingKey, rememberedListings, startsOnFirstUse, type RememberedListing } from "./codepuppy-first-use.js" // codepuppy(#2000 F9)
+import { listedSkills, listingKey, rememberedListings, StartAsked, startsOnFirstUse, type RememberedListing } from "./codepuppy-first-use.js" // codepuppy(#2000 F9)
 import { packageRuntime, registerPackageMcpRuntime } from "@opencode/plugin/codepuppy-package-runtime" // codepuppy(S-07)
 import { SessionEvent } from "../session/event.js"
 import { effectiveName, normalizedName } from "../tool/runtime.js"
@@ -839,8 +839,9 @@ export const layer = (options?: Options) =>
         }).pipe(locks.withLock(name))
       })
       // codepuppy ── end
+      const asked = Effect.provideService(StartAsked, true) // codepuppy: somebody waits for the start in it
       const ensureReady = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
-        if (McpLifecycle.retry(entry.phase)) yield* transition(revive(entry).pipe(locks.withLock(name)))
+        if (McpLifecycle.retry(entry.phase)) yield* transition(revive(entry).pipe(asked, locks.withLock(name)))
         else if (McpLifecycle.needsAuth(entry.phase))
           yield* transition(reauthenticate(name, entry).pipe(locks.withLock(name)))
       })
@@ -849,7 +850,7 @@ export const layer = (options?: Options) =>
         yield* requireServer(name)
         const entry = yield* claim(name) // codepuppy(#2000 F9, item 21)
         if (!entry) return yield* new NotFoundError({ server: name })
-        if (!waitsForFirstUse(entry) && (yield* bridgeChanged(entry))) yield* refreshBridge(name, entry) // codepuppy(DESIGN-connector-local-reach §4.4)
+        if (!waitsForFirstUse(entry) && (yield* bridgeChanged(entry))) yield* refreshBridge(name, entry).pipe(asked) // codepuppy(DESIGN-connector-local-reach §4.4)
         yield* entry.startup.await
         yield* ensureReady(name, entry)
         // codepuppy(U-30) ── a change of the server that is under way (the user restarted or changed it) holds its lock from the
@@ -1510,12 +1511,16 @@ export const layer = (options?: Options) =>
                 const gone = refusal === "missing" && !(entry.connected && remoteTarget(entry))
                 // codepuppy(#1563 AC3, I-02): in a hosted engine a cause another attempt will not change stays failed until
                 // the user reconnects, so a request does not revive it either and nothing is offered for it.
-                const final = hosted && failure.status === "failed" && cause?.reconnect !== true
+                // Docker that the user closed is opened by the next use alone, so the chat keeps what it was offered for that.
+                const awaitsUse = cause?.code === "docker_stopped" && !(yield* StartAsked) && McpLifecycle.retained(entry.phase) !== undefined
+                const final = hosted && failure.status === "failed" && cause?.reconnect !== true && !awaitsUse
                 const kept = gone || final ? undefined : McpLifecycle.retained(entry.phase)
                 const nextRetry =
                   gone || final
                     ? undefined
-                    : kept
+                    : awaitsUse
+                      ? { failures: 0, retryAt: 0 }
+                      : kept
                       ? McpResilience.nextRetry(previous, now)
                       : failure.status === "failed" &&
                           Result.isSuccess(entry.target) &&
@@ -1765,7 +1770,7 @@ export const layer = (options?: Options) =>
         Effect.gen(function* () {
           // connect() or disconnect() may have settled the server while this start waited for the lock.
           if (!McpLifecycle.starting(entry.phase)) return
-          yield* entry.connection.start
+          yield* entry.demanded ? entry.connection.start.pipe(asked) : entry.connection.start
         }).pipe(locks.withLock(name), Effect.ensuring(Effect.suspend(() => settle(entry))))
 
       // codepuppy(#2000 F9) ── the first use of a server waiting for it starts it, in the same shape as the initial start;
@@ -2196,7 +2201,7 @@ export const layer = (options?: Options) =>
               const entry = yield* requireServer(name)
               entry.demanded = true // codepuppy(#2000 F9): an explicit connect is a use
               entry.exits = 0 // codepuppy(I-02): the user's reconnect renews the local restart allowance
-              yield* restart(entry)
+              yield* restart(entry).pipe(asked)
             }).pipe(locks.withLock(name)),
           )
         }),

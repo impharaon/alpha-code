@@ -208,7 +208,7 @@ impl CloudJobService {
             body: Vec::new(),
             uploads: Vec::new(),
         })?;
-        let answer = ctx.transport.send(&request);
+        let (answer, _) = self.send_once_or_renew(&request, ctx);
         if ctx.account.current_epoch() != epoch {
             return Err(DomainError::StaleEpoch);
         }

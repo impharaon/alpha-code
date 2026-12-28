@@ -24,7 +24,7 @@ const RESOLVED = ["DefaultResolution", "ResolvedModel"].map(name => `${CONTRACT}
 const SAVED = { type: `${CONTRACT}::ModelSettings`, member: "new_chat" }
 const PREFERENCE = "codepuppy_models::Command::PreferenceChanged"
 /** The text that stands for a model in the settings page's list of them. */
-const REFERENCE = { type: "feature_settings::ModelOption", member: "reference" }
+const REFERENCE = { type: "feature_models::NewChatOption", member: "reference" }
 
 const ENGINE = "codepuppy-engine"
 /** What opens or joins the event stream and what takes the events out of it, each used in one place: `by`, or whichever

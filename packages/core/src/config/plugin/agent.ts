@@ -1,5 +1,6 @@
 export * as ConfigAgentPlugin from "./agent.js"
 
+import { rememberAgentModels } from "@opencode/plugin/codepuppy-agent-models" // codepuppy(#366)
 import { define } from "@opencode/plugin/effect/plugin"
 import { Document, Info, type Entry } from "@opencode/schema/config"
 import { ConfigAgent } from "@opencode/schema/config/agent"
@@ -67,6 +68,7 @@ export const Plugin = define({
     })
     yield* ctx.agent.transform((editor) => {
       const existingAgents = new Set(editor.list().map((agent) => agent.id)) // codepuppy(ADR-049):项目不能改动已有 agent 的模式。
+      rememberAgentModels(ctx.location.directory, loaded.documents) // codepuppy(#366): only the user changes who pays.
       const permissions = expandPermissions(
         loaded.documents.flatMap((document) => document.info.permissions ?? []),
         global.home,

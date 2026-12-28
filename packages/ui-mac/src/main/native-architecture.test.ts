@@ -1,7 +1,8 @@
 // What the native desktop is compared with: this released client. Its rules and its updater read the same vectors and the same feed as
-// the desktop does, and T24 goes through its surfaces and entry points. The gates of the native desktop themselves run in
-// scripts/native-architecture/gates.fast.test.ts and gates.test.ts and need nothing of this package.
+// the desktop does, its look is the one the desktop was given, and T24 goes through its surfaces and entry points. The gates of the
+// native desktop themselves run in scripts/native-architecture/gates.fast.test.ts and gates.test.ts and need nothing of this package.
 import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { readG10Inputs } from "../../../../scripts/native-architecture/g10"
@@ -79,4 +80,33 @@ test("the updater of today reads the feed and would fetch the archive", () => {
 
 test("a native release has to be newer than this client", () => {
   expect(RELEASED_VERSION).toBe(released.version)
+})
+
+/** The tests of codepuppy-ui hold its tokens, icons and marks to copies of these. */
+const LOOK = [
+  "packages/ui-mac/src/renderer/codepuppy-ui/tokens.css",
+  "packages/ui-mac/src/renderer/design-system/icon-paths.ts",
+  "packages/ui-mac/src/renderer/design-system/provider-marks.ts",
+  "packages/ui-mac/src/renderer/design-system/tokens.css",
+  "packages/ui-mac/src/renderer/extensions/ext-presentation.tsx",
+]
+
+test("the look the native client was given is the one of this client", () => {
+  const samples = join(root, "codepuppy-desktop/tests/samples")
+  const sources: { file: string; path: string; part?: string }[] = JSON.parse(readFileSync(join(samples, "sources.json"), "utf8"))
+  const given = sources.filter(({ file }) => file.startsWith("look/"))
+  expect(given.map(({ path }) => path).sort()).toEqual(LOOK)
+  // One that is not the same: copy it anew with its commit and digest, and the tests of codepuppy-ui name what is different there.
+  // Of one it was given a part of, that part is still in it.
+  const isSame = ({ file, path, part }: (typeof given)[number]) => {
+    const [sample, own] = [join(samples, file), join(root, path)].map((it) => readFileSync(it, "utf8"))
+    return part ? own!.includes(sample!) : own === sample
+  }
+  expect(given.filter((it) => !isSame(it)).map(({ path }) => path)).toEqual([])
+})
+
+test("the catalog the native client comes with is the one this client comes with", () => {
+  const [native, own] = ["codepuppy-desktop/apps/desktop/assets/catalog.json", "packages/ext/resources/catalog-v2/snapshot.json"].map((it) => readFileSync(join(root, it)))
+  // One that is not the same: `bun scripts/sync-catalog-snapshot.mjs` writes both.
+  expect(native!.equals(own!)).toBe(true)
 })

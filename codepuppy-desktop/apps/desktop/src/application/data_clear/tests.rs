@@ -1,250 +1,75 @@
-use codepuppy_automation::AutomationStoragePort;
-use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_workspace::ClearAbortReason;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use codepuppy_storage::data_clear::{CLEAR_WITHIN, PassEnd};
 
 use super::*;
-use crate::application::extensions_host::ExtensionsLook;
 
-const PRESSED_IN: WindowId = WindowId::new(1);
-
-struct NoLedger;
-
-impl AutomationStoragePort for NoLedger {
-    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
-        Ok(RawReadOutcome::Missing)
+impl DesktopHost {
+    /// Clears `level` as `window` asks for it, with no more than `within` to end what runs, and returns how it ended.
+    pub(crate) fn clear_within(&self, window: WindowId, level: ClearLevel, within: Duration) -> ClearPhase {
+        let pressed = Instant::now() + within - CLEAR_WITHIN;
+        let taken = self.core.borrow_mut().press_clear(window, level, pressed);
+        taken.unwrap();
+        self.flush_background();
+        self.clear_phase()
     }
 
-    fn write(&self, _: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-        Ok(())
+    /// A clear of `level` is under way from now on, and no step of it is taken.
+    pub(crate) fn begins_to_clear(&self, window: WindowId, level: ClearLevel) {
+        let mut core = self.core.borrow_mut();
+        let (running, now) = (core.running(level), (core.kernel.clock.monotonic(), Instant::now()));
+        core.data_clear.clear.press(window, level, running, now).map(drop).unwrap();
     }
 }
 
-/// A clear and what the host around it does meanwhile, without a host.
-struct Clearing {
-    clear: DataClear,
-    around: Around,
+/// Which parts stayed is said by the state of the clear (its cases are in `codepuppy-storage`); here every one of
+/// them has a word of its own in the window.
+#[test]
+fn a_window_says_every_part_that_stayed_by_its_name() {
+    use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
+
+    for bits in 1..32_u8 {
+        let is = |bit: u8| bits & (1 << bit) != 0;
+        let left = ClearLeftBehind { data: is(0), credentials: is(1), connectors: is(2), wallet: is(3), wakes: is(4) };
+        let told = failure_to_host(ClearFailure::Stayed(left));
+        assert_eq!(told, HostError::ClearStayed(left));
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            let say = I18nCatalog::new(locale);
+            let ChoiceLabel::Text(words) = crate::bindings::status::failure_words(&told, &say) else {
+                panic!("expected named stayed parts for {left:?}");
+            };
+            assert!(!words.contains("{}"));
+            for (stayed, message) in [
+                (left.data, Message::SettingsClearPartData),
+                (left.credentials, Message::SettingsClearPartCredentials),
+                (left.connectors, Message::SettingsClearPartConnectors),
+                (left.wallet, Message::SettingsClearPartWallet),
+                (left.wakes, Message::SettingsClearPartWakes),
+            ] {
+                assert_eq!(words.contains(say.text(message)), stayed, "{words} left={left:?}");
+            }
+        }
+    }
 }
 
-impl Clearing {
-    fn new() -> Self {
-        let around = Around {
-            writing: false,
-            terminals: false,
-            submitted: 0,
-            now: MonotonicInstant::from_nanos(0),
-            at: Instant::now(),
+/// A clear that lost its thread says so, and what is left in the same breath.
+#[test]
+fn a_window_says_what_stayed_beside_why_the_clear_did_not_end() {
+    use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
+
+    let left = ClearLeftBehind { connectors: true, ..ClearLeftBehind::default() };
+    let told = failure_to_host(ClearFailure::StayedAfter(Box::new(ClearFailure::Other(HostError::Interrupted)), left));
+    for locale in [Locale::ZhCn, Locale::EnUs] {
+        let say = I18nCatalog::new(locale);
+        let ChoiceLabel::Text(words) = crate::bindings::status::failure_words(&told, &say) else {
+            panic!("expected both sentences");
         };
-        Self { clear: DataClear::default(), around }
-    }
-
-    fn press(&mut self) -> ClearTicket {
-        let now = (self.around.now, self.around.at);
-        match self.clear.press(PRESSED_IN, ClearLevel::Data, Running::default(), now).unwrap() {
-            ClearEffect::Quiesce(step) => step.ticket,
-            _ => panic!("what runs is ended first"),
-        }
-    }
-
-    fn settle(&mut self, ticket: ClearTicket, ended: StepEnded) -> Vec<ClearEffect> {
-        let mut effects = Vec::new();
-        self.clear.settle(ClearReceipt { ticket, ended }, &self.around, &mut effects);
-        effects
-    }
-
-    /// Everything came to rest and the wipe is queued, as the host's next work and beside nothing else.
-    fn begin_wipe(&mut self, ticket: ClearTicket) {
-        let effects = self.settle(ticket, StepEnded::Quiesced { quiet: true });
-        assert!(
-            matches!(&effects[..], [ClearEffect::Leave { again: false }, ClearEffect::Wipe(step)] if step.pause.is_zero())
-        );
-        self.queue_wipe(ticket);
-    }
-
-    fn queue_wipe(&mut self, ticket: ClearTicket) {
-        self.around.submitted += 1;
-        self.clear.wipe_queued(ticket, Some(self.around.submitted));
-    }
-
-    fn pass(&mut self, time: Duration) {
-        self.around.at += time;
-        self.around.now = MonotonicInstant::from_nanos(self.around.now.nanos() + time.as_nanos() as u64);
-    }
-
-    fn aborted(&self) -> Option<&ClearAbortReason> {
-        match self.clear.phase() {
-            ClearPhase::Aborted { reason, .. } => Some(reason),
-            _ => None,
-        }
+        let stays = say.filled(Message::SettingsClearPartsStay, say.text(Message::SettingsClearPartConnectors));
+        assert!(words.starts_with(say.text(Message::AppOperationUnconfirmed)) && words.ends_with(&stays), "{words}");
     }
 }
 
-fn first_run() -> Box<ClearedDomains> {
-    let fence = EpochFence {
-        account_epoch: AccountEpoch::new(1),
-        engine_generation: EngineGeneration::new(1),
-        workspace_id: None,
-    };
-    Box::new(ClearedDomains {
-        engine: Err(CatalogError::Unavailable),
-        custom: Ok(None),
-        approvals: ApprovalDesk::new(fence, None),
-        extensions: ExtensionsLook::default(),
-        automation: AutomationHost::unread(Box::new(NoLedger), None, None).view(),
-    })
-}
-
-fn wiped() -> StepEnded {
-    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: true, domains: first_run() }) }
-}
-
-/// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
-fn is_told(effects: &[ClearEffect], error: Option<&HostError>) -> bool {
-    matches!(effects.last(), Some(ClearEffect::Tell(PRESSED_IN, told)) if told.as_ref() == error)
-}
-
-const NOT_STARTED: HostError = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
-const INCOMPLETE: HostError = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearIncomplete);
-
-#[test]
-fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
-    let mut clearing = Clearing::new();
-    let ticket = clearing.press();
-    clearing.around.writing = true;
-    for _ in 0..3 {
-        let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
-        assert!(matches!(&effects[..], [ClearEffect::Quiesce(step)] if step.pause == CLEAR_RECHECK));
-    }
-    clearing.around.writing = false;
-    clearing.begin_wipe(ticket);
-
-    // Still on its way as the wipe ends, then landed, then a terminal: each time all of it goes again.
-    type Beside = fn(&mut Around);
-    let beside: [Beside; 3] =
-        [|around| around.writing = true, |around| around.submitted += 1, |around| around.terminals = true];
-    for beside in beside {
-        beside(&mut clearing.around);
-        let effects = clearing.settle(ticket, wiped());
-        assert!(
-            matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.pause == CLEAR_RECHECK)
-        );
-        assert!(matches!(clearing.clear.phase(), ClearPhase::Wiping { .. }));
-        (clearing.around.writing, clearing.around.terminals) = (false, false);
-        clearing.queue_wipe(ticket);
-    }
-    let effects = clearing.settle(ticket, wiped());
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }]));
-    assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
-}
-
-#[test]
-fn a_receipt_of_a_clear_that_is_over_does_nothing_to_the_next_one() {
-    let mut clearing = Clearing::new();
-    let earlier = clearing.press();
-    clearing.settle(earlier, StepEnded::Lost(Some(HostError::Interrupted)));
-    let next = clearing.press();
-    assert_ne!(earlier, next);
-    let phase = clearing.clear.phase().clone();
-    let late = [StepEnded::Quiesced { quiet: true }, wiped(), StepEnded::Lost(Some(HostError::Interrupted))];
-    for ended in late {
-        assert!(clearing.settle(earlier, ended).is_empty());
-        clearing.clear.wipe_queued(earlier, Some(9));
-        assert_eq!(clearing.clear.phase(), &phase);
-    }
-    // The next one has lost nothing by it; once it ended, a second receipt of it is as late.
-    clearing.begin_wipe(next);
-    assert!(matches!(&clearing.settle(next, wiped())[..], [ClearEffect::Show { .. }]));
-    assert!(clearing.settle(next, wiped()).is_empty());
-    assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
-}
-
-#[test]
-fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
-    let mut clearing = Clearing::new();
-    let ticket = clearing.press();
-    let effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
-    assert!(effects.len() == 1 && is_told(&effects, Some(&HostError::Interrupted)), "nothing is removed");
-    let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
-    assert_eq!(clearing.aborted(), Some(&stopped_at));
-
-    let ticket = clearing.press();
-    clearing.begin_wipe(ticket);
-    let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
-    assert!(effects.len() == 2 && is_told(&effects, Some(&HostError::Interrupted)));
-    let ClearEffect::WipeHere { leave, .. } = effects.remove(0) else { panic!("part of it may be gone already") };
-    clearing.clear.finish(leave, false).unwrap();
-    assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
-    clearing.press();
-}
-
-#[test]
-fn a_clear_gives_up_on_what_never_comes_to_rest() {
-    let mut clearing = Clearing::new();
-    for (quiet, writing, stopped_at) in [
-        (false, false, ClearSubsystem::EngineSidecars),
-        (false, true, ClearSubsystem::EngineSidecars),
-        (true, true, ClearSubsystem::PackageStore),
-    ] {
-        let ticket = clearing.press();
-        clearing.around.writing = writing;
-        clearing.pass(CLEAR_WITHIN);
-        let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet });
-        assert!(effects.len() == 1 && is_told(&effects, None), "nothing is removed");
-        assert_eq!(clearing.aborted(), Some(&ClearAbortReason::SubsystemFailedToQuiesce(stopped_at)));
-        assert_eq!(clearing.clear.failure(), NOT_STARTED);
-    }
-
-    // Beside the wipe something is started again and again: the windows show what is left, as not done.
-    clearing.around.writing = false;
-    let ticket = clearing.press();
-    clearing.begin_wipe(ticket);
-    clearing.around.writing = true;
-    clearing.pass(CLEAR_WITHIN);
-    let effects = clearing.settle(ticket, wiped());
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
-    assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
-}
-
-/// The data root is empty and the account could not say that a credential went: whoever asked hears of it.
-#[test]
-fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
-    let mut clearing = Clearing::new();
-    let ticket = clearing.press();
-    clearing.begin_wipe(ticket);
-    let emptied = Some(Emptied { removed: true, domains: first_run() });
-    let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
-    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
-}
-
-/// Something runs again as the wipe begins. The first time nothing was removed, and the windows go on with what
-/// they had; once the data root was emptied they show what is left.
-#[test]
-fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
-    let mut clearing = Clearing::new();
-    let ticket = clearing.press();
-    clearing.begin_wipe(ticket);
-    let effects = clearing.settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::EngineSidecars, domains: None });
-    assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::Tell(..)]) && is_told(&effects, None));
-    let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
-    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&stopped_at), NOT_STARTED));
-
-    let ticket = clearing.press();
-    clearing.begin_wipe(ticket);
-    clearing.around.submitted += 1;
-    let effects = clearing.settle(ticket, wiped());
-    assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.again));
-    let effects = clearing
-        .settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::BackgroundWriters, domains: Some(first_run()) });
-    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
-    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
-
-    let ticket = clearing.press();
-    clearing.begin_wipe(ticket);
-    assert!(matches!(&clearing.settle(ticket, wiped())[..], [ClearEffect::Show { .. }]));
-    assert!(matches!(clearing.clear.phase(), ClearPhase::Completed { .. }));
-}
-
-/// What a window keeps is in as many places as there are use cases; a data clear forgets all of it.
 #[test]
 fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
@@ -262,10 +87,10 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     core.type_in_workspace(window, String::from("/project"));
     core.type_attachment(window, String::from("/project/a.png"));
     core.type_chat_search(window, String::from("定价"));
-    core.type_automation(window, String::from("summarise"));
-    core.type_import(window, String::from("/project/plugin.zip"));
+    core.own::<ExtensionsScope>().type_import(window, String::from("/project/plugin.zip"));
     let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
     core.select_automation(window, Some(id));
+    core.type_automation(window, feature_automation::TextInput::Sentence, String::from("summarise"));
     let summary = core.windows.get(&window).unwrap().summary;
 
     let state = core.windows.get_mut(&window).unwrap();
@@ -274,14 +99,102 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     let parts = &state.parts;
     assert!(parts.models().form().is_none() && parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("", ""));
-    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (None, ""));
+    assert!(parts.conversation().chat_search().is_none() && parts.automation().new_automation().is_none());
     assert_eq!(parts.automation().selected(), None);
     assert_eq!(state.summary, summary, "the page and theme stay");
 
-    // Nothing is removed after all.
     state.return_after_data_clear(left, false);
     let parts = &state.parts;
     assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));
-    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (Some("定价"), "summarise"));
+    let written = parts.automation().new_automation().map(|new| new.sentence.as_str());
+    assert_eq!((parts.conversation().chat_search(), written), (Some("定价"), Some("summarise")));
+}
+
+/// #5: When the window that asked for a clear closes before the clear settles, an open settings window
+/// (or the next settings window opened afterwards) shows the result.
+#[test]
+fn closing_the_asking_window_delivers_clear_outcome_to_the_next_settings_window() {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+
+    let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+    let stamp = own.as_str();
+    let root = std::env::temp_dir().join(format!("cp-clear-closed-win-{stamp}"));
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+    let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let host = crate::desktop_host(&composition, None).unwrap();
+    let w1 = host.open_window(Surface::Settings).window();
+    let w2 = host.open_window(Surface::Conversation).window();
+
+    let ticket = {
+        let mut core = host.core.borrow_mut();
+        let now = (core.kernel.clock.monotonic(), Instant::now());
+        let running = core.running(ClearLevel::Credentials);
+        match core.data_clear.clear.press(w1, ClearLevel::Credentials, running, now).unwrap() {
+            ClearEffect::Quiesce(step) => step.ticket,
+            _ => panic!("expected quiesce"),
+        }
+    };
+    host.close_window(w1);
+    {
+        let mut core = host.core.borrow_mut();
+        core.clear_effect(ClearDone::Step(ClearReceipt {
+            ticket,
+            ended: StepEnded::Quiesced { unstopped: BTreeSet::new() },
+        }))
+        .unwrap();
+        let end = PassEnd::Removed(ClearLeftBehind { wallet: true, ..ClearLeftBehind::default() });
+        core.clear_effect(ClearDone::Step(ClearReceipt { ticket, ended: StepEnded::Passed { end, shown: None } }))
+            .unwrap();
+    }
+    assert_eq!(host.job_error(w2), None, "conversation window does not steal unshown settings clear outcome");
+    let w3 = host.open_window(Surface::Settings).window();
+    let expected = HostError::ClearStayed(ClearLeftBehind { wallet: true, ..ClearLeftBehind::default() });
+    assert_eq!(host.job_error(w3), Some(expected), "next settings window must show the unshown clear outcome");
+}
+
+/// #13: A log writer stuck in disk I/O must time out under the clear deadline instead of blocking forever.
+#[test]
+fn a_stuck_log_writer_does_not_hang_clear_beyond_its_deadline() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_platform::system::log_files::LogPort;
+
+    struct StuckLog {
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl LogPort for StuckLog {
+        fn write(&self, _: &'static str, _: &str) {}
+        fn begin(&self) {}
+        fn settle(&self, _: Duration) {}
+        fn hold(&self) {
+            let _ = self.hold_within(Duration::from_secs(5));
+        }
+        fn hold_within(&self, within: Duration) -> bool {
+            self.release.lock().unwrap().recv_timeout(within).is_ok()
+        }
+        fn go_on(&self) {}
+    }
+
+    let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+    let stamp = own.as_str();
+    let root = std::env::temp_dir().join(format!("cp-clear-stuck-log-{stamp}"));
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+    let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let host = crate::desktop_host(&composition, None).unwrap();
+    let (_release_tx, release_rx) = mpsc::channel();
+    host.runtime_diagnostics().write_to(Arc::new(StuckLog { release: Mutex::new(release_rx) }));
+
+    let window = host.open_window(Surface::Settings).window();
+
+    let since = Instant::now();
+    let phase = host.clear_within(window, ClearLevel::Data, Duration::from_millis(150));
+    let elapsed = since.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "stuck log writer ignored clear deadline: {elapsed:?}");
+    assert!(
+        !matches!(phase, ClearPhase::Completed { .. }),
+        "clear must not report Completed while log writer is stuck"
+    );
 }

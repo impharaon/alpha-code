@@ -3,10 +3,10 @@ import { spawnSync } from "node:child_process"
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { cachePath, publish } from "../../resources/video-mcp/cache"
-import { transcriptOf, transcriptRecipe } from "../../resources/video-mcp/transcript"
-import { sourceOf } from "../../resources/video-mcp/source"
-import { fail, type VideoRuntime } from "../../resources/video-mcp/runtime"
+import { cachePath, publish } from "../../../ext/resources/video-mcp/cache"
+import { transcriptOf, transcriptRecipe } from "../../../ext/resources/video-mcp/transcript"
+import { sourceOf } from "../../../ext/resources/video-mcp/source"
+import { fail, type VideoRuntime } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-transcript-"))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -25,7 +25,7 @@ test("cached complete transcript is projected by overlap without recognizing aga
 })
 
 test("worker routes speechless covered chunks through SenseVoice without calling LID",async()=>{
- const {chunkLanguage}=await import("../../resources/video-mcp/speech-worker")
+ const {chunkLanguage}=await import("../../../ext/resources/video-mcp/speech-worker")
  let calls=0
  const identify=()=>{calls++;return "fr"}
  expect(chunkLanguage([],0,16000,identify)).toBeUndefined()
@@ -37,7 +37,7 @@ test("worker routes speechless covered chunks through SenseVoice without calling
 
 
 test("worker reads the complete PCM cache across bounded file reads",async()=>{
- const {readAudioSamples}=await import("../../resources/video-mcp/speech-worker")
+ const {readAudioSamples}=await import("../../../ext/resources/video-mcp/speech-worker")
  // Our own Float32 PCM cache format, with deterministic sample values across a read boundary.
  const samples=Float32Array.from({length:17000},(_,index)=>index/17000)
  const file=path.join(root,"cache.f32")
@@ -50,7 +50,7 @@ test("worker reads the complete PCM cache across bounded file reads",async()=>{
 })
 
 test("#2021 recognized text of a window whose recorded samples are all digital zero is dropped; any non-zero sample keeps it",async()=>{
- const {heardParts}=await import("../../resources/video-mcp/speech-worker")
+ const {heardParts}=await import("../../../ext/resources/video-mcp/speech-worker")
  // speech-en.wav is already the decoded PCM format (f32le, 16 kHz, mono; FLEURS en_us/dev 1626, fixtures/video/provenance.json).
  // Its first 173 samples are exact zeros, the 174th is 2^-24 and the whole sentence peaks at 0.0059: a real silent lead-in
  // followed by a weak recording. The phantom is what 0.3.9 returned for each silent half-minute of the alpha-work#233
@@ -82,14 +82,14 @@ const turns=(speakers:number[])=>speakers.map((speaker,index)=>({startMs:index*1
 const labels=(spans:{speaker:number}[])=>new Set(spans.map(span=>span.speaker)).size
 
 test("speaker clustering merges one person's split clusters even under a strong channel bias",async()=>{
- const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ const {clusterSpeakers}=await import("../../../ext/resources/video-mcp/speech-worker")
  const spans=turns([0,1,2,0,1,2])
  const merged=clusterSpeakers(spans,[voice(0,18000,0,{bias:2}),voice(1,18000,0,{bias:2,seed:9}),voice(2,18000,0,{bias:2,seed:17})])
  expect(merged.map(span=>span.speaker)).toEqual([0,0,0,0,0,0])
 })
 
 test("speaker clustering keeps two people apart when a common-mode bias makes their voices look alike",async()=>{
- const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ const {clusterSpeakers}=await import("../../../ext/resources/video-mcp/speech-worker")
  const a=voice(0,30000,0,{bias:1.5}),b=voice(1,30000,1,{bias:1.5})
  // The raw cosine between the two people is high: a fixed cosine threshold would merge them.
  expect(a.embeddings[0]!.vector.reduce((sum,value,index)=>sum+value*b.embeddings[0]!.vector[index]!,0)).toBeGreaterThan(0.55)
@@ -99,7 +99,7 @@ test("speaker clustering keeps two people apart when a common-mode bias makes th
 })
 
 test("a short distinct speaker of at least 3 s keeps its own label while shorter unrelated cross-talk gets none",async()=>{
- const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ const {clusterSpeakers}=await import("../../../ext/resources/video-mcp/speech-worker")
  // Two people talk for 100 s each; a third (5 s) speaks once; 1 s of unrelated cross-talk and 1 s of person A's
  // back-channel were diarized as their own clusters.
  const spans=[...turns([0,1,0,1]),{startMs:40000,endMs:45000,speaker:2},{startMs:46000,endMs:47000,speaker:3},{startMs:48000,endMs:49000,speaker:4}]
@@ -108,7 +108,7 @@ test("a short distinct speaker of at least 3 s keeps its own label while shorter
 })
 
 test("speech worker runs in its own process: progress and saves cross IPC, a silent track never reaches diarization and a worker failure rejects",async()=>{
- const {recognizeAudio}=await import("../../resources/video-mcp/audio")
+ const {recognizeAudio}=await import("../../../ext/resources/video-mcp/audio")
  // Our own f32 PCM cache format: 3 s of exact digital zero. No model exists, so the first model the worker loads fails.
  const file=path.join(root,"silent.f32")
  await writeFile(file,new Uint8Array(new Float32Array(48000).buffer))
@@ -122,7 +122,7 @@ test("speech worker runs in its own process: progress and saves cross IPC, a sil
 })
 
 test("cancelling a transcript kills the speech worker process and settles only after it has exited",async()=>{
- const {recognizeAudio}=await import("../../resources/video-mcp/audio")
+ const {recognizeAudio}=await import("../../../ext/resources/video-mcp/audio")
  const file=path.join(root,"tone.f32")
  await writeFile(file,new Uint8Array(Float32Array.from({length:48000},(_,index)=>Math.sin(index/10)*0.1).buffer))
  const controller=new AbortController()
@@ -140,7 +140,7 @@ test("cancelling a transcript kills the speech worker process and settles only a
 const workers=()=>spawnSync("pgrep",["-P",String(process.pid),"-f","--","--speech-worker"])
 
 test.skipIf(process.platform==="win32")("a worker that dies while its result is being saved rejects the transcript without an unhandled IPC error",async()=>{
- const {recognizeAudio}=await import("../../resources/video-mcp/audio")
+ const {recognizeAudio}=await import("../../../ext/resources/video-mcp/audio")
  const file=path.join(root,"silent-crash.f32")
  await writeFile(file,new Uint8Array(new Float32Array(48000).buffer))
  const models={...runtime,component:async(name:unknown)=>({path:path.join(root,`missing-${String(name)}`),digest:String(name)})}
@@ -154,7 +154,7 @@ test.skipIf(process.platform==="win32")("a worker that dies while its result is 
 })
 
 test("digital-silence regions: only runs of at least 2 s of exact zero split the track, with 0.25 s kept on each side",async()=>{
- const {nonZeroRegions}=await import("../../resources/video-mcp/speech-worker")
+ const {nonZeroRegions}=await import("../../../ext/resources/video-mcp/speech-worker")
  const samples=new Float32Array(16000*10)
  samples.fill(0.1,0,16000)
  // A 1.5 s exact-zero pause stays inside the region; a single 2^-24 sample after 3 s of zero is still a region.
@@ -165,15 +165,15 @@ test("digital-silence regions: only runs of at least 2 s of exact zero split the
 })
 
 test("speaker clustering attributes nobody when no cluster has a measurable voice",async()=>{
- const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ const {clusterSpeakers}=await import("../../../ext/resources/video-mcp/speech-worker")
  // Every turn was too short to embed (and one embedding is not finite): diarization cluster numbers are not people.
  const broken={vector:Float32Array.from({length:16},()=>Number.NaN),weight:1}
  expect(clusterSpeakers(turns([0,1,2]),[{speaker:0,cleanMs:300,embeddings:[]},{speaker:1,cleanMs:300,embeddings:[broken]},{speaker:2,cleanMs:300,embeddings:[]}])).toEqual([])
 })
 
 test("words spoken while an unattributed voice overlaps a person get no speaker; the rest of that person's turn keeps it",async()=>{
- const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
- const {composeSegments}=await import("../../resources/video-mcp/audio")
+ const {clusterSpeakers}=await import("../../../ext/resources/video-mcp/speech-worker")
+ const {composeSegments}=await import("../../../ext/resources/video-mcp/audio")
  // B talks over A for one second and has no clean (non-overlapped) audio to embed.
  const spans=[{startMs:0,endMs:10000,speaker:0},{startMs:5000,endMs:6000,speaker:1}]
  const speakers=clusterSpeakers(spans,[voice(0,9000,0),{speaker:1,cleanMs:0,embeddings:[]}])
@@ -183,8 +183,8 @@ test("words spoken while an unattributed voice overlaps a person get no speaker;
 })
 
 test("under a strong channel bias a short third speaker keeps a label, cross-talk gets none and one person's short turns join up",async()=>{
- const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
- const {composeSegments}=await import("../../resources/video-mcp/audio")
+ const {clusterSpeakers}=await import("../../../ext/resources/video-mcp/speech-worker")
+ const {composeSegments}=await import("../../../ext/resources/video-mcp/audio")
  const bias=1.5
  // A talks for 100 s; B speaks four 1.8 s turns, each its own diarization cluster between digital silences;
  // C announces for 5 s; D is 1 s of unrelated cross-talk. Every raw cosine between them is above 0.55.

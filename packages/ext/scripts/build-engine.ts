@@ -13,8 +13,9 @@
 //     同一处改写还把 v1 工具 part 的显示快照 `display` 搬进 2.x 的 `state.metadata.codepuppyDisplay`(ADR-041;
 //     改写本体与理由在 engine/v1-migration-transform.ts)。
 // 原生资源(node-pty、parcel watcher、fff、photon wasm …)按上游清单拷到产物旁的 `assets/`(前导代码按 `import.meta.url`
-// 找它们);electron.vite.config.ts 再把它们拷到 out/main/chunks/assets。
-import { copyFile, mkdir, readFile, rm } from "node:fs/promises"
+// 找它们);electron.vite.config.ts 再把它们拷到 out/main/chunks/assets。只有 macOS 的 parcel watcher 不用包里的成品:成品会在文件变化
+// 恰好撞上开始或结束监听的时刻让整个引擎进程退出,由 build-parcel-watcher.ts 用同一个包的源码加我们的修补现编,编不出就不出引擎包。
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import path from "node:path"
 import { parseArgs } from "node:util"
@@ -24,9 +25,11 @@ import { collectNodeAssets, hashNodeAssets } from "../../cli/script/node-assets"
 import { projectDirectoryAccessSource } from "../engine/file-access-transform"
 import { certificateThroughProxy, keepHostDispatcher } from "../engine/undici-dispatcher-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
-import { BUILD_MARK, BUILDS, type BuildId } from "../../../scripts/native-package/builds"
+import { BUILD_MARK, BUILDS, REPAIRED_FILES, type BuildId } from "../../../scripts/native-package/builds"
+import type { RepairedFile } from "../../../scripts/native-package/sbom"
 import { rustAiSdk } from "../../codepuppy-engine-native/engine/vite"
 import { packageManagerScannerPlugin } from "./package-manager-build"
+import { buildParcelWatcher } from "./build-parcel-watcher"
 import { packageManagerShellSource } from "../engine/package-manager-shell-transform"
 
 const ext = path.resolve(import.meta.dirname, "..")
@@ -58,13 +61,17 @@ const assets = await collectNodeAssets(target)
 const version = JSON.parse(await readFile(path.resolve(ext, "..", "core", "package.json"), "utf8")).version as string
 
 await rm(ENGINE_OUT_DIR, { recursive: true, force: true })
+const placed = assets.map((asset) => ({ key: asset.key, source: path.join(ENGINE_OUT_DIR, "assets", asset.key) }))
+const repaired: RepairedFile[] = []
 await Promise.all(
-  assets.map(async (asset) => {
-    const file = path.join(ENGINE_OUT_DIR, "assets", asset.key)
+  assets.map(async (asset, at) => {
+    const file = placed[at]!.source
     await mkdir(path.dirname(file), { recursive: true })
-    await copyFile(asset.source, file)
+    if (target.platform !== "darwin" || asset.key !== target.parcelWatcherAsset) return copyFile(asset.source, file)
+    repaired.push({ path: `assets/${asset.key}`, ...(await buildParcelWatcher(file)) })
   }),
 )
+await writeFile(path.join(ENGINE_OUT_DIR, REPAIRED_FILES), `${JSON.stringify(repaired, null, 2)}\n`)
 
 const config = mainConfig({
   version,
@@ -74,7 +81,7 @@ const config = mainConfig({
   // `core/src/models-dev/bundled.ts` 的模块源码:导出原始目录文本,`"{}"` 解码为零条(对象形态是压缩目录,`{}` 解码即崩)。
   // 引擎里读它的插件 opencode.models.dev 也已由注入的移除指令关掉(codepuppy-config-injection.ts 的 UPSTREAM_ONLY_PLUGINS)。
   modelsSnapshot: 'export const bundled = "{}"\n',
-  assetHash: await hashNodeAssets(assets),
+  assetHash: await hashNodeAssets(placed),
   target,
 })
 let undiciCopies = 0

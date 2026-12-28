@@ -7,15 +7,19 @@ import { receiptOf } from "../native-architecture/records"
 import { ENGINE_SPANS, INPUT_SHA256, POPULATIONS, SPANS, carriedProblems, cell, contract, percentile, ranOf, reportProblems, standing, subjectOf, summary, type Measured, type Report, type Start } from "./benchmarks"
 import { CHANNELS, ENGINE_DIRECTORY, RUNTIME_MANIFEST, appBundle, bundleDigest } from "./candidate"
 
+/** What comes with the application (`packages/ext/resources/catalog-v2/preinstall-seed.json`). */
+const PREINSTALLED = ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"]
+
 const measured = (population: Measured["population"], value: number): Measured => ({
   population,
+  preinstalled: [...PREINSTALLED],
   engine: { source: "candidate", entry: "/tmp/0/app/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js" },
-  found: { installed: { ...population }, connectorsKnownToTheEngine: population.connectors, connectorsStarted: 0 },
+  found: { installed: { ...population }, preinstalled: [...PREINSTALLED], connectorsKnownToTheEngine: population.connectors, connectorsStarted: 0 },
   milestones: { ProcessEntry: 0, FirstFrame: value },
   durationsMs: { frame: value, interactive: value, admission: value, shutdown: value },
   loopbackObservedMs: Object.fromEntries(Object.values(SPANS).flatMap(({ as }) => as ?? []).map((name) => [name, value])),
   resources: { settled: { processCount: 1 } },
-  counters: { releases: 1, manifestScans: population.plugins + population.connectors },
+  counters: { releases: 1, manifestScans: population.plugins + population.connectors + PREINSTALLED.length },
   connections: {
     engine: { accepted: 9, requests: 6, eventStreams: 1, bridgeChecks: 2, openWhileWorking: 1 },
     gateway: { accepted: 6, requests: 6, tunnels: 0 },
@@ -47,7 +51,7 @@ const subject = {
 function report(): Report {
   const raw = POPULATIONS.flatMap((population) => starts.flatMap((start) => [30, 10, 20].map((value, run) => ({ population, start, run, ran: { bundleSha256: FIRST, testProgramSha256: PROGRAM, inputSha256: INPUT_SHA256, ...ENGINE }, measured: measured(population, value) }))))
   const candidate = { ...structuredClone(subject), build: "release", testProgramSha256: PROGRAM }
-  return { schemaVersion: 3, machine: { platform: "macOS-arm64" }, timingGate: "Uncalibrated", minimumRuns: 3, runsPerCell: 3, spans: structuredClone(SPANS), candidate, cells: cellsOf(raw), raw }
+  return { schemaVersion: 4, machine: { platform: "macOS-arm64" }, timingGate: "Uncalibrated", minimumRuns: 3, runsPerCell: 3, spans: structuredClone(SPANS), candidate, cells: cellsOf(raw), raw }
 }
 
 /** What is said about the report after `change`. */
@@ -157,6 +161,26 @@ test("one changed detail of one run is enough, whatever the cells say", () => {
   expect(last((run) => void (run.loopbackObservedMs.sendToModelServerObservedMs = NaN))).toContain("sendToModelServerObservedMs is NaN")
 })
 
+test("each package is read once: those of the test, and by their names those that come with the application", () => {
+  const said = (change: (run: Measured) => void) => last(change).replaceAll("100+30+20 warm, run 2: ", "").split("\n")
+  const without = PREINSTALLED.filter((name) => name !== "package:office")
+  const missing = `of ${JSON.stringify(PREINSTALLED)}, which come with the application, it had ${JSON.stringify(without)}`
+  expect(said((run) => void (run.counters.manifestScans! += 1))).toEqual(["136 manifests were read of 135 packages"])
+  expect(said((run) => void (run.counters.manifestScans! -= 1))).toEqual(["134 manifests were read of 135 packages"])
+  expect(said((run) => {
+    run.found.preinstalled = without
+    run.counters.manifestScans! -= 1
+  })).toEqual([missing, "134 manifests were read of 135 packages"])
+  // As many as there should be, and one of them is another.
+  expect(said((run) => void (run.found.preinstalled = without))).toEqual([missing])
+  // What is not said counts for nothing: neither what it had, nor what comes with the application.
+  expect(said((run) => void delete run.found.preinstalled)).toEqual([missing.replace(JSON.stringify(without), "undefined")])
+  expect(said((run) => {
+    for (const one of [run, run.found]) delete one.preinstalled
+    run.counters.manifestScans! -= PREINSTALLED.length
+  })).toEqual(["it does not say which packages come with the application"])
+})
+
 test("a run that is missing, doubled, failed or of no cell is named", () => {
   expect(consistent((raw) => void raw.splice(0, 1))).toContain("0 cold: 2 runs")
   expect(consistent((raw) => void (raw[0]!.run = 1))).toContain("0 cold: 2 runs")
@@ -218,7 +242,7 @@ test("a report under another digest, platform, program or input is not what its 
   expect(spoiled((one) => void delete (one.candidate as Partial<Report["candidate"]>).testProgramSha256)).toContain("the digest of the test program is undefined")
   expect(spoiled((one) => void (one.machine.platform = "windows-x64"))).toBe("a package for macOS-arm64 was measured on windows-x64")
   expect(spoiled((one) => void (one.candidate.build = "debug"))).toBe("it was measured on a debug build")
-  for (const unknown of [1, 4]) expect(spoiled((one) => void (one.schemaVersion = unknown))).toBe(`the report has the version ${unknown}`)
+  for (const unknown of [1, 5]) expect(spoiled((one) => void (one.schemaVersion = unknown))).toBe(`the report has the version ${unknown}`)
   // The engine that answered was the one inside the package.
   expect(last((run) => void (run.engine.source = "repository"))).toContain("and not a candidate's")
   for (const entry of ["/work/packages/ext/out/sidecar.js", "/tmp/0/app/Another.app/Contents/Resources/runtimes/engine/sidecar.js"])

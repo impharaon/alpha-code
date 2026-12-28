@@ -408,6 +408,9 @@ impl StartFailure {
 pub enum StopReport {
     /// The instance and everything it started are gone.
     Released,
+    /// The instance is gone, and another may take its place. Something it started is not known to be: the driver keeps
+    /// that until it is, and says so whenever it is asked.
+    Outlived,
     /// The driver cannot confirm that; the instance must be assumed to be alive.
     Unconfirmed,
 }
@@ -1521,18 +1524,30 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
     /// Stops the ready instance of `generation`, whoever holds it: what it was started with is no
     /// longer in force. Its key stays, so the next request gets a new instance once this one is gone.
     pub fn retire(&self, key: &ResourceKey, generation: LeaseGeneration) -> bool {
+        self.fence_if(key, |slot| slot.is_ready_at(generation))
+    }
+
+    /// [Stops](Self::retire) the instance of `generation` also while it is still starting: who waits for it is
+    /// answered at once, and what comes up after that is stopped.
+    pub fn end_generation(&self, key: &ResourceKey, generation: LeaseGeneration) -> bool {
+        self.fence_if(key, |slot| {
+            slot.is_ready_at(generation) || slot.generation == generation && slot.state() == RuntimeState::Starting
+        })
+    }
+
+    fn fence_if(&self, key: &ResourceKey, is_meant: impl FnOnce(&Slot<H>) -> bool) -> bool {
         let mut effects = Vec::new();
-        let retired = {
+        let is_meant = {
             let mut state = self.lock();
-            let ready = state.slots.get(key).is_some_and(|slot| slot.is_ready_at(generation));
-            if ready {
+            let is_meant = state.slots.get(key).is_some_and(is_meant);
+            if is_meant {
                 self.fence_slot(&mut state, key, &AcquireError::Invalidated, StopReason::Fenced, &mut effects);
             }
-            ready
+            is_meant
         };
         self.inner.changed.notify_all();
         self.run(effects);
-        retired
+        is_meant
     }
 
     /// Stops a degraded instance again. It does nothing while a stop of it still runs.
@@ -1707,9 +1722,11 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         state.slots.iter().filter(|(key, _)| key.kind() == kind).map(|(_, slot)| slot.state()).collect()
     }
 
-    /// Whether no resource of `kind` runs, starts or stops.
+    /// Whether no resource of `kind` runs, starts or stops. One whose start failed and that left nothing behind
+    /// is none of these.
     pub fn is_dormant(&self, kind: ResourceKind) -> bool {
-        self.states(kind).iter().all(|state| *state == RuntimeState::Dormant)
+        let state = self.lock();
+        !state.slots.iter().any(|(key, slot)| key.kind() == kind && slot.may_be_alive())
     }
 
     // ── effects ──────────────────────────────────────────────────────────────────────────────

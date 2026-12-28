@@ -1,7 +1,8 @@
 import { chmod, cp, mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import type { LauncherPlatform } from "../../util/src/codepuppy-connector-launch"
-import { launcherEntries, writeLauncherInventory } from "../src/main/connector-launchers"
+import { writeLauncherInventory } from "../../ext/host/main/connector-launcher-tree"
+import { launcherEntries } from "../../ext/host/shared/connector-launchers-manifest"
 
 export const launcherFixtureSamples = join(import.meta.dir, "../src/main/fixtures/connector-launchers")
 

@@ -11,6 +11,7 @@ publish.workspace = true
 codepuppy-contracts = { workspace = true }
 codepuppy-account = { workspace = true }
 codepuppy-automation = { workspace = true }
+codepuppy-extensions = { workspace = true }
 codepuppy-models = { workspace = true }
 codepuppy-permissions = { workspace = true }
 codepuppy-platform = { workspace = true }

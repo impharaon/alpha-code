@@ -37,12 +37,15 @@ impl<'a> Parts<'a> {
     }
 
     /// What `part` refers to: the path and the type of each relationship, by its id. A target
-    /// outside the archive leads nowhere.
-    fn related(&self, part: &str, output: &mut Output<'_>) -> BTreeMap<String, (String, String)> {
+    /// outside the archive leads nowhere. `None` when what says so is there and cannot be read.
+    fn related(&self, part: &str, output: &mut Output<'_>) -> Option<BTreeMap<String, (String, String)>> {
         let (folder, file) = part.rsplit_once('/').unwrap_or(("", part));
         let relationships = [folder, "_rels", &format!("{file}.rels")].join("/");
-        let Some(xml) = self.text(relationships.trim_start_matches('/'), output) else { return BTreeMap::new() };
+        let relationships = relationships.trim_start_matches('/');
         let mut found = BTreeMap::new();
+        let Some(xml) = self.text(relationships, output) else {
+            return (!self.archive.has(relationships)).then_some(found);
+        };
         for event in Xml::new(&xml) {
             let Event::Open(tag) = event else { continue };
             let (Some(id), Some(target)) = (tag.plain("Id"), tag.plain("Target")) else { continue };
@@ -50,12 +53,22 @@ impl<'a> Parts<'a> {
                 found.insert(id, (resolved(folder, &target), tag.plain("Type").unwrap_or_default()));
             }
         }
-        found
+        Some(found)
+    }
+
+    /// The text of `name`, which has text of the document. One that cannot be read is not an empty one: its text is missing.
+    fn page(&self, name: &str, output: &mut Output<'_>) -> String {
+        let text = self.text(name, output);
+        if text.is_none() {
+            output.advise(OfficeAdvisory::TextOmitted);
+        }
+        text.unwrap_or_default()
     }
 
     /// The path of the document's main part; `usual` when the archive names none.
     fn main(&self, usual: &str, output: &mut Output<'_>) -> String {
-        let named = self.related("", output).into_values().find(|(_, kind)| kind.ends_with(MAIN_PART));
+        let mut named = self.related("", output).into_iter().flat_map(BTreeMap::into_values);
+        let named = named.find(|(_, kind)| kind.ends_with(MAIN_PART));
         named.map_or_else(|| usual.to_owned(), |(path, _)| path)
     }
 }
@@ -185,7 +198,8 @@ pub(super) fn docx(source: &[u8], output: &mut Output<'_>) -> Option<()> {
     let parts = Parts::open(source, output)?;
     let main = parts.main("word/document.xml", output);
     let xml = parts.text(&main, output)?;
-    let related = parts.related(&main, output);
+    // They lead to how it looks. Its text is all there without them.
+    let related = parts.related(&main, output).unwrap_or_default();
     let styles = related.values().find(|(_, kind)| kind.ends_with("/styles"));
     let styles = styles.and_then(|(path, _)| parts.text(path, output));
     let headings = styles.map(|xml| heading_styles(&xml)).unwrap_or_default();
@@ -282,25 +296,25 @@ pub(super) fn xlsx(source: &[u8], output: &mut Output<'_>) -> Option<()> {
     let parts = Parts::open(source, output)?;
     let main = parts.main("xl/workbook.xml", output);
     let xml = parts.text(&main, output)?;
-    let related = parts.related(&main, output);
+    let related = parts.related(&main, output)?;
     let (mut is_workbook, mut sheets) = (false, Vec::new());
     for event in Xml::new(&xml) {
         let Event::Open(tag) = event else { continue };
         is_workbook |= tag.name == "workbook";
-        if tag.name == "sheet"
-            && let Some((path, _)) = tag.prefixed("id").and_then(|id| related.get(&id))
-        {
-            sheets.push((tag.plain("name"), path));
+        if tag.name == "sheet" {
+            match tag.prefixed("id").and_then(|id| related.get(&id)) {
+                Some((path, _)) => sheets.push((tag.plain("name"), path)),
+                None => output.advise(OfficeAdvisory::TextOmitted),
+            }
         }
     }
     let shared = related.values().find(|(_, kind)| kind.ends_with("/sharedStrings"));
-    let shared = shared.and_then(|(path, _)| parts.text(path, output));
-    let strings = shared.map(|xml| SharedStrings::read(&xml)).unwrap_or_default();
+    let strings = shared.map(|(path, _)| SharedStrings::read(&parts.page(path, output))).unwrap_or_default();
     for (name, path) in sheets {
         if output.cancel.is_cancelled() || !output.has_room_for_page() {
             break;
         }
-        let xml = parts.text(path, output).unwrap_or_default();
+        let xml = parts.page(path, output);
         let text = sheet(&xml, &strings, output);
         output.push(name, &text);
     }
@@ -374,22 +388,23 @@ pub(super) fn pptx(source: &[u8], output: &mut Output<'_>) -> Option<()> {
     let parts = Parts::open(source, output)?;
     let main = parts.main("ppt/presentation.xml", output);
     let xml = parts.text(&main, output)?;
-    let related = parts.related(&main, output);
+    let related = parts.related(&main, output)?;
     let (mut is_presentation, mut slides) = (false, Vec::new());
     for event in Xml::new(&xml) {
         let Event::Open(tag) = event else { continue };
         is_presentation |= tag.name == "presentation";
-        if tag.name == "sldId"
-            && let Some((path, _)) = tag.prefixed("id").and_then(|id| related.get(&id))
-        {
-            slides.push(path);
+        if tag.name == "sldId" {
+            match tag.prefixed("id").and_then(|id| related.get(&id)) {
+                Some((path, _)) => slides.push(path),
+                None => output.advise(OfficeAdvisory::TextOmitted),
+            }
         }
     }
     for path in slides {
         if output.cancel.is_cancelled() || !output.has_room_for_page() {
             break;
         }
-        let xml = parts.text(path, output).unwrap_or_default();
+        let xml = parts.page(path, output);
         let (title, text) = slide(&xml, output);
         output.push(title, &text);
     }

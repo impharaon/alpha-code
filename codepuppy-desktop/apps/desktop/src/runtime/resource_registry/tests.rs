@@ -195,7 +195,9 @@ fn a_failed_start_wakes_everyone_and_the_next_request_starts_again() {
         );
     }
     assert_eq!(bench.state(&key), RuntimeState::Degraded);
+    assert!(bench.registry.is_dormant(ResourceKind::Engine), "nothing of it runs");
     let retry = bench.waiting(&key, window(1));
+    assert!(!bench.registry.is_dormant(ResourceKind::Engine));
     bench.executor.run_all();
     assert_eq!(bench.leased(retry).handle, 1);
 }
@@ -210,7 +212,9 @@ fn a_failed_start_with_leftovers_blocks_a_new_one_until_its_owner_confirms() {
     assert!(matches!(bench.registry.poll(waiter), WaiterPoll::Failed(AcquireError::StartFailed(_))));
     assert_eq!(bench.registry.acquire(request(&key, window(1))).unwrap_err(), AcquireError::Quarantined);
     assert_eq!(bench.registry.confirm_released(&key, false), Err(TransitionError::UnconfirmedRelease));
+    assert!(!bench.registry.is_dormant(ResourceKind::Engine), "what it left may still run");
     bench.registry.confirm_released(&key, true).unwrap();
+    assert!(bench.registry.is_dormant(ResourceKind::Engine));
     let retry = bench.waiting(&key, window(1));
     bench.executor.run_all();
     assert_eq!(bench.leased(retry).handle, 1);
@@ -248,6 +252,31 @@ fn a_waiter_times_out_on_its_own_and_the_last_one_takes_the_start_with_it() {
     bench.executor.run_all();
     assert_eq!(bench.state(&key), RuntimeState::Dormant);
     assert_eq!(bench.driver.stopped.load(Ordering::SeqCst), 1, "the late instance was disposed of");
+}
+
+#[test]
+fn a_start_that_is_ended_is_waited_for_by_nobody_and_what_comes_of_it_is_stopped() {
+    let bench = bench();
+    let key = engine_key(1);
+    let waiter = bench.waiting(&key, window(1));
+    let generation = bench.registry.view(&key).unwrap().generation;
+    assert!(!bench.registry.retire(&key, generation), "it is not ready");
+    assert_eq!(bench.registry.poll(waiter), WaiterPoll::Pending);
+    assert!(bench.registry.end_generation(&key, generation));
+    assert_eq!(bench.registry.poll(waiter), WaiterPoll::Failed(AcquireError::Invalidated));
+    assert_eq!(bench.state(&key), RuntimeState::Stopping);
+    bench.executor.run_all();
+    assert_eq!((bench.state(&key), bench.driver.stopped.load(Ordering::SeqCst)), (RuntimeState::Dormant, 1));
+
+    let next = bench.waiting(&key, window(1));
+    assert!(!bench.registry.end_generation(&key, generation), "it is another one");
+    bench.executor.run_all();
+    assert_eq!(bench.leased(next).handle, 2);
+    assert!(
+        bench.registry.end_generation(&key, bench.registry.view(&key).unwrap().generation),
+        "also while it is used"
+    );
+    assert_eq!(bench.state(&key), RuntimeState::Stopping);
 }
 
 #[test]

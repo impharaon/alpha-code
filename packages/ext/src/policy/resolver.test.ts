@@ -22,7 +22,7 @@ import {
 import { managedCapDenies, readManagedPolicy, systemManagedPolicyDir } from "./managed"
 import { createToolPolicyStore, mcpBindingDigest, resolveToolPolicy, ToolPolicyWriteError } from "./resolver"
 import { loadPolicyDocument, policyFilePath, resetPolicyDocument, savePolicyDocument } from "./store"
-import { policyWorkspace } from "./index"
+import { folderNames, policyWorkspace } from "./index"
 
 const ID_MCP_PAID = "mcp:policy:paid_action"
 const DIGEST_A = `sha256:${"a".repeat(64)}`
@@ -660,6 +660,51 @@ describe("#1644 grant partitions", () => {
     await project.reset("user")
     expect((await project.snapshot("user")).user.status).toBe("absent")
     expect(await state(outside)).toBe("ask")
+  })
+
+  // The engine calls a project by its folder, then by its first commit, then by its remote (`Project.resolve`), and a copy of the
+  // repository the same. Ruled 2026-12-27: what is said of "this project" holds for its folder, and does not end with a name.
+  test("what was set in a folder outlives every name the engine gives its project, and a copy goes by what was set there", async () => {
+    const baseDir = tmpdir("codepuppy-policy-names-")
+    const named = (directory: string, project: string) =>
+      createToolPolicyStore({ baseDir, account: () => "acct-service", workspace: () => policyWorkspace(location(directory, project)), folder: () => folderNames(directory).tools, managed: async () => ({ status: "ok", ruleset: [], sources: [] }) })
+    const records = async (policy: ReturnType<typeof named>) => {
+      const { user } = await policy.snapshot()
+      return user.status === "ok" ? user.records.map((record) => `${record.state} ${selectorKey(record.selector)}`).toSorted() : user.status
+    }
+    const files = () => fs.readdirSync(baseDir).filter((file) => file.endsWith(".json")).length
+    const other = { selector: { level: "tool", canonical: "builtin::read" }, state: "disabled" } as const
+    const [deny, grant, read] = [folderDeny, folderGrant, other].map((record) => `${record.state} ${selectorKey(record.selector)}`)
+    await named("/repo/a", folderNames("/repo/a").tools).setRecord(folderDeny)
+    expect(files()).toBe(1)
+    for (const id of ["first-commit", "remote"]) expect(await records(named("/repo/a", id))).toEqual([deny])
+    expect(await records(named("/copy/a", "remote"))).toBe("absent")
+
+    // What is set from now on is what a copy begins with, as before; what a copy sets itself stays there.
+    const [own, copy] = [named("/repo/a", "remote"), named("/copy/a", "remote")]
+    await own.setRecord(other)
+    expect(await records(copy)).toEqual([read])
+    await copy.setRecord(folderGrant)
+    expect(await records(copy)).toEqual([read, grant].toSorted())
+    expect(await records(own)).toEqual([deny, read].toSorted())
+    await copy.removeRecord(other.selector)
+    expect(await records(copy)).toEqual([grant])
+    expect(await records(own)).toEqual([deny, read].toSorted())
+
+    fs.writeFileSync(policyFilePath(baseDir, { account: "acct-service", workspace: folderNames("/repo/a").tools }), "{")
+    expect((await own.snapshot()).user.status).toBe("quarantined")
+    expect(await own.setRecord(folderGrant).catch((error) => error.kind)).toBe("quarantined")
+    expect(await records(copy)).toEqual([grant])
+    expect((await own.reset()).backup).toContain(".quarantined-")
+    expect(await records(own)).toBe("absent")
+  })
+
+  test("the names of a folder are those the desktop and the engine give it", () => {
+    expect(folderNames("/repo/a")).toEqual({ rules: "prj_3630f4c1c0511e691471933e5af3b33fd317763b8d8dc7417aa95836228d83ab", tools: "7161558b13ed1b5cf78e22a27f2972cf61888a02" })
+    const real = tmpdir("codepuppy-policy-link-")
+    const link = `${real}-link`
+    fs.symlinkSync(real, link)
+    expect(folderNames(link)).toEqual(folderNames(real))
   })
 
   test("AC5 a write to the user-global document changes a git project's revision, so its saved identity approvals ask again", async () => {

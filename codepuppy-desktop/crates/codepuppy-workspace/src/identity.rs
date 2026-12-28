@@ -5,6 +5,8 @@
 //! keep their distribution, so `/home/u/app` in Ubuntu and in Debian are never the same project.
 //! The project identity is a pure digest of the file-system namespace and the folded directory.
 
+use std::path::Path;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, IdError, ProjectId, ServerEndpoint, ServerOwner};
 use codepuppy_contracts::storage::StorageFailure;
 
@@ -99,6 +101,18 @@ pub fn wsl_unc_path(location: &WslLocation) -> String {
     } else {
         format!("\\\\wsl.localhost\\{}\\{tail}", location.distro)
     }
+}
+
+/// The path of the folder the user `typed`, `~` for their `home` included. One that begins nowhere names no folder:
+/// where the application itself runs is nothing the user sees.
+pub fn typed_directory(typed: &str, home: Option<&Path>) -> Result<String, IdentityError> {
+    let below_home = typed.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
+    let path = match below_home.zip(home) {
+        Some((rest, home)) => home.join(rest.trim_start_matches(['/', '\\'])).to_string_lossy().into_owned(),
+        None => typed.to_owned(),
+    };
+    let is_absolute = Path::new(&path).is_absolute();
+    if is_absolute { Ok(path) } else { Err(IdentityError::Unresolvable(StorageFailure::NotAFile)) }
 }
 
 /// A directory request as a server or the user spelled it.
@@ -230,6 +244,7 @@ pub fn resolve_location<P: WorkspaceFsPorts + ?Sized>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -259,6 +274,21 @@ mod tests {
 
     fn ubuntu() -> ServerOwner {
         ServerOwner::Wsl { distro: String::from("Ubuntu") }
+    }
+
+    #[test]
+    fn a_typed_folder_begins_at_a_root_or_at_the_home_of_the_user() {
+        // This folder begins at a root on every system the crate is built on.
+        let home = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let typed = |path| typed_directory(path, Some(home)).ok().map(PathBuf::from);
+        assert_eq!(typed(env!("CARGO_MANIFEST_DIR")), Some(home.to_owned()));
+        assert_eq!(typed("~/repo"), Some(home.join("repo")));
+        assert_eq!(typed("~"), Some(home.to_owned()));
+        for nowhere in ["repo", "./repo", "~other/repo", ""] {
+            let unnamed = Err(IdentityError::Unresolvable(StorageFailure::NotAFile));
+            assert_eq!(typed_directory(nowhere, Some(home)), unnamed, "{nowhere:?}");
+        }
+        assert_eq!(typed_directory("~/repo", None).ok(), None, "nobody knows whose home that is");
     }
 
     #[test]

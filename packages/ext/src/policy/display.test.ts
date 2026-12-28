@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { Tool } from "../../../schema/src/tool"
 import { ToolFailure } from "../../../ai/src/schema/errors"
 import { attachFailureGrounding, attachNetFailure, attachTerminal, attachUnattendedDenial, attachWriteDenied, refusedWritePaths, refusedWriteNote, refusedWriteTargets } from "./display"
-import { CONTEXT_INJECTIONS, NOTHING_PRODUCED_ID, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_ID, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE, explainToolFailure } from "../context-injection"
+import { CONTEXT_INJECTIONS, NOTHING_PRODUCED_ID, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_ID, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_NO_RIGHT_NOTE, WRITE_REFUSED_NOTE, explainToolFailure } from "../context-injection"
 import type { ToolFacts } from "./identity"
 
 // The real plugin Error constructor; error shape/cause chain matches the real-engine fixture
@@ -20,34 +20,34 @@ const neutral = (event: ReturnType<typeof errorEvent>) => {
 
 test("known relative write target and EPERM do not prove the project's open registration", () => {
   const event = errorEvent("write", { path: "a.txt", content: "x" }, eperm())
-  attachWriteDenied(event, false)
+  attachWriteDenied(event, undefined)
   neutral(event)
 })
 test("known absolute project-external target stays neutral: it could be another writable project", () => {
   const event = errorEvent("edit", { path: "/other-project/a.txt" }, { cause: eperm() })
-  attachWriteDenied(event, false)
+  attachWriteDenied(event, undefined)
   neutral(event)
 })
 test("a current-project filesystem/privacy EPERM remains neutral too, including nested Tool.Error causes", () => {
   const event = errorEvent("write", { path: "/project/a.txt" }, new Tool.Error({ message: "wrapped", error: eperm() }))
-  attachWriteDenied(event, false)
+  attachWriteDenied(event, undefined)
   neutral(event)
 })
 test("unknown patch target never falls back to the conversation cwd", () => {
   const event = errorEvent("patch", { patch: "tool owns its patch format" }, eperm())
-  attachWriteDenied(event, false)
+  attachWriteDenied(event, undefined)
   neutral(event)
 })
 test("non-permission errors and non-write tools are unchanged", () => {
   for (const event of [errorEvent("write", { path: "a.txt" }, { code: "EACCES" }), errorEvent("read", { path: "a.txt" }, eperm())]) {
     const error = event.error
-    attachWriteDenied(event, false)
+    attachWriteDenied(event, undefined)
     expect(event.error).toBe(error)
   }
 })
 test("shell refusal has no known write target: append a neutral stop instruction without UI metadata", () => {
   const event = { tool: "shell", input: { command: "arbitrary command" }, status: "completed" as const, result: { output: { output: "touch: Operation not permitted" }, content: [{ type: "text", text: "touch: Operation not permitted" }], metadata: { existing: true } } }
-  attachWriteDenied(event, false)
+  attachWriteDenied(event, undefined)
   expect(event.result.content.at(-1)?.text).toBe(WRITE_REFUSED_NOTE)
   expect(event.result.metadata).toEqual({ existing: true })
   expect(JSON.stringify(event.result)).not.toMatch(/restart|codepuppyWriteDenied/i)
@@ -62,7 +62,7 @@ test("shell refusals the output shows are not writes get the operation sentence;
     chmodSync(program, 0o4755)
     const shell = (output: string) => {
       const event = { tool: "shell", input: { command: "ps aux" }, status: "completed" as const, result: { output: { output }, content: [{ type: "text", text: output }] } }
-      return attachWriteDenied(event, false)
+      return attachWriteDenied(event, undefined)
     }
     for (const output of [
       `/bin/bash: ${program}: Operation not permitted`,
@@ -96,7 +96,7 @@ test("error metadata updates retain the incoming engine constructor and cause", 
       technicalId: "write",
       authority: { kind: "not-asserted" },
     })
-    if (kind === "write") attachWriteDenied(event, false)
+    if (kind === "write") attachWriteDenied(event, undefined)
     if (kind === "network") attachNetFailure(event, {}, "")
     if (kind === "unattended") attachUnattendedDenial(event, {
       version: 1,
@@ -193,14 +193,17 @@ test("AB4: an approved refusal gets the retry instruction instead of the stop in
   expect(refusedWriteNote(undefined)).toBeUndefined()
   expect(WRITE_APPROVED_RETRY_NOTE).toMatch(/Re-run only the part of the command that failed/)
   expect(CONTEXT_INJECTIONS.some((entry) => entry.id === WRITE_APPROVED_RETRY_ID && entry.sink === "tool-failure")).toBe(true)
-  const shell = (approved: boolean) => {
+  const shell = (decided: "approved" | "no-right" | undefined) => {
     const event = { tool: "shell", input: { command: "echo a >> a.txt && touch /outside/b.txt" }, status: "completed" as const, result: { output: { output: "touch: /outside/b.txt: Operation not permitted" }, content: [{ type: "text", text: "touch: /outside/b.txt: Operation not permitted" }] } }
-    attachWriteDenied(event, approved)
+    attachWriteDenied(event, decided)
     return event.result.content.map((part) => part.text)
   }
-  expect(shell(true).at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
-  expect(shell(true)).not.toContain(WRITE_REFUSED_NOTE)
-  expect(shell(false).at(-1)).toBe(WRITE_REFUSED_NOTE)
+  expect(shell("approved").at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
+  expect(shell("approved")).not.toContain(WRITE_REFUSED_NOTE)
+  expect(shell(undefined).at(-1)).toBe(WRITE_REFUSED_NOTE)
+  // The place is the system's: the reason, and never both sentences.
+  expect(shell("no-right").at(-1)).toBe(WRITE_NO_RIGHT_NOTE)
+  expect(shell("no-right")).not.toContain(WRITE_REFUSED_NOTE)
 })
 
 // DESIGN-v033 §4.12 (#1961), §10 R27: a call that did not finish is grounded with one registered static sentence —
@@ -235,25 +238,25 @@ test("#1961 a failed write, document tool, shell or subagent call is told nothin
     [errorEvent("subagent", { agent: "general" }, new Error("declined")), builtin("subagent")],
   ]
   for (const [event, toolFacts] of failing) {
-    expect({ tool: event.tool, note: attachFailureGrounding(event, false, toolFacts) }).toEqual({ tool: event.tool, note: NOTHING_PRODUCED_NOTE })
+    expect({ tool: event.tool, note: attachFailureGrounding(event, undefined, toolFacts) }).toEqual({ tool: event.tool, note: NOTHING_PRODUCED_NOTE })
     expect(event.error.message).toBe(`Unable to write\n\n${NOTHING_PRODUCED_NOTE}`)
   }
   for (const output of [{ exit: 2 }, { timeout: true }, { signal: "SIGKILL" }]) {
     const event = shellDone(output)
-    expect(attachFailureGrounding(event, false, builtin("shell"))).toBe(NOTHING_PRODUCED_NOTE)
+    expect(attachFailureGrounding(event, undefined, builtin("shell"))).toBe(NOTHING_PRODUCED_NOTE)
     expect(event.result.content.map((part) => part.text)).toEqual(["make: *** [all] Error 2", NOTHING_PRODUCED_NOTE])
   }
 })
 
 test("#1961 the EPERM sentence takes priority and the two never stack", () => {
   const write = errorEvent("write", { path: "/p/a.txt" }, eperm())
-  expect(attachFailureGrounding(write, false, builtin("write"))).toBe(WRITE_REFUSED_NOTE)
+  expect(attachFailureGrounding(write, undefined, builtin("write"))).toBe(WRITE_REFUSED_NOTE)
   expect(write.error.message).toBe(`Unable to write\n\n${WRITE_REFUSED_NOTE}`)
   const shell = shellDone({ exit: 1, output: "touch: /outside/b.txt: Operation not permitted" })
-  expect(attachFailureGrounding(shell, false, builtin("shell"))).toBe(WRITE_REFUSED_NOTE)
+  expect(attachFailureGrounding(shell, undefined, builtin("shell"))).toBe(WRITE_REFUSED_NOTE)
   expect(shell.result.content.map((part) => part.text)).toEqual(["make: *** [all] Error 2", WRITE_REFUSED_NOTE])
   const approved = shellDone({ exit: 1, output: "touch: /outside/b.txt: Operation not permitted" })
-  expect(attachFailureGrounding(approved, true, builtin("shell"))).toBe(WRITE_APPROVED_RETRY_NOTE)
+  expect(attachFailureGrounding(approved, "approved", builtin("shell"))).toBe(WRITE_APPROVED_RETRY_NOTE)
   expect(approved.result.content.map((part) => part.text)).not.toContain(NOTHING_PRODUCED_NOTE)
 })
 
@@ -271,7 +274,7 @@ test("#1961 a call that finished, a background shell, a read, and a look-alike t
   ]
   for (const [event, toolFacts] of unchanged) {
     const before = JSON.stringify(event)
-    expect({ tool: event.tool, note: attachFailureGrounding(event, false, toolFacts) }).toEqual({ tool: event.tool, note: undefined })
+    expect({ tool: event.tool, note: attachFailureGrounding(event, undefined, toolFacts) }).toEqual({ tool: event.tool, note: undefined })
     expect(JSON.stringify(event)).toBe(before)
   }
 })

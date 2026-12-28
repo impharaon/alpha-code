@@ -11,14 +11,15 @@
 
 use std::collections::BTreeMap;
 
+use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
 use crate::admission::InstallRefusal;
-use crate::definition::PackageDefinition;
+use crate::definition::{PackageDefinition, PackageTexts};
 use crate::package_validator::ArchiveNode;
 
-mod frontmatter;
+pub(crate) mod frontmatter;
 pub mod local;
 
 /// What a converter hands over: the package definition and the content of every file it lists.
@@ -102,6 +103,19 @@ fn check_standing(definition: &Value) -> Result<(), ConversionRefusal> {
 }
 
 impl ConvertedPlugin {
+    /// Validated package id declared by the converted definition.
+    pub fn package_id(&self) -> Result<PackageId, ConversionRefusal> {
+        let id = self.definition.get("id").and_then(Value::as_str).unwrap_or_default();
+        PackageId::new(id).map_err(|_| ConversionRefusal::Definition(InstallRefusal::Unreadable("id")))
+    }
+
+    /// Display name declared by the converted definition (falling back to the package id).
+    pub fn display_name(&self, language: &str, fallback_id: &PackageId) -> String {
+        PackageTexts::of(&self.definition)
+            .map(|texts| texts.text(language).name.clone())
+            .unwrap_or_else(|| fallback_id.as_str().to_owned())
+    }
+
     /// Accepts the converter's output when its definition reads, claims only what an import may and
     /// lists exactly the files that came with it.
     pub fn accept(self) -> Result<AcceptedConversion, ConversionRefusal> {

@@ -3,18 +3,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::entities::{IdError, RiskClassification};
-use codepuppy_contracts::settings::AppearanceSettings;
 use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
 use crate::commands::Command as UiCommand;
+use crate::components::{ApprovalDockCard, Stack, Text};
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
 use crate::widgets::preview_text_key;
 use crate::{
     ActionListButton, ApprovalEscapeOutcome, Choice, ChoiceLabel, CodeFace, InvalidKey, Node, TabsIntent,
-    handle_approval_escape, tabs_key,
+    handle_approval_escape, nodes, tabs_key,
 };
 
 const VIEWPORT: (f32, f32) = (960.0, 1600.0);
@@ -22,6 +22,7 @@ const COMPOSER: &str = "conversation/composer";
 const TABS: &str = "workspace/tabs";
 const TIMELINE: &str = "conversation/timeline";
 const BAR: &str = "approval/bar";
+const DETAIL: &str = "approval/detail";
 
 struct Page {
     node: Node,
@@ -150,7 +151,7 @@ fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
                     Node::Badge {
                         key: "conversation/provenance",
                         tone: Tone::Info,
-                        label: ChoiceLabel::Message(Message::ToolProvenanceCloud.key()),
+                        label: ChoiceLabel::Message(Message::StepFromCloud.key()),
                     },
                     Node::Badge {
                         key: "conversation/model",
@@ -181,17 +182,16 @@ fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
                 value: String::from("请继续"),
                 preedit: None,
             },
-            Node::ApprovalBanner {
-                key: BAR,
-                title: String::from("运行命令：cargo test"),
-                scope_detail: String::from("在当前工作区内执行"),
-                risk,
-                allow_once_cmd: UiCommand::ApprovalAllowOnce.id_str(),
-                allow_always_cmd: allow_always.then_some(UiCommand::ApprovalAllowAlways.id_str()),
-                deny_cmd: UiCommand::ApprovalDeny.id_str(),
-            },
+            approval(risk, allow_always),
         ],
     }
+}
+
+fn approval(risk: RiskClassification, allow_always: bool) -> Node {
+    let detail = Text::new(DETAIL, String::from("在当前工作区内执行"));
+    let card = ApprovalDockCard::new(BAR, String::from("运行命令：cargo test")).risk(risk).children(nodes![detail]);
+    let card = card.deny(UiCommand::ApprovalDeny).allow_once(UiCommand::ApprovalAllowOnce);
+    if allow_always { card.allow_always(UiCommand::ApprovalAllowAlways).into() } else { card.into() }
 }
 
 fn settings_section() -> Node {
@@ -230,7 +230,7 @@ fn composite_trees_validate_and_resolve_in_every_locale() {
     // Lookup walks rows, sections and list windows.
     assert_eq!(tree.find("conversation/open-file").map(Node::role), Some(Role::Button));
     assert_eq!(tree.find("settings/memory-text").map(Node::role), Some(Role::Textbox));
-    assert_eq!(tree.find(BAR).map(Node::role), Some(Role::Group));
+    assert_eq!(tree.find(BAR).map(Node::role), Some(Role::Region));
     assert_eq!(tree.find(TIMELINE).map(Node::role), Some(Role::List));
     assert_eq!(tree.find(TABS).map(Node::role), Some(Role::TabList));
     assert_eq!(tree.find("conversation/model").map(Node::role), Some(Role::Status));
@@ -249,16 +249,8 @@ fn composite_trees_validate_and_resolve_in_every_locale() {
 
 #[test]
 fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
-    let bad_command = Node::ApprovalBanner {
-        key: "approval/bar",
-        title: String::new(),
-        scope_detail: String::new(),
-        risk: RiskClassification::Low,
-        allow_once_cmd: "approval.allow-once",
-        allow_always_cmd: Some(""),
-        deny_cmd: "approval.deny",
-    };
-    assert_eq!(bad_command.validate().unwrap_err(), InvalidKey { key: "", error: IdError::Empty });
+    let bad_command: Node = ApprovalDockCard::new(BAR, String::new()).allow_always(UiIntent::Command("")).into();
+    assert_eq!(bad_command.validate().unwrap_err(), InvalidKey { key: "".into(), error: IdError::Empty });
     let window = |viewport_start, total_count| Node::VirtualList {
         key: "runs/table",
         label_message: "automation.history.label",
@@ -267,7 +259,10 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
         items: vec![Node::Text { key: "runs/row", text: String::new() }],
     };
     assert_eq!(window(9, 10).validate(), Ok(()));
-    assert_eq!(window(10, 10).validate().unwrap_err(), InvalidKey { key: "runs/table", error: IdError::Malformed });
+    assert_eq!(
+        window(10, 10).validate().unwrap_err(),
+        InvalidKey { key: "runs/table".into(), error: IdError::Malformed }
+    );
     assert_eq!(window(usize::MAX, usize::MAX).validate().unwrap_err().key, "runs/table");
     let duplicate = Node::Row {
         key: "dup/row",
@@ -276,7 +271,7 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
             Node::Badge { key: "dup/section", tone: Tone::Info, label: ChoiceLabel::Text(String::new()) },
         ],
     };
-    assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section", error: IdError::Malformed });
+    assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section".into(), error: IdError::Malformed });
     let bad_tab = Node::Tabs {
         key: "settings/tabs",
         label_message: "settings.title",
@@ -298,7 +293,7 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
     assert_eq!(first.rect[1], second.rect[1]);
     assert!(second.rect[0] >= first.rect[0] + first.rect[2], "{:?} then {:?}", first.rect, second.rect);
     let provenance = a11y(&rt, "conversation/provenance");
-    assert_eq!((provenance.role(), provenance.label()), (A11yRole::Status, Some("Code Puppy 云能力")));
+    assert_eq!((provenance.role(), provenance.label()), (A11yRole::Status, Some("Code Puppy 云")));
     assert_eq!(a11y(&rt, "conversation/model").label(), Some("深度求索 Chat"));
     assert_eq!(first.fill, Palette::LIGHT.tone(Tone::Info).surface.color());
     // A section is a group named by its level-2 heading.
@@ -309,7 +304,7 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
     assert_eq!((heading.role(), heading.level()), (A11yRole::Heading, Some(1)));
     // A read-only field shows its placeholder; an editable one shows its value and takes edits.
     let readonly = element(&rt, "settings/open-files-with");
-    assert_eq!((readonly.role, readonly.label.as_deref()), ("textbox", Some("打开文件使用的编辑器")));
+    assert_eq!((readonly.role, readonly.label.as_deref()), ("textbox", Some("打开文件用")));
     assert!(a11y(&rt, "settings/open-files-with").is_read_only());
     assert_eq!(element(&rt, "settings/memory-text").role, "textbox");
     assert_eq!(element(&rt, &preview_text_key("settings/open-files-with")).text.as_deref(), Some("系统默认"));
@@ -421,15 +416,15 @@ fn tabs_key_decodes_the_roving_policy_without_a_runtime() {
 }
 
 #[test]
-fn approval_banner_is_non_modal_and_carries_the_risk_badge() {
+fn an_approval_on_a_page_is_non_modal_and_carries_the_risk_badge() {
     let mut rt = runtime(Page::new(conversation(RiskClassification::High, true)));
     let bar = a11y(&rt, BAR);
-    assert_eq!((bar.role(), bar.label()), (A11yRole::Group, Some("等待你批准的工具请求")));
+    assert_eq!((bar.role(), bar.label()), (A11yRole::Region, Some("运行命令：cargo test")));
     let risk = a11y(&rt, &approval_part_key(BAR, "risk"));
-    assert_eq!((risk.role(), risk.label()), (A11yRole::Status, Some("高风险")));
+    assert_eq!((risk.role(), risk.label()), (A11yRole::Label, Some("高风险")));
     assert_eq!(element(&rt, &approval_part_key(BAR, "risk")).fill, Palette::LIGHT.tone(Tone::Danger).surface.color());
     assert_eq!(element(&rt, &approval_part_key(BAR, "title")).text.as_deref(), Some("运行命令：cargo test"));
-    assert_eq!(element(&rt, &approval_part_key(BAR, "detail")).text.as_deref(), Some("在当前工作区内执行"));
+    assert_eq!(element(&rt, DETAIL).text.as_deref(), Some("在当前工作区内执行"));
     // Nothing around the bar is inert: the timeline, files and tabs keep working.
     assert!(rt.elements().iter().all(|info| !info.inert), "the bar must not make the page inert");
     press_at(&mut rt, "conversation/open-file");
@@ -457,7 +452,7 @@ fn approval_banner_is_non_modal_and_carries_the_risk_badge() {
 }
 
 #[test]
-fn approval_banner_without_always_allow_offers_only_once_and_deny() {
+fn an_approval_without_always_allow_offers_only_once_and_deny() {
     let rt = runtime(Page::new(conversation(RiskClassification::Mid, false)));
     assert!(rt.find(&approval_part_key(BAR, "allow-always")).is_none());
     assert!(rt.find(&approval_part_key(BAR, "allow-once")).is_some());
@@ -471,16 +466,17 @@ fn approval_banner_without_always_allow_offers_only_once_and_deny() {
 }
 
 #[test]
-fn escape_returns_focus_to_the_composer_then_collapses_without_answering() {
+fn escape_returns_focus_to_the_composer_and_never_dismisses_or_answers() {
     assert_eq!(handle_approval_escape(false), ApprovalEscapeOutcome::ReturnFocusToComposer);
-    assert_eq!(handle_approval_escape(true), ApprovalEscapeOutcome::Dismiss);
+    assert_eq!(handle_approval_escape(true), ApprovalEscapeOutcome::ReturnFocusToComposer);
     let mut rt = runtime(Page::new(conversation(RiskClassification::High, true)));
     tab_to(&mut rt, &approval_part_key(BAR, "deny"));
     key(&mut rt, Key::Escape);
     assert_eq!(focused(&rt).as_deref(), Some(COMPOSER));
     assert_eq!(rt.state.escapes, [ApprovalEscapeOutcome::ReturnFocusToComposer]);
     key(&mut rt, Key::Escape);
-    assert_eq!(rt.state.escapes.last(), Some(&ApprovalEscapeOutcome::Dismiss));
+    assert_eq!(focused(&rt).as_deref(), Some(COMPOSER));
+    assert_eq!(rt.state.escapes.last(), Some(&ApprovalEscapeOutcome::ReturnFocusToComposer));
     assert!(rt.state.intents.is_empty(), "Escape never answers the request: {:?}", rt.state.intents);
 }
 
@@ -492,7 +488,6 @@ fn composites_follow_the_locale() {
     });
     page.locale = Locale::EnUs;
     let rt = runtime(page);
-    assert_eq!(a11y(&rt, BAR).label(), Some("Tool request waiting for your approval"));
     assert_eq!(a11y(&rt, &approval_part_key(BAR, "risk")).label(), Some("Low risk"));
     assert_eq!(a11y(&rt, &approval_part_key(BAR, "allow-always")).label(), Some("Always allow"));
     assert_eq!(a11y(&rt, "settings/general").label(), Some("General"));
@@ -541,15 +536,15 @@ fn a_text_box_in_a_row_takes_the_width_its_neighbours_leave() {
         key: "settings/font-size",
         label_message: Message::SettingsFontSizeLabel.key(),
         value: String::from("14"),
-        placeholder_message: Message::SettingsFontSizeRange.key(),
+        placeholder_message: Message::ModelsSearchPlaceholder.key(),
         editable: true,
     };
     let row = Node::Row {
         key: "settings/font-size-row",
         children: vec![
-            button("settings/font-size-decrease", Message::SettingsFontSizeDecrease),
+            button("settings/font-size-decrease", Message::CommandZoomOut),
             size,
-            button("settings/font-size-increase", Message::SettingsFontSizeIncrease),
+            button("settings/font-size-increase", Message::CommandZoomIn),
         ],
     };
     let mut rt = runtime(Page::new(row));
@@ -593,22 +588,22 @@ fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
             },
             Node::Switch {
                 key: "page/switch",
-                message: Message::SettingsAutoSaveLabel.key(),
+                message: Message::SettingsReleaseNotes.key(),
                 on: true,
                 command: "sample.go",
             },
             Node::Row {
                 key: "settings/font-size-row",
                 children: vec![
-                    button("settings/font-size-decrease", Message::SettingsFontSizeDecrease),
+                    button("settings/font-size-decrease", Message::CommandZoomOut),
                     Node::TextInput {
                         key: "settings/font-size",
                         label_message: Message::SettingsFontSizeLabel.key(),
                         value: String::from("72"),
-                        placeholder_message: Message::SettingsFontSizeRange.key(),
+                        placeholder_message: Message::ModelsSearchPlaceholder.key(),
                         editable: true,
                     },
-                    button("settings/font-size-increase", Message::SettingsFontSizeIncrease),
+                    button("settings/font-size-increase", Message::CommandZoomIn),
                 ],
             },
             Node::ActionList {
@@ -646,6 +641,26 @@ fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
             );
         }
     }
+}
+
+/// Another row under the pointer, because it moves or because the list scrolls, takes the focus nowhere: what
+/// the keys reached stays reached, and Return picks that. Only a menu and an open select follow the pointer.
+#[test]
+fn a_row_that_comes_under_the_pointer_leaves_the_focus_to_the_keys() {
+    let choices = (0..6).map(|index| Choice::text("page/option", format!("第 {index} 项"), index == 2, true)).collect();
+    let mut rt =
+        runtime(Page::new(Node::Listbox { key: "page/list", message: Message::ModelsListLabel.key(), choices }));
+    press_at(&mut rt, "page/option#4");
+    key(&mut rt, Key::Home);
+    assert_eq!(focused(&rt).as_deref(), Some("page/option#0"));
+    let (x, y) = rt.find("page/option#3").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("page/option#0"), "nobody pressed anything");
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: "page/list", index: 0 }));
 }
 
 /// A page whose tab `selected` is chosen, with that tab's own button and an open or closed list
@@ -754,6 +769,31 @@ fn a_native_region_keeps_its_place_in_the_window_that_draws_it() {
     assert!(slots.of("account/other").is_none());
 }
 
+/// A page of the system is as large as what the rest of its window leaves, and has no frame around it.
+#[test]
+fn a_native_page_fills_what_is_left_of_its_window() {
+    const PAGE: &str = "account/native";
+    let node = |with_notice: bool| {
+        let words = Text::new("account/words", Message::CommonRetry).into();
+        let notice = Node::Column { key: "account/notice", children: vec![words] };
+        let page = Node::NativePage { key: PAGE };
+        let children = if with_notice { vec![notice, page] } else { vec![page] };
+        Stack::column("account/root").gap(0).grow().children(children).into()
+    };
+    let mut rt = runtime(Page::new(node(false)));
+    rt.frame(0.0);
+    let [left, top, width, height] = element(&rt, PAGE).rect;
+    let whole = element(&rt, "account/root").rect;
+    assert_eq!([left, top, width, height], whole);
+    rt.state = Page::new(node(true));
+    rt.invalidate();
+    rt.frame(0.0);
+    let notice = element(&rt, "account/notice").rect[3];
+    let [_, below, _, rest] = element(&rt, PAGE).rect;
+    assert!(notice > 0.0);
+    assert_eq!((below - top, rest), (notice, height - notice));
+}
+
 const RASTER: &str = "preview/page";
 const RASTER_ALT: &str = "第 1 页：季度报告";
 
@@ -765,7 +805,7 @@ fn raster(width: u32, height: u32) -> std::sync::Arc<[u8]> {
 }
 
 fn raster_node(width: u32, height: u32, rgba: std::sync::Arc<[u8]>) -> Node {
-    Node::RasterImage { key: RASTER, alt: String::from(RASTER_ALT), width, height, rgba }
+    Node::RasterImage { key: RASTER, alt: String::from(RASTER_ALT), width, height, rgba, open: None }
 }
 
 #[test]
@@ -786,7 +826,7 @@ fn a_raster_image_is_drawn_in_its_shape_and_read_by_its_description() {
 
 #[test]
 fn a_raster_image_whose_bytes_are_not_its_pixels_is_refused_and_draws_nothing() {
-    let refused = Err(InvalidKey { key: RASTER, error: IdError::Malformed });
+    let refused = Err(InvalidKey { key: RASTER.into(), error: IdError::Malformed });
     let short = raster(4, 4)[..60].into();
     for (width, height, rgba) in
         [(4, 4, short), (4, 5, raster(4, 4)), (0, 0, [].into()), (u32::MAX, u32::MAX, raster(4, 4))]
@@ -797,7 +837,8 @@ fn a_raster_image_whose_bytes_are_not_its_pixels_is_refused_and_draws_nothing() 
         let rt = runtime(Page::new(node));
         assert_eq!(a11y(&rt, RASTER).label(), Some(RASTER_ALT));
     }
-    let bad_key = Node::RasterImage { key: "page", alt: String::new(), width: 1, height: 1, rgba: raster(1, 1) };
+    let bad_key =
+        Node::RasterImage { open: None, key: "page", alt: String::new(), width: 1, height: 1, rgba: raster(1, 1) };
     assert_eq!(bad_key.validate().unwrap_err().key, "page");
 }
 
@@ -831,45 +872,6 @@ fn code_and_terminal_text_keep_their_columns_and_body_text_does_not() {
         assert_eq!(wide(Some(face), "iiiiiiii"), wide(Some(face), "mmmmmmmm"), "{face:?}");
     }
     assert!(wide(None, "iiiiiiii") < wide(None, "mmmmmmmm"));
-}
-
-#[test]
-fn the_fonts_of_the_settings_reach_body_code_and_terminal_text() {
-    let font = |sans: &str, mono: &str, terminal: &str| {
-        let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
-        AppearanceSettings { font_size: 14, sans, mono, terminal, color_scheme: ThemeChoice::System }
-    };
-    // `ui-monospace` and `Inter` are there on every computer; which one is drawn shows in the columns. A
-    // name may be a list, as in CSS.
-    let columns = |node: fn(&str) -> Node, fonts: &AppearanceSettings| {
-        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14).with_fonts(fonts);
-        let [narrow, wide] = ["iiiiiiii", "mmmmmmmm"].map(|text| {
-            let node = Node::Row { key: "workspace/root", children: vec![node(text)] };
-            let mut rt = Runtime::new((node, theme), styled_view, VIEWPORT, Env::new(false, 1.0));
-            rt.frame(0.0);
-            let elements = rt.elements();
-            elements.iter().find(|info| info.key.as_deref() == Some("workspace/line")).unwrap().rect[2]
-        });
-        narrow == wide
-    };
-    let body = |text: &str| Node::Text { key: "workspace/line", text: text.to_owned() };
-    let code = |text: &str| Node::Code { key: "workspace/line", face: CodeFace::Code, text: text.to_owned() };
-    let terminal = |text: &str| Node::Code { key: "workspace/line", face: CodeFace::Terminal, text: text.to_owned() };
-    let kept = |fonts: &AppearanceSettings| [columns(body, fonts), columns(code, fonts), columns(terminal, fonts)];
-    assert_eq!(kept(&font("", "", "")), [false, true, true]);
-    assert_eq!(kept(&font("ui-monospace, Inter", "", "")), [true, true, true]);
-    assert_eq!(kept(&font("", "Inter", "")), [false, false, true]);
-    assert_eq!(kept(&font("", "", "Inter")), [false, true, false]);
-    // Code in a font that is not installed keeps its columns all the same.
-    assert_eq!(kept(&font("没有这个字体", "没有这个字体", "没有这个字体")), [false, true, true]);
-}
-
-fn styled_view((node, theme): &(Node, DesktopTheme), _: &mut Cx<(Node, DesktopTheme)>) -> El {
-    render_node(
-        node,
-        RenderContext { catalog: &I18nCatalog::new(Locale::ZhCn), theme },
-        |_: &mut (Node, DesktopTheme), _| {},
-    )
 }
 
 #[test]

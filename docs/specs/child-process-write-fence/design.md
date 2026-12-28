@@ -168,7 +168,7 @@ export type FenceAddon = {
 
 - 从 `apply` 已 dlopen 的同一个 libsandbox 里 dlsym;缺符号时按 `apply` 的规矩抛 JS 异常。
 - **令牌只出现在一条 main → sidecar 的 `grant-write` 消息里**:不写日志(main 只记目录与结果)、不进 argv / env / 磁盘;sidecar 不回显;消息解析失败的日志不带消息体。复制出去的令牌在别的进程、退出后的新一代、未围栏进程里都消费不了(E6)。
-- 不导出 release:令牌随引擎进程生命期;项目关掉在本次应用运行的任何一代都不收回(运行内可写历史随换代并入 W1,§10 第 9 条)。
+- 不导出 release:令牌随引擎进程生命期,正在跑的引擎不收回。项目关掉之后:原生端由下一个引擎收回(见 §5「何时收回」);旧端在本次应用运行内的每一代都仍可写(运行内可写历史随换代并入 W1,§10 第 9 条)。
 
 ### main → sidecar 窄消息(与写探针同一形态,归 `workspace-write-probe.ts` 所在合同)
 
@@ -293,7 +293,7 @@ renderer tracker 收到后丢掉该 `(引擎代, server, directory)` 的缓存;�
 - **失败。** 见 IPC 第 ②–⑤ 步;不重试、不换代;界面走 `grant-failed`;下一代 W1 自然含已登记且在 tab 里的目录。
 - **数量。** 单进程第 2 589 次消费起 ENOMEM(E8,只是读数,不设产品上限);每代账本去重,用户一代里打开的项目数远低于此;真撞上时该目录走 `grant-failed`。
 - **软链 / 大小写。** 签给真实路径、软链路径或大小写变形路径都能写;经放行目录里的软链跳到未放行目录仍 EPERM(E7)。写探针仍是「能不能写」的唯一裁判。
-- **不收回。** 关掉项目在本次应用运行的任何一代都不撤销:令牌随引擎进程生命期,运行内可写历史并入之后每一代的 W1(§10 第 9 条)。
+- **何时收回。** 令牌随引擎进程生命期,正在跑的引擎做完手上的事,期间发出的消息不等待。**原生端**:项目在最后一个窗口里关掉后,引擎一空闲,下一条请求就换一个新引擎,它的可写范围里没有这个项目;关掉后又打开的不触发更换(`composition/projects.rs` 的 `closed_since`)。**旧端**:本次应用运行的任何一代都不撤销,运行内可写历史并入之后每一代的 W1(§10 第 9 条)。
 
 ## 6. 架构落点
 
@@ -497,7 +497,7 @@ function resolvePackageManagerLocations(input: PackageManagerLocationInput): Pac
 | 管理器 / 官方布局 | 固定模板（POSIX；regex 展开后以 `^` 锚定，安装子树以 `(/.*)?$` 收尾） |
 | --- | --- |
 | nvm | `H/.nvm/versions/node/V/{lib/node_modules,bin}`；XDG 默认根 `<configHome>/nvm/versions/node/V` 同形；不放开 nvm 整根 |
-| fnm | `H/Library/Application Support/fnm`（macOS）、`H/.local/share/fnm`、`H/.fnm` 下的 `node-versions/V/installation/{lib/node_modules,bin}`；不把 multishell 软链当新 prefix 授权 |
+| fnm | `H/Library/Application Support/fnm`（macOS）、`H/.local/share/fnm`、`H/.fnm` 下的 `node-versions/V/installation/{lib/node_modules,bin}`；不把 multishell 软链当新 prefix 授权。原生端另放行 `H/.local/state/fnm_multishells`：每个 shell 启动时在那里建自己的链接，建不成就没有 `node` 和 `npm` |
 | volta | `H/.volta/tools/image/node/V/{lib/node_modules,bin}`；Volta 接管包安装还使用 `tools/image/packages`、`tools/user/packages`、`tools/user/bins`、`tools/shared`、`bin`、`tmp`、`log` 的安装树/元数据/暂存位置（均在 `H/.volta` 下，分别列规则，不开放整根与 cache） |
 | asdf | `H/.asdf/installs/nodejs/V/{lib/node_modules,bin}`；`H/.asdf/shims` 是全局可执行入口 |
 | mise | `H/.local/share/mise/installs/node/V/{lib/node_modules,bin}`、对应 `shims`；目录别名先通过 R7 绑定真实安装目标，不泛放 installs 根 |
@@ -1319,7 +1319,8 @@ function refusedWritePaths(output: string): readonly string[]
 
 ```ts
 // codepuppy-sidecar-messages.ts 的 R6 回答（既有权威；parser/build 与 HubBridge 同一类型，同一提交）
-type WriteScopeOutcome = "fixed" | "writable" | "needs-approval" | "ineligible" | "protected" | "no-fence"
+// 2026-12-25 增 "no-right"：这台电脑不让用户的账号写这个位置（文件和所在目录都写不进）。与 "ineligible" 一样不出卡，说明里写明原因。
+type WriteScopeOutcome = "fixed" | "writable" | "needs-approval" | "ineligible" | "no-right" | "protected" | "no-fence"
 type WriteScopeReplyTarget = {
   absolute: string         // 请求里的原文，原样回显（顺序与请求相同）
   outcome: WriteScopeOutcome

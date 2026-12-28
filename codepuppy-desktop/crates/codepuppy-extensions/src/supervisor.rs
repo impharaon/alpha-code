@@ -2,8 +2,9 @@
 //! sleep/wake grace window, mirroring `packages/ui-mac/src/main/host-code-supervisor.ts`.
 //!
 //! The supervisor owns every checkpoint; no timer inside a plugin is trusted. It is a pure state
-//! machine over [`ClockPort`]: callers feed it engine and attempt events and act on the returned
-//! [`SupervisorEvent`]s (persist a quarantine, stop a failed engine generation). Rules:
+//! machine over [`ClockPort`]: callers feed it engine and attempt events, act on the returned
+//! [`SupervisorEvent`]s (stop a failed engine generation) and [record](HostCodeSupervisor::record) what became of
+//! the attempts. Rules:
 //!
 //! * A crash while an attempt is still importing is attributed to that package with certainty
 //!   and quarantines it at once, as does an explicit [`TripReason::ImportCrash`].
@@ -11,21 +12,37 @@
 //!   threshold quarantines it with [`TripReason::RepeatedCrashThreshold`].
 //! * A planned stop (restart, generation drain, user disable) never counts as a crash, and
 //!   attempts stopped as collateral of another package's failure are planned stops too.
+//! * An attempt the last run of the host left under way quarantines its package at once
+//!   ([`TripReason::IncompleteStart`]): that run went without ending its engine.
 //! * A quarantined package stays excluded from every later engine generation until the user
-//!   re-enables it or a new version replaces it.
+//!   re-enables it or a new version replaces it. What the old version does after that, in an engine that still has
+//!   it, is not held against the new one. Installed for two it is two packages ([`PackageKey`]), as it is in the
+//!   ledger: what the code of one did is not held against the other, nor does what lets one off let off the other.
+//! * How an attempt went and what was tripped waits here until it is recorded, and counts from the start: only a host
+//!   that goes before that finds the attempt under way. What ends a quarantine before that ends its trip as well.
+//! * Code that does not return holds up everything of its engine, which gives no sign of life any more.
+//!   Whoever looks after the engine ends it for that, and it counts here like a crash of the engine
+//!   ([`TripReason::HeartbeatStall`]).
 //! * While the system sleeps nothing is judged; after wake every deadline is extended past a
-//!   grace window so a closed lid never looks like a stalled import or a lost heartbeat.
+//!   grace window so a closed lid never looks like a stalled import. A host that did not look for as
+//!   long as that window slept too, whether or not it was told.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId, PackageId};
+use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::UtcTimestamp;
+
+use crate::key::PackageKey;
 
 /// Closed set of reasons a host-code attempt fails or a package is quarantined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TripReason {
     ImportCrash,
+    /// It could not be loaded as it calls itself by an id of the product.
+    ReservedId,
+    /// The host went while it was under way ([`HostCodeSupervisor::left_under_way`]).
+    IncompleteStart,
     UncaughtException,
     SidecarUnexpectedExit,
     HandshakeTimeout,
@@ -68,7 +85,6 @@ pub enum QuarantineState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SupervisorPolicy {
     pub handshake_timeout_ms: i64,
-    pub heartbeat_stall_ms: i64,
     pub healthy_after_ms: i64,
     pub resume_grace_ms: i64,
     pub crash_window_ms: i64,
@@ -79,7 +95,6 @@ impl Default for SupervisorPolicy {
     fn default() -> Self {
         Self {
             handshake_timeout_ms: 60_000,
-            heartbeat_stall_ms: 30_000,
             healthy_after_ms: 60_000,
             resume_grace_ms: 30_000,
             crash_window_ms: 600_000,
@@ -92,7 +107,7 @@ impl Default for SupervisorPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeginAttempt {
     pub attempt_id: HostCodeAttemptId,
-    pub package_id: PackageId,
+    pub package: PackageKey,
     pub generation: EngineGeneration,
     pub started_at: UtcTimestamp,
 }
@@ -108,19 +123,44 @@ pub struct CrashReport {
 /// One attempt's record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptRecord {
-    pub package: PackageId,
+    pub package: PackageKey,
     pub generation: EngineGeneration,
     pub phase: AttemptPhase,
     pub started_at: UtcTimestamp,
     pub import_deadline: UtcTimestamp,
     pub active_since: Option<UtcTimestamp>,
+    /// Another version took the place of the one it loaded, which stays in its engine until that ends.
+    pub is_replaced: bool,
+    /// Its package was removed.
+    is_removed: bool,
+    /// The phase that is on record.
+    recorded: AttemptPhase,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GenerationRecord {
-    last_heartbeat: UtcTimestamp,
+    /// Nothing is asked of one that does not run, or not yet.
+    runs: bool,
     planned: bool,
-    failed: bool,
+    failed: Option<TripReason>,
+}
+
+/// A package that is held back, for the ledger to keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trip {
+    pub package: PackageKey,
+    pub reason: TripReason,
+    pub at: UtcTimestamp,
+    /// The loads of this package that failed with it.
+    pub attempts: Vec<HostCodeAttemptId>,
+}
+
+/// What the ledger does not have yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unrecorded<'a> {
+    Trip(&'a Trip),
+    /// An attempt that was begun is in this phase now.
+    Attempt(&'a HostCodeAttemptId, AttemptPhase),
 }
 
 /// What the caller must act on.
@@ -128,18 +168,19 @@ struct GenerationRecord {
 pub enum SupervisorEvent {
     AttemptFailed {
         attempt: HostCodeAttemptId,
-        package: PackageId,
+        package: PackageKey,
         reason: TripReason,
     },
     AttemptHealthy {
         attempt: HostCodeAttemptId,
     },
-    /// Persist this quarantine; the next runtime snapshot must exclude the package.
+    /// The next runtime snapshot must exclude the package ([`HostCodeSupervisor::record`]).
     PackageQuarantined {
-        package: PackageId,
+        package: PackageKey,
         state: QuarantineState,
     },
-    /// Stop this engine generation and start a new one without quarantined packages.
+    /// Stop this engine generation and start a new one without quarantined packages. Said again with every look for as
+    /// long as that engine runs.
     GenerationFailed {
         generation: EngineGeneration,
         reason: TripReason,
@@ -176,10 +217,13 @@ pub struct HostCodeSupervisor {
     policy: SupervisorPolicy,
     attempts: BTreeMap<HostCodeAttemptId, AttemptRecord>,
     generations: BTreeMap<EngineGeneration, GenerationRecord>,
-    crashes: BTreeMap<PackageId, Vec<UtcTimestamp>>,
-    quarantine: BTreeMap<PackageId, QuarantineState>,
+    crashes: HashMap<PackageKey, Vec<UtcTimestamp>>,
+    quarantine: HashMap<PackageKey, QuarantineState>,
+    /// The trips that are not on record yet, in their order.
+    unrecorded: Vec<Trip>,
     suspended: bool,
-    grace_until: Option<UtcTimestamp>,
+    /// When the host looked last ([`Self::look`]).
+    looked_at: Option<UtcTimestamp>,
 }
 
 impl Default for HostCodeSupervisor {
@@ -195,15 +239,16 @@ impl HostCodeSupervisor {
             policy,
             attempts: BTreeMap::new(),
             generations: BTreeMap::new(),
-            crashes: BTreeMap::new(),
-            quarantine: BTreeMap::new(),
+            crashes: HashMap::new(),
+            quarantine: HashMap::new(),
+            unrecorded: Vec::new(),
             suspended: false,
-            grace_until: None,
+            looked_at: None,
         }
     }
 
     /// Restores quarantines recorded in the ledger.
-    pub fn with_quarantines(mut self, quarantines: impl IntoIterator<Item = (PackageId, QuarantineState)>) -> Self {
+    pub fn with_quarantines(mut self, quarantines: impl IntoIterator<Item = (PackageKey, QuarantineState)>) -> Self {
         for (package, state) in quarantines {
             if matches!(state, QuarantineState::Tripped { .. }) {
                 self.quarantine.insert(package, state);
@@ -216,56 +261,103 @@ impl HostCodeSupervisor {
         self.attempts.get(id)
     }
 
-    pub fn quarantine_state(&self, package: &PackageId) -> QuarantineState {
+    pub fn quarantine_state(&self, package: &PackageKey) -> QuarantineState {
         self.quarantine.get(package).copied().unwrap_or_default()
     }
 
     /// Packages every new engine generation must leave out.
-    pub fn excluded_packages(&self) -> BTreeSet<PackageId> {
+    pub fn excluded_packages(&self) -> HashSet<PackageKey> {
         self.quarantine.keys().cloned().collect()
     }
 
-    /// Records that an engine generation started; its heartbeat clock starts now.
-    pub fn engine_started(&mut self, generation: EngineGeneration, clock: &dyn ClockPort) {
-        let now = clock.now_utc();
-        self.generations.entry(generation).or_insert(GenerationRecord {
-            last_heartbeat: now,
-            planned: false,
-            failed: false,
-        });
+    /// Has `keep` record what is not on record yet, up to what it refuses: that and all after it is told again with the
+    /// next call. The trips come first: with an attempt on record as failed and not the trip it led to, the next run of
+    /// the host would load that code again. Returns whether a trip was recorded.
+    pub fn record(&mut self, mut keep: impl FnMut(Unrecorded<'_>) -> bool) -> bool {
+        let kept = self.unrecorded.iter().take_while(|trip| keep(Unrecorded::Trip(trip))).count();
+        self.unrecorded.drain(..kept);
+        if self.unrecorded.is_empty() {
+            for (id, attempt) in self.attempts.iter_mut().filter(|(_, attempt)| attempt.phase != attempt.recorded) {
+                if !keep(Unrecorded::Attempt(id, attempt.phase)) {
+                    break;
+                }
+                attempt.recorded = attempt.phase;
+            }
+        }
+        kept > 0
     }
 
+    /// Whether everything is on record.
+    pub fn is_recorded(&self) -> bool {
+        self.unrecorded.is_empty() && self.attempts.values().all(|attempt| attempt.phase == attempt.recorded)
+    }
+
+    /// Whether the engine of `generation` has code of a package in it, or is loading some.
+    pub fn runs_code(&self, generation: EngineGeneration) -> bool {
+        self.attempts.values().any(|item| item.generation == generation && item.phase.live())
+    }
+
+    /// Records that an engine generation started.
+    pub fn engine_started(&mut self, generation: EngineGeneration) {
+        self.generations.entry(generation).or_insert(GenerationRecord { runs: true, ..GenerationRecord::default() });
+    }
+
+    /// Begins an attempt that is on record as importing. One that is refused ends as planned.
     pub fn begin_attempt(&mut self, command: BeginAttempt) -> Result<(), SupervisorError> {
-        if self.quarantine.contains_key(&command.package_id) {
-            return Err(SupervisorError::Quarantined);
-        }
         if self.attempts.contains_key(&command.attempt_id) {
             return Err(SupervisorError::DuplicateAttempt);
         }
-        let generation = self.generations.entry(command.generation).or_insert(GenerationRecord {
-            last_heartbeat: command.started_at,
-            planned: false,
-            failed: false,
-        });
-        if generation.planned || generation.failed {
-            return Err(SupervisorError::GenerationUnavailable);
-        }
+        let begun = if self.quarantine.contains_key(&command.package) {
+            Err(SupervisorError::Quarantined)
+        } else {
+            let generation = self.generations.entry(command.generation).or_default();
+            if generation.planned || generation.failed.is_some() {
+                Err(SupervisorError::GenerationUnavailable)
+            } else {
+                Ok(())
+            }
+        };
+        self.import(command, if begun.is_ok() { AttemptPhase::Importing } else { AttemptPhase::PlannedStop });
+        begun
+    }
+
+    fn import(&mut self, command: BeginAttempt, phase: AttemptPhase) {
         let import_deadline = after(command.started_at, self.policy.handshake_timeout_ms);
         self.attempts.insert(
             command.attempt_id,
             AttemptRecord {
-                package: command.package_id,
+                package: command.package,
                 generation: command.generation,
-                phase: AttemptPhase::Importing,
+                phase,
                 started_at: command.started_at,
                 import_deadline,
                 active_since: None,
+                is_replaced: false,
+                is_removed: false,
+                recorded: AttemptPhase::Importing,
             },
         );
-        Ok(())
     }
 
-    /// The plugin finished importing and setting up: `Importing → Active`.
+    /// The attempts the last run of the host left under way, importing or not healthy yet. Of an engine it has end the
+    /// host says that this was planned ([`Self::planned_stop`]), so that run went without a word and nobody knows what
+    /// broke: their packages are held back like one that breaks while it is imported.
+    pub fn left_under_way(
+        &mut self,
+        attempts: impl IntoIterator<Item = BeginAttempt>,
+        now: UtcTimestamp,
+    ) -> Vec<SupervisorEvent> {
+        let mut events = Vec::new();
+        for left in attempts {
+            let attempt = left.attempt_id.clone();
+            self.import(left, AttemptPhase::Importing);
+            self.fail_attempt(attempt, TripReason::IncompleteStart, now, &mut events);
+        }
+        events
+    }
+
+    /// The plugin finished importing and setting up: `Importing → Active`. Refused, it is not to stay in its engine:
+    /// so is one whose package is gone, which ends as planned.
     pub fn import_settled(
         &mut self,
         attempt: &HostCodeAttemptId,
@@ -275,31 +367,19 @@ impl HostCodeSupervisor {
         if record.phase != AttemptPhase::Importing {
             return Err(SupervisorError::InvalidTransition);
         }
+        if record.is_removed {
+            record.phase = AttemptPhase::PlannedStop;
+            return Err(SupervisorError::InvalidTransition);
+        }
         record.phase = AttemptPhase::Active;
         record.active_since = Some(clock.now_utc());
         Ok(())
     }
 
-    /// An engine heartbeat. During the grace window the heartbeat basis stays at its end.
-    pub fn heartbeat(&mut self, generation: EngineGeneration, clock: &dyn ClockPort) {
-        if self.suspended {
-            return;
-        }
-        let now = clock.now_utc();
-        let basis = self.grace_until.map_or(now, |grace| later(now, grace));
-        if let Some(record) = self.generations.get_mut(&generation)
-            && !record.planned
-            && !record.failed
-        {
-            record.last_heartbeat = basis;
-        }
-    }
-
-    /// A planned stop of a generation: every live attempt ends without penalty.
+    /// A planned stop of a generation: every live attempt ends without penalty, and until it has stopped it begins no
+    /// other, whether or not it had begun any so far.
     pub fn planned_stop(&mut self, generation: EngineGeneration) {
-        if let Some(record) = self.generations.get_mut(&generation) {
-            record.planned = true;
-        }
+        self.generations.entry(generation).or_default().planned = true;
         for record in self.attempts.values_mut() {
             if record.generation == generation && record.phase.live() {
                 record.phase = AttemptPhase::PlannedStop;
@@ -313,7 +393,7 @@ impl HostCodeSupervisor {
         let Some(generation) = self.generations.get(&report.generation).copied() else {
             return Vec::new();
         };
-        if generation.planned || generation.failed {
+        if generation.planned || generation.failed.is_some() {
             return Vec::new();
         }
         let mut events = Vec::new();
@@ -332,8 +412,27 @@ impl HostCodeSupervisor {
         events
     }
 
-    /// Evaluates deadlines. Nothing is judged while suspended; after wake every deadline already
-    /// lies past the grace window (see [`Self::notify_system_wake`]).
+    /// The host looks at the packages in the engine that is `running`, and does so again and again.
+    pub fn look(&mut self, running: Option<EngineGeneration>, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
+        let now = clock.now_utc();
+        let unseen = |before: UtcTimestamp| now.epoch_millis().saturating_sub(before.epoch_millis());
+        if self.looked_at.replace(now).is_some_and(|before| unseen(before) >= self.policy.resume_grace_ms) {
+            self.notify_system_wake(clock);
+        }
+        for (generation, record) in &mut self.generations {
+            record.runs = running == Some(*generation);
+        }
+        let stays = self.generations.iter().filter(|(_, record)| record.runs && !record.planned);
+        let mut events: Vec<_> = stays
+            .filter_map(|(at, record)| Some((*at, record.failed?)))
+            .map(|(generation, reason)| SupervisorEvent::GenerationFailed { generation, reason })
+            .collect();
+        events.extend(self.tick(clock));
+        events
+    }
+
+    /// Evaluates the deadlines of the engine that runs. Nothing is judged while suspended; after wake every
+    /// deadline already lies past the grace window (see [`Self::notify_system_wake`]).
     pub fn tick(&mut self, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
         let now = clock.now_utc();
         if self.suspended {
@@ -343,7 +442,7 @@ impl HostCodeSupervisor {
         let generations: Vec<(EngineGeneration, GenerationRecord)> =
             self.generations.iter().map(|(generation, record)| (*generation, *record)).collect();
         for (generation, record) in generations {
-            if record.planned || record.failed {
+            if record.planned || record.failed.is_some() || !record.runs {
                 continue;
             }
             let stalled_imports: Vec<HostCodeAttemptId> = self
@@ -361,14 +460,6 @@ impl HostCodeSupervisor {
                     self.fail_attempt(attempt, TripReason::HandshakeTimeout, now, &mut events);
                 }
                 self.stop_collateral(generation, TripReason::HandshakeTimeout, &mut events);
-                continue;
-            }
-            let has_active = self.attempts.values().any(|item| {
-                item.generation == generation && matches!(item.phase, AttemptPhase::Active | AttemptPhase::Healthy)
-            });
-            let silence = now.epoch_millis().saturating_sub(record.last_heartbeat.epoch_millis());
-            if has_active && silence >= self.policy.heartbeat_stall_ms {
-                self.fail_generation(generation, TripReason::HeartbeatStall, now, &mut events);
                 continue;
             }
             for (id, item) in &mut self.attempts {
@@ -390,15 +481,11 @@ impl HostCodeSupervisor {
     }
 
     /// The system woke: resume judging after a grace window. Imports restart their handshake
-    /// window, heartbeats and the healthy timer are measured from the end of the grace window.
+    /// window, the healthy timer is measured from the end of the grace window.
     pub fn notify_system_wake(&mut self, clock: &dyn ClockPort) {
         let now = clock.now_utc();
         let grace = after(now, self.policy.resume_grace_ms);
         self.suspended = false;
-        self.grace_until = Some(grace);
-        for record in self.generations.values_mut() {
-            record.last_heartbeat = later(record.last_heartbeat, grace);
-        }
         for record in self.attempts.values_mut() {
             match record.phase {
                 AttemptPhase::Importing => {
@@ -412,16 +499,34 @@ impl HostCodeSupervisor {
     }
 
     /// The user explicitly re-enabled a quarantined package: clear the trip and its history.
-    pub fn reenable(&mut self, package: &PackageId) -> Result<(), SupervisorError> {
+    pub fn reenable(&mut self, package: &PackageKey) -> Result<(), SupervisorError> {
         self.quarantine.remove(package).ok_or(SupervisorError::NotQuarantined)?;
-        self.crashes.remove(package);
+        self.forget_crashes(package);
         Ok(())
     }
 
-    /// A new version replaced the package: the old version's quarantine and history no longer apply.
-    pub fn package_upgraded(&mut self, package: &PackageId) {
-        self.quarantine.remove(package);
+    fn forget_crashes(&mut self, package: &PackageKey) {
         self.crashes.remove(package);
+        self.unrecorded.retain(|trip| trip.package != *package);
+    }
+
+    /// A new version replaced the package: the old version's quarantine and history no longer apply, nor does what
+    /// the old one still does in an engine that has it.
+    pub fn package_upgraded(&mut self, package: &PackageKey) {
+        self.quarantine.remove(package);
+        self.forget_crashes(package);
+        for record in self.attempts.values_mut().filter(|record| record.package == *package) {
+            record.is_replaced = true;
+        }
+    }
+
+    /// The package was removed. What its code still does in an engine that has it is held against nothing that is
+    /// installed after that.
+    pub fn package_removed(&mut self, package: &PackageKey) {
+        self.package_upgraded(package);
+        for record in self.attempts.values_mut().filter(|record| record.package == *package) {
+            record.is_removed = true;
+        }
     }
 
     fn fail_generation(
@@ -441,7 +546,7 @@ impl HostCodeSupervisor {
             self.fail_attempt(attempt, reason, now, events);
         }
         if let Some(record) = self.generations.get_mut(&generation) {
-            record.failed = true;
+            record.failed = Some(reason);
         }
         events.push(SupervisorEvent::GenerationFailed { generation, reason });
     }
@@ -455,7 +560,7 @@ impl HostCodeSupervisor {
             }
         }
         if let Some(record) = self.generations.get_mut(&generation) {
-            record.failed = true;
+            record.failed = Some(reason);
         }
         events.push(SupervisorEvent::GenerationFailed { generation, reason });
     }
@@ -472,14 +577,20 @@ impl HostCodeSupervisor {
         };
         let importing = record.phase == AttemptPhase::Importing;
         record.phase = AttemptPhase::Failed { trip_reason: reason };
-        let package = record.package.clone();
-        events.push(SupervisorEvent::AttemptFailed { attempt, package: package.clone(), reason });
-        if self.quarantine.contains_key(&package) {
+        let (package, is_replaced) = (record.package.clone(), record.is_replaced);
+        events.push(SupervisorEvent::AttemptFailed { attempt: attempt.clone(), package: package.clone(), reason });
+        if is_replaced {
             return;
         }
-        let state = if importing || reason == TripReason::ImportCrash {
+        if self.quarantine.contains_key(&package) {
+            if let Some(trip) = self.unrecorded.iter_mut().find(|trip| trip.package == package) {
+                trip.attempts.push(attempt);
+            }
+            return;
+        }
+        let tripped = if importing || matches!(reason, TripReason::ImportCrash | TripReason::ReservedId) {
             self.crashes.remove(&package);
-            Some(QuarantineState::Tripped { reason, tripped_at: now, attempts: 1 })
+            Some((reason, 1))
         } else {
             let window_start = now.epoch_millis().saturating_sub(self.policy.crash_window_ms);
             let history = self.crashes.entry(package.clone()).or_default();
@@ -488,14 +599,12 @@ impl HostCodeSupervisor {
             let count = u32::try_from(history.len()).unwrap_or(u32::MAX);
             (count >= self.policy.crash_threshold).then(|| {
                 self.crashes.remove(&package);
-                QuarantineState::Tripped {
-                    reason: TripReason::RepeatedCrashThreshold,
-                    tripped_at: now,
-                    attempts: count,
-                }
+                (TripReason::RepeatedCrashThreshold, count)
             })
         };
-        if let Some(state) = state {
+        if let Some((reason, attempts)) = tripped {
+            let state = QuarantineState::Tripped { reason, tripped_at: now, attempts };
+            self.unrecorded.push(Trip { package: package.clone(), reason, at: now, attempts: vec![attempt] });
             self.quarantine.insert(package.clone(), state);
             events.push(SupervisorEvent::PackageQuarantined { package, state });
         }

@@ -2,10 +2,10 @@ import { afterAll, expect, test } from "bun:test"
 import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { checkVideoRuntime, videoBinaryTarget, writeVideoRuntimeInventory } from "../../scripts/video-runtime-artifacts"
+import { checkVideoRuntime, videoBinaryTarget, writeVideoRuntimeInventory } from "../../../ext/scripts/video-runtime-artifacts"
 import { writeVideoRuntimeFixture } from "./fixtures/video/runtime"
-import licences from "../../resources/video-runtime/licenses.json"
-import { VIDEO_RUNTIME_BUILD_DIR } from "../../scripts/target-arch"
+import licences from "../../../ext/resources/video-runtime/licenses.json"
+import { VIDEO_RUNTIME_BUILD_DIR } from "../../../ext/scripts/bundled-runtimes.manifest"
 
 // Integration layer: filesystem inventory wiring. Real header clips from the
 // locked builds are documented beside the fixtures; no synthetic PE/Mach-O.
@@ -21,7 +21,7 @@ test("production extraResources explicitly copies video node_modules through ele
   const { getConfig } = await import("../../electron-builder.config")
   const entries = getConfig("prod").mac?.extraResources
   if (!Array.isArray(entries)) throw Error("missing resources")
-  const prefix = VIDEO_RUNTIME_BUILD_DIR + "/mac-arm64/"
+  const prefix = `../ext/${VIDEO_RUNTIME_BUILD_DIR}/mac-arm64/`
   expect(entries).toContainEqual(expect.objectContaining({ from: prefix + "node_modules/", to: "video-mcp/node_modules/" }))
   const source = path.join(root, "copy-source")
   const destination = path.join(root, "copy-resources")
@@ -80,7 +80,7 @@ test("native inventory requires the full SenseVoice licence, content integrity a
 })
 
 test("signature finalization binds changed native bytes before the parent resource seal", async () => {
-  const { finalizeVideoSignatures } = await import("../../scripts/video-runtime-artifacts")
+  const { finalizeVideoSignatures } = await import("../../../ext/scripts/video-runtime-artifacts")
   const resources = path.join(root, "signed-resources")
   const directory = path.join(resources, "video-mcp")
   await cp(await bundle("darwin-arm64"), directory, { recursive: true })

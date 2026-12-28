@@ -2,14 +2,15 @@
 //! page or domain it addresses. Adding a command adds one row here; nothing else dispatches it.
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::{Column, Command};
+use codepuppy_ui::{Column, Command, DrawnFor};
+use codepuppy_workspace::ZoomStep;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction};
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
 
-use crate::navigation::Surface;
+use crate::navigation::{Surface, TrailStep};
 
 /// Where a command goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,11 +19,13 @@ pub enum CommandRoute {
     Navigate(Surface),
     /// Open a column beside the page, or close it.
     ToggleColumn(Column),
-    /// Go to the search of the past chats.
-    SearchChats,
+    /// Open the search over everything.
+    Search,
     Conversation(ConversationAction),
     Models(ModelsAction),
     Picker(PickerAction),
+    /// Go to the page of the providers with the dialog that adds an endpoint of the user.
+    AddEndpoint,
     Settings(SettingsAction),
     Workspace(WorkspaceAction),
     Customization(CustomizationAction),
@@ -38,6 +41,50 @@ pub enum CommandRoute {
     CollapseApproval,
     /// Open another window of the same host, in the language and theme of the one that asked.
     NewWindow,
+    /// Go to a new chat in the folder the window is in.
+    NewChat,
+    /// Go along the chats the window was in.
+    Trail(TrailStep),
+    /// Draw every window larger or smaller.
+    Zoom(ZoomStep),
+    /// Take the window full screen, or bring it back.
+    FullScreen,
+    /// Look for a newer release of the application.
+    CheckForUpdates,
+    ExportLogs,
+    /// Quit the application and open it again.
+    Relaunch,
+    /// Copy the chats into the folder of the backups.
+    BackUpChats,
+    ExportChats,
+    OpenBackups,
+    /// Ask how much of what this computer keeps is to be cleared.
+    ClearData,
+    /// Read how the application is removed.
+    UninstallHelp,
+    /// Read the licences of what is in the application.
+    Licences,
+    About,
+}
+
+impl CommandRoute {
+    /// What of the window it was asked for in it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Conversation(action) => action.depends_on(),
+            Self::Models(action) => action.depends_on(),
+            Self::Picker(action) => action.depends_on(),
+            Self::Settings(action) => action.depends_on(),
+            Self::Workspace(action) => action.depends_on(),
+            Self::Customization(action) => action.depends_on(),
+            Self::RunSelectedAutomation | Self::SignOut => &[DrawnFor::Account],
+            Self::BackUpChats | Self::ExportChats | Self::OpenBackups | Self::ClearData | Self::UninstallHelp => &[],
+            Self::Navigate(_) | Self::ToggleColumn(_) | Self::Search | Self::AddEndpoint | Self::ToggleTheme => &[],
+            Self::SignIn | Self::CollapseApproval | Self::NewWindow | Self::NewChat | Self::Trail(_) => &[],
+            Self::Zoom(_) | Self::FullScreen | Self::CheckForUpdates | Self::ExportLogs | Self::Relaunch => &[],
+            Self::Licences | Self::About => &[],
+        }
+    }
 }
 
 /// The route of `command`.
@@ -49,7 +96,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::SurfaceCustomization => CommandRoute::Navigate(Surface::Customization),
         Command::SurfaceAutomations => CommandRoute::Navigate(Surface::Automations),
         Command::SurfaceAccount => CommandRoute::Navigate(Surface::Account),
-        Command::ChatSearch => CommandRoute::SearchChats,
+        Command::ChatSearch => CommandRoute::Search,
         Command::SidebarToggle => CommandRoute::ToggleColumn(Column::Sidebar),
         Command::RailToggle => CommandRoute::ToggleColumn(Column::Rail),
         Command::ConversationStop => CommandRoute::Conversation(ConversationAction::Stop),
@@ -61,7 +108,7 @@ pub const fn route(command: Command) -> CommandRoute {
         }
         Command::ApprovalDeny => CommandRoute::Conversation(ConversationAction::AnswerApproval(ApprovalAnswer::Deny)),
         Command::AutomationRunNow => CommandRoute::RunSelectedAutomation,
-        Command::ModelsCustomAdd => CommandRoute::Picker(PickerAction::AddCustomProvider),
+        Command::ModelsCustomAdd => CommandRoute::AddEndpoint,
         Command::ThemeToggle => CommandRoute::ToggleTheme,
         Command::ModelPickerToggle => CommandRoute::Models(ModelsAction::TogglePicker),
         Command::ConversationSend => CommandRoute::Models(ModelsAction::Send),
@@ -75,6 +122,23 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::CustomizationRefresh => CommandRoute::Customization(CustomizationAction::RefreshCatalog),
         Command::ApprovalDismiss => CommandRoute::CollapseApproval,
         Command::WindowNew => CommandRoute::NewWindow,
+        Command::SessionNew => CommandRoute::NewChat,
+        Command::GoBack => CommandRoute::Trail(TrailStep::Back),
+        Command::GoForward => CommandRoute::Trail(TrailStep::Forward),
+        Command::ZoomReset => CommandRoute::Zoom(ZoomStep::Reset),
+        Command::ZoomIn => CommandRoute::Zoom(ZoomStep::In),
+        Command::ZoomOut => CommandRoute::Zoom(ZoomStep::Out),
+        Command::FullScreen => CommandRoute::FullScreen,
+        Command::CheckForUpdates => CommandRoute::CheckForUpdates,
+        Command::ExportLogs => CommandRoute::ExportLogs,
+        Command::Relaunch => CommandRoute::Relaunch,
+        Command::BackUpChats => CommandRoute::BackUpChats,
+        Command::ExportChats => CommandRoute::ExportChats,
+        Command::OpenBackups => CommandRoute::OpenBackups,
+        Command::ClearData => CommandRoute::ClearData,
+        Command::UninstallHelp => CommandRoute::UninstallHelp,
+        Command::Licences => CommandRoute::Licences,
+        Command::About => CommandRoute::About,
     }
 }
 

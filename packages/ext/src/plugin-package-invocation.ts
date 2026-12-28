@@ -3,8 +3,9 @@ import { Glob } from "../../util/src/glob"
 import type { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
-import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
+import type { SessionPrompt, SessionRequestMessage } from "@opencode/plugin/promise/session"
 import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
+import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { PackageHookRuntime } from "./plugin-package-hooks"
 // Package specifier, as document-render.ts: a runtime relative import pulls schema/src/tool.ts in as a second module, whose
 // Tool.Error is not the engine's, and the unattended denial metadata is lost (#1812 root cause).
@@ -19,7 +20,7 @@ import { SESSION_DEFAULT_AGENT_KEY } from "../host/shared/permission-tier"
 import { allInstalledPluginInstructions, installedPluginPackage } from "./plugin-package-skills"
 import { managedPackageEntryAllowedHere, managedSkillAllowedHere, managedMcpAllowedHere } from "./package-scope"
 import { readPackageAllowSet } from "./gen-skill-paths"
-import { resolvePackageModel, packageEffortVariant } from "./model-facts"
+import { handedOn, packageEffortVariant, resolvePackageModel, suggestedPackageModel, type SuggestionCounts } from "./model-facts"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
@@ -40,6 +41,16 @@ const SUBAGENT_OUTPUT = {
 const texts = (value: unknown): string[] =>
   typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(texts) : []
 
+type Attached = Partial<Omit<SessionPrompt["prompt"], "text">>
+/** What `prompt` brings along besides its text. Where that text names it says nothing of another text. */
+const attachedTo = (prompt: PromptInput.Prompt): Attached => {
+  const unplaced = <T extends { mention?: unknown }>(items: readonly T[]) => items.map(({ mention: _mention, ...item }) => item as T)
+  return {
+    ...(prompt.files ? { files: unplaced(prompt.files) } : {}),
+    ...(prompt.agents ? { agents: unplaced(prompt.agents) } : {}),
+    ...(prompt.skills ? { skills: unplaced(prompt.skills) } : {}),
+  }
+}
 type Instruction = ReturnType<typeof allInstalledPluginInstructions>[number]
 type Scope = {
   item: Instruction
@@ -60,6 +71,8 @@ export async function registerPackageInvocations(
     projectRoot: () => string | undefined
     policy: PolicyRegistration
     hooks: PackageHookRuntime
+    /** Whether a model an extension names counts in this chat. */
+    counts: SuggestionCounts
     log: (line: string) => void
   },
 ) {
@@ -113,13 +126,18 @@ export async function registerPackageInvocations(
   })().catch((error) => {
     if (!events.signal.aborted) input.log("runtime-failed: package invocation events: " + String(error))
   })
+  const inCurrentScope = (item: Instruction) =>
+    item.installed.scope === "global" || item.installed.scope.projectPath === input.projectRoot()
+  const preferProject = (left: Instruction, right: Instruction) =>
+    (left.installed.scope === "global" ? 1 : 0) - (right.installed.scope === "global" ? 1 : 0)
   const instructions = () => {
     const items = allInstalledPluginInstructions(input.root)
-    for (const item of items) known.set(item.entry.kind + ":" + item.name, item)
+    for (const item of items) if (inCurrentScope(item)) known.set(item.entry.kind + ":" + item.name, item)
     return items
   }
   const allowed = (item: Instruction) => {
     if (disposed) return false
+    if (!inCurrentScope(item)) return false
     const current = installedPluginPackage(input.root, item.installed.key)
     if (current?.pluginRoot !== item.installed.pluginRoot) return false
     const membership = readPackageAllowSet(input.root)
@@ -127,6 +145,7 @@ export async function registerPackageInvocations(
       ? managedSkillAllowedHere({ key: "skill--" + item.name, name: item.name }, membership, input.projectRoot())
       : managedPackageEntryAllowedHere(item.entry.kind, item.name, membership, input.projectRoot())
   }
+  const activeInstructions = () => instructions().filter(allowed).toSorted(preferProject)
   const requireActive = (item: Instruction) => {
     if (!allowed(item))
       throw new Error("runtime-failed: package entry is disabled or unavailable: " + item.entry.sourceName)
@@ -303,6 +322,13 @@ export async function registerPackageInvocations(
       },
     }
   }
+  /** The model in an agent the user imported on its own, a package with nothing else in it: their choice, unlike one of an extension. */
+  const ownModel = async (item: Instruction) =>
+    item.entry.kind === "agent" && item.installed.description.entries.length === 1 && item.installed.description.id.startsWith("local:")
+      ? resolvePackageModel(context, item.entry.invocation.model, input.log)
+      : undefined
+  /** What the user sent with a command, for the first prompt of the subagent that does its work, by the session of that. */
+  const handed = new Map<string, Attached>()
   const delegate = async (
     item: Instruction,
     rawArguments: string,
@@ -311,6 +337,7 @@ export async function registerPackageInvocations(
     via: "command" | "tool",
     incoming: Record<string, unknown> = {},
     expansion = "",
+    attached?: Attached,
   ) => {
     requireActive(item)
     const original = tools.get("subagent")
@@ -321,7 +348,7 @@ export async function registerPackageInvocations(
       item.entry.kind === "agent"
         ? item.name
         : named
-          ? (instructions().find(
+          ? (activeInstructions().find(
               (candidate) =>
                 candidate.entry.kind === "agent" &&
                 candidate.installed.key === item.installed.key &&
@@ -338,11 +365,10 @@ export async function registerPackageInvocations(
         metadata: {},
       })
     const sourceModel =
-      typeof incoming.model === "string"
-        ? incoming.model
-        : parent.model
-          ? `${parent.model.providerID}/${parent.model.id}${parent.model.variant && parent.model.variant !== "default" ? "#" + parent.model.variant : ""}`
-          : await resolvePackageModel(context, item.entry.invocation.model, input.log)
+      (typeof incoming.model === "string" ? incoming.model : undefined) ??
+      (await ownModel(item)) ??
+      (parent.model && handedOn(parent.model)) ??
+      (await suggestedPackageModel(context, item.entry.invocation.model, input.counts, input.log))
     const text = [expansion, await prepared(item, rawArguments, toolContext.sessionID, toolContext.signal)].filter(Boolean).join("\n\n")
     const forwarded: Record<string, unknown> = {
       ...incoming,
@@ -364,6 +390,7 @@ export async function registerPackageInvocations(
         if (typeof update.sessionID === "string" && !childScope) {
           childScope = bind(update.sessionID, item, text, "task")
           child = update.sessionID
+          if (attached) handed.set(child, attached)
           working.delete(child)
           if (isForeground) {
             before = (await context.session.context({ sessionID: update.sessionID as ToolContext["sessionID"] })).at(-1)?.id
@@ -397,6 +424,7 @@ export async function registerPackageInvocations(
         metadata: { sessionID: child, status: "completed", ...(note ? { partial: true } : {}) },
       }
     } finally {
+      handed.delete(child)
       turns?.stop()
     }
   }
@@ -456,12 +484,8 @@ export async function registerPackageInvocations(
       .at(-1)
   const transformAgents = (editor: AgentEditor) => {
     const lead = leadAgent()
-    for (const item of instructions()) {
+    for (const item of instructions().filter(allowed).toSorted((left, right) => preferProject(right, left))) {
       if (item.entry.kind !== "agent") continue
-      if (!allowed(item)) {
-        editor.remove(item.name)
-        continue
-      }
       input.policy.bindPackageAgent(item.name, invocationRules(item), bindings(item))
       editor.update(item.name, (agent) => {
         // A package default must be selectable as a primary agent; delegation still reaches it.
@@ -486,6 +510,8 @@ export async function registerPackageInvocations(
   // the then-current default is pinned in its metadata, and an agent-less session is switched to it so the engine stops
   // re-selecting the default per request. The engine adapter returns a session without an explicit agent to this pin.
   await context.session.hook("prompt", async (event) => {
+    Object.assign(event.prompt, handed.get(event.sessionID))
+    handed.delete(event.sessionID)
     const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
     if (!session || session.metadata?.[SESSION_DEFAULT_AGENT_KEY] !== undefined) return
     const pinned = (await context.agent.list()).data[0]?.id
@@ -494,8 +520,8 @@ export async function registerPackageInvocations(
     if (!session.agent) await context.session.switchAgent({ sessionID: event.sessionID, agent: pinned })
   })
   await context.command.transform((editor) => {
-    for (const item of instructions()) {
-      if (item.entry.kind === "agent" || !item.entry.invocation.userInvocable || !allowed(item)) continue
+    for (const item of instructions().filter(allowed).toSorted((left, right) => preferProject(right, left))) {
+      if (item.entry.kind === "agent" || !item.entry.invocation.userInvocable) continue
       editor.add({
         name: item.name,
         description: pluginInstructionDefinition(item.entry.instruction).description,
@@ -510,7 +536,7 @@ export async function registerPackageInvocations(
               undefined,
               () => allowed(item), call.signal,
             )
-            await delegate(item, invocation.prompt.text, "", frame, "command", {}, expansion)
+            await delegate(item, invocation.prompt.text, "", frame, "command", {}, expansion, attachedTo(invocation.prompt))
             return
           }
           const messageID = SessionMessage.ID.create()
@@ -530,7 +556,7 @@ export async function registerPackageInvocations(
           }
           const session = await context.session.get({ sessionID: invocation.sessionID })
           const suggestion =
-            !session.model && (await resolvePackageModel(context, item.entry.invocation.model, input.log))
+            !session.model && (await suggestedPackageModel(context, item.entry.invocation.model, input.counts, input.log))
           if (suggestion) {
             const [providerID, ...id] = suggestion.split("/")
             await context.session.switchModel({
@@ -576,14 +602,15 @@ export async function registerPackageInvocations(
               : ""
           const listed = name === "skill" ? (await context.skill.list()).data : []
           const selected = listed.find((skill) => skill.id === source)
-          const item = instructions().find(
-            (candidate) =>
-              candidate.entry.kind === (name === "skill" ? "skill" : "agent") &&
-              (candidate.name === source ||
-                (name === "skill" &&
-                  selected?.path === join(candidate.installed.pluginRoot, candidate.entry.sourcePath)) ||
-                (parent?.installed.key === candidate.installed.key && candidate.entry.sourceName === source)),
-          )
+          const matchesTool = (candidate: Instruction) =>
+            candidate.entry.kind === (name === "skill" ? "skill" : "agent") &&
+            (candidate.name === source ||
+              (name === "skill" &&
+                selected?.path === join(candidate.installed.pluginRoot, candidate.entry.sourcePath)) ||
+              (parent?.installed.key === candidate.installed.key && candidate.entry.sourceName === source))
+          const item =
+            activeInstructions().find(matchesTool) ??
+            instructions().filter(inCurrentScope).toSorted(preferProject).find(matchesTool)
           if (!item) {
             const stale = known.get((name === "skill" ? "skill" : "agent") + ":" + source.replace(/^skill--/, ""))
             if (stale) requireActive(stale)
@@ -665,8 +692,8 @@ export async function registerPackageInvocations(
   })
   await context.session.hook("context", async (event, call) => {
     // A package agent leading a top-level session gets the same prepared body, preload and call rules as a delegated child.
-    const lead = instructions().find((item) => item.entry.kind === "agent" && item.name === event.agent)
-    if (lead && allowed(lead) && !scopes.get(event.sessionID)?.has(lead.installed.key + ":" + lead.entry.id)) {
+    const lead = activeInstructions().find((item) => item.entry.kind === "agent" && item.name === event.agent)
+    if (lead && !scopes.get(event.sessionID)?.has(lead.installed.key + ":" + lead.entry.id)) {
       const session = await context.session.get({ sessionID: event.sessionID })
       if (!session.parentID) bind(event.sessionID, lead, await prepared(lead, "", event.sessionID, call.signal), "main")
     }
@@ -779,6 +806,11 @@ export async function registerPackageInvocations(
   const stopSnapshot = watchRuntimeSnapshot(input.root, changed, input.log)
   return {
     transformAgents,
+    /** {@link ownModel} of the package agent called `name`. */
+    ownModel: async (name: string) => {
+      const item = activeInstructions().find((item) => item.entry.kind === "agent" && item.name === name)
+      return item && ownModel(item)
+    },
     dispose: async () => {
       disposed = true
       events.abort()

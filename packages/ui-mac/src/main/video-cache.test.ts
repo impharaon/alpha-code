@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { publish, readPublished, withMediaLock } from "../../resources/video-mcp/cache"
-import type { VideoRuntime } from "../../resources/video-mcp/runtime"
+import { publish, readPublished, withMediaLock } from "../../../ext/resources/video-mcp/cache"
+import type { VideoRuntime } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-cache-"))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -25,7 +25,7 @@ test("published media results require complete files and matching content digest
 test("another process reopens published results without process-local state", async () => {
   const manifest = path.join(root, "restart.json")
   await publish(manifest, { sourceId: "persisted source", segments: [{ text: "completed result" }] })
-  const child = Bun.spawn([process.execPath, "--eval", 'const {readPublished}=await import(process.argv[1]);process.stdout.write(JSON.stringify(await readPublished(process.argv[2])))', path.join(import.meta.dir, "../../resources/video-mcp/cache.ts"), manifest], { stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn([process.execPath, "--eval", 'const {readPublished}=await import(process.argv[1]);process.stdout.write(JSON.stringify(await readPublished(process.argv[2])))', path.join(import.meta.dir, "../../../ext/resources/video-mcp/cache.ts"), manifest], { stdout: "pipe", stderr: "pipe" })
   const [status, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   expect(error).toBe("")
   expect(status).toBe(0)

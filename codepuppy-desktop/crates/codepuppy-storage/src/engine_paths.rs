@@ -1,20 +1,16 @@
 //! Session database and data/cache/state/config directories of the one engine (D3, AC-16, U-28).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
-use codepuppy_contracts::layout::{
-    BuildChannel, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout, XdgEnvironment,
-};
+use codepuppy_contracts::layout::{EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 
 /// Why engine storage paths could not be derived.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EngineStorageError {
     #[error("the database override must be an absolute path without `.` or `..` components")]
     OverrideNotCanonical,
-    #[error("in isolated mode the database override must stay inside the data root")]
+    #[error("the database override must stay inside the data root")]
     OverrideEscapesIsolatedRoot,
-    #[error("XDG base directories must be absolute")]
-    XdgBaseNotAbsolute,
 }
 
 /// Session database of the engine, for conversations and automation runs alike.
@@ -29,32 +25,13 @@ pub struct EngineStorageInput<'a> {
     pub database_override: Option<&'a Path>,
 }
 
-const fn channel_segment(channel: BuildChannel) -> &'static str {
-    match channel {
-        BuildChannel::Dev => "dev",
-        BuildChannel::Beta => "beta",
-        BuildChannel::Prod => "prod",
-    }
-}
-
-/// Packaged engine roots from the reported XDG variables, falling back to the XDG Base
-/// Directory defaults under `home` for every unset variable.
-pub fn engine_xdg_roots(environment: &XdgEnvironment) -> EngineStorageRoots {
-    let home = &environment.home;
-    EngineStorageRoots::Xdg {
-        data_home_base: environment.data_home.clone().unwrap_or_else(|| home.join(".local").join("share")),
-        cache_home_base: environment.cache_home.clone().unwrap_or_else(|| home.join(".cache")),
-        state_home_base: environment.state_home.clone().unwrap_or_else(|| home.join(".local").join("state")),
-    }
-}
-
 fn canonical_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path.components().all(|component| !matches!(component, Component::CurDir | Component::ParentDir))
 }
 
-/// Derives the engine storage of a data root. Isolated mode anchors every directory and the
-/// database under the data root, so a development build never opens a production database.
+/// Derives the engine storage of a data root: every directory and the database lie in it, so a
+/// development build never opens a production database.
 pub fn resolve_engine_storage_paths(input: &EngineStorageInput<'_>) -> Result<EngineStoragePaths, EngineStorageError> {
     let layout = input.layout;
     let (data_home, cache_home, state_home) = match input.roots {
@@ -62,20 +39,13 @@ pub fn resolve_engine_storage_paths(input: &EngineStorageInput<'_>) -> Result<En
             let base = layout.path(LayoutKey::Opencode);
             (base.join("data"), base.join("cache"), base.join("state"))
         }
-        EngineStorageRoots::Xdg { data_home_base, cache_home_base, state_home_base } => {
-            if ![data_home_base, cache_home_base, state_home_base].iter().all(|base| canonical_absolute(base)) {
-                return Err(EngineStorageError::XdgBaseNotAbsolute);
-            }
-            let partition = |base: &PathBuf| base.join("codepuppy").join(channel_segment(layout.layout().channel));
-            (partition(data_home_base), partition(cache_home_base), partition(state_home_base))
-        }
     };
     let data = data_home.join("opencode");
     let database = match input.database_override {
         None => data.join(DATABASE),
         Some(path) if !canonical_absolute(path) => return Err(EngineStorageError::OverrideNotCanonical),
         Some(path) => {
-            if matches!(input.roots, EngineStorageRoots::IsolatedUnderDataRoot) && !path.starts_with(layout.root()) {
+            if !path.starts_with(layout.root()) {
                 return Err(EngineStorageError::OverrideEscapesIsolatedRoot);
             }
             path.to_path_buf()
@@ -96,7 +66,7 @@ pub fn resolve_engine_storage_paths(input: &EngineStorageInput<'_>) -> Result<En
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::layout::{DataRoot, DataRootLayout};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 
     use super::*;
     use crate::layout::resolve_data_layout;
@@ -145,55 +115,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(accepted.database, inside);
-    }
-
-    #[test]
-    fn xdg_mode_partitions_by_channel() {
-        let roots = EngineStorageRoots::Xdg {
-            data_home_base: PathBuf::from("/home/u/.local/share"),
-            cache_home_base: PathBuf::from("/home/u/.cache"),
-            state_home_base: PathBuf::from("/home/u/.local/state"),
-        };
-        let dev = layout("/tmp/cp-dev", BuildChannel::Dev);
-        let prod = layout("/tmp/cp-prod", BuildChannel::Prod);
-        let a =
-            resolve_engine_storage_paths(&EngineStorageInput { layout: &dev, roots: &roots, database_override: None })
-                .unwrap();
-        let b =
-            resolve_engine_storage_paths(&EngineStorageInput { layout: &prod, roots: &roots, database_override: None })
-                .unwrap();
-        assert_eq!(a.data_home, Path::new("/home/u/.local/share/codepuppy/dev"));
-        assert_ne!(a.database, b.database);
-        let relative = EngineStorageRoots::Xdg {
-            data_home_base: PathBuf::from("rel"),
-            cache_home_base: PathBuf::from("/c"),
-            state_home_base: PathBuf::from("/s"),
-        };
-        assert_eq!(
-            resolve_engine_storage_paths(&EngineStorageInput {
-                layout: &dev,
-                roots: &relative,
-                database_override: None
-            }),
-            Err(EngineStorageError::XdgBaseNotAbsolute)
-        );
-    }
-
-    #[test]
-    fn unset_xdg_variables_fall_back_under_home() {
-        let environment = XdgEnvironment {
-            home: PathBuf::from("/home/u"),
-            data_home: None,
-            cache_home: Some(PathBuf::from("/fast/cache")),
-            state_home: None,
-        };
-        assert_eq!(
-            engine_xdg_roots(&environment),
-            EngineStorageRoots::Xdg {
-                data_home_base: PathBuf::from("/home/u/.local/share"),
-                cache_home_base: PathBuf::from("/fast/cache"),
-                state_home_base: PathBuf::from("/home/u/.local/state"),
-            }
-        );
     }
 }

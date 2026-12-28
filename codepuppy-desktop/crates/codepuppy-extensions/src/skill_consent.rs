@@ -180,6 +180,8 @@ pub enum AnswerRefused<E> {
 struct Observed {
     seen: SeenSkill,
     digest: Option<SkillDigest>,
+    /// What the user agreed to, as the ledger said last.
+    consented: Option<Sha256Digest>,
     revision: u64,
     /// A consent was withdrawn since the user last gave one.
     withdrawn: bool,
@@ -188,9 +190,9 @@ struct Observed {
 }
 
 impl Observed {
-    fn state(&self, consented: Option<&Sha256Digest>) -> ConsentState {
+    fn state(&self) -> ConsentState {
         let Some(digest) = self.digest.clone() else { return ConsentState::Unbound };
-        if consented == Some(&digest.content) {
+        if self.consented == Some(digest.content) {
             ConsentState::Approved(digest)
         } else if self.withdrawn {
             ConsentState::Changed(digest)
@@ -199,8 +201,8 @@ impl Observed {
         }
     }
 
-    fn consent(&self, consented: Option<&Sha256Digest>) -> SkillConsent {
-        SkillConsent { state: self.state(consented), revision: self.revision }
+    fn consent(&self) -> SkillConsent {
+        SkillConsent { state: self.state(), revision: self.revision }
     }
 }
 
@@ -230,9 +232,10 @@ impl SkillConsents {
             revision: known.map_or(0, |known| known.revision).saturating_add(u64::from(!same)),
             withdrawn: consented.is_none() && (stale || known.is_some_and(|known| known.withdrawn)),
             put_off: known.and_then(|known| known.put_off),
+            consented,
             seen,
         };
-        let consent = current.consent(consented.as_ref());
+        let consent = current.consent();
         self.observed.insert(current.seen.key.clone(), current);
         Ok(consent)
     }
@@ -254,20 +257,23 @@ impl SkillConsents {
                 ledger.withdraw(key)?;
                 let revision = known.map_or(0, |known| known.revision).saturating_add(1);
                 let put_off = known.and_then(|known| known.put_off);
-                let current = Observed { digest: None, revision, withdrawn: true, put_off, seen: listed };
+                let current =
+                    Observed { digest: None, consented: None, revision, withdrawn: true, put_off, seen: listed };
                 self.observed.insert(key.clone(), current);
             }
             // Listing one says nothing of what it consists of: that is observed.
             Some(listed) if bound.is_none() => {
                 let (revision, withdrawn) = known.map_or((0, false), |known| (known.revision, known.withdrawn));
                 let put_off = known.and_then(|known| known.put_off);
-                self.observed
-                    .insert(key.clone(), Observed { digest: None, revision, withdrawn, put_off, seen: listed });
+                let current = Observed { digest: None, consented: None, revision, withdrawn, put_off, seen: listed };
+                self.observed.insert(key.clone(), current);
             }
             _ => {}
         }
         let consented = ledger.consented(key)?;
-        Ok(self.observed.get(key).map_or(NOTHING_SEEN, |known| known.consent(consented.as_ref())))
+        let Some(known) = self.observed.get_mut(key) else { return Ok(NOTHING_SEEN) };
+        known.consented = consented;
+        Ok(known.consent())
     }
 
     /// What was read of a skill contradicts what the user agreed to: the consent is over until they give
@@ -275,9 +281,9 @@ impl SkillConsents {
     pub fn invalidate<L: SkillConsentLedger>(&mut self, key: &SkillKey, ledger: &L) -> Result<SkillConsent, L::Error> {
         ledger.withdraw(key)?;
         let Some(known) = self.observed.get_mut(key) else { return Ok(NOTHING_SEEN) };
-        known.withdrawn = true;
+        (known.consented, known.withdrawn) = (None, true);
         known.revision = known.revision.saturating_add(1);
-        Ok(known.consent(None))
+        Ok(known.consent())
     }
 
     /// The user agrees to `content` as it was shown at `revision`.
@@ -293,10 +299,10 @@ impl SkillConsents {
         };
         let known = self.observed.get_mut(key).filter(shown).ok_or(AnswerRefused::Changed)?;
         ledger.record(key, content).map_err(AnswerRefused::Ledger)?;
-        known.withdrawn = false;
+        (known.consented, known.withdrawn) = (Some(*content), false);
         // An engine that withdrew the last consent takes this one as a new decision.
         known.revision = known.revision.saturating_add(1);
-        Ok(known.consent(Some(content)))
+        Ok(known.consent())
     }
 
     /// The user does not want to be asked about the skill as it was at `revision`. Nothing is decided.
@@ -306,20 +312,19 @@ impl SkillConsents {
         }
     }
 
-    /// The skills that wait for the user. None does while the ledger cannot tell what they decided.
-    pub fn asked<L: SkillConsentLedger>(&self, ledger: &L) -> Vec<AskedSkill> {
-        let waiting = |known: &Observed| -> Result<Option<AskedSkill>, L::Error> {
-            let state = known.state(ledger.consented(&known.seen.key)?.as_ref());
+    /// The skills that wait for the user. What the ledger said last of their decisions holds while it says nothing.
+    pub fn asked(&self) -> Vec<AskedSkill> {
+        let waiting = |known: &Observed| {
+            let state = known.state();
             if matches!(state, ConsentState::Approved(_)) || known.put_off == Some(known.revision) {
-                return Ok(None);
+                return None;
             }
             let SeenSkill { key, server_name, name, description, .. } = known.seen.clone();
             let content = known.digest.as_ref().map(|digest| digest.content);
             let changed = matches!(state, ConsentState::Changed(_));
-            Ok(Some(AskedSkill { key, server_name, name, description, changed, revision: known.revision, content }))
+            Some(AskedSkill { key, server_name, name, description, changed, revision: known.revision, content })
         };
-        let waiting: Result<Vec<_>, _> = self.observed.values().map(waiting).collect();
-        waiting.map_or_else(|_| Vec::new(), |waiting| waiting.into_iter().flatten().collect())
+        self.observed.values().filter_map(waiting).collect()
     }
 }
 

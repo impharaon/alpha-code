@@ -10,11 +10,14 @@
 //
 // The password and the first credentials arrive in the `start` message and stay in this process. Every later
 // question for credentials goes to the host: only it knows the ones that count at that moment.
+import { ChildProcess } from "node:child_process"
 import { Console } from "node:console"
 import { EventEmitter } from "node:events"
 import { writeSync } from "node:fs"
 import * as http from "node:http"
+import { constants } from "node:os"
 import { pathToFileURL } from "node:url"
+import { MessageChannel, Worker } from "node:worker_threads"
 
 const CONTROL = 1
 const STREAM_OPEN = 2
@@ -30,6 +33,8 @@ const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 const ENVELOPE_VERSION = 1
 /** The entry closes the engine within five seconds of a stop; this only catches one that does not. */
 const HOST_GONE_GRACE_MS = 6_000
+/** How often it is looked whether the host still runs. */
+const HOST_LOOK_MS = 1_000
 const ENGINE_ANSWER_MS = 5_000
 /** Bytes the host may send on a stream before this side has handed them on. */
 const WINDOW_BYTES = 256 * 1024
@@ -40,8 +45,163 @@ const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 const entry = process.argv.at(-1)
 
+// ── the end of this process ───────────────────────────────────────────────────────────────────
+
+/** A process that gets one of these is broken. By their number: `SIGIOT` is another name of `SIGABRT`. */
+const BROKEN = new Set(
+  ["SIGILL", "SIGTRAP", "SIGABRT", "SIGFPE", "SIGBUS", "SIGSEGV", "SIGSYS"].flatMap((name) => constants.signals[name] ?? []),
+)
+
+// Node has the system hand it a signal as soon as somebody listens for it, and the process then goes back to where the
+// signal came from. For one of these that is the instruction that raised it: it raises it again, on and on, and no
+// listener is ever called. So nobody is given one, whoever listens, and it ends the process as it does everywhere.
+for (const listening of process.listeners("newListener")) {
+  process.off("newListener", listening)
+  process.on("newListener", (name, listener) => {
+    if (!BROKEN.has(constants.signals[name])) listening.call(process, name, listener)
+  })
+}
+
+/**
+ * Shared shutdown coordination between main thread and watcher thread:
+ * `[0] = hostLost`, `[1] = trackedGroups`, `[2] = groupsCleaned`, `[3] = exitRequested`.
+ */
+const stateBox = new Int32Array(new SharedArrayBuffer(16))
+const { port1: watchPort, port2: workerPort } = new MessageChannel()
+const realExit = process.exit.bind(process)
+
+/**
+ * Ends this process and every detached group it started once the host is gone. Runs on a thread of
+ * its own with an unbounded group set so main-thread hangs cannot starve it, and holds process exit
+ * only while detached groups started here are being asked (`SIGTERM`) and either end or are forced
+ * (`SIGKILL`) after their full grace period. A bridge that started nothing has nobody to wait for.
+ */
+function endWithoutHost() {
+  const { receiveMessageOnPort, workerData } = require("node:worker_threads")
+  const { stateBox, host, look, grace, port } = workerData
+  const groups = new Set()
+
+  function groupAlive(pgid) {
+    if (process.platform === "win32" || pgid <= 1 || pgid === process.pid) return false
+    try {
+      process.kill(-pgid, 0)
+      return true
+    } catch (error) {
+      return error?.code !== "ESRCH"
+    }
+  }
+
+  function sendGroup(pgid, sig) {
+    if (process.platform === "win32" || pgid <= 1 || pgid === process.pid) return
+    try {
+      process.kill(-pgid, sig)
+    } catch {
+      // Already gone, or no group of its own.
+    }
+  }
+
+  function drainPort(onAdded) {
+    let packet
+    while ((packet = receiveMessageOnPort(port)) !== undefined) {
+      const msg = packet.message
+      if (msg?.add > 1 && msg.add !== process.pid) {
+        groups.add(msg.add)
+        if (onAdded) onAdded(msg.add)
+      }
+      if (msg?.check > 1 && !groupAlive(msg.check)) groups.delete(msg.check)
+    }
+  }
+
+  function pruneDead() {
+    for (const pgid of groups) {
+      if (!groupAlive(pgid)) groups.delete(pgid)
+    }
+  }
+
+  while (process.ppid === host && Atomics.load(stateBox, 0) === 0) {
+    Atomics.wait(stateBox, 0, 0, look)
+    drainPort()
+    pruneDead()
+  }
+  Atomics.store(stateBox, 0, 1)
+
+  const askedAt = new Map()
+  const askGroup = (pgid) => {
+    if (!askedAt.has(pgid)) {
+      sendGroup(pgid, "SIGTERM")
+      askedAt.set(pgid, Date.now())
+    }
+  }
+
+  drainPort()
+  pruneDead()
+  for (const pgid of groups) askGroup(pgid)
+
+  const engineDeadline = Date.now() + grace
+  const hardCeiling = engineDeadline + grace + 1_000
+  const sleep = new Int32Array(new SharedArrayBuffer(4))
+  let announcedClean = false
+
+  const announceCleaned = () => {
+    if (announcedClean) return
+    announcedClean = true
+    Atomics.store(stateBox, 2, 1)
+    Atomics.notify(stateBox, 2)
+    port.postMessage({ cleaned: true })
+  }
+
+  while (Date.now() < hardCeiling) {
+    drainPort(askGroup)
+    for (const pgid of [...groups]) {
+      if (!groupAlive(pgid)) {
+        groups.delete(pgid)
+        askedAt.delete(pgid)
+        continue
+      }
+      const sent = askedAt.get(pgid) ?? 0
+      if (Date.now() - sent >= grace) sendGroup(pgid, "SIGKILL")
+    }
+    if (groups.size === 0) {
+      announceCleaned()
+      if (Atomics.load(stateBox, 3) !== 0) return
+      if (Date.now() >= engineDeadline) break
+    }
+    Atomics.wait(sleep, 0, 0, 10)
+  }
+
+  for (const pgid of groups) sendGroup(pgid, "SIGKILL")
+  announceCleaned()
+  if (Atomics.load(stateBox, 3) !== 0) return
+  try {
+    process.kill(-process.pid, "SIGKILL")
+  } catch {
+    process.kill(process.pid, "SIGKILL")
+  }
+}
+
+const watch = new Worker(`(${endWithoutHost})()`, {
+  eval: true,
+  // None of the options of this process, among them this very script.
+  execArgv: [],
+  workerData: { stateBox, host: process.ppid, look: HOST_LOOK_MS, grace: HOST_GONE_GRACE_MS, port: workerPort },
+  transferList: [workerPort],
+})
+watch.on("error", (error) => console.error("nobody looks for the host any more:", error))
+watch.unref()
+watchPort.on("message", (msg) => {
+  if (msg?.cleaned) {
+    watch.unref()
+    watchPort.unref()
+  }
+})
+watchPort.unref()
+
 // How this process was started is no setting for the shells and servers the engine starts.
 delete process.env.ELECTRON_RUN_AS_NODE
+// Nor are the options the user has for their own programs one of this process, which some would keep from
+// starting: those it starts get them back.
+if (process.env.CODEPUPPY_NODE_OPTIONS !== undefined) process.env.NODE_OPTIONS = process.env.CODEPUPPY_NODE_OPTIONS
+delete process.env.CODEPUPPY_NODE_OPTIONS
 
 // Everything printed goes to stderr: one stray byte on stdout would break the frame stream.
 Object.defineProperty(process, "stdout", { configurable: true, get: () => process.stderr })
@@ -94,6 +254,59 @@ let notices = 0
 let namedRequests = 0
 const notice = (kind, body) => control(kind, pipeId("notice", ++notices), body)
 
+// Keep children off the binary control pipe (fd 0/1) and report every detached child process group
+// synchronously to the host so connectors, plug-in hosts and commands always end with the engine.
+const spawnChild = ChildProcess.prototype.spawn
+
+function safeStdioEntry(entry, index) {
+  if (entry === "inherit") return index === 0 ? "ignore" : index === 1 ? 2 : "inherit"
+  if (entry === 0 || entry === process.stdin || (entry && typeof entry === "object" && entry.fd === 0)) {
+    return "ignore"
+  }
+  if (entry === 1 || (entry && typeof entry === "object" && entry.fd === 1)) return 2
+  return entry
+}
+
+function safeStdio(stdio) {
+  if (stdio === "inherit") return ["ignore", 2, 2]
+  if (!Array.isArray(stdio)) return stdio
+  let changed = false
+  const mapped = stdio.map((entry, index) => {
+    const next = safeStdioEntry(entry, index)
+    if (next !== entry) changed = true
+    return next
+  })
+  return changed ? mapped : stdio
+}
+
+ChildProcess.prototype.spawn = function spawnTracked(options) {
+  const stdio = safeStdio(options?.stdio)
+  const next = stdio === options?.stdio ? options : { ...options, stdio }
+  const result = spawnChild.call(this, next)
+  if (Number.isInteger(this.pid) && this.pid > 0) {
+    const pid = this.pid
+    const pgid = next?.detached ? pid : undefined
+    if (pgid !== undefined && process.platform !== "win32") {
+      Atomics.add(stateBox, 1, 1)
+      watchPort.postMessage({ add: pgid })
+      this.once("close", () => watchPort.postMessage({ check: pgid }))
+    }
+    if (generation !== undefined && !leaving) {
+      try {
+        notice("engine.process-group", pgid !== undefined ? { pid, pgid, event: "start" } : { pid, event: "start" })
+      } catch {}
+      this.once("exit", () => {
+        if (generation !== undefined && !leaving && Atomics.load(stateBox, 0) === 0) {
+          try {
+            notice("engine.process-group", { pid, event: "exit" })
+          } catch {}
+        }
+      })
+    }
+  }
+  return result
+}
+
 // ── the engine this process runs ──────────────────────────────────────────────────────────────
 
 let start
@@ -145,8 +358,11 @@ async function announceReady(message) {
 
 let beating = false
 
-/** The entry beats before the engine listens, too: a beat the engine cannot answer is not one. */
-async function beat() {
+/**
+ * The entry beats before the engine listens, too: a beat the engine cannot answer is not one. `refusals` are the plugins
+ * it would not run, and `revision` is the published list of packages it goes by.
+ */
+async function beat({ refusals, revision }) {
   if (beating) return
   beating = true
   try {
@@ -154,6 +370,8 @@ async function beat() {
     notice("engine.heartbeat", {
       monotonicMs: Math.floor(performance.now()),
       activeTurns: Object.keys(active.data).length,
+      refusals,
+      revision,
     })
   } catch {
     // Said by the missing beat.
@@ -186,7 +404,7 @@ port.on("newListener", (event) => {
 })
 
 /** Answers to requests of the host carry the host's own id. */
-const ANSWERS_THE_HOST = new Set(["write-probe-result", "project-config-view-reply"])
+const ANSWERS_THE_HOST = new Set(["write-probe-result"])
 
 /**
  * Messages that have a member of their own named like one of the envelope's. Each travels whole, both ways, as the
@@ -196,6 +414,7 @@ const WHOLE = new Set([
   "codepuppy.hub.install.request",
   "codepuppy.network.attached",
   "codepuppy.network.snapshot",
+  "codepuppy.reload.report",
   "codepuppy.reload.request",
   "codepuppy.video.understand",
   "codepuppy.video.understand.reply",
@@ -227,7 +446,7 @@ port.postMessage = (message) => {
     case "error":
       return fail("engine-start-failed", message.error?.message)
     case "engine.heartbeat":
-      return void beat()
+      return void beat(message)
     case "stopped":
       return // The exit that follows says so.
   }
@@ -235,7 +454,7 @@ port.postMessage = (message) => {
   if (ANSWERS_THE_HOST.has(type)) return control(type, Number(message.id), message)
   // Its string stays in the message, and the answer brings it back.
   if (typeof message.id === "string") return control(type, pipeId("named", ++namedRequests), message)
-  if (!Number.isSafeInteger(message.id)) return notice(type, message)
+  if (!Number.isSafeInteger(message.id)) return notice(type, WHOLE.has(type) ? { message } : message)
   const id = pipeId(type.split(".", 2).join("."), message.id)
   if (WHOLE.has(type)) return control(type, id, { message: { ...message, id } })
   if (type === "codepuppy.skill-consent.request") return control(type, id, { ...hexSkill(message), id })
@@ -377,7 +596,10 @@ function onStream(listener) {
 
 globalThis.__codepuppyPipeStreams = { openStream, onStream }
 
-/** The port `connector-launch-sidecar.ts` reaches a container through: one message per line. */
+/**
+ * The port `connector-launch-sidecar.ts` reaches a container through: one message per line. A line that begins with a
+ * zero byte is the host's own and says how the container ended (`containers.rs`); no message of a connector has one.
+ */
 function linePort(stream) {
   const lines = new EventEmitter()
   let line = []
@@ -394,7 +616,9 @@ function linePort(stream) {
       data = data.subarray(at + 1)
       line = []
       size = 0
-      if (message.trim()) lines.emit("message", { data: { message } })
+      const own = message.lastIndexOf("\0")
+      if (own >= 0) lines.emit("message", { data: { end: JSON.parse(message.slice(own + 1)) } })
+      else if (message.trim()) lines.emit("message", { data: { message } })
     }
     line.push(data)
     size += data.length
@@ -431,7 +655,11 @@ function receiveStream(kind, payload) {
 
 // ── reading ───────────────────────────────────────────────────────────────────────────────────
 
+let halted = false
+
 function broken(what) {
+  halted = true
+  process.stdin.pause()
   fail("pipe-protocol", what)
   process.exit(1)
 }
@@ -573,8 +801,6 @@ function receiveControl(payload) {
     }
     case "write-probe":
       return deliver({ type: kind, id: requestId, directory: body.directory })
-    case "project-config-view":
-      return deliver({ type: kind, id: String(requestId), directory: body.directory })
     default:
       return deliver({ type: kind, ...body })
   }
@@ -588,11 +814,31 @@ function receive(kind, payload) {
 
 let leaving = false
 
-/** The host is gone, so nothing here may outlive it: the entry closes the engine, or is ended. */
+process.exit = function guardedExit(code = 0) {
+  const normalized = Number.isInteger(code) ? code : Number(process.exitCode) || 0
+  // A bridge that started no detached group has nobody to wait for; what went wrong is already written out.
+  if (Atomics.load(stateBox, 1) === 0 || Atomics.load(stateBox, 2) !== 0) return realExit(normalized)
+  Atomics.store(stateBox, 3, 1)
+  Atomics.store(stateBox, 0, 1)
+  Atomics.notify(stateBox, 0)
+  Atomics.wait(stateBox, 2, 0, HOST_GONE_GRACE_MS + 1_500)
+  return realExit(normalized)
+}
+
+/** The host is gone, so nothing here may outlive it: descendants are asked first, and the entry closes. */
 function hostGone() {
   if (leaving) return
   leaving = true
-  setTimeout(() => process.exit(0), HOST_GONE_GRACE_MS).unref()
+  Atomics.store(stateBox, 0, 1)
+  Atomics.notify(stateBox, 0)
+  if (Atomics.load(stateBox, 1) > 0 && Atomics.load(stateBox, 2) === 0) {
+    watch.ref()
+    watchPort.ref()
+    if (Atomics.load(stateBox, 2) !== 0) {
+      watch.unref()
+      watchPort.unref()
+    }
+  }
   for (const stream of [...streams.values()]) stream.end("generation-ended")
   deliver({ type: "stop" })
 }
@@ -600,8 +846,9 @@ function hostGone() {
 let unread = Buffer.alloc(0)
 
 process.stdin.on("data", (chunk) => {
+  if (halted) return
   unread = unread.length === 0 ? chunk : Buffer.concat([unread, chunk])
-  while (unread.length >= HEADER_BYTES) {
+  while (!halted && unread.length >= HEADER_BYTES) {
     const length = unread.readUInt32BE(1)
     if (length > MAX_PAYLOAD_BYTES) return broken(`a frame of ${length} bytes`)
     const end = HEADER_BYTES + length

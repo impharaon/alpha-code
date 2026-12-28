@@ -298,8 +298,18 @@ fn all_inside(facts: &ApprovalFacts) -> bool {
 
 // ── probes (raise-only) ────────────────────────────────────────────────────────────────────
 
-/// Path segments that hold credentials: reading them is credential probing.
-const CREDENTIAL_SEGMENTS: [&str; 3] = [".ssh", ".gnupg", ".aws"];
+/// Folders that hold credentials, by the parts of their paths that tell them: reading them is credential probing. The
+/// extension of the engine knows their files (`packages/schema/src/codepuppy-protected-files.ts`).
+const CREDENTIAL_FOLDERS: [&[&str]; 8] = [
+    &[".ssh"],
+    &[".gnupg"],
+    &[".aws"],
+    &[".azure"],
+    &[".kube"],
+    &[".docker"],
+    &[".config", "gcloud"],
+    &["Library", "Keychains"],
+];
 /// System files that hold accounts or credentials.
 const SYSTEM_CREDENTIAL_PATHS: [&str; 3] = ["/etc/passwd", "/etc/shadow", "/etc/sudoers"];
 /// Path segments whose change persists code or weakens security: shell start-up files, login
@@ -320,15 +330,15 @@ const PERSISTENCE_SEGMENTS: [&str; 12] = [
 ];
 
 /// Whether a resource names credentials, or — for anything but a read — a place whose change
-/// persists code (`.git/hooks`, `.git/config`, start-up files).
-fn sensitive_path(resource: &str, reading: bool) -> bool {
+/// persists code (`.git/hooks`, `.git/config`, start-up files). Nobody opens one by a guess.
+pub fn sensitive_path(resource: &str, reading: bool) -> bool {
     let path = slashed(resource);
     if SYSTEM_CREDENTIAL_PATHS.iter().any(|system| path.contains(system)) {
         return true;
     }
     let segments: Vec<&str> =
         path.split(|ch: char| ch == '/' || ch.is_whitespace() || ch == '"' || ch == '\'').collect();
-    if segments.iter().any(|segment| CREDENTIAL_SEGMENTS.contains(segment)) {
+    if CREDENTIAL_FOLDERS.iter().any(|folder| segments.windows(folder.len()).any(|parts| parts == *folder)) {
         return true;
     }
     if reading {
@@ -456,6 +466,56 @@ pub fn classify_risk(facts: &ApprovalFacts) -> RiskClassification {
             Low
         };
     base.max(probed)
+}
+
+/// The request metadata key carrying the engine extension's risk classification (`packages/ext/src/policy/risk.ts`).
+pub const RISK_METADATA_KEY: &str = "codepuppyRisk";
+
+const RISK_KINDS: [&str; 14] = [
+    "workspace-read",
+    "workspace-write",
+    "external-path",
+    "network-read",
+    "network-egress",
+    "exfiltration",
+    "credential-probing",
+    "security-weakening",
+    "destructive",
+    "shell",
+    "third-party-tool",
+    "delegation",
+    "session-internal",
+    "unknown",
+];
+
+/// Reads the engine extension's `metadata.codepuppyRisk` classification (`readRiskClassification` of
+/// `packages/ext/src/policy/risk.ts`), mapping its level (`low`, `medium`, `high`, `critical`) onto
+/// [`RiskClassification`]. Missing or malformed metadata returns `None`.
+pub fn risk_from_metadata(metadata: &serde_json::Value) -> Option<RiskClassification> {
+    let value = metadata.get(RISK_METADATA_KEY)?.as_object()?;
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let kind = value.get("kind").and_then(serde_json::Value::as_str)?;
+    if !RISK_KINDS.contains(&kind) {
+        return None;
+    }
+    if !value.get("rules").is_some_and(serde_json::Value::is_array) {
+        return None;
+    }
+    match value.get("level").and_then(serde_json::Value::as_str)? {
+        "low" => Some(RiskClassification::Low),
+        "medium" => Some(RiskClassification::Mid),
+        "high" | "critical" => Some(RiskClassification::High),
+        _ => None,
+    }
+}
+
+/// The risk shown on an approval card: the engine extension's `metadata.codepuppyRisk` is the single
+/// judge; [`classify_risk`] is used only when the request carries no valid classification (such as
+/// host-held egress connections).
+pub fn effective_risk(facts: &ApprovalFacts, declared: Option<RiskClassification>) -> RiskClassification {
+    declared.unwrap_or_else(|| classify_risk(facts))
 }
 
 #[cfg(test)]

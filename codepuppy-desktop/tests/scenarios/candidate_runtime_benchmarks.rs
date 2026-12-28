@@ -42,12 +42,13 @@ use codepuppy_contracts::entities::{EnginePurpose, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
 use codepuppy_engine::{ConnectorState, EngineTraffic, ManagedEngineProcess};
+use codepuppy_extensions::preinstalled::seeded;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
@@ -214,6 +215,16 @@ fn machine(order: &Order, clock: &Arc<RunningClock>) -> Machine {
     Machine::over(world, clock.clone(), order.starts)
 }
 
+/// The packages that come with the application of `machine`, as the list inside it names them. The engine of this
+/// repository comes with none.
+fn preinstalled(machine: &Machine) -> Vec<String> {
+    if machine.source == "repository" {
+        return Vec::new();
+    }
+    let list = std::fs::read(machine.install.entry.with_file_name("catalog-v2").join("preinstall-seed.json"));
+    seeded(&list.unwrap()).unwrap().into_iter().map(|package| package.id).collect()
+}
+
 fn started_file(order: &Order) -> PathBuf {
     order.folder.join("work").join("connectors-started")
 }
@@ -233,7 +244,7 @@ fn in_the_folder(machine: &Machine, rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Workspace);
     if element(rt, "workspace/folder-input").is_some() {
         fill(rt, "workspace/folder-input", machine.world.directory().as_str());
-        press(rt, "workspace/choose");
+        press(rt, "workspace/open-folder");
     }
     let open = |rt: &Runtime<WindowShell>| Some(host_of(rt).chat(id_of(rt))?.directory);
     until(rt, "the folder", |rt| open(rt) == Some(machine.world.directory()));
@@ -464,6 +475,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let since = |at: Instant| clock.since(spawned, at);
     let machine = machine(order, &clock);
     let stand_ins = Instant::now();
+    let earlier = Earlier::look().unwrap();
     let (host, activator) = machine.start();
     let mut rt = host.open_window(Surface::Models).headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
@@ -474,8 +486,13 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     press_only(&mut rt, Surface::Settings.tab_key());
     let input_ready = Instant::now();
     assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Settings);
-    until(&mut rt, "the restore", |rt| host_of(rt).schedule_l2_restore() && host_of(rt).pending_background_jobs() == 0);
+    // The engine is asked for as soon as that is read, and nobody waits for it either.
+    until(&mut rt, "the restore", |rt| host_of(rt).schedule_l2_restore());
     let restored = Instant::now();
+    until_within(&mut rt, ENGINE_PATIENCE, "the engine", |_| {
+        activator.process(EnginePurpose::Interactive).is_some_and(|process| process.connection().is_some())
+    });
+    until(&mut rt, "what it is asked first", |rt| host_of(rt).pending_background_jobs() == 0);
     let scans_at_restore = host.manifest_scans();
 
     let mut counted = Counted { report: RuntimeInvariantReport::default(), seen: Map::new() };
@@ -488,20 +505,15 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let signed_in = account(&host);
     assert_eq!(signed_in.0.as_deref(), Some(SUBJECT), "the start brought the sign-in back");
 
-    // The picker is what needs the engine first: it shows the catalog the last engine left at once, and has
-    // the next one started to say which models there are now.
-    assert_eq!(host.resource_states(ResourceKind::Engine), [], "nothing so far needed an engine");
+    // The picker shows the catalog the last engine left at once.
+    assert_eq!(engine_asked_for(&host), [ActivationReason::Prewarm], "nothing so far needed an engine");
     go(&mut rt, Surface::Models);
-    let earlier = Earlier::look().unwrap();
     let picker = Instant::now();
     press_only(&mut rt, "models/picker");
     until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });
     let offered = Instant::now();
-    until_within(&mut rt, ENGINE_PATIENCE, "the engine", |_| {
-        activator.process(EnginePurpose::Interactive).is_some_and(|process| process.connection().is_some())
-    });
     let process = activator.process(EnginePurpose::Interactive).unwrap();
     assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
     let port = port_of(&process);
@@ -543,12 +555,14 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     }
 
     let working = resources();
-    let package = |name: String| host.package_state(&pid(&format!("acme:{name}")), &InstallScope::Global).is_some();
+    let is_installed = |id: &str| host.package_state(&pid(id), &InstallScope::Global).is_some();
     let installed = json!({
-        "plugins": numbered(|index| package(format!("plugin-{index}"))),
-        "connectors": numbered(|index| package(format!("connector-{index}"))),
+        "plugins": numbered(|index| is_installed(&format!("acme:plugin-{index}"))),
+        "connectors": numbered(|index| is_installed(&format!("acme:connector-{index}"))),
         "providers": host.models_snapshot().custom_providers.map_or(0, |list| list.entries().len()),
     });
+    let preinstalled = preinstalled(&machine);
+    let there: Vec<_> = preinstalled.iter().filter(|id| is_installed(id)).collect();
     let handle = process.connection().unwrap();
     let known = numbered(|index| matches!(handle.connector(&format!("connector-{index}"), None), Ok(Some(_))));
     count_unused(&mut counted, "working", &host, &machine);
@@ -581,8 +595,8 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     // Nobody uses the engine for longer than its limit.
     let asked_keys = machine.world.keys.asked();
     let [http, extension, admitted] = [
-        (picker, StartupMilestone::EngineHttpReady),
-        (picker, StartupMilestone::ExtensionActivated),
+        (restored, StartupMilestone::EngineHttpReady),
+        (restored, StartupMilestone::ExtensionActivated),
         (first.pressed, StartupMilestone::FirstMessageAdmitted),
     ]
     .map(|(from, milestone)| {
@@ -627,9 +641,11 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let measured = json!({
         "engine": { "source": machine.source, "entry": machine.install.entry },
         "population": { "plugins": order.plugins, "connectors": order.connectors, "providers": order.providers },
+        "preinstalled": preinstalled,
         // What the application had, and what the engine and the packages themselves say of it.
         "found": {
             "installed": installed,
+            "preinstalled": there,
             "connectorsKnownToTheEngine": known,
             "connectorsStarted": started,
         },
@@ -815,10 +831,17 @@ fn a_run_measures_every_duration_and_counts_every_invariant_as_zero() {
         }
     }
     let installed = json!({ "plugins": 3, "connectors": 2, "providers": 2 });
-    let found = json!({ "installed": installed, "connectorsKnownToTheEngine": 2, "connectorsStarted": 0 });
+    let preinstalled = &measured["preinstalled"];
+    let found = json!({
+        "installed": installed,
+        "preinstalled": preinstalled,
+        "connectorsKnownToTheEngine": 2,
+        "connectorsStarted": 0,
+    });
     assert_eq!(measured["found"], found);
     assert_eq!(measured["connections"]["engine"]["eventStreams"], json!(1));
-    assert_eq!(measured["counters"]["manifestScans"], json!(5), "each package is read once");
+    let packages = 3 + 2 + preinstalled.as_array().unwrap().len();
+    assert_eq!(measured["counters"]["manifestScans"], json!(packages), "each package is read once");
     let engine = &measured["enginePermission"];
     println!("engine.permission.v1: {engine}");
     let steps = engine["stepsMs"].as_array().unwrap();

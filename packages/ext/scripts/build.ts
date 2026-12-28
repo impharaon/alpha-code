@@ -15,6 +15,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { TOOL_TEXT } from "../src/context-injection"
+import { PACKAGE_MANAGER_SCANNER, packageManagerScannerCode } from "./package-manager-build"
 
 const pkgDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 // `dist/` is where the desktop takes it from; `--out` is for a build that shares nothing with another one.
@@ -49,6 +50,14 @@ const result = await Bun.build({
         build.onResolve({ filter: /^jsonc-parser$/ }, (args) => ({
           path: Bun.resolveSync("jsonc-parser/lib/esm/main.js", path.dirname(args.importer)),
         }))
+      },
+    },
+    {
+      // What a shell command starts of the package managers is read by the scanner the permissions of the engine go by.
+      name: "codepuppy:package-manager-scanner",
+      setup(build) {
+        build.onResolve({ filter: new RegExp(`^${PACKAGE_MANAGER_SCANNER}$`) }, (args) => ({ path: args.path, namespace: "scanner" }))
+        build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
       },
     },
   ],

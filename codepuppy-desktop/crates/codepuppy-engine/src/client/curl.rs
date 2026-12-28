@@ -64,6 +64,8 @@ pub(super) enum RunLimit {
     Total(Duration),
     /// Only silence ends it.
     Idle(Duration),
+    /// Only its answer or its caller ends it.
+    Unlimited,
 }
 
 /// A running exchange: its response, and the tool that is still delivering it.
@@ -108,6 +110,7 @@ fn config(client: &EngineHttpClient, tool: &CurlTool, request: &EngineRequest, l
             option("speed-limit", "1")?;
             option("speed-time", &idle.as_secs().max(1).to_string())?;
         }
+        RunLimit::Unlimited => {}
     }
     for (name, value) in client.headers(request) {
         option("header", &format!("{name}: {value}"))?;

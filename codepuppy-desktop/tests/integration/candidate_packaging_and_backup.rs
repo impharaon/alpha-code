@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::thread;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, ManualClock};
@@ -153,7 +153,7 @@ fn every_channel_starts_on_a_clean_owner_only_root_of_its_own() {
         assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 14, "{channel:?}: a first run");
         assert_eq!(host.account_snapshot().unwrap().account, None, "{channel:?}: nobody is signed in");
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/followup-steer");
+        press(&mut rt, "settings/followup#1");
         go(&mut rt, Surface::Account);
         sign_in(&world, &mut rt, "account/sign-in", "acct_a");
         host.shutdown(PATIENCE);
@@ -325,11 +325,9 @@ fn hourly(world: &World, id: &str, prompt: &str) -> AutomationTask {
         prompt: prompt.to_owned(),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: world.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -404,7 +402,7 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
         sign_in(&world, &mut rt, "account/sign-in", "acct_native");
         go(&mut rt, Surface::Settings);
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/followup-steer");
+        press(&mut rt, "settings/followup#1");
         host.shutdown(PATIENCE);
         drop((rt, host));
 
@@ -489,13 +487,12 @@ fn go_on_working_in_a_shared_home() {
     let ledger = ledger_at(&resolve_data_layout(&world.root.layout()).unwrap());
     ledger.recover_incomplete_transactions(UtcTimestamp::from_epoch_millis(NOW)).unwrap();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-appearance");
     // To a size that neither client begins with.
-    (14..20).for_each(|_| press(&mut rt, "settings/font-size-increase"));
+    (14..20).for_each(|_| press(&mut rt, "settings/font-size:more"));
     // Bounded, so nothing goes on without the script.
     for change in 1..=if shared.is_some() { 2_000 } else { 3 } {
         let (button, size) =
-            if change % 2 == 1 { ("settings/font-size-increase", 21) } else { ("settings/font-size-decrease", 20) };
+            if change % 2 == 1 { ("settings/font-size:more", 21) } else { ("settings/font-size:less", 20) };
         press(&mut rt, button);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, size);
         install_into(&ledger, &format!("native-{change}"));

@@ -7,12 +7,13 @@ use codepuppy_contracts::models::{
 };
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
-use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
+use codepuppy_ui::{Choice, Command, DrawnFor, Message, Node, UiIntent};
 
 pub mod form;
 pub mod picker;
+pub mod providers;
 
-pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
+pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem, FormSeen, StoredPart};
 pub use picker::{
     ADD_CUSTOM_PROVIDER_COMMAND, ByokProviderRow, CustomProviderRow, PickerAction, PickerProps, PickerRow,
     RecoveryLink, SEARCH_KEY, SearchEdit, edit_search, matches_query,
@@ -31,8 +32,9 @@ const LIST_KEYS: [(ModelSource, &str, &str); 3] = [
 ];
 
 /// Readiness of the engine registration facts as decided by the models domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Readiness {
+    #[default]
     Loading,
     Ready,
 }
@@ -50,6 +52,8 @@ pub struct ModelRow {
 pub enum SendNotice {
     /// It waits to be sent: for the engine, or until it is known which models there are.
     Held,
+    /// It waits for the end of a command.
+    Follows,
     /// The send was stopped before the transport: the models domain has no executable target.
     Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
@@ -63,6 +67,10 @@ pub enum SendNotice {
     NodeMissing,
     /// The application lacks its engine or a part of it, which only another installation brings back.
     EngineIncomplete,
+    /// The engine would change the chats of an older one, and they could not be copied before; nothing was sent.
+    ChatsNotCopied,
+    /// The engine did not say whether the message calls a command; nothing was sent.
+    CommandUnread,
     /// The engine definitely refused it; the draft is kept.
     Rejected(DefiniteSendError),
     /// The outcome is unknown and is checked read-only; it is never resent automatically.
@@ -75,6 +83,8 @@ pub struct ViewProps {
     pub rows: Vec<ModelRow>,
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
+    /// The selected model is one of a provider whose key the user has not entered, or not any more.
+    pub misses_key: bool,
     pub preflight: Option<PreflightBlockReason>,
     pub picker_open: bool,
     /// The draft of this window, workspace and session, verbatim.
@@ -107,6 +117,31 @@ pub enum FeatureAction {
     Reconcile,
     /// What a control of the open searchable picker asks for.
     Picker(PickerAction),
+    /// What a control of the page 「模型与服务商」 asks for.
+    Providers(providers::ProvidersAction),
+}
+
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Send | Self::SendWith(_) => &[DrawnFor::Account, DrawnFor::Chat],
+            Self::Select(_) | Self::AppendDraft(_) | Self::DeleteBackward => &[DrawnFor::Chat],
+            Self::Picker(action) => action.depends_on(),
+            Self::Providers(action) => action.depends_on(),
+            Self::TogglePicker | Self::Reconcile => &[],
+        }
+    }
+}
+
+/// Whether `action` is a picker form save pressed against a drawn `FormSeen` that no longer matches `current`.
+pub fn is_stale_picker_save(
+    drawn: &ViewProps,
+    current: Option<&CustomProviderForm>,
+    action: Option<&FeatureAction>,
+) -> bool {
+    matches!(action, Some(FeatureAction::Picker(PickerAction::SaveCustomProvider | PickerAction::SaveByokKey)))
+        && drawn.picker.as_ref().and_then(|p| p.form.as_ref()).map(|f| f.seen) != current.map(|f| f.seen)
 }
 
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {
@@ -118,11 +153,12 @@ fn drawn_picker(props: &ViewProps) -> Option<&PickerProps> {
     props.picker.as_ref().filter(|_| props.picker_open)
 }
 
-fn notice_node(notice: SendNotice) -> Node {
+fn notice_node(notice: SendNotice, misses_key: bool) -> Node {
     match notice {
         SendNotice::Held => Node::Notice { key: "models/send-held", message: Message::ConversationHeld.key() },
+        SendNotice::Follows => Node::Notice { key: "models/send-held", message: Message::ConversationFollows.key() },
         SendNotice::Blocked(reason) => {
-            Node::Alert { key: "models/send-blocked", message: Message::send_block(reason).key() }
+            Node::Alert { key: "models/send-blocked", message: Message::send_block(reason, misses_key).key() }
         }
         SendNotice::EngineOffline => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineOffline.key() }
@@ -138,6 +174,12 @@ fn notice_node(notice: SendNotice) -> Node {
         }
         SendNotice::EngineIncomplete => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineIncomplete.key() }
+        }
+        SendNotice::ChatsNotCopied => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationChatsNotCopied.key() }
+        }
+        SendNotice::CommandUnread => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationCommandUnread.key() }
         }
         SendNotice::Rejected(error) => {
             Node::Alert { key: "models/send-rejected", message: Message::send_rejected(error).key() }
@@ -186,8 +228,10 @@ pub fn view(props: &ViewProps) -> Node {
         children.push(Node::Text { key: "models/selected", text: name });
     }
     if let Some(reason) = props.selected_invalid {
-        children
-            .push(Node::Notice { key: "models/selected-invalid", message: Message::selected_invalid(reason).key() });
+        children.push(Node::Notice {
+            key: "models/selected-invalid",
+            message: Message::send_block(SendBlockReason::Selected(reason), props.misses_key).key(),
+        });
     }
     if let Some(reason) = props.preflight {
         children.push(Node::Notice { key: "models/preflight", message: Message::preflight(reason).key() });
@@ -218,7 +262,7 @@ pub fn view(props: &ViewProps) -> Node {
     }
     children.push(Node::Notice { key: "models/followup", message: Message::status_followup(props.followup).key() });
     if let Some(notice) = props.notice {
-        children.push(notice_node(notice));
+        children.push(notice_node(notice, props.misses_key));
         // An open picker already offers it next to the same reason.
         if let (SendNotice::Blocked(_), None, Some(link)) = (notice, drawn_picker(props), props.recovery) {
             children.push(picker::recovery_node(RECOVERY_KEY, link));
@@ -255,7 +299,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let row = rows_of(props, *source).nth(index)?;
             row.selectable.then(|| FeatureAction::Select(row.key.clone()))
         }
-        UiIntent::Placed { .. } => None,
+        UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 
@@ -289,6 +333,7 @@ mod tests {
             ],
             selected: Some(key(ModelSource::Byok, "deepseek-byok", "deepseek-chat")),
             selected_invalid: None,
+            misses_key: false,
             preflight: Some(PreflightBlockReason::ByokNotRegistered),
             picker_open: true,
             draft: String::from("请帮我验证五层原生架构"),

@@ -705,10 +705,8 @@ impl SidecarAnswers {
     /// run. Returns whether the host could take it in.
     pub fn engine_says(&self, admitted: &AdmittedAnswer, engine: EngineGeneration, beat: &EngineHeartbeat) -> bool {
         self.take_in(admitted, |host| {
-            beat.refusals.iter().fold(host.list_read(engine, beat.revision), |is_news, one| {
-                let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
-                host.code_refused(engine, code, one.code) || is_news
-            })
+            let is_read = host.list_read(engine, beat.revision);
+            host.code_refused_now(engine, &beat.refusals) || is_read
         })
     }
 

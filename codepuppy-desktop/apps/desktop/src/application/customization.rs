@@ -4593,6 +4593,23 @@ mod tests {
         let key = &PackageKey { id, scope: InstallScope::Global };
         desk.runs_engine(&rt);
         let load = load_request(&desk, key);
+        let list = desk.published()["revision"].as_u64().unwrap();
+        let shows = |rt: &mut Runtime<WindowShell>, list: Option<u64>, not_run: &[PluginRefusal]| {
+            desk.launcher.engine.lock().unwrap().as_ref().unwrap().keeps_saying(list, not_run);
+            settle(rt);
+            state(rt, key)
+        };
+        let refused = PluginRefusal {
+            package_id: key.id.clone(),
+            scope_key: String::new(),
+            entry_id: load.entry_id.clone(),
+            directory: "/projects/one".to_owned(),
+            code: HostCodeError::IntegrityMismatch,
+        };
+        let in_it = std::slice::from_ref(&refused);
+        assert_eq!(shows(&mut rt, Some(list), in_it), Some(PackageRuntimeState::NotLoaded));
+        assert_eq!(shows(&mut rt, Some(list), &[]), Some(PackageRuntimeState::Active), "nobody said that it runs");
+
         let answers = host(&rt).sidecar_answers();
         let engine = AskingEngine { generation: desk.launcher.present().unwrap(), ..engine() };
         let admitted = answers.answer(&engine, &SidecarInbound::HostCodeBegin(load.clone()));
@@ -4603,23 +4620,10 @@ mod tests {
         let settled = HostCodeSettleRequest { request_id, attempt_id, outcome };
         answers.answer(&engine, &SidecarInbound::HostCodeSettle(settled)).unwrap();
 
-        let list = desk.published()["revision"].as_u64().unwrap();
-        let shows = |rt: &mut Runtime<WindowShell>, list: Option<u64>, not_run: &[PluginRefusal]| {
-            desk.launcher.engine.lock().unwrap().as_ref().unwrap().keeps_saying(list, not_run);
-            settle(rt);
-            state(rt, key)
-        };
         assert_eq!(shows(&mut rt, Some(list - 1), &[]), Some(PackageRuntimeState::Active), "it read what was before");
         assert_eq!(shows(&mut rt, Some(list), &[]), Some(PackageRuntimeState::Works));
         assert_eq!(shows(&mut rt, None, &[]), Some(PackageRuntimeState::Active), "it can read none any more");
-        let refused = PluginRefusal {
-            package_id: key.id.clone(),
-            scope_key: String::new(),
-            entry_id: load.entry_id.clone(),
-            directory: "/projects/one".to_owned(),
-            code: HostCodeError::IntegrityMismatch,
-        };
-        let in_it = std::slice::from_ref(&refused);
+        // Said before that load, and taken in after it: the next sign of life puts it right.
         assert_eq!(shows(&mut rt, Some(list), in_it), Some(PackageRuntimeState::NotLoaded));
 
         // While somebody else is at the packages, the thread that reads the engine's pipe does not wait for them, and
@@ -4636,8 +4640,7 @@ mod tests {
         });
         assert_eq!(said.recv_timeout(PATIENCE), Ok(()), "it waits");
         drop(is_busy);
-        shows(&mut rt, Some(list + 2), &[]);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::NotLoaded), "nobody said that it runs by now");
+        assert_eq!(shows(&mut rt, Some(list + 2), &[]), Some(PackageRuntimeState::Works), "off the list, it runs");
     }
 
     /// Installed for everybody and for one project it is two packages. What the code of one did is not held against

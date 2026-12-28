@@ -97,7 +97,7 @@ use codepuppy_storage::{
     resolve_data_layout, write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
-use codepuppy_workspace::{ToolWrite, TurnPatches};
+use codepuppy_workspace::{ChatWrites, TurnPatches};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -2200,7 +2200,7 @@ impl EngineLivePort for LiveConnection {
         self.connection.turn_changes(session)
     }
 
-    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+    fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         self.connection.tool_writes(session)
     }
 

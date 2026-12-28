@@ -100,7 +100,9 @@ impl HostCore {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
         let chats: BTreeSet<SessionId> = chats.collect();
         self.workspace.reviews.keep(&chats);
-        self.workspace.produced.keep(&chats);
+        let projects = self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()));
+        let projects = projects.collect();
+        self.workspace.produced.keep(&chats, &projects);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;
@@ -109,12 +111,16 @@ impl HostCore {
             let has_comments =
                 || self.draft_key(window).is_some_and(|key| !self.conversation.snapshot().comments_of(&key).is_empty());
             let Some(chat) = state.chat.clone().filter(|_| page.is_some() || has_comments()) else { continue };
+            let is_of_made = page == Some(WorkspaceTab::Files) && files == FilesShown::Produced;
+            if is_of_made {
+                self.read_project(&chat.directory);
+            }
             let Some(session) = chat.session else { continue };
             // How many files it changed stands on the tab whatever page is seen. That alone is not worth the
             // start of an engine.
             let is_read = page == Some(WorkspaceTab::Review) && reviewed == ReviewShown::Turn;
             self.review_turn(window, session.clone(), chat.directory.clone(), is_read);
-            if page == Some(WorkspaceTab::Files) && files == FilesShown::Produced {
+            if is_of_made {
                 self.read_produced(window, session, chat.directory);
             }
         }

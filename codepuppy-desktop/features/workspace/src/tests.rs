@@ -778,8 +778,17 @@ fn a_document_offers_the_sizes_there_are_from_where_it_stands() {
 
 #[test]
 fn the_list_of_files_has_them_all_or_the_documents_the_chat_wrote() {
-    let listed =
-        |produced| ViewProps { tab: WorkspaceTab::Files, files_shown: FilesShown::Produced, produced, ..page() };
+    let nothing = || TasksView {
+        scope: ProducedScope::Chat,
+        runs: RunsState::Read { usage: String::from("0 B · 0 files"), runs: Vec::new() },
+    };
+    let listed = |produced| ViewProps {
+        tab: WorkspaceTab::Files,
+        files_shown: FilesShown::Produced,
+        produced,
+        tasks: nothing(),
+        ..page()
+    };
     let choose = |listbox, index| UiIntent::Choose { listbox, index };
     let all = ViewProps { tab: WorkspaceTab::Files, ..page() };
     for (index, shown) in FilesShown::ALL.into_iter().enumerate() {
@@ -812,6 +821,73 @@ fn the_list_of_files_has_them_all_or_the_documents_the_chat_wrote() {
         let taken = intent_action(&props, UiIntent::Command(PRODUCED_READ_COMMAND));
         assert_eq!(taken, reads_again.then_some(FeatureAction::ReadProduced), "{key}");
     }
+}
+
+/// The page of the project has the tasks alone. What is pressed is the row that is seen, whichever task it is of, and what
+/// could not be had or read is said where it is missing.
+#[test]
+fn what_tasks_made_is_listed_by_task_for_the_chat_or_the_whole_project() {
+    let file = |name: &str, state| RunFileView {
+        name: name.to_owned(),
+        path: format!(".codepuppy/runs/job/artifacts/{name}"),
+        size: Some(String::from("1.0 KiB")),
+        state,
+    };
+    let run = |run: &str, files, trouble| RunView {
+        run: run.to_owned(),
+        title: format!("the task {run}"),
+        files,
+        is_readable: trouble != Some(Message::WorkspaceDiskFull),
+        trouble,
+    };
+    let late = Some(Message::WorkspaceRunOwed);
+    let runs = vec![
+        run("job_2", Vec::new(), late),
+        run("job_1", vec![file("a.md", RunFileState::Verified), file("b.md", RunFileState::Mismatch)], None),
+        run("job_0", vec![file("c.md", RunFileState::Unlisted)], Some(Message::WorkspaceDiskFull)),
+    ];
+    let listed = |scope, runs| ViewProps {
+        tab: WorkspaceTab::Files,
+        files_shown: FilesShown::Produced,
+        produced: ProducedState::Files(vec![ProducedFileView { path: String::from("plan.md"), is_checked: true }]),
+        tasks: TasksView { scope, runs },
+        ..page()
+    };
+    let choose = |listbox, index| UiIntent::Choose { listbox, index };
+    let all = RunsState::Read { usage: String::from("3.0 KiB · 3 files"), runs };
+    let project = listed(ProducedScope::Project, all.clone());
+    assert_eq!(view(&project).validate(), Ok(()));
+    let mut rt = runtime(view(&project), Locale::ZhCn);
+    assert!(!has(&rt, &list_item_key(PRODUCED_KEY, 0)), "what the chat wrote is not of the project");
+    let opens = |path: &str| Some(FeatureAction::OpenFile { path: format!(".codepuppy/runs/job/artifacts/{path}") });
+    for (index, name) in ["a.md", "b.md", "c.md"].into_iter().enumerate() {
+        let row = press(&mut rt, &list_item_key(RUN_FILES_KEY, index));
+        assert_eq!(row.and_then(|intent| intent_action(&project, intent)), opens(name));
+    }
+    let again = |index| format!("{}:again", list_item_key(RUN_FETCH_KEY, index));
+    let fetched = press(&mut rt, &again(0)).and_then(|intent| intent_action(&project, intent));
+    assert_eq!(fetched, Some(FeatureAction::FetchRun { run: String::from("job_2") }));
+    assert!(!has(&rt, &again(1)) && has(&rt, &again(2)));
+    assert_eq!(intent_action(&project, choose(RUN_FETCH_KEY, 1)), None, "nothing of it is missing");
+    assert!(has(&rt, &format!("{}:unreadable", list_item_key(RUN_FETCH_KEY, 2))));
+    assert_eq!(intent_action(&project, choose(PRODUCED_KEY, 0)), None);
+
+    let chat = listed(ProducedScope::Chat, all);
+    assert!(has(&runtime(view(&chat), Locale::ZhCn), &list_item_key(PRODUCED_KEY, 0)));
+    for (index, scope) in ProducedScope::ALL.into_iter().enumerate() {
+        let taken = intent_action(&chat, choose(PRODUCED_SCOPE_KEY, index));
+        assert_eq!(taken, Some(FeatureAction::ShowProduced(scope)));
+    }
+
+    // The documents of the chat are there though those of the tasks cannot be read.
+    let failed = listed(ProducedScope::Chat, RunsState::Failed);
+    let mut rt = runtime(view(&failed), Locale::ZhCn);
+    assert!(has(&rt, &list_item_key(PRODUCED_KEY, 0)));
+    let read = press(&mut rt, "workspace/project-read").and_then(|intent| intent_action(&failed, intent));
+    assert_eq!(read, Some(FeatureAction::ReadProduced));
+    let none = RunsState::Read { usage: String::from("0 B · 0 files"), runs: Vec::new() };
+    let none = runtime(view(&listed(ProducedScope::Project, none)), Locale::ZhCn);
+    assert_eq!(a11y(&none, "workspace/produced-state").label(), Some("这个项目还没有产出文件"));
 }
 
 #[test]

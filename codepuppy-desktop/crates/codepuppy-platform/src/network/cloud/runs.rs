@@ -12,8 +12,10 @@ use std::sync::Arc;
 use codepuppy_cloud::delivery::{
     DiskFailure, FileSpec, FolderStep, LocalIoFailure, ObservedFile, PublishCheck, RunFolderPort, RunOpenError,
 };
-use codepuppy_contracts::primitives::{RevisionToken, Sha256Digest, UtcTimestamp};
-use codepuppy_workspace::{CommitOutcome, ExpectedTarget, FileFailure, FileReplacePort, FolderFilesPort};
+use codepuppy_contracts::primitives::{RevisionToken, Sha256Digest};
+use codepuppy_workspace::{
+    CommitOutcome, ExpectedTarget, FileFailure, FileReplacePort, FileState, FolderFilesPort, SavedFile, SavedRun,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,17 +32,6 @@ const RECORD_VERSION: u32 = 1;
 /// Largest record that is read, and how many files and folders are listed below one run.
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LISTED: usize = 1_000;
-
-/// What is known of a saved file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FileState {
-    Verified,
-    #[default]
-    Unverified,
-    Mismatch,
-    Missing,
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -576,31 +567,6 @@ fn read_record(project: &ProjectFolder, run: &str) -> Result<Option<RecordWire>,
         && record.run_id == run
         && record.artifacts.iter().all(|entry| entry.id().is_some() && is_saved_path(&entry.local.saved_path));
     if is_sound { Ok(Some(record)) } else { Err(invalid()) }
-}
-
-/// A file of a run, as it is now.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SavedFile {
-    pub name: String,
-    /// Its id in the cloud; `None` for a file that is on no record.
-    pub id: Option<String>,
-    /// Where it is in the project.
-    pub path: String,
-    pub bytes: Option<u64>,
-    /// `None` for a file that is on no record.
-    pub state: Option<FileState>,
-}
-
-/// One run with files in a project.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SavedRun {
-    pub run: String,
-    /// When something of it was saved last.
-    pub updated_at: Option<UtcTimestamp>,
-    pub session: Option<String>,
-    pub files: Vec<SavedFile>,
-    /// Whether its record can be read, or it has none.
-    pub is_readable: bool,
 }
 
 /// The runs in `project`, the one that was saved last first.

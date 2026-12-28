@@ -42,6 +42,7 @@ pub mod bindings {
     pub mod models;
     pub mod palette;
     pub mod problems;
+    pub(crate) mod produced;
     pub mod project_trust;
     pub(crate) mod providers;
     pub mod review;

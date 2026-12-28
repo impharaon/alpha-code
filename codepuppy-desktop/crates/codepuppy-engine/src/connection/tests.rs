@@ -8,7 +8,7 @@ use codepuppy_permissions::tool_policy::ToolPolicyState;
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistoryPart, PartPayload, SessionTimeline};
 use codepuppy_session::tool_display::{ToolCallStatus, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, Helper, ListedProject};
-use codepuppy_workspace::{GitChangeKind, ToolWrite, WriteKind};
+use codepuppy_workspace::{ChatWrites, GitChangeKind, ToolWrite, WriteKind};
 use serde_json::{Value, json};
 
 use super::*;
@@ -285,7 +285,13 @@ fn a_line_of_subagents_is_followed_to_its_end_however_long_it_is() {
     let handle = connections.open(external(&server, 1)).unwrap();
     let lines = handle.session_lines(&BTreeSet::new()).unwrap();
     let ends: Vec<_> = lines.iter().map(|one| (one.line.len(), one.line.last().unwrap().works_for.as_str())).collect();
-    let writes: Vec<_> = handle.tool_writes(&session("ses_0")).unwrap().into_iter().map(|write| write.path).collect();
+    let found = handle.tool_writes(&session("ses_0")).unwrap();
+    assert_eq!(
+        (found.sessions.len(), found.sessions.contains(&session("ses_1"))),
+        (LAST + 1, true),
+        "whom they are of"
+    );
+    let writes: Vec<_> = found.writes.into_iter().map(|write| write.path).collect();
     assert_eq!((ends, writes), (vec![(LAST, "ses_0"), (1, "ses_round")], vec![String::from("/work/report.docx")]));
 }
 
@@ -770,7 +776,8 @@ fn what_a_chat_and_its_subagents_wrote_is_read_from_the_calls_of_the_application
     });
     let connections = EngineConnections::new();
     let handle = connections.open(external(&server, 1)).unwrap();
-    let mut writes = handle.tool_writes(&session("ses_1")).unwrap();
+    let ChatWrites { mut writes, sessions } = handle.tool_writes(&session("ses_1")).unwrap();
+    assert!(sessions.contains(&session("ses_1")) && sessions.len() > 1, "with its subagents: {sessions:?}");
     writes.sort_by_key(|write| write.at);
     let (source, artifact) = (Sha256Digest::parse_hex(&source).unwrap(), Sha256Digest::parse_hex(&artifact).unwrap());
     let passed = |digest| WriteKind::Document { passed: Some(digest) };

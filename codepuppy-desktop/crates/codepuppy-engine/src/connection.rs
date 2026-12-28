@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{ChatListing, HistorySnapshot};
-use codepuppy_workspace::{ToolWrite, TurnPatches};
+use codepuppy_workspace::{ChatWrites, TurnPatches};
 use serde::Serialize;
 use serde_json::json;
 
@@ -317,7 +317,7 @@ impl EngineConnectionHandle {
     }
 
     /// What the tools of `session` and of the subagents it sent out wrote.
-    pub fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+    pub fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         history::tool_writes(self, session)
     }
 

@@ -829,6 +829,107 @@ fn a_picture_goes_on_the_clipboard_and_with_a_double_press_to_its_application() 
     assert_eq!(desktop.applications.given(), [given]);
 }
 
+/// The run `run`, which the chat `by` ordered, saved `text` under `name` in `folder` at `at`. The product's own hand
+/// writes it.
+fn saved_by_task(folder: &Path, run: &str, at: &str, by: Option<&str>, (name, text): (&str, &str)) {
+    use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, deliver_file};
+    use codepuppy_platform::network::cloud::output::ProjectFolder;
+    use codepuppy_platform::network::cloud::runs::RunFolder;
+    use codepuppy_storage::WorkspaceFileStore;
+
+    let store = Arc::new(WorkspaceFileStore::in_record_file(
+        folder.join(".codepuppy/commits.json"),
+        Arc::new(codepuppy_desktop::composition::PlatformWriteHardening),
+        codepuppy_platform::pty::keep_permissions,
+    ));
+    let project = ProjectFolder::open(folder).unwrap();
+    let mut saved = RunFolder::open(project, run, at.to_owned()).unwrap().with_store(store);
+    by.into_iter().for_each(|by| saved.ordered_by(by));
+    let id = format!("art_{run}");
+    let sha256 = Sha256Digest::hash_bytes(text.as_bytes()).to_hex();
+    let descriptor = json!({
+        "schemaVersion": 1, "id": id, "source": "cloud", "name": name, "size": text.len(), "sha256": sha256,
+    });
+    let file = FileSpec { id: &id, name, descriptor: &descriptor };
+    let step = deliver_file(&DeliveryOrder::Local, &mut saved, file, FileBytes::Inline(text.as_bytes()));
+    assert_eq!(step, FileStep::Done(format!(".codepuppy/runs/{run}/artifacts/{name}")));
+}
+
+/// The files of the tasks of a project are listed with the task that made them: those of the chat and of whom it sent
+/// out, and all of them once the user turns to the whole project, with what they take. A press opens one. What is gone
+/// from the disk is said the next time the user looks.
+#[test]
+fn the_files_of_every_task_are_listed_when_the_user_turns_to_the_whole_project() {
+    const SCOPE: &str = feature_workspace::PRODUCED_SCOPE_KEY;
+    let desktop = Desktop::new("files-tasks");
+    let world = &desktop.world;
+    let folder = world.folder.path.clone();
+    let (_host, mut rt) = desktop.start(true, Surface::Conversation);
+    ready_to_chat(world, &mut rt, "acct_tasks");
+    let session = send(world, &mut rt, "write a plan");
+    let display = json!({
+        "identity": { "source": "builtin", "origin": "", "name": "subagent" }, "technicalId": "subagent",
+        "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+    });
+    let state = json!({
+        "status": "completed", "input": {}, "content": [],
+        "metadata": { "codepuppyDisplay": display, "sessionID": "ses_sent_out" },
+    });
+    let time = json!({ "created": 10, "ran": 10, "completed": 20 });
+    let call = json!({ "type": "tool", "id": "call_1", "name": "subagent", "time": time, "state": state });
+    let said = json!({ "id": "msg_sent", "type": "assistant", "time": { "created": 20 }, "content": [call] });
+    world.engine.state().chats.get_mut(&session).unwrap().messages.push(said);
+    let (location, model) = {
+        let state = world.engine.state();
+        (state.chats[&session].location.clone(), state.chats[&session].model.clone())
+    };
+    let sent_out = Chat { location, model, ..Chat::default() };
+    world.engine.state().chats.insert(String::from("ses_sent_out"), sent_out);
+    world.engine.end_turn(&session);
+    saved_by_task(&folder, "job_1", "2026-12-20T08:00:00.000Z", Some(&session), ("plan.md", "# plan\n"));
+    saved_by_task(&folder, "job_2", "2026-12-20T09:00:00.000Z", Some("ses_sent_out"), ("found.md", "# found\n"));
+    saved_by_task(&folder, "job_3", "2025-12-20T09:00:00.000Z", Some("ses_other"), ("report.md", "# report\n"));
+    saved_by_task(&folder, "job_4", "2026-12-20T10:00:00.000Z", None, ("form.md", "# of a form\n"));
+
+    go(&mut rt, Surface::Workspace);
+    press(&mut rt, &list_item_key(feature_workspace::FILES_SHOWN_KEY, 1));
+    let listed = |rt: &Runtime<WindowShell>| {
+        let row = |index| {
+            let key = list_item_key(feature_workspace::RUN_FILES_KEY, index);
+            Some(format!("{} {}", label_of(rt, &open_key(&key))?, label_of(rt, &format!("{key}:check"))?))
+        };
+        (0..).map_while(row).collect::<Vec<String>>()
+    };
+    let usage = |rt: &Runtime<WindowShell>| text_of(rt, "workspace/project-usage:used");
+    until(&mut rt, "the tasks of the chat", |rt| listed(rt).len() >= 2);
+    assert_eq!(listed(&rt), ["found.md Verified", "plan.md Verified"]);
+    assert_eq!(usage(&rt).as_deref(), Some("36 B · Files: 4"), "that is of the project");
+
+    let turns_to = |rt: &mut Runtime<WindowShell>, index| {
+        press(rt, SCOPE);
+        press(rt, &list_item_key(SCOPE, index));
+    };
+    turns_to(&mut rt, 1);
+    until(&mut rt, "the tasks of the project", |rt| listed(rt).len() == 4);
+    assert_eq!(listed(&rt), ["form.md Verified", "found.md Verified", "plan.md Verified", "report.md Verified"]);
+    let titles = |rt: &Runtime<WindowShell>| {
+        let title = |index| text_of(rt, &format!("{}:title", list_item_key(feature_workspace::RUN_FETCH_KEY, index)));
+        (0..).map_while(title).collect::<Vec<String>>()
+    };
+    assert!(titles(&rt)[3].starts_with("Task from 2025/12/"), "{:?}", titles(&rt));
+    assert_accessible(&rt);
+
+    press(&mut rt, &list_item_key(feature_workspace::RUN_FILES_KEY, 3));
+    until(&mut rt, "the report", |rt| rail::reads(rt).is_some_and(|text| text.contains("report")));
+    fs::remove_file(folder.join(".codepuppy/runs/job_3/artifacts/report.md")).unwrap();
+    rail::turn_to(&mut rt, WorkspaceTab::Files);
+    until(&mut rt, "that it is gone", |rt| listed(rt).last().is_some_and(|row| row == "report.md Not on this Mac"));
+    assert_eq!(usage(&rt).as_deref(), Some("27 B · Files: 3"));
+
+    turns_to(&mut rt, 0);
+    until(&mut rt, "the tasks of the chat", |rt| listed(rt).len() == 2);
+}
+
 /// What the tools of a chat wrote is listed with what is known of its check, opens in the preview, and
 /// loses the mark once it is another file. The calls are as `packages/schema/src/session-message.ts` has
 /// them, with the metadata of `packages/util/src/codepuppy-document.ts`.

@@ -13,6 +13,7 @@
 mod comments;
 mod files;
 mod preview;
+mod produced;
 mod review;
 mod terminals;
 mod turn;
@@ -26,6 +27,7 @@ pub use comments::{
     TURN_COMMENT_CANCEL_COMMAND, TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_COMMENT_SAVE_COMMAND,
     TURN_COMMENTS_KEY, TurnNote,
 };
+pub use produced::{ProducedScope, RunFileState, RunFileView, RunView, RunsState, TasksView};
 pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
@@ -95,6 +97,12 @@ pub const ZOOM_IN_COMMAND: &str = "workspace.preview.zoom-in";
 pub const FILES_SHOWN_KEY: &str = "workspace/files-shown";
 /// The documents the chat wrote.
 pub const PRODUCED_KEY: &str = "workspace/produced-files";
+/// Chooses whose files are listed of what was made.
+pub const PRODUCED_SCOPE_KEY: &str = "workspace/produced-scope";
+/// The files of the tasks, all of them in one list.
+pub const RUN_FILES_KEY: &str = "workspace/task-files";
+/// The tasks. A choice has the files fetched that the cloud still has of one.
+pub const RUN_FETCH_KEY: &str = "workspace/tasks";
 pub const READ_FOLDER_COMMAND: &str = "workspace.files.read";
 pub const PRODUCED_READ_COMMAND: &str = "workspace.produced.read";
 /// Shows the file of the preview in the quick look of macOS.
@@ -834,6 +842,7 @@ pub struct ViewProps {
     pub folder: String,
     pub files: FilesState,
     pub produced: ProducedState,
+    pub tasks: TasksView,
     pub review_shown: ReviewShown,
     pub changes: ChangesState,
     pub selected_change: Option<String>,
@@ -877,6 +886,7 @@ impl ViewProps {
             folder: String::new(),
             files: FilesState::default(),
             produced: ProducedState::default(),
+            tasks: TasksView::default(),
             review_shown: ReviewShown::default(),
             changes: ChangesState::default(),
             selected_change: None,
@@ -1009,8 +1019,13 @@ pub enum FeatureAction {
     ShowFiles(FilesShown),
     /// Read the files of the folder again, which could not be read.
     ReadFolder,
-    /// Read the documents of the chat again, which could not be read.
+    /// Read what was made again, which could not be read.
     ReadProduced,
+    ShowProduced(ProducedScope),
+    /// Fetch the files of this task again, which could not be had.
+    FetchRun {
+        run: String,
+    },
     /// List the files of this folder; an empty path names the open one itself.
     ShowFolder {
         path: String,
@@ -1123,6 +1138,8 @@ impl FeatureAction {
             | Self::ShowFiles(_)
             | Self::ReadFolder
             | Self::ReadProduced
+            | Self::ShowProduced(_)
+            | Self::FetchRun { .. }
             | Self::ShowFolder { .. }
             | Self::LoadMoreFiles { .. }
             | Self::OpenFile { .. }
@@ -1238,9 +1255,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let has_failed = props.lists(FilesShown::All) && props.files == FilesState::Failed;
             has_failed.then_some(FeatureAction::ReadFolder)
         }
-        UiIntent::Command(PRODUCED_READ_COMMAND) => {
-            let has_failed = props.lists(FilesShown::Produced) && props.produced == ProducedState::Failed;
-            has_failed.then_some(FeatureAction::ReadProduced)
+        UiIntent::Command(PRODUCED_READ_COMMAND)
+        | UiIntent::Choose { listbox: PRODUCED_SCOPE_KEY | PRODUCED_KEY | RUN_FILES_KEY | RUN_FETCH_KEY, .. } => {
+            produced::intent_action(props, &intent)
         }
         UiIntent::Command(COPY_IMAGE_COMMAND) => props.preview.has_picture().then_some(FeatureAction::CopyImage),
         UiIntent::Command(NEW_TERMINAL_COMMAND) => open.then_some(FeatureAction::NewTerminal),
@@ -1317,10 +1334,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let names: Vec<&str> = files::folder_names(&props.folder).collect();
             // The last one is the folder that is listed.
             (index < names.len()).then(|| FeatureAction::ShowFolder { path: names[..index].join("/") })
-        }
-        UiIntent::Choose { listbox: PRODUCED_KEY, index } if props.lists(FilesShown::Produced) => {
-            let ProducedState::Files(files) = &props.produced else { return None };
-            files.get(index).map(|file| FeatureAction::OpenFile { path: file.path.clone() })
         }
         UiIntent::Choose { listbox: FILES_KEY, index } if props.lists(FilesShown::All) => {
             let FilesState::Listed(files) = &props.files else { return None };

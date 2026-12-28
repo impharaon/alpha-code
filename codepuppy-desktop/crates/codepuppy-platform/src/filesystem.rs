@@ -25,7 +25,7 @@ use codepuppy_preview::PreviewReadError;
 use codepuppy_workspace::{
     CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FOLDER_ENTRIES, FileCommitRequest, FileFailure,
     FileReplacePort, FileVersion, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, ObjectFacts, ObjectIdentity, ObjectKind, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind,
+    GitLineKind, ObjectFacts, ObjectIdentity, ObjectKind, SavedRun, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind,
     WorkspaceFsPorts, git_submodule_revision, uncomparable_git_revision,
 };
 
@@ -34,6 +34,8 @@ use crate::fs_identity::{
     has_ctime_stamp, open_contained_file, resolve_contained_file, stat_revision,
 };
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
+use crate::network::cloud::output::{OutputRefusal, ProjectFolder};
+use crate::network::cloud::runs::saved_runs;
 use crate::process::{ManagedChild, ProcessSpec};
 use crate::{HostTarget, host_target};
 
@@ -127,6 +129,17 @@ impl FolderFilesPort for PlatformWorkspaceFs {
 
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
         self.read_observed(root, path).map(|(bytes, _)| bytes)
+    }
+
+    fn runs(&self, root: &CanonicalDirectory) -> Result<Vec<SavedRun>, FileFailure> {
+        ProjectFolder::open(Path::new(root.as_str())).and_then(|project| saved_runs(&project)).map_err(|refusal| {
+            match refusal {
+                OutputRefusal::Io(kind) => failure_of(kind),
+                OutputRefusal::NotAFile => FileFailure::NotAFile,
+                OutputRefusal::Changed => FileFailure::Changed,
+                OutputRefusal::Outside => FileFailure::Outside,
+            }
+        })
     }
 
     fn read_observed(

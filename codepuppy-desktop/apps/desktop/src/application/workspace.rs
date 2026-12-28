@@ -25,8 +25,8 @@ use codepuppy_workspace::{
     ways_to,
 };
 use feature_workspace::{
-    ChangeAction, ChangesState, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState,
-    ReviewShown, TextLaid, WorkspaceTab,
+    ChangeAction, ChangesState, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, ProducedScope,
+    RailState, ReviewShown, TextLaid, WorkspaceTab,
 };
 
 use super::connector_apps::{ConnectorAppsPort, has_view};
@@ -146,6 +146,8 @@ pub struct WorkspaceWindow {
     pub tab: feature_workspace::WorkspaceTab,
     pub review_shown: ReviewShown,
     pub files_shown: FilesShown,
+    /// Whose files it lists of what was made.
+    pub produced_scope: ProducedScope,
     /// The folder whose files the window lists, by its path; empty for the open one.
     pub folder: String,
     pub selected_change: Option<String>,
@@ -1228,7 +1230,7 @@ impl HostCore {
         props.has_chat = chat.is_some_and(|chat| chat.session.is_some());
         (props.turn, props.loose_comment) = (self.turn_state(window, state), self.loose_comment(window));
         if props.files_shown == FilesShown::Produced {
-            props.produced = self.produced_state(state);
+            (props.produced, props.tasks) = self.produced_state(state).unwrap_or_default();
         }
         props.folders = self.workspace.folders.choices(state.summary.locale);
         props.has_finder = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
@@ -1952,6 +1954,7 @@ fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) ->
         tab: _,
         review_shown: _,
         files_shown: _,
+        produced_scope: _,
         source_of: _,
         folder,
         selected_change,
@@ -1967,6 +1970,7 @@ fn unpark_page(page: ParkedPage, was: &WorkspaceWindow) -> WorkspaceWindow {
         tab: was.tab,
         review_shown: was.review_shown,
         files_shown: was.files_shown,
+        produced_scope: was.produced_scope,
         source_of: None,
         folder: page.folder,
         selected_change: page.selected_change,
@@ -2205,13 +2209,22 @@ impl DesktopHost {
                 let looks = matches!(tab, WorkspaceTab::Files | WorkspaceTab::Review);
                 if looks && core.chat_of(window).is_ok() {
                     core.look_again(window)?;
+                    core.look_at_made(window);
                 }
             }
             WorkspaceAction::ShowReview(shown) => {
                 (view.tab, view.review_shown) = (WorkspaceTab::Review, shown);
                 core.look_again(window)?;
             }
-            WorkspaceAction::ShowFiles(shown) => view.files_shown = shown,
+            WorkspaceAction::ShowFiles(shown) => {
+                view.files_shown = shown;
+                core.look_at_made(window);
+            }
+            WorkspaceAction::ShowProduced(scope) => {
+                view.produced_scope = scope;
+                core.look_at_made(window);
+            }
+            WorkspaceAction::FetchRun { run } => core.fetch_run(window, &run)?,
             WorkspaceAction::ReadProduced => core.read_produced_again(window)?,
             WorkspaceAction::ShowFolder { path } => {
                 view.folder = path;

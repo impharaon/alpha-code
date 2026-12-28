@@ -312,8 +312,10 @@ impl PackageCommands {
             }
             were_open.extend(new);
         };
+        // Nothing opens for a line that nobody takes on.
+        let lease = self.managers.authorize(taken, goes).ok()?;
         let fence = (!open.is_empty()).then(|| self.fence.opened_for(&open)).flatten();
-        PackageManagerReply::leased(self.managers.authorize(taken, goes).ok()?, fence).ok()
+        PackageManagerReply::leased(lease, fence).ok()
     }
 
     /// Ends what runs outside the fence. Nothing new is started for it.
@@ -528,7 +530,8 @@ mod tests {
         );
     }
 
-    /// The shells of an engine around an empty data root, with a package manager whose `cargo` says nothing.
+    /// The shells of an engine around an empty data root, with a package manager whose `cargo` says nothing and a helper
+    /// that is signed as the one of the application is.
     struct Bench {
         base: PathBuf,
         packages: PackageCommands,
@@ -538,7 +541,8 @@ mod tests {
         /// `make` makes the folders of the case in its base; the engine was started for the one called `workspace`.
         fn with(make: &str, workspace: &str) -> Self {
             let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-            let own = "mkdir -p bin home data prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo";
+            let own = "mkdir -p bin home data prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo &&
+                cp /usr/bin/true helper && codesign --force --sign - --identifier app.codepuppy.package-manager --options runtime helper 2>/dev/null";
             let make = format!("cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-chat.XXXXXX)\" && {own} && {make} && pwd -P");
             let base = PathBuf::from(sh(&make, &beside).trim_end());
             assert!(base.is_absolute() && base != beside);
@@ -554,7 +558,7 @@ mod tests {
             let variables = [("HOME", &home), ("PATH", &bin)];
             let managers = PackageManagers::default()
                 .open(PackageManagerSetup {
-                    helper: PathBuf::from("/usr/bin/true"),
+                    helper: base.join("helper"),
                     port: 0,
                     installations: HomebrewInstallation::read(&base.join("brew")).into_iter().collect(),
                     variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
@@ -581,6 +585,12 @@ mod tests {
         fn writes(&self, open: &[&str]) -> WriteFence {
             let writable = open.iter().map(|name| directory(&self.base.join(name))).collect();
             WriteFence { writable, ..WriteFence::default() }
+        }
+
+        /// Whether it is on record that the place called `name` was open once.
+        fn is_on_record(&self, name: &str) -> bool {
+            let known = self.packages.locations.read().unwrap();
+            known.were_open().iter().any(|place| place.path() == self.at(name))
         }
 
         /// What `packages` answers when a shell in the folder of the project runs `line`, with the folders `open` open. The
@@ -667,17 +677,22 @@ mod tests {
             if self.asks(commands) { "asks".to_owned() } else { self.starts(kind, commands).0 }
         }
 
-        /// The same once the user allowed it, and the fence it runs in when that is another than the one of its engine.
+        /// The same once the user allowed it, and the fence it runs in when that is another than the one of its engine. What
+        /// this process takes on runs outside (`an_add_on_is_installed_by_whatever_its_extension_names` and
+        /// `what_pipx_installs_is_found_where_it_usually_goes` of `real_installs`); without a lease the engine runs all of it
+        /// in the fence.
         fn starts(&self, kind: &str, commands: &[&[&str]]) -> (String, String) {
             let singles: Vec<_> = commands.iter().map(|words| line_of(words)).collect();
             let line = singles.join(" && ");
             let words: Vec<_> = commands.last().unwrap().iter().map(|word| (*word).to_owned()).collect();
-            let last = (kind, words.as_slice(), line.len() - singles.last().unwrap().len());
-            let reply = self.authorizes(&self.packages, &["work"], &line, Some(last));
-            // The helper of this application is none that anything could be run with outside.
-            let Some(lease) = reply["result"].get("lease") else { return ("outside".to_owned(), String::new()) };
-            assert_eq!(lease["nodes"], json!([]));
+            let at = line.len() - singles.last().unwrap().len();
+            let reply = self.authorizes(&self.packages, &["work"], &line, Some((kind, words.as_slice(), at)));
+            let lease = reply["result"].get("lease").unwrap_or_else(|| panic!("nobody takes it on: {reply}"));
             let fence = lease.get("fence").map(|fence| fence.as_str().unwrap().to_owned());
+            if lease["nodes"] == json!([{ "nodeID": format!("node-{at}") }]) {
+                return ("outside".to_owned(), fence.unwrap_or_default());
+            }
+            assert_eq!(lease["nodes"], json!([]));
             // The engine takes no other fence for a command nobody waits for.
             assert!(fence.is_none() || lease["awaited"] == json!(true), "{lease}");
             let runs = if fence.is_some() { "in there, its folders open" } else { "in there" };
@@ -723,6 +738,11 @@ mod tests {
             let place = OpenPlace::Folder(bench.at(name));
             bench.packages.locations.change(|known| known.let_write(&[place])).unwrap();
         };
+        let library_is = |bench: &Bench, answer: RevisionDelivery| {
+            let earlier = Bench::engine(&bench.base, "work");
+            let library = [directory(&bench.base.join("home/Library"))];
+            earlier.fence.open(&library, &Mutex::default(), |_| answer)
+        };
         let pipx = |bench: &Bench| bench.runs("install", &[PIPX]);
         let in_pipx = "home/Library/Application Support/pipx";
         type Case<'a> = (&'a str, &'a dyn Fn(&Bench) -> String, &'a str);
@@ -756,13 +776,18 @@ mod tests {
             (
                 "an earlier engine was given that on a card, and only tools for files wrote there",
                 &|bench| {
-                    let earlier = Bench::engine(&bench.base, "work");
-                    let library = [directory(&bench.base.join("home/Library"))];
-                    let given = earlier.fence.open(&library, &Mutex::default(), |_| RevisionDelivery::Applied);
-                    assert_eq!(given, DirectoryOpened::Opened);
+                    assert_eq!(library_is(bench, RevisionDelivery::Applied), DirectoryOpened::Opened);
                     pipx(bench)
                 },
                 "in there, its folders open",
+            ),
+            (
+                "the user gave an earlier engine that on a card, and it did not take it",
+                &|bench| {
+                    assert_eq!(library_is(bench, RevisionDelivery::Refused), DirectoryOpened::Refused);
+                    pipx(bench)
+                },
+                "outside",
             ),
             (
                 "it was open to an earlier engine that could not keep that before its next command",
@@ -814,7 +839,7 @@ mod tests {
                     was_open(bench, "home/gems");
                     bench.runs("install", &[&["gem", "install", "-i", &bench.at("home"), "black"]])
                 },
-                "in there, its folders open",
+                "in there",
             ),
             (
                 "nobody can tell where it goes",
@@ -858,6 +883,10 @@ mod tests {
         const KEYS: &str = "home/.ssh";
         // The other folder of pipx is open in every fence.
         const ALL: [&str; 8] = [SKETCHPAD, NEWCOMER, OTHER, LATER, KEYS, "home/npm", PIPX[0], PIPX[2]];
+        /// Those of which `is_open` says so. npm has the folder of its packages open, not all of its own.
+        fn open(is_open: impl Fn(&str) -> bool) -> BTreeSet<&'static str> {
+            ALL.into_iter().filter(|name| is_open(name) || is_open(&format!("{name}/lib/node_modules"))).collect()
+        }
         // What the line says, `@` for the base, the application the extension of its last command names, who writes
         // where, and where that one runs.
         type Case<'a> = (&'a str, &'a [&'a [&'a str]], Option<&'a str>, &'a [(&'a str, &'a [&'a str])], &'a str);
@@ -910,16 +939,109 @@ mod tests {
                 let asks = !has_card && bench.asks(&line);
                 // One that came since is on no card.
                 sh("mkdir -p \"$1\"", &bench.base.join(LATER));
+                assert!(open(|name| bench.is_on_record(name)).is_empty(), "{what}: nothing runs yet");
                 let (runs_now, fence) = bench.starts(kind, &line);
-                let is_open = |name: &str| fence.contains(&format!("\"{}\"", bench.at(name)));
-                let opens = |name: &&str| is_open(name) || is_open(&format!("{name}/lib/node_modules"));
-                seen.push((*what, said, asks, runs_now, ALL.into_iter().filter(opens).collect::<BTreeSet<_>>()));
+                let opens = open(|name| fence.contains(&format!("\"{}\"", bench.at(name))));
+                // An installation to come knows it by the record alone.
+                seen.push((*what, said, asks, runs_now, opens, open(|name| bench.is_on_record(name))));
                 let said = if has_card { named.clone() } else { Vec::new() };
                 let runs = if kind.is_empty() && *runs == "outside" { "in there" } else { runs };
-                expected.push((*what, said, false, runs.to_owned(), folders.clone()));
+                expected.push((*what, said, false, runs.to_owned(), folders.clone(), folders.clone()));
             }
         }
         assert_eq!(seen, expected);
+    }
+
+    /// AC-14. A folder is on record as open from when it may be: as its engine is asked for it, also when nobody ever hears
+    /// what came of that. One that nobody opened is not, and keeps no installation in the fence.
+    #[test]
+    fn a_folder_is_on_record_as_open_unless_nobody_opened_it() {
+        use RevisionDelivery::{Applied, NotDelivered, Refused, Unanswered};
+        const MAKE: &str = r#"mkdir -p work kept/bin home/Library home/other && printf '#!/bin/sh\n' >kept/bin/cp-addon &&
+            printf '#!/bin/sh\necho "$HOME/npm"\n' >bin/npm && chmod +x bin/npm kept/bin/cp-addon"#;
+        const LIBRARY: &str = "home/Library";
+        // No fence can name this one.
+        const QUOTED: &str = "home/a\"b";
+        const ALL: [&str; 4] = [LIBRARY, "home/other", "home/npm/lib/node_modules", QUOTED];
+        let ask = |bench: &Bench, engine: &PackageCommands, folder: &str, answer: &dyn Fn() -> RevisionDelivery| {
+            engine.fence.open(&[directory(&bench.base.join(folder))], &Mutex::default(), |_| answer());
+        };
+        // Engines that are asked for the same folder, one after another.
+        let answered = |bench: &Bench, answers: &[RevisionDelivery]| {
+            for answer in answers {
+                ask(bench, &Bench::engine(&bench.base, "work"), LIBRARY, &|| {
+                    assert!(bench.is_on_record(LIBRARY), "nobody would know if this were the end of it");
+                    *answer
+                });
+            }
+        };
+        type Case<'a> = (&'a str, &'a dyn Fn(&Bench), &'a [&'a str]);
+        let cases: &[Case<'_>] = &[
+            ("its engine has it open", &|bench| answered(bench, &[Applied]), &[LIBRARY]),
+            ("its engine did not say in time", &|bench| answered(bench, &[Unanswered]), &[LIBRARY]),
+            ("its engine ended before it said so", &|bench| answered(bench, &[NotDelivered]), &[LIBRARY]),
+            ("its engine did not take it", &|bench| answered(bench, &[Refused]), &[]),
+            ("nor did the next one", &|bench| answered(bench, &[Refused, Refused]), &[]),
+            ("the one before had it open", &|bench| answered(bench, &[Applied, Refused]), &[LIBRARY]),
+            ("the one before may have had it open", &|bench| answered(bench, &[Unanswered, Refused]), &[LIBRARY]),
+            (
+                "it opened for an installation while its engine was asked",
+                &|bench| {
+                    ask(bench, &Bench::engine(&bench.base, "work"), LIBRARY, &|| {
+                        bench.packages.fence.opened_for(&[OpenPlace::Folder(bench.at(LIBRARY))]).unwrap();
+                        Refused
+                    });
+                },
+                &[LIBRARY],
+            ),
+            (
+                "its engine has it open, which could not be kept then, and did not take another one",
+                &|bench| {
+                    let engine = Bench::engine(&bench.base, "work");
+                    let kept = bench.base.join("data").join(relative_path(LayoutKey::WriteLocations));
+                    let kept = kept.parent().unwrap();
+                    sh("chmod 500 \"$1\"", kept);
+                    ask(bench, &engine, LIBRARY, &|| Applied);
+                    sh("chmod 700 \"$1\"", kept);
+                    assert!(!bench.is_on_record(LIBRARY));
+                    ask(bench, &engine, "home/other", &|| Refused);
+                },
+                &[LIBRARY],
+            ),
+            (
+                "nobody takes on the line it was to open for",
+                &|bench| {
+                    let words = [bench.at("kept/bin/cp-addon"), "install".to_owned()];
+                    let addon = [&*words[0], &*words[1]];
+                    bench.declares(&addon, None);
+                    assert!(!bench.asks(&[&["npm", "i", "-g", "x"], &addon]));
+                    sh("cp /usr/bin/true \"$1/helper\"", &bench.base);
+                    let line = "npm i -g x && ".to_owned() + &words.join(" ");
+                    let last = Some(("addon", &words[..], "npm i -g x && ".len()));
+                    let reply = bench.authorizes(&bench.packages, &["work"], &line, last);
+                    assert_eq!(reply, serde_json::to_value(PackageManagerReply::UNAVAILABLE).unwrap());
+                },
+                &[],
+            ),
+            (
+                "no fence can be made that has it open",
+                &|bench| {
+                    let quoted = OpenPlace::Folder(bench.at(QUOTED));
+                    assert_eq!(bench.packages.fence.opened_for(&[quoted]), None);
+                },
+                &[],
+            ),
+        ];
+        let seen = cases.iter().map(|(what, happens, _)| {
+            let bench = Bench::with(MAKE, "work");
+            happens(&bench);
+            assert!(bench.is_on_record("work"), "{what}: its engine has that open all along");
+            (*what, ALL.into_iter().filter(|name| bench.is_on_record(name)).collect::<Vec<_>>())
+        });
+        assert_eq!(
+            seen.collect::<Vec<_>>(),
+            cases.iter().map(|(what, _, on)| (*what, on.to_vec())).collect::<Vec<_>>()
+        );
     }
 
     /// Ruled 2026-12-27: "always in this project" holds for its folder, never for others, and neither ends nor widens

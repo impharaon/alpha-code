@@ -47,8 +47,6 @@ impl Installs {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Held {
     Folder(&'static str),
-    /// Several, with a space between their names.
-    Folders(&'static str),
     File(&'static str),
     /// What lies in the folder itself.
     Entries,
@@ -56,15 +54,14 @@ pub(super) enum Held {
 }
 
 impl Held {
-    /// What this is of `folder`.
-    pub fn of(self, folder: &str) -> Vec<OpenPlace> {
+    /// This place of `folder`.
+    pub fn of(self, folder: &str) -> OpenPlace {
         let at = |name: &str| within(folder, name);
         match self {
-            Self::Folder(name) => vec![OpenPlace::Folder(at(name))],
-            Self::Folders(names) => names.split(' ').map(|name| OpenPlace::Folder(at(name))).collect(),
-            Self::File(name) => vec![OpenPlace::File(at(name))],
-            Self::Entries => vec![OpenPlace::Entries(at(""))],
-            Self::NamePrefix(name) => vec![OpenPlace::NamePrefix(at(name))],
+            Self::Folder(name) => OpenPlace::Folder(at(name)),
+            Self::File(name) => OpenPlace::File(at(name)),
+            Self::Entries => OpenPlace::Entries(at("")),
+            Self::NamePrefix(name) => OpenPlace::NamePrefix(at(name)),
         }
     }
 }
@@ -125,9 +122,10 @@ pub(super) struct Manager {
     pub otherwise: &'static [Target],
     /// Whether it takes the options of a command beside a question.
     pub hears_options: bool,
-    /// What an installation that this process runs starts or loads of what is there already: all it has in the first of
-    /// its folders, and in all of those that these name. `None` where it does nothing with it.
-    pub loads: Option<&'static [Told]>,
+    /// What an installation that this process runs starts or loads of what is there already: what these name in the first of
+    /// its folders, with a space between them, and all of the folders that the others tell. `None` where it does nothing
+    /// with it.
+    pub loads: Option<(&'static str, &'static [Told])>,
     /// Where it installs unless it is told otherwise, by folders of the home of the user.
     pub usual: &'static [(&'static str, &'static [Held])],
     /// What a user tells it by a variable: where it installs, or where it gets that from. Neither a secret nor the way
@@ -398,7 +396,7 @@ const PIPX: Manager = Manager {
             programs: &[],
         },
     ],
-    loads: Some(&[Told::Variable("PIPX_DEFAULT_PYTHON", "")]),
+    loads: Some(("", &[Told::Variable("PIPX_DEFAULT_PYTHON", "")])),
     told_by: &["PIPX_HOME", "PIPX_BIN_DIR", "PIPX_MAN_DIR", "PIPX_COMPLETION_DIR", "PIPX_DEFAULT_PYTHON"],
     changes: Some(Installs::By(&[
         "upgrade",
@@ -475,18 +473,16 @@ const GEM: Manager = Manager {
         "--clear-sources",
     ],
     targets: &[
-        Target {
-            told: &[
+        // It begins nothing where it may not write the folder itself, whatever is open in there.
+        whole(
+            &[
                 Told::Option("--install-dir", ""),
                 Told::Option("-i", ""),
                 Told::With("--user-install", &["env", "gempath"], ""),
                 Told::Itself(&["env", "gemdir"], ""),
             ],
-            // `Gem::REPOSITORY_SUBDIRECTORIES`: the folder itself may be the home of the user, which nobody opens.
-            holds: &[Held::Folders("build_info cache doc extensions gems plugins specifications")],
-            also: &[],
-            programs: &[],
-        },
+            &[],
+        ),
         whole(
             &[
                 Told::Option("--bindir", ""),
@@ -499,13 +495,17 @@ const GEM: Manager = Manager {
             &[""],
         ),
     ],
-    loads: Some(&[Told::Itself(&["env", "gempath"], "")]),
+    // `Gem::REPOSITORY_SUBDIRECTORIES`: the folder may be the home of the user, of which it loads nothing else.
+    loads: Some((
+        "build_info cache doc extensions gems plugins specifications",
+        &[Told::Itself(&["env", "gempath"], "")],
+    )),
     told_by: &["GEM_HOME"],
     ..manager(&["gem"], Runner::Host, Installs::By(&["install"]))
 };
 const PORT: Manager = Manager {
     targets: &[Target { told: &[Told::Usual("/opt/local")], holds: WHOLE, also: &[], programs: &["bin"] }],
-    loads: Some(&[]),
+    loads: Some(("", &[])),
     ..manager(&["port"], Runner::Host, Installs::By(&["install"]))
 };
 const MAS: Manager = Manager {
@@ -644,7 +644,7 @@ const IN_BUN: [Held; 2] = [Held::Folder("install/global"), Held::Folder("bin")];
 /// installation the user agreed to.
 pub fn usual_places(homes: &ToolHomes) -> Vec<FreeWrite> {
     let ToolHomes { home, config, bun, prefixes, .. } = homes;
-    let of = |folder: String, holds: &'static [Held]| holds.iter().flat_map(move |held| held.of(&folder));
+    let of = |folder: String, holds: &'static [Held]| holds.iter().map(move |held| held.of(&folder));
     let mut places: Vec<OpenPlace> = of(bun.clone(), &IN_BUN).collect();
     let usual = MANAGERS.into_iter().flat_map(|manager| manager.usual);
     places.extend(usual.flat_map(|(folder, holds)| of(within(home, folder), holds)));

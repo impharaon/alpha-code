@@ -1392,9 +1392,10 @@ impl LiveFence {
         protected_in(&self.inputs.layout, data_root, Some(home), Some(data))
     }
 
-    /// The profile of one command that `places` open for. `None` when they do not.
+    /// The profile of one command that `places` open for, which is on record then. `None` when they do not.
     pub fn opened_for(&self, places: &[OpenPlace]) -> Option<String> {
-        if free_places::open(&self.inputs.layout, places) { self.profile_with(places) } else { None }
+        let profile = self.profile_with(places)?;
+        free_places::open(&self.inputs.layout, places).then_some(profile)
     }
 
     /// The places that were ever open to an installation.
@@ -1405,7 +1406,8 @@ impl LiveFence {
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
     /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open. A folder that is not
-    /// there is made first: nobody in the fence may make what lies on the way to it.
+    /// there is made first: nobody in the fence may make what lies on the way to it. All of them are on record before the
+    /// engine hears of them, and only one that says it did not open them takes that back.
     pub(super) fn open(
         &self,
         wanted: &[CanonicalDirectory],
@@ -1438,7 +1440,9 @@ impl LiveFence {
         // One that is not there now is kept, and open again in the next fence that finds it.
         let granted =
             pending.minimal().iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
-        free_places::record(&self.inputs.layout, pending.minimal().iter().chain(&writes.writable));
+        let held = opened.directories();
+        let asked = pending.minimal().iter().chain(&writes.writable);
+        free_places::ask_for(&self.inputs.layout, self.base_writable.iter().chain(&held), asked.clone());
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.finish_open(pending, FenceRevisionOutcome::Applied);
@@ -1446,6 +1450,7 @@ impl LiveFence {
                 DirectoryOpened::Opened
             }
             RevisionDelivery::Refused => {
+                free_places::refused(&self.inputs.layout, asked);
                 opened.finish_open(pending, FenceRevisionOutcome::Refused);
                 DirectoryOpened::Refused
             }

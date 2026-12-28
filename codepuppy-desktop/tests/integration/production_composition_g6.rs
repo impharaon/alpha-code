@@ -1585,7 +1585,8 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     std::fs::create_dir_all(load_target).unwrap();
     std::fs::write(load_target.join("server.mjs"), "export default async () => ({})").unwrap();
     sign_in(&host, &outside, window, SUBJECT);
-    outside.http.answer(200, &json!({ "results": [{ "title": "found" }] }));
+    // By its address: the questions are answered side by side, and the one about the extensions reads the catalog again.
+    outside.http.always("/v1/tools/web_search", &json!({ "results": [{ "title": "found" }] }));
 
     save_own_key(&host, "sk-own");
     host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
@@ -1634,8 +1635,8 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(14), &unserved, "the engine runs the command in its fence at once");
     let begun = told.iter().find(|reply| reply["type"] == "host-code.begin.reply").unwrap();
     assert_eq!((&begun["requestId"], &begun["result"]["ok"]), (&json!("begin-1"), &json!(true)), "{begun}");
-    let last = outside.http.sent().pop().unwrap();
-    assert!(last.bearer && last.url.contains("web"), "the search left with the account's credential: {last:?}");
+    let search = outside.http.sent().into_iter().find(|asked| asked.url.ends_with("/v1/tools/web_search")).unwrap();
+    assert!(search.bearer, "the search left with the account's credential: {search:?}");
 
     let reached = |milestone| host.timeline().elapsed_nanos(milestone);
     poll_until(&host, "the start on the timeline", |_| reached(StartupMilestone::ExtensionActivated).is_some());

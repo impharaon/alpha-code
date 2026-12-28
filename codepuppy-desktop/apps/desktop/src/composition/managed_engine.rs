@@ -1239,17 +1239,18 @@ impl SidecarHost for EngineDesk {
         }
     }
 
-    /// The watcher may take the time it needs: this thread has nothing more to read.
-    fn engine_lost(&self, lost: EngineLost) {
-        let generation = lost.report.generation;
-        let engine = lock(&self.engines).get(&generation).cloned();
-        // Who has it end, or clears the data root, asks what became of the rest.
-        let _ = engine.map(|engine| self.forget(&engine, Instant::now()));
-        self.tell_loaded();
+    fn engine_ends(&self, generation: EngineGeneration) {
         let watcher = lock(&self.watcher).clone();
         if let Some(watcher) = watcher {
             watcher.engine_lost(generation);
         }
+    }
+
+    fn engine_lost(&self, lost: EngineLost) {
+        let engine = lock(&self.engines).get(&lost.report.generation).cloned();
+        // Who has it end, or clears the data root, asks what became of the rest.
+        let _ = engine.map(|engine| self.forget(&engine, Instant::now()));
+        self.tell_loaded();
     }
 }
 

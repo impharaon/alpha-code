@@ -3358,6 +3358,47 @@ mod tests {
         assert_eq!(told(&engine), (Vec::new(), Vec::new()));
     }
 
+    /// The engine is gone, which the page says, and the next one is started for a message that is sent then. That is lost
+    /// before the message has its turn. None is started for it on and on: the user has it again, and is told.
+    #[test]
+    fn a_message_comes_back_when_the_engine_that_was_started_for_it_is_lost() {
+        let (host, engine, window) = chat("lost-before-and-after");
+        let of_the_next = HistorySnapshot { generation: EngineGeneration::new(2), ..history(1) };
+        engine.histories.lock().unwrap().push_back(Ok(of_the_next));
+        engine.breaks();
+        {
+            let mut core = host.core.borrow_mut();
+            core.stream_changed(SessionCommand::StreamDisconnected);
+            core.follow_waiting_sends();
+        }
+        let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
+        sends(&host, window);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        let is_on_its_way = || host.core.borrow().kernel.lanes.prompt.pending() == 2;
+        until(&host, "it is on its way to the next one", is_on_its_way);
+        assert_eq!(engine.given.lock().unwrap().len(), 2);
+        engine.breaks();
+        until(&host, "that is lost too", || engine.given.lock().unwrap().len() == 3);
+        drop(is_busy);
+        settle(&host);
+        assert_eq!((told(&engine), host.draft(window)), ((Vec::new(), Vec::new()), String::from("hello")));
+    }
+
+    /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking
+    /// it over has every message take its step: this one goes out once all the same.
+    #[test]
+    fn a_message_goes_out_once_that_meets_an_engine_the_host_did_not_take_over_yet() {
+        let (host, engine, window) = chat("met-on-the-way");
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        engine.breaks();
+        host.core.borrow_mut().follow_waiting_sends();
+        let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::RECOVERY).unwrap();
+        lazy.give_back(next);
+        sends(&host, window);
+        settle(&host);
+        assert_eq!(told(&engine), (Vec::new(), vec![2]));
+    }
+
     /// The user signs out. Which chats there are is known by then, so that is no reason to start an engine for whoever is
     /// there next.
     fn next_account(host: &DesktopHost) {

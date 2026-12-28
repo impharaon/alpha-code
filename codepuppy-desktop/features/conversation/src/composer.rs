@@ -197,7 +197,8 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
         }
         SubmissionState::Held => waits(HELD, Message::ConversationHeld),
         SubmissionState::Follows => waits(HELD, Message::ConversationFollows),
-        SubmissionState::Idle | SubmissionState::Sending => match props.execution {
+        // Of one that rests the message itself says that it waits.
+        SubmissionState::Idle | SubmissionState::Sending | SubmissionState::Rests => match props.execution {
             ExecutionView::Disconnected { pending_reconcile: true } => {
                 waits("conversation/syncing", Message::CommonLoading)
             }
@@ -216,8 +217,8 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
     })
 }
 
-/// The round button: it sends, and while an answer is written it ends that. While only subagents work it ends them,
-/// unless there is something to send.
+/// The round button: it sends, and while an answer is written it ends that. While only subagents work it ends them, and
+/// while a message rests it takes that back, unless there is something to send.
 fn send(props: &ViewProps) -> SendButton {
     let stops = |state, words| SendButton::new(STOP, words, state).press(Command::ConversationStop);
     match (props.execution, props.submission) {

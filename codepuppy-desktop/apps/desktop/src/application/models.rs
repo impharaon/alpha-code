@@ -17,7 +17,7 @@ use codepuppy_models::{
     SavedDefault, ServiceKeySettlement, StoredCatalogTicket, StoredModels, StoredModelsTicket,
 };
 use codepuppy_platform::CatalogFetchError;
-use codepuppy_session::ModelPick;
+use codepuppy_session::{ModelPick, SendWaits};
 use codepuppy_storage::CustomProvidersInvalid;
 use codepuppy_ui::Message;
 use feature_models::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem, FormSeen};
@@ -1401,9 +1401,9 @@ impl HostCore {
             state.summary.picker_open,
             state.parts.conversation().preedit(key.as_ref()).map(str::to_owned),
             match self.waiting_send(window) {
-                Some(true) => Some(SendNotice::Follows),
-                Some(false) => Some(SendNotice::Held),
-                None => self.stopped_send(window, models),
+                Some(SendWaits::Before) => Some(SendNotice::Follows),
+                Some(SendWaits::Engine) => Some(SendNotice::Held),
+                Some(SendWaits::User) | None => self.stopped_send(window, models),
             },
         );
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {

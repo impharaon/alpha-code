@@ -38,7 +38,7 @@ use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
-use crate::outgoing::{ActiveStep, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
+use crate::outgoing::{ActiveStep, ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
@@ -397,7 +397,7 @@ pub struct SessionService {
     pub(crate) lifted: Option<Lifted>,
     /// Plain notices for waiting go-back wishes that failed or were dropped.
     checkpoint_notices: Vec<CheckpointNotice>,
-    /// Chat keys whose relocating outgoing messages were returned on account change so the host says why.
+    /// Chat keys whose outgoing messages were returned on account change or loss of their engine, so the host says why.
     pub(crate) returned_queued: Vec<DraftKey>,
 }
 
@@ -432,7 +432,7 @@ impl SessionService {
         }
     }
 
-    /// Drains chat keys whose relocating outgoing messages returned to draft on account change.
+    /// Drains [the chat keys](Self::returned_queued) whose outgoing messages returned to draft.
     pub fn take_returned_queued(&mut self) -> Vec<DraftKey> {
         std::mem::take(&mut self.returned_queued)
     }
@@ -915,6 +915,7 @@ impl SessionService {
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,
+                chat_was: ChatWas::AtRest,
                 is_replaced: false,
                 has_begun: false,
                 beside: BTreeSet::new(),

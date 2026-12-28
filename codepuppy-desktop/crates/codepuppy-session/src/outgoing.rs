@@ -369,8 +369,8 @@ impl OutgoingWorld<'_> {
 pub enum RetryWait {
     At(u64),
     UntilQueue(u64),
-    /// The engine it was to go to, or that worked before it, was lost: it rests until the next message or press of the
-    /// user, and goes out with that.
+    /// An engine was lost that was [at something](ChatWas::AtWork) before it: it rests until the next message or press of
+    /// the user, and goes out with that.
     UntilUser,
 }
 
@@ -381,6 +381,18 @@ impl RetryWait {
             Self::UntilUser => u64::MAX,
         }
     }
+}
+
+/// How the chat of a message was as the user sent it, which says what a loss of the engine makes of the message. None goes
+/// to another engine by itself but one that was sent for that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum ChatWas {
+    /// This engine did not speak any more, and the page said so: what is sent then is for the one that comes next.
+    CutOff(EngineGeneration),
+    /// Nothing was at work there. The message comes back to the user.
+    AtRest,
+    /// The engine was at something there, of which nobody knows then how far it came. The message rests.
+    AtWork,
 }
 
 /// One record per outgoing message, keyed by [`MessageId`] in [`crate::Snapshot::outgoing`].
@@ -406,6 +418,7 @@ pub struct OutgoingRecord {
     pub(crate) active_step: Option<ActiveStep>,
     pub(crate) failures: u32,
     pub(crate) retry_at_ms: Option<RetryWait>,
+    pub(crate) chat_was: ChatWas,
     /// An engine has another message that says the same: out of its own engine it comes back into no draft.
     pub(crate) is_replaced: bool,
     /// The engine began what it calls ([`SessionService::call_begins`]).
@@ -438,6 +451,7 @@ impl OutgoingRecord {
             active_step: None,
             failures: 0,
             retry_at_ms: None,
+            chat_was: ChatWas::AtRest,
             is_replaced: false,
             has_begun: false,
             beside: BTreeSet::new(),
@@ -548,6 +562,13 @@ impl OutgoingRecord {
         }
     }
 
+    /// The user goes on with it, so what it rested for counts no more.
+    pub(crate) fn goes_on(&mut self) {
+        if self.waits_for_user() {
+            (self.retry_at_ms, self.chat_was) = (None, ChatWas::AtRest);
+        }
+    }
+
     /// Whether it is still to be handed over: it is not taken back, not in the draft, and none an earlier run left,
     /// which is only asked for. What is behind one that is being handed over goes after it by itself, for that is done
     /// one after the other.
@@ -573,6 +594,21 @@ impl OutgoingRecord {
             (Some(chat), Some(other)) => chat == other,
             _ => self.key == other.key,
         }
+    }
+
+    /// How its chat was as it was sent, and as whatever of `records` goes out there before it was: it does not overtake
+    /// that. What an engine may have there is work of its own.
+    fn chat_was(&self, records: &BTreeMap<MessageId, Self>) -> ChatWas {
+        let up_to = records
+            .values()
+            .filter(|other| other.pressed <= self.pressed && !other.from_restart && other.is_of_the_chat_of(self));
+        let was = up_to.map(|other| match other.place {
+            OutgoingPlace::Here { .. } => other.chat_was,
+            // Nobody knows yet whether it was handed over. If it was not, it is here again.
+            OutgoingPlace::Going { .. } if other.pressed == self.pressed => other.chat_was,
+            _ => ChatWas::AtWork,
+        });
+        was.max().filter(|_| !self.from_restart).unwrap_or(ChatWas::AtWork)
     }
 
     pub(crate) fn waits_for_user(&self) -> bool {
@@ -1048,17 +1084,30 @@ impl SessionService {
         }
     }
 
-    /// The engine of `generation` ended by itself. Nobody knows what it was at, so nothing goes out by itself any more:
-    /// what waits here, or would wait here again because of it, rests until the user goes on in its chat. An engine
-    /// the host replaced is no loss.
+    /// The engine of `generation` ended by itself. Nobody knows what it was at, so nothing goes out by itself any more: of
+    /// what waits here, or would wait here again because of it, [the chat](ChatWas) says what becomes. An engine the host
+    /// replaced is no loss.
     pub fn engine_lost(&mut self, generation: EngineGeneration) {
         self.snapshot.engines.lose(generation);
-        self.nothing_goes_on_by_itself();
-        self.snapshot.outgoing.values_mut().for_each(OutgoingRecord::rests);
+        let records = &self.snapshot.outgoing;
+        let lost: Vec<_> = records.iter().map(|(id, rec)| (id.clone(), rec.chat_was(records))).collect();
+        for (id, chat_was) in lost {
+            let Some(rec) = self.snapshot.outgoing.get_mut(&id) else { continue };
+            rec.chat_was = chat_was;
+            // It is for the next one. One that was started for it is lost like any other.
+            if chat_was == ChatWas::CutOff(generation) {
+                continue;
+            }
+            let is_here = rec.place.is_here();
+            self.outlived.insert(id.clone());
+            if is_here {
+                self.is_here_again(&id);
+            }
+        }
     }
 
-    /// An engine was lost, another account is there or it is another run: what comes back here from an engine waits
-    /// until the user goes on in its chat.
+    /// Another account is there or it is another run: what comes back here from an engine waits until the user goes on in
+    /// its chat, as [after a loss](Self::engine_lost).
     pub(crate) fn nothing_goes_on_by_itself(&mut self) {
         self.outlived.extend(self.snapshot.outgoing.keys().cloned());
     }
@@ -1073,6 +1122,11 @@ impl SessionService {
         if self.outlived.contains(id)
             && let Some(record) = self.snapshot.outgoing.get_mut(id)
         {
+            if record.chat_was != ChatWas::AtWork && record.goes_out() {
+                self.returned_queued.push(record.key.clone());
+                self.finish_outgoing_return_to_draft(id);
+                return false;
+            }
             record.rests();
         }
         true
@@ -1082,6 +1136,7 @@ impl SessionService {
     /// tracked.
     pub fn set_outgoing_wish(&mut self, id: &MessageId, wish: OutgoingWish) -> bool {
         self.outlived.remove(id);
+        self.snapshot.outgoing.get_mut(id).into_iter().for_each(OutgoingRecord::goes_on);
         self.has_wish(id, wish)
     }
 

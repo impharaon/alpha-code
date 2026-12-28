@@ -18,13 +18,15 @@ use crate::support::*;
 use codepuppy_contracts::entities::{EnginePurpose, SessionId, WindowId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::runtime::ResourceKind;
+use codepuppy_desktop::{DesktopHost, EngineActivatorPort, Surface, WindowShell};
 use codepuppy_engine::{EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use feature_conversation::{COMPOSER, STOP};
+use feature_conversation::{COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, READ_AGAIN, RECONCILING, REJECTED, SEND, STOP};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use serde_json::{Value, json};
 
@@ -271,10 +273,32 @@ impl<'a> Run<'a> {
             let told = |turn: &ModelCall| (turn.session.clone(), turn.texts("user").pop(), turn.texts("tool"));
             let (asked, turns) = (self.chat.host.pending_approvals(), turns.iter().rev().take(4).map(told));
             panic!(
-                "{what} did not happen. The user is asked: {asked:#?}. The model was asked: {:#?}",
-                turns.collect::<Vec<_>>()
+                "{what} did not happen. The user is asked: {asked:#?}. The model was asked: {:#?}. {}",
+                turns.collect::<Vec<_>>(),
+                self.stands()
             );
         }
+    }
+
+    /// What the page shows of the message in the composer, and what the host knows of the engine and of the messages
+    /// that are not with one yet.
+    fn stands(&self) -> String {
+        let rt = &self.rt;
+        let shown = [WINDOW_ERROR_KEY, HELD, RECONCILING, REJECTED, SEND, STOP, CUT_OFF, OUT_OF_REACH, READ_AGAIN]
+            .map(|key| (key, node(rt, key)));
+        let shown = shown.into_iter().filter(|(_, node)| node.is_some()).collect::<Vec<_>>();
+        let input = node(rt, COMPOSER).is_some().then(|| value(rt, COMPOSER));
+        let known = self.chat.host.session_snapshot();
+        format!(
+            "The page shows {shown:#?}, in the input {input:?}, waiting {:?}. The host has the engines {:?} with {:?} of \
+             them, and {:#?} on their way. Its process: {:?}. Of the ones before: {:?}",
+            waiting(rt),
+            self.chat.host.resource_states(ResourceKind::Engine),
+            known.engines,
+            known.outgoing,
+            self.chat.pid(),
+            self.chat.activator.left_over(),
+        )
     }
 
     /// Opens the chat that is first in the list, once it is there.

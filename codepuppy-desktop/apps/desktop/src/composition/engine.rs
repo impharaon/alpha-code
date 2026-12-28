@@ -925,8 +925,7 @@ struct RunningTurn {
 
 impl std::fmt::Debug for LazyEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let life = self.generations.life().clone();
-        f.debug_struct("LazyEngine").field("life", &life).field("registry", &self.registry).finish_non_exhaustive()
+        f.debug_struct("LazyEngine").field("registry", &self.registry).finish_non_exhaustive()
     }
 }
 

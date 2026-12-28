@@ -291,12 +291,11 @@ impl<'a> Run<'a> {
         let known = self.chat.host.session_snapshot();
         format!(
             "The page shows {shown:#?}, in the input {input:?}, waiting {:?}. The host has the engines {:?} with {:?} of \
-             them, and {:#?} on their way. The engine: {}. Its process: {:?}. Of the ones before: {:?}",
+             them, and {:#?} on their way. Its process: {:?}. Of the ones before: {:?}",
             waiting(rt),
             self.chat.host.resource_states(ResourceKind::Engine),
             known.engines,
             known.outgoing,
-            self.chat.host.engine_facts(),
             self.chat.pid(),
             self.chat.activator.left_over(),
         )

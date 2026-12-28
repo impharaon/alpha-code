@@ -9,10 +9,13 @@ use codepuppy_contracts::session::PromptDelivery;
 
 use super::*;
 use crate::composer::SentCommand;
-use crate::outgoing::{LiveEngine, OutgoingWorld, StepOutcome, plan_outgoing_steps};
+use crate::outgoing::{LiveEngine, OutgoingWorld, QueuedProbe, StepOutcome, plan_outgoing_steps};
 use crate::service::PromptReceipt;
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
-use crate::{Command, EngineControl, OutgoingStep, QueuedPrompt, SessionService, TakenOut, UnsentTexts};
+use crate::{
+    Command, EngineControl, LookUp, OutgoingStep, PromptReconcilePort, QueuedPrompt, SessionService, TakenOut,
+    UnsentTexts,
+};
 
 /// The engine of the account before, and those that came after it.
 const A: EngineGeneration = EngineGeneration::new(1);
@@ -77,6 +80,102 @@ fn history(generation: EngineGeneration, execution: HistoryExecution, inbox: Vec
     let (seq, messages) = (EventSeq::new(1), Vec::new());
     let (checkpoint, last_agent, last_model) = (None, None, None);
     HistorySnapshot { generation, seq, messages, execution, inbox, checkpoint, last_agent, last_model }
+}
+
+/// An engine that has every message where this says.
+struct Has(QueuedProbe);
+
+impl PromptReconcilePort for Has {
+    fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+        match self.0 {
+            QueuedProbe::Absent => ReconcileOutcome::Absent,
+            QueuedProbe::StillUnknown => ReconcileOutcome::StillUnknown,
+            QueuedProbe::StillQueued | QueuedProbe::Delivered => ReconcileOutcome::Accepted,
+        }
+    }
+
+    fn probe_queued(&self, _: &SessionId, _: &MessageId) -> QueuedProbe {
+        self.0
+    }
+}
+
+/// The account changed while the first message of a new chat was on its way, so nobody heard whether it arrived: it is
+/// in the input again. Returns that new chat, which it would be in, the message and what the user has looked up then.
+fn one_is_unknown() -> (SessionService, DraftKey, MessageId, LookUp) {
+    let (mut sessions, ids, slot) = (SessionService::new(), SequentialIdMint::default(), key(1, None));
+    let id = sends(&mut sessions, &ids, &slot, "one");
+    sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: A });
+    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.end_outgoing_send(&id, Some(A), PromptAdmission::Admitted.into(), false);
+    assert_eq!((shown(&sessions, &slot).as_str(), sessions.take_started_chats()), ("one", Vec::new()));
+    let sent = sessions.snapshot().latest_submission(&slot).unwrap();
+    let look = sessions.snapshot().look_up(sent);
+    (sessions, slot, id, look)
+}
+
+/// What the window of `slot` has: the text in the input, and whether the chat of `id` is that of the window.
+fn is_told(sessions: &mut SessionService, slot: &DraftKey, id: &MessageId) -> (String, bool) {
+    let chats = sessions.take_started_chats();
+    assert!(chats.len() <= 1 && chats.iter().all(|chat| chat.slot == *slot), "{chats:?}");
+    (shown(sessions, slot), !chats.is_empty() && sessions.snapshot().is_admitted(id))
+}
+
+/// The user has a message looked up that another account left, and the answer is there before anything is taken out. In its
+/// chat it was carried out: that is the end of it, whatever becomes of the rest and also in the next run. While it waits
+/// in the queue it says nothing, and what is taken out then is told without another press.
+#[test]
+fn what_is_looked_up_before_anything_is_taken_out_is_told_once() {
+    let (back, there) = ((String::from("one"), false), (String::new(), true));
+    let arrived = |id: &MessageId| TakenOut { arrived: vec![id.clone()], is_all: true, ..TakenOut::default() };
+    let (mut sessions, slot, id, look) = one_is_unknown();
+    let chat = chat_of(&sessions, &id);
+    let found = sessions.settle_look_up(&id, look.ask(&Has(QueuedProbe::Delivered)));
+    assert_eq!((found, is_told(&mut sessions, &slot, &id)), (Ok(ReconcileOutcome::Accepted), there.clone()));
+    let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+    is_asked(&mut sessions, &chat, B, arrived(&id));
+    assert_eq!((shown(&sessions, &slot), sessions.snapshot().has_a_next_step()), (String::new(), false));
+    let mut next_run = SessionService::new();
+    next_run.apply(Command::UnsentRead { texts }).unwrap();
+    assert!(next_run.snapshot().left_in(chat.session.as_ref().unwrap()).is_empty(), "nothing of it is asked for again");
+
+    for (taken, told) in [(gone as fn(&MessageId) -> TakenOut, &back), (arrived, &there)] {
+        let (mut sessions, slot, id, look) = one_is_unknown();
+        is_asked(&mut sessions, &chat, B, TakenOut::default());
+        assert_eq!(next(&sessions, B, 0), [], "it is asked for later");
+        let found = sessions.settle_look_up(&id, look.ask(&Has(QueuedProbe::StillQueued)));
+        assert_eq!((found, is_told(&mut sessions, &slot, &id)), (Ok(ReconcileOutcome::StillUnknown), back.clone()));
+        assert_eq!(next(&sessions, B, 0), [take_out(&chat, B)], "and now, for the engine answers");
+        is_asked(&mut sessions, &chat, B, taken(&id));
+        assert_eq!(&is_told(&mut sessions, &slot, &id), told);
+        assert!(!sessions.snapshot().has_a_next_step());
+    }
+}
+
+/// The same with the answer to what is taken out before the other one. An engine that does not say what became of it keeps
+/// nothing from the user that the other answer says; and what was taken out is not in the chat because it was in the
+/// queue before.
+#[test]
+fn what_is_looked_up_after_something_was_taken_out_is_told_once() {
+    let (mut sessions, slot, id, look) = one_is_unknown();
+    let chat = chat_of(&sessions, &id);
+    is_asked(&mut sessions, &chat, B, TakenOut::default());
+    assert_eq!(is_told(&mut sessions, &slot, &id), (String::from("one"), false));
+    let found = sessions.settle_look_up(&id, look.ask(&Has(QueuedProbe::Delivered)));
+    assert_eq!((found, is_told(&mut sessions, &slot, &id)), (Ok(ReconcileOutcome::Accepted), (String::new(), true)));
+    assert_eq!(next(&sessions, B, u64::MAX), [take_out(&chat, B)], "what else may be there is asked for as before");
+
+    let (mut sessions, slot, id, look) = one_is_unknown();
+    is_asked(&mut sessions, &chat, B, gone(&id));
+    let found = sessions.settle_look_up(&id, look.ask(&Has(QueuedProbe::StillQueued)));
+    assert_eq!(found, Ok(ReconcileOutcome::StillUnknown));
+    assert_eq!(is_told(&mut sessions, &slot, &id), (String::from("one"), false));
+    assert!(!sessions.snapshot().has_a_next_step());
+}
+
+/// The chat an engine has the message `id` in.
+fn chat_of(sessions: &SessionService, id: &MessageId) -> DraftKey {
+    let sent = sessions.snapshot().submissions.get(id).unwrap();
+    key(1, sent.submission.session_id.as_ref().map(SessionId::as_str))
 }
 
 /// Everything is in its own chat again at once. What is pressed there then, a message or a summary, waits until the

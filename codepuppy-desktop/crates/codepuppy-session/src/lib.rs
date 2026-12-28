@@ -50,7 +50,7 @@ pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedP
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
-pub use left_by_another::{TakenOut, take_out};
+pub use left_by_another::{LookUp, LookedUp, TakenOut, take_out};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,

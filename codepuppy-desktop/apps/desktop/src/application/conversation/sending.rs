@@ -99,14 +99,13 @@ fn probe_job(
     w: Option<WindowId>,
     all: bool,
 ) -> Job<ConversationScope> {
-    let (sub, id) = (of.1.submission.clone(), of.1.submission.message_id.clone());
-    let cmd = of.0.command_of(&id).cloned();
+    let (look, id) = (of.0.look_up(of.1), of.1.submission.message_id.clone());
     Job::on(LaneName::Prompt, move || -> Settle<ConversationScope> {
-        let found = codepuppy_session::probe_submission(p.as_ref(), &sub, cmd.as_ref());
+        let found = look.ask(p.as_ref());
         Box::new(move |own, st, ef| {
             if st.is_current()
-                && (all || found == ReconcileOutcome::Accepted)
-                && own.session.settle_reconcile_probe(&id, found) == Ok(ReconcileOutcome::Accepted)
+                && (all || found.is_accepted())
+                && own.session.settle_look_up(&id, found) == Ok(ReconcileOutcome::Accepted)
             {
                 ef.look_again(ConversationEffect::Admitted);
             }

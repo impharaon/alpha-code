@@ -6,13 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use serde::{Deserialize, Serialize};
 
 use crate::outgoing::{
     OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, backoff_ms,
 };
+use crate::service::probe_submission;
 use crate::{
-    CommandSent, EngineControl, EngineControlPort, PromptReconcilePort, SessionService, Snapshot, SubmissionRecord,
+    CommandSent, DomainError, EngineControl, EngineControlPort, PromptReconcilePort, ReconcileOutcome, SentCommand,
+    SessionService, Snapshot, SubmissionRecord,
 };
 
 /// What is left in one chat.
@@ -124,7 +127,50 @@ pub fn take_out(
     taken
 }
 
+/// The read-only check of a message nobody knows the outcome of. One that is left there is asked for by where it is: that
+/// an engine has it says nothing while it is still to be taken out of the queue, and in its chat it was carried out.
+#[derive(Clone, Debug)]
+pub struct LookUp {
+    submission: PromptSubmissionSnapshot,
+    command: Option<SentCommand>,
+    is_left: bool,
+}
+
+/// What a [`LookUp`] found, for [`SessionService::settle_look_up`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookedUp {
+    Sent(ReconcileOutcome),
+    Left(QueuedProbe),
+}
+
+impl LookUp {
+    pub fn ask(&self, ports: &dyn PromptReconcilePort) -> LookedUp {
+        let Self { submission, command, is_left } = self;
+        match submission.session_id.as_ref().filter(|_| *is_left) {
+            Some(chat) => LookedUp::Left(ports.probe_queued(chat, &submission.message_id)),
+            None => LookedUp::Sent(probe_submission(ports, submission, command.as_ref())),
+        }
+    }
+}
+
+impl LookedUp {
+    /// Whether the message arrived.
+    pub fn is_accepted(self) -> bool {
+        matches!(self, Self::Sent(ReconcileOutcome::Accepted) | Self::Left(QueuedProbe::Delivered))
+    }
+}
+
 impl Snapshot {
+    /// What is to be asked for `sent` now.
+    pub fn look_up(&self, sent: &SubmissionRecord) -> LookUp {
+        let id = &sent.submission.message_id;
+        LookUp {
+            submission: sent.submission.clone(),
+            command: self.command_of(id).cloned(),
+            is_left: self.engines.is_left(id),
+        }
+    }
+
     /// Whether anything an engine has or is to have is not where it stays.
     pub fn has_a_next_step(&self) -> bool {
         !self.outgoing.is_empty() || !self.engines.left.is_empty()
@@ -202,6 +248,33 @@ impl SessionService {
         }
     }
 
+    /// Applies what was found of `id`. One that is left and in its chat by now is none to be taken out. While it waits in
+    /// the queue only [what is taken out](Self::settle_taken_out) decides, without another press, and an engine that
+    /// answers is asked for that now.
+    pub fn settle_look_up(&mut self, id: &MessageId, found: LookedUp) -> Result<ReconcileOutcome, DomainError> {
+        let place = match found {
+            LookedUp::Sent(outcome) => return self.settle_reconcile_probe(id, outcome),
+            LookedUp::Left(place) => place,
+        };
+        let of_id = self.snapshot.engines.left.values_mut().filter(|left| left.messages.contains(id));
+        match place {
+            QueuedProbe::Delivered => {
+                of_id.for_each(|left| _ = left.messages.remove(id));
+                self.is_in_its_chat(id);
+                return Ok(ReconcileOutcome::Accepted);
+            }
+            QueuedProbe::StillQueued | QueuedProbe::Absent => of_id.for_each(Left::retries),
+            QueuedProbe::StillUnknown => {}
+        }
+        Ok(ReconcileOutcome::StillUnknown)
+    }
+
+    /// The engine was at `id`.
+    fn is_in_its_chat(&mut self, id: &MessageId) {
+        self.settle_seen(id);
+        self.settle_outgoing_delivered(id);
+    }
+
     /// The engine of `engine` was asked for what is left in `chat` and `taken` is what became of it.
     pub(crate) fn settle_taken_out(
         &mut self,
@@ -232,8 +305,7 @@ impl SessionService {
             of_chat.retry_at_ms = Some(now_ms.saturating_add(backoff_ms(of_chat.failures)));
         }
         for id in &arrived {
-            self.settle_seen(id);
-            self.settle_outgoing_delivered(id);
+            self.is_in_its_chat(id);
         }
         for id in &gone {
             // One that was sent again since goes out now, or is asked for as before.

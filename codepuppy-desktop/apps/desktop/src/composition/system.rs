@@ -143,11 +143,9 @@ pub(crate) fn log_panics(diagnostics: &Arc<RuntimeDiagnostics>) {
     let (kept, earlier) = (Arc::downgrade(diagnostics), std::panic::take_hook());
     std::panic::set_hook(Box::new(move |panic| {
         if let Some(diagnostics) = kept.upgrade() {
-            diagnostics.note(|| {
-                let place = panic.location().map(ToString::to_string).unwrap_or_default();
-                let said = panic.payload_as_str().unwrap_or_default().split(['`', '"']).next().unwrap_or_default();
-                format!("panic at {place}: {said}")
-            });
+            let place = panic.location().map(ToString::to_string).unwrap_or_default();
+            let said = panic.payload_as_str().unwrap_or_default().split(['`', '"']).next().unwrap_or_default();
+            diagnostics.failed(&format!("panic at {place}: {said}"));
         }
         earlier(panic);
     }));

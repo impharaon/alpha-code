@@ -2,7 +2,7 @@
 
 use codepuppy_ui::{Columns, I18nCatalog, PageRoom};
 
-use super::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
+use super::system::broken::{BrokenPages, Step, holds_a_page, instead_of};
 use super::*;
 use crate::bindings::gone;
 use crate::shell::SystemAsk;
@@ -19,48 +19,38 @@ impl HostCore {
         // A page that failed is left alone until the user wants it again.
         let mut broken = state.parts.system().broken_on(surface);
         let of_workspace = if surface == Surface::Workspace { Place::Page } else { Place::Rail };
-        let shows_workspace = state.shows(Surface::Workspace) && !broken.contains(&of_workspace);
-        let workspace = shows_workspace.then(|| {
+        let workspace = state.shows(Surface::Workspace).then(|| {
             let workspace = state.chat.as_ref().map(|chat| chat.workspace.clone());
-            let props = unless_it_fails(of_workspace, Step::Facts, || self.workspace_page_props(window, state));
-            if props.is_none() {
-                broken.push(of_workspace);
-            }
-            Some(PresentedWorkspace { workspace, props: props? })
+            let props = || self.workspace_page_props(window, state);
+            let props = self.unless_broken(&mut broken, (surface, of_workspace), Step::Facts, props)?;
+            Some(PresentedWorkspace { workspace, props })
         });
         let workspace = workspace.flatten();
-        let page = (!broken.contains(&Place::Page)).then(|| {
-            unless_it_fails(Place::Page, Step::Facts, || match surface {
-                Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
-                    rules: state.parts.approvals().saved_rules().cloned(),
-                    tools: state.parts.tool_rules().of().cloned(),
-                    props: self.settings_props(window, state, settings),
-                }))),
-                Surface::Models if state.parts.models().shows_providers() => {
-                    Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
-                }
-                Surface::Models => {
-                    Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))
-                }
-                Surface::Customization => {
-                    Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
-                }
-                Surface::Automations => {
-                    Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings))))
-                }
-                Surface::Conversation if !state.misses_chat() => {
-                    Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
-                }
-                Surface::Account => {
-                    Some(PresentedPage::Account(Box::new(self.account_props_from(&account, state.summary.locale))))
-                }
-                Surface::Conversation | Surface::Workspace => None,
-            })
+        let page = self.unless_broken(&mut broken, (surface, Place::Page), Step::Facts, || match surface {
+            Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
+                rules: state.parts.approvals().saved_rules().cloned(),
+                tools: state.parts.tool_rules().of().cloned(),
+                props: self.settings_props(window, state, settings),
+            }))),
+            Surface::Models if state.parts.models().shows_providers() => {
+                Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
+            }
+            Surface::Models => {
+                Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))
+            }
+            Surface::Customization => {
+                Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
+            }
+            Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings)))),
+            Surface::Conversation if !state.misses_chat() => {
+                Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
+            }
+            Surface::Account => {
+                Some(PresentedPage::Account(Box::new(self.account_props_from(&account, state.summary.locale))))
+            }
+            Surface::Conversation | Surface::Workspace => None,
         });
-        if page.as_ref().is_some_and(Option::is_none) {
-            broken.push(Place::Page);
-        }
-        let page = page.flatten().flatten();
+        let page = page.flatten();
         let sidebar = self.sidebar(window, state, settings);
         let problems = self.problem_views(state);
         let drawing = Drawing {
@@ -75,16 +65,13 @@ impl HostCore {
         };
         let mut nodes = BTreeMap::new();
         for place in Place::ALL {
-            let draws = || self.draw(place, &drawing, settings);
-            let drawn = match holds_a_page(place) {
-                true if broken.contains(&place) => None,
-                true => unless_it_fails(place, Step::Page, draws),
-                false => Some(draws()),
+            let (at, draws) = ((surface, place), || self.draw(place, &drawing, settings));
+            let drawn = if holds_a_page(place) {
+                self.unless_broken(&mut broken, at, Step::Page, draws)
+            } else {
+                Some(draws())
             };
-            if drawn.is_none() && !broken.contains(&place) {
-                broken.push(place);
-            }
-            if let Some(node) = drawn.unwrap_or_else(|| Some(instead_of(place))) {
+            if let Some(node) = drawn.unwrap_or_else(|| Some(instead_of(&broken, at))) {
                 nodes.insert(place, node);
             }
         }
@@ -139,8 +126,7 @@ struct Places {
     page: Option<PresentedPage>,
     sidebar: Sidebar,
     problems: Vec<ProblemView>,
-    /// The places whose page failed.
-    broken: Vec<Place>,
+    broken: BrokenPages,
     account_epoch: AccountEpoch,
     account: Option<AccountId>,
 }
@@ -235,8 +221,8 @@ impl DesktopHost {
         let was_gone = state.presented.as_ref().is_some_and(|before| {
             before.places.get(&Place::Page).is_some_and(|page| page.find(gone::GONE_KEY).is_some())
         });
-        let is_chat =
-            !places.broken.contains(&Place::Page) && matches!(places.page, Some(PresentedPage::Conversation(_)));
+        let is_chat = !places.broken.keys().any(|(_, place)| *place == Place::Page)
+            && matches!(places.page, Some(PresentedPage::Conversation(_)));
         let room = match is_chat {
             true => PageRoom::Whole,
             false if is_gone => PageRoom::Width,

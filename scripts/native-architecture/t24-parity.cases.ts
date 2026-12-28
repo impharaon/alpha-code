@@ -317,10 +317,22 @@ describe("the negative checks", () => {
     for (const id of UPSTREAM_GROUPS) expect(names).toContain(`upstream group ${id} is deleted`)
   })
 
-  // The one nothing here does is the gap of its row.
   test("take every way out of a failure from the product while its entry stays", () => {
     const taken = (action: string) => names.some((name) => name.includes(` stays and ${action} is gone from the product: `))
-    expect(legacyRecoveries("live").filter((action) => !taken(action))).toEqual(["retry-failure-save"])
+    expect(legacyRecoveries("live").filter((action) => !taken(action))).toEqual([])
+  })
+
+  // One that nothing here does is a gap of its row, which none has now.
+  test("a way out that nothing gives is not passed off as verified", () => {
+    const { recovers } = SURFACES["inline.surface-recovery"]!
+    const given = recovers!["retry-failure-save"]!
+    recovers!["retry-failure-save"] = []
+    try {
+      const missing = "surface inline.surface-recovery is verified and has nothing for retry-failure-save"
+      expect(verifyT24Parity().errors).toEqual([missing])
+    } finally {
+      recovers!["retry-failure-save"] = given
+    }
   })
 
   test.each(T24_MUTATIONS)("$name", (mutation) => {

@@ -403,10 +403,19 @@
         "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
         "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
         "codepuppy-desktop/apps/desktop/src/application/background.rs",
-        "codepuppy-desktop/apps/desktop/src/composition/engine.rs"
+        "codepuppy-desktop/apps/desktop/src/composition/engine.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs"
       ],
-      "requiredSymbols": ["unless_it_fails", "broken_intent", "record_intent_result", "LazyEngine", "RELOAD_KEY"],
+      "requiredSymbols": [
+        "unless_it_fails",
+        "broken_intent",
+        "record_intent_result",
+        "LazyEngine",
+        "RELOAD_KEY",
+        "keep_again"
+      ],
       "verificationTests": [
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_failure_the_disk_does_not_take_is_said_and_saved_again_when_the_user_asks",
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_goes_on_failing_leaves_a_way_out",
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_rail_that_fails_leaves_the_page_beside_it_alone",
@@ -414,10 +423,9 @@
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
         "codepuppy-desktop/tests/scenarios/engine_lost.rs::an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back"
       ],
-      "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
+      "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_failure_the_disk_does_not_take_is_said_and_saved_again_when_the_user_asks",
       "evidenceLevel": "③",
-      "status": "partial-with-gap",
-      "gap": "页面出错会写进应用日志。写不进去时没有提示，也不能像正式版那样“重新保存记录”。"
+      "status": "verified"
     },
     {
       "id": "dev.surface-map",

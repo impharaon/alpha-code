@@ -3220,6 +3220,11 @@ messages! {
         zh: "操作未完成，请选择其他安全选项。",
         en: "The action did not finish. Choose another safe option."
     }
+    RecoveryRetryable = "recovery.retryable" {
+        zh: "操作未完成，可以重试。",
+        en: "The action did not finish. You can retry."
+    }
+    RecoveryCompleted = "recovery.completed" { zh: "恢复操作已完成。", en: "Recovery completed." }
     RecoveryPrivacy = "recovery.privacy" {
         zh: "出错记录里没有文件路径和密钥。",
         en: "The error record contains no file paths or keys."
@@ -3261,6 +3266,14 @@ messages! {
         zh: "退出后再打开一次。还是不行时，把下面这句话发给我们。",
         en: "Exit and open the app again. If that doesn’t help, send us the line below."
     }
+    RecoveryRecordTitle = "recovery.record.title" { zh: "错误记录保存失败", en: "Error record could not be saved" }
+    RecoveryRecordSummary = "recovery.record.summary" {
+        zh: "这一块界面出错停下了，出错记录还没保存好。",
+        en: "This part of the app stopped and its error record has not been saved yet."
+    }
+    RecoveryRecordCard = "recovery.record.card" { zh: "记录没保存", en: "Record not saved" }
+    RecoveryRecordDetail = "recovery.record.detail" { zh: "可以再试一次保存。", en: "You can try saving it again." }
+    RecoveryRecordSave = "recovery.record.save" { zh: "重新保存记录", en: "Save record again" }
     RecoveryRestore = "recovery.restore" { zh: "从最近备份恢复", en: "Restore latest backup" }
     RecoveryBackUp = "recovery.back-up" { zh: "备份后继续", en: "Back up and continue" }
     RecoveryContinue = "recovery.continue" { zh: "仍要继续启动", en: "Continue startup anyway" }

@@ -38,6 +38,7 @@ mod composer;
 mod files;
 mod inspect;
 mod page;
+mod plugins;
 mod sending;
 mod unsent;
 

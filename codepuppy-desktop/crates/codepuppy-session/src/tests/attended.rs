@@ -11,7 +11,7 @@ use super::{dir, key, session};
 use crate::attended::{ChatLeft, ChatNews, ChatWaits, NewsOfChat};
 use crate::service::SessionService;
 use crate::timeline::TimelineEvent;
-use crate::{Command, Helper};
+use crate::{ChatListing, Command, Helper, ListedChat};
 
 fn chats() -> SessionService {
     let mut sessions = SessionService::new();
@@ -109,7 +109,9 @@ fn every_chat_is_over_with_its_account() {
 #[test]
 fn what_a_chat_waits_for_is_told_with_its_name() {
     let mut sessions = chats();
-    sessions.apply(Command::ChatRenamed { session: session("ses_1"), name: String::from("The report") }).unwrap();
+    let title = Some(String::from("The report"));
+    let listed = ListedChat { session: session("ses_1"), title, updated_ms: 1, directory: dir(), project: None };
+    sessions.apply(Command::ChatsListed(ChatListing { chats: vec![listed], ..ChatListing::default() })).unwrap();
     let asks = || ChatWaits::Permission(String::from("Run a command"));
     let news = sessions.waits(session("ses_1"), asks(), "per_1");
     let waits = ChatNews::Waits { for_what: asks(), occurrence: String::from("per_1") };

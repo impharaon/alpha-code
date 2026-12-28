@@ -743,7 +743,7 @@ fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
         row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
     };
     let mut task = card("subagent", ToolSourceView::Builtin, Some("核对数字"), ToolStatusView::Done);
-    task.chat = Some(SessionId::new("ses_child").unwrap());
+    task.chat = Some(Box::new(SessionId::new("ses_child").unwrap()));
     let props = chat(vec![
         asked("msg_1", "改一下"),
         used("edit", "edit", "docs/100% #1?.md", ToolStatusView::Done),

@@ -2761,6 +2761,70 @@ fn a_subagent_step_waits_when_its_child_asks_for_approval() {
     quit(host, vec![rt]);
 }
 
+/// A press on what a step leads to: the file it wrote is shown, whatever is in its name, and so is the chat of the subagent
+/// it sent out.
+#[test]
+fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
+    let world = World::new("chat-step-opens");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "write it down");
+    let name = "100% #1?.txt";
+    std::fs::write(Path::new(world.directory().as_str()).join(name), "the numbers add up").unwrap();
+    {
+        let mut engine = world.engine.state();
+        let location = engine.chats[&session].location.clone();
+        engine.chats.insert("ses_child_1".into(), entrypoints::Chat { location, ..entrypoints::Chat::default() });
+        let created = json!({ "sessionID": "ses_child_1", "parentID": session, "title": "Checks files" });
+        engine.publish("session.created", &created, "ses_child_1");
+        let mut tells = |kind: &str, mut data: serde_json::Value| {
+            (data["sessionID"], data["assistantMessageID"]) = (json!(session), json!("msg_w"));
+            engine.publish(kind, &data, &session);
+        };
+        tells("session.step.started", json!({}));
+        let own = |name: &str| {
+            json!({ "identity": { "source": "builtin", "origin": "", "name": name }, "technicalId": name,
+                "authority": { "kind": "not-asserted" } })
+        };
+        let writes = json!({ "path": name, "content": "the numbers add up" });
+        let sends = json!({ "agent": "general", "description": "Checks files", "prompt": "check" });
+        for (id, tool, input, metadata) in [
+            ("call_w", "write", writes, json!({ "codepuppyDisplay": own("write") })),
+            (
+                "call_s",
+                "subagent",
+                sends,
+                json!({ "codepuppyDisplay": subagent_display(), "sessionID": "ses_child_1" }),
+            ),
+        ] {
+            tells("session.tool.input.started", json!({ "id": id, "name": tool }));
+            tells("session.tool.called", json!({ "id": id, "input": input }));
+            tells("session.tool.success", json!({ "id": id, "metadata": metadata }));
+        }
+    }
+    let opens = |rt: &mut Runtime<WindowShell>, call: &str, words: &str| {
+        let step = format!("conversation/item-tool:{call}");
+        until(rt, call, |rt| element(rt, &step).is_some());
+        press(rt, &step);
+        let keys = rt.elements().into_iter().filter_map(|info| info.key);
+        let button = keys.into_iter().find(|key| key.starts_with(&step) && key.ends_with(":open")).unwrap();
+        assert_eq!(label_of(rt, &button).as_deref(), Some(words));
+        press(rt, &button);
+    };
+    opens(&mut rt, "call_w", "Open in panel");
+    until(&mut rt, "the file", |rt| {
+        rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains("the numbers add up")))
+    });
+    go(&mut rt, Surface::Conversation);
+    opens(&mut rt, "call_s", "Open subsession");
+    until(&mut rt, "the chat of the subagent", |rt| {
+        let chat = host_of(rt).chat(id_of(rt)).and_then(|chat| chat.session);
+        chat.is_some_and(|session| session.as_str() == "ses_child_1")
+    });
+    quit(host, vec![rt]);
+}
+
 /// A waiting message left behind in an idle chat — whether queued or already set to steer — goes out immediately
 /// when the user presses "Send now".
 #[test]

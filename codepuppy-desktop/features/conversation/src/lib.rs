@@ -297,7 +297,7 @@ pub struct ToolCardView {
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,
     /// The chat of the subagent it sent out.
-    pub chat: Option<SessionId>,
+    pub chat: Option<Box<SessionId>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,

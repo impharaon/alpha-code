@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, MemorySettings};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
-use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
+use codepuppy_ui::{
+    Command, DrawnFor, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes,
+};
 
 use crate::allowed::{AllowedView, SitesView};
 use crate::sections::{
@@ -335,6 +337,48 @@ pub enum FeatureAction {
 }
 
 impl FeatureAction {
+    /// What of the page it was pressed on it counts for: nothing so far. The settings are the user's, whoever is signed
+    /// in and wherever the window is, and what a row is about goes along with the press.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::SelectSection(_)
+            | Self::SetGeneral(..)
+            | Self::SetFollowup(_)
+            | Self::SetOpenFilesWith(_)
+            | Self::SetFontSize(_)
+            | Self::SetLanguage(_)
+            | Self::SetTheme(_)
+            | Self::RecordShortcut(_)
+            | Self::SetShortcut(..)
+            | Self::ResetKeybinds
+            | Self::SetMemoryInject(_)
+            | Self::SetMemoryMaxItems(_)
+            | Self::SaveMemory(_)
+            | Self::ReloadMemory
+            | Self::ConfirmMemoryCandidate(_)
+            | Self::DismissMemoryCandidate(_)
+            | Self::SetNotification(..)
+            | Self::SetSoundEnabled(..)
+            | Self::SetSound(..)
+            | Self::TrySound(_)
+            | Self::SaveCapability(_)
+            | Self::Tools(_)
+            | Self::OpenCapabilityFile
+            | Self::RevokeRule(_)
+            | Self::RevokeSite(_)
+            | Self::ExportLogs
+            | Self::RestartEngine
+            | Self::SolveProblem(_)
+            | Self::InstallComponent(_)
+            | Self::StopComponent(_)
+            | Self::CheckForUpdates
+            | Self::CopyVersion
+            | Self::Repair
+            | Self::Reload
+            | Self::Retry(_) => &[],
+        }
+    }
+
     /// The key of the control whose row says how this change went; `None` when the page says it.
     pub fn saving_row(&self) -> Option<&'static str> {
         match self {

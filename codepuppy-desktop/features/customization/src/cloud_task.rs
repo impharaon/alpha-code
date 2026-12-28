@@ -8,7 +8,7 @@ use codepuppy_ui::components::{
     Align, Button, Ink, InlineNotice, Justify, KeyValueList, Select, SettingGroup, Stack, Text, TextArea, TextField,
     TextSize,
 };
-use codepuppy_ui::{ChoiceLabel, Message, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, DrawnFor, Message, Node, Tone, UiIntent, nodes};
 
 #[cfg(test)]
 mod tests;
@@ -231,6 +231,21 @@ pub enum CloudTaskAction {
         request: RequestId,
         file: String,
     },
+}
+
+impl CloudTaskAction {
+    /// What of the page it was pressed on it counts for: a task and what it made are its account's.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Choose { .. }
+            | Self::Start(_)
+            | Self::Cancel { .. }
+            | Self::Dismiss { .. }
+            | Self::GoOn { .. }
+            | Self::CopyAnswer { .. }
+            | Self::OpenFile { .. } => &[DrawnFor::Account],
+        }
+    }
 }
 
 fn field(key: &'static str, field: &CloudTaskField, is_open: bool) -> Vec<Node> {

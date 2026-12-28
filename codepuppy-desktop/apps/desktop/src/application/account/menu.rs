@@ -74,24 +74,17 @@ impl HostCore {
         }
     }
 
-    /// Has the system ask where the bills `window` shows for `shown` go as a table.
-    pub(super) fn export_bills(&mut self, window: WindowId, shown: AccountEpoch) {
-        let Some(state) = self.windows.get(&window) else { return };
-        let locale = state.summary.locale;
-        let props = state
-            .pressed(|drawn| drawn.page.as_ref()?.account())
-            .cloned()
-            .unwrap_or_else(|| self.account_props_from(&self.account_frame(), locale));
-        let AccountViewState::SignedIn(view) = props.state else { return };
-        if view.epoch != shown {
-            self.windows.redraw(window);
-            return;
-        }
-        let Loaded::Ready(bills) = view.bills else { return };
+    /// Has the system ask where the bills `window` shows go as a table.
+    pub(super) fn export_bills(&mut self, window: WindowId) -> Result<(), HostError> {
+        let props = self.pressed_account_page(window)?;
+        let locale = self.windows.get(&window).map(|state| state.summary.locale).unwrap_or_default();
+        let AccountViewState::SignedIn(view) = props.state else { return Ok(()) };
+        let Loaded::Ready(bills) = view.bills else { return Ok(()) };
         let catalog = I18nCatalog::new(locale);
         let name = format!("{}.csv", catalog.text(Message::AccountBills));
         let text = feature_account::bills_file(&bills, &catalog);
         self.windows.ask_system(window, SystemAsk::SaveText { name, text });
+        Ok(())
     }
 
     /// The menus that said that the version was copied say it no longer after a moment. Returns whether one
@@ -110,32 +103,6 @@ impl HostCore {
         }
         changed
     }
-    /// Reads the menu props of `window` and `(shown, current)` epochs from one atomic reading.
-    fn pressed_account_menu(&self, window: WindowId) -> Result<(MenuProps, AccountEpoch, AccountEpoch), HostError> {
-        let settings = self.settings.shared_snapshot();
-        let frame = self.account_frame();
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let shown = state.pressed(|drawn| Some(&drawn.account_epoch)).copied().unwrap_or(frame.epoch);
-        let props = MenuProps { epoch: shown, ..self.account_menu_from(&frame, state, &settings) };
-        Ok((props, shown, frame.epoch))
-    }
-
-    fn finish_menu_press(
-        &mut self,
-        window: WindowId,
-        action: &MenuAction,
-        shown: AccountEpoch,
-        current: AccountEpoch,
-    ) -> bool {
-        if *action != MenuAction::Toggle && !action.stays_open() {
-            self.show_account_menu(window, false);
-        }
-        if matches!(action, MenuAction::Account(_)) && shown != current {
-            self.windows.redraw(window);
-            return false;
-        }
-        true
-    }
 }
 
 impl DesktopHost {
@@ -145,10 +112,17 @@ impl DesktopHost {
         window: WindowId,
         intent: UiIntent,
     ) -> Result<(), HostError> {
-        let (props, shown, current) = self.core.borrow().pressed_account_menu(window)?;
+        let props = {
+            let core = self.core.borrow();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            core.account_menu_from(&core.account_frame(), state, &core.settings.shared_snapshot())
+        };
         let is_open = props.is_open;
         let Some(action) = feature_account::menu::intent_action(&props, intent) else { return Ok(()) };
-        if !self.core.borrow_mut().finish_menu_press(window, &action, shown, current) {
+        if action != MenuAction::Toggle && !action.stays_open() {
+            self.core.borrow_mut().show_account_menu(window, false);
+        }
+        if !self.accepts(window, action.depends_on()) {
             return Ok(());
         }
         let ask = |ask| {

@@ -11,6 +11,7 @@
 //! - [`icons`]: the line icons and the marks of other products and of vendors.
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
+//! - [`drawn_for`]: what a page is drawn for, which each action says it counts for.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`components`]: the components of the design system, which pages are made of.
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
@@ -24,6 +25,7 @@ pub mod commands;
 pub mod components;
 pub mod csv;
 mod diff;
+pub mod drawn_for;
 pub mod frame;
 pub mod i18n;
 pub mod icons;
@@ -71,6 +73,7 @@ pub use commands::{
     name_menus, recorded_chord, same_chord,
 };
 pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_line_path, diff_part_key};
+pub use drawn_for::DrawnFor;
 pub use frame::{
     ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageRoom, PageSlot, RailToggle, WindowFrame, floating_bottom,
     page_window, window_frame,

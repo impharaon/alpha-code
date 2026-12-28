@@ -21,8 +21,8 @@ use codepuppy_ui::{
 };
 use feature_account::menu::{MenuAccount, MenuProps, MenuSummary, TrendView};
 use feature_account::{
-    AccountEditionChoice, AccountViewState, AmountView, BillView, FeatureAction as AccountAction, Loaded, OverviewView,
-    PlanView, QuotaView, SignedInView, SpendView, ViewProps, WebPage,
+    AccountEditionChoice, AccountViewState, AmountView, BillView, Loaded, OverviewView, PlanView, QuotaView,
+    SignedInView, SpendView, ViewProps, WebPage,
 };
 
 use super::wall_time::WallTime;
@@ -113,18 +113,6 @@ pub(crate) fn menu_props(
         scheme,
         version: version_label(locale),
         is_copied,
-    }
-}
-
-/// Stamps `shown` onto an account action derived from a presented frame.
-pub(crate) fn stamp_epoch(action: AccountAction, shown: AccountEpoch) -> AccountAction {
-    match action {
-        AccountAction::SignOut { .. } => AccountAction::SignOut { epoch: shown },
-        AccountAction::Reauthenticate { .. } => AccountAction::Reauthenticate { epoch: shown },
-        AccountAction::Read { what, .. } => AccountAction::Read { what, epoch: shown },
-        AccountAction::ExportBills { .. } => AccountAction::ExportBills { epoch: shown },
-        AccountAction::OpenWeb { page, .. } => AccountAction::OpenWeb { page, epoch: shown },
-        other @ (AccountAction::SignIn(_) | AccountAction::CancelSignIn) => other,
     }
 }
 

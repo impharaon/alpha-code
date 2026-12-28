@@ -1755,8 +1755,8 @@ impl DesktopHost {
             feature_customization::intent_action(&props, intent)
         };
         match action {
-            Some(action) => self.customization_action(window, action),
-            None => Ok(()),
+            Some(action) if self.accepts(window, action.depends_on()) => self.customization_action(window, action),
+            _ => Ok(()),
         }
     }
 

@@ -7,7 +7,7 @@ use codepuppy_contracts::models::{
 };
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
-use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
+use codepuppy_ui::{Choice, Command, DrawnFor, Message, Node, UiIntent};
 
 pub mod form;
 pub mod picker;
@@ -118,6 +118,19 @@ pub enum FeatureAction {
     Picker(PickerAction),
     /// What a control of the page 「模型与服务商」 asks for.
     Providers(providers::ProvidersAction),
+}
+
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Send | Self::SendWith(_) => &[DrawnFor::Account, DrawnFor::Chat],
+            Self::Select(_) | Self::AppendDraft(_) | Self::DeleteBackward => &[DrawnFor::Chat],
+            Self::Picker(action) => action.depends_on(),
+            Self::Providers(action) => action.depends_on(),
+            Self::TogglePicker | Self::Reconcile => &[],
+        }
+    }
 }
 
 /// Whether `action` is a picker form save pressed against a drawn `FormSeen` that no longer matches `current`.

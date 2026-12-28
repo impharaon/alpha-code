@@ -436,6 +436,30 @@ fn i46_task_dialog_cannot_dispatch_after_account_epoch_change_even_for_same_acco
     assert!(tells(&rt, Message::AccountChanged), "{:?}", drawn(&rt));
 }
 
+/// Somebody else signed in beside it since the form was drawn, who may use the task as well: they pay for nothing that
+/// was pressed on it. The form is theirs from then on, with what was written.
+#[test]
+fn a_press_on_the_form_of_one_account_starts_nothing_that_the_next_one_pays_for() {
+    let world = World::new("cloud-task-drawn");
+    let (host, mut rt) = opened_on(&world);
+    fill(&mut rt, QUESTION, "What is new?");
+    refresh(&mut rt);
+    let mut other = at_the_account(&host);
+    sign_in(&world, &mut other, OTHER_ACCOUNT, "acct_b");
+    settled(&mut other);
+
+    let folder = Some(world.folder.path.clone());
+    press(&mut rt, START);
+    refresh(&mut rt);
+    if rt.file_dialog().is_some() {
+        rt.resolve_file_dialog(folder.clone()).unwrap();
+    }
+    settled(&mut rt);
+    assert_eq!(world.platform.askers(DISPATCH), Vec::<String>::new(), "{:?}", page(&rt));
+    start(&mut rt, START, folder.as_deref());
+    assert_eq!(world.platform.askers(DISPATCH), ["acct_b"]);
+}
+
 /// A window on the page of the account, where somebody signs in.
 fn at_the_account(host: &DesktopHost) -> Runtime<WindowShell> {
     let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));

@@ -8,8 +8,8 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::{ChatAge, ProjectChat, ProjectEntry};
 use codepuppy_ui::components::{Button, EmptyState, IconButton, Menu, MenuItem, Place, Skeleton};
 use codepuppy_ui::{
-    ChoiceLabel, ContextualSidebar, I18nCatalog, IconName, Message, Node, SideButton, SideLevel, SideMark, SidePart,
-    SideRow, SideSearch, SideSection, UiIntent, nodes,
+    ChoiceLabel, ContextualSidebar, DrawnFor, I18nCatalog, IconName, Message, Node, SideButton, SideLevel, SideMark,
+    SidePart, SideRow, SideSearch, SideSection, UiIntent, nodes,
 };
 use codepuppy_workspace::LayoutChange;
 use feature_automation::TaskFilter;
@@ -99,6 +99,20 @@ pub enum SidebarTarget {
     StartAtLogin(bool),
     /// The page of the system where the user allows that.
     AllowLogin,
+}
+
+impl SidebarTarget {
+    /// What of the sidebar it was pressed in it counts for. A chat, a package and an automation are each named.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::PauseAutomations(_) => &[DrawnFor::Account],
+            Self::Page(_) | Self::Section(_) | Self::Back | Self::Search | Self::Arrange(_) | Self::ShowAll(_) => &[],
+            Self::NewChat(_) | Self::AddProject | Self::Chat(_) | Self::Rename(_) | Self::Copy(_) => &[],
+            Self::Delete(_) | Self::Retry | Self::Channel(_) | Self::Package(_) | Self::RereadPackages => &[],
+            Self::Automation(_) | Self::NewAutomation | Self::Automations(_) => &[],
+            Self::StartAtLogin(_) | Self::AllowLogin => &[],
+        }
+    }
 }
 
 /// What stands left of a page, with where everything in it leads.

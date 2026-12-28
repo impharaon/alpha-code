@@ -454,29 +454,11 @@ impl HostCore {
         account_binding::page_props(frame.reading.as_ref(), self.start.account_known(), &self.account.reads, locale)
     }
 
-    fn pressed_account_page(
-        &mut self,
-        window: WindowId,
-    ) -> Result<Option<(feature_account::ViewProps, AccountEpoch)>, HostError> {
+    /// The account page a press in `window` was made on, or what it shows now where it was never drawn.
+    fn pressed_account_page(&self, window: WindowId) -> Result<feature_account::ViewProps, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let locale = state.summary.locale;
-        let current = self.account.live_epoch();
-        let drawn = state
-            .pressed(|d| Some(d))
-            .map(|d| (d.page.as_ref().and_then(PresentedPage::account).cloned(), d.account_epoch));
-        let (props, shown) = match drawn {
-            Some((Some(props), shown)) => (props, shown),
-            Some((None, shown)) => (self.account_props_from(&self.account_frame(), locale), shown),
-            None => {
-                let frame = self.account_frame();
-                (self.account_props_from(&frame, locale), frame.epoch)
-            }
-        };
-        if shown != current {
-            self.windows.redraw(window);
-            return Ok(None);
-        }
-        Ok(Some((props, shown)))
+        let drawn = state.pressed(|drawn| drawn.page.as_ref()?.account()).cloned();
+        Ok(drawn.unwrap_or_else(|| self.account_props_from(&self.account_frame(), state.summary.locale)))
     }
 
     /// Tells every subscriber about the account domain's current state: the models domain its
@@ -649,13 +631,13 @@ impl DesktopHost {
         core.account.resolve(&settings)
     }
 
-    /// A press on the account page. The page and its epoch come from one reading; a press on a
-    /// page of an earlier account does nothing and marks the window to be drawn anew.
+    /// A press on the account page.
     pub fn account_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = self.core.borrow_mut().pressed_account_page(window)?.and_then(|(props, shown)| {
-            feature_account::intent_action(&props, intent).map(|a| account_binding::stamp_epoch(a, shown))
-        });
-        action.map_or(Ok(()), |action| self.account_action(window, action))
+        let page = self.core.borrow().pressed_account_page(window)?;
+        match feature_account::intent_action(&page, intent) {
+            Some(action) if self.accepts(window, action.depends_on()) => self.account_action(window, action),
+            _ => Ok(()),
+        }
     }
 
     /// Forwards an account page action to the account domain. A press carrying an earlier
@@ -695,8 +677,8 @@ impl DesktopHost {
                     core.read_account(what);
                     return Ok(());
                 }
-                AccountAction::ExportBills { epoch: shown } => {
-                    core.export_bills(window, shown);
+                AccountAction::ExportBills { .. } => {
+                    core.export_bills(window)?;
                     return Ok(());
                 }
                 AccountAction::OpenWeb { page, .. } => return core.open_web(window, page),

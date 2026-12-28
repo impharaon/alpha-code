@@ -6,7 +6,7 @@ use codepuppy_ui::components::{
     Segmented, Spacer, Sparkline, Stack, Text, TextSize,
 };
 use codepuppy_ui::frame::ACCOUNT_KEY;
-use codepuppy_ui::{ChoiceLabel, Command, IconName, Message, Node, ThemeChoice, Tone, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, IconName, Message, Node, ThemeChoice, Tone, UiIntent, nodes};
 
 use crate::{AccountEditionChoice, AccountEpoch, FeatureAction, OverviewView, WebPage, Who, plan_badge, week_meter};
 
@@ -96,6 +96,22 @@ pub enum MenuAction {
     CheckForUpdates,
     Help,
     CopyVersion,
+}
+
+impl MenuAction {
+    /// What of the menu it was pressed in it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Account(action) => action.depends_on(),
+            Self::Toggle
+            | Self::ShowPage
+            | Self::ShowSettings
+            | Self::Scheme(_)
+            | Self::CheckForUpdates
+            | Self::Help
+            | Self::CopyVersion => &[],
+        }
+    }
 }
 
 impl MenuAction {

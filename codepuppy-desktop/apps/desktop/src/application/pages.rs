@@ -2,8 +2,8 @@
 //! what a place shows now and [`DesktopHost::take`] where a press on it goes; the window frame draws every
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
-use codepuppy_ui::Command;
 use codepuppy_ui::components::Stack;
+use codepuppy_ui::{Command, DrawnFor};
 
 use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
@@ -70,6 +70,20 @@ pub(super) struct Drawing<'a> {
 }
 
 impl HostCore {
+    /// Whether `fact` is in `window` still what the page was drawn for that a press was made on. Before anything was
+    /// drawn an action is about what is there now.
+    fn is_as_drawn(&self, window: WindowId, fact: DrawnFor) -> bool {
+        let Some(state) = self.windows.get(&window) else { return true };
+        let Some(drawn) = state.pressed(|drawn| Some(drawn)) else { return true };
+        match fact {
+            DrawnFor::Account => drawn.account_epoch == self.account.live_epoch(),
+            DrawnFor::Folder => {
+                drawn.draft.as_ref().map(|chat| &chat.workspace) == state.chat.as_ref().map(|chat| &chat.workspace)
+            }
+            DrawnFor::Chat => drawn.draft == self.draft_key(window),
+        }
+    }
+
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
@@ -178,6 +192,17 @@ impl Unsent {
 }
 
 impl DesktopHost {
+    /// The one place a press is accepted: whether everything it `depends_on` is in `window` still what the page was
+    /// drawn for that it was made on. If not, nothing is to be done, and the window is drawn again as it is now.
+    pub(super) fn accepts(&self, window: WindowId, depends_on: &[DrawnFor]) -> bool {
+        let mut core = self.core.borrow_mut();
+        let is_as_drawn = depends_on.iter().all(|fact| core.is_as_drawn(window, *fact));
+        if !is_as_drawn {
+            core.windows.redraw(window);
+        }
+        is_as_drawn
+    }
+
     /// Takes a press on `place` of `window`, which showed the page `surface`. A refused one leaves the
     /// domains as they were, and the window says why.
     pub(crate) fn take(&self, window: WindowId, place: Place, surface: Surface, intent: UiIntent) {

@@ -8,7 +8,7 @@ use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_ui::components::{Stack, Status, Toast, ToastLook, Toasts};
 use codepuppy_ui::i18n::I18nCatalog;
-use codepuppy_ui::{ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Locale, Message, Node, UiIntent, nodes};
 
 mod builtin;
 mod card;
@@ -615,6 +615,45 @@ pub enum FeatureAction {
     PutOffSkill(SkillRef),
     /// A press on the form of a task in the cloud.
     Task(cloud_task::CloudTaskAction),
+}
+
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for. A package, a request and a skill are named with exactly what
+    /// was shown of them; the consent to an install is that of whoever is signed in.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Install(_) | Self::AllowConsent(_) | Self::ConfirmInstall(_) => &[DrawnFor::Account],
+            Self::UpdateAll => &[DrawnFor::Account, DrawnFor::Folder],
+            Self::GrantProjectTrust(_) | Self::TestConnection { .. } | Self::Import | Self::ImportForeign => {
+                &[DrawnFor::Folder]
+            }
+            Self::Task(action) => action.depends_on(),
+            Self::SelectChannel(_)
+            | Self::Show(_)
+            | Self::ShowTab(_)
+            | Self::ClearSearch
+            | Self::Open(_)
+            | Self::OpenOptions(_)
+            | Self::CloseDialog
+            | Self::ToggleEnabled { .. }
+            | Self::TogglePart { .. }
+            | Self::Uninstall(_)
+            | Self::AuthorizeConnector { .. }
+            | Self::ResetQuarantine(_)
+            | Self::RefreshCatalog
+            | Self::ReadAgain
+            | Self::SignIn
+            | Self::ToggleForeign(_)
+            | Self::RefreshForeign
+            | Self::SwitchOption { .. }
+            | Self::ChangeBuiltin(_)
+            | Self::SaveOptions(_)
+            | Self::DismissConsent
+            | Self::DeclineInstall(_)
+            | Self::AllowSkill(_)
+            | Self::PutOffSkill(_) => &[],
+        }
+    }
 }
 
 pub fn view(props: &ViewProps) -> Node {

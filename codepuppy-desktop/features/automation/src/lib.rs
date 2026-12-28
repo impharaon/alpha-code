@@ -12,7 +12,7 @@ mod task;
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
 use codepuppy_ui::components::Status;
-use codepuppy_ui::{ChoiceLabel, Command, Message, Node, Tone, UiIntent};
+use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Message, Node, Tone, UiIntent};
 
 pub use new::{NewView, Reading};
 pub use plan::{PlanChoice, PlanRepeat, PlanView, Row, RowState, SettingsView};
@@ -142,6 +142,35 @@ pub enum FeatureAction {
     SignIn,
     /// Remove the automation, and stop a run of it.
     Delete(AutomationId),
+}
+
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for. Whoever is signed in pays for every run, also of one that is
+    /// started here, and the schedules in the cloud are theirs.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::AskModel
+            | Self::Create
+            | Self::SetEnabled { .. }
+            | Self::RunNow(_)
+            | Self::CancelRun(_)
+            | Self::FetchFiles(_)
+            | Self::SaveName(_)
+            | Self::SavePrompt(_)
+            | Self::Set { .. }
+            | Self::SaveAgain { .. }
+            | Self::Delete(_) => &[DrawnFor::Account],
+            Self::Filter(_)
+            | Self::StartNew
+            | Self::CancelNew
+            | Self::UseTemplate(_)
+            | Self::ShowResult(_)
+            | Self::OpenRunChat(_)
+            | Self::ShowTab(..)
+            | Self::ShowAllRuns(_)
+            | Self::SignIn => &[],
+        }
+    }
 }
 
 /// One setting, carrying the value of the option that was drawn when chosen.

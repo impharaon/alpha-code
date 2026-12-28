@@ -672,6 +672,8 @@ impl WindowShell {
 
     /// Runs a command picked in the menu. Picked while no window is shown, it shows the one it ran in.
     fn take_menu(&self, command: Command) {
+        // The system hands it on between two frames: what was drawn last is what it was picked over.
+        self.host.poll_background();
         let taken = self.host.run_command(self.window, command);
         self.host.record_intent_result(self.window, taken);
         self.show_new_windows();

@@ -286,6 +286,34 @@ fn pausing_all_turns_every_schedule_or_none() {
     assert_eq!((on(), paused()), (vec![true, true, false], false), "whoever has to look at one does so");
 }
 
+/// Somebody else signed in beside it since the sidebar was drawn: what they have in the cloud goes on.
+#[test]
+fn a_press_that_pauses_all_of_one_account_pauses_nothing_of_the_next_one() {
+    let world = World::new("cloud-paused-drawn");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    make(&mut rt, "每周一 10 点整理周报", true);
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    refresh(&mut rt);
+    let mut other = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));
+    account_becomes(&world, &mut other, "acct_b");
+    settled(&mut other);
+
+    let state = || {
+        let on = kept(&world).iter().map(|kept| kept["enabled"] == true).collect::<Vec<_>>();
+        (on, host.automation_snapshot().unwrap().paused)
+    };
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert_eq!(state(), (vec![true, true], false), "{:?}", changes(&world));
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert_eq!(state(), (vec![true, false], true), "now it is theirs");
+}
+
 #[test]
 fn an_automation_moves_there_and_back_and_is_due_in_one_place() {
     let world = World::new("cloud-moved");

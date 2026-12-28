@@ -2065,6 +2065,13 @@ mod tests {
         let chat = listed(host, window).into_iter().find(|(listed, _)| listed == name);
         press_beside(host, window, chat.unwrap_or_else(|| panic!("no {name}")).1);
         settle(host);
+        see(host, window);
+    }
+
+    /// The user sees what `window` shows now, before they press anything else there.
+    fn see(host: &DesktopHost, window: WindowId) {
+        sidebar(host, window);
+        host.poll_background();
     }
 
     /// Starts a chat from the sidebar.
@@ -2072,6 +2079,7 @@ mod tests {
         let buttons = sidebar(host, window).buttons;
         let start = buttons.iter().find(|button| button.key == crate::bindings::sidebar::NEW_CHAT_KEY).unwrap();
         press_beside(host, window, start.press);
+        see(host, window);
     }
 
     /// A chat the engine keeps in the folder of `window`.

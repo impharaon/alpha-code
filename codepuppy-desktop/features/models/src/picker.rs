@@ -11,7 +11,7 @@ use codepuppy_contracts::models::{
     ModelKey, ModelSource, ProviderId, ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
 use codepuppy_ui::{
-    ActionListButton, Choice, ChoiceLabel, Command, I18nCatalog, Locale, Message, Node, Tone, UiIntent,
+    ActionListButton, Choice, ChoiceLabel, Command, DrawnFor, I18nCatalog, Locale, Message, Node, Tone, UiIntent,
 };
 
 use crate::Readiness;
@@ -200,6 +200,28 @@ pub enum PickerAction {
     EditByokKey(ProviderId),
     SaveByokKey,
     RemoveByokKey(ProviderId),
+}
+
+impl PickerAction {
+    /// What of the page it was pressed on it counts for. The own services and their keys are the user's, whoever is
+    /// signed in, and each is named.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Select(_) | Self::SelectVariant(_) => &[DrawnFor::Chat],
+            Self::SetSearchQuery(_)
+            | Self::AddCustomProvider
+            | Self::EditCustomProvider(_)
+            | Self::SetCustomProviderProtocol(_)
+            | Self::SaveCustomProvider
+            | Self::CancelCustomProvider
+            | Self::ToggleCustomProvider { .. }
+            | Self::RemoveCustomProvider(_)
+            | Self::RepairCustomProviders
+            | Self::EditByokKey(_)
+            | Self::SaveByokKey
+            | Self::RemoveByokKey(_) => &[],
+        }
+    }
 }
 
 /// An edit typed into the focused search field.

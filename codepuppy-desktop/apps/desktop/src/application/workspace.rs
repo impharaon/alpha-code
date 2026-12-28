@@ -1329,20 +1329,18 @@ impl HostCore {
         }
     }
 
-    /// The workspace page a press in `window` was made on, and whether the window is still in its
-    /// folder. Rows that another window or a listing moved since are not the ones pressed. `None`
-    /// before the page was ever drawn.
-    fn pressed_page(&self, window: WindowId) -> Result<Option<(feature_workspace::ViewProps, bool)>, HostError> {
+    /// The workspace page a press in `window` was made on. Rows that another window or a listing moved since are not
+    /// the ones pressed. `None` before the page was ever drawn.
+    fn pressed_page(&self, window: WindowId) -> Result<Option<feature_workspace::ViewProps>, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         if !state.links_ready {
             // Without a first frame there is no drawn page: the call itself is about the live one.
-            return Ok(Some((self.workspace_page_props(window, state), true)));
+            return Ok(Some(self.workspace_page_props(window, state)));
         }
         let Some(drawn) = state.pressed(|drawn| drawn.workspace.as_ref()) else { return Ok(None) };
-        let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
         // Typed text is the window's alone, up to the last key.
         let typed = state.parts.workspace().typed.clone();
-        Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
+        Ok(Some(feature_workspace::ViewProps { typed, ..drawn.props.clone() }))
     }
 
     /// Where the file on `page`, which was pressed, is listed there. The row of a file is known by its name, so the
@@ -2114,7 +2112,7 @@ impl DesktopHost {
     /// for nothing in the one it is in: only its tab is the window's own.
     pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let pressed = self.core.borrow().pressed_page(window)?;
-        let Some((page, stays)) = pressed else { return Ok(()) };
+        let Some(page) = pressed else { return Ok(()) };
         let intent = match intent {
             UiIntent::Choose { listbox: feature_workspace::FILES_KEY, index } => {
                 match self.core.borrow().file_as_pressed(window, &page, index) {
@@ -2125,9 +2123,7 @@ impl DesktopHost {
             intent => intent,
         };
         match feature_workspace::intent_action(&page, intent) {
-            Some(action) if stays || matches!(action, WorkspaceAction::SelectTab(_)) => {
-                self.workspace_action(window, action)
-            }
+            Some(action) if self.accepts(window, action.depends_on()) => self.workspace_action(window, action),
             _ => Ok(()),
         }
     }

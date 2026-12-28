@@ -797,6 +797,13 @@ impl AutomationHost {
         self.with(false, ids, clock, |service, ctx| service.record_cloud_job(session, report, ctx).map(|_| ()))
     }
 
+    /// Whether a run works in the chat `session` and nobody attends it.
+    pub(crate) fn is_unattended(&self, session: &SessionId) -> bool {
+        self.service
+            .as_ref()
+            .is_ok_and(|service| service.unattended().iter().any(|run| run.staged.session_id == *session))
+    }
+
     /// Records how far a cloud job is, for every run that started it. A job no run started changes
     /// nothing.
     pub(crate) fn record_cloud_progress(

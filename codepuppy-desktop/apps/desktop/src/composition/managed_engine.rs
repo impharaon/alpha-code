@@ -21,9 +21,10 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
-use codepuppy_cloud::CallUnderWay;
+use codepuppy_cloud::{CallUnderWay, RunReturn};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
+    AccountEpoch, CanonicalDirectory, CloudJobId, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner,
+    SessionId,
 };
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
@@ -38,16 +39,16 @@ use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
-    CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
-    EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
-    HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
-    HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
-    NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UserFilesQuestion,
-    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
-    WriteScopeResult, WriteScopeUnavailable,
+    CloudFailureNext, CloudRunAdmission, CloudRunReady, CloudRunStanding, CloudToolFailure, ConnectorLaunchReply,
+    ConnectorLaunchRequest, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable,
+    DocumentAnswer, DocumentRequest, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision,
+    FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal,
+    HubInstallReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen,
+    PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileDelivery,
+    PlatformBootstrap, ReloadOutcome, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession,
+    UnfenceReply, UnfenceRequest, UserFilesQuestion, VideoUnderstandReply, WorkspaceWriteProbe,
+    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -465,6 +466,7 @@ struct KnownEngine {
     egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
     opened: Mutex<VecDeque<String>>,
+    came_back: Mutex<CameBack>,
     /// The platform's endpoint it was started for.
     endpoint: Option<EndpointUrl>,
     /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
@@ -492,6 +494,15 @@ struct KnownEngine {
     gone: AtomicBool,
     /// Held while what ran for it is put away.
     put_away: Mutex<()>,
+}
+
+/// The cloud tasks that are back for the chats of an engine.
+#[derive(Default)]
+struct CameBack {
+    /// The folders it works in, by its own names for them.
+    open: BTreeSet<String>,
+    /// Those whose chat did not say yet that it goes on, and whether it was told.
+    tasks: Vec<(RunReturn, bool)>,
 }
 
 /// The tables an engine was handed since its start.
@@ -527,6 +538,37 @@ impl KnownEngine {
         };
         let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref(), chat_workspace));
         answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
+    }
+
+    /// Takes the tasks that are back to their chats, as far as it works in the folder of each.
+    fn go_on_with_tasks(&self) {
+        let Some((process, connection)) = self.running.get() else { return };
+        let mut came_back = lock(&self.came_back);
+        let CameBack { open, tasks } = &mut *came_back;
+        for (back, is_told) in tasks.iter_mut().filter(|(_, is_told)| !is_told) {
+            let named = connection.directories().to_engine(&back.folder).ok();
+            let Some(directory) = named.filter(|named| open.contains(named)) else { continue };
+            let run = CloudRunReady {
+                dir: format!("{directory}/{}", back.saved_in().join("/")),
+                directory,
+                session_id: back.session.as_str().to_owned(),
+                run_id: back.job.as_str().to_owned(),
+                files: back.files.clone(),
+            };
+            *is_told = process.notify(&HostNotice::CloudRunReady(run)).is_ok();
+        }
+    }
+
+    /// The engine says what became of a task it was told of. Returns that one when nobody waits for it any more.
+    fn went_on(&self, said: &CloudRunAdmission) -> Option<CloudJobId> {
+        let mut came_back = lock(&self.came_back);
+        let index = came_back.tasks.iter().position(|(back, _)| back.job.as_str() == said.run_id)?;
+        if said.status == CloudRunStanding::Elsewhere {
+            // It is told again when it opens a folder.
+            came_back.tasks[index].1 = false;
+            return None;
+        }
+        Some(came_back.tasks.remove(index).0.job)
     }
 
     /// Ends what runs outside its fence. Nothing new is started for it.
@@ -1013,6 +1055,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::PinnedFileCancelled { .. }
         | SidecarInbound::DocumentCancelled { .. }
         | SidecarInbound::CloudCallCancelled { .. }
+        | SidecarInbound::CloudRunAdmitted(_)
         | SidecarInbound::OfficeTried(_)
         | SidecarInbound::CheckAdmitted { .. } => return None,
     })
@@ -1158,7 +1201,17 @@ impl SidecarHost for EngineDesk {
                 (SidecarInbound::Heartbeat(beat), Some(engine)) => self.hear(engine, beat),
                 (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
+                    lock(&engine.came_back).open.insert(ready.directory.clone());
                     lock(&engine.opened).push_back(ready.directory);
+                    aside(engine, |engine| engine.go_on_with_tasks()).ok();
+                }
+                (SidecarInbound::CloudRunAdmitted(said), Some(engine)) => {
+                    if let (Some(job), Some((answers, admitted))) = (engine.went_on(&said), self.admitted()) {
+                        aside((answers, admitted), move |(answers, admitted)| {
+                            answers.cloud_task_returned(&admitted, &job);
+                        })
+                        .ok();
+                    }
                 }
                 (SidecarInbound::Reloaded(report), Some(engine)) => match (report.request, report.outcome) {
                     (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => self.loaded(&engine, change),
@@ -2062,6 +2115,7 @@ impl ManagedEngineActivator {
             work: Mutex::default(),
             egress: self.egress.get().and_then(|egress| egress.desk()),
             opened: Mutex::default(),
+            came_back: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
@@ -2286,6 +2340,11 @@ impl EngineLivePort for LiveConnection {
 
     fn package_file_opened(&self, open: PackageLanguageOpen) -> bool {
         self.process.notify(&HostNotice::PackageLanguageOpen(open)).is_ok()
+    }
+
+    fn tasks_came_back(&self, back: &[RunReturn]) {
+        lock(&self.known.came_back).tasks.extend(back.iter().map(|back| (back.clone(), false)));
+        self.known.go_on_with_tasks();
     }
 }
 
@@ -2787,6 +2846,7 @@ pub(crate) mod tests {
             work: Mutex::default(),
             egress: None,
             opened: Mutex::default(),
+            came_back: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
             handed: Mutex::new(Handed {

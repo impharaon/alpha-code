@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::AccountService;
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe};
+use codepuppy_cloud::RunReturn;
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
     PreviewResourceRef, ProjectId, ServerOwner, SessionId, StagedPromptRef,
@@ -241,6 +242,8 @@ pub trait EngineLivePort: Send + Sync {
     fn package_file_opened(&self, _open: PackageLanguageOpen) -> bool {
         false
     }
+    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open.
+    fn tasks_came_back(&self, _back: &[RunReturn]) {}
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -2149,6 +2152,11 @@ impl LazyEngine {
         let told = running
             .and_then(|engine| self.on_live_of(engine, "extensions.language", |live| live.package_file_opened(open)));
         told.unwrap_or(false)
+    }
+
+    /// Tells the engine of `generation` which cloud tasks are back. See [`EngineLivePort::tasks_came_back`].
+    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn]) {
+        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back));
     }
 
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not

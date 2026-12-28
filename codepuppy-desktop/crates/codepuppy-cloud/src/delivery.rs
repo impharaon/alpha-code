@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, CloudJobId, RequestId, SessionId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
@@ -649,6 +649,42 @@ pub struct DueRun {
     pub files: Vec<TrackedFile>,
 }
 
+/// What the cloud said of the end of a task, in the folder of its files.
+pub const STATUS_FILE: &str = "status.json";
+
+/// A task of a chat that ended and whose files are here, until that chat goes on with them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunReturn {
+    /// Whose it is. The chat goes on for nobody else.
+    pub account: AccountId,
+    pub job: CloudJobId,
+    /// The project of the chat.
+    pub folder: CanonicalDirectory,
+    pub session: SessionId,
+    /// What is here now, below [`Self::saved_in`].
+    pub files: Vec<String>,
+}
+
+impl RunReturn {
+    fn of(due: &DueRun) -> Option<Self> {
+        let made = due.files.iter().filter(|file| file.state == FileDeliveryState::Delivered);
+        Some(Self {
+            account: due.account.clone(),
+            job: due.job.clone(),
+            folder: due.order.folder.clone(),
+            session: due.order.session.clone()?,
+            // How it ended is always there, also when it made nothing.
+            files: [STATUS_FILE.to_owned()].into_iter().chain(made.map(|file| file.saved_path.clone())).collect(),
+        })
+    }
+
+    /// Where its files are, from its project on.
+    pub fn saved_in(&self) -> [&str; 3] {
+        [".codepuppy", "runs", self.job.as_str()]
+    }
+}
+
 /// How far the files of a job that ended are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -951,6 +987,7 @@ impl CloudJobService {
                 }
                 Attempt::Saved => {
                     if let Some(due) = ledger.exit_due_at(index, LedgerExit::DeliveredToUser) {
+                        ledger.document.returns.extend(RunReturn::of(&due));
                         ledger.keep_recent(due.activity(Delivery::Saved));
                         true
                     } else {
@@ -972,6 +1009,23 @@ impl CloudJobService {
             self.persist_best_effort(storage);
         }
         Ok(())
+    }
+
+    /// The tasks of `account` that are back and whose chat has not gone on with them, oldest first.
+    pub fn returns(&self, account: &AccountId) -> Vec<RunReturn> {
+        self.ledger().document.returns.iter().filter(|back| back.account == *account).cloned().collect()
+    }
+
+    /// The chat of `job` goes on with it, or is gone.
+    pub fn returned(&self, job: &CloudJobId, storage: &dyn CloudStoragePorts) {
+        let mut ledger = self.ledger();
+        let known = ledger.document.returns.len();
+        ledger.document.returns.retain(|back| back.job != *job);
+        let is_news = ledger.document.returns.len() < known;
+        drop(ledger);
+        if is_news {
+            self.persist_best_effort(storage);
+        }
     }
 
     /// What `job` made, each file as the cloud describes it.

@@ -297,7 +297,8 @@ fn parsed_by_the_sidecar(messages: &Value) -> Vec<Value> {
 /// the extension and the sidecar.
 fn parsed_by(messages: &[(&str, Value)]) -> Vec<Value> {
     let script = "const modules = ['./host/main/codepuppy-sidecar-messages', './host/main/sidecar-credentials',\n\
-                    './host/shared/execution-wire', './host/shared/network-egress-wire']\n\
+                    './host/shared/execution-wire', './host/shared/network-egress-wire',\n\
+                    './host/shared/cloud-native-bridge']\n\
                   const parsers = Object.assign({}, ...(await Promise.all(modules.map((name) => import(name)))))\n\
                   console.log(JSON.stringify(input.map(([parser, message]) => parsers[parser](message) ?? null)))";
     in_typescript(script, &json!(messages))
@@ -654,6 +655,38 @@ fn a_reply_after_the_generation_moved_on_is_refused_and_nothing_is_sent() {
         ledger.admit(&stale).unwrap_err(),
         LedgerError::StaleGeneration { request_id: 4, request: 1, current: 2 }
     );
+}
+
+#[test]
+fn the_extension_hears_of_a_cloud_task_that_is_back_and_says_whether_its_chat_goes_on() {
+    let run = CloudRunReady {
+        directory: String::from("/work/repo"),
+        session_id: String::from("ses_1"),
+        run_id: String::from("job_1"),
+        dir: String::from("/work/repo/.codepuppy/runs/job_1"),
+        files: vec![String::from("status.json"), String::from("artifacts/report.md")],
+    };
+    let told = ts_body(&HostNotice::CloudRunReady(run).encode(&mut mux()).unwrap());
+    let expected = json!({ "type": "codepuppy.cloud.run-ready", "run": {
+        "directory": "/work/repo", "sessionID": "ses_1", "runId": "job_1",
+        "dir": "/work/repo/.codepuppy/runs/job_1", "files": ["status.json", "artifacts/report.md"],
+    } });
+    assert_eq!(told, expected);
+    assert_eq!(parsed_by(&[("parseCloudOutbound", told)]), [expected]);
+
+    for (said, status) in [
+        ("admitted", CloudRunStanding::Admitted),
+        ("missing", CloudRunStanding::Missing),
+        ("elsewhere", CloudRunStanding::Elsewhere),
+    ] {
+        let kind = "codepuppy.cloud.run-admission";
+        let answer = json!({ "type": kind, "directory": "/work/repo", "runId": "job_1", "status": said });
+        assert_eq!(parsed_by(&[("parseCloudInbound", answer.clone())]), std::slice::from_ref(&answer));
+        let heard = decode_inbound(&inbound(1, 7, kind, answer)).unwrap().message;
+        let (directory, run_id) = (String::from("/work/repo"), String::from("job_1"));
+        assert_eq!(heard, SidecarInbound::CloudRunAdmitted(CloudRunAdmission { directory, run_id, status }));
+        assert!(heard.method().is_none(), "nobody waits for a word about it");
+    }
 }
 
 #[test]

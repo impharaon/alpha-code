@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
 use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
-use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
+use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, RunReturn, SOON, Tries};
 use crate::outcome::CloudCallFailure;
 use crate::tasks::TaskOrder;
 use crate::tools::{
@@ -301,6 +301,9 @@ pub struct PendingRunsDocument {
     /// The jobs that ended and whose files are not saved yet, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub due: Vec<DueRun>,
+    /// The tasks whose files are here and whose chat has not gone on with them yet, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<RunReturn>,
     /// Scoped synchronous calls the cloud confirmed it ran whose answer was lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost_results: Vec<LostResult>,
@@ -313,6 +316,7 @@ impl Default for PendingRunsDocument {
             runs: Vec::new(),
             ended: Vec::new(),
             due: Vec::new(),
+            returns: Vec::new(),
             lost_results: Vec::new(),
         }
     }

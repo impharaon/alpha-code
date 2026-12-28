@@ -145,6 +145,8 @@ pub mod kind {
     pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
     pub const CLOUD_CALL_REPLY: &str = "codepuppy.cloud.call.reply";
     pub const CLOUD_CALL_CANCEL: &str = "codepuppy.cloud.call.cancel";
+    pub const CLOUD_RUN_READY: &str = "codepuppy.cloud.run-ready";
+    pub const CLOUD_RUN_ADMISSION: &str = "codepuppy.cloud.run-admission";
     /// Whether a model somebody else than the user names counts in a chat. Answered by the engine's own adapter.
     pub const MODEL_SUGGESTION: &str = "codepuppy.model.suggestion.request";
     pub const MODEL_SUGGESTION_REPLY: &str = "codepuppy.model.suggestion.reply";
@@ -634,6 +636,8 @@ pub enum HostNotice {
     /// What became of a connection of a connector that starts.
     EgressEvidence(EgressEvidence),
     Document(DocumentNotice),
+    /// Answered by a [`SidecarInbound::CloudRunAdmitted`] that names it.
+    CloudRunReady(CloudRunReady),
     /// Close the engine and exit.
     Stop,
 }
@@ -669,6 +673,9 @@ impl HostNotice {
             Self::Document(notice) => {
                 let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
                 mux.notify(notice.kind(), &notice.body(generation))?
+            }
+            Self::CloudRunReady(run) => {
+                mux.notify(kind::CLOUD_RUN_READY, &CloudRunReadyBody { message_type: kind::CLOUD_RUN_READY, run })?
             }
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
@@ -1332,6 +1339,48 @@ pub struct CloudCallRequest {
     pub input: JsonDocument,
 }
 
+/// The files of a cloud task a chat ordered are on this computer (`CloudRunReady`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRunReady {
+    /// The folder of the chat, as the engine calls it.
+    pub directory: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub run_id: String,
+    /// Where the files are.
+    pub dir: String,
+    /// Each of them, from there on.
+    pub files: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CloudRunReadyBody<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    run: &'a CloudRunReady,
+}
+
+/// What an engine says to a [`CloudRunReady`] (`CloudRunAdmission`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRunAdmission {
+    pub directory: String,
+    pub run_id: String,
+    pub status: CloudRunStanding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudRunStanding {
+    /// The chat goes on with it, now or when it is free.
+    Admitted,
+    /// The chat is gone.
+    Missing,
+    /// The engine does not work in that folder, or could not say.
+    Elsewhere,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudFailureNext {
@@ -1715,6 +1764,8 @@ pub enum SidecarInbound {
     CloudCallCancelled {
         request: u64,
     },
+    /// Whether a chat goes on with the cloud task the engine was told of.
+    CloudRunAdmitted(CloudRunAdmission),
     PackageSource(NativeFileSync),
     UnattendedAck(UnattendedAck),
     ConnectorLaunch(ConnectorLaunchRequest),
@@ -1794,6 +1845,7 @@ impl SidecarInbound {
             | Self::DocumentCancelled { .. }
             | Self::CloudCallCancelled { .. }
             | Self::OfficeTried(_)
+            | Self::CloudRunAdmitted(_)
             | Self::CheckAdmitted { .. }
             | Self::CredentialsUnavailable
             | Self::CredentialsPublished(_)
@@ -1929,6 +1981,7 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             let _: NoBodyIn = family2(control)?;
             SidecarInbound::CloudCallCancelled { request: control.request_id }
         }
+        kind::CLOUD_RUN_ADMISSION => SidecarInbound::CloudRunAdmitted(uncorrelated(control)?),
         kind::PACKAGE_SOURCE => {
             let body: NativeFileSyncBody = family2(control)?;
             let SyncOperation::Sync = body.operation;

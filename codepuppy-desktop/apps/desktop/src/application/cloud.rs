@@ -656,14 +656,25 @@ impl CloudHost {
 
     #[cfg(test)]
     fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
-        self.answer_call(&self.calls.accept(by, epoch), request)
+        self.answer_call(&self.calls.accept(by, epoch), request, None)
     }
 
-    /// Runs the cloud tool that the call which is `under_way` asks for.
-    pub(super) fn answer_call(&self, under_way: &CallUnderWay, request: &CloudCallRequest) -> EngineCloudCall {
+    /// Runs the cloud tool that the call which is `under_way` asks for. A task it starts comes back to `chat`.
+    pub(super) fn answer_call(
+        &self,
+        under_way: &CallUnderWay,
+        request: &CloudCallRequest,
+        chat: Option<SessionId>,
+    ) -> EngineCloudCall {
         let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
-        let chat = SessionId::new(&*request.call.session_id).ok();
         self.call_tool(under_way, first_party(request.tool), &request.call.directory, chat, &input, caller)
+    }
+
+    /// See [`CloudJobService::returned`].
+    pub(super) fn returned(&self, job: &CloudJobId) {
+        if let Some(jobs) = self.read() {
+            jobs.returned(job, self.storage.as_ref());
+        }
     }
 
     /// Confirms that a paid synchronous answer reached a live engine frame, removing it from `PendingRuns`.

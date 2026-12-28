@@ -2486,6 +2486,10 @@ messages! {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
     }
+    ConversationTurnStays = "conversation.turn.stays" {
+        zh: "这一轮没有继续，可以再试一次",
+        en: "This turn didn’t continue. You can try again."
+    }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
     SubSession = "conversation.sub-session" { zh: "子会话", en: "Sub-session" }
     SubSessionOpen = "conversation.sub-session.open" { zh: "打开子对话", en: "Open sub-session" }

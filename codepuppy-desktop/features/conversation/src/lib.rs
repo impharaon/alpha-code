@@ -190,6 +190,8 @@ pub enum SubmissionState {
     /// The engine definitely refused the last send and nothing was sent. The page says so and the
     /// user may edit the draft or send it again.
     Refused,
+    /// The same of a press that has the last turn go on, which nobody wrote. It can be pressed again.
+    TurnStays,
 }
 
 /// Whether the session runs a turn.

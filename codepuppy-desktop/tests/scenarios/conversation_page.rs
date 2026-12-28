@@ -1118,6 +1118,44 @@ fn a_turn_that_was_stopped_goes_on_with_a_press() {
     quit(host, vec![rt]);
 }
 
+/// The engine does not take that the turn goes on. The composer stays as it is, empty or with what the user writes there,
+/// and the page says why and offers it again.
+#[test]
+fn a_turn_the_engine_does_not_let_go_on_is_offered_again_and_nothing_is_written_for_the_user() {
+    let world = World::new("chat-goes-on-refused");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "tell a story");
+    world.engine.say(&session, "once upon a time");
+    until(&mut rt, "the answer", |rt| shows(rt, "once upon a time"));
+    let go_on = |rt: &Runtime<WindowShell>| {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":go-on"))
+    };
+    press(&mut rt, STOP);
+    until(&mut rt, "that it was stopped", |rt| go_on(rt).is_some());
+    for has in ["", "half a thought"] {
+        if !has.is_empty() {
+            fill(&mut rt, COMPOSER, has);
+        }
+        world.engine.state().refuses_next_message = true;
+        let button = go_on(&rt).unwrap();
+        press(&mut rt, &button);
+        until(&mut rt, "that it is refused", |_| !world.engine.state().refuses_next_message);
+        until(&mut rt, "that it is said", |rt| {
+            says(rt, "conversation/rejected").is_some_and(|said| said.contains("This turn didn’t continue"))
+        });
+        assert_eq!((value(&rt, COMPOSER).as_str(), waiting(&rt)), (has, Vec::new()));
+        assert!(go_on(&rt).is_some(), "{:?}", drawn(&rt));
+    }
+    let button = go_on(&rt).unwrap();
+    press(&mut rt, &button);
+    until(&mut rt, "that it goes on", |rt| node(rt, STOP).is_some());
+    assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.prompts()), ("half a thought", 2));
+    assert_eq!(says(&rt, "conversation/rejected"), None);
+    quit(host, vec![rt]);
+}
+
 /// The answer that was on its way ends for the message. When the engine then does not let it go, it waits on and
 /// the next press sends it, as it sends one that a stop left waiting.
 #[test]

@@ -1734,6 +1734,20 @@ fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
     assert_eq!(intent_action(&empty, ENTER), None);
 }
 
+/// Nobody wrote that the turn goes on, so nothing is said of a draft, and the button is there as before.
+#[test]
+fn a_turn_that_did_not_go_on_says_so_and_offers_it_again() {
+    let stopped = row("msg_2", TimelineItemView::Stopped { by_user: true });
+    let props =
+        ViewProps { submission: SubmissionState::TurnStays, total_rows: 1, timeline: vec![stopped], ..typed("") };
+    let mut rt = runtime(&props);
+    assert_eq!(element(&rt, REJECTED).role, "alert");
+    assert!(shows(&rt, "这一轮没有继续，可以再试一次") && !shows(&rt, "草稿"));
+    let elements = rt.elements().into_iter();
+    let button = elements.filter_map(|info| info.key).find(|key| key.ends_with(":go-on")).unwrap();
+    assert_eq!(does(&mut rt, &props, &button), Some(FeatureAction::GoOn));
+}
+
 #[test]
 fn an_unconfirmed_send_keeps_nobody_from_sending_and_is_looked_up_only_with_a_press() {
     let props = ViewProps { submission: SubmissionState::Reconciling, locale: Locale::EnUs, ..typed("hi") };

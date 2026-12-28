@@ -773,10 +773,12 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             held => chip_status(held.map(|(_, entry)| &entry.state)),
         });
     }
-    props.submission = match key.and_then(|key| session.composed_submission(key)).map(|record| record.state) {
-        Some(SessionSubmission::Sending) => SubmissionState::Sending,
-        Some(SessionSubmission::Unconfirmed { .. }) => SubmissionState::Reconciling,
-        Some(SessionSubmission::Rejected { .. }) => SubmissionState::Refused,
+    let composed = key.and_then(|key| session.composed_submission(key));
+    props.submission = match composed.map(|record| (record.state, record.confirmed.only_goes_on())) {
+        Some((SessionSubmission::Sending, _)) => SubmissionState::Sending,
+        Some((SessionSubmission::Unconfirmed { .. }, _)) => SubmissionState::Reconciling,
+        Some((SessionSubmission::Rejected { .. }, false)) => SubmissionState::Refused,
+        Some((SessionSubmission::Rejected { .. }, true)) => SubmissionState::TurnStays,
         None => SubmissionState::Idle,
     };
     let admitted = id.as_ref().and_then(|id| session.admitted.get(id)?.last());

@@ -2851,6 +2851,8 @@ messages! {
     StepNotAnswered = "step.not-answered" { zh: "没等到你批准", en: "Not approved in time" }
     StepNotFound = "step.not-found" { zh: "没找到", en: "Nothing found" }
     StepWentWrong = "step.went-wrong" { zh: "工具执行失败", en: "Tool run failed" }
+    StepOpenChat = "step.open-chat" { zh: "打开子会话", en: "Open subsession" }
+    StepOpenFile = "step.open-file" { zh: "在面板打开", en: "Open in panel" }
     StepCopyError = "step.error.copy" { zh: "复制错误信息", en: "Copy error details" }
     StepShowMore = "step.show-more" { zh: "显示更多", en: "Show more" }
     StepNotOpened = "step.not-opened" { zh: "没打开", en: "Couldn't open" }

@@ -4,13 +4,13 @@
 
 use codepuppy_contracts::session::{FailureCause, StepResult};
 use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node, UiIntent};
 
 use crate::failure;
 use crate::turns::{item_key, mark, written};
 use crate::{
-    LINKS, STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
-    ToolStatusView, WaitsFor,
+    FeatureAction, LINKS, OPENS, STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView,
+    ToolSourceView, ToolStatusView, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -264,6 +264,26 @@ fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
     }
 }
 
+/// What `card` leads to and what that is called: the chat of the subagent it sent out, or the file it wrote.
+pub(crate) fn opens(card: &ToolCardView) -> Option<(Message, FeatureAction)> {
+    let does = known(card)?.1;
+    let is_over = !matches!(card.status, ToolStatusView::Running | ToolStatusView::Waiting);
+    match does {
+        Message::StepTask => Some((Message::StepOpenChat, FeatureAction::OpenChat(card.chat.clone()?))),
+        Message::StepEdit | Message::StepWrite if is_over => {
+            let file = card.summary.as_deref().filter(|path| !path.is_empty())?;
+            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(file))))
+        }
+        _ => None,
+    }
+}
+
+/// The link that leads to the file at `path`, whatever is in its name.
+fn link_to(path: &str) -> String {
+    let path = path.replace('%', "%25").replace('?', "%3F").replace('#', "%23");
+    if path.starts_with('/') { path } else { format!("./{path}") }
+}
+
 /// What the line of `card` opens to.
 fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
     let about = known(card).and_then(|(_, does)| gave((row, card), does));
@@ -294,8 +314,12 @@ fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
             .into(),
         )
     });
+    let open = opens(card).map(|(words, _)| StepDetail::Open {
+        words: words.into(),
+        press: UiIntent::Choose { listbox: OPENS, index: mark(&row.part) },
+    });
     let origin = StepDetail::Origin(origin(card, catalog).into());
-    about.into_iter().chain(why).chain(model).chain(hidden).chain([origin]).collect()
+    about.into_iter().chain(why).chain(model).chain(hidden).chain(open).chain([origin]).collect()
 }
 
 /// How long the longest of `calls` took, if that is worth a word.

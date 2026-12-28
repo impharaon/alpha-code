@@ -355,6 +355,7 @@ fn tool_card(
         cause: tool.facts.cause.as_deref().cloned(),
         result: tool.facts.result.as_deref().cloned(),
         work_model,
+        chat: subagent.and_then(|facts| facts.child_session.clone()),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,

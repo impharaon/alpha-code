@@ -77,6 +77,11 @@ static CLOSED: Icon = stroked!("step-closed", "2.4", r#"<path d="M9 6l6 6-6 6"/>
 static OPEN: Icon = stroked!("step-open", "2.4", r#"<path d="M6 9l6 6 6-6"/>"#);
 static FAILED: Icon =
     stroked!("step-went-wrong", "1.7", r#"<circle cx="12" cy="12" r="9"/><path d="M4.9 4.9l14.2 14.2"/>"#);
+static OPENS: Icon = stroked!(
+    "step-opens",
+    "1.7",
+    r#"<path d="M15 3h6v6M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>"#
+);
 static PAUSE: Icon = stroked!("step-pause", "2.2", r#"<path d="M9 5v14M15 5v14"/>"#);
 
 impl StepIcon {
@@ -151,6 +156,8 @@ pub enum StepDetail {
     Because { why: ChoiceLabel, said: Excerpt<str>, is_enough: bool },
     /// A sentence about the step.
     Note(ChoiceLabel),
+    /// The way to what the step made or began: these words, which send the intent.
+    Open { words: ChoiceLabel, press: UiIntent },
     /// Where it comes from and where it ran, at the foot.
     Origin(ChoiceLabel),
 }
@@ -396,6 +403,17 @@ impl TurnStep {
                     let ink = palette.text_secondary;
                     draw.words(draw.say(words), TextSize::Caption, Weight::Regular, ink).px(12.0).py(9.0)
                 }
+                StepDetail::Open { words, press } => {
+                    let words = draw.say(words);
+                    let sign = rune::icon(&OPENS, 12.0).color(palette.accent.color()).shrink_by(0.0).a11y_hidden();
+                    let name = draw.line(words.clone(), TextSize::Micro, Weight::Medium, palette.accent);
+                    let open =
+                        row().key(format!("{place}:open")).role(Role::Button.aria()).label(words).focusable(true);
+                    let open = open.items_center().gap(4.0).px(8.0).py(2.0).radius(radius::FULL);
+                    let open = open.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+                    let open = open.hover_fill(palette.accent_subtle.color()).child(sign).child(name);
+                    row().px(6.0).py(6.0).child(open.press_on_return().on_press(draw.press(*press)))
+                }
                 StepDetail::Origin(words) => {
                     let words = draw.words(draw.say(words), TextSize::Micro, Weight::Regular, palette.text_muted);
                     let foot = col().w_full().px(12.0).py(7.0).child(words);
@@ -440,8 +458,11 @@ impl Part for TurnStep {
         tell(Fact::Words(self.verb.as_ref()));
         self.end.iter().for_each(|words| tell(Fact::Words(Some(words))));
         for detail in &self.detail {
-            if let StepDetail::Note(words) | StepDetail::Origin(words) = detail {
+            if let StepDetail::Note(words) | StepDetail::Origin(words) | StepDetail::Open { words, .. } = detail {
                 tell(Fact::Words(Some(words)));
+            }
+            if let StepDetail::Open { press, .. } = detail {
+                tell(Fact::Sends(Some(*press)));
             }
         }
         tell(Fact::Sends(self.toggle));

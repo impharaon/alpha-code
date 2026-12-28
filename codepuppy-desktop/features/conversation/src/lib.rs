@@ -71,6 +71,8 @@ const LINKS: &str = "conversation/links";
 /// The blocks of an answer that open by themselves.
 const FIGURES: &str = "conversation/figures";
 const FILES: &str = "conversation/files";
+/// What a step made or began.
+const OPENS: &str = "conversation/opens";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
 /// The card of the approval that waits.
@@ -294,6 +296,8 @@ pub struct ToolCardView {
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,
+    /// The chat of the subagent it sent out.
+    pub chat: Option<SessionId>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -1268,6 +1272,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
+        UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
+            TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),
+            _ => None,
+        },
         UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
             _ => None,

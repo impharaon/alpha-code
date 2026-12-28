@@ -69,6 +69,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         cause: None,
         result: None,
         work_model: None,
+        chat: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -733,6 +734,42 @@ fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
     settle(&mut rt);
     press(&mut rt, "conversation/item-web:detail-0:all");
     assert!(shows(&rt, "第 9 页"), "{:?}", words(&rt));
+}
+
+/// A step leads to the file it wrote and to the chat of the subagent it sent out, whatever is in the name of the file.
+#[test]
+fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
+    let used = |part: &str, name: &str, about: &str, status| {
+        row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
+    };
+    let mut task = card("subagent", ToolSourceView::Builtin, Some("核对数字"), ToolStatusView::Done);
+    task.chat = Some(SessionId::new("ses_child").unwrap());
+    let props = chat(vec![
+        asked("msg_1", "改一下"),
+        used("edit", "edit", "docs/100% #1?.md", ToolStatusView::Done),
+        used("write", "write", "/work/out.md", ToolStatusView::Error),
+        used("read", "read", "a.md", ToolStatusView::Done),
+        row("task", TimelineItemView::ToolCard(task)),
+        used("lost", "subagent", "没开始", ToolStatusView::Error),
+        said("answer", "好了"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let mut leads = |part: &str| {
+        press(&mut rt, &format!("conversation/item-{part}"));
+        let open = rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":open"))?;
+        assert!(open.starts_with(&format!("conversation/item-{part}:")), "{open}");
+        let found = Some((label(&rt, &open), does(&mut rt, &props, &open).unwrap()));
+        press(&mut rt, &format!("conversation/item-{part}"));
+        found
+    };
+    let file = |link: &str| Some((text("在面板打开"), FeatureAction::OpenLink(text(link))));
+    assert_eq!(leads("edit"), file("./docs/100%25 %231%3F.md"));
+    assert_eq!(leads("write"), file("/work/out.md"));
+    assert_eq!(leads("read"), None);
+    let child = FeatureAction::OpenChat(SessionId::new("ses_child").unwrap());
+    assert_eq!(leads("task"), Some((text("打开子会话"), child)));
+    assert_eq!(leads("lost"), None, "nobody was sent out");
 }
 
 /// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.

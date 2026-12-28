@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId, WindowId,
+    CanonicalDirectory, CanonicalToolId, ElicitationRequestId, InboxItemId, MessageId, SessionId, ToolOrigin, WindowId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -44,7 +44,7 @@ use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recover
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
-use crate::tool_display::TrustedBindingSet;
+use crate::tool_display::{ToolDisplaySnapshotV1, ToolProvenance, TrustedBindingSet};
 use crate::unsent::beside::Lifted;
 use crate::unsent::{Aside, ShownChats, TypedTexts, Written};
 use crate::{
@@ -408,6 +408,19 @@ impl SessionService {
 
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Whose the tool is that a request is about: what the card of its own call says, and before that has one the
+    /// authority the request [states](ToolProvenance::stated). No other call of the same name counts: a connector of
+    /// that name may have taken the place of the tool since.
+    pub fn whose(
+        &self,
+        card: Option<&ToolDisplaySnapshotV1>,
+        (origin, tool): (ToolOrigin, &CanonicalToolId),
+        stated: &serde_json::Value,
+    ) -> ToolProvenance {
+        let stated = || ToolProvenance::stated(origin, tool, stated, &self.trusted);
+        card.map_or_else(stated, ToolDisplaySnapshotV1::provenance)
     }
 
     /// Whether an input method composes letters in the composer of `key` right now.

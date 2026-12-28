@@ -215,7 +215,8 @@ fn a_task_asked_again_keeps_its_identity_and_a_new_wish_is_a_task_of_its_own() {
     h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
     service.call(&of_chat, Hearer::Engine, &CloudRequestPlanner::new(&limits, &consents), &h.ctx()).unwrap();
     let unheard = entry().into_iter().find(|run| run.phase == RunPhase::Unconfirmed).unwrap();
-    let again = form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap();
+    let as_sent = form.effective_values(&BTreeMap::new(), Some(&unheard));
+    let again = form.prepare_or_reask(&as_sent, Some(&unheard), &h.account.current()).unwrap();
     assert!(again.needs_folder(), "the chat named no folder, so one is still to be chosen");
     send(&h, &service, (again, "/work/out"), Ok(CloudAnswer::Accepted { job: job("job_3") })).unwrap();
     assert_eq!((identity(4), entry().len()), (identity(3), 3));
@@ -226,6 +227,35 @@ fn a_task_asked_again_keeps_its_identity_and_a_new_wish_is_a_task_of_its_own() {
     h.account.switch_to(2);
     assert_eq!(send(&h, &service, (first, "/work/out"), lost()), Err(DomainError::StaleEpoch));
     assert_eq!(h.transport.send_count(), 5);
+}
+
+/// The first press got no answer. What is in the form then was changed before the next one: that is not what was sent,
+/// so it goes as a task of its own and the first one stays to be asked about.
+#[test]
+fn what_was_changed_after_a_press_without_an_answer_is_sent_as_it_is_now() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let form = TaskForm::of(&described()).unwrap();
+    let lost = Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout });
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    let first = form.prepare(&filled(&[("prompt", "summarize")]), &h.account.current()).unwrap();
+    send(&h, &service, (first, "/work/a"), lost).unwrap();
+    let unheard = service.activity(&account(1)).pop().unwrap();
+    let pressed = |typed: &str| {
+        let values = form.effective_values(&filled(&[("prompt", typed)]), Some(&unheard));
+        form.prepare_or_reask(&values, Some(&unheard), &h.account.current()).unwrap()
+    };
+    assert!(!pressed(" summarize\n").needs_folder(), "as it is sent it is the same, so it is asked about");
+
+    let changed = pressed("translate");
+    assert!(changed.needs_folder(), "a task of its own has a folder of its own");
+    send(&h, &service, (changed, "/work/b"), Ok(CloudAnswer::Accepted { job: job("job_2") })).unwrap();
+    let prompts: Vec<_> =
+        (0..2).map(|at| form.typed_from_body(h.transport.sent(at).body()).remove("prompt").unwrap()).collect();
+    assert_eq!(prompts, ["summarize", "translate"]);
+    assert_ne!(h.transport.sent(1).idempotency_key(), h.transport.sent(0).idempotency_key());
+    let left = service.activity(&account(1)).into_iter().find(|run| run.phase == RunPhase::Unconfirmed).unwrap();
+    assert_eq!(left.request_id, unheard.request_id, "the first one is still to be asked about");
 }
 
 /// Two windows have the same form filled in alike and each a folder of its own. The first press gets no answer before

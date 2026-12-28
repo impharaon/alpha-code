@@ -2045,6 +2045,33 @@ fn what_waited_for_its_turn_is_done_for_its_account_after_a_crash_and_after_anot
     );
 }
 
+/// The platform only drops a job that ended, days after that. Whether it was done nobody can say then, so it is not told
+/// as one that failed.
+#[test]
+fn a_run_the_cloud_does_not_have_any_more_is_not_said_to_have_failed() {
+    let world = World::new("cloud-run-gone");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host));
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.jobs.insert(String::from("job_1"), json!("running"));
+    }
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("Running now"));
+    world.platform.state().schedules.fired.clear();
+    let status = "GET /v1/cloud/jobs/job_1";
+    world.platform.state().next.insert(status.into(), [Fate::Refused(404, "not_found")].into());
+    pass(&world, &mut rt, 61_000);
+    let asked = world.platform.count(status);
+    let ended = written(&world)["cloudRuns"][0]["state"].clone();
+    let says = text_of(&rt, "automation/run-0-result");
+    assert_eq!((says, ended), (Some(said(&rt, Message::CloudTaskGone)), json!("gone")), "{:?}", page(&rt));
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(world.platform.count(status), asked, "there is nothing more to be heard of it");
+}
+
 #[test]
 fn doubt_167_first_file_list_404_keeps_paid_run_unsettled_and_fetches_file_on_recovery() {
     let world = World::new("doubt-167-first-list-404");

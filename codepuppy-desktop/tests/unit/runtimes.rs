@@ -181,6 +181,53 @@ fn what_the_page_fetches_is_checked_and_lies_where_the_engine_looks_for_it() {
     assert_eq!([RuntimeId::Documents, RuntimeId::Speech].map(|id| of(&next, id).0), ready);
 }
 
+/// One byte of it is another one, and it is as long as before: the engine would refuse it, so it is brought again.
+#[test]
+fn a_part_that_is_damaged_on_the_disk_is_not_ready_and_is_brought_again() {
+    let bench = Bench::new("damaged", "darwin-arm64");
+    let runtimes = bench.runtimes();
+    let bytes = content(MODEL).len() as u64;
+    bench.answers(Ok(content(MODEL)));
+    assert_eq!(fetched(&runtimes, RuntimeId::Speech), (RuntimeState::Ready, bytes));
+    let place = bench.layout.root().join(relative_path(LayoutKey::PinnedFiles)).join(MODEL).join("model.tar.bz2");
+    fs::write(&place, content(MODEL).replacen('t', "x", 1)).unwrap();
+    assert_eq!(of(&bench.runtimes(), RuntimeId::Speech), (RuntimeState::Missing, bytes), "at the next start");
+    fs::File::open(&place).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(1)).unwrap();
+    runtimes.look();
+    assert_eq!(of(&runtimes, RuntimeId::Speech), (RuntimeState::Missing, bytes), "while the application runs");
+    assert_eq!(fetched(&runtimes, RuntimeId::Speech), (RuntimeState::Ready, bytes));
+}
+
+/// Nobody says of what cannot be read that this computer has none for it, that nothing is there, or that it is ready.
+#[test]
+#[cfg(unix)]
+fn what_cannot_be_read_of_a_part_is_said_and_can_be_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let bench = Bench::new("unread", "darwin-arm64");
+    bench.answers(Ok(content(MODEL)));
+    fetched(&bench.runtimes(), RuntimeId::Speech);
+    let office = bench.unpacks("26.8.3", &Sha256Digest::hash_bytes(content(OFFICE).as_bytes()).to_hex());
+    let model = bench.layout.root().join(relative_path(LayoutKey::PinnedFiles)).join(MODEL);
+    let unread = |place: &Path| {
+        let before = fs::metadata(place).unwrap().permissions();
+        fs::set_permissions(place, fs::Permissions::from_mode(0o000)).unwrap();
+        let seen = [RuntimeId::Documents, RuntimeId::Speech].map(|id| of(&bench.runtimes(), id).0);
+        fs::set_permissions(place, before).unwrap();
+        seen
+    };
+    let failed = || RuntimeState::Failed(RuntimeFailure::Disk);
+    assert_eq!(unread(&bench.folder.join("app/pinned-files.json")), [failed(), failed()], "the list");
+    assert_eq!(unread(&office.join("LibreOffice/Contents")), [failed(), RuntimeState::Ready], "the program");
+    assert_eq!(unread(&office), [failed(), RuntimeState::Ready], "what it was made from");
+    assert_eq!(unread(&model), [RuntimeState::Ready, failed()], "the folder of the model");
+    assert_eq!(unread(&model.join("model.tar.bz2")), [RuntimeState::Ready, failed()], "the model");
+    let runtimes = bench.runtimes();
+    assert_eq!(
+        [RuntimeId::Documents, RuntimeId::Speech].map(|id| of(&runtimes, id).0),
+        [RuntimeState::Ready, RuntimeState::Ready]
+    );
+}
+
 #[test]
 fn a_fetch_the_user_gives_up_leaves_nothing_and_goes_on_for_an_engine_that_waits_for_it() {
     let bench = Bench::new("given-up", "darwin-arm64");

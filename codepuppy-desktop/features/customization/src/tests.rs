@@ -936,17 +936,23 @@ fn a_file_is_imported_once_its_path_was_typed() {
 
 #[test]
 fn the_project_trust_prompt_grants_trust_for_the_open_project() {
-    let props = ViewProps { project_trust: Some(project()), ..full() };
+    let props = ViewProps { project_trust: Some(ProjectTrust::Offered(project())), ..full() };
     let mut rt = runtime(props);
     assert_eq!(says(&rt, "customization/project-trust").1, "这个项目自带扩展，你允许后才会加载");
     assert_eq!(press(&mut rt, "customization/project-trust-allow"), Some(FeatureAction::GrantProjectTrust(project())));
     assert!(absent(&runtime(full()), "customization/project-trust-allow"));
     // The page of a package that waits for it has it too.
-    let mut props = ViewProps { project_trust: Some(project()), ..full() };
+    let mut props = ViewProps { project_trust: Some(ProjectTrust::Offered(project())), ..full() };
     props.installed[3].status = RuntimeStatus::NeedsProjectTrust;
     props.shown = Shown::Package(props.installed[3].item.clone());
     assert!(!absent(&runtime(props), "customization/project-trust-allow"));
     assert_eq!(intent_action(&full(), UiIntent::Command(GRANT_PROJECT_TRUST)), None);
+    // Nobody knows what would be trusted in one that cannot be read.
+    let unread = ViewProps { project_trust: Some(ProjectTrust::Unread), ..full() };
+    let rt = runtime(unread.clone());
+    assert_eq!(says(&rt, "customization/project-unread").1, "没能读取这个目录。");
+    assert!(absent(&rt, "customization/project-trust-allow"));
+    assert_eq!(intent_action(&unread, UiIntent::Command(GRANT_PROJECT_TRUST)), None);
 }
 
 fn consent_items(node: &Node) -> Vec<String> {

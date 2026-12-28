@@ -57,6 +57,7 @@ use codepuppy_platform::proxy::{
     DialFailure, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
     EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
 };
+use codepuppy_session::tool_display::ToolProvenance;
 use codepuppy_storage::{ApprovalDecisionJournalStore, PersistedDecisionRecord, PolicyJsonStores};
 
 pub use codepuppy_permissions::egress_held::{HELD_CONNECTION_MILLIS, HeldConnection};
@@ -108,6 +109,8 @@ pub struct PendingApproval {
     pub origin: Option<ApprovalOrigin>,
     /// The call that waits for the answer, by its part of the chat; `None` when nothing names one.
     pub call: Option<PartId>,
+    /// Whose the tool is that this very call uses.
+    pub whose: ToolProvenance,
     /// Where what it installs goes. Allowing it opens these folders for this one command.
     pub installs: Vec<Destination>,
     pub asker: ApprovalAsker,
@@ -262,6 +265,7 @@ impl ApprovalDesk {
             fence,
             origin: None,
             call: None,
+            whose: ToolProvenance::ThirdParty,
             installs: Vec::new(),
             asker: ApprovalAsker::Engine,
             remember: None,
@@ -316,6 +320,7 @@ impl ApprovalDesk {
                     fence: fence.clone(),
                     origin: None,
                     call: None,
+                    whose: ToolProvenance::ThirdParty,
                     installs: Vec::new(),
                     asker: ApprovalAsker::Egress,
                     remember: None,
@@ -408,17 +413,10 @@ impl ApprovalDesk {
         }
     }
 
-    /// Records which call waits for the pending `request`.
-    pub fn bind_call(&mut self, request: &ApprovalRequestId, call: Option<PartId>) {
+    /// Notes on the pending `request` what else is known of it.
+    pub fn note(&mut self, request: &ApprovalRequestId, note: impl FnOnce(&mut PendingApproval)) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
-            pending.call = call;
-        }
-    }
-
-    /// Records where what the pending `request` installs goes.
-    pub fn bind_installs(&mut self, request: &ApprovalRequestId, installs: Vec<Destination>) {
-        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
-            pending.installs = installs;
+            note(pending);
         }
     }
 
@@ -426,13 +424,6 @@ impl ApprovalDesk {
     pub fn bind_remember(&mut self, request: &ApprovalRequestId, remember: Option<RememberBasis>) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             pending.remember = remember;
-        }
-    }
-
-    /// Records the engine extension's `metadata.codepuppyRisk` classification for the pending `request`.
-    pub fn bind_risk(&mut self, request: &ApprovalRequestId, risk: Option<RiskClassification>) {
-        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
-            pending.declared_risk = risk;
         }
     }
 

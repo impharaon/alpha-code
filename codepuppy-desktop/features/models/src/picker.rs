@@ -38,6 +38,7 @@ const CUSTOM_ENABLED_KEY: &str = "models/custom-enabled";
 const CUSTOM_DISABLED_KEY: &str = "models/custom-disabled";
 const CUSTOM_ADD_KEY: &str = "models/custom-add";
 const CUSTOM_DAMAGED_KEY: &str = "models/custom-damaged";
+const UNREAD_KEY: &str = "models/unread";
 const CUSTOM_REPAIR_KEY: &str = "models/custom-repair";
 const BYOK_SECTION_KEY: &str = "models/byok";
 const BYOK_CONFIGURED_KEY: &str = "models/byok-configured";
@@ -151,7 +152,7 @@ pub enum RecoveryLink {
     OpenAccount,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PickerProps {
     pub readiness: Readiness,
     pub rows: Vec<PickerRow>,
@@ -173,6 +174,8 @@ pub struct PickerProps {
     pub form: Option<CustomProviderForm>,
     /// The file of the custom endpoints is damaged: none can be saved before it is set aside.
     pub is_custom_damaged: bool,
+    /// That file, or that of the keys, could not be read: what is missing here may be there.
+    pub is_unread: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +335,8 @@ fn custom_list(props: &PickerProps, enabled: bool) -> Option<Node> {
 
 fn custom_section(props: &PickerProps) -> Node {
     let mut children: Vec<Node> = [true, false].into_iter().filter_map(|enabled| custom_list(props, enabled)).collect();
+    let unread = || Node::Alert { key: UNREAD_KEY, message: Message::AppRecordUnreadable.key() };
+    children.extend(props.is_unread.then(unread));
     if props.is_custom_damaged {
         children.push(Node::Alert { key: CUSTOM_DAMAGED_KEY, message: Message::ModelsCustomDamaged.key() });
         children.push(Node::Button {

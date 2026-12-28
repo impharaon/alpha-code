@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use codepuppy_account::wallet_flow::EpochWipePlan;
 use codepuppy_account::{
-    AccountOrigin, AccountStatusV1, AuthState, CredentialGeneration, Edition, ServiceAt, SignInChange, SignInLeft,
-    SignInOutcome,
+    AccountOrigin, AccountStatusV1, AuthState, CredentialGeneration, Edition, RestoredAccount, ServiceAt, SignInChange,
+    SignInLeft, SignInOutcome,
 };
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
@@ -77,7 +77,7 @@ pub(super) struct AccountStart {
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) tier: codepuppy_account::EnvironmentTier,
     pub(super) epoch: AccountEpoch,
-    pub(super) restored: codepuppy_account::RestoredAccount,
+    pub(super) restored: RestoredAccount,
     pub(super) settings: Arc<DesktopSettings>,
     pub(super) process: codepuppy_account::ProcessEndpointOverrides,
     pub(super) link: Option<Arc<crate::composition::account_link::AccountLink>>,
@@ -183,6 +183,11 @@ impl AccountScope {
     /// Who is signed in.
     pub(super) fn signed_in(&self) -> Option<AccountId> {
         self.service().and_then(|service| service.snapshot().account.clone())
+    }
+
+    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
+    pub(super) fn is_sign_in_unreadable(&self) -> bool {
+        self.service().is_some_and(|service| service.is_sign_in_unread())
     }
 
     /// The region the next sign-in uses.
@@ -351,11 +356,6 @@ impl HostCore {
         }
     }
 
-    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
-    pub(super) fn is_sign_in_unreadable(&self) -> bool {
-        self.start.sign_in.unreadable().contains(&LayoutKey::Auth) && !self.account.is_signed_in()
-    }
-
     /// Queues the look at the stored sign-in that is due, on the account lane.
     pub(super) fn restore_account(&mut self) -> Result<(), TaskSubmitError> {
         let now = self.kernel.clock.monotonic();
@@ -370,7 +370,9 @@ impl HostCore {
         }
         let queued = self.queue(AccountScope::change_job(None, move || {
             let read = look.run(now);
-            let is_more = read.map(|restored| service.restore_signed_in(restored)).is_some();
+            let unreadable = look.unreadable().to_vec();
+            let is_more =
+                read.map(|restored| service.restore_signed_in(RestoredAccount { unreadable, ..restored })).is_some();
             Ok(AccountDone::Looked(Box::new(look), is_more))
         }));
         if queued.is_err() {
@@ -461,7 +463,8 @@ impl HostCore {
         frame: &AccountFrame,
         locale: Locale,
     ) -> feature_account::ViewProps {
-        account_binding::page_props(frame.reading.as_ref(), self.start.account_known(), &self.account.reads, locale)
+        let (known, is_unread) = (self.start.account_known(), self.account.is_sign_in_unreadable());
+        account_binding::page_props(frame.reading.as_ref(), known, is_unread, &self.account.reads, locale)
     }
 
     /// The account page a press in `window` was made on, or what it shows now where it was never drawn.
@@ -619,7 +622,7 @@ impl DesktopHost {
 
     /// Credential files that existed at start but could not be read; left as they are.
     pub fn unreadable_credentials(&self) -> Vec<LayoutKey> {
-        self.core.borrow().start.sign_in.unreadable().to_vec()
+        self.core.borrow().account.service().map(|service| service.unreadable()).unwrap_or_default()
     }
 
     /// Re-publishes the account domain's state after an adapter changed it (a renewal settled,
@@ -2020,7 +2023,7 @@ mod tests {
             (
                 run2.host.account_snapshot().unwrap().auth_state,
                 run2.host.unreadable_credentials(),
-                run2.host.core.borrow().is_sign_in_unreadable(),
+                run2.host.core.borrow().account.is_sign_in_unreadable(),
                 has_auth_file(),
             ),
             (AuthState::SignedOut, Vec::<LayoutKey>::new(), false, false),

@@ -168,11 +168,13 @@ fn every_state_of_the_page_has_its_words_in_both_languages() {
     let states = [
         ProvidersProps { is_reading: true, ..ProvidersProps::default() },
         ProvidersProps::default(),
-        ProvidersProps { needs_credit: true, is_damaged: true, ..props() },
+        ProvidersProps { is_unread: true, ..ProvidersProps::default() },
+        ProvidersProps { needs_credit: true, is_damaged: true, is_unread: true, ..props() },
         ProvidersProps {
             providers: [
                 direct(KeyView::Environment, Some(TestView::Running)),
                 direct(KeyView::Missing, None),
+                direct(KeyView::Unread, None),
                 own(false, None),
                 own(true, Some(TestView::Passed(String::from("可用 · 320 毫秒")))),
                 own(true, failed(Message::ProvidersTestTimeout)),
@@ -286,6 +288,21 @@ fn a_provider_shows_the_end_of_its_key_and_only_what_can_be_done_with_it() {
     let off = ProvidersProps { providers: vec![own(false, None)], ..props };
     let on = asks(&off, &[&more("gateway"), &entry("gateway", 1)]);
     assert_eq!(on, Some(ProvidersAction::Switch { id: id("gateway"), is_on: true }));
+}
+
+/// What could not be read is neither missing nor there, and another key can be typed for it.
+#[test]
+fn what_could_not_be_read_of_a_provider_is_said_and_never_that_it_has_nothing() {
+    let unread = ProvidersProps { is_unread: true, ..ProvidersProps::default() };
+    let words = says(&unread);
+    assert!(words.contains("本地记录读不出来") && !words.contains("还没有接入自己的服务商"), "{words}");
+    assert!(says(&ProvidersProps::default()).contains("还没有接入自己的服务商"));
+
+    let keyless = ProvidersProps { providers: vec![direct(KeyView::Unread, None)], is_unread: true, ..props() };
+    let words = says(&keyless);
+    assert!(words.contains("DeepSeek") && !words.contains("需要密钥") && !words.contains("可用"), "{words}");
+    let typed = asks(&keyless, &["models/provider/deepseek:update-key"]);
+    assert_eq!(typed, Some(ProvidersAction::UpdateKey(id("deepseek"))));
 }
 
 /// A case of its own: Rune gives the first press after it to the menu that was left open here.

@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
@@ -28,7 +29,7 @@ use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
     CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
-    PkceChallengeState, PlatformPurposeScope, ServiceAt, TokenPurpose,
+    PkceChallengeState, PlatformPurposeScope, ServiceAt, StoredKeys, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
@@ -76,6 +77,8 @@ pub struct RestoredAccount {
     pub byok: ByokKeyTable,
     pub env_secrets: AllowedEnvSecrets,
     pub discovery: Option<DiscoveredEndpoints>,
+    /// Which records are there and could not be read. They stay as they are.
+    pub unreadable: Vec<LayoutKey>,
 }
 
 /// A stored sign-in that is over and could not be removed.
@@ -264,10 +267,14 @@ struct State {
     /// Whether `byok` stands for what is stored: the stored keys were taken over, or this run stored or
     /// cleared them itself. Until then an empty table says nothing about the stored one.
     byok_known: bool,
+    /// The store refused what `byok` says last: it still has what was there before.
+    byok_behind: bool,
     env_secrets: AllowedEnvSecrets,
     env_known: bool,
     /// Under which names of the environment the key of a provider may stand.
     environment_keys: Vec<EnvironmentKey>,
+    /// Which stored records nobody could read at the start.
+    unreadable: Vec<LayoutKey>,
     status: Option<AccountStatusV1>,
     /// The renewal that is open. It brings every credential of the account anew, and the issuer takes the refresh
     /// credential once: there is no second one beside it.
@@ -475,9 +482,11 @@ impl AccountService {
                 accepted_exchange: None,
                 byok: ByokKeyTable::default(),
                 byok_known: false,
+                byok_behind: false,
                 env_secrets: AllowedEnvSecrets::default(),
                 env_known: false,
                 environment_keys: Vec::new(),
+                unreadable: Vec::new(),
                 status: None,
                 renewal: None,
                 next_ticket: 0,
@@ -643,9 +652,10 @@ impl AccountService {
     /// key or discovery of this run is never overwritten. A restored identity continues under the newer
     /// of its stored epoch and the current one, and after a look that others heard of under a later one.
     pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
-        let RestoredAccount { auth, over_before, auth_is_over, pending_sign_in, byok, env_secrets, discovery } =
-            restored;
+        let RestoredAccount { auth, over_before, auth_is_over, pending_sign_in, byok, env_secrets, .. } = restored;
+        let discovery = restored.discovery;
         let mut state = self.state();
+        state.unreadable = restored.unreadable;
         if !state.auth_known && state.identity.is_none() && state.auth == AuthState::SignedOut {
             // Whoever could not be read may still be there.
             let is_read = auth.is_some() || auth_is_over;
@@ -1265,6 +1275,18 @@ impl AccountService {
         }
     }
 
+    /// Which stored records nobody could read at the start.
+    pub fn unreadable(&self) -> Vec<LayoutKey> {
+        self.state().unreadable.clone()
+    }
+
+    /// Whether nobody is signed in only as what is stored of it could not be read: nobody signed in, signed out or
+    /// cleared it since.
+    pub fn is_sign_in_unread(&self) -> bool {
+        let state = self.state();
+        !state.auth_known && state.unreadable.contains(&LayoutKey::Auth)
+    }
+
     /// Whether stored provider and service keys are known in memory.
     pub fn are_keys_known(&self) -> bool {
         self.state().byok_known
@@ -1298,10 +1320,12 @@ impl AccountService {
         Ok(())
     }
 
-    /// Whether stored service keys have pending staged entries or orphan addresses outside `active`.
+    /// Whether stored service keys have pending staged entries or orphan addresses outside `active`, or are not the
+    /// known ones yet.
     pub fn needs_service_reconcile(&self, active: &BTreeMap<ServiceAt, Sha256Digest>) -> bool {
         let state = self.state();
-        state.byok_known && (state.byok.has_staged() || state.byok.services().any(|(at, _)| !active.contains_key(at)))
+        let is_loose = || state.byok.has_staged() || state.byok.services().any(|(at, _)| !active.contains_key(at));
+        state.byok_known && (state.byok_behind || is_loose())
     }
 
     fn edit_byok(
@@ -1320,19 +1344,21 @@ impl AccountService {
         let mut state = self.state();
         let mut next = state.byok.clone();
         edit(&mut next)?;
-        if !always_store && next == state.byok {
+        if !always_store && next == state.byok && !state.byok_behind {
             return Ok(self.applied(&state, Ok(())));
         }
         self.ports.store(CredentialRecord::ByokKeys(&next)).map_err(DomainError::CredentialStore)?;
         let active_changed = !state.byok.active_eq(&next);
         state.byok = next;
-        state.byok_known = true;
+        (state.byok_known, state.byok_behind) = (true, false);
         if active_changed || always_store {
             state.revision = state.revision.next();
         }
         Ok(self.applied(&state, Ok(())))
     }
 
+    /// Its service is stored with the address the key was given for, so the key is in force from now on. Until it is
+    /// stored too ([`Applied::persisted`]) every later change and reconciliation stores it.
     fn commit_staged_byok(&self, op: u64, replaced: Option<&ServiceAt>) -> Result<Applied, DomainError> {
         self.ensure_keys_known()?;
         let mut state = self.state();
@@ -1343,7 +1369,7 @@ impl AccountService {
         let persisted = self.ports.store(CredentialRecord::ByokKeys(&next));
         let active_changed = !state.byok.active_eq(&next);
         state.byok = next;
-        state.byok_known = true;
+        (state.byok_known, state.byok_behind) = (true, persisted.is_err());
         if active_changed {
             state.revision = state.revision.next();
         }
@@ -1358,7 +1384,13 @@ impl AccountService {
             keys.map(|(provider, (source, key))| (provider, KeyMark::of(source, key))).collect();
         let services =
             state.byok.services().map(|(service, key)| (service.clone(), KeyMark::of(KeySource::Saved, key)));
+        let is_unread = state.unreadable.contains(&LayoutKey::ByokKeys);
         ByokKeyStatus {
+            stored: match (is_unread, state.byok_known) {
+                (true, false) => StoredKeys::Unread,
+                (true, true) if !state.byok.unread().is_none() => StoredKeys::PartlyRead,
+                _ => StoredKeys::Read,
+            },
             revision: state.revision,
             configured: marks.keys().cloned().collect(),
             marks,

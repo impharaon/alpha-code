@@ -31,6 +31,7 @@ impl HostCore {
         if key == feature_workspace::TERMINAL_SCREEN_KEY {
             return self.typed_terminal(window, Some(key)).map(TextOwner::Terminal);
         }
+        let numbered = || self.customization_page(window)?.field_at(key).map(TextOwner::Numbered);
         let automation = || match TextInput::from_key(key)? {
             TextInput::Name | TextInput::Prompt => self.shown_automation(window).map(TextOwner::Automation),
             TextInput::Sentence => None,
@@ -43,7 +44,7 @@ impl HostCore {
             let writing = self.conversation.snapshot().writing_in(window)?;
             return Some(TextOwner::Comment(writing.line.clone(), writing.of()));
         }
-        self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(dialog)
+        self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(numbered).or_else(dialog)
     }
 
     /// Whether what is composed at `key` in `window` is of a text that stood there before. A poll has the system end
@@ -338,20 +339,25 @@ impl DesktopHost {
 
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
-        let core = self.core.borrow();
-        let option = || {
-            let shows = |state: &&WindowState| state.shows(Surface::Customization);
-            let state = core.windows.get(&window).filter(shows)?;
-            core.extensions.option_text(state.parts.extensions(), focused?)
+        let (core, focused) = (self.core.borrow(), focused?);
+        let state = core.windows.get(&window)?;
+        // The keyboard is in the field that was drawn there, which may stand elsewhere by now.
+        let drawn = state.pressed(|shown| shown.page.as_ref()?.customization()).and_then(|page| page.field_at(focused));
+        let focused = match drawn {
+            Some(field) => core.customization_page(window)?.key_of(&field)?,
+            None => focused,
         };
-        let asked = core.elicitation_text(window, focused?).or_else(option);
-        let asked = asked.or_else(|| core.automation_text(window, focused?));
-        let shows = || core.windows.get(&window).is_some_and(|state| state.shows(Surface::Workspace));
-        let asked = asked.or_else(|| core.comment_text(window, focused?).filter(|_| shows()));
-        if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused?)) {
+        let option = || {
+            let page = state.shows(Surface::Customization).then(|| state.parts.extensions())?;
+            core.extensions.option_text(page, focused)
+        };
+        let asked = core.elicitation_text(window, focused).or_else(option);
+        let asked = asked.or_else(|| core.automation_text(window, focused));
+        let asked = asked.or_else(|| core.comment_text(window, focused).filter(|_| state.shows(Surface::Workspace)));
+        if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused)) {
             return Some(asked);
         }
-        let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
+        let (field, text) = state.page_text(focused)?;
         Some((field, text.to_owned()))
     }
 
@@ -459,7 +465,12 @@ impl DesktopHost {
     fn keep_page_text(&self, window: WindowId, open: PageComposition) {
         let mut core = self.core.borrow_mut();
         core.windows.redraw(window);
+        let mut at = open.field;
         match open.owner {
+            Some(TextOwner::Numbered(field)) => {
+                let Some(now) = core.customization_page(window).and_then(|page| page.key_of(&field)) else { return };
+                at = now;
+            }
             Some(TextOwner::Question(asked)) => return core.type_answer(asked, open.field, &open.shown),
             Some(TextOwner::Automation(id)) => return core.finish_automation_text(window, id, open.field, &open.shown),
             Some(TextOwner::Terminal(_)) => return,
@@ -472,7 +483,8 @@ impl DesktopHost {
             Some(TextOwner::Dialog(..) | TextOwner::Comment(..)) | None => {}
         }
         let page = core.windows.get(&window).map(|state| state.parts.extensions());
-        let option = page.and_then(|page| core.extensions.option_text(page, open.field));
+        let option = page.and_then(|page| core.extensions.option_text(page, at));
+        let option = option.or_else(|| core.cloud_task_text(window, at));
         let automation = || core.kept_automation_text(window, open.field);
         let kept = || {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;

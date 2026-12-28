@@ -145,6 +145,22 @@ fn the_form_stands_without_the_page_of_its_ability_and_says_what_it_starts() {
     );
 }
 
+/// The fields are counted through all the forms. A form that goes leaves another field under the same key.
+#[test]
+fn a_field_is_found_again_where_it_stands_after_another_form_went() {
+    use crate::{NumberedField, ViewProps};
+    let page = |cloud_tasks| ViewProps { cloud_tasks, ..ViewProps::default() };
+    let (both, last) = (page(vec![research(), analysis()]), page(vec![analysis()]));
+    let title = both.field_at("cloud-task/field-01").unwrap();
+    assert_eq!(title, NumberedField::Task(task_id("analysis"), String::from("title")));
+    assert_eq!(
+        [&both, &last].map(|page| page.key_of(&title)),
+        ["cloud-task/field-01", "cloud-task/field-00"].map(Some)
+    );
+    assert_eq!(page(vec![research()]).key_of(&title), None);
+    assert_eq!(both.field_at("customization/search"), None);
+}
+
 #[test]
 fn what_the_platform_says_before_the_task_gives_way_to_what_became_of_it() {
     let refused = CloudTaskFailure { words: Message::CloudTaskWallet.into(), way: Some(CloudTaskWay::TopUp) };

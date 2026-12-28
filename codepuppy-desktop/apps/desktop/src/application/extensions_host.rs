@@ -150,7 +150,7 @@ use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
     AcquireError, AcquireRequest, ResourceDriver, ResourceKey, ResourceKind, ResourceRegistry, RuntimeDiagnostics,
-    StartContext, StartFailure, StopReport, ThreadExecutor,
+    StartContext, StartFailure, StopReport, ThreadExecutor, lock,
 };
 
 mod preinstalled;
@@ -660,10 +660,6 @@ impl ResourceDriver<Arc<dyn ConnectorInstance>> for LaunchDriver {
     fn disconnect_instance(&self, _handle: &Arc<dyn ConnectorInstance>) {
         // Every instance here was started by this process, so there is none to merely let go of.
     }
-}
-
-fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ConnectorRuntime {

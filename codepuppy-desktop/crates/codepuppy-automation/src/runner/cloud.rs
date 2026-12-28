@@ -748,7 +748,7 @@ impl CloudRun {
         self.state.is_terminal() && !self.awaits_files
     }
 
-    /// Transitions a non-terminal run from a live status query (`Err(true)` = 404 NotFound -> `Failed`;
+    /// Transitions a non-terminal run from a live status query (`Err(true)` = 404 NotFound -> `Gone`;
     /// `Err(false)` = transient error -> keeps current `state`). Terminal runs never regress.
     pub fn with_queried_state(self, queried: Result<CloudJobState, bool>) -> Self {
         if self.state.is_terminal() {
@@ -756,7 +756,7 @@ impl CloudRun {
         }
         let state = match queried {
             Ok(next) => next,
-            Err(true) => CloudJobState::Failed,
+            Err(true) => CloudJobState::Gone,
             Err(false) => self.state,
         };
         Self { state, ..self }

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, CanonicalToolId, InboxItemId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
+    CanonicalDirectory, InboxItemId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -720,9 +720,7 @@ pub fn approval_view(
         risk: effective_risk(&asked.facts, asked.declared_risk),
         allow_always,
     };
-    let owner = session.timeline(&asked.session);
-    let subject = approval_subject(&asked.facts, owner.and_then(|chat| own_part(chat, &asked.facts.canonical_tool_id)));
-    (card, subject)
+    (card, approval_subject(&asked.facts, own_part(asked.whose)))
 }
 
 /// The conversation page of the chat `key` composes in, without the rows of its history ([`show_rows`]).
@@ -917,21 +915,13 @@ fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
     }
 }
 
-/// How many of the last rows of a chat are looked at for a call of the tool an approval is about.
-const LAST_ROWS: usize = 64;
-
-/// The part of the application `tool` is, where one of the last calls of `timeline` proves it.
-fn own_part(timeline: &SessionTimeline, tool: &CanonicalToolId) -> Option<Message> {
-    let end = timeline.row_count();
-    let last = timeline.rows(end.saturating_sub(LAST_ROWS)..end);
-    last.iter().rev().find_map(|row| match &row.part.content {
-        PartContent::ToolCall(call) if call.display.canonical_id == *tool => match call.display.provenance() {
-            ToolProvenance::CodepuppyCloud => Some(Message::StepFromCloud),
-            ToolProvenance::Builtin | ToolProvenance::Connector => Some(Message::StepFromBuiltin),
-            ToolProvenance::ThirdParty => None,
-        },
-        _ => None,
-    })
+/// The part of the application a tool is that is `whose`.
+const fn own_part(whose: ToolProvenance) -> Option<Message> {
+    match whose {
+        ToolProvenance::CodepuppyCloud => Some(Message::StepFromCloud),
+        ToolProvenance::Builtin | ToolProvenance::Connector => Some(Message::StepFromBuiltin),
+        ToolProvenance::ThirdParty => None,
+    }
 }
 
 /// What the engine itself asks for as `action`, with the sign for it.
@@ -1166,7 +1156,7 @@ pub fn figures_view(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, InboxItemId};
+    use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId};
     use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};

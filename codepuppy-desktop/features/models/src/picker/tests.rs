@@ -60,6 +60,7 @@ fn props() -> PickerProps {
         byok_providers: vec![byok("deepseek", true), byok("zhipuai", false), byok("minimax", false)],
         form: None,
         is_custom_damaged: false,
+        is_unread: false,
     }
 }
 

@@ -432,11 +432,13 @@ pub enum CloudJobState {
     Completed,
     Failed,
     Cancelled,
+    /// The cloud does not have it any more. It only drops one that ended, and nobody can say how that did.
+    Gone,
 }
 
 impl CloudJobState {
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled | Self::Gone)
     }
 }
 

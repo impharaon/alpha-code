@@ -35,12 +35,14 @@ fn what_cannot_be_read_of_a_project_is_not_that_it_brings_nothing() {
         Ok::<_, Unread>(found.map(|(_, found)| (found.connectors.len(), found.plugins.len())))
     };
     assert_eq!(brings(), Ok(Some((1, 1))));
-    for place in [&root.0, &project, &own, &settings, &plugins] {
+    let closed = [&root.0, &project, &own, &settings, &plugins].map(|place| (place, 0o000));
+    // Their names can be listed, and nothing more is known of them.
+    for (place, mode) in closed.into_iter().chain([(&plugins, 0o444)]) {
         let before = fs::metadata(place).unwrap().permissions();
-        fs::set_permissions(place, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(place, fs::Permissions::from_mode(mode)).unwrap();
         let seen = brings();
         fs::set_permissions(place, before).unwrap();
-        assert_eq!(seen, Err(Unread), "{}", place.display());
+        assert_eq!(seen, Err(Unread), "{} {mode:o}", place.display());
     }
     for more in 0..FOLDER_ENTRIES {
         fs::write(plugins.join(format!("{more}.js")), "").unwrap();
@@ -64,7 +66,7 @@ fn a_project_that_could_not_be_read_is_looked_at_again_while_nothing_is_asked() 
     let [here, elsewhere] = ["/here", "/elsewhere"].map(|path| CanonicalDirectory::new(path).unwrap());
     let mut project = ProjectAsked::default();
     assert!(project.is_due(at(0)), "nobody looked at it yet");
-    project.entered = Some(here.clone());
+    (project.entered, project.is_asked) = (Some(here.clone()), true);
     let unread = || Err(CustomizationError::ProjectUnread);
     assert!(project.was_read(&here, unread(), at(1)));
     assert_eq!([5, 6].map(|now| project.is_due(at(now))), [false, true]);

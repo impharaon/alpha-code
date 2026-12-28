@@ -74,7 +74,7 @@ impl AccountAnswer {
             AccountRead::Ledger => Self::Ledger(ask(
                 desk,
                 |planner, ctx| days_of_ledger(epoch, planner, ctx),
-                |ledger, _| account_binding::moments_of_bills(ledger),
+                |ledger, _| ledger.iter().map(|entry| entry.created_at).collect(),
             )),
         }
     }

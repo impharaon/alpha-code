@@ -278,6 +278,8 @@ pub(crate) enum TextOwner {
     Automation(AutomationId),
     /// Of this dialog of the Customization Center, about what it shows there.
     Dialog(Shown, PageDialog),
+    /// Of this option or this field of a form there.
+    Numbered(feature_customization::NumberedField),
     /// Of the comment on this line that is being written: the one that is there, or a new one.
     Comment(CommentedLine, Option<CommentId>),
     /// Of one terminal instance (by full lease including its unique generation).

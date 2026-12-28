@@ -421,6 +421,7 @@ impl DesktopHost {
             facts.verified = false;
         }
         let restored = if is_staged { None } else { sign_in.run(clock.monotonic()) }.unwrap_or_default();
+        let restored = codepuppy_account::RestoredAccount { unreadable: sign_in.unreadable().to_vec(), ..restored };
         let is_restoring = restored.auth.is_some();
         // The identity settles first; every scope below starts under it.
         let account = AccountScope::start(AccountStart {

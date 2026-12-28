@@ -18,7 +18,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{
     PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileSource, PreparationPhase,
 };
-use codepuppy_platform::assets::{AssetFault, ExpectedFile, Unpacking, copy_file, place_file, unpack};
+use codepuppy_platform::assets::{AssetFault, CheckedFiles, ExpectedFile, Unpacking, copy_file, place_file, unpack};
 use codepuppy_platform::network::http::HttpUrl;
 use codepuppy_platform::{FileFetch, FileFetchFailure, FileFetchPort};
 use codepuppy_storage::{ClearWriterGuard, ClearWriterKind, read_raw, relative_path};
@@ -26,6 +26,7 @@ use codepuppy_workspace::ClearLevel;
 use serde::{Deserialize, Serialize};
 
 use super::local::clear_gate_for_root;
+use crate::runtime::lock;
 
 /// The manifest's name beside the engine's entry.
 pub const PINNED_FILES_MANIFEST: &str = "pinned-files.json";
@@ -155,7 +156,7 @@ struct OnItsWay {
 
 impl OnItsWay {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 }
 
@@ -192,10 +193,7 @@ pub struct PinnedFiles {
     on_their_way: Mutex<HashMap<PinnedFileKey, Arc<OnItsWay>>>,
     /// Held while a file is put to a place of the connectors, one for each file.
     placing: Mutex<HashMap<PinnedFileKey, Arc<Mutex<()>>>>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    checked: CheckedFiles,
 }
 
 impl PinnedFiles {
@@ -207,14 +205,21 @@ impl PinnedFiles {
             fetcher,
             on_their_way: Mutex::default(),
             placing: Mutex::default(),
+            checked: CheckedFiles::default(),
         }
+    }
+
+    /// The files the installation names; `None` for one without a list. Fails when nobody can tell.
+    pub fn read_list(&self) -> Result<Option<Vec<PinnedFile>>, AssetFault> {
+        let unread = || AssetFault::Disk(String::from("the pinned file manifest cannot be read"));
+        let RawReadOutcome::Bytes(bytes) = read_raw(&self.manifest).map_err(|_| unread())? else { return Ok(None) };
+        let list = serde_json::from_slice::<Manifest>(&bytes).ok().filter(|list| list.schema_version == 1);
+        list.map(|list| Some(list.files)).ok_or_else(unread)
     }
 
     /// The files the installation names. `None` when it names none that can be read.
     pub fn listed(&self) -> Option<Vec<PinnedFile>> {
-        let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&self.manifest) else { return None };
-        let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
-        (manifest.schema_version == 1).then_some(manifest.files)
+        self.read_list().ok()?
     }
 
     pub fn named(&self, key: &PinnedFileKey) -> Option<PinnedFile> {
@@ -224,6 +229,11 @@ impl PinnedFiles {
     /// Where `file` lies, or would once it is there. `None` when its address names no file.
     pub fn place_of(&self, file: &PinnedFile) -> Option<PathBuf> {
         Some(self.root.join(place_below_the_root(file)?))
+    }
+
+    /// Whether `file` lies at its place, byte for byte. Fails when nobody can tell.
+    pub fn is_whole(&self, file: &PinnedFile) -> Result<bool, AssetFault> {
+        self.place_of(file).map_or(Ok(false), |place| self.checked.is_whole(&place, &file.expected()))
     }
 
     /// The pinned file `key`, checked byte for byte now, and where it came from. It is fetched when it is not

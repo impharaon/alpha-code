@@ -60,6 +60,7 @@ impl From<CloudJobState> for RunState {
             CloudJobState::Completed => Self::Succeeded,
             CloudJobState::Failed => Self::Failed(None),
             CloudJobState::Cancelled => Self::Stopped,
+            CloudJobState::Gone => Self::Unknown,
         }
     }
 }

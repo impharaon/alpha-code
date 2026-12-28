@@ -18,8 +18,8 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, Outbound
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
-use codepuppy_session::timeline::{PartContent, TimelineEvent};
-use codepuppy_session::{ChatListing, LiveEngine};
+use codepuppy_session::timeline::TimelineEvent;
+use codepuppy_session::{ChatListing, LiveEngine, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::{ApprovalsView, DeskWork};
@@ -1098,13 +1098,16 @@ impl HostCore {
         let call = asked.source.as_ref().and_then(ApprovalSource::part);
         let remember = remember_basis(asked);
         let declared_risk = risk_from_metadata(&asked.metadata);
+        let card = card_of(self.conversation.snapshot(), asked);
+        let whose = self.conversation.whose(card, &facts, &asked.metadata["authority"]);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
-            desk.bind_call(&request, call);
-            desk.bind_installs(&request, installs);
             desk.bind_remember(&request, Some(remember));
-            desk.bind_risk(&request, declared_risk);
+            desk.note(&request, |pending| {
+                (pending.call, pending.whose) = (call, whose);
+                (pending.installs, pending.declared_risk) = (installs, declared_risk);
+            });
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
         }))
@@ -1130,18 +1133,17 @@ pub(super) fn takes_answers(engine: &LazyEngine, generation: EngineGeneration) -
     engine.running_generation() == Some(generation)
 }
 
+/// The card of the very call that asks, where it has one yet.
+fn card_of<'a>(session: &'a SessionSnapshot, asked: &EngineApproval) -> Option<&'a ToolDisplaySnapshotV1> {
+    let source = asked.source.as_ref()?;
+    session.card(&asked.session, &source.message, &source.part()?)
+}
+
 /// The facts of an approval card and its title: the tool as the request itself names it or else as its
 /// own card in the timeline does, and everything it asks to use. A request may come before its call was
 /// reported. A tool nothing vouches for is taken for a plugin's, and what one says of itself is in neither.
 fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<(ApprovalFacts, String)> {
-    let card = asked.source.as_ref().and_then(|source| {
-        let message = session.timeline(&asked.session)?.message(&source.message)?;
-        let part = source.part()?;
-        message.parts.iter().find(|known| known.id == part).and_then(|part| match &part.content {
-            PartContent::ToolCall(call) => Some(&call.display),
-            _ => None,
-        })
-    });
+    let card = card_of(session, asked);
     let named = asked.tool().or_else(|| card.map(|tool| (tool.origin, tool.canonical_id.clone())));
     let action = match computer_use(asked) {
         Some(class) => ApprovalAction::ComputerUse { class },
@@ -3954,6 +3956,47 @@ mod tests {
         assert_eq!(asked("per_4", 5, cloud(dispatch)), uses("cloud_dispatch", Message::StepFromCloud.into()));
         let other = cloud("plugin:codepuppy-cloud:cloud_tidy");
         assert_eq!(asked("per_5", 6, other), uses("cloud_tidy", theirs()));
+    }
+
+    /// The gate asks before the call has a card. Whose the tool is stands in the request, and in no call of before: a
+    /// connector of the same name may have taken its place since.
+    #[test]
+    fn the_card_says_whose_the_tool_of_this_call_is_and_not_of_one_before() {
+        let (host, engine, window) = chat("same-name");
+        let (binding_id, digest) = (String::from("native:codepuppy-word"), Sha256Digest::from_bytes([7; 32]));
+        let read = "mcp:codepuppy-word:read_docx";
+        let binding = TrustedBinding {
+            kind: TrustedAuthorityKind::Bundled,
+            binding_id: binding_id.clone(),
+            evidence_digest: digest,
+        };
+        let tools = [CanonicalToolId::new(read).unwrap()];
+        host.set_trusted_tool_bindings(TrustedBindingSet::new([binding.for_tools(ToolOrigin::Mcp, tools)]));
+        let ours = ToolAuthority::CodepuppyBundled { binding_id, evidence_digest: digest };
+        let asked = |request: &str, authority: &ToolAuthority| {
+            let mut stated = gate(read, "policy");
+            stated["authority"] = serde_json::to_value(authority).unwrap();
+            ask_with(&host, &engine, request, (read, &["call:call_x"], stated), Some(&format!("call_{request}")));
+            let page = host.page(window).unwrap();
+            let from = page.component::<ApprovalProvenance>("conversation/approval:from").unwrap().label.clone();
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            from
+        };
+        let first = asked("per_1", &ours);
+        report(
+            &host,
+            2,
+            "call_per_1",
+            ReportedToolCall { claimed_authority: ours.clone(), ..reported((read, ToolOrigin::Mcp)) },
+        );
+        let theirs = asked("per_2", &ToolAuthority::NotAsserted);
+        let claims = asked(
+            "per_3",
+            &ToolAuthority::CodepuppyBundled { binding_id: String::from("native:other"), evidence_digest: digest },
+        );
+        let third = ChoiceLabel::Text(String::from("第三方工具 · codepuppy-word"));
+        assert_eq!([first, theirs, claims], [Message::StepFromBuiltin.into(), third.clone(), third]);
     }
 
     /// What the application adds to a request is said in the language of the window that shows it.

@@ -10,7 +10,7 @@ use std::time::Duration;
 use codepuppy_account::{
     AccountService, ByokKeyStatus, ByokKeyTable, Command as AccountCommand, Edition, EndpointInputs, EndpointSet,
     EnvironmentKey, EnvironmentTier, EnvironmentsV1, ModelAccess, PlatformPurposeScope, Ports,
-    ProcessEndpointOverrides, RouteSelection, TokenPurpose,
+    ProcessEndpointOverrides, RouteSelection, StoredKeys, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
@@ -143,12 +143,12 @@ impl AccountLink {
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
         let (platform, byok) = (bytes(LayoutKey::LiveModels), bytes(LayoutKey::ByokCatalog));
-        let ByokKeyStatus { configured, services, .. } = self.byok_status();
+        let ByokKeyStatus { configured, services, stored, .. } = self.byok_status();
         let keyed = services.into_keys().collect();
         let endpoints = CustomProvidersFileStore::new(layout, Arc::new(PlatformWriteHardening)).read_document();
         StoredModels {
             custom: endpoints.ok().flatten().and_then(|document| custom_list_of(&document, &keyed).ok()),
-            configured_byok: self.account.get().map(|_| configured),
+            configured_byok: self.account.get().filter(|_| stored != StoredKeys::Unread).map(|_| configured),
             ..StoredModels::of_catalogs(platform.as_deref(), byok.as_deref())
         }
     }
@@ -179,6 +179,8 @@ impl AccountLink {
             bytes(LayoutKey::Config),
         ];
         let keyed = self.byok_status();
+        // What was registered while they could not be read is for none that can.
+        parts.extend((keyed.stored != StoredKeys::Read).then(|| b"unread".to_vec()));
         parts.extend(keyed.configured.iter().map(|provider| provider.as_str().as_bytes().to_vec()));
         for service in keyed.services.keys() {
             parts.extend([service.provider.as_str(), &service.address].map(|part| part.as_bytes().to_vec()));

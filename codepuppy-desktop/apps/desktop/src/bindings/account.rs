@@ -70,6 +70,7 @@ pub fn account_name(snapshot: &AccountSnapshot) -> Option<String> {
 pub(crate) fn page_props(
     reading: Option<&AccountReading>,
     known: bool,
+    is_unread: bool,
     reads: &AccountReads,
     locale: Locale,
 ) -> ViewProps {
@@ -78,7 +79,10 @@ pub(crate) fn page_props(
     let state = if reading.is_some() && shown.is_none() {
         AccountViewState::Reading
     } else {
-        state(shown.map(|r| &r.snapshot), shown.and_then(|r| r.pending_nonce.as_deref()), shown_reads, locale)
+        match state(shown.map(|r| &r.snapshot), shown.and_then(|r| r.pending_nonce.as_deref()), shown_reads, locale) {
+            AccountViewState::SignedOut if is_unread => AccountViewState::Unread,
+            state => state,
+        }
     };
     let edition = reading.map(|r| choice_of(r.chosen_edition)).unwrap_or_default();
     ViewProps { state, edition }
@@ -89,6 +93,7 @@ pub(crate) fn page_props(
 pub(crate) fn menu_props(
     reading: Option<&AccountReading>,
     known: bool,
+    is_unread: bool,
     epoch: AccountEpoch,
     reads: &AccountReads,
     locale: Locale,
@@ -101,6 +106,7 @@ pub(crate) fn menu_props(
     let account = match shown {
         None if reading.is_some() => MenuAccount::Reading,
         Some(snapshot) if snapshot.summary.is_some() => MenuAccount::SignedIn,
+        _ if is_unread => MenuAccount::Unread,
         _ => MenuAccount::SignedOut,
     };
     MenuProps {
@@ -132,7 +138,7 @@ pub(crate) fn state(
             overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
             overview_old: not_refreshed(&reads.overview, locale),
             spend: loaded(&reads.ledger, locale, spend),
-            bills: loaded(&reads.ledger, locale, |said| bills(said, locale)),
+            bills: loaded(&reads.ledger, locale, |said| bills(said, locale, BILL_LINES)),
             ledger_old: not_refreshed(&reads.ledger, locale),
         })),
         Some(snapshot) if snapshot.sign_in_pending => AccountViewState::SigningInPkce {
@@ -185,11 +191,6 @@ fn resets_at(plan: &ActivePlan, at: UtcTimestamp) -> UtcTimestamp {
 /// The moments the page tells of what an account has, which was said at `at`.
 pub(crate) fn moments_of_overview(overview: &AccountOverview, at: UtcTimestamp) -> Vec<UtcTimestamp> {
     overview.plan.iter().map(|plan| resets_at(plan, at)).collect()
-}
-
-/// Those it tells of the bills.
-pub(crate) fn moments_of_bills(ledger: &[LedgerTransaction]) -> Vec<UtcTimestamp> {
-    ledger.iter().take(BILL_LINES).map(|entry| entry.created_at).collect()
 }
 
 fn plan_view(plan: &ActivePlan, said: &Said<AccountOverview>, locale: Locale) -> PlanView {
@@ -255,8 +256,9 @@ const fn kind_name(kind: LedgerKind) -> Message {
     }
 }
 
-fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale) -> Vec<BillView> {
-    let lines = said.what.iter().zip(spend_sources(&said.what)).take(BILL_LINES);
+/// The first `lines` of what was said of the bills.
+pub(crate) fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale, lines: usize) -> Vec<BillView> {
+    let lines = said.what.iter().zip(spend_sources(&said.what)).take(lines);
     let bill = |(entry, source): (&LedgerTransaction, Option<SpendSource>)| {
         let WallTime { year, month, day, hour, minute, second } = said.clock.at(entry.created_at);
         let kind = kind_name(entry.kind);

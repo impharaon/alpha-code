@@ -21,7 +21,7 @@ impl RuntimeId {
 }
 
 /// What this installation has fetched for one of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Declared {
     pub version: String,
     /// How much is fetched.
@@ -31,6 +31,9 @@ pub struct Declared {
 /// What of one lies on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnDisk {
+    /// It could not be read, so nobody knows. That is neither that nothing is there nor that it is whole.
+    Unread,
+    /// Also where what is there is not the declared one, whatever its length.
     Nothing,
     /// An older version, and nothing of the declared one.
     Older(String),
@@ -49,7 +52,7 @@ pub enum RuntimeFailure {
     Refused(u16),
     #[error("what came is not what was declared")]
     OtherContent,
-    #[error("it could not be written")]
+    #[error("it could not be read or written")]
     Disk,
     #[error("this installation does not declare it")]
     NotDeclared,
@@ -143,6 +146,8 @@ impl Known {
             // Something else that needed it had it brought since a fetch failed.
             (_, OnDisk::Whole(takes)) => (RuntimeState::Ready, takes),
             (Fetch::Failed(failure), _) => (RuntimeState::Failed(*failure), bytes),
+            // The user is told that the disk was in the way, and can have it brought anew.
+            (Fetch::None, OnDisk::Unread) => (RuntimeState::Failed(RuntimeFailure::Disk), bytes),
             (Fetch::None, OnDisk::Older(there)) => (RuntimeState::Outdated(there), bytes),
             (Fetch::None, OnDisk::Nothing) => (RuntimeState::Missing, bytes),
         };

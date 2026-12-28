@@ -32,8 +32,9 @@ const LIST_KEYS: [(ModelSource, &str, &str); 3] = [
 ];
 
 /// Readiness of the engine registration facts as decided by the models domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Readiness {
+    #[default]
     Loading,
     Ready,
 }

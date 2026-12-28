@@ -834,6 +834,15 @@ impl Snapshot {
         self.timelines.get(session)
     }
 
+    /// The card of the call that is the part `call` of `message` in `session`.
+    pub fn card(&self, session: &SessionId, message: &MessageId, call: &PartId) -> Option<&ToolDisplaySnapshotV1> {
+        let parts = &self.timeline(session)?.message(message)?.parts;
+        parts.iter().find(|part| part.id == *call).and_then(|part| match &part.content {
+            timeline::PartContent::ToolCall(call) => Some(&call.display),
+            _ => None,
+        })
+    }
+
     /// Where `viewport` is scrolled; a window that never scrolled follows the tail.
     pub fn scroll_anchor(&self, viewport: &ViewportKey) -> ScrollAnchor {
         self.viewports.get(viewport).cloned().unwrap_or_default()

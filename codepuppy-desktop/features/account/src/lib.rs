@@ -156,6 +156,8 @@ pub enum AccountViewState {
     /// Who is signed in is still being read.
     Reading,
     SignedOut,
+    /// Nobody is signed in, as what is stored of it could not be read.
+    Unread,
     /// The browser sign-in is open; `state_hint` is the short code the browser page shows, so the
     /// user can tell it is their sign-in.
     SigningInPkce {
@@ -434,6 +436,9 @@ pub fn view(props: &ViewProps) -> Node {
     let parts = match &props.state {
         AccountViewState::Reading => nodes![Skeleton::new("account/reading")],
         AccountViewState::SignedOut => vec![signed_out()],
+        AccountViewState::Unread => {
+            nodes![InlineNotice::new("account/unread", Tone::Warning, Message::AppRecordUnreadable), signed_out()]
+        }
         AccountViewState::SigningInPkce { state_hint } => vec![signing_in(state_hint)],
         AccountViewState::SignedIn(view) => signed_in(view),
     };
@@ -447,7 +452,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     let UiIntent::Command(id) = intent else { return None };
     match &props.state {
         AccountViewState::Reading => None,
-        AccountViewState::SignedOut => {
+        AccountViewState::SignedOut | AccountViewState::Unread => {
             (Command::from_id_str(id) == Some(Command::AccountSignIn)).then_some(FeatureAction::SignIn(props.edition))
         }
         AccountViewState::SigningInPkce { .. } => (id == CANCEL_SIGN_IN_COMMAND).then_some(FeatureAction::CancelSignIn),

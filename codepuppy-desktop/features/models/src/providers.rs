@@ -116,6 +116,8 @@ pub enum ProviderKind {
 pub enum KeyView {
     /// There is none that can be used.
     Missing,
+    /// Whether there is one could not be read.
+    Unread,
     Environment,
     /// It was typed here; its last characters.
     Saved(String),
@@ -161,7 +163,8 @@ impl ProviderRow {
         };
         let failure = if let Some(TestView::Failed(why)) = &self.test { Some(why.clone()) } else { None };
         let is_keyless = self.key == KeyView::Missing;
-        let is_alert = is_keyless || failure.is_some();
+        let is_unread = self.key == KeyView::Unread;
+        let is_alert = is_keyless || is_unread || failure.is_some();
         let (status, says) = match (&self.kind, &self.test) {
             _ if is_keyless => (Status::Error, Message::ProvidersNeedsKey.into()),
             (ProviderKind::Own { is_on: false, .. }, _) => (Status::Idle, Message::CustomizationStatusDisabled.into()),
@@ -169,12 +172,14 @@ impl ProviderRow {
             (_, Some(TestView::Passed(says))) => (Status::Success, ChoiceLabel::Text(says.clone())),
             _ => (Status::Success, Message::ProvidersUsable.into()),
         };
+        let status = StatusMark::new(key("status"), status).label(says).pill();
         let line = SettingRow::new(key("row"), self.name.clone())
             .alert(is_alert)
             .lead(nodes![lead.framed(LogoSize::Small)])
-            .badge(nodes![StatusMark::new(key("status"), status).label(says).pill()]);
+            .badge(if is_unread { Vec::new() } else { nodes![status] });
         let line = match (failure, &self.kind, &self.key) {
             (Some(why), ..) => line.description(why),
+            (_, _, KeyView::Unread) => line.description(Message::AppRecordUnreadable),
             (_, ProviderKind::Own { host, .. }, _) => line.description(host.clone()),
             (_, _, KeyView::Missing) => line.description(Message::ProvidersKeyUnusable),
             (_, _, KeyView::Environment) => line.description(Message::ProvidersKeyFromEnvironment),
@@ -233,6 +238,8 @@ pub struct ProvidersProps {
     pub providers: Vec<ProviderRow>,
     /// The file of the endpoints is damaged: none can be saved before it is set aside.
     pub is_damaged: bool,
+    /// Some of what is stored of them could not be read: one that is missing here may be there.
+    pub is_unread: bool,
     pub platform: PlatformProps,
     pub dialog: Option<ProviderDialog>,
 }
@@ -305,12 +312,14 @@ impl ProvidersAction {
 
 fn providers(props: &ProvidersProps) -> Node {
     let add = Button::ghost("models/providers-add", Message::ProvidersAdd).xs().icon(IconName::Plus).press(ADD_COMMAND);
-    let rows: Vec<Node> = if props.providers.is_empty() {
+    let unread = || SettingRow::new("models/providers-unread", Message::AppRecordUnreadable).alert(true).into();
+    let mut rows: Vec<Node> = if props.providers.is_empty() && !props.is_unread {
         let empty = SettingRow::new("models/providers-empty", Message::ProvidersEmpty);
         nodes![empty.description(Message::ProvidersEmptyHint)]
     } else {
         props.providers.iter().enumerate().map(|(row, provider)| provider.view(row)).collect()
     };
+    rows.extend(props.is_unread.then(unread));
     SettingGroup::new("models/providers", Message::ProvidersOwnKeys).actions(nodes![add]).children(rows).into()
 }
 

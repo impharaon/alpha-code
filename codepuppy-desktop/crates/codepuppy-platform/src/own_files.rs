@@ -63,6 +63,25 @@ pub struct Entry {
     pub is_file: bool,
 }
 
+/// Whether `found` says that nothing is there; any other failure says that nobody knows.
+fn unless_missing<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// What `file` holds, if it is there.
+pub fn read_if_there(file: &Path) -> io::Result<Option<Vec<u8>>> {
+    unless_missing(fs::read(file))
+}
+
+/// Whether something is at `path`.
+pub fn is_there(path: &Path) -> io::Result<bool> {
+    Ok(unless_missing(fs::metadata(path))?.is_some())
+}
+
 /// What is in `folder`, in no order. Nothing for one that cannot be read.
 pub fn entries(folder: &Path) -> Vec<Entry> {
     let named = |entry: fs::DirEntry| {

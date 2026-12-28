@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_engine::sidecar_wire::PinnedFileFailure;
+use codepuppy_platform::assets::AssetFault;
 use codepuppy_platform::own_files;
 use codepuppy_settings::runtimes::{Declared, FetchEnd, OnDisk, RuntimeFailure, RuntimeFetch, RuntimeId, RuntimesPort};
 use codepuppy_storage::relative_path;
@@ -44,15 +45,31 @@ impl PinnedRuntimes {
         }
     }
 
+    fn on_disk(&self, id: RuntimeId, file: &PinnedFile) -> Result<OnDisk, AssetFault> {
+        let unpacked = match id {
+            RuntimeId::Documents => unpacked_office(&self.documents, file)?,
+            RuntimeId::Speech => UnpackedOffice::None,
+        };
+        Ok(match unpacked {
+            UnpackedOffice::Whole(folder) => {
+                let archive = self.files.place_of(file).map_or(0, |place| own_files::bytes_of(&place));
+                OnDisk::Whole(archive + self.measured(folder))
+            }
+            // The engine unpacks and tries it out when it first needs it; there is nothing left to do for the user.
+            _ if self.files.is_whole(file)? => OnDisk::Whole(file.bytes),
+            UnpackedOffice::Other(version) => OnDisk::Older(version),
+            UnpackedOffice::None => OnDisk::Nothing,
+        })
+    }
+
     fn measured(&self, folder: PathBuf) -> u64 {
         let mut measured = self.measured.lock().unwrap_or_else(PoisonError::into_inner);
         *measured.entry(folder).or_insert_with_key(|folder| own_files::bytes_of(folder))
     }
 }
 
-/// The file of `id` among those the installation with `resources` pins.
-fn file_of(id: RuntimeId, files: &PinnedFiles, resources: &Path) -> Option<PinnedFile> {
-    let files = files.listed()?;
+/// The file of `id` among the `files` the installation with `resources` pins.
+fn file_of(id: RuntimeId, files: Vec<PinnedFile>, resources: &Path) -> Option<PinnedFile> {
     match id {
         RuntimeId::Documents => office_file(files, platform_of(resources)?),
         RuntimeId::Speech => files.into_iter().find(|file| file.id.as_str().starts_with(SPEECH_MODEL)),
@@ -61,7 +78,7 @@ fn file_of(id: RuntimeId, files: &PinnedFiles, resources: &Path) -> Option<Pinne
 
 /// Has it brought, for as long as somebody wants it.
 fn bring(files: &Arc<PinnedFiles>, resources: &Path, fetch: &RuntimeFetch) -> FetchEnd {
-    let Some(file) = file_of(fetch.id(), files, resources) else {
+    let Some(file) = files.listed().and_then(|files| file_of(fetch.id(), files, resources)) else {
         return FetchEnd::Failed(RuntimeFailure::NotDeclared);
     };
     let here = Cell::new(0);
@@ -81,19 +98,9 @@ fn bring(files: &Arc<PinnedFiles>, resources: &Path, fetch: &RuntimeFetch) -> Fe
 
 impl RuntimesPort for PinnedRuntimes {
     fn look(&self, id: RuntimeId) -> Option<(Declared, OnDisk)> {
-        let file = file_of(id, &self.files, &self.resources)?;
-        let fetched = self.files.place_of(&file).map_or(0, |place| own_files::bytes_of(&place));
-        let unpacked = match id {
-            RuntimeId::Documents => unpacked_office(&self.documents, &file),
-            RuntimeId::Speech => UnpackedOffice::None,
-        };
-        let on_disk = match unpacked {
-            UnpackedOffice::Whole(folder) => OnDisk::Whole(fetched + self.measured(folder)),
-            // The engine unpacks and tries it out when it first needs it; there is nothing left to do for the user.
-            _ if fetched == file.bytes => OnDisk::Whole(fetched),
-            UnpackedOffice::Other(version) => OnDisk::Older(version),
-            UnpackedOffice::None => OnDisk::Nothing,
-        };
+        let Ok(files) = self.files.read_list() else { return Some((Declared::default(), OnDisk::Unread)) };
+        let file = file_of(id, files?, &self.resources)?;
+        let on_disk = self.on_disk(id, &file).unwrap_or(OnDisk::Unread);
         Some((Declared { version: file.version, bytes: file.bytes }, on_disk))
     }
 

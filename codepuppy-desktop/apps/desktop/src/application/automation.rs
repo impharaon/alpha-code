@@ -570,7 +570,7 @@ impl HostCore {
                 !engine.is_outdated_at_work(demand)
             })
         };
-        let is_unread = self.is_sign_in_unreadable();
+        let is_unread = self.account.is_sign_in_unreadable();
         let facts = StartFacts {
             // Whoever could not be read just now may be there in a moment.
             account_known: self.start.account_known() && !(is_unread && self.start.sign_in.may_sign_in_soon()),

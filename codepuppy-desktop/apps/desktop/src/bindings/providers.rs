@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use codepuppy_account::{ByokKeyStatus, KeyMark, KeySource};
+use codepuppy_account::{ByokKeyStatus, KeyMark, KeySource, StoredKeys};
 use codepuppy_contracts::models::{ModelSource, ProviderId};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{
-    ByokCatalogV2, CatalogFacts, CustomProvidersV1, ListFailure, ModelChoice, ModelRecoveryAction, PlatformModelV4,
-    PricingMultiplier, ProviderProtocol, Snapshot as ModelsSnapshot,
+    ByokCatalogV2, CatalogFacts, CustomListState, CustomProvidersV1, ListFailure, ModelChoice, ModelRecoveryAction,
+    PlatformModelV4, PricingMultiplier, ProviderProtocol, Snapshot as ModelsSnapshot,
 };
 use codepuppy_platform::{ModelApi, ProbeFailure, ProbeTarget};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
@@ -48,6 +48,7 @@ pub struct ProvidersFacts<'a> {
     pub models: &'a ModelsSnapshot,
     pub lists: &'a CatalogFacts,
     pub keys: &'a ByokKeyStatus,
+    pub own_list: CustomListState,
     pub tests: &'a BTreeMap<ProviderId, ServiceTest>,
     /// Why the last list of the platform did not come, and whether it is being asked for again.
     pub platform_trouble: Option<(ListFailure, bool)>,
@@ -115,6 +116,7 @@ impl ProvidersFacts<'_> {
 
     fn rows(&self, catalog: &I18nCatalog) -> Vec<ProviderRow> {
         let key = |mark: Option<&KeyMark>| match mark {
+            None if self.keys.stored != StoredKeys::Read => KeyView::Unread,
             None => KeyView::Missing,
             Some(KeyMark { source: KeySource::Environment, .. }) => KeyView::Environment,
             Some(KeyMark { source: KeySource::Saved, end }) => KeyView::Saved(end.clone()),
@@ -212,6 +214,9 @@ pub fn props(facts: &ProvidersFacts<'_>, catalog: &I18nCatalog) -> ProvidersProp
         },
         needs_credit: facts.models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
         providers: facts.rows(catalog),
+        is_reading: facts.own_list == CustomListState::NotRead,
+        is_damaged: facts.own_list == CustomListState::Damaged,
+        is_unread: facts.own_list == CustomListState::Unreadable || facts.keys.stored != StoredKeys::Read,
         ..ProvidersProps::default()
     }
 }
@@ -359,6 +364,7 @@ mod tests {
                 models: &self.models,
                 lists: &self.lists,
                 keys: &self.keys,
+                own_list: CustomListState::Loaded,
                 tests: &self.tests,
                 platform_trouble: None,
                 platform_at: None,

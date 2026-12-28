@@ -2,6 +2,7 @@
 //! it: it is fetched when a chat first needs it, unpacked to where the fence is closed, and tried out in the fence of
 //! the engine before anybody hears that it is there.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::thread;
@@ -109,8 +110,8 @@ fn record_of(pin: &PinnedFile) -> Value {
     json!({ "pinId": pin.id, "pinSha256": pin.sha256, "version": pin.version })
 }
 
-fn record_in(place: &Path) -> Option<Value> {
-    serde_json::from_slice(&own_files::read(&place.join(RECORD)).ok()?).ok()
+fn record_in(place: &Path) -> io::Result<Option<Value>> {
+    Ok(own_files::read_if_there(&place.join(RECORD))?.and_then(|record| serde_json::from_slice(&record).ok()))
 }
 
 /// What lies unpacked where a data root makes its documents.
@@ -122,23 +123,17 @@ pub(in super::super) enum UnpackedOffice {
     Whole(PathBuf),
 }
 
-/// What of the program `pin` lies unpacked below `documents`.
-pub(in super::super) fn unpacked_office(documents: &Path, pin: &PinnedFile) -> UnpackedOffice {
+/// What of the program `pin` lies unpacked below `documents`. Fails when nobody can tell.
+pub(in super::super) fn unpacked_office(documents: &Path, pin: &PinnedFile) -> io::Result<UnpackedOffice> {
     let programs = documents.join(PROGRAMS).join(&pin.target);
-    let mut other = UnpackedOffice::None;
-    for version in own_files::entries(&programs).into_iter().map(|entry| entry.name) {
-        let place = programs.join(&version);
-        let Some(record) = record_in(&place) else { continue };
-        let is_whole = record == record_of(pin) && own_files::missing(&place.join(PROGRAM).join(ENTRY)).is_none();
-        if is_whole {
-            return UnpackedOffice::Whole(place);
-        }
-        // A damaged one of the pinned version is as good as none.
-        if version != pin.version {
-            other = UnpackedOffice::Other(version);
-        }
+    let place = programs.join(&pin.version);
+    if record_in(&place)? == Some(record_of(pin)) && own_files::is_there(&place.join(PROGRAM).join(ENTRY))? {
+        return Ok(UnpackedOffice::Whole(place));
     }
-    other
+    // A damaged one of the pinned version is as good as none.
+    let mut others = own_files::entries(&programs).into_iter().map(|entry| entry.name).filter(|v| *v != pin.version);
+    let other = others.find(|version| matches!(record_in(&programs.join(version)), Ok(Some(_))));
+    Ok(other.map_or(UnpackedOffice::None, UnpackedOffice::Other))
 }
 
 impl Documents {
@@ -248,7 +243,7 @@ impl Documents {
     }
 
     fn is_whole(&self, place: &Path) -> bool {
-        record_in(place).is_some_and(|record| record == record_of(&self.kit.office))
+        record_in(place).is_ok_and(|record| record == Some(record_of(&self.kit.office)))
     }
 
     /// Has the engine try out the program in `runtime`, for a folder whose chats wait for it.

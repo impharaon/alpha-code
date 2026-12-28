@@ -18,13 +18,14 @@ mod support;
 mod wave2;
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
-use codepuppy_ui::Message;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use serde_json::{Value, json};
 use support::*;
@@ -173,6 +174,27 @@ fn a_held_amount_is_not_in_the_summed_column_of_the_bills_file() {
         })
         .sum();
     assert_eq!(cny_sum, 187.2, "only settled/credited CNY rows sum up, never the held amount");
+}
+
+/// The page has room for some of them, the file for all that were said.
+#[test]
+fn every_bill_that_was_said_is_in_the_saved_file() {
+    let world = world("account-many-bills");
+    let used = |seq| line(seq, "usage_settled", ("wallet", -100), 0, Some("model.invoke.chat"));
+    world.platform.state().ledger["transactions"] = (1..=61).rev().map(used).collect();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    let shown = drawn(&rt).iter().filter(|(key, _)| key.ends_with("-amount")).count();
+
+    let place = world.folder.path.join("many.csv");
+    press(&mut rt, "account/bills-export");
+    refresh(&mut rt);
+    rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    refresh(&mut rt);
+    until(&mut rt, "the file", |_| place.exists());
+    let saved = std::fs::read_to_string(&place).unwrap();
+    assert_eq!((shown, saved.lines().count()), (50, 1 + 61));
 }
 
 /// More lines than one page of the ledger holds: the costs of the seven days are the sum of all of them, however many
@@ -511,4 +533,38 @@ fn the_account_is_there_again_after_a_restart() {
     let mut rt = window(&host, Surface::Account);
     until(&mut rt, "the account", |rt| balance(rt) == "¥500.00");
     until(&mut rt, "its bills", |rt| element(rt, "account/bills-export").is_some());
+}
+
+/// While the key store is locked nobody can read who is signed in. That is no sign-out, and the page and the menu say
+/// what it is until somebody signs in.
+#[test]
+fn a_stored_sign_in_that_cannot_be_read_is_not_told_as_signed_out() {
+    let world = world("account-unread");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    world.keys.locked.store(true, Ordering::SeqCst);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    let words = |message| I18nCatalog::new(Locale::EnUs).text(message);
+    let unread = words(Message::AppRecordUnreadable);
+    until(&mut rt, "the way in", |rt| element(rt, "account/sign-in").is_some());
+    let on_the_page = says(&rt, unread);
+    go(&mut rt, Surface::Conversation);
+    press(&mut rt, ACCOUNT_KEY);
+    refresh(&mut rt);
+    let in_the_menu = (says(&rt, unread), says(&rt, words(Message::AccountSignedOut)));
+    assert_eq!((on_the_page, in_the_menu), (true, (true, false)), "{:?}", drawn(&rt));
+
+    world.keys.locked.store(false, Ordering::SeqCst);
+    sign_in(&world, &mut rt, "account/menu-sign-in", "acct_a");
+    go(&mut rt, Surface::Account);
+    until(&mut rt, "the account", |rt| says(rt, "acct_a@example.test"));
+    assert!(!says(&rt, unread));
+    sign_out_by_menu(&mut rt);
+    until(&mut rt, "the way in", |rt| element(rt, "account/sign-in").is_some());
+    assert!(!says(&rt, unread), "it is known now that nobody is signed in");
 }

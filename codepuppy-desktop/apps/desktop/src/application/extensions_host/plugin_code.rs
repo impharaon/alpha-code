@@ -54,14 +54,14 @@ impl ExtensionsHost {
     }
 
     /// What the supervisor makes of the code of the packages in the engine that is `running`, while there is anything
-    /// for [`Self::record`] to keep, which needs the disk.
+    /// to do about it: that engine is to go, or [`Self::record`] has something to keep, which needs the disk.
     pub(in crate::application) fn look_at_code(
         &mut self,
         running: Option<EngineGeneration>,
         clock: &dyn ClockPort,
     ) -> Option<Vec<SupervisorEvent>> {
         let found = self.supervisor.look(running, clock);
-        (!self.supervisor.is_recorded()).then_some(found)
+        (!found.is_empty() || !self.supervisor.is_recorded()).then_some(found)
     }
 
     /// Whether the engine of `generation` has code of a package in it.

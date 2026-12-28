@@ -7,10 +7,12 @@ use codepuppy_cloud::video_archive::MAX_CLIP_BYTES;
 use codepuppy_contracts::entities::{ElicitationRequestId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
+use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, file_revision, resolve_contained_file};
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
+use codepuppy_session::tool_display::{ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
     CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, FileVersion,
     MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
@@ -207,6 +209,16 @@ fn read_attachment(check: &FileCheck, path: &Path, media: bool) -> Result<Option
 impl ConversationScope {
     pub(super) fn snapshot(&self) -> &SessionSnapshot {
         self.session.snapshot()
+    }
+
+    /// Whose the tool is that a request of `facts` is about: see [`SessionService::whose`].
+    pub(super) fn whose(
+        &self,
+        card: Option<&ToolDisplaySnapshotV1>,
+        facts: &ApprovalFacts,
+        stated: &serde_json::Value,
+    ) -> ToolProvenance {
+        self.session.whose(card, (facts.origin, &facts.canonical_tool_id), stated)
     }
 
     pub(super) fn wake_outgoing_backoff(&mut self, queue_only: bool) {

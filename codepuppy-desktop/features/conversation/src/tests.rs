@@ -3,7 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
+use codepuppy_contracts::entities::{ArtifactId, CloudJobId, McpAppViewId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
@@ -69,6 +69,8 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         status,
         time: TimeView::default(),
         expanded: None,
+        connector_calls: Vec::new(),
+        tasks: Vec::new(),
     }
 }
 
@@ -602,6 +604,84 @@ fn cut_off() -> ViewProps {
         gone("deploy", "bash", "make deploy", ToolStatusView::NotRun),
     ];
     ViewProps { execution: ExecutionView::CutOff, ..chat(rows) }
+}
+
+/// A call of a connector that goes on with `tasks` and has these views.
+fn connected(tasks: Vec<TaskView>, views: &[(&str, bool)]) -> ViewProps {
+    let view = |call: &str| PreviewResourceRef::McpAppView { view_id: McpAppViewId::new(call).unwrap() };
+    let calls = views.iter().map(|(call, has_view)| ConnectorCallView {
+        call: text(call),
+        tool: format!("draw-{call}"),
+        view: has_view.then(|| view(call)),
+    });
+    let source = ToolSourceView::Connector(text("飞书"));
+    let step =
+        ToolCardView { connector_calls: calls.collect(), tasks, ..card("draw", source, None, ToolStatusView::Done) };
+    chat(vec![asked("msg_1", "画出来"), row("step", TimelineItemView::ToolCard(step)), said("answer", "好了")])
+}
+
+fn task(id: &str, state: TaskStateView) -> TaskView {
+    TaskView { id: text(id), state, percent: None, detail: None, result: None, made: Vec::new() }
+}
+
+#[test]
+fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
+    let shown = |task: TaskView| {
+        let props = connected(vec![task], &[("c1", false)]);
+        let mut rt = runtime(&props);
+        press(&mut rt, "conversation/turn-msg_1:steps");
+        (rt, props)
+    };
+    let cancel = "conversation/item-step:task-0:cancel";
+    let (mut rt, props) =
+        shown(TaskView { percent: Some(40), detail: Some(text("第 2 页")), ..task("k/t", TaskStateView::Working) });
+    assert!(shows(&rt, "进度 40% · 第 2 页"));
+    assert!(find(&rt, "conversation/item-step:task-0:progress").is_some());
+    assert_eq!(does(&mut rt, &props, cancel), Some(FeatureAction::CancelTask(text("k/t"))));
+    for (state, words) in [
+        (TaskStateView::Working, "正在后台处理…"),
+        (TaskStateView::NeedsInput, "等待你补充信息"),
+        (TaskStateView::Reconnecting, "正在重新连接…"),
+        (TaskStateView::NeedsSignIn, "需要重新登录该服务"),
+    ] {
+        let (mut rt, props) = shown(task("k/t", state));
+        assert_eq!(label(&rt, "conversation/item-step:task-0:state"), words);
+        assert!(does(&mut rt, &props, cancel).is_some(), "{state:?}");
+    }
+    let (mut rt, props) = shown(task("k/t", TaskStateView::Cancelling));
+    assert_eq!(label(&rt, cancel), "正在取消…");
+    assert_eq!(does(&mut rt, &props, cancel), None, "it is asked once");
+
+    // It is over: what came of it is there, and nothing is left to end.
+    let made = vec![text("图.svg")];
+    let (rt, _) =
+        shown(TaskView { result: Some(text("三页都画好了")), made, ..task("k/t", TaskStateView::Done) });
+    assert!(["已完成", "三页都画好了", "图.svg"].iter().all(|words| shows(&rt, words)));
+    assert!(find(&rt, cancel).is_none());
+    let (rt, _) = shown(TaskView { detail: Some(text("纸用完了")), ..task("k/t", TaskStateView::Failed) });
+    assert!(shows(&rt, "未能完成 · 纸用完了") && find(&rt, cancel).is_none());
+    let (rt, _) = shown(task("k/t", TaskStateView::Cancelled));
+    assert!(shows(&rt, "已取消") && find(&rt, cancel).is_none());
+}
+
+#[test]
+fn a_call_with_a_view_opens_it_and_a_script_says_which_is_which() {
+    let view = |call: &str| {
+        let view_id = McpAppViewId::new(call).unwrap();
+        Some(FeatureAction::OpenPreview(PreviewResourceRef::McpAppView { view_id }))
+    };
+    let props = connected(Vec::new(), &[("c1", true)]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert_eq!(label(&rt, "conversation/item-step:view-0"), "打开交互视图");
+    assert_eq!(does(&mut rt, &props, "conversation/item-step:view-0"), view("c1"));
+
+    let props = connected(Vec::new(), &[("c1", true), ("c2", false), ("c3", true)]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert!(find(&rt, "conversation/item-step:view-1").is_none(), "one without a view has nothing to open");
+    assert_eq!(label(&rt, "conversation/item-step:view-2"), "打开交互视图 · draw-c3");
+    assert_eq!(does(&mut rt, &props, "conversation/item-step:view-2"), view("c3"));
 }
 
 /// Nobody says of a call that went with its engine that it failed, nor that it is done.

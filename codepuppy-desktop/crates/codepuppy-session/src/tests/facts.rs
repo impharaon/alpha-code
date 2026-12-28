@@ -211,6 +211,12 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             }),
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
+        connector_calls: vec![codepuppy_contracts::entities::ConnectorCallRef {
+            call_id: String::from("call_1"),
+            connector: String::from("飞书"),
+            tool: String::from("draw"),
+            view: None,
+        }],
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -241,7 +247,10 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.error, Some(format!("no such file sk-{REDACTED}")));
     assert_eq!(facts.subagent, said.subagent);
     let (about, facts) = shown(ToolOrigin::Mcp);
-    assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
+    // Which calls they were is said of a stranger too: what goes on after one is told by that.
+    let connector_calls = said.connector_calls;
+    let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
+    assert_eq!((about.as_str(), facts), ("", nothing_else));
 }
 
 #[test]

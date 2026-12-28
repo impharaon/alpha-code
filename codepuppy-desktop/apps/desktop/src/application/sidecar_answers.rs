@@ -24,6 +24,7 @@ use codepuppy_cloud::{
 };
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_engine::connector_runtime::ConnectorNews;
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
     CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
@@ -37,6 +38,7 @@ use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer};
+use super::connector_apps::ConnectorAppsPort;
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
 use super::*;
@@ -392,9 +394,17 @@ pub struct SidecarAnswers {
     notes: Arc<AnswerNotes>,
     gate: Arc<AnswerGate>,
     delegated: Arc<dyn DelegatedAnswers>,
+    connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
 }
 
 impl SidecarAnswers {
+    /// The engine of `generation` tells what happened at its connectors.
+    pub fn connectors_told(&self, generation: EngineGeneration, news: ConnectorNews) {
+        if let Some(apps) = &self.connector_apps {
+            apps.told(generation, news);
+        }
+    }
+
     /// The same answers, with `delegated` for the questions of the other domains.
     #[must_use]
     pub fn delegating_to(self, delegated: Arc<dyn DelegatedAnswers>) -> Self {
@@ -600,6 +610,7 @@ impl SidecarAnswers {
             | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
             | SidecarInbound::FolderReady(_)
+            | SidecarInbound::Connectors(_)
             // The start of a connector is the composition's: it knows the installation and the way out.
             | SidecarInbound::ConnectorLaunch(_)
             | SidecarInbound::LaunchChanged(_)
@@ -769,6 +780,7 @@ impl HostCore {
             notes: Arc::clone(self.cloud.answered()),
             gate: Arc::clone(self.cloud.answering()),
             delegated: Arc::new(domains),
+            connector_apps: self.connector_apps.clone(),
         }
     }
 

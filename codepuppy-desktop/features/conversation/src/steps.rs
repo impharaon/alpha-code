@@ -2,13 +2,16 @@
 //! line, and all of them stand behind one that says how much it was. While the turn runs that one says what it
 //! is at.
 
-use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
+use codepuppy_ui::components::{
+    Align, Button, Loader, Markdown, Meter, Stack, StepDetail, StepIcon, StepsNow, Text, TextSize, TurnStep,
+    TurnStepState, TurnSteps,
+};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::turns::{item_key, mark, written};
 use crate::{
-    STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
-    ToolStatusView, WaitsFor,
+    STEPS, SubagentModelView, TASKS, TaskStateView, TaskView, TimeView, TimelineItemView, TimelineRowView,
+    ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -260,6 +263,67 @@ fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
     about.into_iter().chain(why).chain(model).chain(hidden).chain([origin]).collect()
 }
 
+/// What a connector goes on with, keyed `key`: how it stands, what there is to know and, until it is over, what ends
+/// it by a press of `cancel`.
+fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog: &I18nCatalog) -> Node {
+    let state = match (task.state, task.percent) {
+        (TaskStateView::Working, Some(percent)) => catalog.filled(Message::ConnectorTaskProgress, &percent.to_string()),
+        (state, _) => catalog
+            .text(match state {
+                TaskStateView::Working => Message::ConnectorTaskWorking,
+                TaskStateView::NeedsInput => Message::ConnectorTaskNeedsInput,
+                TaskStateView::Reconnecting => Message::ConnectorTaskReconnecting,
+                TaskStateView::NeedsSignIn => Message::ConnectorTaskNeedsSignIn,
+                TaskStateView::Cancelling => Message::ConnectorTaskCancelling,
+                TaskStateView::Done => Message::ConnectorTaskDone,
+                TaskStateView::Failed => Message::ConnectorTaskFailed,
+                TaskStateView::Cancelled => Message::ConnectorTaskCancelled,
+            })
+            .to_owned(),
+    };
+    let words = [Some(state), task.detail.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let line = |name: &str, words: &str| {
+        Text::new(format!("{key}:{name}"), words.to_owned()).size(TextSize::Small).secondary()
+    };
+    let is_over = task.state.is_over();
+    let head: Node = match task.percent {
+        None if !is_over => Loader::new(format!("{key}:state"), words.clone()).into(),
+        _ => line("state", &words).into(),
+    };
+    let cancel = (!is_over).then(|| {
+        let is_cancelled = task.state == TaskStateView::Cancelling;
+        let words = if is_cancelled { Message::ConnectorTaskCancelling } else { Message::ConnectorTaskCancel };
+        Button::new(format!("{key}:cancel"), words).xs().enabled(!is_cancelled).press(cancel).into()
+    });
+    let head = Stack::row(format!("{key}:head"))
+        .gap(8)
+        .align(Align::Center)
+        .children([head].into_iter().chain(cancel).collect());
+    let share = task
+        .percent
+        .filter(|_| !is_over)
+        .map(|percent| Meter::new(format!("{key}:progress"), words, u64::from(percent), 100).plain().slim().into());
+    let result = task.result.as_ref().map(|result| line("result", result).into());
+    let made = task.made.iter().enumerate().map(|(at, name)| line(&format!("made-{at}"), name).into());
+    let parts = [head.into()].into_iter().chain(share).chain(result).chain(made);
+    Stack::column(key.to_owned()).gap(4).children(parts.collect()).into()
+}
+
+/// What stands under the line of a call: the tasks it goes on with, and what opens the views of connectors.
+fn under((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<Node> {
+    let (key, mark) = (item_key(&row.part), mark(&row.part));
+    let tasks = card.tasks.iter().enumerate();
+    let tasks = tasks.map(|(at, task)| task_card(&format!("{key}:task-{at}"), task, (TASKS, mark + at), catalog));
+    let views = card.connector_calls.iter().enumerate().filter(|(_, call)| call.view.is_some());
+    let is_alone = views.clone().count() == 1;
+    let views = views.map(|(at, call)| {
+        let words = catalog.text(Message::ConnectorViewOpen);
+        let words = if is_alone { words.to_owned() } else { format!("{words} · {}", call.tool) };
+        Button::new(format!("{key}:view-{at}"), words).sm().press((VIEWS, mark + at)).into()
+    });
+    tasks.chain(views).collect()
+}
+
 /// How long the longest of `calls` took, if that is worth a word.
 fn length(calls: &[Call<'_>], catalog: &I18nCatalog) -> Option<ChoiceLabel> {
     let longest = calls.iter().filter_map(|(_, card)| card.time.took).max();
@@ -284,7 +348,7 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
     let place = card.is_remote.then_some(Message::StepRanInCloud).map(ChoiceLabel::from);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
     let end = model.into_iter().chain(place).chain(end.map(ChoiceLabel::from)).chain(length(&[(row, card)], catalog));
-    let step = step.end(end.collect()).detail(behind(card, catalog));
+    let step = step.end(end.collect()).detail(behind(card, catalog)).under(under((row, card), catalog));
     match card.expanded {
         Some(is_open) => step.open(is_open, (STEPS, mark(&row.part))),
         None => step,

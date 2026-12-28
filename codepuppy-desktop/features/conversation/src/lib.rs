@@ -63,6 +63,9 @@ const LATEST_COMMAND: &str = "conversation.latest";
 /// What a press in a chat is about. Its index is the [`mark`] of the part, with a number behind it.
 const EDIT: &str = "conversation/edit";
 const STEPS: &str = "conversation/steps";
+/// The views of connectors a step opens, and the tasks it has: each with its number there.
+const VIEWS: &str = "conversation/views";
+const TASKS: &str = "conversation/tasks";
 const LINKS: &str = "conversation/links";
 /// The blocks of an answer that open by themselves.
 const FIGURES: &str = "conversation/figures";
@@ -267,6 +270,49 @@ pub struct SubagentModelView {
     pub instead_of: Option<String>,
 }
 
+/// A call of a connector, with what opens the view the connector has for its result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorCallView {
+    /// What the engine calls it.
+    pub call: String,
+    pub tool: String,
+    pub view: Option<PreviewResourceRef>,
+}
+
+/// How a task of a connector stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStateView {
+    Working,
+    NeedsInput,
+    Reconnecting,
+    NeedsSignIn,
+    /// The user ended it, and the connector did not say yet that it is over.
+    Cancelling,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStateView {
+    const fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// What a call of a connector goes on with in the background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskView {
+    pub id: String,
+    pub state: TaskStateView,
+    /// How much of a hundred is done, where the connector says so.
+    pub percent: Option<u8>,
+    /// What the connector says of it.
+    pub detail: Option<String>,
+    pub result: Option<String>,
+    /// What it made, by name.
+    pub made: Vec<String>,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -288,6 +334,10 @@ pub struct ToolCardView {
     pub time: TimeView,
     /// Whether what belongs to it shows, for a tool the settings decide that of; any other folds by itself.
     pub expanded: Option<bool>,
+    /// The calls of connectors in it.
+    pub connector_calls: Vec<ConnectorCallView>,
+    /// The tasks these go on with.
+    pub tasks: Vec<TaskView>,
 }
 
 /// What an attachment chip says about its file.
@@ -855,6 +905,8 @@ pub enum FeatureAction {
     SelectTier(PermissionTier),
     /// Open or fold the card of this tool call.
     ToggleToolCard(PartId),
+    /// End the task of this name a connector goes on with.
+    CancelTask(String),
     /// Go to a chat nothing was said in yet.
     NewChat,
     /// Open the list of past chats, or close it again.
@@ -910,6 +962,7 @@ impl FeatureAction {
             | Self::ShowComment(_)
             | Self::ToggleTiers
             | Self::ToggleToolCard(_)
+            | Self::CancelTask(_)
             | Self::NewChat
             | Self::ToggleChats
             | Self::OpenChat(_)
@@ -1191,6 +1244,17 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
+        UiIntent::Choose { listbox: listbox @ (VIEWS | TASKS), index } => {
+            let (TimelineRowView { item: TimelineItemView::ToolCard(card), .. }, number) = props.pressed(index)? else {
+                return None;
+            };
+            if listbox == VIEWS {
+                return card.connector_calls.get(number)?.view.clone().map(FeatureAction::OpenPreview);
+            }
+            let task = card.tasks.get(number)?;
+            (!task.state.is_over() && task.state != TaskStateView::Cancelling)
+                .then(|| FeatureAction::CancelTask(task.id.clone()))
+        }
         UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {

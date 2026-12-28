@@ -84,6 +84,9 @@ impl HostCore {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             props.turns = conversation_binding::turns(&props, timeline, models, hour);
         }
+        if let Some(session) = &props.session {
+            conversation_binding::show_tasks(&mut props.timeline, &self.connector_tasks(session));
+        }
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
         }

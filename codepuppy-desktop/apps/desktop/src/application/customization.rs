@@ -2158,7 +2158,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::super::input::tests::system_ended;
+    use super::super::input::tests::{run_tool, system_ended};
     use super::*;
     use crate::application::extensions_host::{
         CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
@@ -6418,21 +6418,29 @@ mod tests {
         assert_no_plaintext_below(&desk.root, "FAKE-typed");
         assert!(!desk.published().to_string().contains("FAKE-"), "the snapshot names it and no more");
         drop(rt);
+        let held = |rt: &Runtime<WindowShell>| -> Vec<String> {
+            let held = host(rt).core.borrow().extensions.lock().package_credentials().held();
+            held.into_iter().map(|credential| credential.value.expose_secret().clone()).collect()
+        };
+
+        // Its file cannot be read for a moment as the app starts. That is said, and the next look has the key.
+        let allow = |mode: &str| run_tool("/bin/chmod", &[mode, &sealed.to_string_lossy()], &desk.root);
+        allow("000");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        let unread = (held(&rt), props_of(&rt).ledger);
+        allow("600");
+        assert_eq!(unread, (Vec::new(), Reading::Failed));
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "there is one");
+        assert_eq!((held(&rt), props_of(&rt).ledger), (vec![String::from("FAKE-typed")], Reading::Known));
+        drop(rt);
 
         // It is there after a start, still delivered to the engine, and gone with the package.
         let mut rt = desk.start();
         press(&mut rt, "app/customize-connectors");
-        let after_restart: Vec<String> = host(&rt)
-            .core
-            .borrow()
-            .extensions
-            .lock()
-            .package_credentials()
-            .held()
-            .into_iter()
-            .map(|c| c.value.expose_secret().clone())
-            .collect();
-        assert_eq!(after_restart, vec![String::from("FAKE-typed")]);
+        assert_eq!(held(&rt), ["FAKE-typed"]);
         open_installed(&mut rt);
         press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));
@@ -8316,6 +8324,51 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
             .map(|c| c.value.expose_secret().clone())
             .collect();
         assert_eq!(held, vec![String::from("CANARY_CLEARED_88")]);
+    }
+
+    /// The user gave an imported connector a key of their own and switched it off. The import does not say that the
+    /// other tool still has the same one: it can be taken over again.
+    #[test]
+    fn an_import_that_has_a_key_of_the_users_own_by_now_is_offered_again_while_it_is_off() {
+        let fx = ForeignFixture::new("own-key-off");
+        let desk = Desk::new("foreign-own-key-off");
+        fx.put(
+            &fx.home.join(".claude.json"),
+            br#"{ "mcpServers": { "vault": { "command": "npx", "args": ["-y", "@ex/vault"], "env": { "API_KEY": "FAKE-theirs" } } } }"#,
+        );
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        let key = desk.ledger().installed_packages().unwrap().pop().unwrap().key;
+        let item = ItemRef { id: key.id, scope: key.scope };
+        let act = |rt: &mut Runtime<WindowShell>, action| {
+            host(rt).customization_action(rt.state.window(), action).unwrap();
+            settle(rt);
+        };
+        let offered = |rt: &mut Runtime<WindowShell>| {
+            open_foreign_import(rt);
+            let row = props_of(rt).foreign.rows.into_iter().find(|row| row.name == "vault").unwrap();
+            act(rt, CustomizationAction::CloseDialog);
+            row.status
+        };
+        let switched = |enabled| CustomizationAction::ToggleEnabled { item: item.clone(), enabled };
+        act(&mut rt, switched(false));
+        assert_eq!(offered(&mut rt), ForeignRowStatus::Imported, "it is as the other tool has it");
+        act(&mut rt, switched(true));
+
+        act(&mut rt, CustomizationAction::OpenOptions(item.clone()));
+        type_text(&mut rt, option_input(0), "FAKE-mine");
+        act(&mut rt, CustomizationAction::SaveOptions(item.clone()));
+        assert_eq!((error(&rt), offered(&mut rt)), (None, ForeignRowStatus::Changed));
+        act(&mut rt, switched(false));
+        let status = offered(&mut rt);
+        assert!(status.is_selectable(), "{status:?}");
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        act(&mut rt, switched(true));
+        let held = host(&rt).core.borrow().extensions.lock().package_credentials().held();
+        assert_eq!(held.iter().map(|held| held.value.expose_secret().as_str()).collect::<Vec<_>>(), ["FAKE-theirs"]);
     }
 
     #[test]

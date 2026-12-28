@@ -4,6 +4,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1508,6 +1509,18 @@ fn a_clear_is_asked_about_before_anything_goes() {
     assert_eq!(label_of(&rt, "app/clear-dialog:credentials").as_deref(), Some("Credentials only"));
     press(&mut rt, cancel);
     assert!(element(&rt, "app/clear-dialog:data").is_none() && is_idle());
+
+    // Where a part of it cannot be looked into for now, it says that everything goes, and no size.
+    let part = world.root.path.join("closed");
+    let allow = |mode| std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::create_dir_all(&part).unwrap();
+    allow(0o000);
+    ask_to_clear(&mut rt, ClearLevel::Data);
+    host.flush_background();
+    refresh(&mut rt);
+    allow(0o700);
+    assert!(says_somewhere(&rt, &["This deletes all data."]) && !says_somewhere(&rt, &["This deletes about "]));
+    press(&mut rt, cancel);
 
     // What would go is counted meanwhile, and what stays is said with it.
     ask_to_clear(&mut rt, ClearLevel::Data);

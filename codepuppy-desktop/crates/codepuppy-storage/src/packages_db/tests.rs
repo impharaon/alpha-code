@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use codepuppy_account::{
@@ -1346,19 +1347,30 @@ fn open_package_secrets_enforces_spelling_cap_outage_and_single_batch_open() {
     // Single open_many pass opens both valid secrets and rejects forbidden/oversized paths first.
     let outcome = open_package_secrets(store, sealer.as_ref(), &items);
     assert_eq!(sealer.open_many_calls(), 1);
-    let SecretOutcome::Completed { opened, unreadable } = outcome else { panic!("expected completed") };
+    let SecretOutcome { opened, unreadable, closed, waiting } = outcome;
     assert_eq!(opened.len(), 2);
     assert_eq!(opened[0].1.value.expose_secret(), "FAKE-a");
     assert_eq!(opened[1].1.value.expose_secret(), "FAKE-b");
-    assert_eq!(unreadable.len(), 3);
+    assert_eq!((unreadable.len(), closed, waiting), (3, Vec::new(), Vec::new()));
 
     // Key-store outage keeps invalid paths unreadable and puts valid sealed files in waiting.
     sealer.set_unavailable(true);
     let outcome = open_package_secrets(store, sealer.as_ref(), &items);
     assert_eq!(sealer.open_many_calls(), 2);
-    let SecretOutcome::KeyStoreUnavailable { waiting, unreadable } = outcome else { panic!("expected unavailable") };
-    assert_eq!(waiting.len(), 2);
-    assert_eq!(unreadable.len(), 3);
+    let SecretOutcome { opened, unreadable, closed, waiting } = outcome;
+    assert_eq!((opened.len(), waiting.len(), unreadable.len(), closed), (0, 2, 3, Vec::new()));
+    sealer.set_unavailable(false);
+
+    // A file that is there and cannot be read for now says nothing of what it holds: the next look reads it.
+    let allow = |mode: &str| assert!(Command::new("/bin/chmod").args([mode, path_a]).status().unwrap().success());
+    allow("000");
+    let SecretOutcome { opened, unreadable, closed, waiting } = open_package_secrets(store, sealer.as_ref(), &items);
+    allow("600");
+    assert_eq!((opened.len(), closed, unreadable.len(), waiting), (1, vec![items[0].clone()], 3, Vec::new()));
+    assert_eq!(open_package_secrets(store, sealer.as_ref(), &items[..1]).opened.len(), 1);
+    fs::remove_file(path_a).unwrap();
+    let gone = open_package_secrets(store, sealer.as_ref(), &items[..1]);
+    assert_eq!((gone.unreadable.len(), gone.closed), (1, Vec::new()), "it is not there any more");
 }
 
 #[test]

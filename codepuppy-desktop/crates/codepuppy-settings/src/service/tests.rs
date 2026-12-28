@@ -449,6 +449,18 @@ fn read_failures_surface_as_read_failed_everywhere() {
     assert_eq!(settings.ports.commits(), 0);
 }
 
+/// Nobody knows any more whether it says that, and nothing else is known.
+#[test]
+fn a_document_that_cannot_be_read_again_is_unread_with_what_was_read_before() {
+    let settings = service(Memory::with(EXAMPLE));
+    let known = settings.reload().unwrap();
+    *settings.ports.fault.lock().unwrap() = Fault::ReadFails;
+    settings.reload().unwrap_err();
+    assert_eq!(settings.snapshot(), Snapshot { state: DocumentState::Unread, ..known.clone() });
+    *settings.ports.fault.lock().unwrap() = Fault::None;
+    assert_eq!((settings.reload(), settings.snapshot()), (Ok(known.clone()), known));
+}
+
 #[test]
 fn queued_ui_commands_rebase_on_the_value_behind_their_revision() {
     let settings = service(Memory::with(EXAMPLE));

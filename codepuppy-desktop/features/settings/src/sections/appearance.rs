@@ -3,8 +3,7 @@
 use codepuppy_ui::components::{Item, SaveStatus, Segmented, SettingGroup, SettingRow};
 use codepuppy_ui::{IconName, Message, Node, ThemeChoice, nodes};
 
-use crate::DocumentHealth;
-use crate::full::{FeatureAction, ViewProps};
+use crate::full::{FeatureAction, ViewProps, repairable};
 
 const THEME_KEY: &str = "settings/theme";
 /// In the order they stand in.
@@ -20,7 +19,7 @@ pub(super) fn contents() -> Vec<Message> {
 
 /// The look, which can be picked while the settings cannot be used: it holds for this window then, and says so.
 pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
-    let saved = props.settings.as_ref().filter(|_| props.health == DocumentHealth::Healthy);
+    let saved = props.settings.as_ref().filter(|_| !repairable(props.health));
     let saved = saved.map(|ui| ui.appearance.color_scheme);
     let unsaved = props.unsaved_scheme.filter(|_| saved.is_none());
     let scheme = saved.or(unsaved).unwrap_or_default();

@@ -351,7 +351,8 @@ pub struct ExtensionsView {
     pub is_not_loaded: bool,
     /// The ledger cannot be read: the packages are those read last, or none.
     pub is_unreadable: bool,
-    /// What the user changed about the engine or what this app comes with cannot be read ([`Known`]).
+    /// What the user changed about the engine or what this app comes with cannot be read ([`Known`]), or the file of
+    /// a key that was entered.
     pub is_unsure: bool,
     /// The operating-system key store did not answer when reading one or more sealed package keys.
     pub key_store_unavailable: bool,
@@ -1959,7 +1960,9 @@ impl ExtensionsHost {
             builtin: self.builtin().clone(),
             is_not_loaded: self.loads.is_behind(),
             is_unreadable: self.is_unreadable(),
-            is_unsure: self.committed.builtin.is_unread() || self.not_preinstalled.is_unread(),
+            is_unsure: self.committed.builtin.is_unread()
+                || self.not_preinstalled.is_unread()
+                || self.committed.secrets.has_closed(),
             key_store_unavailable: self.committed.secrets.has_waiting(),
             engine: self.present(),
             install_ended_by_account_change: self.install_account.has_ended_notice(),
@@ -2097,9 +2100,8 @@ impl ExtensionsHost {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
-        let options = entered.options.into_iter().map(|(option, value)| (option, value.to_string())).collect();
-        let config = PackageConfig { options, secrets: entered.secrets };
-        self.db(at)?.save_package_config(key, &config, at)?;
+        let (options, secrets) = entered.saved_over(&package.options);
+        self.db(at)?.save_package_config(key, &PackageConfig { options, secrets }, at)?;
         self.settle(at)
     }
 

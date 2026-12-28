@@ -588,7 +588,7 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     let composition = sealed_composition(&root);
     write(&memory_file(&composition), b"- answer in English\n");
     let bytes = composition.wiper.bytes();
-    assert!(bytes > 0);
+    assert!(bytes > Some(0));
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside.path, root.path.join("linked-elsewhere")).unwrap();
     assert_eq!(composition.wiper.bytes(), bytes, "what a link leads to does not go and does not count");

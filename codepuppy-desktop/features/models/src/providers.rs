@@ -238,7 +238,8 @@ pub struct ProvidersProps {
     pub providers: Vec<ProviderRow>,
     /// The file of the endpoints is damaged: none can be saved before it is set aside.
     pub is_damaged: bool,
-    /// Some of what is stored of them could not be read: one that is missing here may be there.
+    /// Some of what is stored of them could not be read: one that is missing here may be there, one that is on may be
+    /// switched off.
     pub is_unread: bool,
     pub platform: PlatformProps,
     pub dialog: Option<ProviderDialog>,

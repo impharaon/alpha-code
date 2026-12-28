@@ -97,6 +97,7 @@ pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, catalog: &I18nC
 
 /// What a form is drawn from.
 pub(crate) struct Shown<'a> {
+    pub(crate) key: &'a TaskKey,
     pub(crate) form: &'a TaskForm,
     pub(crate) page: &'a TaskPage,
     pub(crate) gate: CloudTaskGate,
@@ -174,13 +175,19 @@ fn field(own: &TaskField, values: &BTreeMap<String, String>) -> CloudTaskField {
         TaskControl::Choice { options, default } => {
             let chosen = typed.as_ref().or(default.as_ref());
             CloudTaskControl::Choice {
-                options: options.iter().map(|(_, name)| name.clone()).collect(),
+                options: options.clone(),
                 chosen: chosen.and_then(|chosen| options.iter().position(|(value, _)| value == chosen)),
                 may_be_none: default.is_none(),
             }
         }
     };
-    CloudTaskField { label: label(own), help: own.help.clone(), is_required: own.is_required, control }
+    CloudTaskField {
+        name: own.name.clone(),
+        label: label(own),
+        help: own.help.clone(),
+        is_required: own.is_required,
+        control,
+    }
 }
 
 fn hold(admission: &TaskAdmission, catalog: &I18nCatalog) -> Option<String> {
@@ -243,12 +250,7 @@ fn step_of_ended(run: &RunActivity, is_copied: bool) -> CloudTaskStep {
         let job = run.job.as_ref().map_or("", |job| job.as_str());
         format!("{}/.codepuppy/runs/{job}", order.folder.as_str())
     };
-    CloudTaskStep::Done {
-        folder,
-        answer: run.answer.clone(),
-        files: run.saved_files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_owned()).collect(),
-        is_copied,
-    }
+    CloudTaskStep::Done { folder, answer: run.answer.clone(), files: run.saved_files.clone(), is_copied }
 }
 
 fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (CloudTaskStep, Option<CloudTaskFailure>) {
@@ -330,6 +332,7 @@ pub(crate) fn page_views(
             let is_stop_asked = run.and_then(|r| r.job.as_ref()).is_some_and(&is_stop_asked);
             view(
                 &Shown {
+                    key,
                     form,
                     page,
                     gate: input.gate,
@@ -355,6 +358,8 @@ pub(crate) fn page_views(
 pub(crate) fn standalone_view(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> CloudTaskView {
     let (step, failure) = step_of_run(run, is_copied, is_stop_asked);
     CloudTaskView {
+        id: None,
+        request: Some(run.request_id.clone()),
         name: Some(tool_name(run.tool, run.kind.as_deref()).into()),
         sends: Vec::new(),
         fields: Vec::new(),
@@ -390,6 +395,8 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
         catalog.filled(words, &said_as(&label(own), catalog))
     });
     CloudTaskView {
+        id: Some(shown.key.clone()),
+        request: shown.run.map(|run| run.request_id.clone()),
         name: shown.is_named.then(|| kind_name(Some(&form.kind)).into()),
         sends: if shown.is_told { Vec::new() } else { form.sends.clone() },
         fields: form.fields.iter().map(|own| field(own, &values)).collect(),

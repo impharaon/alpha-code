@@ -27,7 +27,7 @@ use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
 use crate::application::tool_rules::RulesOf;
-use crate::application::{HostError, WindowParts, WorkspacePart};
+use crate::application::{HostError, ProjectQuestion, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
@@ -134,6 +134,8 @@ pub struct Presented {
     pub account_epoch: AccountEpoch,
     pub followup: PromptDelivery,
     pub font_size: u32,
+    /// What the window asked about the project of its chat: an answer is one to exactly this.
+    pub project_question: Option<ProjectQuestion>,
     /// What the window drew, by the place it stood in.
     pub places: BTreeMap<Place, Node>,
     /// The approval card the window drew, if any: its buttons decide exactly this request.
@@ -148,6 +150,8 @@ pub struct Presented {
     pub problems: Vec<ProblemView>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
+    /// Where the rows of the open search led: a press finds its own by position.
+    pub palette: Option<palette::PaletteRows>,
     /// What the rail beside the chat was drawn from while it was open.
     pub workspace: Option<PresentedWorkspace>,
     /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.

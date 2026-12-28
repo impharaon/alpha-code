@@ -2,16 +2,15 @@
 //! it along in. What it comes to `codepuppy_session::record` decides.
 
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::storage::Confidentiality;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_engine::EngineReadError;
+use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
 use codepuppy_session::record::{ChatFigures, ContextUsage, RecordFormat};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_ui::system::local_time;
 use feature_conversation::ChatInfoView;
 
 use super::*;
-use crate::composition::PlatformWriteHardening;
 
 /// What the host knows of how full the chats are, each as the engine said last.
 #[derive(Default)]
@@ -266,8 +265,8 @@ impl HostCore {
                 (info.is_exporting, info.exported_to) = (false, exported_to);
             }
         };
-        let path = match place {
-            Ok(Some(path)) => path,
+        let to = match place {
+            Ok(Some(path)) => CopyPlace::chosen_now(path),
             unplaced => {
                 ended(&mut self.own::<ConversationScope>(), None);
                 let refused = HostError::OperationRefused(Message::ChatExportFailed);
@@ -275,13 +274,16 @@ impl HostCore {
             }
         };
         let (lost, unasked) = (ended.clone(), ended.clone());
+        let store = self.cloud.file_store();
         let write = move || -> Settle<ConversationScope> {
-            let (bytes, ordinary) = (content.as_bytes(), Confidentiality::Ordinary);
-            let written = codepuppy_storage::write_durable(&path, bytes, ordinary, &PlatformWriteHardening);
+            let written = save_bytes_with(content.as_bytes(), &to, Some(store.as_ref()));
             Box::new(move |own, _, _| {
-                let is_written = written.is_ok();
-                ended(own, is_written.then_some(path));
-                (!is_written).then_some(HostError::OperationRefused(Message::ChatExportFailed))
+                ended(own, written.is_ok().then(|| to.path().to_owned()));
+                let why = |failure| match failure {
+                    SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
+                    _ => Message::ChatExportFailed,
+                };
+                written.err().map(|failure| HostError::OperationRefused(why(failure)))
             })
         };
         // The text was read, and the user said where it goes.
@@ -316,9 +318,11 @@ impl HostCore {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::storage::Confidentiality;
     use codepuppy_platform::own_files;
 
     use super::*;
+    use crate::composition::PlatformWriteHardening;
 
     /// The user named the file, and what goes into it was read before that.
     #[test]
@@ -342,5 +346,39 @@ mod tests {
         let written = own_files::read(&root.join("chat.md")).ok();
         own_files::remove_folder(&root).unwrap();
         assert_eq!((written.as_deref(), host.job_error(window)), (Some("# A chat\n".as_bytes()), None));
+    }
+
+    /// The dialog asked about the file that was there. Another one that came into its place since is left alone.
+    #[test]
+    fn a_chat_replaces_only_the_file_the_user_was_asked_about() {
+        let nonce = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let root = own_files::real(&std::env::temp_dir()).unwrap().join(format!("cp-export-{}", nonce.as_str()));
+        own_files::make_folder(&root).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.join("data")).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let window = host.open_window(Surface::Conversation).window();
+        let place = root.join("chat.md");
+        let puts = |text: &[u8]| {
+            codepuppy_storage::write_durable(&place, text, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        };
+        let exports = |meanwhile: Option<&[u8]>| {
+            let release = host.core.borrow_mut().hold_lane(LaneName::Files);
+            let (directory, name) = (root.clone(), String::from("chat.md"));
+            let content = String::from("# A chat\n");
+            let export = Export { session: SessionId::new("ses_1").unwrap(), directory, name, content };
+            host.export_placed(window, export, Ok(Some(place.clone())));
+            meanwhile.into_iter().for_each(puts);
+            drop(release);
+            host.flush_background();
+            (own_files::read(&place).unwrap(), host.job_error(window))
+        };
+        puts(b"what the dialog asked about");
+        let swapped = exports(Some(b"theirs"));
+        let asked_again = exports(None);
+        own_files::remove_folder(&root).unwrap();
+        let taken = HostError::OperationRefused(Message::WorkspaceFileCopyTaken);
+        assert_eq!(swapped, (b"theirs".to_vec(), Some(taken)));
+        assert_eq!(asked_again, (b"# A chat\n".to_vec(), None));
     }
 }

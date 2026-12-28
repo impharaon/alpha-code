@@ -544,6 +544,25 @@ fn files_are_opened_with_an_editor_that_is_here() {
     assert_eq!(listed(&mut rt), (vec![name("Xcode")], Some(0)));
 }
 
+/// Another window finds an editor gone while the list is open here. What is pressed is what the row said.
+#[test]
+fn an_editor_is_the_one_its_row_showed() {
+    let world = World::new("rows-editors-gone");
+    let editors = Editors::of(&[(VS_CODE, "Visual Studio Code"), (XCODE, "Xcode"), ("dev.zed.Zed", "Zed")]);
+    let host = start(&world, &editors);
+    let (mut here, mut there) = (window(&host), window(&host));
+    refresh(&mut here);
+    press(&mut here, "settings/open-files-with");
+    scroll_to(&mut here, "settings/open-files-with#2");
+    editors.0.lock().unwrap().remove(0);
+    press(&mut there, KEYBINDS);
+    press(&mut there, GENERAL);
+    refresh(&mut there);
+    // This window has drawn nothing since.
+    press(&mut here, "settings/open-files-with#2");
+    assert_eq!(settings(&host).general.open_files_with, XCODE);
+}
+
 /// What would play the sounds. They are only written down, or refused.
 #[derive(Default)]
 struct Sounds {

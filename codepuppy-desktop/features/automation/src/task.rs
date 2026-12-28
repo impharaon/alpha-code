@@ -335,10 +335,12 @@ pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction>
             _ => None,
         },
         UiIntent::Command(DELETE) => Some(FeatureAction::Delete(id())),
-        UiIntent::Command(ALL_RUNS) => Some(FeatureAction::ShowAllRuns),
+        UiIntent::Command(ALL_RUNS) => Some(FeatureAction::ShowAllRuns(id())),
         UiIntent::Command(NAME_DONE) => Some(FeatureAction::SaveName(id())),
         UiIntent::Command(PROMPT_DONE) => Some(FeatureAction::SavePrompt(id())),
-        UiIntent::Choose { listbox: TAB, index } => DetailTab::ALL.get(index).copied().map(FeatureAction::ShowTab),
+        UiIntent::Choose { listbox: TAB, index } => {
+            DetailTab::ALL.get(index).copied().map(|tab| FeatureAction::ShowTab(id(), tab))
+        }
         UiIntent::Choose { listbox: RESULT, index } => run(index).map(FeatureAction::ShowResult),
         UiIntent::Choose { listbox: FETCH, index } => match run(index) {
             Some(RunRef::InCloud(job)) => Some(FeatureAction::FetchFiles(job)),

@@ -4,9 +4,9 @@
 
 use codepuppy_automation::{
     AutomationService, CloudJobState, CloudPass, CloudRun, CronDays, EndedRun, GONE, Hindrance, LinkedCloudJob,
-    LocalTime, LocalZone, OpenRun, PendingTaskWish, Plan, Ran, Repeat, RunFailureReason, RunPhase, RunRecord, RunState,
-    RunWaitReason, SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, run_id_for,
-    upcoming, upcoming_in_cloud,
+    LocalTime, LocalZone, OpenRun, PendingTaskWish, Plan, PlanValue, Ran, Repeat, RunFailureReason, RunPhase,
+    RunRecord, RunState, RunWaitReason, SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits,
+    read_schedule, run_id_for, upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::models::EngineModelRef;
@@ -17,8 +17,9 @@ use codepuppy_platform::system::notifications::{Notice, NotificationTarget};
 use codepuppy_ui::components::{SaveStatus, Status};
 use codepuppy_ui::{I18nCatalog, IconName, Locale, Message, Tone};
 use feature_automation::{
-    ChoiceView, CloudJobView, ContentView, DetailTab, NewView, PageView, PlanView, Reading, Remark, RowState, RunRef,
-    RunView, RunsView, SettingsView, SideList, SideView, Standing, TaskRow, TaskState, TaskView, Toggle, ViewProps,
+    ChoiceView, CloudJobView, ContentView, DetailTab, NewView, PageView, PlanChoice, PlanRepeat, PlanView, Reading,
+    Remark, RowState, RunRef, RunView, RunsView, SettingsView, SideList, SideView, Standing, TaskRow, TaskState,
+    TaskView, Toggle, ViewProps,
 };
 
 use super::status;
@@ -184,7 +185,7 @@ impl Settings {
             notify: self.notify,
             limit: Some(ChoiceView {
                 chosen: limits.iter().position(|limit| *limit == self.max_minutes),
-                offered: limits.into_iter().map(|limit| span(u32::from(limit), locale)).collect(),
+                offered: limits.into_iter().map(|limit| (limit, span(u32::from(limit), locale))).collect(),
             }),
             rows,
         }
@@ -208,7 +209,35 @@ fn span(minutes: u32, locale: Locale) -> String {
     }
 }
 
-/// Everything a schedule offers, in the order `application/automation/page.rs` reads a choice of it by.
+pub(crate) const fn plan_value(choice: PlanChoice) -> PlanValue {
+    match choice {
+        PlanChoice::Repeat(repeat) => PlanValue::Repeat(match repeat {
+            PlanRepeat::Daily => Repeat::Daily,
+            PlanRepeat::Workdays => Repeat::Workdays,
+            PlanRepeat::Weekly => Repeat::Weekly,
+            PlanRepeat::Monthly => Repeat::Monthly,
+            PlanRepeat::Interval => Repeat::Interval,
+            PlanRepeat::Other => Repeat::Other,
+        }),
+        PlanChoice::Weekday(day) => PlanValue::Weekday(day),
+        PlanChoice::Day(day) => PlanValue::Day(day),
+        PlanChoice::Every(minutes) => PlanValue::Every(minutes),
+        PlanChoice::Clock(hour, minute) => PlanValue::Clock(hour, minute),
+    }
+}
+
+const fn plan_repeat(repeat: Repeat) -> PlanRepeat {
+    match repeat {
+        Repeat::Daily => PlanRepeat::Daily,
+        Repeat::Workdays => PlanRepeat::Workdays,
+        Repeat::Weekly => PlanRepeat::Weekly,
+        Repeat::Monthly => PlanRepeat::Monthly,
+        Repeat::Interval => PlanRepeat::Interval,
+        Repeat::Other => PlanRepeat::Other,
+    }
+}
+
+/// Everything a schedule offers, with each option's value attached.
 fn plan_view(plan: &Plan, locale: Locale) -> PlanView {
     let chinese = locale == Locale::ZhCn;
     let said = |zh: &str, en: &str| String::from(if chinese { zh } else { en });
@@ -229,23 +258,23 @@ fn plan_view(plan: &Plan, locale: Locale) -> PlanView {
     let intervals = plan.intervals();
     PlanView {
         repeat: ChoiceView {
-            offered: repeats.iter().map(repeat).collect(),
+            offered: repeats.iter().map(|offered| (plan_repeat(*offered), repeat(offered))).collect(),
             chosen: repeats.iter().position(|offered| *offered == plan.repeat),
         },
         weekday: (plan.repeat == Repeat::Weekly).then(|| ChoiceView {
-            offered: Plan::weekdays().iter().map(weekday).collect(),
+            offered: Plan::weekdays().iter().map(|day| (*day, weekday(day))).collect(),
             chosen: Plan::weekdays().iter().position(|day| *day == plan.weekday),
         }),
         day: (plan.repeat == Repeat::Monthly).then(|| ChoiceView {
-            offered: (1..=31).map(|day| if chinese { format!("{day} 日") } else { day.to_string() }).collect(),
+            offered: (1..=31).map(|day| (day, if chinese { format!("{day} 日") } else { day.to_string() })).collect(),
             chosen: usize::from(plan.day).checked_sub(1),
         }),
         every: (plan.repeat == Repeat::Interval).then(|| ChoiceView {
-            offered: intervals.iter().map(|minutes| span(*minutes, locale)).collect(),
+            offered: intervals.iter().map(|minutes| (*minutes, span(*minutes, locale))).collect(),
             chosen: intervals.iter().position(|minutes| *minutes == plan.minutes),
         }),
         clock: plan.has_clock().then(|| ChoiceView {
-            offered: clocks.iter().map(|(hour, minute)| format!("{hour:02}:{minute:02}")).collect(),
+            offered: clocks.iter().map(|(hour, minute)| ((*hour, *minute), format!("{hour:02}:{minute:02}"))).collect(),
             chosen: clocks.iter().position(|clock| Some(*clock) == plan.clock),
         }),
     }

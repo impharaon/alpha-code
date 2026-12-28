@@ -11,6 +11,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_ui::I18nCatalog;
 use feature_account::WebPage;
+pub(crate) use feature_customization::cloud_task::CloudTaskId as TaskKey;
 use feature_customization::cloud_task::{
     CloudTaskAction, CloudTaskFailure, CloudTaskGate, CloudTaskView, CloudTaskWay, cloud_task_field,
 };
@@ -21,13 +22,6 @@ use crate::application::extensions_host::PackageView;
 use crate::bindings::cloud_task as binding;
 use crate::shell::SystemAsk;
 use crate::windows::PageTextField;
-
-/// One ability of the catalog that runs in the cloud.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TaskKey {
-    package: String,
-    entry: String,
-}
 
 /// The form of an ability as a page shows it.
 pub(crate) struct ShownTask {
@@ -129,6 +123,16 @@ impl Own<'_, CloudScope> {
     /// Changes what `window` has in the form `key`; `None` when it is closed.
     fn on_task<T>(&mut self, window: WindowId, key: &TaskKey, change: impl FnOnce(&mut TaskPage) -> T) -> Option<T> {
         self.window(window).map(|part| change(part.tasks.entry(key.clone()).or_default()))
+    }
+
+    /// The form `key` shows how `run` goes on, if it is of a form. Returns the job of it.
+    fn bind_task_job(&mut self, window: WindowId, key: Option<TaskKey>, run: &RunActivity) -> Option<CloudJobId> {
+        let job = run.job.clone()?;
+        if let Some(key) = key {
+            let (request, account) = (run.request_id.clone(), run.account.clone());
+            self.on_task(window, &key, |p| (p.step, p.failure) = (TaskStep::Sent { request, account }, None));
+        }
+        Some(job)
     }
 
     fn fill_in_task(&mut self, window: WindowId, key: &TaskKey, field: String, value: Option<String>) {
@@ -284,9 +288,9 @@ impl HostCore {
         }
     }
 
-    /// Asks for the folder of the results of the task at `index` when it still needs one, and sends it.
-    fn begin_task(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
-        let shown = self.shown_tasks(window).into_iter().nth(index);
+    /// Asks for the folder of the results of `task` when it still needs one, and sends it.
+    fn begin_task(&mut self, window: WindowId, task: &TaskKey) -> Result<(), HostError> {
+        let shown = self.shown_tasks(window).into_iter().find(|shown| shown.key == *task);
         let Some(ShownTask { key, form }) = shown.filter(|_| self.task_gate() == CloudTaskGate::Ready) else {
             return Ok(());
         };
@@ -391,49 +395,22 @@ impl HostCore {
         true
     }
 
-    /// The task or standalone cloud work entry at `index` of `window`.
-    fn task_run(&self, window: WindowId, index: usize) -> Option<(Option<TaskKey>, RunActivity)> {
-        let state = self.windows.get(&window)?;
-        let shown = self.shown_tasks(window);
-        let (account, runs, blank) = (self.cloud_account(), self.runs_of_mine(), TaskPage::default());
-        if let Some(ShownTask { key, form }) = shown.get(index) {
-            let page = state.parts.cloud().tasks.get(key).unwrap_or(&blank);
-            return Some((Some(key.clone()), page.run_for_form(form, account.as_ref(), &runs)?.clone()));
-        }
-        let claimed: BTreeSet<_> = shown
-            .iter()
-            .filter_map(|ShownTask { key, form }| {
-                state.parts.cloud().tasks.get(key).unwrap_or(&blank).run_for_form(form, account.as_ref(), &runs)
-            })
-            .map(|r| r.request_id.clone())
-            .collect();
-        let extra = shows_standalone(state)
-            .then(|| runs.iter().filter(|r| r.is_unclaimed_attention(&claimed)).nth(index.checked_sub(shown.len())?))
-            .flatten()?;
-        Some((None, extra.clone()))
+    fn run_of(&self, request: &RequestId) -> Option<RunActivity> {
+        self.runs_of_mine().into_iter().find(|run| run.request_id == *request)
     }
 
-    fn bind_task_job(&mut self, window: WindowId, index: usize) -> Option<CloudJobId> {
-        let (key, run) = self.task_run(window, index)?;
-        let (job, request, account) = (run.job?, run.request_id, run.account);
-        if let Some(key) = key {
-            self.own::<CloudScope>()
-                .on_task(window, &key, |p| (p.step, p.failure) = (TaskStep::Sent { request, account }, None));
-        }
-        Some(job)
+    /// Has the cloud stop the task of `request`. The form says why it could not.
+    fn cancel_task(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) -> Result<(), HostError> {
+        let Some(run) = self.run_of(request) else { return Ok(()) };
+        self.own::<CloudScope>().bind_task_job(window, key, &run).map_or(Ok(()), |job| self.stop_job(Some(window), job))
     }
 
-    /// Has the cloud stop the task of the form at `index`. The form says why it could not.
-    fn cancel_task(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
-        self.bind_task_job(window, index).map_or(Ok(()), |job| self.stop_job(Some(window), job))
-    }
-
-    /// Has the task at `index` tried again ([`CloudJobService::retry`]).
-    fn retry_task(&mut self, window: WindowId, index: usize) {
-        let Some(((key, run), jobs)) = self.task_run(window, index).zip(self.cloud.host.read()) else { return };
+    /// Has `request` tried again ([`CloudJobService::retry`]).
+    fn retry_task(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) {
+        let Some((run, jobs)) = self.run_of(request).zip(self.cloud.host.read()) else { return };
         let retry = jobs.retry(&run);
         let Retry::AskAgain(request_id) = retry else {
-            self.bind_task_job(window, index);
+            self.own::<CloudScope>().bind_task_job(window, key, &run);
             if retry == Retry::Fetch {
                 self.follow_cloud_tasks();
             }
@@ -450,8 +427,8 @@ impl HostCore {
         }
     }
 
-    fn copy_answer(&mut self, window: WindowId, index: usize) {
-        let Some((key, run)) = self.task_run(window, index) else { return };
+    fn copy_answer(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) {
+        let Some(run) = self.run_of(request) else { return };
         let Some(text) = run.answer else { return };
         self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
         match key {
@@ -465,12 +442,12 @@ impl HostCore {
         }
     }
 
-    fn open_task_file(&mut self, window: WindowId, index: usize, file: usize) -> Result<(), HostError> {
-        let Some((_, run)) = self.task_run(window, index) else { return Ok(()) };
-        let Some((folder, path)) = run.order.map(|o| o.folder).zip(run.saved_files.get(file).cloned()) else {
+    fn open_task_file(&mut self, window: WindowId, request: &RequestId, path: &str) -> Result<(), HostError> {
+        let Some(run) = self.run_of(request) else { return Ok(()) };
+        let Some(folder) = run.order.map(|o| o.folder).filter(|_| run.saved_files.iter().any(|f| f == path)) else {
             return Ok(());
         };
-        self.open_file_of(window, folder, path)
+        self.open_file_of(window, folder, path.to_owned())
     }
 }
 
@@ -481,33 +458,34 @@ impl DesktopHost {
         window: WindowId,
         action: CloudTaskAction,
     ) -> Result<(), HostError> {
-        if let CloudTaskAction::GoOn { way: CloudTaskWay::SignIn, .. } = action {
+        if let CloudTaskAction::GoOn { way: CloudTaskWay::SignIn, .. } = &action {
             let edition = self.core.borrow().account.edition().unwrap_or_default();
             return self.account_action(window, AccountAction::SignIn(edition));
         }
         let mut core = self.core.borrow_mut();
         core.kernel.redraw();
         match action {
-            CloudTaskAction::Choose { field, option } => {
-                if let Some((key, field)) = core.task_field(window, field)
-                    && let TaskControl::Choice { options, .. } = &field.control
-                {
-                    let value = option.and_then(|option| options.get(option)).map(|(value, _)| value.clone());
-                    core.own::<CloudScope>().fill_in_task(window, &key, field.name, value);
-                }
+            CloudTaskAction::Choose { task, field, value } => {
+                core.own::<CloudScope>().fill_in_task(window, &task, field, value);
                 Ok(())
             }
-            CloudTaskAction::Start(task) => core.begin_task(window, task),
-            CloudTaskAction::Cancel(task) => core.cancel_task(window, task),
-            CloudTaskAction::Dismiss(task) => {
-                if let Some((key, run)) = core.task_run(window, task).filter(|(_, run)| run.may_put_aside())
+            CloudTaskAction::Start(task) => core.begin_task(window, &task),
+            CloudTaskAction::Cancel { task, request } => core.cancel_task(window, task, &request),
+            CloudTaskAction::Dismiss { task, request } => {
+                if let Some(run) = core.run_of(&request).filter(RunActivity::may_put_aside)
                     && let (Some(jobs), Some(acct)) = (core.cloud.host.read(), core.cloud_account())
                     && jobs
                         .put_aside(&run.request_id, &acct, core.cloud.host.storage.as_ref())
                         .map_err(HostError::Cloud)?
                 {
-                    if let Some(key) = key {
-                        core.own::<CloudScope>().on_task(window, &key, |p| *p = TaskPage::default());
+                    if let Some(key) = task {
+                        core.own::<CloudScope>().on_task(window, &key, |p| {
+                            if matches!(&p.step, TaskStep::Open)
+                                || matches!(&p.step, TaskStep::Sent { request: sent, .. } if sent == &request)
+                            {
+                                *p = TaskPage::default();
+                            }
+                        });
                     }
                     if let Some(part) = core.own::<CloudScope>().window(window) {
                         part.copied.remove(&run.request_id);
@@ -515,15 +493,16 @@ impl DesktopHost {
                 }
                 Ok(())
             }
-            CloudTaskAction::CopyAnswer(task) => {
-                core.copy_answer(window, task);
+            CloudTaskAction::CopyAnswer { task, request } => {
+                core.copy_answer(window, task, &request);
                 Ok(())
             }
-            CloudTaskAction::OpenFile { task, file } => core.open_task_file(window, task, file),
-            CloudTaskAction::GoOn { task, way: CloudTaskWay::Retry } => {
-                core.retry_task(window, task);
+            CloudTaskAction::OpenFile { request, file } => core.open_task_file(window, &request, &file),
+            CloudTaskAction::GoOn { task, request: Some(request), way: CloudTaskWay::Retry } => {
+                core.retry_task(window, task, &request);
                 Ok(())
             }
+            CloudTaskAction::GoOn { way: CloudTaskWay::Retry, .. } => Ok(()),
             CloudTaskAction::GoOn { way: CloudTaskWay::TopUp, .. } => core.open_web(window, WebPage::TopUp),
             CloudTaskAction::GoOn { .. } => core.open_web(window, WebPage::Account),
         }

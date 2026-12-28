@@ -210,8 +210,9 @@ impl ProviderRow {
         let id = self.id.clone();
         match (press, &self.kind) {
             (RowPress::Test, _) => ProvidersAction::Test(id),
-            (RowPress::UpdateKey, _) => ProvidersAction::UpdateKey(id),
-            (RowPress::Edit, _) => ProvidersAction::Edit(id),
+            (RowPress::UpdateKey, ProviderKind::Direct { .. }) => ProvidersAction::UpdateKey(id),
+            // The key of an endpoint is kept with its address, in the dialog that has both.
+            (RowPress::UpdateKey, ProviderKind::Own { .. }) | (RowPress::Edit, _) => ProvidersAction::Edit(id),
             (RowPress::Toggle, kind) => {
                 ProvidersAction::Switch { id, is_on: matches!(kind, ProviderKind::Own { is_on: false, .. }) }
             }
@@ -243,7 +244,7 @@ pub enum ProvidersAction {
     OpenAccount,
     /// Opens the dialog that adds a provider.
     Add,
-    /// Opens the dialog that takes a new key of this provider.
+    /// Opens the dialog that takes a new key of this provider, which this build knows.
     UpdateKey(ProviderId),
     /// Opens the dialog with this endpoint of the user.
     Edit(ProviderId),

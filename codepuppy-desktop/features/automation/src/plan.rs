@@ -19,24 +19,35 @@ const LIMIT: &str = "automation/limit";
 const SIGN_IN: &str = "automation/sign-in";
 const AGAIN: &str = "automation/save-again";
 
-/// The parts of a schedule that are chosen.
+/// How often a schedule repeats, as offered on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PlanPart {
-    Repeat,
-    Weekday,
-    Day,
-    Every,
-    Clock,
+pub enum PlanRepeat {
+    Daily,
+    Workdays,
+    Weekly,
+    Monthly,
+    Interval,
+    Other,
+}
+
+/// The value chosen in one part of a schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlanChoice {
+    Repeat(PlanRepeat),
+    Weekday(u8),
+    Day(u8),
+    Every(u32),
+    Clock(u8, u8),
 }
 
 /// What a schedule offers and what of it is chosen. A part that it does not have is `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlanView {
-    pub repeat: ChoiceView,
-    pub weekday: Option<ChoiceView>,
-    pub day: Option<ChoiceView>,
-    pub every: Option<ChoiceView>,
-    pub clock: Option<ChoiceView>,
+    pub repeat: ChoiceView<PlanRepeat>,
+    pub weekday: Option<ChoiceView<u8>>,
+    pub day: Option<ChoiceView<u8>>,
+    pub every: Option<ChoiceView<u32>>,
+    pub clock: Option<ChoiceView<(u8, u8)>>,
 }
 
 /// What saves itself: a row of the settings, or one of the two texts.
@@ -77,12 +88,12 @@ pub struct SettingsView {
     pub project: Option<String>,
     pub notify: bool,
     /// How long one run may take; `None` where that is not asked.
-    pub limit: Option<ChoiceView>,
+    pub limit: Option<ChoiceView<u16>>,
     pub rows: Vec<RowState>,
 }
 
-fn select(key: &'static str, label: Message, choice: &ChoiceView) -> Select {
-    Select::new(key, label, choice.offered.iter().cloned(), choice.chosen).sm().label_hidden()
+fn select<T>(key: &'static str, label: Message, choice: &ChoiceView<T>) -> Select {
+    Select::new(key, label, choice.offered.iter().map(|(_, words)| words.clone()), choice.chosen).sm().label_hidden()
 }
 
 /// The rows of `settings`. `asks_clock`: the time of the day has to be chosen before it can be saved.
@@ -96,15 +107,15 @@ pub(crate) fn rows(settings: &SettingsView, asks_clock: bool) -> Vec<Node> {
     };
     let PlanView { repeat, weekday, day, every, clock } = &settings.plan;
     let parts = [
-        (WEEKDAY, Message::AutomationWeekday, weekday),
-        (DAY, Message::AutomationMonthDay, day),
-        (EVERY, Message::AutomationEvery, every),
-        (CLOCK, Message::AutomationClock, clock),
-    ];
-    let parts = parts.into_iter().filter_map(|(key, label, choice)| {
-        let select = select(key, label, choice.as_ref()?);
-        Some(if key == CLOCK { select.placeholder(Message::AutomationClockChoose) } else { select }.into())
-    });
+        weekday.as_ref().map(|c| select(WEEKDAY, Message::AutomationWeekday, c).into()),
+        day.as_ref().map(|c| select(DAY, Message::AutomationMonthDay, c).into()),
+        every.as_ref().map(|c| select(EVERY, Message::AutomationEvery, c).into()),
+        clock
+            .as_ref()
+            .map(|c| select(CLOCK, Message::AutomationClock, c).placeholder(Message::AutomationClockChoose).into()),
+    ]
+    .into_iter()
+    .flatten();
     let repeat = nodes![select(REPEAT, Message::AutomationRepeat, repeat)];
     let when = Stack::row("automation/when-parts").gap(6).children(repeat.into_iter().chain(parts).collect());
     let when = line(Row::When, "automation/when", Message::AutomationWhen).alert(asks_clock).control(nodes![when]);
@@ -148,13 +159,16 @@ pub(crate) fn rows(settings: &SettingsView, asks_clock: bool) -> Vec<Node> {
 pub(crate) fn action(settings: &SettingsView, id: Option<&AutomationId>, intent: UiIntent) -> Option<FeatureAction> {
     let setting = match intent {
         UiIntent::Choose { listbox, index } => match listbox {
-            REPEAT => Setting::When(PlanPart::Repeat, index),
-            WEEKDAY => Setting::When(PlanPart::Weekday, index),
-            DAY => Setting::When(PlanPart::Day, index),
-            EVERY => Setting::When(PlanPart::Every, index),
-            CLOCK => Setting::When(PlanPart::Clock, index),
+            REPEAT => Setting::When(PlanChoice::Repeat(settings.plan.repeat.value(index)?)),
+            WEEKDAY => Setting::When(PlanChoice::Weekday(settings.plan.weekday.as_ref()?.value(index)?)),
+            DAY => Setting::When(PlanChoice::Day(settings.plan.day.as_ref()?.value(index)?)),
+            EVERY => Setting::When(PlanChoice::Every(settings.plan.every.as_ref()?.value(index)?)),
+            CLOCK => {
+                let (hour, minute) = settings.plan.clock.as_ref()?.value(index)?;
+                Setting::When(PlanChoice::Clock(hour, minute))
+            }
             PLACE => Setting::InCloud(index == 1),
-            LIMIT => Setting::Limit(index),
+            LIMIT => Setting::Limit(settings.limit.as_ref()?.value(index)?),
             AGAIN => {
                 let row = Row::ALL.into_iter().find(|row| *row as usize == index)?;
                 return Some(FeatureAction::SaveAgain { id: id?.clone(), row });

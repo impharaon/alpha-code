@@ -1053,13 +1053,9 @@ impl HostCore {
         self.submit(Job::on(LaneName::Folder, look).asked_in(window).within(&[Scope::Account]).lost_untold()).ok();
     }
 
-    /// Takes the attachment at `index` off `window`'s draft. A transcript nothing else needs ends.
-    fn remove_attachment(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
+    /// Takes the attachment at `url` off `window`'s draft. A transcript nothing else needs ends.
+    fn remove_attachment(&mut self, window: WindowId, url: String) -> Result<(), HostError> {
         let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
-        let draft = self.conversation.snapshot().drafts.get(&key);
-        let Some(url) = draft.and_then(|draft| draft.attachments.get(index)).map(|held| held.url.clone()) else {
-            return Ok(());
-        };
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::RemoveDraftAttachment { key, url })?;
         // The file is off the draft either way; a cancel that found no engine has nothing to end.
@@ -1546,8 +1542,8 @@ impl DesktopHost {
                 return self.core.borrow_mut().export_chat(window, RecordFormat::Markdown);
             }
             ConversationAction::ExportJson => return self.core.borrow_mut().export_chat(window, RecordFormat::Json),
-            ConversationAction::RemoveAttachment(index) => {
-                return self.core.borrow_mut().remove_attachment(window, index);
+            ConversationAction::RemoveAttachment(url) => {
+                return self.core.borrow_mut().remove_attachment(window, url);
             }
             ConversationAction::ShowComment(id) => return self.show_comment(window, id),
             ConversationAction::RemoveComment(id) => {

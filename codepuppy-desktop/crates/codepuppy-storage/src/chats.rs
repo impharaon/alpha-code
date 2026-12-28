@@ -172,7 +172,7 @@ impl ChatsDatabase {
     /// Copies it into the backups folder, under the time `at`, and returns the copy. Only the newest ones stay.
     pub fn back_up(&self, at: UtcTimestamp) -> Result<PathBuf, ChatsError> {
         let copy = self.backups_folder()?.join(format!("{PREFIX}{}{SUFFIX}", stamp(at)?));
-        self.copy_to(&copy, true, true)?;
+        self.copy_to(&copy, true, || Ok(true))?;
         let copies = self.copies()?;
         for old in copies.iter().rev().skip(KEEP) {
             remove(old)?;
@@ -181,15 +181,20 @@ impl ChatsDatabase {
         Ok(copy)
     }
 
-    /// Copies it to `target`, which the user chose. What is there is replaced once the copy is whole, if it
-    /// `may_replace` something.
-    pub fn export(&self, target: &Path, may_replace: bool) -> Result<(), ChatsError> {
-        self.copy_to(target, false, may_replace)
+    /// Copies it to `target`, which the user chose. Whether the copy `replaces` what is there is asked once it is whole,
+    /// which may take a while.
+    pub fn export(&self, target: &Path, replaces: impl FnOnce() -> Result<bool, ChatsError>) -> Result<(), ChatsError> {
+        self.copy_to(target, false, replaces)
     }
 
     /// Writes a whole copy to `target`: SQLite writes it beside, under a name nobody else uses, and it takes the
     /// place only when it passes its check.
-    fn copy_to(&self, target: &Path, is_own: bool, may_replace: bool) -> Result<(), ChatsError> {
+    fn copy_to(
+        &self,
+        target: &Path,
+        is_own: bool,
+        replaces: impl FnOnce() -> Result<bool, ChatsError>,
+    ) -> Result<(), ChatsError> {
         if !self.exists() {
             return Err(ChatsError::Nothing);
         }
@@ -200,6 +205,7 @@ impl ChatsDatabase {
             if is_own {
                 self.hardening.restrict_to_owner(&unfinished).map_err(|error| io_error(&error))?;
             }
+            let may_replace = replaces()?;
             if !may_replace {
                 // A rename asks nobody, so the name is taken first.
                 File::create_new(target).map_err(|error| match error.kind() {

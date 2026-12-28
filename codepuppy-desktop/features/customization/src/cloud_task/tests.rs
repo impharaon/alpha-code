@@ -60,26 +60,45 @@ fn press(rt: &mut Runtime<Window>, key: &str) -> Option<CloudTaskAction> {
     action(&rt.state.tasks, pressed)
 }
 
-fn field(label: &str, is_required: bool, control: CloudTaskControl) -> CloudTaskField {
-    CloudTaskField { label: label.to_owned().into(), help: Some(format!("{label}的说明")), is_required, control }
+fn task_id(entry: &str) -> CloudTaskId {
+    CloudTaskId { package: String::from("pkg"), entry: entry.to_owned() }
+}
+
+fn req(id: &str) -> RequestId {
+    RequestId::new(id).unwrap()
+}
+
+fn field(name: &str, label: &str, is_required: bool, control: CloudTaskControl) -> CloudTaskField {
+    CloudTaskField {
+        name: name.to_owned(),
+        label: label.to_owned().into(),
+        help: Some(format!("{label}的说明")),
+        is_required,
+        control,
+    }
 }
 
 fn research() -> CloudTaskView {
     let question = CloudTaskControl::Text { value: String::from("内存安全"), rows: 6 };
-    CloudTaskView { fields: vec![field("调研问题", true, question)], ..CloudTaskView::default() }
+    CloudTaskView {
+        id: Some(task_id("research")),
+        fields: vec![field("question", "调研问题", true, question)],
+        ..CloudTaskView::default()
+    }
 }
 
 /// The described form (`packages/ui-mac/test-fixtures/catalog-v2/cloud-form.json`).
 fn analysis() -> CloudTaskView {
-    let options = || ["表格", "图表"].map(String::from).to_vec();
+    let options = || [("table", "表格"), ("chart", "图表")].map(|(v, l)| (v.to_owned(), l.to_owned())).to_vec();
     let choice = |chosen, may_be_none| CloudTaskControl::Choice { options: options(), chosen, may_be_none };
     CloudTaskView {
+        id: Some(task_id("analysis")),
         name: Some(String::from("数据分析").into()),
         sends: vec![String::from("你填写的内容")],
         fields: vec![
-            field("标题", false, CloudTaskControl::Line(String::new())),
-            field("形式", true, choice(Some(1), false)),
-            field("语言", false, choice(None, true)),
+            field("title", "标题", false, CloudTaskControl::Line(String::new())),
+            field("format", "形式", true, choice(Some(1), false)),
+            field("lang", "语言", false, choice(None, true)),
         ],
         waits_for: Some(String::from("请先填写「标题」")),
         ..CloudTaskView::default()
@@ -89,7 +108,7 @@ fn analysis() -> CloudTaskView {
 #[test]
 fn the_form_stands_without_the_page_of_its_ability_and_says_what_it_starts() {
     let mut rt = drawn(vec![research(), analysis()]);
-    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(0)));
+    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(task_id("research"))));
     assert_eq!(press(&mut rt, "cloud-task/start#1"), None, "something is still to be filled in");
     let said = words(&rt);
     for part in ["发送云端任务", "调研问题", "数据分析", "发送到云端的内容", "你填写的内容", "标题的说明"]
@@ -104,9 +123,26 @@ fn the_form_stands_without_the_page_of_its_ability_and_says_what_it_starts() {
         rt.frame(1.0);
         press(&mut rt, &format!("{key}#{item}"))
     };
-    assert_eq!(choose(2, 0), Some(CloudTaskAction::Choose { field: 2, option: Some(0) }));
-    assert_eq!(choose(3, 0), Some(CloudTaskAction::Choose { field: 3, option: None }));
-    assert_eq!(choose(3, 2), Some(CloudTaskAction::Choose { field: 3, option: Some(1) }));
+    assert_eq!(
+        choose(2, 0),
+        Some(CloudTaskAction::Choose {
+            task: task_id("analysis"),
+            field: String::from("format"),
+            value: Some(String::from("table")),
+        })
+    );
+    assert_eq!(
+        choose(3, 0),
+        Some(CloudTaskAction::Choose { task: task_id("analysis"), field: String::from("lang"), value: None })
+    );
+    assert_eq!(
+        choose(3, 2),
+        Some(CloudTaskAction::Choose {
+            task: task_id("analysis"),
+            field: String::from("lang"),
+            value: Some(String::from("chart")),
+        })
+    );
 }
 
 #[test]
@@ -126,20 +162,25 @@ fn what_the_platform_says_before_the_task_gives_way_to_what_became_of_it() {
     for part in ["你的账户", "¥0.10", "…", "现在发不了", "请先充值", "预留 ¥4.75"] {
         assert!(said.contains(part), "{part} is missing in {said}");
     }
-    let way = CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::TopUp };
+    let way = CloudTaskAction::GoOn { task: Some(task_id("research")), request: None, way: CloudTaskWay::TopUp };
     assert_eq!(press(&mut rt, "cloud-task/0:verdict-way"), Some(way));
-    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(0)), "a hint and no lock");
+    assert_eq!(
+        press(&mut rt, "cloud-task/start#0"),
+        Some(CloudTaskAction::Start(task_id("research"))),
+        "a hint and no lock"
+    );
 
     let taken = CloudTaskView { verdict: Some(CloudTaskVerdict { refused: None, hold }), ..task.clone() };
     assert!(words(&drawn(vec![taken])).contains("现在可以发起"));
 
     let failure = CloudTaskFailure { words: Message::CloudTaskSignInFirst.into(), way: Some(CloudTaskWay::SignIn) };
     let mut rt = drawn(vec![CloudTaskView { verdict: None, failure: Some(failure), ..task.clone() }]);
-    let way = CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::SignIn };
+    let way = CloudTaskAction::GoOn { task: Some(task_id("research")), request: None, way: CloudTaskWay::SignIn };
     assert_eq!(press(&mut rt, "cloud-task/0:failure-way"), Some(way));
 
     let disk_full = CloudTaskFailure { words: Message::WorkspaceDiskFull.into(), way: Some(CloudTaskWay::Retry) };
     let mut rt = drawn(vec![CloudTaskView {
+        request: Some(req("req_1")),
         step: CloudTaskStep::Done {
             folder: String::from("/work/.codepuppy/runs/job_1"),
             answer: Some(String::from("# 结论")),
@@ -154,10 +195,14 @@ fn what_the_platform_says_before_the_task_gives_way_to_what_became_of_it() {
         rt.state.tasks[0].failure.as_ref().map(|f| &f.words),
         Some(&ChoiceLabel::from(Message::WorkspaceDiskFull))
     );
-    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(0)));
+    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(task_id("research"))));
     assert_eq!(
         press(&mut rt, "cloud-task/0:failure-way"),
-        Some(CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::Retry })
+        Some(CloudTaskAction::GoOn {
+            task: Some(task_id("research")),
+            request: Some(req("req_1")),
+            way: CloudTaskWay::Retry,
+        })
     );
 
     for (gate, said) in [(CloudTaskGate::SignedOut, "请先登录平台账号"), (CloudTaskGate::Recovering, "正在恢复")]
@@ -171,6 +216,7 @@ fn what_the_platform_says_before_the_task_gives_way_to_what_became_of_it() {
 #[test]
 fn a_task_that_runs_can_be_stopped_once_and_one_that_is_done_shows_what_it_made() {
     let running = |cancel| CloudTaskView {
+        request: Some(req("req_1")),
         step: CloudTaskStep::Running { said: Message::CloudTaskProgress, cancel },
         verdict: Some(CloudTaskVerdict { refused: None, hold: None }),
         ..research()
@@ -180,7 +226,10 @@ fn a_task_that_runs_can_be_stopped_once_and_one_that_is_done_shows_what_it_made(
     assert!(said.contains("云端执行中…") && said.contains("正在等待任务进度更新…"), "{said}");
     assert!(!said.contains("现在可以发起"), "{said}");
     assert_eq!(press(&mut rt, "cloud-task/start#0"), None);
-    assert_eq!(press(&mut rt, "cloud-task/cancel#0"), Some(CloudTaskAction::Cancel(0)));
+    assert_eq!(
+        press(&mut rt, "cloud-task/cancel#0"),
+        Some(CloudTaskAction::Cancel { task: Some(task_id("research")), request: req("req_1") })
+    );
     assert_eq!(press(&mut drawn(vec![running(CloudTaskCancel::Asked)]), "cloud-task/cancel#0"), None);
     let rt = drawn(vec![running(CloudTaskCancel::Stopping)]);
     assert!(find(&rt, "cloud-task/cancel#0").is_none() && words(&rt).contains("等待云端确认"));
@@ -191,12 +240,15 @@ fn a_task_that_runs_can_be_stopped_once_and_one_that_is_done_shows_what_it_made(
         files: vec![String::from("artifacts/report.md"), String::from("artifacts/table.csv")],
         is_copied: false,
     };
-    let mut rt = drawn(vec![research(), CloudTaskView { step: done, ..research() }]);
+    let mut rt = drawn(vec![research(), CloudTaskView { request: Some(req("req_2")), step: done, ..research() }]);
     let said = words(&rt);
     for part in ["已完成", "/work/.codepuppy/runs/job_1", "# 结论", "发起任务"] {
         assert!(said.contains(part), "{part} is missing in {said}");
     }
-    assert_eq!(press(&mut rt, "cloud-task/copy#1"), Some(CloudTaskAction::CopyAnswer(1)));
-    let second = CloudTaskAction::OpenFile { task: 1, file: 1 };
+    assert_eq!(
+        press(&mut rt, "cloud-task/copy#1"),
+        Some(CloudTaskAction::CopyAnswer { task: Some(task_id("research")), request: req("req_2") })
+    );
+    let second = CloudTaskAction::OpenFile { request: req("req_2"), file: String::from("artifacts/table.csv") };
     assert_eq!(press(&mut rt, "cloud-task/file#1001"), Some(second));
 }

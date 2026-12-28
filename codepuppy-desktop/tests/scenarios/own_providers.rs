@@ -600,6 +600,33 @@ fn a_new_service_whose_key_was_not_stored_is_added_by_the_next_press() {
     world.nothing_left_this_computer();
 }
 
+/// The service takes its key no more. The button its row has then leads to the service itself: the new key is kept
+/// for its address, is used for it, and goes with it. The providers this build knows get none.
+#[test]
+fn a_new_key_for_a_service_that_refuses_the_old_one_is_kept_for_that_service() {
+    let world = World::new("providers-refused");
+    world.platform.state().services = [(GATEWAY.to_owned(), vec![NEW_KEY.to_owned()])].into();
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    presses(&mut rt, &row("company-llm", "test"));
+    assert_eq!(questions(&world), [gateway_asked(GATEWAY, KEY)]);
+    opens_dialog(&mut rt, &row("company-llm", "update-key"));
+    fill(&mut rt, TYPED_KEY, NEW_KEY);
+    saves(&mut rt);
+
+    let kept = service_keys(&host, "company-llm");
+    assert_eq!((kept, key_of(&host, "company-llm")), (vec![(address(GATEWAY), NEW_KEY.to_owned())], None));
+    presses(&mut rt, &row("company-llm", "test"));
+    assert_eq!(questions(&world), [gateway_asked(GATEWAY, NEW_KEY)]);
+    more(&mut rt, "company-llm", 2);
+    until_says(&mut rt, text(Message::ProvidersEmpty));
+    until(&mut rt, "its key to go", |rt| service_keys(host_of(rt), "company-llm").is_empty());
+    assert_eq!(key_of(&host, "company-llm"), None);
+    world.nothing_left_this_computer();
+}
+
 /// The dialog was open before the service got another key, and the user typed an address into it that is neither
 /// the old nor the new one. The key they typed elsewhere does not go there.
 #[test]

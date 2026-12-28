@@ -303,6 +303,7 @@ pub enum ChipStatus {
 /// One attached file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentChipView {
+    pub url: String,
     pub name: String,
     pub status: ChipStatus,
 }
@@ -839,8 +840,8 @@ pub enum FeatureAction {
     ToggleInfo,
     ExportMarkdown,
     ExportJson,
-    /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
-    RemoveAttachment(usize),
+    /// Take the attachment with this URL off the draft.
+    RemoveAttachment(String),
     /// Go to the line this one of [`ViewProps::comments`] is about.
     ShowComment(CommentId),
     RemoveComment(CommentId),
@@ -1098,7 +1099,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             lines.nth(index).filter(|line| line.enabled).map(|_| FeatureAction::PickOffer(index))
         }
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
-            (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
+            props.attachments.get(index).map(|file| FeatureAction::RemoveAttachment(file.url.clone()))
         }
         UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {

@@ -103,7 +103,7 @@ impl HostCore {
         let to = CopyPlace::chosen_now(to);
         let files = self.system.files.clone();
         self.with_chats(window, move |database| {
-            let exported = database.export(to.path(), to.was_taken());
+            let exported = database.export(to.path(), || to.replaces().map_err(|_| ChatsError::Taken));
             if let (Ok(()), Some(files)) = (&exported, files) {
                 files.reveal(Handed::Own(to.path())).ok();
             }

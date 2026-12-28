@@ -19,25 +19,36 @@ fn run_id(value: &str) -> AutomationRunId {
     AutomationRunId::new(value).unwrap()
 }
 
-fn choice(offered: &[&str], chosen: usize) -> ChoiceView {
-    ChoiceView { offered: offered.iter().map(|words| (*words).to_owned()).collect(), chosen: Some(chosen) }
+fn choice<T: Copy>(offered: &[(T, &str)], chosen: usize) -> ChoiceView<T> {
+    ChoiceView {
+        offered: offered.iter().map(|(value, words)| (*value, (*words).to_owned())).collect(),
+        chosen: Some(chosen),
+    }
 }
 
 fn settings() -> SettingsView {
     SettingsView {
         plan: PlanView {
-            repeat: choice(&["每天", "每周", "每月", "每隔一段时间"], 1),
-            weekday: Some(choice(&["周一", "周二"], 0)),
-            day: Some(choice(&["1 日", "2 日"], 1)),
-            every: Some(choice(&["15 分钟", "1 小时"], 1)),
-            clock: Some(choice(&["09:00", "09:30"], 0)),
+            repeat: choice(
+                &[
+                    (PlanRepeat::Daily, "每天"),
+                    (PlanRepeat::Weekly, "每周"),
+                    (PlanRepeat::Monthly, "每月"),
+                    (PlanRepeat::Interval, "每隔一段时间"),
+                ],
+                1,
+            ),
+            weekday: Some(choice(&[(1, "周一"), (2, "周二")], 0)),
+            day: Some(choice(&[(1, "1 日"), (2, "2 日")], 1)),
+            every: Some(choice(&[(15, "15 分钟"), (60, "1 小时")], 1)),
+            clock: Some(choice(&[((9, 0), "09:00"), ((9, 30), "09:30")], 0)),
         },
         in_cloud: false,
         is_signed_in: true,
         is_on_quota: false,
         project: Some(String::from("shop")),
         notify: true,
-        limit: Some(choice(&["5 分钟", "10 分钟"], 1)),
+        limit: Some(choice(&[(5, "5 分钟"), (10, "10 分钟")], 1)),
         rows: Vec::new(),
     }
 }
@@ -248,8 +259,8 @@ fn the_page_of_an_automation_switches_runs_and_removes_it() {
     let off = FeatureAction::SetEnabled { id: daily(), enabled: false };
     assert_eq!(pressed(&props, "automation/enabled"), [off]);
     assert_eq!(pressed(&props, "automation/run-now"), [FeatureAction::RunNow(daily())]);
-    assert_eq!(pressed(&props, "automation/tab#2"), [FeatureAction::ShowTab(DetailTab::Settings)]);
-    assert_eq!(pressed(&props, "automation/all-runs"), [FeatureAction::ShowAllRuns]);
+    assert_eq!(pressed(&props, "automation/tab#2"), [FeatureAction::ShowTab(daily(), DetailTab::Settings)]);
+    assert_eq!(pressed(&props, "automation/all-runs"), [FeatureAction::ShowAllRuns(daily())]);
     let command = UiIntent::Command("automation.run-now");
     assert_eq!(intent_action(&props, command), Some(FeatureAction::RunNow(daily())), "from the menu bar too");
     assert_eq!(intent_action(&on(PageView::Loading), command), None);
@@ -375,11 +386,11 @@ fn a_setting_is_chosen_the_same_way_for_a_new_automation_and_for_one_there_is() 
     let made = shows(task(DetailTab::Settings));
     let fresh = on(PageView::New(Box::new(new(Reading::Nothing))));
     let presses = [
-        ("automation/repeat", Some(3), Setting::When(PlanPart::Repeat, 3)),
-        ("automation/weekday", Some(1), Setting::When(PlanPart::Weekday, 1)),
-        ("automation/month-day", Some(0), Setting::When(PlanPart::Day, 0)),
-        ("automation/every", Some(0), Setting::When(PlanPart::Every, 0)),
-        ("automation/clock", Some(1), Setting::When(PlanPart::Clock, 1)),
+        ("automation/repeat", Some(3), Setting::When(PlanChoice::Repeat(PlanRepeat::Interval))),
+        ("automation/weekday", Some(1), Setting::When(PlanChoice::Weekday(2))),
+        ("automation/month-day", Some(0), Setting::When(PlanChoice::Day(1))),
+        ("automation/every", Some(0), Setting::When(PlanChoice::Every(15))),
+        ("automation/clock", Some(1), Setting::When(PlanChoice::Clock(9, 30))),
         ("automation/place#1", None, Setting::InCloud(true)),
         ("automation/project", None, Setting::Project),
         ("automation/notify", None, Setting::Notify(false)),
@@ -398,7 +409,7 @@ fn a_setting_is_chosen_the_same_way_for_a_new_automation_and_for_one_there_is() 
     let mut rt = runtime(view(&made));
     press(&mut rt, "automation/limit");
     press(&mut rt, "automation/limit#0");
-    let setting = Setting::Limit(0);
+    let setting = Setting::Limit(5);
     assert_eq!(meant(&mut rt, &made), [FeatureAction::Set { id: Some(id("daily")), setting }]);
 }
 

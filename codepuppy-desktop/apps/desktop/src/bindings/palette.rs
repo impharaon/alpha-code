@@ -40,6 +40,25 @@ pub enum PaletteTarget {
 /// An entry with what it leads to.
 pub type PaletteEntry = (PaletteItem, PaletteTarget);
 
+/// Where the rows of the search lead, for what is typed in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteRows {
+    pub query: String,
+    pub targets: Vec<PaletteTarget>,
+    /// The one Return opens.
+    pub active: usize,
+}
+
+impl PaletteRows {
+    /// Where a press on the row at `at` leads that was made on the rows as they were `drawn`, or Return on the active
+    /// one of them. What was typed since counts, and so do the keys that went on in the same rows.
+    pub fn pressed<'a>(&'a self, drawn: Option<&'a Self>, at: Option<usize>) -> Option<&'a PaletteTarget> {
+        let is_meant = |drawn: &&Self| at.is_some() || drawn.query == self.query && drawn.targets != self.targets;
+        let rows = drawn.filter(is_meant).unwrap_or(self);
+        rows.targets.get(at.unwrap_or(rows.active))
+    }
+}
+
 /// What a press or a key in the search asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PalettePress {

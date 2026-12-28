@@ -132,15 +132,17 @@ impl Plan {
         with(&INTERVALS, self.minutes)
     }
 
-    /// Returns a copy with `field` set to the `index`-th option offered on the page.
-    pub fn choose(&self, field: PlanField, index: usize) -> Option<Self> {
+    /// Returns a copy with `value` in the place of what this part of it was, whatever is on offer by now.
+    pub fn choose(&self, value: PlanValue) -> Option<Self> {
         let mut plan = self.clone();
-        match field {
-            PlanField::Repeat => plan.repeat = *plan.repeats().get(index)?,
-            PlanField::Weekday => plan.weekday = *Self::weekdays().get(index)?,
-            PlanField::Day => plan.day = u8::try_from(index + 1).ok().filter(|day| *day <= 31)?,
-            PlanField::Every => plan.minutes = *plan.intervals().get(index)?,
-            PlanField::Clock => plan.clock = Some(*plan.clocks().get(index)?),
+        match value {
+            PlanValue::Repeat(Repeat::Other) if plan.other.is_none() => return None,
+            PlanValue::Repeat(repeat) => plan.repeat = repeat,
+            PlanValue::Weekday(day) if day <= 6 => plan.weekday = day,
+            PlanValue::Day(day) if (1..=31).contains(&day) => plan.day = day,
+            PlanValue::Every(minutes) if minutes >= 1 => plan.minutes = minutes,
+            PlanValue::Clock(hour, minute) if hour < 24 && minute < 60 => plan.clock = Some((hour, minute)),
+            _ => return None,
         }
         Some(plan)
     }
@@ -168,6 +170,28 @@ pub enum PlanField {
     Day,
     Every,
     Clock,
+}
+
+/// A typed value chosen for one part of a [`Plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanValue {
+    Repeat(Repeat),
+    Weekday(u8),
+    Day(u8),
+    Every(u32),
+    Clock(u8, u8),
+}
+
+impl PlanValue {
+    pub const fn field(self) -> PlanField {
+        match self {
+            Self::Repeat(_) => PlanField::Repeat,
+            Self::Weekday(_) => PlanField::Weekday,
+            Self::Day(_) => PlanField::Day,
+            Self::Every(_) => PlanField::Every,
+            Self::Clock(_, _) => PlanField::Clock,
+        }
+    }
 }
 
 /// Pure domain draft for a new automation being composed before creation.
@@ -213,11 +237,11 @@ impl NewTaskDraft {
         changed
     }
 
-    pub fn choose(&mut self, field: PlanField, index: usize) {
-        if let Some(plan) = self.plan.choose(field, index) {
+    pub fn choose(&mut self, value: PlanValue) {
+        if let Some(plan) = self.plan.choose(value) {
             self.plan = plan;
         }
-        self.chosen.push(field);
+        self.chosen.push(value.field());
     }
 
     pub fn apply_model_text(&mut self, text: &str) -> bool {

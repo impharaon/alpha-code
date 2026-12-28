@@ -253,6 +253,41 @@ fn a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes() 
     world.nothing_left_this_computer();
 }
 
+/// Two windows ask about the same project, which gets another plugin meanwhile. The yes in the second is one to what
+/// it showed: it asks about the new plugin, which runs only after a yes to that.
+#[test]
+fn a_yes_is_only_about_the_plugins_the_window_showed() {
+    let world = World::new("trust-drawn");
+    let project = &world.folder.path;
+    write(&project.join(".codepuppy/plugins/sync.js"), b"export default {}\n");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_t");
+    sent(&world, &mut rt, "what is this");
+    until(&mut rt, "the question", |rt| asked(rt).is_some());
+    press(&mut rt, ALLOW);
+    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+    let mut other = window(&host);
+    until(&mut other, "the chat", |rt| !chats(rt).is_empty());
+    let (_, chat) = chats(&other).remove(0);
+    press(&mut other, &chat);
+    until(&mut other, "the question in the other window", |rt| asked_to_run(rt).is_some());
+    looks(&mut other);
+    assert_eq!(asked_to_run(&other).unwrap(), [".codepuppy/plugins/sync.js"]);
+
+    write(&project.join(".codepuppy/plugins/later.js"), b"export default {}\n");
+    press(&mut rt, RUN);
+    until(&mut rt, "the next question", |rt| asked_to_run(rt).is_some_and(|files| files[0].ends_with("later.js")));
+    // The other window has drawn nothing since.
+    press(&mut other, RUN);
+    looks(&mut other);
+    assert_eq!(runs(&world), plugins(project, &["sync.js"]), "nobody was shown the other one");
+    assert_eq!(asked_to_run(&other).unwrap(), [".codepuppy/plugins/later.js"]);
+    answers(&mut other, RUN);
+    assert_eq!(runs(&world), plugins(project, &["later.js", "sync.js"]));
+    world.nothing_left_this_computer();
+}
+
 /// The engine runs no plugin that is a link, so nobody is asked about one. One whose file has gone cannot be
 /// switched on, and the page says why.
 #[test]

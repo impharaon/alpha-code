@@ -3560,8 +3560,11 @@ mod tests {
     fn without_services_a_press_is_refused_by_name_and_never_left_loading() {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
+        let retry = "customization/catalog-unread:retry";
+        // The start looks for the catalog by itself, and the page says that there is none once that ended.
+        until(&mut rt, "the look of the start ends", |rt| rt.find(retry).is_some());
         settle(&mut rt);
-        press(&mut rt, "customization/catalog-unread:retry");
+        press(&mut rt, retry);
         assert_eq!(failure(&rt), Some(Message::AppServiceMissing.key()));
         assert_eq!(notice(&rt), None);
     }

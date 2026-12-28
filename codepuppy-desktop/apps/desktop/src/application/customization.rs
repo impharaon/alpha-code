@@ -882,9 +882,12 @@ impl ExtensionsScope {
                 let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
                 let fetch = Job::on(lane, move || {
                     let found = fetch.run(clock.as_ref(), || true);
-                    let accept =
-                        move |host: &mut ExtensionsHost| found.and_then(|it| host.accept_catalog(&it, clock.as_ref()));
                     let settle: Settle<Self> = Box::new(move |own, _, effects| {
+                        let Ok(found) = found else {
+                            own.catalog_read(false);
+                            return None;
+                        };
+                        let accept = move |host: &mut ExtensionsHost| host.accept_catalog(&found, clock.as_ref());
                         let accept = own.view_job(accept, |own, accepted| {
                             own.catalog_read(accepted.is_ok());
                             None

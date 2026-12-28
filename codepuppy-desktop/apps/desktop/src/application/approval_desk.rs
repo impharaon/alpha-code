@@ -129,6 +129,8 @@ pub struct PendingApproval {
     pub egress_idle: bool,
     /// The user allowed this very call for good, in the project it came from.
     pub remembered: bool,
+    /// What the engine says it asks for; `None` for a card of the host's own.
+    pub asks: Option<String>,
 }
 
 impl PendingApproval {
@@ -279,6 +281,7 @@ impl ApprovalDesk {
             declared_risk: None,
             egress_idle: false,
             remembered: false,
+            asks: None,
         });
         Ok(())
     }
@@ -336,6 +339,7 @@ impl ApprovalDesk {
                     declared_risk: None,
                     egress_idle: connection.idle,
                     remembered: false,
+                    asks: None,
                 });
             }
         }

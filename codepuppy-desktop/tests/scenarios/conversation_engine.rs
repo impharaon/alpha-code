@@ -46,7 +46,8 @@ use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_desktop::bindings::sidebar::chat_key;
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key, chat_part_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -1691,6 +1692,102 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     let extension = report["extensions"].as_array().unwrap().iter().find(|it| it["packageId"] == "package:filing");
     assert_eq!(extension.map(|it| &it["enabled"]), Some(&json!(false)), "{told}");
     run.quits();
+}
+
+/// The package `package:listening`, which writes down what it hears of the chats into `heard`.
+fn listening(heard: &Path) -> Offer {
+    let heard = heard.to_str().unwrap();
+    let hook = |event: &str, order: u32| {
+        json!({
+            "kind": "hook", "id": format!("hook:hooks/hooks.json#{event}/0/0"), "sourcePath": "hooks/hooks.json",
+            "sourceName": event, "hook": {
+                "event": event, "type": "command", "command": [format!("(cat; echo) >> '{heard}'")],
+                "async": false, "asyncRewake": false, "timeoutSeconds": 20, "onFailure": "continue", "order": order,
+                "scope": { "kind": "package" },
+            },
+        })
+    };
+    let hooks = json!([hook("SessionEnd", 0), hook("Notification", 1)]);
+    Offer::new("listening", "Listening", hooks, &[("hooks/hooks.json", "{}")])
+}
+
+/// What a plugin has to do as a chat ends is done when the user goes to another one or to a new one, deletes it or signs
+/// out, and not while its turn runs. What it has for a chat that waits for the user is done then.
+#[test]
+fn a_plugin_hears_that_the_user_left_a_chat_and_that_one_waits_for_them() {
+    let machine = machine("chat-hooks");
+    let (publisher, file) = (Publisher::new(), Path::new(machine.world.directory().as_str()).join("heard.jsonl"));
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    publisher.publishes(&machine.world.platform, &[&listening(&file)]);
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    run.shows_packages();
+    run.wait("the catalog", |rt| offered(rt).len() == 1);
+    run.installs("Listening");
+    run.wait("the install", |rt| node(rt, &card_of("listening")).is_some());
+    go_to_chat_alone(&mut run.rt);
+
+    // All it heard by now, each with the chat and why.
+    let mut all: Vec<(String, String)> = Vec::new();
+    let mut hears = |run: &mut Run<'_>, news: &[(&SessionId, &str)]| {
+        all.extend(news.iter().map(|(chat, what)| (chat.as_str().to_owned(), (*what).to_owned())));
+        let heard = || -> Vec<(String, String)> {
+            let lines = std::fs::read_to_string(&file).unwrap_or_default();
+            let lines = lines.lines().filter(|line| !line.is_empty()).map(|line| {
+                let said: Value = serde_json::from_str(line).unwrap();
+                let why = said["reason"].as_str().or(said["notification_type"].as_str()).unwrap().to_owned();
+                assert!(said["reason"].is_string() || !said["message"].as_str().unwrap().is_empty(), "{said}");
+                (said["session_id"].as_str().unwrap().to_owned(), why)
+            });
+            lines.collect()
+        };
+        let count = all.len();
+        run.wait("what the plugin hears", |_| heard().len() >= count);
+        assert_eq!(heard(), all);
+    };
+
+    run.asks("and now", "now too");
+    let first = run.session();
+    hears(&mut run, &[(&first, "idle_prompt")]);
+    press(&mut run.rt, NEW_CHAT_KEY);
+    hears(&mut run, &[(&first, "clear")]);
+
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let input = json!({ "command": "echo kept > kept.txt", "description": "keep it" });
+    machine.gateway.calls_next("call_keep", "shell", &input);
+    machine.gateway.says_next("it is kept");
+    run.send("keep it", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+    let second = run.session();
+    hears(&mut run, &[(&second, "permission_prompt")]);
+    // It goes on without the user, who comes back to it.
+    press(&mut run.rt, &chat_key(&first));
+    press(&mut run.rt, &chat_key(&second));
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("it is kept");
+    hears(&mut run, &[(&second, "idle_prompt")]);
+    press(&mut run.rt, &chat_key(&first));
+    hears(&mut run, &[(&second, "resume")]);
+
+    run.asks("still there", "yes");
+    hears(&mut run, &[(&first, "idle_prompt")]);
+    let menu = chat_part_key(&first, "menu");
+    press(&mut run.rt, &menu);
+    let mut entries = (0..4).map(|at| menu_item_key(&menu, at));
+    let delete = entries.find(|entry| label_of(&run.rt, entry).as_deref() == Some("Delete")).unwrap();
+    press(&mut run.rt, &delete);
+    press(&mut run.rt, CONFIRM_KEY);
+    run.wait("a new chat", |rt| host_of(rt).chat(id_of(rt)).unwrap().session.is_none());
+    hears(&mut run, &[(&first, "clear")]);
+
+    run.asks("the last one", "good night");
+    let third = run.session();
+    hears(&mut run, &[(&third, "idle_prompt")]);
+    sign_out_by_menu(&mut run.rt);
+    hears(&mut run, &[(&third, "logout")]);
+    run.host.shutdown(PATIENCE);
+    assert_eq!(machine.engine_processes(), Vec::<String>::new());
 }
 
 // ── a computer without a network ─────────────────────────────────────────────────────────────

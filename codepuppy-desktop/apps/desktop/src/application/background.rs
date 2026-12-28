@@ -191,6 +191,7 @@ impl DesktopHost {
         changed |= core.follow_updates();
         core.tell_of_approvals();
         core.tell_of_jobs();
+        core.tell_plugins();
         core.forget_outcomes();
         changed |= core.follow_runtimes();
         core.follow_palette();

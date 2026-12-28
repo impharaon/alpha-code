@@ -41,6 +41,7 @@ mod files;
 mod inspect;
 mod looks;
 mod page;
+mod plugins;
 mod sending;
 mod unsent;
 

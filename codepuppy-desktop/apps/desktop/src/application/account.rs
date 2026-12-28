@@ -500,6 +500,9 @@ impl HostCore {
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view().pending.len();
             self.advance_approval_fence(fence);
+            if previous_account.is_some() {
+                self.chats_leave_with_account();
+            }
             // Engines started for the earlier account stop, and prompts waiting for one are not sent.
             if let Some(engine) = self.server.engine() {
                 engine.account_changed(snapshot.epoch);

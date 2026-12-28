@@ -52,7 +52,7 @@ use codepuppy_platform::{
     EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, PtyError, PtyOutputChunk, PtySessionHandle,
     PtySessionSpec, PtySize, PtySupervisor, RunningInstance, SystemHttpClient, TransportFailure,
 };
-use codepuppy_session::{HistorySnapshot, MAX_ATTACHMENT_BYTES};
+use codepuppy_session::{HistorySnapshot, MAX_ATTACHMENT_BYTES, NewsOfChat};
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{
     AttachedPicture, AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, QuestionBubble, SendState,
@@ -982,6 +982,8 @@ pub struct EngineState {
     pub platform: Vec<(String, String)>,
     /// What the engine that runs now registered.
     pub models: Vec<(String, String)>,
+    /// What its plugins heard of the chats.
+    pub plugins_heard: Vec<NewsOfChat>,
     /// It does not read out what was said in a session.
     pub mute: bool,
     /// The next command that is run falls silent about it: its answer is lost, no stream tells of its message, and
@@ -1716,6 +1718,7 @@ impl Engine {
 pub struct Live {
     pub connection: EngineConnectionHandle,
     pub events: EngineEventStream,
+    pub state: Arc<Mutex<EngineState>>,
 }
 
 impl EngineLivePort for Live {
@@ -1733,6 +1736,10 @@ impl EngineLivePort for Live {
 
     fn connection(&self) -> Option<&EngineConnectionHandle> {
         Some(&self.connection)
+    }
+
+    fn plugins_hear(&self, news: &NewsOfChat) {
+        self.state.lock().unwrap().plugins_heard.push(news.clone());
     }
 }
 
@@ -1797,7 +1804,7 @@ impl EngineActivatorPort for Engine {
             approvals: port.clone(),
             registration: Arc::new(LiveEngineRegistrationSource::new(handle.clone(), None)),
             automation: port,
-            live: Arc::new(Live { connection: handle, events }),
+            live: Arc::new(Live { connection: handle, events, state: Arc::clone(&self.state) }),
         })
     }
 

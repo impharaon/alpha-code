@@ -10,7 +10,7 @@ use codepuppy_contracts::entities::{
     CanonicalToolId, ElicitationRequestId, EnginePurpose, McpAppViewId, ToolAuthority, ToolOrigin,
 };
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
+use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt, ElicitationResolution};
 use codepuppy_engine::{
     ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, SessionLine,
 };
@@ -23,7 +23,7 @@ use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_preview::connector_view_of;
 use codepuppy_session::timeline::TimelineEvent;
-use codepuppy_session::{ChatListing, Command as SessionCommand, LiveEngine, ToolDisplaySnapshotV1};
+use codepuppy_session::{ChatListing, ChatWaits, Command as SessionCommand, LiveEngine, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::{ApprovalsView, DeskWork};
@@ -699,6 +699,11 @@ impl HostCore {
         if let Ok(directory) = asked.directory {
             self.server.news.questions.insert(asked.prompt.id.clone(), directory);
         }
+        let ElicitationPrompt { id, owner, title, .. } = &asked.prompt;
+        let is_new = asked.is_of_connector && !self.conversation.snapshot().elicitations.contains_key(id);
+        if let (true, ElicitationOwner::Session(session)) = (is_new, owner) {
+            self.chat_waits(session, ChatWaits::Answer(title.clone()), id.as_str());
+        }
         self.elicitation_asked(asked.prompt);
     }
 
@@ -1153,6 +1158,7 @@ impl HostCore {
         let declared_risk = risk_from_metadata(&asked.metadata);
         let card = card_of(self.conversation.snapshot(), asked);
         let whose = self.conversation.whose(card, &facts, &asked.metadata["authority"]);
+        let asks = asked.message.clone().unwrap_or_else(|| asked.action.clone());
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.note(&request, |pending| {
@@ -1160,6 +1166,7 @@ impl HostCore {
                 (pending.call, pending.view, pending.whose) = (call, view, whose);
                 (pending.installs, pending.declared_risk) = (installs, declared_risk);
                 pending.package = package;
+                pending.asks = Some(asks);
             });
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())

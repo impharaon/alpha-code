@@ -14,6 +14,7 @@ use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
+use codepuppy_session::ChatWaits;
 use codepuppy_session::timeline::{ExecutionStatus, PartContent};
 use feature_settings::{AlertKind, Told};
 
@@ -174,12 +175,16 @@ impl HostCore {
                 _ => None,
             })
         });
+        let answer = last.map(|message| message.id.clone());
         let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
             None if goes_on => return,
             None => (AlertKind::Agent, Message::AlertAnswered),
         };
+        if let (AlertKind::Agent, Some(answer)) = (kind, answer) {
+            self.chat_waits(session, ChatWaits::NextMessage, answer.as_str());
+        }
         let notice = Notice {
             id: format!("turn-{}", session.as_str()),
             title: self.said(title),
@@ -208,6 +213,9 @@ impl HostCore {
         self.system.alerts.approvals.retain(|request| !server.is_settled(request));
         for card in waiting.into_iter().filter(|card| !answered.contains(&card.request)) {
             self.system.alerts.approvals.insert(card.request.clone());
+            if let Some(asks) = &card.asks {
+                self.chat_waits(&card.session, ChatWaits::Permission(asks.clone()), card.request.as_str());
+            }
             // What a subagent waits for is answered in the chat it works for.
             let chats = self.conversation.snapshot();
             let chat = chats.chat_of(&card.session).clone();

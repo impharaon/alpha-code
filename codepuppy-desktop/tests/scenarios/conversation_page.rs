@@ -28,11 +28,11 @@ use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
-use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_platform::network::cloud::attachment::attachment_bytes;
-use codepuppy_session::EngineControl;
+use codepuppy_session::{ChatLeft, ChatNews, ChatWaits, EngineControl};
 use codepuppy_ui::components::{
     AttachedPicture, AttachmentChip, Component, PictureDialog, TurnStep, TurnStepState, menu_item_key, offer_row_key,
     palette_row_key, queued_menu_key,
@@ -2154,6 +2154,76 @@ fn a_question_opens_the_page_it_points_to() {
     press(&mut rt, elicitation_page(1));
     until(&mut rt, "the refusal", |rt| element(rt, WINDOW_ERROR_KEY).is_some());
     assert!(rt.take_url_requests().is_empty());
+    quit(host, vec![rt]);
+}
+
+/// A plugin has something to do when the user is done with a chat, and when a chat waits for them. It hears of the first
+/// once no window has the chat any more and nothing goes on in it, and of the second whether the user is there or not.
+/// The pages beside a chat are none it was left for, and a window that closes leaves its chat as it is.
+#[test]
+fn the_plugins_hear_when_a_chat_is_left_and_when_it_waits_for_the_user() {
+    let world = World::new("chat-plugins");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let hears = |rt: &mut Runtime<WindowShell>, of: &[(&str, ChatNews)]| {
+        until(rt, "what its plugins hear", |_| world.engine.state().plugins_heard.len() >= of.len());
+        // What comes too much comes by then too.
+        (0..3).for_each(|_| refresh(rt));
+        let heard = std::mem::take(&mut world.engine.state().plugins_heard);
+        let heard: Vec<_> = heard.into_iter().map(|news| (news.session.as_str().to_owned(), news.news)).collect();
+        assert_eq!(heard, of.iter().map(|(chat, news)| ((*chat).to_owned(), news.clone())).collect::<Vec<_>>());
+    };
+    let is_done = |session: &str| {
+        let state = world.engine.state();
+        let last = state.chats[session].messages.iter().rfind(|message| message["type"] != "idle").unwrap();
+        ChatNews::Waits { for_what: ChatWaits::NextMessage, occurrence: last["id"].as_str().unwrap().to_owned() }
+    };
+
+    let first = sent(&world, &mut rt, "the first chat");
+    hears(&mut rt, &[(&first, is_done(&first))]);
+    go(&mut rt, Surface::Settings);
+    go(&mut rt, Surface::Conversation);
+    hears(&mut rt, &[]);
+    press(&mut rt, NEW_CHAT_KEY);
+    hears(&mut rt, &[(&first, ChatNews::Left(ChatLeft::ForNone))]);
+
+    // It is left in the middle of its turn, and over when that is.
+    let second = send(&world, &mut rt, "the second chat");
+    press(&mut rt, &chat_key(&SessionId::new(&*first).unwrap()));
+    hears(&mut rt, &[]);
+    world.engine.ask(&second, "per_1", "bash", &["ls"]);
+    let waits = |for_what: ChatWaits, occurrence: &str| ChatNews::Waits { for_what, occurrence: occurrence.to_owned() };
+    hears(&mut rt, &[(&second, waits(ChatWaits::Permission("bash".into()), "per_1"))]);
+    until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+    press(&mut rt, &card("allow-once"));
+    world.engine.end_turn(&second);
+    hears(&mut rt, &[(&second, is_done(&second)), (&second, ChatNews::Left(ChatLeft::ForAnother))]);
+
+    // Of two windows with one chat the last one leaves it.
+    let mut beside = window(&host);
+    go_back_to(&host, &mut beside, &first);
+    press(&mut rt, &chat_key(&SessionId::new(&*second).unwrap()));
+    hears(&mut rt, &[]);
+    let closing = id_of(&beside);
+    drop(beside);
+    host.close_window(closing);
+    hears(&mut rt, &[]);
+
+    // What a connector asks is told; what the model asks is a part of its turn.
+    let asks = |id: &str, metadata: Value| {
+        let field = json!({ "key": "city", "type": "string", "title": "City" });
+        let form =
+            json!({ "id": id, "sessionID": second, "title": "Where to?", "fields": [field], "metadata": metadata });
+        world.engine.state().publish("form.created", &json!({ "form": form }), "");
+    };
+    asks("frm_1", json!({}));
+    asks("frm_2", json!({ "kind": "mcp-elicitation", "server": "travel" }));
+    hears(&mut rt, &[(&second, waits(ChatWaits::Answer("Where to?".into()), "frm_2"))]);
+
+    sign_out_by_menu(&mut rt);
+    until(&mut rt, "the sign-out", |rt| production::account_of(host_of(rt)).is_none());
+    hears(&mut rt, &[(&second, ChatNews::Left(ChatLeft::SignedOut))]);
     quit(host, vec![rt]);
 }
 

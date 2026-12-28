@@ -59,7 +59,7 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
-    Helper, Looked, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
+    Helper, Looked, NewsOfChat, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
     SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -241,6 +241,10 @@ pub trait EngineLivePort: Send + Sync {
     /// Returns whether it was sent; nothing answers it.
     fn package_file_opened(&self, _open: PackageLanguageOpen) -> bool {
         false
+    }
+    /// Has the plugins in the engine hear `news` of a chat. Nobody waits for what they do about it.
+    fn plugins_hear(&self, news: &NewsOfChat) {
+        self.connection().map(|connection| connection.plugins_hear(news));
     }
 }
 
@@ -2177,6 +2181,14 @@ impl LazyEngine {
         let told = running
             .and_then(|engine| self.on_live_of(engine, "extensions.language", |live| live.package_file_opened(open)));
         told.unwrap_or(false)
+    }
+
+    /// Has the plugins in the interactive engine, if one runs, hear `news` of its chats. See
+    /// [`EngineLivePort::plugins_hear`].
+    pub fn plugins_hear(&self, news: &[NewsOfChat]) {
+        if let Some(live) = self.running_generation().and_then(|engine| self.live_of(engine)) {
+            news.iter().for_each(|news| live.plugins_hear(news));
+        }
     }
 
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not

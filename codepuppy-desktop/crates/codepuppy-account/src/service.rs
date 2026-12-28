@@ -269,6 +269,8 @@ struct State {
     byok_known: bool,
     /// The store refused what `byok` says last: it still has what was there before.
     byok_behind: bool,
+    /// Since when every credential is gone, if the user had them all removed.
+    forgotten: Option<AccountEpoch>,
     env_secrets: AllowedEnvSecrets,
     env_known: bool,
     /// Under which names of the environment the key of a provider may stand.
@@ -483,6 +485,7 @@ impl AccountService {
                 byok: ByokKeyTable::default(),
                 byok_known: false,
                 byok_behind: false,
+                forgotten: None,
                 env_secrets: AllowedEnvSecrets::default(),
                 env_known: false,
                 environment_keys: Vec::new(),
@@ -809,6 +812,7 @@ impl AccountService {
     pub fn forget_all_credentials_by(&self, remove: impl Fn(CredentialSlot) -> Persisted) -> Applied {
         let mut state = self.state();
         state.next_epoch();
+        state.forgotten = Some(state.epoch);
         self.settled.notify_all();
         state.identity = None;
         state.auth = AuthState::SignedOut;
@@ -1218,6 +1222,13 @@ impl AccountService {
         }
         self.renew(gateway, epoch, held)?;
         Ok(ask()?.0?)
+    }
+
+    /// Applies `command` to the keys of the user, asked for under `asked`. They are the user's whoever is signed in, but
+    /// nothing comes back that was asked for before every credential was removed: then it is `None`, and not applied.
+    pub fn apply_to_keys(&self, asked: AccountEpoch, command: Command) -> Option<Result<Applied, DomainError>> {
+        let is_over = self.state().forgotten.is_some_and(|since| asked < since);
+        (!is_over).then(|| self.apply(command))
     }
 
     /// Applies a synchronous request. Key and secret edits are persisted first and committed

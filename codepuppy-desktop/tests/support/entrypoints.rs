@@ -997,6 +997,9 @@ pub struct EngineState {
     pub folders: Vec<CanonicalDirectory>,
     /// Its connectors by name, with the state each is in.
     pub connectors: BTreeMap<String, &'static str>,
+    /// Those it was told to add, each with the folders it was told that for: it lists one there and nowhere else
+    /// (`makeLocationNode` in `packages/core/src/mcp/index.ts`).
+    pub added: BTreeSet<(String, String)>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
     pub local: BTreeSet<String>,
     /// Those that do not start, each with what it says of that.
@@ -1253,10 +1256,15 @@ impl Engine {
                     }
                     listed
                 };
-                data(state.connectors.iter().map(row).collect())
+                let is_added = |name: &str| state.added.iter().any(|(added, _)| added == name);
+                let is_here = |name: &String| state.added.contains(&(name.clone(), asked.query.clone()));
+                let listed = state.connectors.iter().filter(|(name, _)| is_here(name) || !is_added(name));
+                data(listed.map(row).collect())
             }
             ("PUT", ["experimental", "mcp", name]) => {
-                state.connectors.insert((*name).to_owned(), "needs_auth");
+                let is_signed_in = state.sign_ins.values().any(|of| of == name);
+                state.connectors.insert((*name).to_owned(), if is_signed_in { "connected" } else { "needs_auth" });
+                state.added.insert(((*name).to_owned(), asked.query.clone()));
                 Reply::Json(204, Value::Null)
             }
             ("POST", ["experimental", "mcp", name, "connect"]) => {

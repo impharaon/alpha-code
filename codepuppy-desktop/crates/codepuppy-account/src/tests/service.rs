@@ -556,6 +556,27 @@ fn key_and_secret_edits_commit_only_after_they_are_stored() {
     assert!(h.service.env_secret(&name).is_none());
 }
 
+/// The keys are the user's whoever is signed in, until every credential is removed: what was typed before that is not
+/// stored after it, and what is typed afterwards is.
+#[test]
+fn a_key_typed_before_every_credential_went_does_not_come_back() {
+    let h = harness();
+    let provider = ProviderId::new("deepseek").unwrap();
+    let typed = || Command::SetByokKey { provider: provider.clone(), api_key: secret("sk-late") };
+    let has_key = || h.service.byok_key(&provider).is_some();
+    let asked = h.service.current_epoch();
+    h.service.sign_out();
+    let after_a_sign_out = (h.service.apply_to_keys(asked, typed()).is_some(), has_key());
+    let asked = h.service.current_epoch();
+    h.service.forget_all_credentials();
+    let after_a_clear = (h.service.apply_to_keys(asked, typed()).is_some(), has_key());
+    let typed_again = h.service.apply_to_keys(h.service.current_epoch(), typed()).is_some();
+    assert_eq!(
+        (after_a_sign_out, after_a_clear, (typed_again, has_key())),
+        ((true, true), (false, false), (true, true))
+    );
+}
+
 /// Its service was stored with the new address before: the key is in force, the store is said to have refused it, and
 /// the next reconciliation stores it. What an operation before it left staged does not come back over it.
 #[test]

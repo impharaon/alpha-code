@@ -54,6 +54,22 @@ pub enum Reach {
     Address(String),
 }
 
+/// The port of the server on this computer that `url` is the address of; `None` for any other address.
+pub(crate) fn own_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let standard = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let address = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = match address.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
+        _ => (address, standard),
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]").then_some(port)
+}
+
 /// One part of a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentFacts {
@@ -242,6 +258,15 @@ impl PackageFacts {
             files: files().filter_map(digest).collect(),
             components: list(of("/entries")).filter_map(|entry| ComponentFacts::of(entry, &tree)).collect(),
         }
+    }
+
+    /// Whether a part of it is a service somewhere else than on this computer; `None` for a package without parts.
+    pub fn is_hosted(&self) -> Option<bool> {
+        let is_elsewhere = |part: &ComponentFacts| match &part.reach {
+            Some(Reach::Address(address)) => own_port(address).is_none(),
+            _ => part.kind == LedgerEntryKind::Cloud,
+        };
+        (!self.components.is_empty()).then(|| self.components.iter().any(is_elsewhere))
     }
 }
 

@@ -168,7 +168,7 @@ impl RemovalTracker {
 /// What the user of this app agreed to of an install.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InstallConsent {
-    /// Nothing: a chat asks for it, and a card an engine showed is no agreement this app knows of.
+    /// Nothing: an engine asks for it, and the user allowed it on no card of this app.
     None,
     /// The package, by asking for it here. They were not told that it runs code of its own.
     Package,

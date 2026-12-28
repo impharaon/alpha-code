@@ -11,6 +11,7 @@ use crate::primitives::{AmbiguousCause, MutationFailure};
 
 mod comments;
 mod elicitation;
+mod installs;
 
 pub use comments::{ChangeSide, CommentId, CommentedLine, SentComment};
 pub use elicitation::{
@@ -18,6 +19,7 @@ pub use elicitation::{
     ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,
     ElicitationTextFormat, ElicitationTextRules, ElicitationValue, NonFiniteNumber,
 };
+pub use installs::{InstallCall, InstallStage};
 
 /// How a prompt joins the session queue. Ordinary sends are always `Queue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

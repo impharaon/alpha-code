@@ -345,8 +345,10 @@ pub fn left_behind(made: Vec<Made>, presence: &dyn Fn(ContainerOwner) -> OwnerPr
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockerState {
     Answers,
-    /// It is here, or nobody could say that it is not, and does not answer.
+    /// It is here, and does not answer.
     Stopped,
+    /// It does not answer, and nobody could say whether it is here.
+    Unclear,
     Missing,
 }
 
@@ -355,20 +357,22 @@ impl DockerState {
     /// application is here, `None` when that could not be read.
     pub fn of(answers: bool, has_place: bool, is_installed: impl FnOnce() -> Option<bool>) -> Self {
         if answers {
-            Self::Answers
-        } else if has_place || is_installed() != Some(false) {
-            Self::Stopped
-        } else {
-            Self::Missing
+            return Self::Answers;
+        }
+        match has_place.then_some(true).or_else(is_installed) {
+            Some(true) => Self::Stopped,
+            Some(false) => Self::Missing,
+            None => Self::Unclear,
         }
     }
 }
 
 /// Whether Docker may be opened for a start. The first one that needs it opens it (`connector-local-reach` C-2). What
 /// the user closed after it `has_answered` stays closed for what the engine starts by itself: only a use of the
-/// connector or a test opens it again, which `is_asked_for` says.
-pub const fn may_open(is_asked_for: bool, has_answered: bool) -> bool {
-    is_asked_for || !has_answered
+/// connector or a test opens it again, which `is_asked_for` says. Nor does the engine by itself open one that is
+/// not known to be here.
+pub const fn may_open(state: DockerState, is_asked_for: bool, has_answered: bool) -> bool {
+    is_asked_for || (matches!(state, DockerState::Stopped) && !has_answered)
 }
 
 #[cfg(test)]
@@ -505,9 +509,8 @@ mod tests {
     fn docker_that_does_not_answer_is_told_from_docker_that_is_not_here() {
         assert_eq!(DockerState::of(true, true, || panic!("it answers")), DockerState::Answers);
         assert_eq!(DockerState::of(false, true, || panic!("it has been here")), DockerState::Stopped);
-        for is_installed in [Some(true), None] {
-            assert_eq!(DockerState::of(false, false, || is_installed), DockerState::Stopped);
-        }
+        assert_eq!(DockerState::of(false, false, || Some(true)), DockerState::Stopped);
+        assert_eq!(DockerState::of(false, false, || None), DockerState::Unclear);
         assert_eq!(DockerState::of(false, false, || Some(false)), DockerState::Missing);
     }
 }

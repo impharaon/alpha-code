@@ -264,6 +264,7 @@ impl HostCore {
             models,
             lists: self.models.service.catalog_facts(),
             keys: &self.models.keys,
+            own_list: self.models.custom_list(),
             tests: &part.providers.tests,
             platform_trouble: self.models.service.platform_trouble(),
             platform_at: self.models.service.platform_at(),
@@ -273,14 +274,14 @@ impl HostCore {
             refused: state.parts.settings().refusal(settings),
         };
         let catalog = I18nCatalog::new(state.summary.locale);
+        let page = providers_binding::props(&facts, &catalog);
         ProvidersProps {
-            is_reading: !self.start.account_known(),
-            is_damaged: self.models.custom_list() == CustomListState::Damaged,
+            is_reading: page.is_reading || !self.start.account_known(),
             platform: providers_binding::platform(&facts, &part.providers.query, &catalog),
             dialog: part
                 .form()
                 .map(|form| providers_binding::dialog(&facts, form.clone(), part.providers.typed.as_ref(), &catalog)),
-            ..providers_binding::props(&facts, &catalog)
+            ..page
         }
     }
 }

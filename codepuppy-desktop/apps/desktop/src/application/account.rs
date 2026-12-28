@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use codepuppy_account::wallet_flow::EpochWipePlan;
 use codepuppy_account::{
-    AccountOrigin, AccountStatusV1, AuthState, CredentialGeneration, Edition, ServiceAt, SignInChange, SignInLeft,
-    SignInOutcome,
+    AccountOrigin, AccountStatusV1, AuthState, CredentialGeneration, Edition, RestoredAccount, ServiceAt, SignInChange,
+    SignInLeft, SignInOutcome,
 };
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
@@ -47,7 +47,6 @@ struct AccountHost {
     gateway: Arc<dyn AccountGateway>,
     secrets: Arc<dyn SecretSource>,
     process: codepuppy_account::ProcessEndpointOverrides,
-    unreadable: Vec<LayoutKey>,
 }
 
 /// The account scope (`LifecycleScope::Account`): the identity, the epoch every subscriber was last
@@ -77,8 +76,7 @@ pub(super) struct AccountStart {
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) tier: codepuppy_account::EnvironmentTier,
     pub(super) epoch: AccountEpoch,
-    pub(super) restored: codepuppy_account::RestoredAccount,
-    pub(super) unreadable: Vec<LayoutKey>,
+    pub(super) restored: RestoredAccount,
     pub(super) settings: Arc<DesktopSettings>,
     pub(super) process: codepuppy_account::ProcessEndpointOverrides,
     pub(super) link: Option<Arc<crate::composition::account_link::AccountLink>>,
@@ -107,7 +105,7 @@ impl AccountScope {
     /// The persisted identity is restored first: every other domain starts at the account epoch it settles
     /// on, so nothing is built for an account that is already gone.
     pub(super) fn start(parts: AccountStart) -> Self {
-        let AccountStart { restored, unreadable, settings, process, tier, link, gateway, secrets, .. } = parts;
+        let AccountStart { restored, settings, process, tier, link, gateway, secrets, .. } = parts;
         let mut published_epoch = parts.epoch;
         let mut published_account = None;
         let (credentials, clock) = (parts.credentials, parts.clock);
@@ -121,7 +119,7 @@ impl AccountScope {
                 let service = Arc::clone(&service);
                 link.bind(AccountFactsSource { service, settings, registry, tier, process: process.clone() });
             }
-            AccountHost { service, gateway, secrets, process, unreadable }
+            AccountHost { service, gateway, secrets, process }
         });
         Self {
             host,
@@ -188,8 +186,7 @@ impl AccountScope {
 
     /// Whether nobody is signed in because what is stored of the sign-in could not be read.
     pub(super) fn is_sign_in_unreadable(&self) -> bool {
-        let is_unread = |account: &AccountHost| account.unreadable.contains(&LayoutKey::Auth);
-        self.host.as_ref().is_some_and(is_unread) && self.signed_in().is_none()
+        self.service().is_some_and(|service| service.is_sign_in_unread())
     }
 
     /// The region the next sign-in uses.
@@ -296,7 +293,7 @@ enum AccountChange {
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored { unreadable: Vec<LayoutKey> },
+    Restored,
     Pending,
     SignedOut { left: Option<SignInLeft> },
     SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
@@ -364,9 +361,9 @@ impl HostCore {
         self.note_restore("stored-sign-in");
         let source = files.clone();
         let queued = self.queue(AccountScope::change_job(None, move || {
-            let report = source.read_restored();
-            service.restore_signed_in(report.restored);
-            Ok(AccountDone::Restored { unreadable: report.unreadable })
+            let found = source.read_restored();
+            service.restore_signed_in(RestoredAccount { unreadable: found.unreadable, ..found.restored });
+            Ok(AccountDone::Restored)
         }));
         if queued.is_err() {
             self.start.account_due(files);
@@ -377,14 +374,13 @@ impl HostCore {
     /// Takes over how a change of the sign-in ended and tells every subscriber.
     fn account_ended(&mut self, ended: Result<AccountDone, HostError>) -> Result<Option<LinkOutcome>, HostError> {
         self.kernel.redraw();
-        let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
+        let Some(account) = self.account.host.as_ref() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
-        let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
+        let restored = matches!(ended, Ok(AccountDone::Restored));
         let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
             Ok(AccountDone::Pending) => return Ok(None),
-            Ok(AccountDone::Restored { unreadable }) => {
-                account.unreadable = unreadable;
+            Ok(AccountDone::Restored) => {
                 // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
                 self.account.wipe.mark_due();
                 None
@@ -451,7 +447,8 @@ impl HostCore {
         frame: &AccountFrame,
         locale: Locale,
     ) -> feature_account::ViewProps {
-        account_binding::page_props(frame.reading.as_ref(), self.start.account_known(), &self.account.reads, locale)
+        let (known, is_unread) = (self.start.account_known(), self.account.is_sign_in_unreadable());
+        account_binding::page_props(frame.reading.as_ref(), known, is_unread, &self.account.reads, locale)
     }
 
     /// The account page a press in `window` was made on, or what it shows now where it was never drawn.
@@ -609,7 +606,7 @@ impl DesktopHost {
 
     /// Credential files that existed at start but could not be read; left as they are.
     pub fn unreadable_credentials(&self) -> Vec<LayoutKey> {
-        self.core.borrow().account.host.as_ref().map(|account| account.unreadable.clone()).unwrap_or_default()
+        self.core.borrow().account.service().map(|service| service.unreadable()).unwrap_or_default()
     }
 
     /// Re-publishes the account domain's state after an adapter changed it (a renewal settled,

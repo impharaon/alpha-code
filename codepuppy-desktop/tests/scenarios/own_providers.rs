@@ -959,6 +959,72 @@ fn what_another_program_wrote_into_the_endpoints_is_there_when_the_page_is_opene
     world.nothing_left_this_computer();
 }
 
+/// The key store is locked as the application starts: nobody can read which keys there are, so none is told as missing,
+/// and the next look at the page has them.
+#[test]
+fn keys_that_cannot_be_read_are_not_told_as_missing_and_are_there_with_the_next_look() {
+    let world = World::new("providers-unread-keys");
+    let host = world.start();
+    let mut rt = window(&host);
+    opens_dialog(&mut rt, ADD);
+    fill(&mut rt, TYPED_KEY, NEW_KEY);
+    saves(&mut rt);
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let locked = |is_so| world.keys.locked.store(is_so, Ordering::SeqCst);
+    let unread = text(Message::AppRecordUnreadable);
+    locked(true);
+    let host = world.start();
+    let mut rt = window(&host);
+    until(&mut rt, "the page", |rt| element(rt, ADD).is_some());
+    let seen = (says_now(&rt, unread), says_now(&rt, text(Message::ProvidersEmpty)));
+    assert_eq!(seen, (true, false), "{}", page(&rt));
+
+    // A service of the user is there, only its key is not.
+    write_endpoints(&world, &json!([endpoint("lab", "Lab", "https://lab.example.com/v1")]));
+    press(&mut rt, "settings/tab-general");
+    show_providers(&mut rt);
+    until_says(&mut rt, "Lab");
+    assert!(!says_now(&rt, text(Message::ProvidersNeedsKey)), "{}", page(&rt));
+
+    locked(false);
+    press(&mut rt, "settings/tab-general");
+    show_providers(&mut rt);
+    until_says(&mut rt, "••••••••0002");
+    assert!(says_now(&rt, text(Message::ProvidersNeedsKey)), "now it is known that this one has none");
+    assert!(!says_now(&rt, unread), "{}", page(&rt));
+    assert!(offered(&host, &rt).contains(&"deepseek-byok/deepseek-flash".to_owned()));
+    world.nothing_left_this_computer();
+}
+
+/// The file of the services of the user cannot be read: that is said, and not that there are none.
+#[cfg(unix)]
+#[test]
+fn services_that_cannot_be_read_are_not_told_as_none() {
+    let world = World::new("providers-unread-list");
+    write_endpoints(&world, &json!([endpoint("lab", "Lab", "https://lab.example.com/v1")]));
+    let path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders));
+    allow(&path, 0o000);
+    let host = world.start();
+    let mut rt = window(&host);
+    until(&mut rt, "the page", |rt| element(rt, ADD).is_some());
+    let unread = text(Message::AppRecordUnreadable);
+    for _ in 0..2 {
+        let seen = (says_now(&rt, unread), says_now(&rt, text(Message::ProvidersEmpty)));
+        assert_eq!(seen, (true, false), "{}", page(&rt));
+        press(&mut rt, "settings/tab-general");
+        show_providers(&mut rt);
+        refresh(&mut rt);
+    }
+
+    allow(&path, 0o600);
+    press(&mut rt, "settings/tab-general");
+    show_providers(&mut rt);
+    until_says(&mut rt, "lab.example.com");
+    assert!(!says_now(&rt, unread), "{}", page(&rt));
+}
+
 type RawDiskState = (Vec<(String, String, Vec<String>)>, Vec<(String, String, String)>, bool);
 
 fn raw_disk_state(world: &World, credentials: &codepuppy_storage::CredentialFileStore) -> RawDiskState {

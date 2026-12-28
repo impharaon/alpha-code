@@ -533,9 +533,22 @@ pub struct EnvironmentKey {
     pub exported: Option<Redacted<String>>,
 }
 
+/// How many of the stored keys could be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoredKeys {
+    /// All there are, or none is stored.
+    #[default]
+    Read,
+    /// One that is missing may be among those that could not.
+    PartlyRead,
+    /// None: whether there are any is not known.
+    Unread,
+}
+
 /// Which providers the user has a key of, and nothing of the keys themselves but their marks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ByokKeyStatus {
+    pub stored: StoredKeys,
     /// The revision this is true of; a status of a lower one is out of date.
     pub revision: CredentialRevision,
     /// The providers the application knows, by display id (`deepseek`).

@@ -28,7 +28,16 @@ pub enum MenuAccount {
     /// Not read yet: that is not signed out.
     Reading,
     SignedOut,
+    /// Nobody is signed in, as what is stored of it could not be read.
+    Unread,
     SignedIn,
+}
+
+impl MenuAccount {
+    /// Whether somebody can sign in here.
+    const fn is_nobody(self) -> bool {
+        matches!(self, Self::SignedOut | Self::Unread)
+    }
 }
 
 /// What the account has, and how much of it went lately.
@@ -75,6 +84,7 @@ impl MenuProps {
         let nameless = match self.account {
             MenuAccount::Reading => Message::AccountMenuReading,
             MenuAccount::SignedOut => Message::AccountSignedOut,
+            MenuAccount::Unread => Message::AccountMenu,
             MenuAccount::SignedIn => Message::AccountMenuSignedIn,
         };
         Who::new(self.name.as_deref().filter(|_| self.account == MenuAccount::SignedIn), nameless)
@@ -144,6 +154,7 @@ fn head(props: &MenuProps) -> Node {
     let under = match props.account {
         MenuAccount::Reading => None,
         MenuAccount::SignedOut => Some(Message::AccountMenuSignedOut),
+        MenuAccount::Unread => Some(Message::AppRecordUnreadable),
         MenuAccount::SignedIn => Some(Message::AccountMenuPlatform),
     };
     let name = Text::new("account/menu-name", who.name.clone()).strong().one_line();
@@ -203,7 +214,7 @@ fn panel(props: &MenuProps) -> Vec<Node> {
     let is_signed_in = props.account == MenuAccount::SignedIn;
     let inset = |key: &'static str, node: Node| Stack::column(key).padding([0, 4, 8, 4]).child(node).into();
     let mut top = vec![head(props)];
-    if props.account == MenuAccount::SignedOut {
+    if props.account.is_nobody() {
         let sign_in = Button::primary("account/menu-sign-in", Message::AccountMenuSignIn).sm().wide();
         top.push(inset("account/menu-door", sign_in.icon(IconName::User).press(Command::AccountSignIn).into()));
     }
@@ -269,8 +280,9 @@ pub fn intent_action(props: &MenuProps, intent: UiIntent) -> Option<MenuAction> 
         _ => match Command::from_id_str(id) {
             Some(Command::SurfaceSettings) => Some(MenuAction::ShowSettings),
             Some(Command::CheckForUpdates) => Some(MenuAction::CheckForUpdates),
-            Some(Command::AccountSignIn) => (props.account == MenuAccount::SignedOut)
-                .then_some(MenuAction::Account(FeatureAction::SignIn(props.edition))),
+            Some(Command::AccountSignIn) => {
+                props.account.is_nobody().then_some(MenuAction::Account(FeatureAction::SignIn(props.edition)))
+            }
             Some(Command::AccountSignOut) => {
                 is_signed_in.then_some(MenuAction::Account(FeatureAction::SignOut { epoch }))
             }

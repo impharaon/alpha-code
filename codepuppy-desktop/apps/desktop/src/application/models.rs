@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codepuppy_account::{ByokKeyStatus, PlatformPurposeScope, ServiceAt, TokenPurpose};
+use codepuppy_account::{ByokKeyStatus, PlatformPurposeScope, ServiceAt, StoredKeys, TokenPurpose};
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
@@ -848,7 +848,8 @@ impl HostCore {
         }
         let Some(account) = self.account.service() else { return };
         self.models.keys = account.byok_status();
-        if self.server.engine().is_some() {
+        // Which there are stays what it was while nobody could read them.
+        if self.server.engine().is_some() && self.models.keys.stored != StoredKeys::Unread {
             let configured = self.models.keys.configured.clone();
             self.models.apply(ModelsCommand::ConfiguredByokChanged(configured)).ok();
         }
@@ -1361,6 +1362,15 @@ impl HostCore {
     }
 
     pub(super) fn look_at_endpoints(&mut self) {
+        let is_unread = self.models.keys.stored != StoredKeys::Read;
+        if let Some(service) = self.account.service().cloned().filter(|_| is_unread) {
+            let read = move || {
+                let before = service.byok_status();
+                service.ensure_keys_known().is_ok() && service.byok_status() != before
+            };
+            let tell = |changed| ModelsEffect::KeysChanged { changed, register: false };
+            self.submit(told(LaneName::Account, read, false, tell)).ok();
+        }
         let Some(ticket) = self.models.begin_endpoints_read() else { return };
         let store = self.models.endpoint_store.clone();
         let read = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
@@ -1398,6 +1408,8 @@ impl HostCore {
             byok_providers: self.models.byok_rows(self.start.account_known()),
             form: state.parts.models().form.clone(),
             is_custom_damaged: self.models.custom_list() == CustomListState::Damaged,
+            is_unread: self.models.custom_list() == CustomListState::Unreadable
+                || self.models.keys.stored != StoredKeys::Read,
             ..models_binding::picker_props(models, &state.parts.models().picker_query)
         });
         props

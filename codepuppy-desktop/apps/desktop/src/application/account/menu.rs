@@ -54,6 +54,7 @@ impl HostCore {
         account_binding::menu_props(
             frame.reading.as_ref(),
             self.start.account_known(),
+            self.account.is_sign_in_unreadable(),
             frame.epoch,
             &self.account.reads,
             state.summary.locale,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{
-    DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
+    DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -441,7 +441,7 @@ impl Composition {
             ids,
             credentials: Box::new(self.credentials.clone()),
             credential_files: self.credentials.clone(),
-            restored: report.map(|report| (report.restored, report.unreadable)),
+            restored: report.map(|found| RestoredAccount { unreadable: found.unreadable, ..found.restored }),
             tier,
             process_endpoints,
             gateway,
@@ -727,7 +727,7 @@ pub(crate) struct HostParts {
     pub credential_files: CredentialFileStore,
     /// What the credential files held at start, and the ones that exist but could not be read (kept
     /// as they are); `None` when they are read after the first frame.
-    pub restored: Option<(RestoredAccount, Vec<LayoutKey>)>,
+    pub restored: Option<RestoredAccount>,
     pub tier: EnvironmentTier,
     pub process_endpoints: ProcessEndpointOverrides,
     pub gateway: Arc<dyn AccountGateway>,

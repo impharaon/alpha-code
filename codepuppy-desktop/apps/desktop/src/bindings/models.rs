@@ -146,23 +146,16 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
         recovery: recovery(models),
         custom_providers: models
             .custom_providers
-            .as_ref()
-            .map(|providers| {
-                providers
-                    .entries()
-                    .iter()
-                    .map(|entry| feature_models::CustomProviderRow {
-                        provider_id: entry.provider_id.clone(),
-                        display_name: entry.display_name.clone(),
-                        enabled: entry.enabled,
-                    })
-                    .collect()
+            .iter()
+            .flat_map(|providers| providers.entries())
+            .map(|entry| feature_models::CustomProviderRow {
+                provider_id: entry.provider_id.clone(),
+                display_name: entry.display_name.clone(),
+                enabled: entry.enabled,
             })
-            .unwrap_or_default(),
-        // Which of them have a key, and what the window typed; the shell adds both.
-        byok_providers: Vec::new(),
-        form: None,
-        is_custom_damaged: false,
+            .collect(),
+        // Which of them have a key, what the window typed and what could not be read; the shell adds it.
+        ..feature_models::PickerProps::default()
     }
 }
 

@@ -360,6 +360,7 @@ fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
         byok,
         env_secrets: AllowedEnvSecrets::default(),
         discovery: Some(found("https://restored.test")),
+        unreadable: Vec::new(),
     };
 
     let h = harness();
@@ -1287,6 +1288,7 @@ fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_trac
             byok,
             env_secrets,
             discovery: Some(found("https://cleared-discovery.test")),
+            unreadable: Vec::new(),
         }
     };
 

@@ -166,6 +166,7 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
     let states = [
         AccountViewState::Reading,
         AccountViewState::SignedOut,
+        AccountViewState::Unread,
         AccountViewState::SigningInPkce { state_hint: String::from("K7QF-2M") },
         AccountViewState::SigningInPkce { state_hint: String::new() },
         AccountViewState::SignedIn(Box::new(account())),
@@ -187,6 +188,7 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
     let menus = [
         menu(MenuAccount::Reading, None),
         menu(MenuAccount::SignedOut, None),
+        menu(MenuAccount::Unread, None),
         menu(MenuAccount::SignedIn, None),
         menu(MenuAccount::SignedIn, Some(plan())),
         MenuProps { is_open: false, summary: None, is_copied: true, ..menu(MenuAccount::SignedIn, None) },
@@ -206,6 +208,20 @@ fn whoever_is_signed_out_gets_one_way_in() {
     assert_eq!(label(&rt, "account/signed-out"), "登录后可以查看账户与用量");
     assert_eq!(label(&rt, "account/sign-in"), "登录");
     assert_eq!(asks(&props, "account/sign-in"), Some(FeatureAction::SignIn(AccountEditionChoice::Intl)));
+}
+
+/// What is stored of the sign-in could not be read: that is said where the way in is, on the page and in the menu.
+#[test]
+fn a_sign_in_that_cannot_be_read_is_said_beside_the_way_in() {
+    let props = props(AccountViewState::Unread);
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert!(rt.find("account/unread").is_some());
+    assert_eq!(asks(&props, "account/sign-in"), Some(FeatureAction::SignIn(AccountEditionChoice::Intl)));
+    let menu = menu(MenuAccount::Unread, None);
+    let sign_in = MenuAction::Account(FeatureAction::SignIn(menu.edition));
+    assert_eq!(menu_asks(&menu, "account/menu-sign-in"), Some(sign_in));
+    let rt = runtime(foot(&menu), Locale::ZhCn);
+    assert!(rt.find("account/sign-out").is_none(), "nobody is signed in");
 }
 
 #[test]

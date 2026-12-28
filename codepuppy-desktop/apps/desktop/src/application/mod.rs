@@ -421,7 +421,7 @@ impl DesktopHost {
             // Whether someone is signed in is not known until the credential files are read.
             facts.verified = false;
         }
-        let (restored, unreadable) = restored.unwrap_or_default();
+        let restored = restored.unwrap_or_default();
         let is_restoring = restored.auth.is_some();
         // The identity settles first; every scope below starts under it.
         let account = AccountScope::start(AccountStart {
@@ -430,7 +430,6 @@ impl DesktopHost {
             tier,
             epoch: facts.epoch,
             restored,
-            unreadable,
             settings: Arc::clone(&settings),
             process: process_endpoints,
             link: account_link,

@@ -70,6 +70,7 @@ pub fn account_name(snapshot: &AccountSnapshot) -> Option<String> {
 pub(crate) fn page_props(
     reading: Option<&AccountReading>,
     known: bool,
+    is_unread: bool,
     reads: &AccountReads,
     locale: Locale,
 ) -> ViewProps {
@@ -78,7 +79,10 @@ pub(crate) fn page_props(
     let state = if reading.is_some() && shown.is_none() {
         AccountViewState::Reading
     } else {
-        state(shown.map(|r| &r.snapshot), shown.and_then(|r| r.pending_nonce.as_deref()), shown_reads, locale)
+        match state(shown.map(|r| &r.snapshot), shown.and_then(|r| r.pending_nonce.as_deref()), shown_reads, locale) {
+            AccountViewState::SignedOut if is_unread => AccountViewState::Unread,
+            state => state,
+        }
     };
     let edition = reading.map(|r| choice_of(r.chosen_edition)).unwrap_or_default();
     ViewProps { state, edition }
@@ -89,6 +93,7 @@ pub(crate) fn page_props(
 pub(crate) fn menu_props(
     reading: Option<&AccountReading>,
     known: bool,
+    is_unread: bool,
     epoch: AccountEpoch,
     reads: &AccountReads,
     locale: Locale,
@@ -101,6 +106,7 @@ pub(crate) fn menu_props(
     let account = match shown {
         None if reading.is_some() => MenuAccount::Reading,
         Some(snapshot) if snapshot.summary.is_some() => MenuAccount::SignedIn,
+        _ if is_unread => MenuAccount::Unread,
         _ => MenuAccount::SignedOut,
     };
     MenuProps {

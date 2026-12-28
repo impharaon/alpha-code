@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
@@ -28,7 +29,7 @@ use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
     CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
-    PkceChallengeState, PlatformPurposeScope, ServiceAt, TokenPurpose,
+    PkceChallengeState, PlatformPurposeScope, ServiceAt, StoredKeys, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
@@ -76,6 +77,8 @@ pub struct RestoredAccount {
     pub byok: ByokKeyTable,
     pub env_secrets: AllowedEnvSecrets,
     pub discovery: Option<DiscoveredEndpoints>,
+    /// Which records are there and could not be read. They stay as they are.
+    pub unreadable: Vec<LayoutKey>,
 }
 
 /// A stored sign-in that is over and could not be removed.
@@ -270,6 +273,8 @@ struct State {
     env_known: bool,
     /// Under which names of the environment the key of a provider may stand.
     environment_keys: Vec<EnvironmentKey>,
+    /// Which stored records nobody could read at the start.
+    unreadable: Vec<LayoutKey>,
     status: Option<AccountStatusV1>,
     /// The renewal that is open. It brings every credential of the account anew, and the issuer takes the refresh
     /// credential once: there is no second one beside it.
@@ -481,6 +486,7 @@ impl AccountService {
                 env_secrets: AllowedEnvSecrets::default(),
                 env_known: false,
                 environment_keys: Vec::new(),
+                unreadable: Vec::new(),
                 status: None,
                 renewal: None,
                 next_ticket: 0,
@@ -645,9 +651,10 @@ impl AccountService {
     /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
     /// A restored identity continues under the newer of its stored epoch and the current one.
     pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
-        let RestoredAccount { auth, over_before, auth_is_over, pending_sign_in, byok, env_secrets, discovery } =
-            restored;
+        let RestoredAccount { auth, over_before, auth_is_over, pending_sign_in, byok, env_secrets, .. } = restored;
+        let discovery = restored.discovery;
         let mut state = self.state();
+        state.unreadable = restored.unreadable;
         if !state.auth_known && state.identity.is_none() && state.auth == AuthState::SignedOut {
             let settles_auth = auth.is_some() || over_before.is_some() || auth_is_over;
             if let Some(over) = over_before {
@@ -1265,6 +1272,18 @@ impl AccountService {
         }
     }
 
+    /// Which stored records nobody could read at the start.
+    pub fn unreadable(&self) -> Vec<LayoutKey> {
+        self.state().unreadable.clone()
+    }
+
+    /// Whether nobody is signed in only as what is stored of it could not be read: nobody signed in, signed out or
+    /// cleared it since.
+    pub fn is_sign_in_unread(&self) -> bool {
+        let state = self.state();
+        !state.auth_known && state.unreadable.contains(&LayoutKey::Auth)
+    }
+
     /// Whether stored provider and service keys are known in memory.
     pub fn are_keys_known(&self) -> bool {
         self.state().byok_known
@@ -1362,7 +1381,13 @@ impl AccountService {
             keys.map(|(provider, (source, key))| (provider, KeyMark::of(source, key))).collect();
         let services =
             state.byok.services().map(|(service, key)| (service.clone(), KeyMark::of(KeySource::Saved, key)));
+        let is_unread = state.unreadable.contains(&LayoutKey::ByokKeys);
         ByokKeyStatus {
+            stored: match (is_unread, state.byok_known) {
+                (true, false) => StoredKeys::Unread,
+                (true, true) if !state.byok.unread().is_none() => StoredKeys::PartlyRead,
+                _ => StoredKeys::Read,
+            },
             revision: state.revision,
             configured: marks.keys().cloned().collect(),
             marks,

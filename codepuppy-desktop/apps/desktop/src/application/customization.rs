@@ -1703,6 +1703,11 @@ impl HostCore {
         result
     }
 
+    /// The page of `window` as it is now, whichever page it shows.
+    pub(super) fn customization_page(&self, window: WindowId) -> Option<feature_customization::ViewProps> {
+        Some(self.customization_props(window, self.windows.get(&window)?))
+    }
+
     pub(super) fn customization_props(
         &self,
         window: WindowId,
@@ -6932,10 +6937,17 @@ mod tests {
         assert_eq!(both(&rt), ["zi tizi ti", ""], "a secret one keeps no dots");
 
         compose(&mut rt, option_input(0));
-        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other)).unwrap();
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other.clone())).unwrap();
         system_ended(&mut rt);
         settle(&mut rt);
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "the other package was never typed for");
+        // Nor by a key that comes before its dialog is drawn.
+        act(&mut rt, CustomizationAction::OpenOptions(own.clone()));
+        press_only(&mut rt, option_input(0));
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other)).unwrap();
+        rt.key(KeyEvent { key: Key::Text(String::from("x")), mods: Mods::NONE });
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "it was typed for the first one");
         act(&mut rt, CustomizationAction::OpenOptions(own));
         compose(&mut rt, option_input(0));
         press(&mut rt, "customization/options-cancel");

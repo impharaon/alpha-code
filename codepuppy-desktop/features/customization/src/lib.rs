@@ -14,6 +14,7 @@ mod builtin;
 mod card;
 pub mod cloud_task;
 mod detail;
+mod field;
 mod foreign;
 mod list;
 mod options;
@@ -21,6 +22,7 @@ mod prompt;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use card::{installed_key, offer_key, part_key};
+pub use field::NumberedField;
 pub use foreign::{
     FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, FOREIGN_TOGGLE, ForeignImportView, ForeignPhase, ForeignRowStatus,
     ForeignRowView, foreign_check_key, foreign_row_key,

@@ -110,7 +110,13 @@ impl PlayedDocker {
 impl PlayedDocker {
     /// The user quits it: what runs ends. The one they open later at the same place still has it all.
     pub fn quits(self) -> State {
-        let mut state = std::mem::take(&mut *self.state());
+        let mut state = {
+            let mut shared = self.state();
+            let state = std::mem::take(&mut *shared);
+            // Whoever hears that something ended gets no answer from it any more.
+            shared.ended = true;
+            state
+        };
         for stream in state.attached.drain(..) {
             hang_up(&stream);
         }

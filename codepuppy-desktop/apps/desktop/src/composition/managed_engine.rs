@@ -1828,28 +1828,39 @@ impl ManagedEngineActivator {
     /// Writes the platform's models and the direct providers as the engine of `generation` gets to know them.
     /// An engine reads them as it starts, from a copy of its own: the kept lists may be replaced by a fetch
     /// meanwhile (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog it knows none of the
-    /// platform's.
+    /// platform's. A list that is there and cannot be read is the one the engine before had.
     fn pin_catalog(&self, generation: EngineGeneration) -> Result<(), StartFailure> {
-        let kept = self.layout.path(LayoutKey::LiveModels);
-        let catalog = match read_raw(kept) {
+        let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
+        let unwritten = || StartFailure::clean("engine-catalog-unwritable");
+        let before = |list: &str| match read_raw(path) {
             Ok(RawReadOutcome::Bytes(bytes)) => {
-                std::str::from_utf8(&bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok())
+                Some(serde_json::from_slice::<Value>(&bytes).ok()?.get_mut(list)?.take())
             }
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
-        // It is written once, when it was fetched.
-        let written = kept.metadata().and_then(|file| file.modified()).ok();
-        let fetched = written.and_then(|at| i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok());
-        let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
-        let platform = catalog.as_ref().map(|catalog| applied_platform_catalog(catalog, &fetched));
-        let unwritten = || StartFailure::clean("engine-catalog-unwritable");
+        let kept = self.layout.path(LayoutKey::LiveModels);
+        let platform = match read_raw(kept) {
+            Ok(RawReadOutcome::Bytes(bytes)) => {
+                // It is written once, when it was fetched.
+                let written = kept.metadata().and_then(|file| file.modified()).ok();
+                let fetched =
+                    written.and_then(|at| i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok());
+                let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
+                let catalog = std::str::from_utf8(&bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok());
+                let applied = catalog.map(|catalog| serde_json::to_value(applied_platform_catalog(&catalog, &fetched)));
+                applied.transpose().map_err(|_| unwritten())?
+            }
+            Ok(RawReadOutcome::Missing) => None,
+            Err(_) => before("platform"),
+        };
         let byok = match read_raw(self.layout.path(LayoutKey::ByokCatalog)) {
             Ok(RawReadOutcome::Bytes(bytes)) => fetched_providers(&bytes),
-            Ok(RawReadOutcome::Missing) | Err(_) => None,
+            Ok(RawReadOutcome::Missing) => None,
+            // The application may come with a newer one by now.
+            Err(_) => before("byok").and_then(|had| fetched_providers(had.to_string().as_bytes())),
         };
         let byok_source = byok.is_some().then_some("remote");
         let applied = serde_json::to_vec(&AppliedCatalog { generation: generation.get(), platform, byok, byok_source });
-        let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
         write_durable(path, &applied.map_err(|_| unwritten())?, Confidentiality::Ordinary, hardening)
             .map_err(|_| unwritten())
     }
@@ -2925,6 +2936,58 @@ pub(crate) mod tests {
             (whole, unread, (has_failed, after), damaged),
             ((HandOver::Changed, true), (HandOver::Failed, true), (true, true), (HandOver::Changed, false))
         );
+    }
+
+    /// The kept lists of models are there and cannot be read for a moment. That is not that there are none: the engine
+    /// that starts then knows those the one before it had. Where there is no list there is nothing to know.
+    #[test]
+    fn a_list_of_models_that_cannot_be_read_is_the_one_the_engine_before_had() {
+        const PLATFORM: &str = include_str!(
+            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+        );
+        const DIRECT: &str = include_str!(
+            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
+        );
+        let root = folder(&own_executable().unwrap().with_extension("unread-models"), "data");
+        let root_of = DataRoot::new(root.as_str()).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: root_of };
+        let config = ManagedEngineConfig::bundled(&resolve_data_layout(&layout).unwrap());
+        let ownership = codepuppy_platform::claim_root(Path::new(root.as_str())).unwrap().unwrap();
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        let activator = ManagedEngineActivator::new(&layout, &roots, config, &ownership).unwrap();
+        let of = |producer: &str| serde_json::from_str::<Value>(producer).unwrap()["value"].take();
+        let (platform, mut direct) = (of(PLATFORM), of(DIRECT));
+        // It is newer than the one the application comes with.
+        direct["catalog_version"] = serde_json::json!(1_000_000);
+        let lists = [(LayoutKey::LiveModels, platform), (LayoutKey::ByokCatalog, direct)];
+        let kept = |put: &dyn Fn(&Value) -> String| {
+            for (key, list) in &lists {
+                let at = activator.layout.path(*key);
+                sh(&format!("rm -rf \"$1\" && mkdir -p \"$(dirname \"$1\")\"\n{}", put(list)), at);
+            }
+        };
+        // The models of the platform and the version of the list of the direct providers the engine `number` knows.
+        let knows = |number: u64| {
+            activator.pin_catalog(EngineGeneration::new(number)).unwrap();
+            let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(activator.layout.path(LayoutKey::AppliedCatalog)) else {
+                panic!("written")
+            };
+            let applied: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(applied["generation"], number);
+            let models = applied["platform"]["models"].as_array().map_or(0, Vec::len);
+            (models, applied["byok"]["catalog_version"].as_u64(), applied["byokSource"].as_str().map(str::to_owned))
+        };
+        let unread = |_: &Value| String::from("mkdir \"$1\"");
+        kept(&|list| format!("cat > \"$1\" <<'EOF'\n{list}\nEOF"));
+        let whole = knows(1);
+        kept(&unread);
+        let while_unread = [knows(2), knows(3)];
+        kept(&|_| String::new());
+        let gone = knows(4);
+        kept(&unread);
+        let nothing = (0, None, None);
+        assert_eq!((while_unread, gone, knows(5)), ([whole.clone(), whole.clone()], nothing.clone(), nothing));
+        assert!(whole.0 > 0 && whole.1 == Some(1_000_000) && whole.2.as_deref() == Some("remote"), "{whole:?}");
     }
 
     /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys

@@ -11,13 +11,30 @@ use super::*;
 use crate::composer::SentCommand;
 use crate::outgoing::{LiveEngine, OutgoingWorld, StepOutcome, plan_outgoing_steps};
 use crate::service::PromptReceipt;
-use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
-use crate::{Command, EngineControl, OutgoingStep, QueuedPrompt, SessionService, TakenOut, UnsentTexts};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
+use crate::{
+    Command, ControlFailure, EngineControl, OutgoingStep, QueuedPrompt, SessionService, TakenOut, UnsentTexts,
+};
 
 /// The engine of the account before, and those that came after it.
 const A: EngineGeneration = EngineGeneration::new(1);
 const B: EngineGeneration = EngineGeneration::new(2);
 const C: EngineGeneration = EngineGeneration::new(3);
+
+/// The account `a` is signed in.
+fn of_a() -> SessionService {
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::AccountIs(account("a"))).unwrap();
+    sessions
+}
+
+/// The application is started again on what `sessions` wrote last.
+fn next_run(sessions: &SessionService) -> SessionService {
+    let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::UnsentRead { texts }).unwrap();
+    sessions
+}
 
 /// `text` is sent in `chat`. It has not left yet.
 fn sends(sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey, text: &str) -> MessageId {
@@ -28,7 +45,7 @@ fn sends(sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey,
 
 /// The first account sent `one` in one chat and `two` in another. Both wait in the queue of its engine.
 fn two_wait() -> (SessionService, SequentialIdMint, [DraftKey; 2], [MessageId; 2]) {
-    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let (mut sessions, ids) = (of_a(), SequentialIdMint::default());
     let chats = [key(1, Some("ses_1")), key(1, Some("ses_2"))];
     let sent = [(&chats[0], "one"), (&chats[1], "two")].map(|(chat, text)| {
         let id = sends(&mut sessions, &ids, chat, text);
@@ -85,7 +102,7 @@ fn history(generation: EngineGeneration, execution: HistoryExecution, inbox: Vec
 #[test]
 fn nothing_goes_to_a_chat_before_what_another_account_left_there_is_out() {
     let (mut sessions, ids, chats, sent) = two_wait();
-    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), ["one", "two"]);
     assert_eq!(sessions.take_returned_queued(), chats);
     assert_eq!(next(&sessions, B, 0), chats.each_ref().map(|chat| take_out(chat, B)));
@@ -115,10 +132,10 @@ fn nothing_goes_to_a_chat_before_what_another_account_left_there_is_out() {
 #[test]
 fn what_another_account_left_is_there_until_the_engine_that_runs_says_so() {
     let (mut sessions, _, chats, sent) = two_wait();
-    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     sessions.begin_outgoing_step(&take_out(&chats[0], B));
     assert_eq!(next(&sessions, B, 0), [take_out(&chats[1], B)], "it is asked once");
-    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     let late = StepOutcome::TakenOut { chat: session("ses_1"), engine: B, taken: gone(&sent[0]) };
     sessions.settle_step_outcome(late, 0);
     assert_eq!(next(&sessions, C, 0), chats.each_ref().map(|chat| take_out(chat, C)));
@@ -142,10 +159,9 @@ fn what_another_account_left_is_there_until_the_engine_that_runs_says_so() {
 #[test]
 fn what_another_account_left_is_taken_out_by_the_next_run() {
     let (mut sessions, ids, chats, sent) = two_wait();
-    sessions.apply(Command::AccountChanged).unwrap();
-    let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
-    let mut sessions = SessionService::new();
-    sessions.apply(Command::UnsentRead { texts }).unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+    let mut sessions = next_run(&sessions);
+    sessions.apply(Command::AccountIs(account("b"))).unwrap();
     for chat in &chats {
         sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
     }
@@ -164,12 +180,11 @@ fn what_another_account_left_is_taken_out_by_the_next_run() {
 fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
     let made = ["msg_a", "msg_b", "msg_c"].map(|id| MessageId::new(id).unwrap());
     for quits_at in [None, Some(0), Some(1), Some(2), Some(3)] {
-        let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+        let (mut sessions, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
         let may_quit = |sessions: &mut SessionService, at: usize| {
             if quits_at == Some(at) {
-                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
-                *sessions = SessionService::new();
-                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                *sessions = next_run(sessions);
+                sessions.apply(Command::AccountIs(account(if at == 0 { "a" } else { "b" }))).unwrap();
             }
         };
         for (at, text) in ["/init now", "/init mind the tests", "/review"].into_iter().enumerate() {
@@ -184,7 +199,7 @@ fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
         sessions.apply_history(session("ses_1"), history(A, works, Vec::new())).unwrap();
         assert!(!sessions.snapshot().has_a_next_step());
         may_quit(&mut sessions, 0);
-        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
         may_quit(&mut sessions, 1);
         sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
         assert_eq!(shown(&sessions, &chat), "", "one of them runs, and nobody knows yet which");
@@ -207,13 +222,102 @@ fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
 /// Nothing waits in a chat that is at rest, whatever commands it had, so another account finds nothing to ask for there.
 #[test]
 fn a_command_that_was_carried_out_is_not_left_by_anybody() {
-    let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    let (mut sessions, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
     let id = sends(&mut sessions, &ids, &chat, "/init now");
     sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: A });
     let command = Some(SentCommand { name: String::from("init"), ..SentCommand::default() });
     let receipt = PromptReceipt { command, ..PromptAdmission::Admitted.into() };
     sessions.settle_prompt_submission(&id, receipt).unwrap();
     sessions.apply_history(session("ses_1"), history(A, HistoryExecution::Idle, Vec::new())).unwrap();
-    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     assert!(!sessions.snapshot().has_a_next_step());
+}
+
+/// The sign-in and the messages are two files, and the application can end between the writes of them. So it is the
+/// document that says whose the messages are: for that account they go on, and for another one or nobody they are as
+/// after a change of the account, whichever of the two is read first. What is pressed in this run before is none of it.
+#[test]
+fn what_waited_in_an_earlier_run_goes_on_for_the_account_that_sent_it_alone() {
+    for is_known_first in [false, true] {
+        for who in [account("a"), account("b"), None] {
+            let (mut before, ids, chats, _) = two_wait();
+            let result = Ok(());
+            before.apply(Command::CompactAnswered { session: session("ses_3"), tier: None, result }).unwrap();
+            let texts = UnsentTexts::decode(&before.snapshot().unsent.encode()).unwrap();
+            let mut sessions = SessionService::new();
+            let known = Command::AccountIs(who.clone());
+            let read = Command::UnsentRead { texts };
+            let [first, then] = if is_known_first { [known, read] } else { [read, known] };
+            sessions.apply(first).unwrap();
+            let mine = sends(&mut sessions, &ids, &key(1, Some("ses_4")), "mine");
+            sessions.apply(then).unwrap();
+            for chat in &chats {
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            let is_again = who != account("a");
+            let what = format!("{who:?}, {is_known_first}");
+            let texts = if is_again { ["one", "two"] } else { [""; 2] };
+            assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), texts, "{what}");
+            assert_eq!(sessions.take_returned_queued().len(), if is_again { 2 } else { 0 }, "{what}");
+            let [one, two, three] = ["ses_1", "ses_2", "ses_3"].map(session);
+            let taken: Vec<_> = next(&sessions, B, 0)
+                .into_iter()
+                .filter_map(|step| match step {
+                    OutgoingStep::TakeOut { chat, .. } => Some(chat),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(taken, if is_again { vec![one, two, three] } else { Vec::new() }, "{what}");
+            assert!(sessions.snapshot().outgoing[&mine].place.is_here(), "{what}");
+            assert_eq!(sessions.snapshot().outgoing.len(), if is_again { 1 } else { 3 }, "{what}");
+        }
+    }
+}
+
+/// What was put aside for a clear that came to nothing is of the account that was there then.
+#[test]
+fn what_is_taken_up_again_is_still_of_its_own_account() {
+    for who in ["a", "b"] {
+        let (mut sessions, _, chats, _) = two_wait();
+        let mut since = SessionService::new();
+        since.apply(Command::AccountIs(account(who))).unwrap();
+        sessions.go_on_after(since);
+        let texts = if who == "a" { [""; 2] } else { ["one", "two"] };
+        assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), texts, "{who}");
+    }
+}
+
+/// A request to sum a chat up is no message, and nobody but the engine has it by a name. It is remembered until the chat
+/// has carried out all that waited in it.
+#[test]
+fn a_summary_that_was_asked_for_is_remembered_until_the_chat_is_through() {
+    let asks = |sessions: &mut SessionService, result: Result<(), ControlFailure>| {
+        sessions.apply(Command::CompactAnswered { session: session("ses_1"), tier: None, result }).unwrap();
+    };
+    let is_left = |mut sessions: SessionService| {
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+        sessions.snapshot().has_a_next_step()
+    };
+    for (result, is_there) in [
+        (Ok(()), true),
+        (Err(ControlFailure::Unconfirmed), true),
+        (Err(ControlFailure::Refused), false),
+        (Err(ControlFailure::EngineOffline), false),
+    ] {
+        let mut sessions = of_a();
+        asks(&mut sessions, result);
+        assert_eq!(is_left(sessions), is_there, "{result:?}");
+    }
+    let mut sessions = of_a();
+    sessions.apply_history(session("ses_1"), history(A, HistoryExecution::Idle, Vec::new())).unwrap();
+    asks(&mut sessions, Ok(()));
+    for (seq, event, is_there) in [
+        (2, TimelineEvent::ExecutionStarted { turn_id: None }, true),
+        (3, TimelineEvent::ExecutionCutOff, true),
+        (4, TimelineEvent::ExecutionIdle, false),
+    ] {
+        let live = LiveEvent { generation: A, seq: EventSeq::new(seq), event };
+        sessions.apply_live_event(session("ses_1"), live);
+        assert_eq!(is_left(sessions.clone()), is_there, "{seq}");
+    }
 }

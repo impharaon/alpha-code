@@ -5,12 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::entities::{AccountId, EngineGeneration, InboxItemId, MessageId, SessionId};
 use serde::{Deserialize, Serialize};
 
 use crate::outgoing::{
     OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, backoff_ms,
 };
+use crate::unsent::UnsentTexts;
 use crate::{
     CommandSent, EngineControl, EngineControlPort, PromptReconcilePort, SessionService, Snapshot, SubmissionRecord,
 };
@@ -145,11 +146,8 @@ impl Snapshot {
     /// Everything an engine may have is left there: what it took, what nobody knows the outcome of, what a later message
     /// or a draft says of such a one, and what else can wait in a chat, by a name nobody here knows.
     fn leaves_what_an_engine_may_have(&mut self) {
-        let may_be_there = |rec: &&OutgoingRecord| {
-            let had_one = matches!(rec.place, OutgoingPlace::Here { prior_engine: Some(_) });
-            !rec.is_with_none() || had_one || rec.is_unclear || rec.from_restart
-        };
         let is_unknown = |sent: &&SubmissionRecord| sent.is_unknown();
+        let may_be_there = |rec: &&OutgoingRecord| rec.may_be_with_an_engine() || rec.from_restart;
         let sent = self.outgoing.values().filter(may_be_there).map(|rec| &rec.submission);
         let sent = sent.chain(self.submissions.values().filter(is_unknown).map(|sent| &sent.submission));
         let said = self.outgoing.values().flat_map(|rec| &rec.unclear);
@@ -161,7 +159,7 @@ impl Snapshot {
             self.engines.left.iter().map(|(chat, had)| (chat.clone(), had.unasked())).collect();
         let at_work = self.timelines.iter().filter(|(_, timeline)| timeline.may_wait()).map(|(chat, _)| chat);
         let asked = self.commands.values().filter(|command| command.said.is_some()).map(|command| &command.chat);
-        for chat in at_work.chain(asked) {
+        for chat in at_work.chain(asked).chain(&self.unsent.summaries) {
             left.entry(chat.clone()).or_default();
         }
         for sent in sent.filter(|sent| !is_over(&sent.message_id)) {
@@ -177,21 +175,70 @@ impl Snapshot {
             }
             command.said = None;
         }
+        self.unsent.summaries.clear();
         self.engines.left = left;
     }
 }
 
+impl OutgoingRecord {
+    /// Whether an engine has or had it, as far as anybody knows. What an earlier run handed over may have arrived.
+    fn may_be_with_an_engine(&self) -> bool {
+        let is_or_was_there = match self.place {
+            OutgoingPlace::Here { prior_engine } => prior_engine.is_some(),
+            _ => self.from_restart || !self.is_with_none(),
+        };
+        is_or_was_there || self.is_unclear
+    }
+}
+
 impl SessionService {
-    /// Another account is here, or none: nothing the one before sent goes on. What was not begun is in its draft again,
-    /// whole, and what an engine may have of it is [left there](Snapshot::leaves_what_an_engine_may_have).
-    pub(crate) fn nothing_was_sent_for_this_account(&mut self) {
+    /// It is known from now on that `account` is signed in, or nobody. What another one sent before the application was
+    /// started does not go on for it, and what was written in this run already does.
+    pub(crate) fn account_is(&mut self, account: Option<AccountId>) {
+        if std::mem::replace(&mut self.is_account_known, true) {
+            return;
+        }
+        if self.snapshot.unsent.account != account {
+            self.nothing_was_sent_for_this_account(|rec| rec.from_restart);
+        }
+        self.snapshot.unsent.account = account;
+    }
+
+    /// Another account is here from now on, or none: nothing the one before sent goes on. The first one a run knows of
+    /// is no other one for having been read.
+    pub(crate) fn account_changed(&mut self, account: Option<AccountId>) {
+        if !self.is_account_known {
+            return self.account_is(account);
+        }
+        self.nothing_was_sent_for_this_account(|_| true);
+        self.nothing_goes_on_by_itself();
+        self.snapshot.unsent.account = account;
+    }
+
+    /// What an earlier run kept, as it is for the account that is known by now.
+    pub(crate) fn for_this_account(&mut self, texts: UnsentTexts) -> UnsentTexts {
+        let account = &self.snapshot.unsent.account;
+        if !self.is_account_known || texts.account == *account {
+            return texts;
+        }
+        let mut earlier = Self::default();
+        earlier.unsent_read(texts);
+        earlier.account_is(account.clone());
+        earlier.snapshot.sync_outgoing_to_unsent();
+        self.returned_queued.append(&mut earlier.returned_queued);
+        earlier.snapshot.unsent
+    }
+
+    /// What was not begun of what another one `sent` is in its draft again, whole, and what an engine may have of it is
+    /// [left there](Snapshot::leaves_what_an_engine_may_have).
+    fn nothing_was_sent_for_this_account(&mut self, sent: impl Fn(&OutgoingRecord) -> bool) {
         self.snapshot.leaves_what_an_engine_may_have();
         let ids: Vec<MessageId> = self.snapshot.outgoing.keys().cloned().collect();
         for id in ids {
             // What is being handed over ends with its own answer.
             let is_over =
                 |rec: &&OutgoingRecord| !matches!(rec.place, OutgoingPlace::Going { .. }) || !rec.is_being_sent();
-            let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_over) else { continue };
+            let Some(rec) = self.snapshot.outgoing.get(&id).filter(is_over).filter(|rec| sent(rec)) else { continue };
             if rec.wish == OutgoingWish::Drop {
                 self.finish_outgoing_drop(&id);
                 continue;

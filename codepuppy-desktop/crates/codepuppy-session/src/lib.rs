@@ -29,8 +29,8 @@ pub mod unsent;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
-    WindowId, WorkspaceId,
+    AccountId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId,
+    SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -1033,9 +1033,11 @@ pub enum Command {
         session: SessionId,
         is_deleted: bool,
     },
-    /// Another account is signed in, or none. What was read of the chats was read for the one before; the chats
-    /// themselves, and what the user wrote and did not send yet, are this computer's.
-    AccountChanged,
+    /// The one that is signed in changed, or was read, and none is there without a name. What was read of the chats was
+    /// read for the one before; the chats themselves, and what the user wrote and did not send yet, are this computer's.
+    AccountChanged(Option<AccountId>),
+    /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that.
+    AccountIs(Option<AccountId>),
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,

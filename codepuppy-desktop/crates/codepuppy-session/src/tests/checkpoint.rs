@@ -9,7 +9,7 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
 
 use super::timeline::{generation, live, mid, pid};
-use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, definite, dir, key, session};
 use crate::composer::mentioned_in;
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::prompt::PromptOrigin;
@@ -821,7 +821,7 @@ fn revert_waiting_wish_is_dropped_and_reported_when_chat_account_or_engine_chang
         assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
         answered(&mut sessions, Err(ControlFailure::Busy));
 
-        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
         assert!(sessions.snapshot().moving.is_empty());
         assert_eq!(
             sessions.take_checkpoint_notices(),

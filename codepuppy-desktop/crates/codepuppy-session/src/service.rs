@@ -399,6 +399,8 @@ pub struct SessionService {
     checkpoint_notices: Vec<CheckpointNotice>,
     /// Chat keys whose outgoing messages were returned on account change or loss of their engine, so the host says why.
     pub(crate) returned_queued: Vec<DraftKey>,
+    /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
+    pub(crate) is_account_known: bool,
 }
 
 impl SessionService {
@@ -482,6 +484,7 @@ impl SessionService {
             }
             Command::WindowClosed { window } => self.window_closed(window),
             Command::UnsentRead { texts } => {
+                let texts = self.for_this_account(texts);
                 self.unsent_read(texts);
                 self.nothing_goes_on_by_itself();
             }
@@ -556,6 +559,9 @@ impl SessionService {
                 }
             }
             Command::CompactAnswered { session, tier, result } => {
+                if matches!(result, Ok(()) | Err(ControlFailure::Unconfirmed)) {
+                    self.snapshot.unsent.summaries.insert(session.clone());
+                }
                 let asked = self.tier_answered(&session, None, result);
                 if let (Some(tier), Ok(())) = (tier, result) {
                     let (key, seq) = match asked {
@@ -590,11 +596,11 @@ impl SessionService {
                 }
                 self.snapshot.sync_outgoing_to_unsent();
             }
-            Command::AccountChanged => {
+            Command::AccountIs(account) => self.account_is(account),
+            Command::AccountChanged(account) => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
-                self.nothing_was_sent_for_this_account();
-                self.nothing_goes_on_by_itself();
+                self.account_changed(account);
                 self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
                 self.snapshot.tiers_asked.clear();
@@ -642,6 +648,7 @@ impl SessionService {
             TimelineEvent::MessageStarted { message_id, role: MessageRole::User, .. } => Some(message_id.clone()),
             _ => None,
         };
+        let is_all_carried_out = event.event == TimelineEvent::ExecutionIdle;
         let is_turn_ended = matches!(
             event.event,
             TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted | TimelineEvent::ExecutionCutOff
@@ -704,6 +711,9 @@ impl SessionService {
             }
             if let Some(moved_to) = checkpoint_moved {
                 self.reconcile_moving_checkpoint(&session, moved_to.as_ref());
+            }
+            if is_all_carried_out {
+                self.snapshot.unsent.summaries.remove(&session);
             }
             if is_turn_ended {
                 self.snapshot.forgets_what_was_carried_out(&session);
@@ -1715,6 +1725,9 @@ impl SessionService {
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, mut since: SessionService) {
         since.put_comments_down();
+        if since.is_account_known && since.snapshot.unsent.account != self.snapshot.unsent.account {
+            self.account_changed(since.snapshot.unsent.account.clone());
+        }
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
         since.presses_go_on_from(self.snapshot.unsent.pressed_last());
         self.snapshot.unsent.goes_on_from(since.unsent.pressed_last());

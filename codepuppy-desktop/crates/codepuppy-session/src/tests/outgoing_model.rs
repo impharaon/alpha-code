@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::thread;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+    AccountId, CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -28,7 +28,7 @@ use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery};
 
-use super::{ambiguous, definite, dir};
+use super::{account, ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
 use crate::left_by_another::Left;
 use crate::on_its_way::{Repeated, Unclear};
@@ -63,6 +63,7 @@ struct Fixture {
     variant: ReasoningVariantId,
     pdf: AttachmentRef,
     pdf_digest: Sha256Digest,
+    accounts: [Option<AccountId>; 2],
     probe_key_98: DraftKey,
     probe_key_99: DraftKey,
 }
@@ -101,6 +102,7 @@ impl Fixture {
                 filename: Some(String::from("report.pdf")),
             },
             pdf_digest: Sha256Digest::hash_bytes(b"%PDF-1.7-v1"),
+            accounts: ["a", "b"].map(account),
         }
     }
 
@@ -157,6 +159,8 @@ struct DiskDigest {
     outgoing: [Option<(OutgoingPlace, OutgoingWish, bool)>; MAX_IDS as usize],
     /// Those a later one says, which are none of the user's any more.
     is_replaced: [bool; MAX_IDS as usize],
+    /// Whether it is the document of the second account.
+    is_of_b: bool,
     /// Those another account left in the queue, and whether it left anything there.
     left: [bool; MAX_IDS as usize],
     is_left: bool,
@@ -220,7 +224,8 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
         left[usize::from(fx.number(id.as_str())) - 1] = true;
     }
     let is_left = probe_svc.snapshot().engines.left.contains_key(&fx.session_id);
-    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, left, is_left };
+    let is_of_b = decoded.account == fx.accounts[1];
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, is_of_b, left, is_left };
     let arc = Arc::new(decoded);
     alike.push((unsent.clone(), Arc::clone(&arc), digest));
     (arc, digest)
@@ -299,7 +304,7 @@ impl SentDigest {
 /// Whatever the next events depend on. An id is told apart by how many were made after it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StateKey {
-    facts: [bool; 13],
+    facts: [bool; 14],
     troubles: u8,
     changes: u8,
     engine: u8,
@@ -333,6 +338,10 @@ struct World {
     is_stopped: bool,
     queue_full: bool,
     disk_full: bool,
+    /// Who is signed in: the first account or the second.
+    is_b: bool,
+    /// What is in the queue of the engines was sent by the second one.
+    sent_by_b: bool,
     /// What is in the queue of the engines was sent by another account.
     is_of_another: bool,
     /// An engine was lost, another account came or it is another run, and the user did not go on since.
@@ -443,6 +452,7 @@ impl World {
         let (model, variant) = (Some(fx.model.clone()), Some(fx.variant.clone()));
         let (attachment, content) = (fx.pdf.clone(), Some(fx.pdf_digest));
         for command in [
+            Command::AccountIs(fx.accounts[0].clone()),
             Command::UnsentRead { texts: UnsentTexts::default() },
             Command::ChatShown { key: key.clone() },
             Command::SelectTier { key: key.clone(), tier: PermissionTier::Ask },
@@ -464,6 +474,8 @@ impl World {
             is_stopped: false,
             queue_full: false,
             disk_full: false,
+            is_b: false,
+            sent_by_b: false,
             is_of_another: false,
             rests: false,
             troubles,
@@ -583,7 +595,7 @@ impl World {
             if self.queue > 0 || self.delivered > 0 {
                 return Err(format!("I1: it is carried out twice: queue={} delivered={}", self.queue, self.delivered));
             }
-            (self.queue, self.is_of_another) = (message, false);
+            (self.queue, self.is_of_another, self.sent_by_b) = (message, false, self.is_b);
         }
         Ok(())
     }
@@ -962,7 +974,7 @@ impl World {
             if ok && left.iter().any(|id| fx.number(id.as_str()) == self.late) {
                 next.late = 0;
             }
-            let taken = TakenOut { arrived, gone, made: Vec::new(), is_all: true };
+            let taken = TakenOut { arrived, gone, is_all: true, ..TakenOut::default() };
             let taken = if ok && !job.is_stale { taken } else { TakenOut::default() };
             next.sessions.settle_taken_out(&fx.session_id, engine, taken, next.now_ms);
             next.flush(fx, cache);
@@ -1072,7 +1084,8 @@ impl World {
             out.push((Event::WindowOpen(next.window_open), !self.window_open, next));
         }
         if has_record && let Some(mut next) = self.troubled() {
-            next.sessions.apply(Command::AccountChanged).unwrap();
+            next.is_b = !self.is_b;
+            next.sessions.apply(Command::AccountChanged(fx.accounts[usize::from(next.is_b)].clone())).unwrap();
             next.jobs.iter_mut().for_each(|job| job.is_stale = true);
             next.engine_ends();
             next.refresh_drafts(fx);
@@ -1081,26 +1094,33 @@ impl World {
             next.flush(fx, cache);
             out.push((Event::OtherAccount, false, next));
         }
-        let Some(mut next) = self.troubled().filter(|_| !self.disk_full) else { return };
-        let mut sessions = SessionService::new();
-        sessions.apply(Command::UnsentRead { texts: (*self.disk_doc).clone() }).unwrap();
-        next.open_window += 1;
-        if self.window_open {
-            sessions.apply(Command::ChatShown { key: fx.key_for(next.open_window) }).unwrap();
+        // The sign-in and the messages are read in any order.
+        for is_known_first in [false, true] {
+            let Some(mut next) = self.troubled().filter(|_| !self.disk_full) else { return };
+            let known = Command::AccountIs(fx.accounts[usize::from(self.is_b)].clone());
+            let read = Command::UnsentRead { texts: (*self.disk_doc).clone() };
+            let mut sessions = SessionService::new();
+            for command in if is_known_first { [known, read] } else { [read, known] } {
+                sessions.apply(command).unwrap();
+            }
+            next.open_window += 1;
+            if self.window_open {
+                sessions.apply(Command::ChatShown { key: fx.key_for(next.open_window) }).unwrap();
+            }
+            (next.sessions, next.queue_full) = (sessions, false);
+            next.rests = next.record().is_some();
+            // What was wished as the application ended was not written yet: the message is as it was.
+            let is_as_it_was = self.disk_digest.last().is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
+            next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
+            next.is_stopped = false;
+            // Nor was another account that came and went, and whoever sent it is there again.
+            next.is_of_another &= self.sent_by_b != self.is_b || self.disk_digest.left.contains(&true);
+            next.jobs.clear();
+            next.engine_ends();
+            next.engine = 0;
+            next.refresh_drafts(fx);
+            out.push((Event::Restart, false, next));
         }
-        (next.sessions, next.queue_full) = (sessions, false);
-        next.rests = next.record().is_some();
-        // What was wished as the application ended was not written yet: the message is as it was.
-        let is_as_it_was = self.disk_digest.last().is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
-        next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
-        next.is_stopped = false;
-        // Nor does this run know of another account where the disk did not hear of that before the last one was over.
-        next.is_of_another &= self.disk_digest.left.contains(&true);
-        next.jobs.clear();
-        next.engine_ends();
-        next.engine = 0;
-        next.refresh_drafts(fx);
-        out.push((Event::Restart, false, next));
     }
 }
 
@@ -1139,6 +1159,8 @@ impl Walked for World {
             disk.outgoing[..usize::from(self.minted)].reverse();
             disk.is_replaced[..usize::from(self.minted)].reverse();
             disk.left[..usize::from(self.minted)].reverse();
+            // Nor does it matter which of the two is there.
+            disk.is_of_b ^= self.is_b;
             disk
         };
         let digest = |job: &Job| {
@@ -1172,6 +1194,7 @@ impl Walked for World {
                 self.is_said(fx),
                 !self.sessions.outlived.is_empty(),
                 self.is_of_another,
+                self.sent_by_b != self.is_b,
                 self.rests,
                 record.is_some_and(|rec| rec.key.window == key.window),
             ],

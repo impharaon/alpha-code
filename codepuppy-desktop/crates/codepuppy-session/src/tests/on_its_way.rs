@@ -14,7 +14,7 @@ use codepuppy_contracts::session::{
 };
 
 use super::timeline::live;
-use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, definite, dir, key, session};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned, PLAN_AGENT, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::OutgoingStep;
@@ -1623,7 +1623,7 @@ fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
     };
     let is_another_account = |sessions: &mut SessionService| {
         runs(sessions, ONE, true);
-        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     };
     let goes_on_after_a_loss = |sessions: &mut SessionService| {
         let mut since = SessionService::new();

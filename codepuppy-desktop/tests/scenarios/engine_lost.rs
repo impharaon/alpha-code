@@ -1252,6 +1252,73 @@ fn what_waits_in_the_queue_as_the_account_changes_is_out_of_it_before_the_next_m
     talk.quits();
 }
 
+/// `and the plan?` waits in the queue of the engine as the application ends. In the next run it waits there still, for the
+/// account that sent it. The sign-in of an account and the messages are two files, and the application can end between
+/// the writes of them: where another account is signed in by then, or nobody, the message is back in the input, and out
+/// of the queue before anything else goes to the chat, as if the application had gone on.
+#[test]
+fn what_waited_as_the_application_ended_goes_on_for_the_account_that_sent_it_alone() {
+    const LEFT: &str = "and the plan?";
+    for (name, next) in [("kept-own", None), ("kept-other", Some("acct_b"))] {
+        let mut talk = Talk::begun(name);
+        fill(&mut talk.rt, COMPOSER, LEFT);
+        key(&mut talk.rt, Key::Enter, Mods::NONE);
+        until(&mut talk.rt, "the queue", |rt| {
+            waiting(rt) == [LEFT]
+                && talk.world.engine.prompts_of(LEFT) == 1
+                && host_of(rt).pending_background_jobs() == 0
+        });
+        let folder = talk.world.root.layout().root.as_path().join(codepuppy_storage::relative_path(LayoutKey::State));
+        let kept = || {
+            let files = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path());
+            let kept = files.filter(|file| file.file_name().unwrap().to_str().unwrap().starts_with("drafts"));
+            kept.map(|file| (std::fs::read(&file).unwrap(), file)).collect::<Vec<_>>()
+        };
+        let before = kept();
+        assert!(!before.is_empty());
+        if let Some(next) = next {
+            // Nobody can be asked for the message any more.
+            talk.world.engine.state().tells_nothing = true;
+            go(&mut talk.rt, Surface::Account);
+            sign_in(&talk.world, &mut talk.rt, OTHER_ACCOUNT, next);
+        }
+        let Talk { world, host, rt, session } = talk;
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        if next.is_some() {
+            kept().into_iter().for_each(|(_, file)| std::fs::remove_file(file).unwrap());
+            before.into_iter().for_each(|(said, file)| std::fs::write(file, said).unwrap());
+        }
+        world.engine.state().tells_nothing = false;
+        let is_there = |world: &World| world.engine.state().chats[&session].inbox.len();
+        assert_eq!(is_there(&world), 1, "{name}");
+        let served = world.engine.state().served.len();
+
+        let host = world.start();
+        let mut rt = window(&host);
+        until(&mut rt, "the chat", |rt| element(rt, &chat_key(&SessionId::new(session.as_str()).unwrap())).is_some());
+        press(&mut rt, &chat_key(&SessionId::new(session.as_str()).unwrap()));
+        goes_on_for(&world, &mut rt, 60);
+        let page = (waiting(&rt), value(&rt, COMPOSER));
+        let expected = if next.is_some() { (vec![], LEFT.to_owned()) } else { (vec![LEFT.to_owned()], String::new()) };
+        assert_eq!((page, is_there(&world)), (expected, usize::from(next.is_none())), "{name}");
+        empty(&mut rt, COMPOSER);
+        fill(&mut rt, COMPOSER, "mine");
+        press(&mut rt, SEND);
+        until(&mut rt, "the message", |_| world.engine.prompts_of("mine") == 1);
+        goes_on_for(&world, &mut rt, 60);
+        let served = world.engine.state().served.split_off(served);
+        let last = |what: &str| served.iter().rposition(|line| line.contains(what));
+        assert_eq!(last("DELETE").is_some(), next.is_some(), "{name}: {served:?}");
+        assert!(last("DELETE") < last("/prompt"), "{name}: {served:?}");
+        assert_eq!([LEFT, "mine"].map(|text| world.engine.prompts_of(text)), [1, 1], "{name}");
+        assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        world.nothing_left_this_computer();
+    }
+}
+
 // ── engines that are processes of their own ───────────────────────────────────────────────────
 
 /// The engine of an installation, played by the server `managed.rs` is tested with. What a case changes about it writes

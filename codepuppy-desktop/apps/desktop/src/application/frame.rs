@@ -226,6 +226,7 @@ impl DesktopHost {
         };
         let summary = state.summary;
         let palette = state.parts.palette().rows();
+        let project_question = state.parts.extensions().project_question().cloned();
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size);
         let was_gone = state.presented.as_ref().is_some_and(|before| {
@@ -256,6 +257,7 @@ impl DesktopHost {
             problems: places.problems,
             offers,
             palette,
+            project_question,
             workspace: places.workspace,
             page: places.page,
         }));

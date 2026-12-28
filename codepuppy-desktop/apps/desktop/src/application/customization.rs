@@ -1875,9 +1875,11 @@ impl DesktopHost {
                 core.extensions_job(window, Some((item, said)), move |host, now| host.uninstall(&key, now))?;
             }
             CustomizationAction::GrantProjectTrust(project) => {
-                let directory =
-                    core.chat_project(window).map(|(_, _, directory)| directory).ok_or(HostError::NoWorkspace)?;
-                core.trust_project(window, project, directory)?;
+                let (shown, _, directory) = core.chat_project(window).ok_or(HostError::NoWorkspace)?;
+                // The window may be in another folder since the button was drawn, which nobody was asked about.
+                if shown == project {
+                    core.trust_project(window, project, directory)?;
+                }
             }
             CustomizationAction::ResetQuarantine(item) => {
                 let key = key(item);
@@ -4683,6 +4685,43 @@ mod tests {
         let [only] = &decided.as_array().unwrap()[..] else { panic!("only this project: {decided}") };
         assert_eq!((&only["projectPath"], &only["decision"]), (&json!(directory.as_str()), &json!("trusted")));
         assert_eq!(loads(), 1);
+    }
+
+    /// The window comes into another folder, which brings a package along as well, before the press on the banner of
+    /// the first reaches the host. Nobody was asked about that folder, and nobody trusts it.
+    #[test]
+    fn a_yes_to_the_banner_of_one_folder_trusts_no_other() {
+        let desk = Desk::new("trust-elsewhere");
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let first = host(&rt).chat(window).unwrap().directory;
+        let other = Path::new(first.as_str()).join("another");
+        write_durable(&other.join("a.md"), b"a", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        let open = |rt: &Runtime<WindowShell>, path: &str| {
+            let opens = feature_workspace::FeatureAction::OpenDirectory { path: path.to_owned() };
+            host(rt).workspace_action(window, opens).unwrap();
+            host(rt).flush_background();
+            assert!(host(rt).chat(window).unwrap().directory.as_str().ends_with(path));
+        };
+        for folder in [other.to_str().unwrap(), first.as_str()] {
+            open(&rt, folder);
+            settle(&mut rt);
+            let (project, ..) = host(&rt).core.borrow().chat_project(window).unwrap();
+            press(&mut rt, "app/customize-packages");
+            host(&rt).import_plugin(window, superpowers(), InstallScope::Project { project_id: project }).unwrap();
+            settle(&mut rt);
+            press(&mut rt, "customization/consent:allow");
+        }
+        open_installed(&mut rt);
+        desk.runs_engine(&rt);
+        settle(&mut rt);
+        open(&rt, other.to_str().unwrap());
+
+        press(&mut rt, "customization/project-trust-allow");
+        assert_eq!((self::error(&rt), desk.published()["projectTrust"].clone()), (None, json!([])));
+        press(&mut rt, "customization/project-trust-allow");
+        let decided = desk.published()["projectTrust"].clone();
+        assert!(decided[0]["projectPath"].as_str().unwrap().ends_with("another"), "now it is asked about: {decided}");
     }
 
     /// An engine that runs is asked to take up a project's own settings when the user allowed them, and nothing when

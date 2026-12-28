@@ -38,6 +38,13 @@ pub struct ProjectQuestion {
     pub has_failed: bool,
 }
 
+impl ProjectQuestion {
+    /// Whether this asks about the same folder and the same things in it as `other`.
+    fn asks_as(&self, other: &Self) -> bool {
+        (&self.directory, &self.identity, &self.asks) == (&other.directory, &other.identity, &other.asks)
+    }
+}
+
 /// What the user pressed below one of the two questions, and whether that is a yes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectAnswer {
@@ -298,15 +305,20 @@ impl HostCore {
     }
 
     /// Keeps what the user of `window` answered about the project it asks about, for every window that asks the same.
+    /// The answer is one to the question that was drawn: one about another folder or other things is asked anew.
     pub(in crate::application) fn answer_project_question(
         &mut self,
         window: WindowId,
         answer: ProjectAnswer,
     ) -> Result<(), HostError> {
         let language = language(self.kernel.locale);
-        let mut own = self.own::<ExtensionsScope>();
-        let Some(page) = own.window(window) else { return Ok(()) };
-        let Some(asked) = page.project.question().filter(|asked| !asked.is_busy) else { return Ok(()) };
+        self.windows.redraw(window);
+        let Some(state) = self.windows.get(&window) else { return Ok(()) };
+        let drawn = state.pressed(|drawn| drawn.project_question.as_ref());
+        let asked = state.parts.extensions().project_question().filter(|asked| !asked.is_busy);
+        let Some(asked) = asked.filter(|asked| drawn.is_some_and(|drawn| drawn.asks_as(asked))) else {
+            return Ok(());
+        };
         let ProjectQuestion { project, directory, identity, asks, .. } = asked.clone();
         let lost = directory.clone();
         let (host, now) = (Arc::clone(&self.extensions.host), self.kernel.clock.now_utc());
@@ -353,7 +365,6 @@ impl HostCore {
         {
             (asked.is_busy, asked.has_failed) = (true, false);
         }
-        self.windows.redraw(window);
         Ok(())
     }
 }

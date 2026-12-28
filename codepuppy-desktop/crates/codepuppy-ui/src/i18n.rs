@@ -1561,6 +1561,7 @@ messages! {
     CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
     CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
     CustomizationPackages = "customization.packages" { zh: "扩展包", en: "Packages" }
+    CustomizationPackage = "customization.package" { zh: "扩展包", en: "Package" }
     CustomizationInstall = "customization.install" { zh: "安装", en: "Install" }
     CustomizationEnable = "customization.enable" { zh: "启用", en: "Enable" }
     CustomizationDisable = "customization.disable" { zh: "停用", en: "Disable" }
@@ -3044,6 +3045,78 @@ messages! {
     ApprovalReadsCode = "approval.does.lsp" { zh: "查询代码信息", en: "Look up code information" }
     ApprovalUsesSkill = "approval.does.skill" { zh: "使用技能", en: "Use a skill" }
     ApprovalRepeats = "approval.does.loop" { zh: "继续重复同一步", en: "Keep repeating the same step" }
+    InstallOfConnector = "install.of.connector" { zh: "{} 连接器", en: "the {} connector" }
+    InstallOfSkill = "install.of.skill" { zh: "{} 技能", en: "the {} skill" }
+    InstallOfAgent = "install.of.agent" { zh: "{} 助手", en: "the {} assistant" }
+    InstallOfPackage = "install.of.package" { zh: "{} 扩展包", en: "the {} package" }
+    InstallSource = "install.source" { zh: "来源：{}", en: "Source: {}" }
+    InstallFromCodePuppy = "install.from.code-puppy" { zh: "Code Puppy", en: "Code Puppy" }
+    InstallFromOfficial = "install.from.official" { zh: "官方上游", en: "Official upstream" }
+    InstallFromCommunity = "install.from.community" { zh: "第三方社区", en: "Third-party community" }
+    InstallFromHub = "install.from.hub" { zh: "定制中心", en: "Customization center" }
+    InstallContents = "install.contents" { zh: "内容：{}", en: "Contents: {}" }
+    InstallConnectors = "install.contents.connectors" { zh: "{} 个连接器", en: "Connectors: {}" }
+    InstallSkills = "install.contents.skills" { zh: "{} 个技能", en: "Skills: {}" }
+    InstallAgents = "install.contents.agents" { zh: "{} 个助手", en: "Assistants: {}" }
+    InstallCommands = "install.contents.commands" { zh: "{} 个命令", en: "Commands: {}" }
+    InstallTools = "install.contents.tools" { zh: "{} 个工具", en: "Tools: {}" }
+    InstallNeeds = "install.needs" { zh: "需要：{}", en: "Needs: {}" }
+    InstallNeedsSignIn = "install.needs.sign-in" { zh: "登录 {} 账户", en: "Sign in to your {} account" }
+    InstallNeedsKey = "install.needs.key" { zh: "填写密钥", en: "An API key" }
+    InstallConnects = "install.connects" {
+        zh: "它会连接本机的 {}（端口 {}）",
+        en: "It will connect to {} on this Mac (port {})"
+    }
+    InstallConnectsApp = "install.connects.app" {
+        zh: "它会连接本机正在运行的 {}",
+        en: "It will connect to {} while it runs on this Mac"
+    }
+    InstallRunsContainer = "install.connects.container" {
+        zh: "它会用 Docker 运行 {}",
+        en: "It will run {} in Docker"
+    }
+    InstallCardSearch = "install.card.search" { zh: "查找扩展", en: "Find extensions" }
+    InstallCardInstall = "install.card.install" { zh: "安装扩展", en: "Install extension" }
+    InstallCardSearches = "install.card.searches" { zh: "正在查找 {}", en: "Finding {}" }
+    InstallCardAwaits = "install.card.awaits" {
+        zh: "等待你允许安装『{}』",
+        en: "Waiting for your approval to install “{}”"
+    }
+    InstallCardDeclined = "install.card.declined" {
+        zh: "已拒绝，未安装『{}』",
+        en: "Declined; “{}” was not installed"
+    }
+    InstallCardInstalls = "install.card.installs" { zh: "正在连接工具", en: "Connecting its tools" }
+    InstallCardFailed = "install.card.failed" { zh: "未能安装", en: "Installation failed" }
+    InstallCardGone = "install.card.gone" { zh: "目录里已没有这一项", en: "The catalog no longer has it" }
+    InstallCardUnreachable = "install.card.unreachable" {
+        zh: "未能读取插件来源，请重试。",
+        en: "Could not read the plugin source. Try again."
+    }
+    InstallCardChanged = "install.card.changed" {
+        zh: "来源内容已变化，请重新搜索或选择。",
+        en: "The source content changed. Search or select it again."
+    }
+    InstallCardIncomplete = "install.card.incomplete" {
+        zh: "工具配置不完整，暂时无法连接",
+        en: "The tool configuration is incomplete, so it cannot connect yet"
+    }
+    InstallCardTryAgain = "install.card.try-again" { zh: "未能安装，请重试。", en: "Installation failed. Try again." }
+    InstallCardAllowCode = "install.card.allow-code" {
+        zh: "请前往定制中心允许此插件运行代码",
+        en: "Allow this plugin to run its code in the customization center"
+    }
+    InstallCardOutcome = "install.card.outcome" { zh: "当次安装", en: "This installation" }
+    InstallCardDone = "install.card.done" { zh: "已提交安装", en: "Installed" }
+    InstallCardUnsure = "install.card.unsure" { zh: "未确认", en: "Not confirmed" }
+    InstallCardNow = "install.card.now" { zh: "当前连接", en: "Connection now" }
+    InstallCardUnseen = "install.card.unseen" { zh: "未观测到", en: "Not observed" }
+    InstallCardRemoved = "install.card.removed" { zh: "已移除", en: "Removed" }
+    InstallCardUnread = "install.card.unread" { zh: "读取失败", en: "Could not be read" }
+    InstallCardFind = "install.card.find" { zh: "在定制中心查找", en: "Find it in the customization center" }
+    InstallCardShow = "install.card.show" { zh: "在定制中心查看", en: "View in the customization center" }
+    InstallRunsHere = "install.runs.here" { zh: "本地 · {}", en: "Local · {}" }
+    InstallRunsElsewhere = "install.runs.elsewhere" { zh: "云端 · {}", en: "Cloud · {}" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
     ApprovalGone = "approval.gone" { zh: "这个请求已经处理过或撤回，不用再批准", en: "This request was already answered or withdrawn." }
     ApprovalChanged = "approval.changed" {

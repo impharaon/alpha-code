@@ -232,6 +232,7 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 | `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
 | `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |
 | `ProducedFile::new(key, name).press(..)` | A document the answer made. |
+| `ExtensionCard::new(key, icon, does, name)` | An extension the assistant looked for or installed: `.meta(..)` at the end of its head, and below that `.lead(..) .title(..) .about(..) .lines(..) .state(..) .actions(..)`. |
 | `ChatNotice::new(key, words)` | A chat that is read, cannot be read or is empty: `.busy() .hint(..) .retry(..)`. |
 
 ### Files

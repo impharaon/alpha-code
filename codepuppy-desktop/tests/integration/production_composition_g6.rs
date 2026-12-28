@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -1421,8 +1421,19 @@ fn the_chats_are_copied_before_an_engine_changes_them() {
     assert!(page.contains(&format!("{says:?}")), "the window does not say why: {page}");
 
     std::fs::remove_file(&backups).unwrap();
+    // Another program has the database for a moment, so nobody can tell whether it is an older one.
+    let mut other = Command::new("/usr/bin/sqlite3");
+    let mut other = other.arg(chats.join("opencode.db")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    other.stdin.as_mut().unwrap().write_all(b"BEGIN EXCLUSIVE; SELECT 'it has it';\n").unwrap();
+    let mut says = [0; 9];
+    other.stdout.as_mut().unwrap().read_exact(&mut says).unwrap();
+    let lets_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        other.kill().and_then(|()| other.wait()).unwrap();
+    });
     host.models_action(window, ModelsAction::Send).unwrap();
     host.flush_background();
+    lets_go.join().unwrap();
     assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
     let copies = std::fs::read_dir(&backups).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
     assert_eq!(copies.len(), 1, "{copies:?}");

@@ -11,7 +11,7 @@ fn at(seconds: i64) -> UtcTimestamp {
 }
 
 fn known(ids: &[&str]) -> EngineMigrations {
-    EngineMigrations { ids: ids.iter().map(|id| (*id).to_owned()).collect() }
+    EngineMigrations::Listed(ids.iter().map(|id| (*id).to_owned()).collect())
 }
 
 /// The database as an engine leaves it that ran `ids`: its own table (`packages/core/src/database/migration.ts`),
@@ -57,33 +57,79 @@ fn a_database_is_held_against_the_migrations_the_engine_knows() {
         // Newer wins: a copy made for the older one would not help.
         (&["1", "3"], ChatsStanding::Newer),
     ] {
-        assert_eq!(database.standing(Some(&known(ids))), standing, "{ids:?}");
+        assert_eq!(database.standing(&known(ids)), standing, "{ids:?}");
     }
-    // Without a list nothing is concluded from the migrations.
-    assert_eq!(database.standing(None), ChatsStanding::Usable);
+    // Without a list nothing is concluded from the migrations, and nobody can tell from one that cannot be read.
+    assert_eq!(database.standing(&EngineMigrations::Unlisted), ChatsStanding::Usable);
+    assert_eq!(database.standing(&EngineMigrations::Unread), ChatsStanding::Unknown);
     // It was only read.
     assert_eq!(sessions(&database.database), ["ses_a"]);
 }
 
 #[test]
-fn a_file_that_is_no_database_is_damaged_and_one_nobody_can_read_is_left_to_the_engine() {
+fn a_file_that_is_no_database_is_damaged_and_none_is_a_first_start() {
     let (_root, database, _) = chats("chats-damaged", &["1"]);
     let known = known(&["1"]);
     // From before the engine kept the table: all of its migrations are due, and it can be copied.
     let write = |sql: &str| Connection::open(&database.database).unwrap().execute_batch(sql).unwrap();
     write("DROP TABLE migration");
-    assert_eq!(database.standing(Some(&known)), ChatsStanding::Older);
+    assert_eq!(database.standing(&known), ChatsStanding::Older);
     database.back_up(at(0)).unwrap();
     // An engine that was ended before it wrote anything left nothing to copy.
     write("DROP TABLE session");
-    assert_eq!(database.standing(Some(&known)), ChatsStanding::Usable);
+    assert_eq!(database.standing(&known), ChatsStanding::Usable);
     fs::write(&database.database, "this is no database at all, and longer than its header is\n".repeat(20)).unwrap();
-    for known in [Some(&known), None] {
+    for known in [&known, &EngineMigrations::Unlisted, &EngineMigrations::Unread] {
         assert_eq!(database.standing(known), ChatsStanding::Damaged);
     }
     fs::remove_file(&database.database).unwrap();
-    assert_eq!(database.standing(Some(&known)), ChatsStanding::Usable, "a first start");
+    assert_eq!(database.standing(&known), ChatsStanding::Usable, "a first start");
     assert!(!database.database.exists(), "looking at it made one");
+}
+
+/// Its header is as it was. What an engine reads first is not.
+#[test]
+fn a_database_whose_migrations_cannot_be_read_any_more_is_damaged() {
+    let (_root, database, _) = chats("chats-corrupt", &["1"]);
+    let engine = Connection::open(&database.database).unwrap();
+    engine.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let mut of_it = engine.prepare("SELECT rootpage FROM sqlite_master WHERE tbl_name = 'migration'").unwrap();
+    let pages: Vec<i64> = of_it.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+    drop(of_it);
+    drop(engine);
+    let mut bytes = fs::read(&database.database).unwrap();
+    let size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    for page in pages {
+        let begins = (usize::try_from(page).unwrap() - 1) * size;
+        bytes[begins..begins + size].fill(0xAB);
+    }
+    fs::write(&database.database, bytes).unwrap();
+    assert_eq!(database.standing(&known(&["1"])), ChatsStanding::Damaged);
+}
+
+/// Somebody else has the database for a moment, or nobody may open it. That says nothing about how it stands: an engine
+/// that is about to change it waits for that moment, and does not open what could not be copied.
+#[test]
+fn a_database_nobody_can_look_at_for_now_is_none_an_engine_may_just_open() {
+    let (_root, database, _) = chats("chats-in-use", &["1"]);
+    let older = known(&["1", "2"]);
+    let other = Connection::open(&database.database).unwrap();
+    other.pragma_update(None, "locking_mode", "exclusive").unwrap();
+    other.execute("INSERT INTO session VALUES ('ses_b')", []).unwrap();
+    assert_eq!(database.standing(&older), ChatsStanding::Unknown);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(other);
+    });
+    database.back_up_before_change(&older, at(0)).unwrap();
+    ends.join().unwrap();
+    let copy = database.newest_backup().unwrap().expect("a copy from before the change");
+    assert_eq!(sessions(&copy), ["ses_a", "ses_b"]);
+    // Another thing is in its place for now.
+    fs::rename(&database.database, database.database.with_extension("aside")).unwrap();
+    fs::create_dir(&database.database).unwrap();
+    assert_eq!((database.exists(), database.standing(&older)), (true, ChatsStanding::Unknown));
+    assert_eq!(database.back_up_before_change(&older, at(1)), Err(ChatsError::NotWhole));
 }
 
 /// The engine has it open and wrote what is still in its log.
@@ -168,7 +214,7 @@ fn a_copy_that_is_not_whole_is_not_kept() {
     let middle = bytes.len() / 2;
     bytes[middle..middle + 20_000].fill(0xAB);
     fs::write(&database.database, bytes).unwrap();
-    assert_eq!(database.standing(Some(&known(&["1"]))), ChatsStanding::Usable, "its beginning can be read");
+    assert_eq!(database.standing(&known(&["1"])), ChatsStanding::Usable, "its beginning can be read");
     assert_eq!(database.back_up(at(0)), Err(ChatsError::NotWhole));
     assert_eq!(names(database.backups()).len(), 0);
     let place = root.0.join("mine.db");
@@ -232,9 +278,10 @@ fn the_list_of_an_engine_is_read_as_it_is_made() {
         fs::write(&list, text).unwrap();
         EngineMigrations::read(&list)
     };
-    assert_eq!(read(r#"{"ids":["a","b"]}"#), Some(known(&["a", "b"])));
+    assert_eq!(read(r#"{"ids":["a","b"]}"#), known(&["a", "b"]));
     for unusable in [r#"{"ids":[]}"#, "{}", "no list"] {
-        assert_eq!(read(unusable), None, "{unusable}");
+        assert_eq!(read(unusable), EngineMigrations::Unlisted, "{unusable}");
     }
-    assert_eq!(EngineMigrations::read(&root.0.join("none")), None);
+    assert_eq!(EngineMigrations::read(&root.0.join("none")), EngineMigrations::Unlisted);
+    assert_eq!(EngineMigrations::read(&root.0), EngineMigrations::Unread, "something else is there");
 }

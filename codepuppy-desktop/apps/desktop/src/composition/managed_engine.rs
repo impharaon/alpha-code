@@ -101,7 +101,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::account_link::AccountLink;
-use super::chats::{copy_before_change, database_of};
+use super::chats::database_of;
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
 use super::containers::{DockerPlan, LinePipe};
@@ -232,9 +232,8 @@ impl EngineInstall {
         self.missing().is_none()
     }
 
-    /// The migrations its engine runs on the database of the chats, from the list beside its entry; `None` for
-    /// one without a list, and then nothing is concluded from them.
-    pub fn migrations(&self) -> Option<EngineMigrations> {
+    /// The migrations its engine runs on the database of the chats, from the list beside its entry.
+    pub fn migrations(&self) -> EngineMigrations {
         EngineMigrations::read(&self.entry.with_file_name(MIGRATIONS))
     }
 
@@ -2386,7 +2385,7 @@ impl ManagedEngineActivator {
             computer_use: has_computer_use(&packages),
         })?;
         self.pin_catalog(start.generation)?;
-        let copied = copy_before_change(&self.chats, &self.config.install, self.clock.as_ref());
+        let copied = self.chats.back_up_before_change(&self.config.install.migrations(), self.clock.now_utc());
         copied.map_err(|_| StartFailure::clean(CHATS_NOT_COPIED))?;
         rotate_engine_log(&engine_logs(&self.storage), self.clock.now_utc());
         // Preparing it took a while.

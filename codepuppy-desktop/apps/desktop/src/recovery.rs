@@ -62,7 +62,7 @@ impl Trouble {
     /// What keeps an application from opening on chats that stand so; `None` for nothing.
     pub fn of(standing: ChatsStanding, has_backup: bool) -> Option<Self> {
         match standing {
-            ChatsStanding::Usable | ChatsStanding::Older => None,
+            ChatsStanding::Usable | ChatsStanding::Older | ChatsStanding::Unknown => None,
             ChatsStanding::Newer => Some(Self::ChatsNewer),
             ChatsStanding::Damaged => Some(Self::ChatsDamaged { has_backup }),
         }

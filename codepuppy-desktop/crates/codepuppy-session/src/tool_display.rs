@@ -250,6 +250,36 @@ pub struct SubagentFacts {
     pub child_session: Option<SessionId>,
 }
 
+/// What a tool does with a video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoPhase {
+    Preparing,
+    Decoding,
+    Transcribing,
+    Diarizing,
+    Frames,
+    Exporting,
+    Uploading,
+    Understanding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoUnit {
+    Bytes,
+    Millis,
+    Items,
+}
+
+/// How far a tool is that works on a video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoProgress {
+    pub phase: VideoPhase,
+    pub done: u64,
+    /// Never less than `done`.
+    pub total: Option<u64>,
+    pub unit: VideoUnit,
+}
+
 /// What else is known of a call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallFacts {
@@ -262,6 +292,8 @@ pub struct CallFacts {
     pub subagent: Option<Box<SubagentFacts>>,
     /// The picture the cloud was asked for.
     pub picture: Option<Box<MadePicture>>,
+    /// How far it is with a video while it goes on.
+    pub video: Option<Box<VideoProgress>>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -355,7 +387,7 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, subagent, picture } = report.facts;
+        let CallFacts { time, purpose, error, subagent, picture, video } = report.facts;
         let is_of_the_cloud = matches!(authority, ToolAuthority::CodepuppyCloud { .. });
         let picture = picture.filter(|_| is_of_the_cloud).map(|picture| {
             Box::new(MadePicture { prompt: card_text(&picture.prompt, MAX_PICTURE_PROMPT_CHARS), ..*picture })
@@ -366,6 +398,7 @@ impl ToolDisplaySnapshotV1 {
             error: told(error),
             subagent: subagent.filter(|_| redacted_reason.is_none()),
             picture,
+            video: video.filter(|_| redacted_reason.is_none()),
         };
         let summary = said(&report.summary);
         Self {

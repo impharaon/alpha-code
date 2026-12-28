@@ -15,7 +15,9 @@ use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
     PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, TimelineEvent, TokenCount, TurnFacts, TurnPhase,
 };
-use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
+use crate::tool_display::{
+    CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet, VideoPhase, VideoProgress, VideoUnit,
+};
 
 const fn at(millis: i64) -> UtcTimestamp {
     UtcTimestamp::from_epoch_millis(millis)
@@ -212,6 +214,12 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
         picture: None,
+        video: Some(Box::new(VideoProgress {
+            phase: VideoPhase::Uploading,
+            done: 1,
+            total: Some(2),
+            unit: VideoUnit::Bytes,
+        })),
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -240,7 +248,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     );
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
     assert_eq!(facts.error, Some(format!("no such file sk-{REDACTED}")));
-    assert_eq!(facts.subagent, said.subagent);
+    assert_eq!((facts.subagent, facts.video), (said.subagent.clone(), said.video.clone()));
     let (about, facts) = shown(ToolOrigin::Mcp);
     assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
 }

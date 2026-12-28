@@ -486,6 +486,61 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
     assert_eq!(said(&call("c3", "subagent", task, None)), (String::from("查一遍数据"), None, None));
 }
 
+/// How far a tool is with a video is told as often as that changes and while it goes on. What it says in another form
+/// is not told.
+#[test]
+fn how_far_a_tool_is_with_a_video_is_told_while_it_goes_on() {
+    use codepuppy_session::timeline::PartPayload;
+    use codepuppy_session::tool_display::{VideoPhase, VideoProgress, VideoUnit};
+    let data = |mut data: Value| {
+        (data["assistantMessageID"], data["id"]) = (json!("msg_b"), json!("c1"));
+        data
+    };
+    let mut projector = projector();
+    let mut hears = |kind: &str, body: Value| {
+        let told = projector.project(&event("evt_1", kind, data(body)));
+        let calls = told.into_iter().filter_map(|heard| match heard {
+            EngineLiveNotification::SessionEvent { event, .. } => match event.event {
+                TimelineEvent::PartUpserted { part: PartPayload::ToolCall(call), .. } => {
+                    Some(call.facts.video.map(|video| *video))
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        calls.collect::<Vec<_>>()
+    };
+    hears("session.tool.input.started", json!({ "name": "cloud_video_understand" }));
+    hears("session.tool.called", json!({ "input": { "question": "?" } }));
+    let display = json!({
+        "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": "cloud_video_understand" },
+        "technicalId": "cloud_video_understand", "authority": { "kind": "not-asserted" },
+        "location": { "kind": "local" },
+    });
+    let is_at = |progress: Value| json!({ "metadata": { "codepuppy.video.progress": progress } });
+    let uploading = json!({ "phase": "uploading", "completed": 5, "total": 9, "unit": "bytes" });
+    let wanted = VideoProgress { phase: VideoPhase::Uploading, done: 5, total: Some(9), unit: VideoUnit::Bytes };
+    assert_eq!(hears("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": display } })), [None]);
+    assert_eq!(hears("session.tool.progress", is_at(uploading.clone())), [Some(wanted)]);
+    assert_eq!(hears("session.tool.progress", is_at(uploading)), [], "nothing new");
+    let understood =
+        VideoProgress { phase: VideoPhase::Understanding, done: 61_000, total: None, unit: VideoUnit::Millis };
+    let progress = json!({ "phase": "understanding", "completed": 61_000, "unit": "ms" });
+    assert_eq!(hears("session.tool.progress", is_at(progress)), [Some(understood)]);
+    for broken in [
+        json!({ "phase": "dancing", "completed": 1, "unit": "ms" }),
+        json!({ "phase": "uploading", "completed": 9, "total": 5, "unit": "bytes" }),
+        json!({ "phase": "uploading", "completed": -1, "unit": "bytes" }),
+        json!("uploading"),
+    ] {
+        assert_eq!(hears("session.tool.progress", is_at(broken)), [None]);
+    }
+    let end = json!({ "phase": "understanding", "completed": 1, "total": 1, "unit": "items" });
+    let mut over = is_at(end);
+    over["content"] = json!([{ "type": "text", "text": "a cat" }]);
+    assert_eq!(hears("session.tool.success", over), [None], "it is over");
+}
+
 /// A picture the cloud was asked for is told the same live and from the history. Of one nobody knows the end of, and
 /// of another tool, nothing is told.
 #[test]

@@ -30,7 +30,9 @@ use serde_json::Value;
 use crate::attached;
 
 mod pictures;
+mod video;
 mod writes;
+pub(crate) use video::VIDEO_PROGRESS_KEY;
 pub(crate) use writes::writes_of;
 
 /// The member of a tool call's metadata the shipped extension writes its provenance to.
@@ -319,6 +321,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             (facts.work_model.is_some() || facts.child_session.is_some()).then(|| Box::new(facts))
         })
         .flatten();
+    let video = video::video_progress(metadata, status).map(Box::new);
     Some(PartPayload::ToolCall(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
@@ -329,7 +332,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, subagent, picture },
+        facts: CallFacts { time, purpose: purpose(input), error, subagent, picture, video },
     }))
 }
 

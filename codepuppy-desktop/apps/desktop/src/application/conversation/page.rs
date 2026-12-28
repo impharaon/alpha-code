@@ -141,7 +141,11 @@ impl HostCore {
 
 impl DesktopHost {
     /// Does what the page of the chat in `window` asks for beside the chat itself.
-    pub(super) fn chat_page_action(&self, window: WindowId, action: PageAction) -> Result<(), HostError> {
+    pub(in crate::application) fn chat_page_action(
+        &self,
+        window: WindowId,
+        action: PageAction,
+    ) -> Result<(), HostError> {
         match action {
             PageAction::NameMissing => {
                 let mut core = self.core.borrow_mut();

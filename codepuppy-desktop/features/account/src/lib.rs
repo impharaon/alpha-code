@@ -1,9 +1,10 @@
-//! The account: the page "账户与用量", the menu of its picture ([`menu`]) and the window of the website's pages
-//! about it ([`wallet`]). The page shows who is signed in,
+//! The account: the page "账户与用量", the menu of its picture ([`menu`]), the window of the website's pages
+//! about it ([`wallet`]) and the guide of a first start ([`guide`]). The page shows who is signed in,
 //! what is left of the plan and the balance, what the last days cost and the bills; the application gives it
 //! every word and number. It never sees credentials; the account domain signs in, renews and signs out.
 #![forbid(unsafe_code)]
 
+pub mod guide;
 pub mod menu;
 pub mod wallet;
 
@@ -267,12 +268,17 @@ fn signed_out() -> Node {
 fn signing_in(state_hint: &str) -> Node {
     let cancel = Button::new("account/pkce-cancel", Message::AccountPkceCancel).press(CANCEL_SIGN_IN_COMMAND);
     let waiting = EmptyState::new("account/pkce-waiting", Message::AccountPkceWaiting).icon(IconName::User);
-    let hint = (!state_hint.trim().is_empty()).then(|| {
-        let label = Text::new("account/pkce-hint-label", Message::AccountPkceHint).muted();
-        let code = Text::new("account/pkce-hint", state_hint.to_owned()).code();
-        Stack::row("account/pkce-code").children(nodes![label, code]).into()
-    });
+    let hint = sign_in_code("account", state_hint);
     waiting.actions(hint.into_iter().chain([cancel.into()]).collect()).into()
+}
+
+/// The short code the browser page shows of the sign-in that is open, under `place`.
+pub(crate) fn sign_in_code(place: &str, state_hint: &str) -> Option<Node> {
+    (!state_hint.trim().is_empty()).then(|| {
+        let label = Text::new(format!("{place}/pkce-hint-label"), Message::AccountPkceHint).muted();
+        let code = Text::new(format!("{place}/pkce-hint"), state_hint.to_owned()).code();
+        Stack::row(format!("{place}/pkce-code")).children(nodes![label, code]).into()
+    })
 }
 
 /// The place of what was asked for.

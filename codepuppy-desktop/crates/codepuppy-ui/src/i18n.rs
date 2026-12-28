@@ -3346,6 +3346,15 @@ messages! {
     }
     UpdateNews = "update.news" { zh: "已更新到 {}", en: "Updated to {}" }
     UpdateNewsShow = "update.news.show" { zh: "更新内容", en: "What's new" }
+    GuideTitle = "guide.title" { zh: "欢迎来到 Code Puppy", en: "Welcome to Code Puppy" }
+    GuideWords = "guide.words" { zh: "三步开始你的第一个项目", en: "Start your first project in three steps" }
+    GuideSignIn = "guide.sign-in" { zh: "登录账号", en: "Sign in" }
+    GuideModel = "guide.model" { zh: "选择模型", en: "Choose a model" }
+    GuideProject = "guide.project" { zh: "打开第一个项目", en: "Open your first project" }
+    GuideDone = "guide.done" { zh: "已完成", en: "Done" }
+    GuideNow = "guide.now" { zh: "进行中", en: "In progress" }
+    GuideGoOn = "guide.go-on" { zh: "继续", en: "Continue" }
+    GuideSkip = "guide.skip" { zh: "跳过，使用自己的 API 密钥", en: "Skip and use your own API key" }
     RecoveryKicker = "recovery.kicker" { zh: "恢复", en: "RECOVERY" }
     RecoveryRunning = "recovery.running" { zh: "正在执行恢复操作…", en: "Running recovery action…" }
     RecoveryNotDone = "recovery.not-done" {

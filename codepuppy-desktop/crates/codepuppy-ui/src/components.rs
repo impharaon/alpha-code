@@ -93,6 +93,7 @@ mod data;
 mod dialog;
 mod field;
 mod form;
+mod guide;
 mod item;
 mod layout;
 mod markdown;
@@ -137,6 +138,7 @@ pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Pi
 pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
 pub use form::{Fieldset, Form, FormField};
+pub use guide::{Guide, GuideStep, GuideStepState, guide_card_key, guide_step_key};
 pub use item::{Chosen, Item, ListKey};
 pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
@@ -376,7 +378,7 @@ components! {
     ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CommentCard, CompactionNote, ComposerChip, ComposerFold,
     ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog,
     DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form,
-    FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment,
+    FormField, Glyph, Guide, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment,
     Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PanelNotice, PictureDialog, Popover,
     Pressable, PreviewCard,
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,

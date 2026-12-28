@@ -24,6 +24,7 @@ mod sha256;
 mod terminal;
 mod terminal_input;
 mod unsaved;
+mod welcome;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,6 +92,7 @@ pub use terminal_input::{
     TerminalKeyAction, TerminalModes, TerminalMods, WriteStep, classify_key,
 };
 pub use unsaved::UnsavedFiles;
+pub use welcome::Welcome;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,

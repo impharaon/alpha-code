@@ -42,7 +42,7 @@ fn main() {
             "notices", "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges",
             "written", "data", "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture",
             "empty", "composer", "large", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting",
-            "begins",
+            "begins", "guide",
         ],
         ..AppSpec::new("Code Puppy", (760.0, 720.0), window, view)
     };

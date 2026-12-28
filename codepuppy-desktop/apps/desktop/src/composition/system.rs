@@ -55,7 +55,8 @@ impl SystemPorts {
         let command_line = program.as_deref().and_then(command_line);
         let relaunch = program.map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
         let own_tools = own_tools(&EngineInstall::of_this_application(layout));
-        Self { updates, changelog, logs, relaunch, licences, command_line, own_tools, ..Self::default() }
+        let own = Self { updates, changelog, logs, relaunch, licences, command_line, own_tools, ..Self::default() };
+        Self { welcomes: true, ..own }
     }
 
     /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with
@@ -216,7 +217,20 @@ impl AppUpdatePort for Watched<dyn AppUpdatePort> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::layout::DataRoot;
+
     use super::*;
+
+    /// Whoever opens this application for the first time is led through the first steps. A host that somebody else puts
+    /// together leads nobody.
+    #[test]
+    fn the_application_itself_welcomes_somebody_new() {
+        let root = DataRoot::new(std::env::temp_dir().join("cp-nobody-was-here")).unwrap();
+        let layout = resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::default());
+        assert!(SystemPorts::of_this_computer(&layout, &clock).welcomes);
+        assert!(!SystemPorts::default().welcomes);
+    }
 
     /// A development build looks for nothing; the others ask the servers of the released client for the
     /// releases of their own channel.

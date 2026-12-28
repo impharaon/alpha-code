@@ -11,6 +11,7 @@ use codepuppy_platform::system::command_line::CommandLinePort;
 use codepuppy_platform::system::files::SystemFilesPort;
 use codepuppy_platform::system::relaunch::RelaunchPort;
 use codepuppy_storage::usage::StoragePlaces;
+use codepuppy_workspace::Welcome;
 
 use self::command_line::CommandLine;
 use super::pages::Place;
@@ -30,6 +31,7 @@ mod papers;
 mod sleep;
 mod storage;
 pub mod updates;
+mod welcome;
 
 use self::alerts::Alerts;
 use self::chats::Chats;
@@ -46,6 +48,8 @@ pub struct SystemPorts {
     pub version: String,
     /// What was new in it and in the releases before it. Without one nobody asks which release ran before.
     pub changelog: &'static str,
+    /// Whoever opens it for the first time is led through the first steps.
+    pub welcomes: bool,
     /// Replaces the application by a newer release; `None` in a development build, which is not replaced.
     pub updates: Option<Arc<dyn AppUpdatePort>>,
     pub logs: Option<Logs>,
@@ -67,6 +71,7 @@ impl Default for SystemPorts {
         Self {
             version,
             changelog: "",
+            welcomes: false,
             updates: None,
             logs: None,
             chats: None,
@@ -84,6 +89,7 @@ pub(super) struct SystemScope {
     updates: Updates,
     alerts: Alerts,
     news: News,
+    welcome: Welcome,
     diagnosis: Diagnosis,
     storage: Storage,
     chats: Option<Chats>,
@@ -215,6 +221,7 @@ impl SystemScope {
         let SystemPorts {
             version,
             changelog,
+            welcomes,
             updates,
             logs,
             chats,
@@ -228,6 +235,7 @@ impl SystemScope {
             updates: Updates::new(updates),
             alerts: Alerts::default(),
             news: News::new(version, changelog, app_state),
+            welcome: if welcomes { Welcome::Unread } else { Welcome::Over },
             diagnosis: Diagnosis::new(logs),
             storage: Storage::new(storage),
             chats,

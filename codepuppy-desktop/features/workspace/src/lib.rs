@@ -966,26 +966,40 @@ pub enum FeatureAction {
     },
     /// Read what the last turn changed.
     Review(TurnAction),
-    /// Edit the file the preview shows, or go on with it.
-    EditFile,
+    /// Edit this file, or go on with it.
+    EditFile {
+        path: String,
+    },
     /// Type in this line of the edited file from now on.
     EditLine {
+        path: String,
         index: usize,
     },
     /// List the lines of the edited file from this one on.
     ListLines {
+        path: String,
         from: usize,
     },
     /// Add a line below the one that is typed in.
-    InsertLine,
+    InsertLine {
+        path: String,
+    },
     /// Take the line that is typed in away.
-    RemoveLine,
+    RemoveLine {
+        path: String,
+    },
     /// Write the edited file, or look what became of a save whose outcome is not known.
-    SaveFile,
+    SaveFile {
+        path: String,
+    },
     /// Write the edited file over the version the page shows, or anew when it is gone.
-    OverwriteFile,
+    OverwriteFile {
+        path: String,
+    },
     /// Give the edit up; the file stays as it is.
-    DiscardFile,
+    DiscardFile {
+        path: String,
+    },
     NewTerminal,
     SelectTerminal {
         lease: LeaseId,
@@ -1133,18 +1147,26 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             props.preview.to_hand_on().map(|path| FeatureAction::SaveCopy { path: path.clone() })
         }
         UiIntent::Command(KEEP_FOLDER_COMMAND) => props.switching.then_some(FeatureAction::KeepDirectory),
-        UiIntent::Command(EDIT_FILE_COMMAND) => {
-            (props.edit == FileEdit::Yes && !props.types_file()).then_some(FeatureAction::EditFile)
-        }
+        UiIntent::Command(EDIT_FILE_COMMAND) => (props.edit == FileEdit::Yes && !props.types_file())
+            .then(|| props.draft.as_ref().map(|draft| &draft.path).or(props.preview.file.as_ref()).cloned())
+            .flatten()
+            .map(|path| FeatureAction::EditFile { path }),
         // Only the one that is drawn: what it writes over is what the page shows.
         UiIntent::Command(id @ (SAVE_FILE_COMMAND | OVERWRITE_FILE_COMMAND)) => {
             let draft = props.draft.as_ref().filter(|draft| draft.can_save())?;
             draft.save_button().filter(|(_, _, command)| *command == id)?;
-            Some(if id == SAVE_FILE_COMMAND { FeatureAction::SaveFile } else { FeatureAction::OverwriteFile })
+            let path = draft.path.clone();
+            Some(if id == SAVE_FILE_COMMAND {
+                FeatureAction::SaveFile { path }
+            } else {
+                FeatureAction::OverwriteFile { path }
+            })
         }
-        UiIntent::Command(DISCARD_FILE_COMMAND) => {
-            props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
-        }
+        UiIntent::Command(DISCARD_FILE_COMMAND) => props
+            .draft
+            .as_ref()
+            .filter(|draft| !draft.saving)
+            .map(|draft| FeatureAction::DiscardFile { path: draft.path.clone() }),
         UiIntent::Command(
             TURN_ALL_COMMAND | TURN_READ_COMMAND | TURN_COMMENT_SAVE_COMMAND | TURN_COMMENT_CANCEL_COMMAND,
         )
@@ -1198,11 +1220,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             review::change_at(props, index)
         }
         UiIntent::Choose { listbox: DRAFT_KEY, index } => {
-            props.draft.as_ref()?.rows().get(index).map(|row| match *row {
-                DraftRow::List { from, .. } => FeatureAction::ListLines { from },
-                DraftRow::Line(index) => FeatureAction::EditLine { index },
-                DraftRow::Insert => FeatureAction::InsertLine,
-                DraftRow::Remove => FeatureAction::RemoveLine,
+            let draft = props.draft.as_ref()?;
+            let path = draft.path.clone();
+            draft.rows().get(index).map(|row| match *row {
+                DraftRow::List { from, .. } => FeatureAction::ListLines { path, from },
+                DraftRow::Line(index) => FeatureAction::EditLine { path, index },
+                DraftRow::Insert => FeatureAction::InsertLine { path },
+                DraftRow::Remove => FeatureAction::RemoveLine { path },
             })
         }
         UiIntent::Choose { listbox: TERMINALS_KEY, index } if open => {

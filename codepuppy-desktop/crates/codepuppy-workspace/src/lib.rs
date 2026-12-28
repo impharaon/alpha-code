@@ -734,11 +734,21 @@ mod work {
             }
         }
 
-        /// Lets `change` have the draft of `key`, then types in the line that is selected in it. `false` when the
-        /// window has no such draft; the page has the line back then.
-        pub fn edit(&mut self, key: &DraftKey, typed: &mut String, change: impl FnOnce(&mut FileDraft)) -> bool {
+        /// Lets `change` have the draft of `key`, then types in the line that is selected in it while `key` is
+        /// `shown`. `false` when the window has no such draft; the page has the line back then if `key` is `shown`.
+        pub fn edit(
+            &mut self,
+            key: &DraftKey,
+            shown: Option<&DraftKey>,
+            typed: &mut String,
+            change: impl FnOnce(&mut FileDraft),
+        ) -> bool {
             let is_edited = self.drafts.get_mut(key).map(change).is_some();
-            self.type_for(if is_edited { TypedLine::File(key.clone()) } else { TypedLine::Page }, typed);
+            if shown == Some(key) {
+                self.type_for(if is_edited { TypedLine::File(key.clone()) } else { TypedLine::Page }, typed);
+            } else if !is_edited && self.line == TypedLine::File(key.clone()) {
+                self.type_for_page(typed);
+            }
             is_edited
         }
 
@@ -747,7 +757,7 @@ mod work {
             // The save of another file may still be on its way.
             self.clear_save_of(key);
             self.drafts.entry(key.clone()).or_insert(draft);
-            self.edit(key, typed, |_| ());
+            self.edit(key, Some(key), typed, |_| ());
         }
 
         /// Takes the draft of `key` away; its file stays as it is.
@@ -756,6 +766,16 @@ mod work {
                 self.type_for_page(typed);
             }
             self.drafts.remove(key);
+        }
+
+        /// Gives the edit of `key` up while no save of it is on its way, and returns the reason it held.
+        pub fn discard(&mut self, key: &DraftKey, typed: &mut String) -> Option<Option<FileError>> {
+            (!self.is_saving_file(key)).then(|| {
+                let error = self.drafts.get(key).and_then(FileDraft::error);
+                self.end_edit(key, typed);
+                self.clear_save_of(key);
+                error
+            })
         }
 
         /// The window shows the file `shown`, or none. The page has the line back once the file it is typed in is not
@@ -1365,11 +1385,11 @@ mod work {
             let mut typed = String::from("/repo");
             work.type_line(&typed);
             assert!(!work.is_changed(&key), "that was for the page");
-            assert!(work.edit(&key, &mut typed, |draft| draft.select(1)));
+            assert!(work.edit(&key, Some(&key), &mut typed, |draft| draft.select(1)));
             assert_eq!(typed, "two", "the selected line is there to be typed on");
             work.type_line("2");
             assert_eq!((work.is_changed(&key), work.unsaved(&key).as_deref()), (true, Some(&b"one\n2\n"[..])));
-            assert!(work.edit(&key, &mut typed, |draft| draft.select(0)));
+            assert!(work.edit(&key, Some(&key), &mut typed, |draft| draft.select(0)));
             assert_eq!((typed.as_str(), work.unsaved(&key).as_deref()), ("one", Some(&b"one\n2\n"[..])));
 
             // The page has its line back once another file is shown, and none is written in after that.
@@ -1386,8 +1406,14 @@ mod work {
             typed.push_str("/els");
             work.ask_for_folder(&mut typed);
             assert_eq!(typed, "/els");
-            assert!(!work.edit(&other, &mut typed, FileDraft::insert_below), "there is no such draft");
+            assert!(!work.edit(&other, Some(&other), &mut typed, FileDraft::insert_below), "there is no such draft");
             assert_eq!((typed.as_str(), &work.line), ("/repo", &TypedLine::Page));
+            assert!(work.edit(&key, Some(&other), &mut typed, FileDraft::insert_below));
+            assert_eq!(
+                (typed.as_str(), &work.line),
+                ("/repo", &TypedLine::Page),
+                "editing an unshown file leaves the line"
+            );
         }
 
         #[test]

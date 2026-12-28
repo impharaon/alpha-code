@@ -74,6 +74,7 @@ fn run(of: &str, name: &str, minutes: i64, phase: RunPhase) -> RunRecord {
         updated_at: at(began + 2 * MINUTE),
         cloud_jobs: Vec::new(),
         summary: None,
+        is_answer_unread: false,
         was_sign_in_unreadable: false,
         account: None,
         from_other_clock: false,

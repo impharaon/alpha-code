@@ -2525,6 +2525,30 @@ mod tests {
         assert_eq!(world.inbox().counts(), (2, 2, 2));
     }
 
+    /// What a run answered was paid for: a read that failed as it ended is made again, here and after a restart.
+    #[test]
+    fn an_answer_that_could_not_be_read_as_its_run_ended_is_read_a_moment_later() {
+        let world = World::new("answer-read-again").with_hourly();
+        let host = world.start();
+        let (_window, mut rt) = open(&host);
+        rest(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        world.inbox().say("三处改动，都已合并");
+        world.inbox().fail_report_reads.store(1, Ordering::SeqCst);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        let mut said = vec![only_run(&host).summary];
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        said.push(only_run(&host).summary);
+        let read = Some(String::from("三处改动，都已合并"));
+        assert_eq!((said, drawn(&mut rt, "automation/run-0-result")), (vec![None, read.clone()], read));
+        assert_eq!(world.inbox().counts(), (1, 1, 1), "it is not run again for that");
+        host.shutdown(PATIENCE);
+    }
+
     #[test]
     fn the_schedule_of_the_operating_system_runs_a_due_slot_to_its_end_by_itself() {
         let world = World::new("by-itself").with_hourly();
@@ -4140,6 +4164,7 @@ mod tests {
                 updated_at: ago(1),
                 cloud_jobs: Vec::new(),
                 summary: None,
+                is_answer_unread: false,
                 was_sign_in_unreadable: false,
                 account: None,
                 from_other_clock: false,

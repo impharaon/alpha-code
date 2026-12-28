@@ -2472,3 +2472,38 @@ fn a_run_of_an_account_that_is_away_keeps_its_place_in_line_and_not_the_one_at_w
     assert_eq!(service.run(&of_a).unwrap().phase, RunPhase::Failed { reason: RunFailureReason::NotAdmitted });
     assert_eq!(harness.engine.stages.lock().unwrap().iter().filter(|sent| sent.staged.run_id == of_a).count(), 1);
 }
+
+/// What a run answered was paid for. That it could not be read as the run ended is not that there was nothing.
+#[test]
+fn an_answer_that_could_not_be_read_is_read_again_until_it_was() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_1", CatchUpPolicy::SkipMissed));
+    let run = started(&service.run_now(&automation("auto_1"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run).unwrap().staged.clone();
+    *harness.engine.answer.lock().unwrap() = Some(String::from("Paid answer\nmore"));
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    harness.engine.unread_answers.store(2, Ordering::SeqCst);
+    let mut seen = Vec::new();
+    let mut look = |service: &mut AutomationService| {
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        let summary = service.run(&run).unwrap().summary.clone();
+        seen.push((summary, service.has_unfinished_for(None, true)));
+    };
+    look(&mut service);
+    // Also after a restart, and through as many failures as there are.
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    look(&mut service);
+    look(&mut service);
+    let read = Some(String::from("Paid answer"));
+    assert_eq!(seen, [(None, true), (None, true), (read.clone(), false)]);
+    assert_eq!(AutomationService::load(&harness.storage).unwrap().run(&run).unwrap().summary, read);
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1), "nothing is paid again");
+
+    // One that says nothing is done with at once.
+    let run = started(&service.run_now(&automation("auto_1"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run).unwrap().staged.clone();
+    *harness.engine.answer.lock().unwrap() = None;
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!((&service.run(&run).unwrap().summary, service.has_unfinished_for(None, true)), (&None, false));
+}

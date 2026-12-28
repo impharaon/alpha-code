@@ -570,6 +570,9 @@ pub struct RunRecord {
     /// The first line of what it answered, once it succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// It answered, and what it said could not be read so far: that is no answer without text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_answer_unread: bool,
     /// It failed while nobody was signed in, because what is stored of the sign-in could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub was_sign_in_unreadable: bool,
@@ -623,6 +626,16 @@ impl RunRecord {
         self.from_other_clock
             || self.started_at.epoch_millis().saturating_sub(now.epoch_millis()) > SETBACK_RELEASE_GRACE_MS
     }
+    /// Asks `engine` for the answer that is still to be read. Returns whether it is known now, also that there is none.
+    fn read_answer(&mut self, engine: &dyn AutomationEnginePort) -> bool {
+        let RunPhase::Succeeded { report } = &self.phase else { return false };
+        let Some(said) = self.is_answer_unread.then(|| engine.report_text(&self.staged, report).ok()).flatten() else {
+            return false;
+        };
+        (self.summary, self.is_answer_unread) = (said.as_deref().and_then(first_line), false);
+        true
+    }
+
     /// How long it took, once it is over.
     pub fn took_millis(&self) -> Option<i64> {
         let took = self.updated_at.epoch_millis().saturating_sub(self.started_at.epoch_millis());
@@ -1328,9 +1341,13 @@ impl AutomationService {
         self.document.runs.iter().any(|run| run.phase.is_sent())
     }
 
-    /// Whether a sent run needs following under `account`: every one but those of another account that rest.
+    /// Whether a sent run needs following under `account`: every one but those of another account that rest, and one of
+    /// `account` that is over with an answer still to be read.
     pub fn has_unfinished_for(&self, account: Option<&AccountId>, account_known: bool) -> bool {
-        self.document.runs.iter().any(|run| run.phase.is_sent() && !self.rests(run, account, account_known))
+        self.document.runs.iter().any(|run| {
+            (run.phase.is_sent() && !self.rests(run, account, account_known))
+                || (run.is_answer_unread && (!account_known || run.is_of_account(account)))
+        })
     }
 
     /// The cloud jobs unfinished runs wait for.
@@ -1770,6 +1787,7 @@ impl AutomationService {
                 updated_at: at,
                 cloud_jobs: Vec::new(),
                 summary: None,
+                is_answer_unread: false,
                 was_sign_in_unreadable: false,
                 account: ctx.unattended.current_account(),
                 from_other_clock: false,
@@ -1856,6 +1874,7 @@ impl AutomationService {
             updated_at: now,
             cloud_jobs: Vec::new(),
             summary: None,
+            is_answer_unread: false,
             was_sign_in_unreadable: false,
             account: current,
             from_other_clock: false,
@@ -2129,6 +2148,7 @@ impl AutomationService {
             // One the engine does not answer for now is ended the next time.
             self.withdraw(&run_id, RunPhase::Cancelled, ctx);
         }
+        self.read_what_was_answered(ctx);
         let mut looked_up = self.look_up_unfinished(abandoned, ctx);
         let unwanted = self.unfinished_unwanted();
         looked_up.retain(|(run, _)| !unwanted.contains(&run.run_id));
@@ -2531,9 +2551,8 @@ impl AutomationService {
         run.was_sign_in_unreadable = ctx.is_sign_in_unreadable && matches!(run.phase, RunPhase::Failed { .. });
         run.updated_at = now;
         let ended = run.phase.is_terminal();
-        if let RunPhase::Succeeded { report } = &run.phase {
-            run.summary = ctx.engine.report_text(&run.staged, report).ok().flatten().as_deref().and_then(first_line);
-        }
+        run.is_answer_unread = matches!(run.phase, RunPhase::Succeeded { .. });
+        run.read_answer(ctx.engine);
         if ended {
             let automation = run.automation.clone();
             self.has_ended(run_id);
@@ -2545,6 +2564,18 @@ impl AutomationService {
         if ended {
             // Whoever goes on in its session is there to be asked.
             self.tell_unattended(ctx);
+        }
+    }
+
+    /// Reads the answers of the runs of the current account that could not be read as those ended: its engine has them.
+    fn read_what_was_answered(&mut self, ctx: &AutomationContext<'_>) {
+        let account = ctx.unattended.current_account();
+        let mut is_read = false;
+        for run in self.document.runs.iter_mut().filter(|run| run.is_answer_unread) {
+            is_read |= run.is_of_account(account.as_ref()) && run.read_answer(ctx.engine);
+        }
+        if is_read && self.persist(ctx).is_err() {
+            self.unsaved = true;
         }
     }
 
@@ -2570,11 +2601,13 @@ impl AutomationService {
     }
 
     fn prune_history(&mut self, automation: &AutomationId) {
-        let finished =
-            self.document.runs.iter().filter(|run| &run.automation == automation && run.phase.is_terminal()).count();
+        // One whose answer is still to be read is not done with.
+        let is_done =
+            |run: &RunRecord| &run.automation == automation && run.phase.is_terminal() && !run.is_answer_unread;
+        let finished = self.document.runs.iter().filter(|run| is_done(run)).count();
         let mut excess = finished.saturating_sub(MAX_HISTORY_PER_AUTOMATION);
         self.document.runs.retain(|run| {
-            if excess > 0 && &run.automation == automation && run.phase.is_terminal() {
+            if excess > 0 && is_done(run) {
                 excess -= 1;
                 false
             } else {

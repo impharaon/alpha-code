@@ -284,7 +284,7 @@ enum LookAt {
     },
 }
 
-/// What a look found.
+/// What a look found; a part that could not be read leaves what the page already shows, but not that there is nothing.
 enum Found {
     Tree(BTreeSet<String>, Result<TreeFound, DomainError>),
     Changes(Result<ChangesFound, DomainError>),
@@ -603,7 +603,7 @@ impl Own<'_, WorkspaceScope> {
                 return Some(error.into());
             }
             Found::Changes(Err(error)) => {
-                facts.changes = ChangesState::Failed(workspace_binding::error_message(&error));
+                facts.changes.not_read(workspace_binding::error_message(&error));
                 return Some(error.into());
             }
         }
@@ -2683,7 +2683,14 @@ mod tests {
 
         folder.put(".git/HEAD", &head);
         press(&mut rt, "workspace/changes-read");
-        assert_eq!((shown(&rt), changes(&host, window)), ([false; 2], vec![String::from("a.txt")]));
+        let listed = ([false; 2], vec![String::from("a.txt")]);
+        assert_eq!((shown(&rt), changes(&host, window)), listed);
+
+        // The files it listed are there to be read while it cannot.
+        folder.put(".git/HEAD", "broken");
+        look_at_all(&host, window);
+        draw(&mut rt);
+        assert_eq!((shown(&rt), changes(&host, window)), listed);
     }
 
     /// Presses `key` on the page the window shows, without waiting for what is on its way: the next

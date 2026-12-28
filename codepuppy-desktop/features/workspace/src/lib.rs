@@ -772,6 +772,14 @@ impl ChangesState {
     pub fn listed(&self) -> &[ChangedFileView] {
         if let Self::Listed(changes) = self { changes } else { &[] }
     }
+
+    /// Git gave no answer now, for the reason `why`. The files it listed before stay; that there are none is not said
+    /// any more.
+    pub fn not_read(&mut self, why: Message) {
+        if self.listed().is_empty() {
+            *self = Self::Failed(why);
+        }
+    }
 }
 
 /// Everything the page draws.

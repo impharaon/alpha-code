@@ -128,6 +128,13 @@ fn stamp(at: UtcTimestamp) -> Result<String, ChatsError> {
     clock.query_row(sql, [at.epoch_millis() / 1000], |row| row.get(0)).map_err(|_| ChatsError::NotWhole)
 }
 
+/// Which of all the copies that were made the one called `name` is; `None` when that is none. The clock of the computer
+/// may be set back, so its name says so beside the time. One that does not say it is older than those that do.
+fn count_of(name: &str) -> Option<u64> {
+    let made = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    Some(made.splitn(3, '-').nth(2).and_then(|count| count.parse().ok()).unwrap_or_default())
+}
+
 impl ChatsDatabase {
     pub fn new(database: PathBuf, backups: PathBuf, hardening: Arc<dyn WriteHardening>) -> Self {
         Self { database, backups, hardening }
@@ -171,10 +178,10 @@ impl ChatsDatabase {
 
     /// Copies it into the backups folder, under the time `at`, and returns the copy. Only the newest ones stay.
     pub fn back_up(&self, at: UtcTimestamp) -> Result<PathBuf, ChatsError> {
-        let copy = self.backups_folder()?.join(format!("{PREFIX}{}{SUFFIX}", stamp(at)?));
+        let count = self.copies()?.last().map_or(0, |(count, _)| *count).saturating_add(1);
+        let copy = self.backups_folder()?.join(format!("{PREFIX}{}-{count}{SUFFIX}", stamp(at)?));
         self.copy_to(&copy, true, true)?;
-        let copies = self.copies()?;
-        for old in copies.iter().rev().skip(KEEP) {
+        for (_, old) in self.copies()?.iter().rev().skip(KEEP) {
             remove(old)?;
         }
         self.hardening.sync_directory(&self.backups).map_err(|error| io_error(&error))?;
@@ -236,17 +243,15 @@ impl ChatsDatabase {
         check().ok().filter(|is_whole| *is_whole).map(|_| ()).ok_or(ChatsError::NotWhole)
     }
 
-    /// The copies in the backups folder, the oldest first: their names say when they were made.
-    fn copies(&self) -> Result<Vec<PathBuf>, ChatsError> {
+    /// The copies in the backups folder, the oldest first, each with [which it is](count_of).
+    fn copies(&self) -> Result<Vec<(u64, PathBuf)>, ChatsError> {
         let entries = match fs::read_dir(&self.backups) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries.map_err(|error| io_error(&error))?,
         };
-        let is_copy = |name: &str| name.starts_with(PREFIX) && name.ends_with(SUFFIX);
-        let mut copies: Vec<PathBuf> = entries
+        let mut copies: Vec<_> = entries
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_str().is_some_and(is_copy))
-            .map(|entry| entry.path())
+            .filter_map(|entry| Some((entry.file_name().to_str().and_then(count_of)?, entry.path())))
             .collect();
         copies.sort();
         Ok(copies)
@@ -254,7 +259,7 @@ impl ChatsDatabase {
 
     /// The copy [`Self::restore_newest`] puts back, if there is one.
     pub fn newest_backup(&self) -> Option<PathBuf> {
-        self.copies().ok()?.pop()
+        self.copies().ok()?.pop().map(|(_, copy)| copy)
     }
 
     /// Puts the newest copy in the place of the database, which is kept beside it, and returns where. No engine

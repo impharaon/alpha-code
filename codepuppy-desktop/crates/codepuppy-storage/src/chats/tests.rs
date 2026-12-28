@@ -99,8 +99,31 @@ fn a_copy_of_a_database_in_use_is_whole_and_the_newest_ones_stay() {
     assert_eq!(hardening.restricted.load(Ordering::SeqCst), 7, "the text of the chats is the user's alone");
     let copies = names(database.backups());
     assert_eq!(copies.len(), KEEP);
-    assert!(copies.iter().all(|name| name.len() == "opencode-backup-20261224-040506.db".len()), "{copies:?}");
+    assert!(copies.iter().all(|name| name.len() == "opencode-backup-20261224-040506-7.db".len()), "{copies:?}");
     assert_eq!(sessions(&database.newest_backup().unwrap()).len(), 8);
+}
+
+/// The clock was set back after the last copies, or the computer is in another time zone now.
+#[test]
+fn a_new_copy_stays_and_is_the_newest_whatever_the_clock_says() {
+    let (_root, database, _) = chats("chats-clock-back", &["1"]);
+    let engine = Connection::open(&database.database).unwrap();
+    let back_up = |said: &str, seconds: i64| {
+        engine.execute("INSERT INTO session VALUES (?1)", [said]).unwrap();
+        database.back_up(at(seconds)).unwrap()
+    };
+    let earlier: Vec<_> = (0..KEEP).map(|made| back_up("ses_before", 1200 + made as i64 * 600)).collect();
+    // One made in the same second is another one.
+    for said in ["ses_new", "ses_newer"] {
+        let copy = back_up(said, 600);
+        assert!(copy.exists(), "it was the one that had to go");
+        assert_eq!(sessions(&copy).last().unwrap(), said);
+        assert_eq!(database.newest_backup(), Some(copy));
+        assert_eq!(names(database.backups()).len(), KEEP);
+    }
+    assert_eq!(earlier.iter().map(|copy| copy.exists()).collect::<Vec<_>>(), [false, false, true, true, true]);
+    database.restore_newest(at(700)).unwrap();
+    assert_eq!(sessions(&database.database).last().unwrap(), "ses_newer");
 }
 
 #[test]

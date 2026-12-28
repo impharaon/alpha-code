@@ -726,6 +726,29 @@ fn what_nobody_noted_ends_though_the_system_does_not_say_at_first_what_runs() {
     assert_eq!(nothing, EndState::Ended, "there is nothing left");
 }
 
+/// What a process that died left running is there, and the system says nothing of it this once. That is not its end: it
+/// stays on record, so nothing takes its place, and it ends the next time.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_was_left_behind_has_not_gone_because_the_system_says_nothing_of_it_once() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let scratch = Scratch::new("unread");
+    let owns = || claim_root(&scratch.root()).unwrap().unwrap();
+    let mut left = std::process::Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    owns().child_started(left.id());
+    let told = {
+        let _unsaid = crate::process::unsaid::Unsaid::of(left.id(), crate::process::unsaid::What::All);
+        owns().end_those_of(SHORT, || Some(Vec::new()))
+    };
+    let ran = left.try_wait().unwrap().is_none();
+    let have_gone = owns().end_left_behind(LONG);
+    let ended = left.try_wait().unwrap();
+    left.kill().ok();
+    left.wait().unwrap();
+    assert_eq!((told, ran, have_gone), (EndState::Unknown, true, EndState::Ended));
+    assert!(ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
+}
+
 /// Without a held lock or an open listening door (for example when the instance folder is unwritable
 /// while the data root itself is writable), no launch may become first or receive [`RootOwnership`].
 #[cfg(unix)]

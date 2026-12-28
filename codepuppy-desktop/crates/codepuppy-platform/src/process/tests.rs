@@ -699,6 +699,45 @@ fn the_grace_period_begins_after_each_terminate_request_is_sent_and_is_measured(
     }
 }
 
+/// The leader of a group has gone, and the system says nothing of the one that is left in it this once. It may still run,
+/// also for a process that has the group on record and never saw who is in it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_group_has_not_ended_while_the_system_says_nothing_of_one_that_is_in_it() {
+    use std::os::unix::process::CommandExt;
+    use unsaid::What;
+    for (is_recorded, what) in [(false, What::All), (true, What::All), (false, What::Birth), (true, What::Birth)] {
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 600 >/dev/null & echo $!; read _"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let left: u32 = line.trim().parse().unwrap();
+        let _guards = [KillGroup(shell.id()), KillGroup(left)];
+        let StampLook::Runs(stamp) = process_stamp(shell.id()) else { panic!("the shell runs") };
+        let group = if is_recorded {
+            TrackedGroup::from_recorded(shell.id(), stamp)
+        } else {
+            let group = TrackedGroup::of(shell.id()).unwrap();
+            assert_eq!(group.state(), EndState::StillThere);
+            group
+        };
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+        let told = {
+            let _unsaid = unsaid::Unsaid::of(left, what);
+            (group.state(), group.end(Duration::from_millis(100)))
+        };
+        assert_eq!((told, alive(left)), ((EndState::Unknown, EndState::Unknown), true), "{is_recorded} {what:?}");
+        assert_eq!(group.end(Duration::from_secs(5)), EndState::Ended, "{is_recorded} {what:?}");
+        assert!(gone_within(left, Duration::from_secs(3)), "{is_recorded} {what:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned_children_stay() {
@@ -733,6 +772,7 @@ fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned
 
     let (_, _, live_proven) = descent.refresh_from(
         vec![host, leader, marked_editor, marked_orphan, grouped_system, parented_system],
+        &BTreeMap::new(),
         host.pid,
         |pid, entry| entry == b"CODEPUPPY_PROCESS_TREE=10-1" && matches!(pid, 30 | 40),
     );

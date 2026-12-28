@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::io;
 
-use super::{ProcessStamp, TreeSignal};
+use super::{ProcessBirth, ProcessStamp, TreeSignal};
 
 pub(super) const TREE_MARK_ENV: &str = "CODEPUPPY_PROCESS_TREE";
 
@@ -18,6 +18,7 @@ const SIGKILL: c_int = 9;
 const ESRCH: i32 = 3;
 
 unsafe extern "C" {
+    fn getpgid(pid: c_int) -> c_int;
     fn getpgrp() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
 }
@@ -33,6 +34,29 @@ pub(super) struct UnixProcess {
     pub started_key: u64,
     /// True when the kernel records that PID 1 (`launchd`) forked this process directly.
     pub is_born_of_system: bool,
+}
+
+/// Every process there is.
+pub(super) struct Listed {
+    pub rows: Vec<UnixProcess>,
+    /// Those that are there and that the system said nothing else of, each with its group, or with its own number where it
+    /// did not say that either. None of them has ended.
+    pub unsaid: BTreeMap<u32, u32>,
+}
+
+/// `None` when the system does not list them.
+pub(super) fn processes() -> Option<Listed> {
+    let mut listed = Listed { rows: Vec::new(), unsaid: BTreeMap::new() };
+    for pid in pids()? {
+        if let Some(row) = process_of(pid) {
+            listed.rows.push(row);
+        } else if process_birth(pid) != ProcessBirth::Ended {
+            // SAFETY: it only reads, and says -1 of a process that is not there.
+            let group = c_int::try_from(pid).map_or(-1, |pid| unsafe { getpgid(pid) });
+            listed.unsaid.insert(pid, u32::try_from(group).unwrap_or(pid));
+        }
+    }
+    Some(listed)
 }
 
 /// Looks up `(pid, expected)` in the kernel right before `kill(2)` and sends `SIGTERM` or `SIGKILL`
@@ -111,6 +135,42 @@ pub(super) fn signal_verified_group_if_pure(
     })
 }
 
+/// Processes a test has the system say nothing of, as it does now and then of one that runs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod unsaid {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum What {
+        All,
+        /// It says the rest.
+        Birth,
+    }
+
+    static PIDS: Mutex<BTreeMap<u32, What>> = Mutex::new(BTreeMap::new());
+
+    /// While this is there.
+    pub(crate) struct Unsaid(u32);
+
+    impl Unsaid {
+        pub(crate) fn of(pid: u32, what: What) -> Self {
+            PIDS.lock().unwrap_or_else(PoisonError::into_inner).insert(pid, what);
+            Self(pid)
+        }
+    }
+
+    impl Drop for Unsaid {
+        fn drop(&mut self) {
+            PIDS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+        }
+    }
+
+    pub(crate) fn is_unsaid(pid: u32, what: What) -> bool {
+        PIDS.lock().unwrap_or_else(PoisonError::into_inner).get(&pid) == Some(&what)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{c_int, c_uint, c_void};
@@ -164,6 +224,10 @@ mod imp {
     }
 
     fn born_abstime(id: c_int) -> Option<u64> {
+        #[cfg(test)]
+        if u32::try_from(id).is_ok_and(|pid| super::unsaid::is_unsaid(pid, super::unsaid::What::Birth)) {
+            return None;
+        }
         let mut aligned = [0u64; RUSAGE_V4_BYTES.div_ceil(8)];
         // SAFETY: `aligned` is 8-byte aligned and holds `RUSAGE_V4_BYTES` (296) writable bytes.
         let rc = unsafe { proc_pid_rusage(id, RUSAGE_INFO_V4, aligned.as_mut_ptr().cast()) };
@@ -197,6 +261,10 @@ mod imp {
         use super::{ESRCH, kill};
         use crate::process::ProcessBirth;
 
+        #[cfg(test)]
+        if super::unsaid::is_unsaid(pid, super::unsaid::What::All) {
+            return ProcessBirth::Unknown;
+        }
         let Ok(id) = c_int::try_from(pid).map_err(|_| ()).and_then(|id| (id > 0).then_some(id).ok_or(())) else {
             return ProcessBirth::Unknown;
         };
@@ -227,6 +295,10 @@ mod imp {
     }
 
     pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
+        #[cfg(test)]
+        if super::unsaid::is_unsaid(pid, super::unsaid::What::All) {
+            return None;
+        }
         let id = c_int::try_from(pid).ok().filter(|&id| id > 0)?;
         let mut aligned = [0u64; BSDINFO_BYTES.div_ceil(8)];
         let len = c_int::try_from(BSDINFO_BYTES).ok()?;
@@ -244,12 +316,13 @@ mod imp {
         let tvsec = u64_at(&raw, OFFSET_START_SEC)?;
         let tvusec = u64_at(&raw, OFFSET_START_USEC)?;
         let start_us = tvsec.saturating_mul(1_000_000).saturating_add(tvusec);
-        let stamp = ProcessStamp { abstime: born_abstime(id), start_us };
+        // Without its ticks it would match no other look at the same process, and count as another one.
+        let stamp = ProcessStamp { abstime: Some(born_abstime(id)?), start_us };
         let is_born_of_system = is_born_of_launchd(id);
         Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec, is_born_of_system })
     }
 
-    pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
+    pub(super) fn pids() -> Option<Vec<u32>> {
         // SAFETY: `getuid()` takes no arguments and cannot fail.
         let uid = unsafe { getuid() };
         // SAFETY: null buffer queries byte count needed for the PID list.
@@ -261,16 +334,7 @@ mod imp {
         // SAFETY: `pids` is valid for `byte_cap` writable bytes.
         let written = unsafe { proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), byte_cap) };
         let count = usize::try_from(written).ok()? / size_of::<c_int>();
-        let mut out = Vec::with_capacity(count);
-        for &id in pids.get(..count)? {
-            if let Ok(pid) = u32::try_from(id)
-                && pid > 0
-                && let Some(proc_info) = process_of(pid)
-            {
-                out.push(proc_info);
-            }
-        }
-        Some(out)
+        Some(pids.get(..count)?.iter().filter_map(|&id| u32::try_from(id).ok().filter(|&pid| pid > 0)).collect())
     }
 
     pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> bool {
@@ -397,17 +461,9 @@ mod imp {
         Some(UnixProcess { pid, ppid, pgid, stamp, started_key: starttime, is_born_of_system: false })
     }
 
-    pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
-        let entries = fs::read_dir("/proc").ok()?;
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok())
-                && let Some(proc_info) = process_of(pid)
-            {
-                out.push(proc_info);
-            }
-        }
-        Some(out)
+    pub(super) fn pids() -> Option<Vec<u32>> {
+        let entries = fs::read_dir("/proc").ok()?.flatten();
+        Some(entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect())
     }
 
     pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> bool {
@@ -437,7 +493,7 @@ mod imp {
         None
     }
 
-    pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
+    pub(super) fn pids() -> Option<Vec<u32>> {
         None
     }
 
@@ -450,4 +506,5 @@ mod imp {
     }
 }
 
-pub(super) use imp::{boot_id, has_tree_mark, process_birth, process_of, processes};
+use imp::pids;
+pub(super) use imp::{boot_id, has_tree_mark, process_birth, process_of};

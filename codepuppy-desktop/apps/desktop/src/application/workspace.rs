@@ -1563,6 +1563,8 @@ impl HostCore {
         if !self.workspace.service.is_attached(&closed) {
             self.workspace.projects.close(chat.directory);
         }
+        // At once: an engine that starts before the next poll would still have the project open.
+        self.store_folders();
         if let Some(state) = self.windows.get_mut(&window) {
             state.chat = None;
         }

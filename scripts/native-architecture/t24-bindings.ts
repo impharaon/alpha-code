@@ -12,6 +12,8 @@ import { dirname } from "node:path"
 import { receiptOf } from "./records"
 import type { PLAN_COMPONENTS, UPSTREAM_GROUPS } from "./verify-t24-parity"
 
+/** A file of this checkout and what stands in it. */
+type Source = { file: string; contains: string[] }
 /** The texts of a row that give a reason. */
 export type Reason = "gap" | "justification" | "closure" | "hold" | "correction"
 /** What the test a row is proven by has to do: in itself or in the step `in` that it runs, and in this order. The code is quoted as it stands. */
@@ -33,6 +35,11 @@ export type Binding = {
   published?: RegExp
   /** The ids of the native commands it runs. Left out: its own id. */
   native?: RegExp
+  /**
+   * The ways out of a failure that it gives, by the names of the published desktop, and the code each goes through here from what is
+   * pressed to what it does. One that nothing here does has none, and the gap is about it.
+   */
+  recovers?: Record<string, Source[]>
 }
 
 export const SURFACES: Record<string, Binding> = {
@@ -236,6 +243,43 @@ export const SURFACES: Record<string, Binding> = {
     },
     seen: ["Trouble::", "opencode-backup", "state/backups", "settings/repair"],
     says: { gap: "扩展账本" },
+    recovers: {
+      "restore-latest-backup": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: [
+            "Self::ChatsDamaged { has_backup: true } => &[Restore, Quit, Continue]",
+            "RecoveryAction::Restore => chats.is_some_and(|chats| chats.restore())",
+          ],
+        },
+        { file: "codepuppy-desktop/apps/desktop/src/composition/chats.rs", contains: ["self.database.restore_newest("] },
+      ],
+      "backup-and-continue": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: [
+            "Self::ChatsNewer => &[Quit, BackUpAndContinue, Continue]",
+            "RecoveryAction::BackUpAndContinue => chats.is_some_and(|chats| chats.back_up())",
+          ],
+        },
+        { file: "codepuppy-desktop/apps/desktop/src/composition/chats.rs", contains: ["self.database.back_up("] },
+      ],
+      "continue-startup": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: [
+            "Self::ChatsDamaged { has_backup: false } => &[Quit, Continue]",
+            'open_window(WindowSpec::from_app("application", app))',
+          ],
+        },
+      ],
+      "exit-app": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: ["Self::NotOpened(_) => &[Quit]", "notice.actions(offers.collect())", "window.press(action)", "tx.quit()"],
+        },
+      ],
+    },
   },
   "inline.surface-recovery": {
     action: "unless_it_fails",
@@ -247,6 +291,44 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["LazyEngine", "break_at", "job_error"],
+    says: { gap: "重新保存记录" },
+    recovers: {
+      "retry-engine": [
+        {
+          file: "codepuppy-desktop/features/conversation/src/composer.rs",
+          contains: ["gone.action(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND)"],
+        },
+        {
+          file: "codepuppy-desktop/features/conversation/src/lib.rs",
+          contains: ["UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain)"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/conversation/page.rs",
+          contains: ["PageAction::ReadAgain => {", "core.open_history(window, &session)"],
+        },
+      ],
+      reloadRegion: [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
+          contains: ["nodes![home, reload(RELOAD_KEY)]", "nodes![reload(RELOAD_RAIL_KEY)]", ".press(RELOAD)"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+          contains: ["own.broken.retain(|(broken, _)| *broken != place)"],
+        },
+      ],
+      goHome: [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
+          contains: ["Button::new(HOME_KEY, Message::ShellGoneHome).press(HOME)"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+          contains: ["if matches!(intent, UiIntent::Command(broken::HOME)) { self.go_home(window) }"],
+        },
+      ],
+      "retry-failure-save": [],
+    },
   },
   "dev.surface-map": {
     action: "Surface",
@@ -1252,8 +1334,6 @@ const of267 = (recorded: string) => `^${PROBE_267}probe-manifest\\.json#/t06/(${
 const PORT_267 = `${dirname(receiptOf("t06-evidence.json"))}/`
 /** That 2.6.7 came in by its own commit, and that nothing upstream was changed without being on the list. */
 const TAKEN_267 = `^${PORT_267}t06-evidence\\.json#/(upstream/ancestryRecorded|takeovers/unregistered)$`
-/** A file of this checkout and what stands in it. */
-type Source = { file: string; contains: string[] }
 export type UpstreamBinding = Binding & {
   /** What its component is called. */
   component: string

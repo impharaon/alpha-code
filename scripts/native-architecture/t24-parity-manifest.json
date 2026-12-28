@@ -364,6 +364,7 @@
     },
     {
       "id": "boot.recovery",
+      "recoveryActions": ["restore-latest-backup", "backup-and-continue", "continue-startup", "exit-app"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/recovery.rs",
@@ -396,6 +397,7 @@
     },
     {
       "id": "inline.surface-recovery",
+      "recoveryActions": ["retry-engine", "reloadRegion", "goHome", "retry-failure-save"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
@@ -414,7 +416,8 @@
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
       "evidenceLevel": "③",
-      "status": "verified"
+      "status": "partial-with-gap",
+      "gap": "页面出错会写进应用日志。写不进去时没有提示，也不能像正式版那样“重新保存记录”。"
     },
     {
       "id": "dev.surface-map",

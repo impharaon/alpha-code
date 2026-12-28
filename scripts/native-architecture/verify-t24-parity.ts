@@ -1,8 +1,8 @@
 // T24 + EP-14: what the published desktop offers, and what stands for it in the native one (AC-17, AC-18).
 //
 // `t24-parity-manifest.json` holds the claims. This file proves them on the files of this checkout: every
-// denominator (surfaces, IPC names, menus, shortcuts, operating-system callbacks, authorities) is read from
-// its live source, every native symbol from Rust code without its comments and tests, and a claim never
+// denominator (surfaces, ways out of a failure, IPC names, menus, shortcuts, operating-system callbacks, authorities) is
+// read from its live source, every native symbol from Rust code without its comments and tests, and a claim never
 // ranks above what the one test shows that it is proven by. `check.ts` runs it in the gate. A shallow clone has nothing to compare an
 // old commit with: there the manifest is held to the files alone. A full one that lacks such a commit fails.
 //
@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from "node:util"
 import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/keybinds"
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
+import { RECOVERY_ACTIONS } from "../../packages/ui-mac/src/shared/recovery"
 import { type Engine, otherPackage, type Population, reportProblems, type Subject } from "../native-package/benchmarks"
 import { SHIPPED } from "../native-package/builds"
 import { inputsHere } from "../native-package/inputs"
@@ -174,6 +175,8 @@ type Proof = {
 }
 /** `none` says that nothing native stands for the entry; what it cites is then the nearest code there is. */
 type Entry = Proof & { id: string; nativeCounterpart?: "none" }
+/** `recoveryActions` are the ways out of a failure it gives, by the names of the published desktop. */
+type SurfaceEntry = Entry & { recoveryActions?: string[] }
 type IpcEntry = Entry & {
   family: string
   channels: string[]
@@ -214,7 +217,7 @@ type Correction = { id: string; corrects: Fact[]; correction: string; requires: 
 /** What the manifest file has to hold. JSON gives no literal types, so the checks below read it as this. */
 export type T24Manifest = {
   schemaVersion: number
-  surfaces: Entry[]
+  surfaces: SurfaceEntry[]
   ipc: IpcEntry[]
   commands: CommandEntry[]
   systemCallbacks: SystemEntry[]
@@ -227,19 +230,59 @@ export const T24_MANIFEST = manifestJson as unknown as T24Manifest
 
 // ── the files of the checkout ────────────────────────────────────────────────────────────────
 
+/** Something that was read or worked out, and what was worked out from it in turn. */
+type Known = { value?: unknown; users: Set<Known>; drop: () => void }
+/** What is being worked out, the innermost last. */
+const working: Known[] = []
+/** `make`, once for each key: until a file it goes by is another one (`withProduct`). */
 const once = <K, V>(make: (key: K) => V) => {
-  const made = new Map<K, V>()
-  return (key: K): V => {
-    if (!made.has(key)) made.set(key, make(key))
-    return made.get(key)!
+  const all = new Map<K, Known>()
+  const find = (key: K): V => {
+    let known = all.get(key)
+    if (!known) {
+      known = { users: new Set(), drop: () => all.delete(key) }
+      working.push(known)
+      try {
+        known.value = make(key)
+      } finally {
+        working.pop()
+      }
+      all.set(key, known)
+    }
+    const user = working.at(-1)
+    if (user) known.users.add(user)
+    return known.value as V
   }
+  return Object.assign(find, { forget: (key: K) => forget(all.get(key)) })
 }
+function forget(known: Known | undefined): void {
+  if (!known) return
+  const users = [...known.users]
+  known.users.clear()
+  known.drop()
+  users.forEach(forget)
+}
+
+/** What stands in place of files of this checkout while a mutation changes the product. */
+const instead = new Map<string, string>()
 const isFile = once((file: string) => {
   const path = join(ROOT, file)
   return !file.includes("..") && existsSync(path) && statSync(path).isFile()
 })
-const text = once((file: string) => readFileSync(join(ROOT, file), "utf8"))
+const text = once((file: string) => instead.get(file) ?? readFileSync(join(ROOT, file), "utf8"))
 const json = once((file: string): any => JSON.parse(text(file)))
+/** What `look` finds where `files` hold something else than they do here. */
+function withProduct<T>(files: Record<string, string>, look: () => T): T {
+  const reread = () => Object.keys(files).forEach((file) => text.forget(file))
+  for (const [file, content] of Object.entries(files)) instead.set(file, content)
+  reread()
+  try {
+    return look()
+  } finally {
+    instead.clear()
+    reread()
+  }
+}
 
 function filesBelow(directory: string, extension: string): string[] {
   return readdirSync(join(ROOT, directory), { withFileTypes: true }).flatMap((entry) => {
@@ -824,6 +867,13 @@ export const legacyEvents = once((_: "live"): string[] => {
   return [...found].sort()
 })
 
+/** What gets a user out of a failure in the published desktop: what its main process does, and what the page of the failure does itself. */
+export const legacyRecoveries = once((_: "live"): string[] => {
+  const page = withoutComments(text("packages/ui-mac/src/renderer/codepuppy-ui/RecoverySurface.tsx"), "ts")
+  const own = [...page.matchAll(/\bt\("codepuppy\.error\.(\w+)"\)/g)].map((label) => label[1]!)
+  return [...Object.values(RECOVERY_ACTIONS), ...new Set(own)]
+})
+
 /** The closed command set of the native desktop: variant → id and default chord, as `commands.rs` states them. */
 export const nativeCommands = once((_: "live"): Map<string, { id: string; chord: string }> => {
   const code = productCode(COMMANDS)
@@ -1018,40 +1068,42 @@ function checkReasons(row: Partial<Record<Reason, string>>, says: Binding["says"
 }
 
 const ITEM = /\b(?:fn|struct|enum|trait|const(?!\s+fn\b)|static|type|mod)\s+(\w+)/g
-/** Where the product defines each name: an item, or a variant in its enum. */
-const definitions = once((_: "all") => {
-  const items = new Map<string, Set<string>>()
-  const variants = new Map<string, Set<string>>()
-  const add = (to: Map<string, Set<string>>, name: string, file: string) => {
-    if (!to.has(name)) to.set(name, new Set())
-    to.get(name)!.add(file)
-  }
-  for (const file of nativeProductFiles("all")) {
-    const code = productCode(file)
-    for (const [, name] of code.matchAll(ITEM)) add(items, name!, file)
-    const shape = withoutComments(code, "rust", true)
-    for (const found of shape.matchAll(/\benum\s+\w+[^;{}]*\{/g)) {
-      let depth = 0
-      let head = true
-      for (let at = found.index + found[0].length; at < shape.length && depth >= 0; at++) {
-        const char = shape[at]!
-        if (head && depth === 0 && /[A-Z]/.test(char)) {
-          add(variants, /^\w+/.exec(shape.slice(at))![0], file)
-          head = false
-        }
-        if ("([{".includes(char)) depth++
-        if (")]}".includes(char)) depth--
-        if (char === "," && depth === 0) head = true
+/** What the product code of `file` defines: its items, and the variants of its enums. */
+const defined = once((file: string) => {
+  const code = productCode(file)
+  const [items, variants] = [new Set([...code.matchAll(ITEM)].map(([, name]) => name!)), new Set<string>()]
+  const shape = withoutComments(code, "rust", true)
+  for (const found of shape.matchAll(/\benum\s+\w+[^;{}]*\{/g)) {
+    let depth = 0
+    let head = true
+    for (let at = found.index + found[0].length; at < shape.length && depth >= 0; at++) {
+      const char = shape[at]!
+      if (head && depth === 0 && /[A-Z]/.test(char)) {
+        variants.add(/^\w+/.exec(shape.slice(at))![0])
+        head = false
       }
+      if ("([{".includes(char)) depth++
+      if (")]}".includes(char)) depth--
+      if (char === "," && depth === 0) head = true
     }
   }
   return { items, variants }
+})
+/** Where the product defines each name: an item, or a variant in its enum. */
+const definitions = once((_: "all") => {
+  const places = (of: (file: string) => Set<string>) => {
+    const found = new Map<string, string[]>()
+    for (const file of nativeProductFiles("all"))
+      for (const name of of(file)) found.set(name, [...(found.get(name) ?? []), file])
+    return found
+  }
+  return { items: places((file) => defined(file).items), variants: places((file) => defined(file).variants) }
 })
 /** The product files that define `name`: as an item or a variant, or by the literal that says a name of the wire or of a file. */
 const definers = once((name: string): string[] => {
   const { items, variants } = definitions("all")
   if (!IDENTIFIER.test(name)) return nativeProductFiles("all").filter((file) => productCode(file).includes(`"${name}"`))
-  return [...(items.get(name) ?? variants.get(name) ?? [])]
+  return items.get(name) ?? variants.get(name) ?? []
 })
 
 /** That a row stands for what its id says: its action, the crate that owns it, the tests that drive it and its reasons. */
@@ -1109,6 +1161,19 @@ function checkPublished(
     const owners = Object.keys(bindings).filter((row) => owns(row, name))
     if (!owners.includes(id)) report(`claims ${name}, which belongs to ${owners.join(", ") || "no row"}`)
     else if (owners.length > 1) report(`claims ${name}, and so may ${owners.filter((row) => row !== id).join(", ")}`)
+  }
+}
+
+/** That a surface gives the ways out of its own, each through product code that is there. The entry alone is none. */
+function checkRecoveries(entry: SurfaceEntry, report: Report): void {
+  const own = SURFACES[entry.id]?.recovers ?? {}
+  const claimed = list(entry.recoveryActions)
+  for (const action of Object.keys(own)) if (!claimed.includes(action)) report(`does not claim ${action}, which is its own`)
+  for (const action of claimed) {
+    const way = own[action]
+    if (!way) report(`claims ${action}, which is no way out of its own`)
+    else if (way.length === 0 && entry.status === "verified") report(`is verified and has nothing for ${action}`)
+    for (const step of way ?? []) checkCitation(step, (message) => report(`gives no way out by ${action}: it ${message}`))
   }
 }
 
@@ -1406,7 +1471,13 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: any = meas
     manifest.surfaces.map((entry) => entry.id),
     errors,
   )
-  checkEntries("surface", manifest.surfaces, SURFACES, errors)
+  checkCover(
+    "recovery action",
+    legacyRecoveries("live"),
+    manifest.surfaces.flatMap((entry) => list(entry.recoveryActions)),
+    errors,
+  )
+  checkEntries("surface", manifest.surfaces, SURFACES, errors, checkRecoveries)
 
   const families = Object.entries(IPC_FAMILIES).flatMap(([family, names]) =>
     names.map((name) => [`ipc.${name}`, family] as const),
@@ -1570,7 +1641,18 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: any = meas
 
 // ── the mutations the verifier has to catch ──────────────────────────────────────────────────
 
-type Mutation = { name: string; change: (manifest: T24Manifest) => void; expects: string }
+/** `product` are the files it changes, for one that takes something out of the product and leaves what is said of it. */
+type Mutation = {
+  name: string
+  change?: (manifest: T24Manifest) => void
+  product?: () => Record<string, string>
+  expects: string
+}
+
+/** `file` with every line that has `code` as a comment: the words are still there, and nothing does what they say. */
+const commentedOut = (file: string, code: string) => ({
+  [file]: text(file).replace(/^.*$/gm, (line) => (line.includes(code) ? `// ${line}` : line)),
+})
 
 const without = <T extends { id: string }>(entries: T[], id: string) =>
   entries.splice(
@@ -1622,7 +1704,7 @@ const emptied = Object.entries(NEEDED).flatMap(([section, fields]) =>
   ),
 )
 
-/** Each takes one thing away from a manifest that holds; the verifier must fail and name exactly that thing. */
+/** Each takes one thing away from a manifest that holds, or from the product; the verifier must fail and name exactly that thing. */
 export const T24_MUTATIONS: Mutation[] = [
   ...emptied,
   ...FRONTEND_SURFACE_MANIFEST.map(({ id }) => ({
@@ -1646,6 +1728,34 @@ export const T24_MUTATIONS: Mutation[] = [
     },
     expects: "IPC channel auth-start has no mapping",
   },
+  {
+    name: "a way out of a failure is dropped",
+    change: (manifest) => {
+      entryOf(manifest.surfaces, "boot.recovery").recoveryActions!.shift()
+    },
+    expects: "recovery action restore-latest-backup has no mapping",
+  },
+  {
+    name: "a way out that nothing gives is passed off as verified",
+    change: (manifest) => {
+      const entry = entryOf(manifest.surfaces, "inline.surface-recovery")
+      entry.status = "verified"
+      delete entry.gap
+    },
+    expects: "surface inline.surface-recovery is verified and has nothing for retry-failure-save",
+  },
+  // The entry is as it was, in the product and here, and nobody gets out of the failure by it any more.
+  ...Object.entries(SURFACES).flatMap(([id, { recovers = {} }]) =>
+    Object.entries(recovers).flatMap(([action, way]) =>
+      way.flatMap(({ file, contains }) =>
+        contains.map((code) => ({
+          name: `${id} stays and ${action} is gone from the product: ${code}`,
+          product: () => commentedOut(file, code),
+          expects: `surface ${id} gives no way out by ${action}: it does not find \`${code}\` in ${file}`,
+        })),
+      ),
+    ),
+  ),
   {
     name: "a menu command is dropped",
     change: (manifest) => {
@@ -2033,15 +2143,20 @@ export const T24_MUTATIONS: Mutation[] = [
   })),
 ]
 
+/** What the verifier says once a mutation took its one thing away. */
+export function errorsAfter({ change, product }: Mutation): string[] {
+  const manifest = structuredClone(T24_MANIFEST)
+  change?.(manifest)
+  return withProduct(product?.() ?? {}, () => verifyT24Parity(manifest).errors)
+}
+
 /** The mutations the verifier let through or named wrongly. */
 export function missedMutations(mutations = T24_MUTATIONS): string[] {
-  return mutations.flatMap(({ name, change, expects }) => {
-    const manifest = structuredClone(T24_MANIFEST)
-    change(manifest)
-    const { errors } = verifyT24Parity(manifest)
-    return errors.some((error) => error.includes(expects))
+  return mutations.flatMap((mutation) => {
+    const errors = errorsAfter(mutation)
+    return errors.some((error) => error.includes(mutation.expects))
       ? []
-      : [`${name}: expected "${expects}", got ${JSON.stringify(errors.slice(0, 3))}`]
+      : [`${mutation.name}: expected "${mutation.expects}", got ${JSON.stringify(errors.slice(0, 3))}`]
   })
 }
 

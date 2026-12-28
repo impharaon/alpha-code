@@ -4,11 +4,15 @@ import { expect, test } from "bun:test"
 import { execFileSync, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import architecture from "./baseline/architecture.json"
+import catalog from "./baseline/contracts.json"
+import moduleStandards from "./baseline/module-standards.json"
 import lock from "./baseline/source.lock.json"
 import { collectHostViolations } from "./g5-host"
 import { readPriorEnforcedMethods } from "./g5-methods"
 import { HOST_SOURCES } from "./g5-host.cases"
+import { checkG5, checkManifests, checkPolicy, readWorkspaceSources } from "./rules"
 // G11 reads this checkout and asks scripts/adr.py, T08 replays the engine's reader over a folder, a candidate is unpacked and started,
 // and a program that is no Node is asked which one it is.
 import "./g11-checkout.cases"
@@ -20,7 +24,8 @@ import "../native-package/place.cases"
 import "../native-package/verify-upgrade.cases"
 
 const repoRoot = join(import.meta.dir, "../..")
-const hasRealWorkspace = existsSync(join(repoRoot, "codepuppy-desktop/Cargo.toml"))
+const realWorkspaceRoot = join(repoRoot, architecture.workspace)
+const hasRealWorkspace = existsSync(join(realWorkspaceRoot, "Cargo.toml"))
 const SETTINGS_PORT = "codepuppy-settings::Ports::commit_document"
 
 test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port query with derived, non-empty output", () => {
@@ -178,6 +183,69 @@ test.if(hasRealWorkspace)("impact: --task T15 --compact parses snapshot once wit
     expect(JSON.parse(missing.stderr).code).toBe("missing-source")
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// AC-15, in the order it lists them: what is added to one file of the desktop, and what is then said: where it is and whose it is to do.
+const needs = (dependency: string) => (text: string) => text.replace(/^\[dependencies\].*$/m, head => head + "\n" + dependency)
+const adds = (...lines: string[]) => (text: string) => [text, ...lines, ""].join("\n")
+/** `isRule` is one about who decides: those have a check of their own, by far the longest. */
+const boundaries: Array<{ name: string; file: string; change: (text: string) => string; says: string | RegExp; isRule?: true }> = [
+  { name: "a page reads a file itself", file: "features/settings/src/lib.rs", change: adds("fn peek(path: &str) -> bool {", "    std::fs::read(path).is_ok()", "}"),
+    says: "G4 R5 features/settings/src/lib.rs: direct std::fs IO is restricted to adapter crates" },
+  { name: "a domain reads a file itself", file: "crates/codepuppy-models/src/lib.rs", change: adds("fn peek(path: &str) -> bool {", "    std::fs::read(path).is_ok()", "}"),
+    says: "G4 R5 crates/codepuppy-models/src/lib.rs: direct std::fs IO is restricted to adapter crates" },
+  { name: "a domain is another one on macOS", file: "crates/codepuppy-session/src/lib.rs", change: adds('#[cfg(target_os = "macos")]', "fn only_here() {}"),
+    says: "G4 E5 crates/codepuppy-session/src/lib.rs: OS-conditional compilation belongs exclusively to codepuppy-platform" },
+  { name: "a page takes in the network client of the upstream", file: "features/models/Cargo.toml", change: needs('opencode-servers = "1"'),
+    says: "G4 D2 features/models/Cargo.toml dependencies.opencode-servers: feature-models -> opencode-servers" },
+  { name: "the interface says the name of the upstream", file: "crates/codepuppy-ui/src/lib.rs", change: adds('pub const WELCOME: &str = "Welcome to OpenCode";'),
+    says: 'G2 E4 crates/codepuppy-ui/src/lib.rs: forbidden upstream brand or billing literal "Welcome to OpenCode"' },
+  { name: "a contract shows a secret", file: "crates/codepuppy-contracts/src/lib.rs", change: adds("pub struct SignedIn {", "    pub access_token: String,", "}"),
+    says: "G3 E3 crates/codepuppy-contracts/src/lib.rs: secret field `access_token` must wrap raw secret data in Redacted<T>" },
+  { name: "a contract takes anything", file: "crates/codepuppy-contracts/src/lib.rs", change: adds("pub struct Anything {", "    pub payload: serde_json::Value,", "}"),
+    says: "G3 R1 crates/codepuppy-contracts/src/lib.rs: codepuppy-contracts forbids untyped serde_json::Value payloads" },
+  { name: "a domain ends the application", file: "crates/codepuppy-session/src/lib.rs", change: adds("fn first(all: &[u8]) -> u8 {", "    *all.first().unwrap()", "}"),
+    says: "G4 R5 crates/codepuppy-session/src/lib.rs: .unwrap() is forbidden in non-adapter production code" },
+  { name: "a domain leans on the interface", file: "crates/codepuppy-models/Cargo.toml", change: needs("codepuppy-ui = { workspace = true }"),
+    says: "G4 crates/codepuppy-models/Cargo.toml dependencies.codepuppy-ui: codepuppy-models -> codepuppy-ui" },
+  { name: "the application judges beside the domain", file: "apps/desktop/src/application/mod.rs", isRule: true,
+    change: adds("fn verdict() -> codepuppy_contracts::models::PreflightBlockReason {", "    codepuppy_contracts::models::PreflightBlockReason::NotReady", "}"),
+    says: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: the application makes the verdict PreflightBlockReason::NotReady itself; codepuppy-models decides it/ },
+  { name: "a preference goes into a second file", file: "features/settings/src/lib.rs", change: adds('pub const LOOK: &str = "state/ui/look.json";'),
+    says: 'G1 features/settings/src/lib.rs: use codepuppy-storage layout instead of hardcoded path "state/ui/look.json"' },
+  { name: "a kept file is named by another than its owner", file: "crates/codepuppy-workspace/src/lib.rs", change: adds('const KEPT: &str = "state/file-commits.json";'),
+    says: 'G1 crates/codepuppy-workspace/src/lib.rs: use codepuppy-storage layout instead of hardcoded path "state/file-commits.json"' },
+  { name: "a kept file has a second writer", file: "crates/codepuppy-storage/src/again.rs",
+    change: adds("use codepuppy_contracts::layout::LayoutKey;", "pub fn keep(layout: &ResolvedDataLayout) {", '    write_durable(&layout.path(LayoutKey::State).join("drafts.json"));', "}"),
+    says: "G1 nativeOnly drafts (state/drafts.json, writer message-projection) expected 1 storage writer, found 2: crates/codepuppy-storage/src/again.rs, crates/codepuppy-storage/src/kept.rs" },
+]
+
+test.if(hasRealWorkspace)("G1–G5: each boundary that is broken in the desktop on disk is refused with its place and its owner, and once it is put back the same check passes", () => {
+  const rules = checkPolicy(architecture, catalog.contracts)
+  const priorEnforced = readPriorEnforcedMethods(repoRoot, architecture.workspace)
+  const workspace = mkdtempSync(join(tmpdir(), "boundaries-"))
+  // The two checks of `check.ts`, on what lies there at that moment.
+  const boundary = () => checkManifests(readWorkspaceSources(workspace), rules, { requireCompleteWorkspace: true })
+  const rule = () => checkG5(readWorkspaceSources(workspace), rules, moduleStandards, { priorEnforced })
+  try {
+    for (const [file, text] of readWorkspaceSources(realWorkspaceRoot)) {
+      mkdirSync(dirname(join(workspace, file)), { recursive: true })
+      writeFileSync(join(workspace, file), text)
+    }
+    expect(boundary).not.toThrow()
+    for (const { name, file, change, says, isRule } of boundaries) {
+      const check = isRule ? rule : boundary
+      const path = join(workspace, file)
+      const was = existsSync(path) ? readFileSync(path, "utf8") : undefined
+      writeFileSync(path, change(was ?? ""))
+      expect(check, name).toThrow(says)
+      if (was === undefined) rmSync(path)
+      else writeFileSync(path, was)
+      expect(check, name + ", put back").not.toThrow()
+    }
+  } finally {
+    rmSync(workspace, { recursive: true })
   }
 })
 

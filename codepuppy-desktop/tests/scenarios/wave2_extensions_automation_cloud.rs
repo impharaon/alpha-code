@@ -1410,7 +1410,8 @@ mod on_a_managed_engine {
         let packages = feature_customization::CustomizationChannel::Packages;
         host.customization_action(list, feature_customization::FeatureAction::SelectChannel(packages)).unwrap();
         let row = |host: &DesktopHost| row_says(host, list, &pid("acme:pyright"));
-        assert_eq!(row(&host), None);
+        let about = row(&host);
+        assert!(about.as_ref().is_some_and(|about| about.starts_with("Reviews code changes")), "{about:?}");
         fs::write(folder.join("two words.py"), "y = 3\n").unwrap();
         open("two words.py");
         bench.hears(OPENED, |_| bench.heard(OPENED).len() == 3);
@@ -1421,7 +1422,7 @@ mod on_a_managed_engine {
         host.customization_action(window, feature_customization::FeatureAction::ToggleEnabled { item, enabled: false })
             .unwrap();
         host.flush_background();
-        assert_eq!(row(&host), None, "it is off");
+        assert_eq!(row(&host), about, "it is off");
         open("one.py");
         host.shutdown(SOON);
         assert_eq!(bench.heard(OPENED).len(), 3);

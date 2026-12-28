@@ -1077,7 +1077,7 @@ fn how_a_language_service_does_is_said_of_a_package_as_it_was_read_and_waits_for
     let states = [
         ("enabled", None, LanguageState::On),
         ("dependency-missing", Some("pyright-langserver"), LanguageState::NoProgram(text("pyright-langserver"))),
-        ("start-error", Some("exit 1, token=abc"), LanguageState::NotStarted(text("exit 1, token=[REDACTED]"))),
+        ("start-error", Some("exit 1, api_key=abc"), LanguageState::NotStarted(text("exit 1, api_key=[REDACTED]"))),
         ("protocol-error", Some("invalid message"), LanguageState::NotUnderstood(text("invalid message"))),
         ("diagnostics-ready", None, LanguageState::Works),
     ];

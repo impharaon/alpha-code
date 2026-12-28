@@ -669,6 +669,11 @@ impl DesktopHost {
     pub fn resource_states(&self, kind: ResourceKind) -> Vec<RuntimeState> {
         self.core.borrow().server.engine().map(|engine| engine.registry().states(kind)).unwrap_or_default()
     }
+
+    /// What is known of the engine, for whoever looks for why something did not come.
+    pub fn engine_facts(&self) -> String {
+        format!("{:?}", self.core.borrow().server.engine())
+    }
 }
 
 #[cfg(test)]

@@ -5,10 +5,10 @@
 use std::path::Path;
 
 use codepuppy_automation::{
-    AutomationContext, AutomationService, AutomationTask, BeginCloudWish, CloudCreateReply, CloudJobState,
-    CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudRunTarget, CloudScheduleSpec,
-    CloudTurn, CloudWish, CloudWishAnswer, CreatedOrphan, DomainError as LedgerError, InFlightWishTag, OpenCloudWish,
-    OpenCloudWishAction, OrphanRemaining, SettledCloudWish, TaskEdit, TaskOptions,
+    AutomationContext, AutomationService, AutomationTask, BeginCloudWish, ChangeOrigin, CloudCreateReply,
+    CloudJobState, CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudRunTarget,
+    CloudScheduleSpec, CloudTurn, CloudWish, CloudWishAnswer, CreatedOrphan, DomainError as LedgerError,
+    InFlightWishTag, OpenCloudWish, OpenCloudWishAction, OrphanRemaining, SettledCloudWish, TaskOptions,
 };
 use codepuppy_cloud::schedules::{
     KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
@@ -44,7 +44,7 @@ fn finish_press(
     failure
 }
 
-fn cloud_owner(account: &AccountScope) -> Option<CloudOwner> {
+pub(super) fn cloud_owner(account: &AccountScope) -> Option<CloudOwner> {
     let snapshot = account.service()?.snapshot();
     let acc = snapshot.account.clone()?;
     let name = account_name(&snapshot).or_else(|| Some(snapshot.summary.as_ref()?.display_name.trim().to_owned()));
@@ -242,7 +242,7 @@ fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAn
                 paused,
                 turned.as_ref().copied().map_err(|e| matches!(e, CloudError::Refused(_))),
             );
-            Ok((CloudWishAnswer::PauseAll { paused, places, settled, elsewhere }, turned.err()))
+            Ok((CloudWishAnswer::PauseAll { account: owner.account, paused, places, settled, elsewhere }, turned.err()))
         }
         OpenCloudWishAction::Remove(snap) => {
             let (kept, fired) =
@@ -279,21 +279,6 @@ fn schedule_immediate_look(own: &Own<'_, AutomationScope>, effects: &mut Effects
     effects.look_again(AutomationEffect::FollowCloudSchedules);
 }
 
-fn release_superseded_wish(
-    own: &mut Own<'_, AutomationScope>,
-    effects: &mut Effects,
-    tag: &InFlightWishTag,
-    orphan: Option<CreatedOrphan>,
-) {
-    own.in_flight_wishes.release(tag);
-    if let Some(CreatedOrphan { attempt, schedule, .. }) = orphan {
-        save_unasked(own, effects, move |s, c| s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c));
-    }
-    if let Some(want) = tag.pause_want {
-        save_unasked(own, effects, move |s, c| s.finish_pause_wish(want, false, c));
-    }
-}
-
 fn dispatch_open_wish(
     desk: Arc<CloudDesk>,
     epoch: AccountEpoch,
@@ -323,13 +308,6 @@ fn dispatch_open_wish(
                 }
             };
             let lost_orphan = answer.created_orphan();
-            if !desk.is_current() {
-                if tag.counts_as_look {
-                    own.view.note_schedule_attempt(own.clock.as_ref(), epoch);
-                }
-                release_superseded_wish(own, effects, &tag, lost_orphan);
-                return finish_press(own, window, &press, &settled, Err(CloudError::StaleEpoch.into()));
-            }
             let res_slot: Arc<Mutex<(SettledCloudWish, Option<CreatedOrphan>)>> = Arc::default();
             let res_out = Arc::clone(&res_slot);
             let (done_tag, lost_f_tag, owner_account) = (tag.clone(), tag.clone(), tag.owner_account);
@@ -382,18 +360,19 @@ fn dispatch_open_wish(
                     finish_press(own, window, &done_press, &settled, outcome).or_else(|| done.elsewhere.map(of_another))
                 }),
             };
-            let finish = own.job(finish, None).within(&[Scope::Account]).if_lost(move |own, standing, effects| {
-                if !standing.is_current() || !lost_desk.is_current() {
-                    release_superseded_wish(own, effects, &lost_f_tag, lost_orphan);
-                    says_lost(own, Err(CloudError::StaleEpoch.into()));
-                } else {
-                    own.in_flight_wishes.release(&lost_f_tag);
-                    if let Some(CreatedOrphan { attempt, schedule, .. }) = lost_orphan {
-                        save_unasked(own, effects, move |s, c| {
-                            s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c)
-                        });
+            let finish = own.job(finish, None).within(&[]).if_lost(move |own, standing, effects| {
+                own.in_flight_wishes.release(&lost_f_tag);
+                let current_now = standing.is_current() && lost_desk.is_current();
+                if let Some(CreatedOrphan { attempt, schedule, .. }) = lost_orphan {
+                    save_unasked(own, effects, move |s, c| {
+                        s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c)
+                    });
+                    if current_now {
                         schedule_immediate_look(own, effects);
                     }
+                }
+                if !current_now {
+                    says_lost(own, Err(CloudError::StaleEpoch.into()));
                 }
                 own.end_press(Some(window), Some(&lost_f_press));
                 effects.look_again(AutomationEffect::ReadBack);
@@ -409,17 +388,11 @@ fn dispatch_open_wish(
 }
 
 impl HostCore {
-    /// Where the cloud keeps the automation `id`, which it is asked to change now.
-    pub(super) fn cloud_place_now(&self, id: &AutomationId) -> Result<Option<CloudPlace>, HostError> {
-        let Some(service) = self.automations().service() else { return Ok(None) };
-        let place = service.cloud_place_for(id, self.account.signed_in().as_ref());
-        Ok(place.map_err(AutomationError::Domain)?.cloned())
-    }
-
     /// Makes `task` in the cloud, and then here.
     pub(super) fn make_in_cloud(
         &mut self,
         window: WindowId,
+        origin: ChangeOrigin,
         task: AutomationTask,
         project: Option<CanonicalDirectory>,
         options: TaskOptions,
@@ -427,34 +400,7 @@ impl HostCore {
         let made = task.id.clone();
         let wish = CloudWish::Make { task: Box::new(task), project, options };
         let settled: Answered = Arc::new(move |own, result| own.made(window, made.clone(), result));
-        self.run_cloud_wish(window, Press::Make, wish, settled)
-    }
-
-    /// Has the cloud start the automation `id` from now on.
-    pub(super) fn move_to_cloud(&mut self, window: WindowId, id: AutomationId, ticket: u64) -> Result<(), HostError> {
-        let settled: Answered = Arc::new(move |own, result| own.saved(window, ticket, result));
-        self.run_cloud_wish(window, Press::Save(ticket), CloudWish::MoveToCloud(id), settled)
-    }
-
-    /// Has this computer start the automation `id` again, persisting the bring-home wish first and gathering
-    /// any newly fired jobs without stopping them before ending the cloud schedule.
-    pub(super) fn move_home(&mut self, window: WindowId, id: AutomationId, ticket: u64) -> Result<(), HostError> {
-        let settled: Answered = Arc::new(move |own, result| own.saved(window, ticket, result));
-        self.run_cloud_wish(window, Press::Save(ticket), CloudWish::BringHome(id), settled)
-    }
-
-    /// Changes the automation `id`, which the cloud keeps at `place`, as `edit` says.
-    pub(super) fn change_in_cloud(
-        &mut self,
-        window: WindowId,
-        id: AutomationId,
-        place: CloudPlace,
-        edit: TaskEdit,
-        ticket: u64,
-    ) -> Result<(), HostError> {
-        let wish = CloudWish::Change { id, schedule: place.schedule, edit: Box::new(edit) };
-        let settled: Answered = Arc::new(move |own, result| own.saved(window, ticket, result));
-        self.run_cloud_wish(window, Press::Save(ticket), wish, settled)
+        self.run_cloud_wish(window, origin, Press::Make, wish, settled)
     }
 
     /// Switches the automation `id` on or off, where it is kept. One the cloud does not have any more is made
@@ -466,16 +412,6 @@ impl HostCore {
         enabled: bool,
     ) -> Result<(), HostError> {
         self.in_turn(window, Wish::Turn { id, enabled })
-    }
-
-    pub(super) fn turn_where_it_is(
-        &mut self,
-        window: WindowId,
-        id: AutomationId,
-        enabled: bool,
-    ) -> Result<(), HostError> {
-        let press = Press::Enable(id.clone());
-        self.run_cloud_wish(window, press, CloudWish::Turn { id, enabled }, Arc::new(|_, r| r.err()))
     }
 
     /// Pauses all automations, or lets them go on. A second press waits for the first.
@@ -491,37 +427,23 @@ impl HostCore {
         self.own::<AutomationScope>().has_begun(window, &Press::PauseAll, begun)
     }
 
-    /// The same here and in the cloud, which switches all of its own or none. Those another account has there stay
-    /// as they are, which is said. Persists the pause wish on disk first so nothing waiting starts while the cloud
-    /// request is in flight, and takes the wish back only if the cloud definitely refuses.
-    pub(super) fn pause_on_both_sides(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
-        self.run_cloud_wish(window, Press::PauseAll, CloudWish::PauseAll(paused), Arc::new(|_, r| r.err()))
-    }
-
     pub(super) fn remove_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
         self.in_turn(window, Wish::Remove(id))
     }
 
-    pub(super) fn remove_where_it_is(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
-        let press = Press::Remove(id.clone());
-        self.run_cloud_wish(window, press, CloudWish::Remove(id), Arc::new(|_, result| result.err()))
-    }
-
-    fn run_cloud_wish(
+    pub(super) fn run_cloud_wish(
         &mut self,
         window: WindowId,
+        origin: ChangeOrigin,
         press: Press,
         wish: CloudWish,
         settled: Answered,
     ) -> Result<(), HostError> {
-        let epoch = self.automation.changes.asked_under(window, &press).unwrap_or(self.account.epoch());
-        let desk = match self.free_cloud_desk_of(epoch) {
-            Ok(desk) => Ok(Arc::new(desk)),
-            Err(err @ HostError::Cloud(CloudError::StaleEpoch)) => return Err(err),
-            Err(err) => Err(err),
-        };
-        let asker = self.account.signed_in();
-        let owner = desk.is_ok().then(|| cloud_owner(&self.account)).flatten();
+        let is_now_current = self.is_origin_current(&origin);
+        let ChangeOrigin { owner, epoch } = origin;
+        let desk = self.free_cloud_desk_of(epoch).map(Arc::new);
+        let (pre_desk, has_desk) = (desk.as_ref().ok().cloned(), desk.is_ok());
+        let asker = owner.as_ref().map(|o| o.account.clone());
         let slot: Arc<Mutex<Option<BeginCloudWish>>> = Arc::default();
         let pre_slot = Arc::clone(&slot);
         let (fail_press, cloud_press, lost_press) = (press.clone(), press.clone(), press);
@@ -529,8 +451,12 @@ impl HostCore {
             window: Some(window),
             press: None,
             change: in_ledger_change(move |s, ctx| {
+                let is_current = is_now_current
+                    && pre_desk.as_ref().is_none_or(|d| d.is_current())
+                    && ctx.unattended.current_account() == asker;
+                let open_owner = has_desk.then_some(owner).flatten();
                 *pre_slot.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(s.begin_cloud_wish(wish, owner, asker.as_ref(), ctx)?);
+                    Some(s.begin_cloud_wish(wish, open_owner, asker.as_ref(), is_current, ctx)?);
                 Ok(())
             }),
             settled: Box::new(move |own, effects, pre_result| {
@@ -551,7 +477,8 @@ impl HostCore {
                         if let Some(id) = &done.deleted {
                             own.left_by_all(id);
                         }
-                        return finish_press(own, window, &fail_press, &settled, Ok(()))
+                        let res = if done.stale_epoch { Err(CloudError::StaleEpoch.into()) } else { Ok(()) };
+                        return finish_press(own, window, &fail_press, &settled, res)
                             .or_else(|| done.elsewhere.map(of_another));
                     }
                     None => return finish_press(own, window, &fail_press, &settled, Ok(())),
@@ -566,11 +493,10 @@ impl HostCore {
             }),
         };
         self.sync_automation_context();
-        let pre_write =
-            self.automation.job(pre_write, None).within(&[Scope::Account]).if_lost(move |own, _, effects| {
-                own.end_press(Some(window), Some(&lost_press));
-                effects.look_again(AutomationEffect::ReadBack);
-            });
+        let pre_write = self.automation.job(pre_write, None).within(&[]).if_lost(move |own, _, effects| {
+            own.end_press(Some(window), Some(&lost_press));
+            effects.look_again(AutomationEffect::ReadBack);
+        });
         Ok(self.submit(pre_write)?)
     }
 

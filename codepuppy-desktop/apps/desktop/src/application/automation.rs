@@ -6333,8 +6333,9 @@ mod tests {
         world.inbox().finish(&x_run, completed());
         world.pass(FOLLOW_EVERY);
         rest(&host);
+        let acct = AccountId::new("acct_a").unwrap();
         let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
-        assert_eq!((loaded.pause_wish(), world.inbox().counts().0), (Some(true), 1));
+        assert_eq!((loaded.pause_wish_of(&acct), world.inbox().counts().0), (Some(true), 1));
         host.shutdown(PATIENCE);
     }
 
@@ -6699,13 +6700,14 @@ mod tests {
         let pausing =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 
-        // Force paused: true + open resume wish `pause_wish: Some(false)` with unknown cloud answer.
+        // Force paused: true + open resume wish `pause_wishes[acct_a]: false` with unknown cloud answer.
+        let acct = AccountId::new("acct_a").unwrap();
         host.core
             .borrow_mut()
             .automation_inline(|h, ids, clock| {
                 h.in_ledger(ids, clock, |s, c| {
                     s.set_paused(true, c)?;
-                    s.begin_pause_wish(false, c)
+                    s.begin_pause_wish_for(&acct, false, true, c)
                 })
             })
             .unwrap();
@@ -6856,9 +6858,13 @@ mod tests {
                 cloud.fail_next_schedules.store(1, Ordering::SeqCst);
             }));
         }
+        let acct = AccountId::new("acct_a").unwrap();
         host.core.borrow_mut().pause_automations(window, true).unwrap();
         rest(&host);
-        assert_eq!(codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish(), Some(true));
+        assert_eq!(
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish_of(&acct),
+            Some(true)
+        );
         let patches_before_resume = world.cloud.schedule_changes.load(Ordering::SeqCst);
 
         // 2. Before background `look()`, user presses PauseAll(false) ("resume all"); first attempt is lost
@@ -6873,9 +6879,9 @@ mod tests {
         rest(&host);
         let patches_sent_on_resume = world.cloud.schedule_changes.load(Ordering::SeqCst) - patches_before_resume;
         let wish_on_disk_while_unconfirmed =
-            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish();
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish_of(&acct);
 
-        // 3. Network recovers and background `look()` runs: `pause_wish = Some(false)` switches server back to
+        // 3. Network recovers and background `look()` runs: `pause_wishes[acct]` switches server back to
         // `enabled = true` and settles cleanly.
         world.cloud.schedule_change_ambiguous.store(false, Ordering::SeqCst);
         {
@@ -6897,7 +6903,7 @@ mod tests {
         let enabled_after_look = reloaded.cloud_place(&cloud_id).unwrap().enabled;
 
         assert_eq!(
-            (patches_sent_on_resume, wish_on_disk_while_unconfirmed, enabled_after_look, reloaded.pause_wish()),
+            (patches_sent_on_resume, wish_on_disk_while_unconfirmed, enabled_after_look, reloaded.pause_wish_of(&acct),),
             (1, Some(false), true, None)
         );
         host.shutdown(PATIENCE);

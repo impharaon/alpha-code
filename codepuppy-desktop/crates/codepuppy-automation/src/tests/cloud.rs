@@ -275,7 +275,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
     // 1. begin_cloud_wish persists PendingCloudSchedule BEFORE POST leaves; Unclear keeps it, CertainlyNotMade clears it.
     let BeginCloudWish::Open(open) =
-        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), true, &harness.ctx()).unwrap()
     else {
         panic!("expected Open");
     };
@@ -323,7 +323,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
     // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
     let BeginCloudWish::Open(open_2) =
-        service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+        service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), true, &harness.ctx()).unwrap()
     else {
         panic!("expected Open");
     };
@@ -420,7 +420,7 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
     // PauseAll must exclude tasks with open Remove/BringHome wishes from `turns`, and settling PauseAll
     // (or updating a place via `move_task`) must never wipe an open wish on that schedule.
     let BeginCloudWish::Open(open) =
-        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap()
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap()
     else {
         panic!("expected Open PauseAll");
     };
@@ -428,6 +428,7 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
     let turned_ids: Vec<_> = turns.iter().map(|t| t.id.clone()).collect();
     let (res, _) = service.settle_cloud_wish(
         CloudWishAnswer::PauseAll {
+            account: acct.clone(),
             paused: true,
             places: vec![
                 (rem_id.clone(), CloudPlace { enabled: false, ..place("sch_rem") }),
@@ -491,7 +492,7 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
     let mut attempts = Vec::new();
     for id in [&moved_id, &skip_refused_id, &catch_refused_id] {
         let crate::BeginCloudWish::Open(open) = service
-            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), true, &harness.ctx())
             .unwrap()
         else {
             panic!("expected Open");
@@ -583,7 +584,7 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
             )
             .unwrap();
         let BeginCloudWish::Open(open) = service
-            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), true, &harness.ctx())
             .unwrap()
         else {
             panic!("expected Open");
@@ -649,15 +650,15 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
         )
         .unwrap();
 
-    // 1. PauseAll(true) opens `pause_wish = Some(true)` while local `place.enabled` is still `true` (answer lost).
+    // 1. PauseAll(true) opens `pause_wishes[acct] = true` while local `place.enabled` is still `true` (answer lost).
     let begun_pause =
-        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap();
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap();
     assert!(matches!(begun_pause, BeginCloudWish::Open(_)));
-    assert_eq!(service.pause_wish(), Some(true));
+    assert_eq!(service.pause_wish_of(&acct), Some(true));
 
-    // 2. Reversing with PauseAll(false) while `pause_wish` is open MUST still send `on: true` and persist `Some(false)`.
+    // 2. Reversing with PauseAll(false) while `pause_wishes[acct]` is open MUST still send `on: true` and persist `Some(false)`.
     let begun_resume =
-        service.begin_cloud_wish(CloudWish::PauseAll(false), Some(owner()), Some(&acct), &harness.ctx()).unwrap();
+        service.begin_cloud_wish(CloudWish::PauseAll(false), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap();
     let turns = match begun_resume {
         BeginCloudWish::Open(open) => match open.action {
             OpenCloudWishAction::PauseAll { paused: false, turns } => turns,
@@ -666,7 +667,7 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
         other => panic!("expected OpenCloudWish, got {other:?}"),
     };
     let reloaded = AutomationService::load(&harness.storage).unwrap();
-    assert_eq!((turns.len(), turns[0].on, reloaded.pause_wish()), (1, true, Some(false)));
+    assert_eq!((turns.len(), turns[0].on, reloaded.pause_wish_of(&acct)), (1, true, Some(false)));
 }
 
 #[test]
@@ -851,6 +852,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             CloudWish::MoveToCloud(plan_id.clone()),
                             Some(cloud_owner.clone()),
                             Some(&acct),
+                            true,
                             &harness.ctx(),
                         )
                         .unwrap()
@@ -883,6 +885,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             CloudWish::MoveToCloud(plan_id.clone()),
                             Some(cloud_owner.clone()),
                             Some(&acct),
+                            true,
                             &harness.ctx(),
                         )
                         .unwrap()
@@ -915,6 +918,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             CloudWish::MoveToCloud(plan_id.clone()),
                             Some(cloud_owner.clone()),
                             Some(&acct),
+                            true,
                             &harness.ctx(),
                         )
                         .unwrap()
@@ -954,6 +958,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                         CloudWish::Turn { id: plan_id.clone(), enabled: want },
                         Some(cloud_owner.clone()),
                         Some(&acct),
+                        true,
                         &harness.ctx(),
                     )
                     .unwrap()
@@ -970,10 +975,16 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                 }
             }
             Act::Pause => {
-                let want = !st.service.shown_paused();
+                let want = !st.service.shown_paused_for(Some(&acct));
                 if let BeginCloudWish::Open(open) = st
                     .service
-                    .begin_cloud_wish(CloudWish::PauseAll(want), Some(cloud_owner.clone()), Some(&acct), &harness.ctx())
+                    .begin_cloud_wish(
+                        CloudWish::PauseAll(want),
+                        Some(cloud_owner.clone()),
+                        Some(&acct),
+                        true,
+                        &harness.ctx(),
+                    )
                     .unwrap()
                     && let OpenCloudWishAction::PauseAll { paused, turns } = open.action
                 {
@@ -994,7 +1005,13 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                     }
                     st.cloud.maybe_fire();
                     let (res, _) = st.service.settle_cloud_wish(
-                        CloudWishAnswer::PauseAll { paused, places, settled: Some((paused, true)), elsewhere: None },
+                        CloudWishAnswer::PauseAll {
+                            account: acct.clone(),
+                            paused,
+                            places,
+                            settled: Some((paused, true)),
+                            elsewhere: None,
+                        },
                         true,
                         &harness.ctx(),
                     );

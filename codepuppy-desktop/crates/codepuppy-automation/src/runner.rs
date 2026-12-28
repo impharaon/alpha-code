@@ -639,9 +639,9 @@ pub struct AutomationsDocument {
     /// The user paused all tasks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
-    /// In-flight pause/unpause wish written to disk before asking the cloud, rolled back if refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pause_wish: Option<bool>,
+    /// Per-account in-flight pause/unpause wishes written to disk before asking the cloud, settled under that account.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pause_wishes: BTreeMap<AccountId, bool>,
     pub tasks: Vec<TaskEntry>,
     pub runs: Vec<RunRecord>,
     /// The runs the cloud made by itself, oldest first.
@@ -650,9 +650,9 @@ pub struct AutomationsDocument {
     /// Cloud schedule creations started by this machine whose outcome or orphan teardown is not yet settled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_cloud_schedules: Vec<PendingCloudSchedule>,
-    /// Manual `run_now` runs started after an open `pause_wish(true)` was recorded: neither held by it nor cancelled when confirmed.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub runs_after_pause_wish: BTreeSet<AutomationRunId>,
+    /// Manual `run_now` runs started under an account after an open `pause_wishes[account] == true` was recorded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runs_after_pause_wish: BTreeMap<AccountId, BTreeSet<AutomationRunId>>,
     /// Earliest unpolled `next_due` of each cloud schedule, kept across local disable/pause until `look()` queries `fired_jobs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unasked_cloud_since: BTreeMap<CloudScheduleId, UtcTimestamp>,
@@ -663,12 +663,12 @@ impl Default for AutomationsDocument {
         Self {
             schema_version: AUTOMATIONS_SCHEMA_VERSION,
             paused: false,
-            pause_wish: None,
+            pause_wishes: BTreeMap::new(),
             tasks: Vec::new(),
             runs: Vec::new(),
             cloud_runs: Vec::new(),
             pending_cloud_schedules: Vec::new(),
-            runs_after_pause_wish: BTreeSet::new(),
+            runs_after_pause_wish: BTreeMap::new(),
             unasked_cloud_since: BTreeMap::new(),
         }
     }
@@ -812,19 +812,34 @@ impl AutomationService {
         self.document.paused
     }
 
-    /// Whether the pages show all tasks as paused right now (reflecting an open `pause_wish` before cloud settlement).
-    pub fn shown_paused(&self) -> bool {
-        self.document.pause_wish.unwrap_or(self.document.paused)
+    /// All open per-account pause/unpause wishes persisted on disk and not yet confirmed by the cloud.
+    pub const fn pause_wishes(&self) -> &BTreeMap<AccountId, bool> {
+        &self.document.pause_wishes
     }
 
-    /// Whether tasks are paused or a pause-all wish is persisted on disk awaiting cloud confirmation.
-    pub const fn is_effectively_paused(&self) -> bool {
-        self.document.paused || matches!(self.document.pause_wish, Some(true))
+    /// Open pause/unpause wish persisted for `account`, if any.
+    pub fn pause_wish_of(&self, account: &AccountId) -> Option<bool> {
+        self.document.pause_wishes.get(account).copied()
     }
 
-    /// Whether a pause-all wish is on disk awaiting cloud confirmation, holding all waiting/due starts.
-    pub const fn has_pause_wish(&self) -> bool {
-        matches!(self.document.pause_wish, Some(true))
+    /// Open pause/unpause wish persisted for `account` (`None` when signed out).
+    pub fn pause_wish_for(&self, account: Option<&AccountId>) -> Option<bool> {
+        account.and_then(|acc| self.pause_wish_of(acc))
+    }
+
+    /// Whether the pages show local tasks and the global toggle as paused under `account`.
+    pub fn shown_paused_for(&self, account: Option<&AccountId>) -> bool {
+        self.pause_wish_for(account).unwrap_or(self.document.paused)
+    }
+
+    /// Whether tasks are paused or a pause-all wish of `account` is persisted on disk awaiting cloud confirmation.
+    pub fn is_effectively_paused_for(&self, account: Option<&AccountId>) -> bool {
+        self.document.paused || self.pause_wish_for(account) == Some(true)
+    }
+
+    /// Whether a pause-all wish of `account` is on disk awaiting cloud confirmation, holding its waiting/due starts.
+    pub fn has_pause_wish_for(&self, account: Option<&AccountId>) -> bool {
+        self.pause_wish_for(account) == Some(true)
     }
 
     /// The model `id` would run on right now: its own explicit choice, or `default_model` when left on `自动`.
@@ -905,15 +920,24 @@ impl AutomationService {
         tracked.is_none_or(|known| known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in))
     }
 
-    /// Whether a waiting run is held by an open wish (`pause_wish(true)` from before the run was requested,
+    /// Whether a waiting run is held by an open wish (`pause_wishes[account] == true` from before the run was requested,
     /// or `is_moving_to_cloud` on a scheduled run). Manual `run_now` runs requested after the wish are never held.
     fn is_held_by_open_wish(&self, run: &RunRecord) -> bool {
-        self.is_held_by_pause_wish(Some(&run.run_id), run.by_hand)
+        self.is_held_by_pause_wish(run.account.as_ref(), Some(&run.run_id), run.by_hand)
             || (!run.by_hand && self.is_moving_to_cloud(&run.automation))
     }
 
-    fn is_held_by_pause_wish(&self, run_id: Option<&AutomationRunId>, by_hand: bool) -> bool {
-        self.has_pause_wish() && (!by_hand || run_id.is_none_or(|id| !self.document.runs_after_pause_wish.contains(id)))
+    fn is_held_by_pause_wish(
+        &self,
+        account: Option<&AccountId>,
+        run_id: Option<&AutomationRunId>,
+        by_hand: bool,
+    ) -> bool {
+        let Some(acc) = account.filter(|acc| self.pause_wish_of(acc) == Some(true)) else {
+            return false;
+        };
+        !by_hand
+            || run_id.is_none_or(|id| !self.document.runs_after_pause_wish.get(acc).is_some_and(|set| set.contains(id)))
     }
 
     /// Single domain rule deciding whether a run of `automation` (claimed by `claimant` if already on record,
@@ -945,12 +969,13 @@ impl AutomationService {
         if entry.asks_for_no_sandbox() || (!by_hand && self.is_moving_to_cloud(automation)) {
             return StartVerdict::Refused;
         }
+        let effective_account = claimant.map_or(facts.account.as_ref(), |(claimed, _)| claimed.as_ref());
         if let Some((_, run_id)) = claimant
-            && self.is_held_by_pause_wish(run_id, by_hand)
+            && self.is_held_by_pause_wish(effective_account, run_id, by_hand)
         {
             return StartVerdict::Wait(RunWaitReason::BehindAnotherRun);
         }
-        if !by_hand && (self.is_effectively_paused() || !entry.task.enabled) {
+        if !by_hand && (self.is_effectively_paused_for(effective_account) || !entry.task.enabled) {
             return StartVerdict::Refused;
         }
         if !by_hand && !facts.account_known {
@@ -1089,15 +1114,16 @@ impl AutomationService {
     }
 
     /// The oldest waiting run belonging to `account` that may still start: a scheduled waiting run
-    /// requires automations not paused, not moving to the cloud, and its task still enabled; a manual
-    /// `run_now` run starts unless it was already waiting before an open `pause_wish(true)` was pressed.
+    /// requires automations not paused for `account`, not moving to the cloud, and its task still enabled;
+    /// a manual `run_now` run starts unless it was already waiting before `account`'s open `pause_wish(true)` was pressed.
     fn next_waiting_to_start(&self, account: Option<&AccountId>) -> Option<&RunRecord> {
         self.document.runs.iter().find(|run| {
             run.phase.is_waiting()
                 && !self.is_held_by_open_wish(run)
                 && run.is_of_account(account)
                 && (run.by_hand
-                    || (!self.is_effectively_paused() && self.task(&run.automation).is_some_and(|task| task.enabled)))
+                    || (!self.is_effectively_paused_for(account)
+                        && self.task(&run.automation).is_some_and(|task| task.enabled)))
         })
     }
 
@@ -1116,7 +1142,8 @@ impl AutomationService {
                 && !self.is_held_by_open_wish(run)
                 && (!account_known || run.is_of_account(account))
                 && (run.by_hand
-                    || (!self.is_effectively_paused() && self.task(&run.automation).is_some_and(|task| task.enabled)));
+                    || (!self.is_effectively_paused_for(run.account.as_ref())
+                        && self.task(&run.automation).is_some_and(|task| task.enabled)));
             if eligible {
                 out.push(StartCandidate {
                     run_id: run.run_id.clone(),
@@ -1126,7 +1153,7 @@ impl AutomationService {
                 });
             }
         }
-        if !self.is_effectively_paused() {
+        if !self.is_effectively_paused_for(account.filter(|_| account_known)) {
             let mut due: Vec<_> = self
                 .document
                 .tasks
@@ -1277,7 +1304,7 @@ impl AutomationService {
         if due == DueWork::Nothing && self.has_unreleased_other_clock_runs(now) {
             due = DueWork::Passed;
         }
-        if self.is_effectively_paused() {
+        if self.is_effectively_paused_for(account) {
             return due;
         }
         for entry in self
@@ -1352,7 +1379,7 @@ impl AutomationService {
         let (cloud, cloud_passes) = (self.cloud_place(&task.id).cloned(), self.cloud_passes(&task.id).to_vec());
         let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud, cloud_passes };
         entry.task.next_due =
-            entry.next_from(ctx.clock.now_utc(), ctx.zone, self.is_effectively_paused(), &self.document.cloud_runs);
+            entry.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused, &self.document.cloud_runs);
         let before = self.document.clone();
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
             Some(existing) => *existing = entry,
@@ -1375,7 +1402,7 @@ impl AutomationService {
             return Err(DomainError::BlankTask);
         }
         schedule.as_ref().map_or(Ok(()), ScheduleSpec::validate)?;
-        let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
+        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let cloud_runs = &self.document.cloud_runs;
         let entry =
             self.document.tasks.iter_mut().find(|entry| &entry.task.id == id).ok_or(DomainError::UnknownAutomation)?;
@@ -1432,7 +1459,7 @@ impl AutomationService {
         enabled: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
+        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let before = self.document.clone();
         self.note_pending_attempt_clock(now);
         let cloud_runs = &self.document.cloud_runs;
@@ -1458,19 +1485,32 @@ impl AutomationService {
     /// on, one that waits for its turn does not begin, and the user can still start one. What passed meanwhile is
     /// not made up for. When it cannot be stored, everything stays as it was.
     pub fn set_paused(&mut self, paused: bool, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        if self.document.paused == paused
-            && self.document.pause_wish.is_none()
-            && self.document.runs_after_pause_wish.is_empty()
-        {
+        let current = ctx.unattended.current_account();
+        self.set_paused_for(current.as_ref(), paused, ctx)
+    }
+
+    /// Commits `paused` and clears any open pause wish owned by `account`.
+    pub fn set_paused_for(
+        &mut self,
+        account: Option<&AccountId>,
+        paused: bool,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let has_account_wish = account.is_some_and(|acc| {
+            self.document.pause_wishes.contains_key(acc) || self.document.runs_after_pause_wish.contains_key(acc)
+        });
+        if self.document.paused == paused && !has_account_wish {
             return Ok(());
         }
-        let from_pause_wish = self.document.pause_wish == Some(true);
+        let from_pause_wish = account.is_some_and(|acc| self.document.pause_wishes.get(acc) == Some(&true));
         let before = self.document.clone();
         let now = ctx.clock.now_utc();
         self.note_pending_attempt_clock(now);
-        let after_wish = std::mem::take(&mut self.document.runs_after_pause_wish);
+        let after_wish = account.and_then(|acc| self.document.runs_after_pause_wish.remove(acc)).unwrap_or_default();
+        if let Some(acc) = account {
+            self.document.pause_wishes.remove(acc);
+        }
         self.document.paused = paused;
-        self.document.pause_wish = None;
         let cloud_runs = &self.document.cloud_runs;
         for entry in &mut self.document.tasks {
             entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
@@ -1485,46 +1525,63 @@ impl AutomationService {
         self.persist_or_restore(before, ctx)
     }
 
-    /// Records the user's pause-all wish on disk before telling the cloud, holding runs that were
-    /// already waiting before the press without holding manual runs started afterwards.
-    /// While an earlier `pause_wish` is still open, remote state is unknown so the new wish stays persisted.
-    pub fn begin_pause_wish(&mut self, paused: bool, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        let wish = (self.document.pause_wish.is_some() || self.document.paused != paused).then_some(paused);
-        if self.document.pause_wish == wish {
+    /// Records `account`'s pause-all wish on disk before telling `account`'s cloud, holding runs that were
+    /// already waiting under `account` before the press without touching other accounts' plans or runs.
+    pub fn begin_pause_wish_for(
+        &mut self,
+        account: &AccountId,
+        paused: bool,
+        force_persist: bool,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let wish =
+            (force_persist || self.document.pause_wishes.contains_key(account) || self.document.paused != paused)
+                .then_some(paused);
+        if self.document.pause_wishes.get(account).copied() == wish {
             return Ok(());
         }
         let before = self.document.clone();
-        self.document.pause_wish = wish;
-        self.document.runs_after_pause_wish.clear();
+        match wish {
+            Some(want) => {
+                self.document.pause_wishes.insert(account.clone(), want);
+            }
+            None => {
+                self.document.pause_wishes.remove(account);
+            }
+        }
+        self.document.runs_after_pause_wish.remove(account);
         self.persist_or_restore(before, ctx)
     }
 
-    /// Commits or rolls back a persisted `pause_wish` once the cloud answers.
-    pub fn finish_pause_wish(
+    /// Commits or rolls back `account`'s persisted pause wish once `account`'s cloud answers.
+    pub fn finish_pause_wish_for(
         &mut self,
+        account: &AccountId,
         paused: bool,
         succeeded: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        if self.document.pause_wish.is_some_and(|open| open != paused) {
+        if self.document.pause_wishes.get(account).is_some_and(|open| *open != paused) {
             return Ok(());
         }
         if succeeded {
-            return self.set_paused(paused, ctx);
+            return self.set_paused_for(Some(account), paused, ctx);
         }
-        if self.document.pause_wish.is_none() && self.document.runs_after_pause_wish.is_empty() {
+        if !self.document.pause_wishes.contains_key(account)
+            && !self.document.runs_after_pause_wish.contains_key(account)
+        {
             return Ok(());
         }
         let before = self.document.clone();
-        self.document.pause_wish = None;
-        self.document.runs_after_pause_wish.clear();
+        self.document.pause_wishes.remove(account);
+        self.document.runs_after_pause_wish.remove(account);
         self.persist_or_restore(before, ctx)
     }
 
     /// The clock on the wall is in another time zone now: what still has to come at a time of the day comes
     /// at that time there. What is due already stays due.
     pub fn moved_to_zone(&mut self, ctx: &AutomationContext<'_>) {
-        let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
+        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let mut moved = false;
         let cloud_runs = &self.document.cloud_runs;
         for entry in &mut self.document.tasks {
@@ -1540,19 +1597,15 @@ impl AutomationService {
         }
     }
 
-    /// Any open pause-all wish persisted on disk and not yet confirmed by the cloud.
-    pub const fn pause_wish(&self) -> Option<bool> {
-        self.document.pause_wish
-    }
-
     /// Re-evaluates future `next_due` cursors against `ctx.clock`, pulls back any schedule left past its
-    /// next slot after a wall-clock setback, settles a leftover `pause_wish` when no cloud schedules exist,
-    /// and releases runs from another clock (> 5 min ahead of `now`).
+    /// next slot after a wall-clock setback, settles the active account's leftover `pause_wish` when it has
+    /// no cloud schedules, and releases runs from another clock (> 5 min ahead of `now`).
     pub fn realign_schedules(&mut self, ctx: &AutomationContext<'_>) {
-        if let Some(want) = self.document.pause_wish
-            && self.document.tasks.iter().all(|entry| entry.cloud.is_none())
+        if let Some(acc) = ctx.unattended.current_account()
+            && let Some(want) = self.pause_wish_of(&acc)
+            && self.in_cloud_of(&acc).next().is_none()
         {
-            self.set_paused(want, ctx).ok();
+            self.set_paused_for(Some(&acc), want, ctx).ok();
         }
         let now = ctx.clock.now_utc();
         let mut moved = self.release_other_clock_runs(now) | self.note_pending_attempt_clock(now);
@@ -1735,9 +1788,10 @@ impl AutomationService {
                 | StartVerdict::Refused => RunPhase::Queued,
             }
         };
-        let marked_after_pause = by_hand && !refused && self.has_pause_wish();
-        if marked_after_pause {
-            self.document.runs_after_pause_wish.insert(run_id.clone());
+        let marked_after_pause =
+            current.as_ref().filter(|acc| by_hand && !refused && self.pause_wish_of(acc) == Some(true)).cloned();
+        if let Some(acc) = &marked_after_pause {
+            self.document.runs_after_pause_wish.entry(acc.clone()).or_default().insert(run_id.clone());
         }
         let run = RunRecord {
             run_id: run_id.clone(),
@@ -1774,8 +1828,13 @@ impl AutomationService {
         } {
             Ok(phase) => phase,
             Err(err) => {
-                if marked_after_pause {
-                    self.document.runs_after_pause_wish.remove(&run_id);
+                if let Some(acc) = &marked_after_pause
+                    && let Some(set) = self.document.runs_after_pause_wish.get_mut(acc)
+                {
+                    set.remove(&run_id);
+                    if set.is_empty() {
+                        self.document.runs_after_pause_wish.remove(acc);
+                    }
                 }
                 return Err(err);
             }
@@ -2227,7 +2286,8 @@ impl AutomationService {
         report: &mut TickReport,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        if self.is_effectively_paused() || self.is_moving_to_cloud(id) {
+        let current_account = ctx.unattended.current_account();
+        if self.is_effectively_paused_for(current_account.as_ref()) || self.is_moving_to_cloud(id) {
             return Ok(());
         }
         let Some(task) = self.task(id) else { return Ok(()) };

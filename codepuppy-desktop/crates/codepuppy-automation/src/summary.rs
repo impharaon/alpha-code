@@ -4,8 +4,9 @@
 //! page that lists them ([`AutomationService::runs_of`]).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::entities::{AccountId, AutomationId, AutomationRunId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::runner::{
@@ -363,19 +364,69 @@ impl Summary {
     }
 }
 
+/// Pre-projected [`Summary`] views keyed by the active account's open pause wish (`None`, `Some(true)`, `Some(false)`).
+#[derive(Clone, Debug, Default)]
+pub struct AccountSummaries {
+    plain: Arc<Summary>,
+    pausing: Option<Arc<Summary>>,
+    resuming: Option<Arc<Summary>>,
+}
+
+impl AccountSummaries {
+    pub fn of(service: &AutomationService) -> Self {
+        let wishes = service.pause_wishes();
+        Self {
+            plain: Arc::new(service.summary_with_local_pause_wish(None)),
+            pausing: wishes.values().any(|w| *w).then(|| Arc::new(service.summary_with_local_pause_wish(Some(true)))),
+            resuming: wishes
+                .values()
+                .any(|w| !*w)
+                .then(|| Arc::new(service.summary_with_local_pause_wish(Some(false)))),
+        }
+    }
+
+    pub fn for_account(&self, service: &AutomationService, account: Option<&AccountId>) -> &Summary {
+        match service.pause_wish_for(account) {
+            Some(true) => self.pausing.as_deref().unwrap_or(&self.plain),
+            Some(false) => self.resuming.as_deref().unwrap_or(&self.plain),
+            None => &self.plain,
+        }
+    }
+}
+
 impl AutomationService {
-    /// What the pages say of the tasks now, made in one pass over the runs.
+    /// What the pages say of the tasks now (signed-out view), made in one pass over the runs.
     pub fn summary(&self) -> Summary {
-        let (entries, pause_wish, shown_paused) = (self.entries(), self.pause_wish(), self.shown_paused());
+        self.summary_for(None)
+    }
+
+    /// What the pages say of the tasks when `current_account` is signed in.
+    pub fn summary_for(&self, current_account: Option<&AccountId>) -> Summary {
+        self.summary_with_local_pause_wish(self.pause_wish_for(current_account))
+    }
+
+    /// Builds [`Summary`] using `local_pause_wish` for local tasks and the global toggle, while each cloud task
+    /// reads only its own `place.owner.account`'s persisted pause wish.
+    pub fn summary_with_local_pause_wish(&self, local_pause_wish: Option<bool>) -> Summary {
+        let entries = self.entries();
+        let shown_paused = local_pause_wish.unwrap_or(self.paused());
         let here = self.runs().iter().map(|run| (&run.automation, Ran::Here(run)));
         let in_cloud = self.cloud_runs().iter().map(|run| (&run.automation, Ran::InCloud(run)));
         let passes = entries.iter().map(|entry| (&entry.task.id, &entry.cloud_passes));
         let passed = passes.flat_map(|(id, passes)| passes.iter().map(move |pass| (id, Ran::Passed(pass))));
         let tasks = entries
             .iter()
-            .map(|entry| TaskSummary::of(entry, self.is_moving_to_cloud(&entry.task.id), shown_paused, pause_wish))
+            .map(|entry| {
+                let task_pause_wish = match &entry.cloud {
+                    Some(place) if !matches!(place.wish, Some(crate::CloudTaskWish::BringHome)) => {
+                        self.pause_wish_of(&place.owner.account)
+                    }
+                    _ => local_pause_wish,
+                };
+                TaskSummary::of(entry, self.is_moving_to_cloud(&entry.task.id), shown_paused, task_pause_wish)
+            })
             .collect();
-        Summary::of(shown_paused, pause_wish.is_some(), tasks, here.chain(in_cloud).chain(passed))
+        Summary::of(shown_paused, local_pause_wish.is_some(), tasks, here.chain(in_cloud).chain(passed))
     }
 
     /// The runs of a task, the newest first, for the page that lists them. Those that began at the same time keep

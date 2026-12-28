@@ -31,8 +31,8 @@ pub mod words;
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{
-    AutomationChangeQueue, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure, Repeat,
-    RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions,
+    AutomationChangeQueue, ChangeOrigin, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure,
+    Repeat, RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions,
     cloud_cron, limits, upcoming, upcoming_in_cloud,
 };
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
@@ -48,7 +48,9 @@ pub use runner::{
     run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
-pub use summary::{Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
+pub use summary::{
+    AccountSummaries, Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary,
+};
 pub use words::{
     ModelSaid, Said, SaidTime, derive_task_text, hear_schedule_sentence, model_schedule_prompt, parse_model_schedule,
     read_schedule,

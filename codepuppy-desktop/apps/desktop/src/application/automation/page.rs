@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 
 use codepuppy_automation::{
-    NewTaskDraft, PendingScheduleQuestion, PlanField, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
-    TaskSettingChange, TaskSummary, limits,
+    ChangeOrigin, CloudWish, NewTaskDraft, PendingScheduleQuestion, PlanField, RowEditState, SavingState, Summary,
+    TaskOptions, TaskPageEdits, TaskSettingChange, TaskSummary, limits,
 };
+use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
@@ -514,11 +515,18 @@ impl HostCore {
         self.in_turn(window, Wish::Make(Box::new(Making { task, project, options, in_cloud: new.in_cloud })))
     }
 
-    pub(super) fn make_where_it_starts(&mut self, window: WindowId, making: Making) -> Result<(), HostError> {
+    pub(super) fn make_where_it_starts(
+        &mut self,
+        window: WindowId,
+        origin: ChangeOrigin,
+        making: Making,
+    ) -> Result<(), HostError> {
         let Making { task, project, options, in_cloud } = making;
         let id = task.id.clone();
         let begun = if in_cloud {
-            self.make_in_cloud(window, task, project, options)
+            self.make_in_cloud(window, origin, task, project, options)
+        } else if !self.is_origin_current(&origin) {
+            Err(CloudError::StaleEpoch.into())
         } else {
             self.automation_job(AutomationJob {
                 window: Some(window),
@@ -631,42 +639,21 @@ impl HostCore {
         if change.is_told_to_the_cloud() {
             return self.in_turn(window, Wish::Save { id, change, ticket });
         }
-        self.save(window, id, change, ticket)
+        self.save(window, self.change_origin(), id, change, ticket)
     }
 
     /// Saves the change `ticket` where the automation is kept now.
     pub(super) fn save(
         &mut self,
         window: WindowId,
+        origin: ChangeOrigin,
         id: AutomationId,
         change: Change,
         ticket: u64,
     ) -> Result<(), HostError> {
         let press = Press::Save(ticket);
-        let place = if change.is_told_to_the_cloud() { self.cloud_place_now(&id) } else { Ok(None) };
-        let begun = match (&change, place) {
-            (_, Err(error)) => Err(error),
-            (Change::InCloud(true), Ok(None)) => self.move_to_cloud(window, id, ticket),
-            (Change::InCloud(true), Ok(Some(place))) if place.is_gone() => self.move_to_cloud(window, id, ticket),
-            (Change::InCloud(true), Ok(Some(place))) => self.automation_job(AutomationJob {
-                window: Some(window),
-                press: Some(press.clone()),
-                change: Box::new(move |host, ids, clock| {
-                    host.in_ledger(ids, clock, |service, ctx| service.move_task(&id, Some(place), ctx))
-                }),
-                settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
-            }),
-            (Change::InCloud(false), Ok(Some(_))) => self.move_home(window, id, ticket),
-            (Change::When(_) | Change::Name(_) | Change::Prompt(_), Ok(Some(place))) => {
-                self.change_in_cloud(window, id, place, change.edit(), ticket)
-            }
-            _ => self.automation_job(AutomationJob {
-                window: Some(window),
-                press: Some(press.clone()),
-                change: Box::new(move |host, ids, clock| host.update(&id, change.edit(), ids, clock)),
-                settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
-            }),
-        };
+        let settled = Arc::new(move |own: &mut Own<'_, AutomationScope>, res| own.saved(window, ticket, res));
+        let begun = self.run_cloud_wish(window, origin, press.clone(), CloudWish::Save { id, change }, settled);
         let mut own = self.own::<AutomationScope>();
         let told = own.has_begun(window, &press, begun).err().and_then(|error| own.saved(window, ticket, Err(error)));
         told.map_or(Ok(()), Err)

@@ -1737,7 +1737,7 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
     host.shutdown(PATIENCE);
     drop((rt, host));
     let mut on_disk = written(&world);
-    on_disk["pauseWish"] = json!(true);
+    on_disk["pauseWishes"] = json!({ "acct_a": true });
     std::fs::write(ledger(&world), on_disk.to_string()).unwrap();
 
     let gate = holds_changes(&world);
@@ -1746,14 +1746,14 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
     assert_eq!(
         text_of(&rt, "automation/state").as_deref(),
         Some("Paused"),
-        "open pauseWish on startup must show Paused on the cloud task page right away"
+        "open pauseWishes on startup must show Paused on the cloud task page right away"
     );
     assert_eq!(label_of(&rt, PAUSE_KEY).as_deref(), Some("Resume all"));
     press_only(&mut rt, &task_key(&local_id));
     assert_eq!(
         text_of(&rt, "automation/state").as_deref(),
         Some("Paused"),
-        "open pauseWish on startup must show Paused on the local task page instead of silently holding automations still"
+        "open pauseWishes on startup must show Paused on the local task page instead of silently holding automations still"
     );
     wait_cloud(&mut rt, &gate);
     world.platform.state().schedules.gate = None;
@@ -1763,17 +1763,17 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
         (
             kept(&world)[0]["enabled"].as_bool(),
             host.automation_snapshot().unwrap().paused,
-            written(&world).get("pauseWish")
+            written(&world).get("pauseWishes")
         ),
         (Some(false), true, None)
     );
 
-    // Undoing pause (paused: true, pauseWish: false) found at startup shows resuming until cloud refuses and settles back.
+    // Undoing pause (paused: true, pauseWishes[acct_a]: false) found at startup shows resuming until cloud refuses and settles back.
     drop(guard.0.take());
     host.shutdown(PATIENCE);
     drop((rt, host));
     let mut on_disk = written(&world);
-    on_disk["pauseWish"] = json!(false);
+    on_disk["pauseWishes"] = json!({ "acct_a": false });
     std::fs::write(ledger(&world), on_disk.to_string()).unwrap();
     fates(&world, &[Fate::Refused(429, "rate_limited")]);
     let gate = holds_changes(&world);
@@ -1792,7 +1792,7 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
         (
             kept(&world)[0]["enabled"].as_bool(),
             host.automation_snapshot().unwrap().paused,
-            written(&world).get("pauseWish")
+            written(&world).get("pauseWishes")
         ),
         (Some(false), true, None)
     );
@@ -1851,4 +1851,86 @@ fn p0_7_open_cloud_wishes_reconcile_without_any_window() {
         kept(&world).is_empty() && tasks(&headless).is_empty()
     });
     assert_eq!((kept(&world).len(), tasks(&headless).len()), (0, 0));
+}
+
+#[test]
+fn doubt_2_10_pause_and_queued_wishes_belong_to_originating_account_across_switch_and_restart() {
+    let enabled_of = |world: &World, id: &str| {
+        kept(world).into_iter().find(|k| k["id"].as_str() == Some(id)).and_then(|k| k["enabled"].as_bool())
+    };
+    let world = World::new("doubt-2-10-pause-account");
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, true);
+    let id_a = tasks(&host)[0].id.clone();
+
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    make(&mut rt, "每天 20 点检查备份", true);
+
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    press(&mut rt, &task_key(&id_a));
+    press(&mut rt, "automation/tab#2");
+    let mut other = another_window(&host);
+
+    // 1. Doubt #2: acct_a queues PauseAll(true) behind a slow edit on id_a, switches to acct_b, edit finishes,
+    //    then app crashes and restarts as acct_b -> acct_b's schedule sch_2 stays enabled, and acct_a's wish stays for acct_a.
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/repeat");
+    press_only(&mut rt, "automation/repeat#1");
+    wait_cloud(&mut rt, &gate);
+    press_only(&mut other, PAUSE_KEY);
+    account_becomes(&world, &mut rt, "acct_b");
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+
+    drop(guard.0.take());
+    drop(other);
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    pass(&world, &mut rt, 61_000);
+    let b_enabled_after_restart = enabled_of(&world, "sch_2");
+
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    let a_enabled_on_return = enabled_of(&world, "sch_1");
+
+    // 2. Doubt #10: acct_a unpauses, then presses PauseAll(true) whose cloud PATCH succeeds after switching to acct_b.
+    if host.automation_snapshot().unwrap().paused {
+        press(&mut rt, PAUSE_KEY);
+        settled(&mut rt);
+    }
+    if enabled_of(&world, "sch_1") == Some(false) {
+        press(&mut rt, &task_key(&id_a));
+        press(&mut rt, "automation/enabled");
+        settled(&mut rt);
+    }
+    let gate = holds_changes(&world);
+    press_only(&mut rt, PAUSE_KEY);
+    wait_cloud(&mut rt, &gate);
+    account_becomes(&world, &mut rt, "acct_b");
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    let b_untouched_while_a_inflight = (enabled_of(&world, "sch_2"), host.automation_snapshot().unwrap().paused);
+
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    let a_settled_after_inflight_ok = (enabled_of(&world, "sch_1"), host.automation_snapshot().unwrap().paused);
+
+    assert_eq!(
+        (b_enabled_after_restart, a_enabled_on_return, b_untouched_while_a_inflight, a_settled_after_inflight_ok),
+        (Some(true), Some(false), (Some(true), false), (Some(false), true)),
+    );
 }

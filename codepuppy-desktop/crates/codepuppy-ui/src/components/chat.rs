@@ -23,7 +23,7 @@ pub use composer::{
     ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerSurface, ComposerTray, NoticeLook, SendButton,
     SendState, TierLook,
 };
-pub use dock::{DockLine, OptionPills, QuestionCard, QuestionPart};
+pub use dock::{DockLine, OptionPills, QuestionCard, QuestionPart, TaskList};
 pub use messages::{AnswerFoot, CompactionNote, ModeDot, ProducedFile, QuestionBubble, TurnEnd, TurnNotice};
 pub use offers::{OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, offer_row_key};
 pub(super) use page::ChatScroll;

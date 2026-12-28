@@ -3,15 +3,15 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::session::SentComment;
+use codepuppy_contracts::session::{PlannedTask, SentComment, TaskState};
 use codepuppy_ui::components::{
     AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
     ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
     ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown,
     MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
     ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField,
-    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep,
-    TurnStepState, TurnSteps, offer_row_key,
+    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice,
+    TurnStep, TurnStepState, TurnSteps, offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
@@ -379,10 +379,18 @@ pub fn asked(chosen: usize) -> Node {
     let card = QuestionCard::new("gallery/asks", say("发版"), parts).submit(submit).dismiss(dismiss);
     let card = card.error("gallery/unsent", say("回答提交失败，请重试"));
     let back = Button::ghost("gallery/back", say("撤销回退")).sm().press(GO);
+    let task = |words, state| PlannedTask { words: say(words), state };
+    let tasks = vec![
+        task("跑一遍测试", TaskState::Done),
+        task("写发版说明", TaskState::Now),
+        task("通知大家", TaskState::Waits),
+        task("改版本号", TaskState::Dropped),
+    ];
+    let tasks = TaskList::new("gallery/tasks", tasks);
     let line = DockLine::new("gallery/reverted", say("已回退到检查点"));
     let line = line.detail("gallery/reverted-detail", say("下次发送会丢弃之后的 2 条消息")).action(back);
     let turns = nodes![turn("gallery/turn-0", nodes![question("gallery/question", "发版")])];
-    page(turns, composer("", chosen, false, "")).cards(nodes![card, line]).into()
+    page(turns, composer("", chosen, false, "")).cards(nodes![card, tasks, line]).into()
 }
 
 /// A chat without messages.

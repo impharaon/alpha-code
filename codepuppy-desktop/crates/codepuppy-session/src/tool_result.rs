@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use codepuppy_contracts::session::{ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, StepFile, StepResult};
+use codepuppy_contracts::session::{
+    ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, PlannedTask, StepFile, StepResult, TaskState,
+};
 
 use crate::tool_display::{REDACTED, is_invisible_format, sanitize, scrub_secrets};
 
@@ -125,6 +127,12 @@ pub fn written(path: &str, text: &str) -> StepResult {
 pub fn files_changed<'a>(files: impl IntoIterator<Item = (&'a str, FileFate, u32, u32)>) -> StepResult {
     let file = |(path, fate, added, removed)| StepFile { path: place(path), fate: Some((fate, added, removed)) };
     StepResult::Files(list(files.into_iter().map(file).collect(), SHOWN_FILES, false))
+}
+
+/// The list of tasks as the assistant wrote it last.
+pub fn tasks<'a>(tasks: impl IntoIterator<Item = (&'a str, TaskState)>) -> StepResult {
+    let task = |(words, state)| PlannedTask { words: item(words), state };
+    StepResult::Tasks(tasks.into_iter().take(READ_ITEMS).map(task).collect())
 }
 
 /// The files at `paths`, which were found or are in the folder that was read. `is_short` when the tool left some out.

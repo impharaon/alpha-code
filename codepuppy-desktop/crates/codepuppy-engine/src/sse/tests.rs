@@ -3,7 +3,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{ChangedRow, FailureCause, FileFate, FoundLine, KeptIn, NetLayer, StepResult};
+use codepuppy_contracts::session::{
+    ChangedRow, FailureCause, FileFate, FoundLine, KeptIn, NetLayer, PlannedTask, StepResult, TaskState,
+};
 use codepuppy_session::timeline::{
     HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
 };
@@ -727,6 +729,25 @@ fn a_command_gives_what_it_wrote_and_the_code_it_ended_with() {
     let mut foreign = ran;
     foreign["codepuppyDisplay"] = display("mcp", "shell")["codepuppyDisplay"].clone();
     assert_eq!(gave("shell", input, end(foreign)), None);
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/todo.ts`.
+#[test]
+fn a_list_of_tasks_gives_each_with_what_became_of_it() {
+    let todo = |content: &str, status: &str| json!({ "content": content, "status": status });
+    let todos = json!({ "todos": [
+        todo("读报表", "completed"), todo("改公式", "in_progress"), todo("发邮件", "pending"), todo("开会", "cancelled"),
+    ] });
+    let content = json!([{ "type": "text", "text": "Todos updated: 1/4 completed" }]);
+    let end = json!({ "content": content, "metadata": of_the_engine("todowrite", todos.clone()) });
+    let task = |words: &str, state| PlannedTask { words: words.to_owned(), state };
+    let tasks = [
+        task("读报表", TaskState::Done),
+        task("改公式", TaskState::Now),
+        task("发邮件", TaskState::Waits),
+        task("开会", TaskState::Dropped),
+    ];
+    assert_eq!(gave("todowrite", todos, end), Some(StepResult::Tasks(tasks.into())));
 }
 
 /// The shapes are those of `tool-edit.test.ts`, `tool-patch.test.ts` and `tool-write.test.ts` in `packages/core/test`.

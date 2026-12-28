@@ -425,6 +425,42 @@ messages! {
     SettingsKeybindTaken = "settings.keybinds.taken" { zh: "已被「{}」使用", en: "Already used by “{}”" }
     SettingsKeybindNotChanged = "settings.keybinds.not-changed" { zh: "没改:已被「{}」使用", en: "Not changed: already used by “{}”" }
     SettingsKeybindUnusable = "settings.keybinds.unusable" { zh: "这个键不能用,换一个", en: "That key can’t be used. Try another." }
+    // How much the application keeps on this computer, and what of it can go (`StorageSection.tsx` of the released client).
+    SettingsStorage = "settings.storage" { zh: "本机存储", en: "Storage on this computer" }
+    SettingsStorageUsage = "settings.storage.usage" { zh: "本机存储占用", en: "What takes up the space" }
+    SettingsStorageChats = "settings.storage.chats" { zh: "会话记录", en: "Chats" }
+    SettingsStorageExtensions = "settings.storage.extensions" { zh: "扩展与组件", en: "Extensions and components" }
+    SettingsStorageCache = "settings.storage.cache" { zh: "缓存", en: "Cache" }
+    SettingsStorageBackups = "settings.storage.backups" { zh: "备份", en: "Backups" }
+    SettingsStorageUnneeded = "settings.storage.unneeded" { zh: "可回收的缓存", en: "Cache that can go" }
+    SettingsStorageCheck = "settings.storage.check" { zh: "重新检查", en: "Check again" }
+    SettingsStorageFree = "settings.storage.free" { zh: "立即回收", en: "Free up now" }
+    SettingsStorageChecking = "settings.storage.checking" { zh: "正在检查…", en: "Checking…" }
+    SettingsStorageFreeing = "settings.storage.freeing" { zh: "正在回收…", en: "Freeing up…" }
+    SettingsStorageBusy = "settings.storage.busy" {
+        zh: "扩展正在安装或更新，稍后再试",
+        en: "Extensions are being installed or updated. Try again in a moment."
+    }
+    SettingsStorageUnreadable = "settings.storage.unreadable" {
+        zh: "检查到异常，这次没有回收任何内容",
+        en: "Something is wrong with the list of extensions, so nothing was removed."
+    }
+    SettingsStorageUnfinished = "settings.storage.unfinished" {
+        zh: "检查没有完成，可以再试一次",
+        en: "The check didn’t finish. You can try again."
+    }
+    SettingsStorageFreed = "settings.storage.freed" { zh: "已回收 {} 个", en: "{} removed" }
+    SettingsStorageCanGo = "settings.storage.can-go" { zh: "{} 个可回收", en: "{} can go" }
+    SettingsStorageAll = "settings.storage.all" { zh: "共 {} 个", en: "{} in all" }
+    SettingsStorageLeft = "settings.storage.left" {
+        zh: "{} 个这次没能删除",
+        en: "{} couldn’t be removed this time"
+    }
+    SettingsStorageUnaffected = "settings.storage.unaffected" {
+        zh: "已安装的扩展不受影响",
+        en: "Installed extensions stay as they are"
+    }
+    SettingsStorageNothing = "settings.storage.nothing" { zh: "没有可回收的缓存", en: "There is nothing to free up" }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }

@@ -42,6 +42,7 @@ use codepuppy_platform::{
 use codepuppy_preview::{PageFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
 use codepuppy_settings::runtimes::RuntimesPort;
+use codepuppy_storage::usage::StoragePlaces;
 use codepuppy_storage::{
     CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
 };
@@ -928,6 +929,7 @@ pub(super) fn compose_production(
     let resolved = resolve_data_layout(layout)?;
     let storage = resolve_engine_storage(&resolved, engine_roots, None)?;
     seams.system = seams.system.kept_by(&diagnostics, &storage, database_of(&resolved, engine_roots)?);
+    seams.system.storage = Some(StoragePlaces::new(resolved.clone(), storage.clone()));
     diagnostics.enter_phase(StartupPhase::L0);
     // The thread that composes the application is the one that draws it.
     diagnostics.frame().watch_current_thread();

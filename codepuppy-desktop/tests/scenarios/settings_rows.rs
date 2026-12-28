@@ -33,6 +33,7 @@ use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::sounds::SoundPort;
 use codepuppy_settings::DocumentState;
+use codepuppy_storage::resolve_data_layout;
 use codepuppy_ui::components::{Component, SaveStatus, SettingRow, palette_row_key};
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, ThemeChoice};
@@ -637,6 +638,52 @@ fn a_sound_is_tried_before_it_is_kept() {
 // ── what does not work ──────────────────────────────────────────────────────────────────────
 
 /// Searches for `text` with the shortcut and returns the name of what fits best.
+/// How much the application keeps is looked up as the page opens. What no extension needs any more goes with a press on
+/// 立即回收, what is installed stays, and the page says what became of it (`StorageSection.tsx` of the released client).
+#[test]
+fn what_no_extension_needs_is_freed_where_the_page_says_how_much_is_kept() {
+    const LEFT: usize = 3_000_000;
+    let world = World::new("rows-storage");
+    let host = start(&world, &Editors::of(&[]));
+    let layout = resolve_data_layout(&world.root.layout()).unwrap();
+    let kit = packages::dev_kit();
+    packages::install_with_skills(&host, &layout, &packages::install(&kit, false, false));
+    let folder = layout.path(LayoutKey::Packages);
+    let there = || {
+        let folders = [folder, layout.path(LayoutKey::Runtime)];
+        folders.into_iter().flat_map(|at| fs::read_dir(at).into_iter().flatten().flatten()).count()
+    };
+    let (own, installed) = (there(), folder.join(packages::unprefixed(&kit["treeDigest"]).to_hex()));
+    assert!(own > 0 && installed.exists());
+    let left = folder.join("0".repeat(64));
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("large"), vec![b'x'; LEFT]).unwrap();
+
+    let mut rt = window(&host);
+    press(&mut rt, "settings/tab-memory");
+    let says = |rt: &Runtime<WindowShell>| match row(rt, "settings/storage-unneeded").description {
+        Some(ChoiceLabel::Text(said)) => said,
+        other => panic!("{other:?}"),
+    };
+    let stays = "Installed extensions stay as they are";
+    let extensions = |rt: &Runtime<WindowShell>| match node(rt, "settings/storage-usage") {
+        Some(Node::Component(Component::StackedMeter(meter))) => meter.parts[1].value,
+        other => panic!("{other:?}"),
+    };
+    until(&mut rt, "the look", |rt| says(rt) == format!("1 can go · {} in all · {stays}", own + 1));
+    let before = extensions(&rt);
+    assert!(before > LEFT as u64, "{before}");
+    press(&mut rt, "settings/storage-free");
+    until(&mut rt, "what became of it", |rt| says(rt) == format!("1 removed · {own} in all · {stays}"));
+    assert_eq!((left.exists(), installed.exists(), there()), (false, true, own));
+    assert_eq!(before - extensions(&rt), LEFT as u64);
+    // There is nothing more to free, and another look says so.
+    press_only(&mut rt, "settings/storage-free");
+    assert!(says(&rt).starts_with("1 removed"));
+    press(&mut rt, "settings/storage-check");
+    until(&mut rt, "another look", |rt| says(rt) == format!("0 can go · {own} in all · {stays}"));
+}
+
 fn search(rt: &mut Runtime<WindowShell>, text: &str) -> String {
     key(rt, Key::Command('k'), Mods::CMD);
     type_text(rt, text);

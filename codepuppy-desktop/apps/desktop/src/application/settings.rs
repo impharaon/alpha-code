@@ -9,6 +9,7 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_settings::storage::StorageStep;
 use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
@@ -600,6 +601,7 @@ impl HostCore {
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             export: settings_binding::export_view(diagnosis.export(), diagnosis.downloads(), &catalog),
             restart: settings_binding::restart_view(diagnosis.restart()),
+            storage: self.system.storage().review().map(|review| settings_binding::storage_view(&review, &catalog)),
             problems: self.problem_views(state),
             components: self.component_views(window, &catalog),
             version: version_view(&catalog, state.parts.account().has_copied()),
@@ -644,7 +646,11 @@ impl HostCore {
             part.section = section;
         }
         match section {
-            SettingsSectionTab::Memory => self.observe_memory(Some(window)),
+            SettingsSectionTab::Memory => {
+                self.observe_memory(Some(window));
+                // Where a lane takes nothing now, the next visit asks again.
+                self.review_storage(StorageStep::Check).ok();
+            }
             SettingsSectionTab::Tools => {
                 self.observe_capability();
                 self.open_saved_rules(window);
@@ -987,6 +993,8 @@ impl DesktopHost {
                 return self.core.borrow_mut().revoke_site(window, site);
             }
             SettingsAction::Tools(action) => return self.core.borrow_mut().tools_action(window, action, None),
+            SettingsAction::CheckStorage => return self.core.borrow_mut().review_storage(StorageStep::Check),
+            SettingsAction::FreeStorage => return self.core.borrow_mut().review_storage(StorageStep::Free),
             SettingsAction::ExportLogs => return self.core.borrow_mut().export_logs(window),
             SettingsAction::RestartEngine => {
                 self.is_open(window)?;

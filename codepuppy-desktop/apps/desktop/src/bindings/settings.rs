@@ -12,6 +12,7 @@ use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_platform::system::sound_player::SOUNDS;
+use codepuppy_settings::storage::{StorageFound, StorageKind, StorageReview, StorageStep};
 use codepuppy_settings::{
     CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError,
     SettingsService, ShownTo, Snapshot as SettingsSnapshot,
@@ -23,8 +24,8 @@ use feature_settings::tool_rules::ToolsView;
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, ComponentView, DocumentHealth,
     EditorChoice, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
-    ProblemView, RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
-    ViewProps as SettingsProps,
+    ProblemView, RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, StorageView,
+    VersionView, ViewProps as SettingsProps,
 };
 
 use super::status;
@@ -95,6 +96,7 @@ pub struct WindowSettings {
     pub os_sandbox: bool,
     pub export: StartedView,
     pub restart: StartedView,
+    pub storage: Option<StorageView>,
     pub problems: Vec<ProblemView>,
     pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
@@ -207,6 +209,43 @@ pub fn restart_view(restart: EngineRestart) -> StartedView {
     StartedView { is_running: restart == EngineRestart::Running, outcome }
 }
 
+/// How much the application keeps on this computer, and what the last look at the contents of the extensions came to.
+pub fn storage_view(review: &StorageReview, say: &I18nCatalog) -> StorageView {
+    let name = |kind| match kind {
+        StorageKind::Chats => Message::SettingsStorageChats,
+        StorageKind::Extensions => Message::SettingsStorageExtensions,
+        StorageKind::Cache => Message::SettingsStorageCache,
+        StorageKind::Backups => Message::SettingsStorageBackups,
+    };
+    let many = |words, count: usize| say.filled(words, &count.to_string());
+    let said = match (review.step(), review.found()) {
+        (Some(StorageStep::Check), _) => say.text(Message::SettingsStorageChecking).to_owned(),
+        (Some(StorageStep::Free), _) => say.text(Message::SettingsStorageFreeing).to_owned(),
+        (None, None) => say.text(Message::SettingsStorageUnaffected).to_owned(),
+        (None, Some(StorageFound::Changing)) => say.text(Message::SettingsStorageBusy).to_owned(),
+        (None, Some(StorageFound::Unreadable)) => say.text(Message::SettingsStorageUnreadable).to_owned(),
+        (None, Some(StorageFound::Unfinished)) => say.text(Message::SettingsStorageUnfinished).to_owned(),
+        (None, Some(StorageFound::Counted { content, freed })) => {
+            let left = many(Message::SettingsStorageLeft, content.unneeded);
+            let first = match freed.filter(|freed| *freed > 0) {
+                Some(freed) => many(Message::SettingsStorageFreed, freed),
+                None => many(Message::SettingsStorageCanGo, content.unneeded),
+            };
+            let mut parts = vec![first, many(Message::SettingsStorageAll, content.all)];
+            parts.extend((freed.is_some() && content.unneeded > 0).then_some(left));
+            parts.push(say.text(Message::SettingsStorageUnaffected).to_owned());
+            parts.join(" · ")
+        }
+    };
+    StorageView {
+        kinds: review.usage().map(|usage| usage.kinds().map(|(kind, bytes)| (name(kind), bytes)).collect()),
+        said,
+        is_checking: review.step() == Some(StorageStep::Check),
+        is_freeing: review.step() == Some(StorageStep::Free),
+        can_free: review.can_free(),
+    }
+}
+
 /// What the page says of the window's last edit, which `refused` kept from being made, while the settings are in the
 /// state `now`.
 pub fn last_error(refused: &HostError, now: DocumentState) -> Message {
@@ -255,6 +294,7 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         os_sandbox: window.os_sandbox,
         export: window.export,
         restart: window.restart,
+        storage: window.storage,
         problems: window.problems,
         components: window.components,
         version: window.version,

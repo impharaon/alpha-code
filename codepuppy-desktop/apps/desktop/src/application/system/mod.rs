@@ -10,6 +10,7 @@ use codepuppy_platform::system::app_update::AppUpdatePort;
 use codepuppy_platform::system::command_line::CommandLinePort;
 use codepuppy_platform::system::files::SystemFilesPort;
 use codepuppy_platform::system::relaunch::RelaunchPort;
+use codepuppy_storage::usage::StoragePlaces;
 
 use self::command_line::CommandLine;
 use super::pages::Place;
@@ -27,12 +28,14 @@ pub mod diagnosis;
 mod news;
 mod papers;
 mod sleep;
+mod storage;
 pub mod updates;
 
 use self::alerts::Alerts;
 use self::chats::Chats;
 use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
+use self::storage::Storage;
 use self::updates::Updates;
 
 /// The release that runs, and what the functions of the system need from outside. Without a port its function
@@ -52,6 +55,8 @@ pub struct SystemPorts {
     pub licences: Option<PathBuf>,
     /// The command in a terminal, on a system that has one.
     pub command_line: Option<Arc<dyn CommandLinePort>>,
+    /// Where the application keeps what takes room.
+    pub storage: Option<StoragePlaces>,
     /// The tools that come with it. Without them every tool but the engine's own is shown as someone else's.
     pub own_tools: TrustedBindingSet,
 }
@@ -68,6 +73,7 @@ impl Default for SystemPorts {
             relaunch: None,
             licences: None,
             command_line: None,
+            storage: None,
             own_tools: TrustedBindingSet::default(),
         }
     }
@@ -79,6 +85,7 @@ pub(super) struct SystemScope {
     alerts: Alerts,
     news: News,
     diagnosis: Diagnosis,
+    storage: Storage,
     chats: Option<Chats>,
     relaunch: Option<Arc<dyn RelaunchPort>>,
     licences: Option<PathBuf>,
@@ -100,6 +107,10 @@ impl SystemScope {
 
     pub(super) const fn diagnosis(&self) -> &Diagnosis {
         &self.diagnosis
+    }
+
+    pub(super) const fn storage(&self) -> &Storage {
+        &self.storage
     }
 }
 
@@ -201,13 +212,24 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line, own_tools: _ } =
-            ports;
+        let SystemPorts {
+            version,
+            changelog,
+            updates,
+            logs,
+            chats,
+            relaunch,
+            licences,
+            command_line,
+            storage,
+            own_tools: _,
+        } = ports;
         Self {
             updates: Updates::new(updates),
             alerts: Alerts::default(),
             news: News::new(version, changelog, app_state),
             diagnosis: Diagnosis::new(logs),
+            storage: Storage::new(storage),
             chats,
             relaunch,
             licences,

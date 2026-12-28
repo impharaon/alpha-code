@@ -4831,6 +4831,8 @@ mod tests {
         let desk = Desk::new("sidecar");
         let offer = Offer::connector(false);
         desk.web.publish(1, std::slice::from_ref(&offer));
+        let published = format!("{ORIGIN}/catalog/v2/channels/stable.json");
+        desk.web.stall(Some(published.clone()));
         let mut rt = desk.start();
         let directory = String::from("/tmp/cp-hub-project");
         let rows = |rt: &Runtime<WindowShell>| {
@@ -4850,7 +4852,9 @@ mod tests {
             items.into_iter().map(|item| (item.state, item.actions)).collect::<Vec<_>>()
         };
         let name = String::from("音视频理解");
+        until(&mut rt, "the open page asks for the catalog", |_| desk.web.times(&published) > 0);
         assert_eq!((rows(&rt), items(&rt)), ((Vec::new(), 1), Vec::new()), "the catalog was not refreshed yet");
+        desk.web.stall(None);
         press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
         assert_eq!(rows(&rt), (vec![(name.clone(), false, false)], 0));

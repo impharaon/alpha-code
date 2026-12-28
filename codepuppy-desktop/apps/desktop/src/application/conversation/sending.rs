@@ -692,6 +692,23 @@ fn engine_notice(error: &AcquireError) -> SendNotice {
 
 #[cfg(test)]
 impl HostCore {
+    /// Attaches `clip`, in which is `content`, with the transcript that was made of that.
+    pub(in crate::application) fn attach_transcribed(
+        &mut self,
+        slot: &DraftKey,
+        (clip, content): (codepuppy_session::AttachmentRef, codepuppy_contracts::primitives::Sha256Digest),
+        said: &str,
+    ) -> Result<(), codepuppy_session::DomainError> {
+        use codepuppy_session::{Command, PrefetchKey, TranscriptPrefetchState};
+        let prefetch = PrefetchKey { workspace: slot.workspace.clone(), digest: content };
+        let state = TranscriptPrefetchState::Ready { transcript_summary: said.to_owned(), segment_count: 1 };
+        let session = &mut self.conversation.session;
+        session.apply(Command::AttachToDraft { key: slot.clone(), attachment: clip, content: Some(content) })?;
+        // Nobody has to make it any more.
+        session.take_effects();
+        session.apply(Command::TranscriptProgress { prefetch, state }).map(|_| ())
+    }
+
     pub(in crate::application) fn begin_send(&mut self, slot: &DraftKey, directory: CanonicalDirectory) -> MessageId {
         let ids = Arc::clone(&self.kernel.ids);
         let session = &mut self.conversation.session;

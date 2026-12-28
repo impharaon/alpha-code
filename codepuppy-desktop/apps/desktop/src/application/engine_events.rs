@@ -4415,6 +4415,65 @@ mod tests {
         assert_eq!((answered(&engine).len(), waits(&host)), (3, Vec::new()));
     }
 
+    /// A clip that was edited since its transcript was made is written once more while the files of its message are
+    /// looked at the last time, as the document beside it is copied. The message comes back, or goes without the
+    /// transcript.
+    #[test]
+    fn a_clip_that_is_written_during_the_last_look_takes_no_older_transcript_along() {
+        const SAID: &str = "what is said";
+        use codepuppy_contracts::session::PromptPartSnapshotV1;
+
+        let is_said =
+            |part: &PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { text } if text.contains(SAID));
+        // How the message went: with what was said in the first take, or without; `None` when it came back.
+        let goes = |attempt: usize, writes_again: bool| {
+            let engine = Arc::<Engine>::default();
+            let host = application(&format!("last-look-{attempt}-{writes_again}"), &engine);
+            let window = host.open_window(Surface::Conversation).window();
+            send(&host, &engine, window, "你好");
+            settle(&host);
+            let clips = folder_beside(&host, "clips");
+            shell(r#"printf 'the first' > "$1/talk.mp4" && printf 'PK report' > "$1/report.docx""#, &clips);
+            let key = host.draft_key(window).unwrap();
+            let [clip, report] = ["talk.mp4", "report.docx"]
+                .map(|name| conversation_binding::file_attachment(&PathBuf::from(&clips).join(name)));
+            let clip = (clip, Sha256Digest::hash_bytes(b"the first"));
+            host.core.borrow_mut().attach_transcribed(&key, clip, SAID).unwrap();
+            host.attach_to_draft(window, report, None).unwrap();
+            // Nobody reads what is in the files before the last look does.
+            let (reads, may_read) = std::sync::mpsc::channel::<()>();
+            let busy = move || {
+                may_read.recv().ok();
+                nothing::<ConversationScope>()
+            };
+            host.core.borrow_mut().queue(Job::on(LaneName::Folder, busy).within(&[])).unwrap();
+            let copies = PathBuf::from(host.chat(window).unwrap().directory.as_str()).join(".codepuppy/attachments");
+            let writer = writes_again.then(|| {
+                shell(r#"printf 'the second' > "$1/talk.mp4""#, &clips);
+                let clips = clips.clone();
+                std::thread::spawn(move || {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while !copies.exists() && Instant::now() < until {}
+                    codepuppy_platform::own_files::put(std::path::Path::new(&clips), "talk.mp4", b"the third").unwrap();
+                })
+            });
+            host.conversation_action(window, ConversationAction::EditDraft(String::from("listen"))).unwrap();
+            press(&host, window, "conversation/send");
+            let count = || engine.prompts.lock().unwrap().len();
+            until(&host, "it went or came back", || {
+                count() == 2 || host.core.borrow().conversation.unsent(&host.draft_key(window).unwrap()).is_some()
+            });
+            drop(reads);
+            writer.into_iter().for_each(|writer| writer.join().unwrap());
+            settle(&host);
+            let sent = engine.prompts.lock().unwrap();
+            (sent.len() == 2).then(|| sent[1].parts.iter().any(is_said))
+        };
+        assert_eq!(goes(0, false), Some(true), "one that nobody wrote into goes with it");
+        let went: Vec<_> = (0..10).map(|attempt| goes(attempt, true)).collect();
+        assert!(!went.contains(&Some(true)), "{went:?}");
+    }
+
     /// Ruled 2026-12-27: the card about a folder outside of the project names what is to be done there, which is what
     /// "always" keeps. A request that does not say has nothing to name.
     #[test]

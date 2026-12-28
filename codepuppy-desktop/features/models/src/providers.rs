@@ -8,7 +8,7 @@ use codepuppy_ui::components::{
     SettingGroup, SettingRow, Stack, Status, StatusMark, async_boundary,
 };
 use codepuppy_ui::components::{Mark, Phase};
-use codepuppy_ui::{ChoiceLabel, Command, IconName, Message, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, IconName, Message, Node, Tone, UiIntent, nodes};
 
 use crate::FeatureAction;
 use crate::form::{EndpointProtocol, FormSeen};
@@ -274,6 +274,33 @@ pub enum ProvidersAction {
     Save(FormSeen),
     /// Closes the dialog and forgets what was typed into it.
     Close,
+}
+
+impl ProvidersAction {
+    /// What of the page it was pressed on it counts for. The own services and their keys are the user's, whoever is
+    /// signed in, and each is named; the form goes with what was seen of it.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::SetNewChatModel(_)
+            | Self::OpenAccount
+            | Self::Add
+            | Self::UpdateKey(_)
+            | Self::Edit(_)
+            | Self::Switch { .. }
+            | Self::RemoveKey(_)
+            | Self::Remove(_)
+            | Self::Test(_)
+            | Self::Repair
+            | Self::ReadLists
+            | Self::ClearSearch
+            | Self::Choose(_)
+            | Self::SetProtocol(_)
+            | Self::SetImages(_)
+            | Self::TestTyped(_)
+            | Self::Save(_)
+            | Self::Close => &[],
+        }
+    }
 }
 
 fn providers(props: &ProvidersProps) -> Node {

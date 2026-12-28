@@ -90,6 +90,14 @@ pub enum Asks {
     ToRun(Vec<ProjectPlugin>),
 }
 
+impl Asks {
+    /// Whether the user is asked: about a project that brings nothing along they are not, though it is for them to say
+    /// whether they trust it.
+    pub fn is_asked(&self) -> bool {
+        !matches!(self, Self::ToLoad(brings) if brings.is_empty())
+    }
+}
+
 /// What the user is asked about a project they decided `trust` about and that brings `found` along. A project is asked
 /// about once: what it gets later goes by the answer that is there. To trust it is no consent to the code of its
 /// plugins, so one of those `is_decided` says nothing about is asked about after that, also when the project gets it
@@ -100,7 +108,7 @@ pub fn question(
     is_decided: impl Fn(&ProjectPlugin) -> bool,
 ) -> Result<Option<Asks>, Unread> {
     match trust {
-        ProjectTrustState::Undecided => found.map(|found| (!found.is_empty()).then_some(Asks::ToLoad(found))),
+        ProjectTrustState::Undecided => found.map(|found| Some(Asks::ToLoad(found))),
         ProjectTrustState::Trusted => found.map(|mut found| {
             found.plugins.retain(|plugin| !is_decided(plugin));
             (!found.plugins.is_empty()).then_some(Asks::ToRun(found.plugins))
@@ -161,7 +169,8 @@ mod tests {
         for trust in [Trusted, Denied] {
             assert_eq!(question(trust, Ok(brings.clone()), nobody), Ok(None), "{trust:?}");
         }
-        assert_eq!(question(Undecided, Ok(ProjectExtensions::default()), nobody), Ok(None), "it brings nothing");
+        let nothing = question(Undecided, Ok(ProjectExtensions::default()), nobody).unwrap().unwrap();
+        assert_eq!((nothing.is_asked(), Asks::ToLoad(brings).is_asked()), (false, true), "it brings nothing");
         // It could not be read whole, which is not that it brings nothing.
         let unread = [Undecided, Trusted, Denied].map(|trust| question(trust, Err(Unread), nobody));
         assert_eq!(unread, [Err(Unread), Err(Unread), Ok(None)]);

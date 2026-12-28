@@ -13,7 +13,9 @@ use codepuppy_ui::components::{
     Meter, PageScaffold, Phase, SettingGroup, SettingRow, Skeleton, Spacer, Stack, Text, async_boundary,
 };
 use codepuppy_ui::csv::{CsvField, csv_file};
-use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{
+    ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, Tone, UiIntent, nodes,
+};
 
 /// Command id of the button that gives up the sign-in that is open in the browser.
 pub const CANCEL_SIGN_IN_COMMAND: &str = "account.sign-in.cancel";
@@ -200,6 +202,20 @@ pub enum FeatureAction {
         page: WebPage,
         epoch: AccountEpoch,
     },
+}
+
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::SignIn(_) | Self::CancelSignIn => &[],
+            Self::SignOut { .. }
+            | Self::Reauthenticate { .. }
+            | Self::Read { .. }
+            | Self::ExportBills { .. }
+            | Self::OpenWeb { .. } => &[DrawnFor::Account],
+        }
+    }
 }
 
 /// The picture of an account and its name, as the page, the menu and the frame of a window show them.

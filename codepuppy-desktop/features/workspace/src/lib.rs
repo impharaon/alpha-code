@@ -31,7 +31,7 @@ pub use turn::{
 };
 
 use codepuppy_ui::components::{Item, JsonRow, MarkdownFile, TabbedPage, Tabs, markdown_link};
-use codepuppy_ui::{Command, IconName, Message, Node, TerminalAct, UiIntent};
+use codepuppy_ui::{Command, DrawnFor, IconName, Message, Node, TerminalAct, UiIntent};
 
 /// Key of the tabs of the page.
 pub const TABS_KEY: &str = "workspace/tabs";
@@ -686,6 +686,8 @@ pub struct DraftView {
     pub diff: Vec<UnifiedDiffHunkView>,
     /// The file holds no text any more, so nobody can say what a save changes.
     pub incomparable: bool,
+    /// What somebody else made of it, which [`DraftStep::Overwrite`] writes over: that version, and no later one.
+    pub outside: Option<RevisionToken>,
 }
 
 /// One row of [`DRAFT_KEY`].
@@ -1039,6 +1041,52 @@ pub enum FeatureAction {
     ShowSource(bool),
     /// Follow this link of the text in Markdown, as it is written there.
     OpenLink(String),
+}
+
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for: a page of a folder the window has left asks for nothing in
+    /// the one it is in. Its tab is the window's own, and another folder may be chosen from anywhere.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::SelectTab(_) | Self::ChooseDirectory => &[],
+            Self::OverwriteFile { .. } => &[DrawnFor::Folder, DrawnFor::Version],
+            Self::SwitchDirectory
+            | Self::KeepDirectory
+            | Self::OpenDirectory { .. }
+            | Self::CloseWorkspace
+            | Self::ShowReview(_)
+            | Self::ShowFiles(_)
+            | Self::ReadFolder
+            | Self::ReadProduced
+            | Self::ShowFolder { .. }
+            | Self::LoadMoreFiles { .. }
+            | Self::OpenFile { .. }
+            | Self::Change { .. }
+            | Self::Review(_)
+            | Self::EditFile { .. }
+            | Self::EditLine { .. }
+            | Self::ListLines { .. }
+            | Self::InsertLine { .. }
+            | Self::RemoveLine { .. }
+            | Self::SaveFile { .. }
+            | Self::DiscardFile { .. }
+            | Self::NewTerminal
+            | Self::SelectTerminal { .. }
+            | Self::CloseTerminal { .. }
+            | Self::ActOnTerminal { .. }
+            | Self::ClosePreview
+            | Self::PreviewBack
+            | Self::PreviewForward
+            | Self::Zoom(_)
+            | Self::CopyImage
+            | Self::OpenWith { .. }
+            | Self::QuickLook { .. }
+            | Self::RevealFile { .. }
+            | Self::SaveCopy { .. }
+            | Self::ShowSource(_)
+            | Self::OpenLink(_) => &[DrawnFor::Folder],
+        }
+    }
 }
 
 /// The line the user types in.

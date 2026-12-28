@@ -892,7 +892,12 @@ fn the_trust_that_starts_connectors_given_while_a_clear_removes_goes_with_it() {
     goes_with_the_clear(
         "connector",
         "host",
-        |_, _| {},
+        // In the first chat there the window looks at what is to be trusted.
+        |host, window| {
+            host.open_chat_session(window, Some(SessionId::new("ses_trust").unwrap())).unwrap();
+            host.poll_background();
+            poll_until(host, "the look at the project", |host| host.pending_background_jobs() == 0);
+        },
         |host, window| {
             let trust = CustomizationAction::GrantProjectTrust(project(host, window));
             host.customization_action(window, trust).unwrap();

@@ -574,16 +574,6 @@ impl HostCore {
         let open = self.workspace.snapshot().open.into_iter().find(|open| open.id == chat.workspace)?;
         Some((open.project, open.id, open.directory))
     }
-
-    /// The account epoch `window` showed, or the current one before its first frame.
-    pub(super) fn shown_epoch(&self, window: WindowId) -> AccountEpoch {
-        self.epoch_shown_in(self.windows.get(&window))
-    }
-
-    fn epoch_shown_in(&self, window: Option<&WindowState>) -> AccountEpoch {
-        let current = self.account.service().map_or(self.account.epoch(), |account| account.snapshot().epoch);
-        window.and_then(|state| state.presented.as_ref()).map_or(current, |presented| presented.account_epoch)
-    }
 }
 
 impl DesktopHost {

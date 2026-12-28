@@ -938,7 +938,7 @@ impl DesktopHost {
             });
             (action, drawn.and_then(|drawn| drawn.rules.clone()), drawn.and_then(|drawn| drawn.tools.clone()))
         };
-        match action {
+        match action.filter(|action| self.accepts(window, action.depends_on())) {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
             Some(SettingsAction::Tools(action)) => self.core.borrow_mut().tools_action(window, action, tools.as_ref()),
             Some(action) => self.settings_action(window, action),

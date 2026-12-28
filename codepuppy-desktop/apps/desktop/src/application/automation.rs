@@ -910,8 +910,8 @@ impl DesktopHost {
             )
         };
         match action {
-            Some(action) => self.automation_action(window, action),
-            None => Ok(()),
+            Some(action) if self.accepts(window, action.depends_on()) => self.automation_action(window, action),
+            _ => Ok(()),
         }
     }
 

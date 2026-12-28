@@ -276,7 +276,11 @@ impl DesktopHost {
 
     /// Runs a closed command in `window`: the command table names the page or action it addresses.
     pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
-        match command_route(command) {
+        let route = command_route(command);
+        if !self.accepts(window, route.depends_on()) {
+            return Ok(());
+        }
+        match route {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
             CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
             CommandRoute::Search => return self.core.borrow_mut().open_palette(window),
@@ -302,15 +306,7 @@ impl DesktopHost {
                 return self.account_action(window, AccountAction::SignIn(edition));
             }
             CommandRoute::SignOut => {
-                // The window signs out the account it showed; a window still showing an earlier
-                // account signs out nothing.
-                let epoch = {
-                    let core = self.core.borrow();
-                    if core.account.service().is_none() {
-                        return Err(HostError::AccountUnavailable);
-                    }
-                    core.shown_epoch(window)
-                };
+                let epoch = self.core.borrow().account.live_epoch();
                 return self.account_action(window, AccountAction::SignOut { epoch });
             }
             CommandRoute::CollapseApproval => return self.core.borrow_mut().collapse_approval(window),

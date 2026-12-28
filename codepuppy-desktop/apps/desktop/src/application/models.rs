@@ -1489,7 +1489,7 @@ impl DesktopHost {
             return Ok(());
         }
         if let Some(action) = action {
-            return self.models_action(window, action);
+            return if self.accepts(window, action.depends_on()) { self.models_action(window, action) } else { Ok(()) };
         }
         if let Some(Command::AccountSignIn | Command::SurfaceAccount) = intent.command() {
             self.set_surface(window, Surface::Account);

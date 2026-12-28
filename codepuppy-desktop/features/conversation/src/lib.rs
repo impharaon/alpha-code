@@ -30,7 +30,7 @@ use codepuppy_ui::components::{
     OfferLook, Text, markdown_block, markdown_link,
 };
 use codepuppy_ui::theme::Tone;
-use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
 
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
@@ -874,6 +874,49 @@ pub enum FeatureAction {
     Page(PageAction),
 }
 
+impl FeatureAction {
+    /// What of the page it was pressed on it counts for. The answers to a card and to a question go to exactly the
+    /// one that was drawn.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Send | Self::SendWith(_) | Self::SteerQueued(_) | Self::Compact => {
+                &[DrawnFor::Account, DrawnFor::Chat]
+            }
+            Self::Page(action) => action.depends_on(),
+            Self::EditDraft(_)
+            | Self::Stop
+            | Self::CancelQueued(_)
+            | Self::EditMessage(_)
+            | Self::UndoEdit
+            | Self::Attach
+            | Self::ChooseFiles
+            | Self::PickOffer(_)
+            | Self::ExportMarkdown
+            | Self::ExportJson
+            | Self::RemoveAttachment(_)
+            | Self::RemoveComment(_)
+            | Self::SelectTier(_) => &[DrawnFor::Chat],
+            Self::ReconcileNow
+            | Self::OpenPreview(_)
+            | Self::OpenBlock { .. }
+            | Self::OpenLink(_)
+            | Self::AnswerApproval(_)
+            | Self::ToggleContext
+            | Self::ToggleInfo
+            | Self::ShowComment(_)
+            | Self::ToggleTiers
+            | Self::ToggleToolCard(_)
+            | Self::NewChat
+            | Self::ToggleChats
+            | Self::OpenChat(_)
+            | Self::PickElicitation { .. }
+            | Self::OpenElicitationPage { .. }
+            | Self::SubmitElicitation
+            | Self::CancelElicitation => &[],
+        }
+    }
+}
+
 /// What a press on the page asks for beside the chat itself: the models, the folders, the extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageAction {
@@ -906,6 +949,28 @@ pub enum PageAction {
     NameMissing,
     /// Open the file of the configuration that has no effect.
     OpenConfiguration,
+}
+
+impl PageAction {
+    /// What of the page it was pressed on it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::SelectModel(_) | Self::SelectEffort(_) | Self::TogglePlan | Self::NameFiles | Self::ClearQueue => {
+                &[DrawnFor::Chat]
+            }
+            Self::ToggleModels
+            | Self::AddProvider
+            | Self::EnterKey(_)
+            | Self::SignIn
+            | Self::OpenAccount
+            | Self::OpenFolder(_)
+            | Self::ChooseFolder
+            | Self::OpenPlugins
+            | Self::ReadAgain
+            | Self::NameMissing
+            | Self::OpenConfiguration => &[],
+        }
+    }
 }
 
 /// Whether `card` is what is drawn for `approval` when that says itself what it is about.

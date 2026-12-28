@@ -1423,8 +1423,8 @@ impl DesktopHost {
             return self.scroll_conversation(window, scroll);
         }
         match action {
-            Some(action) => self.conversation_action(window, action),
-            None => Ok(()),
+            Some(action) if self.accepts(window, action.depends_on()) => self.conversation_action(window, action),
+            _ => Ok(()),
         }
     }
 

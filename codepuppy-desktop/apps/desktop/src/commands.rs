@@ -2,7 +2,7 @@
 //! page or domain it addresses. Adding a command adds one row here; nothing else dispatches it.
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::{Column, Command};
+use codepuppy_ui::{Column, Command, DrawnFor};
 use codepuppy_workspace::ZoomStep;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
@@ -65,6 +65,26 @@ pub enum CommandRoute {
     /// Read the licences of what is in the application.
     Licences,
     About,
+}
+
+impl CommandRoute {
+    /// What of the window it was asked for in it counts for.
+    pub const fn depends_on(&self) -> &'static [DrawnFor] {
+        match self {
+            Self::Conversation(action) => action.depends_on(),
+            Self::Models(action) => action.depends_on(),
+            Self::Picker(action) => action.depends_on(),
+            Self::Settings(action) => action.depends_on(),
+            Self::Workspace(action) => action.depends_on(),
+            Self::Customization(action) => action.depends_on(),
+            Self::RunSelectedAutomation | Self::SignOut => &[DrawnFor::Account],
+            Self::BackUpChats | Self::ExportChats | Self::OpenBackups | Self::ClearData | Self::UninstallHelp => &[],
+            Self::Navigate(_) | Self::ToggleColumn(_) | Self::Search | Self::AddEndpoint | Self::ToggleTheme => &[],
+            Self::SignIn | Self::CollapseApproval | Self::NewWindow | Self::NewChat | Self::Trail(_) => &[],
+            Self::Zoom(_) | Self::FullScreen | Self::CheckForUpdates | Self::ExportLogs | Self::Relaunch => &[],
+            Self::Licences | Self::About => &[],
+        }
+    }
 }
 
 /// The route of `command`.

@@ -134,8 +134,8 @@ pub struct Presented {
     pub account_epoch: AccountEpoch,
     pub followup: PromptDelivery,
     pub font_size: u32,
-    /// What the window asked about the project of its chat: an answer is one to exactly this.
-    pub project_question: Option<ProjectQuestion>,
+    /// What was known of the project of its chat, asked or not: whoever trusts it trusts exactly this.
+    pub project: Option<ProjectQuestion>,
     /// What the window drew, by the place it stood in.
     pub places: BTreeMap<Place, Node>,
     /// The approval card the window drew, if any: its buttons decide exactly this request.

@@ -1006,6 +1006,7 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
             ],
         }],
         incomparable: false,
+        outside: None,
     };
     let edited = ViewProps { typed: String::from("3"), draft: Some(draft.clone()), ..shown };
     let mut rt = runtime(view(&edited), Locale::ZhCn);

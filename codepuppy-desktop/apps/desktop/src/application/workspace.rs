@@ -1324,20 +1324,25 @@ impl HostCore {
         }
     }
 
-    /// The workspace page a press in `window` was made on, and whether the window is still in its
-    /// folder. Rows that another window or a listing moved since are not the ones pressed. `None`
-    /// before the page was ever drawn.
-    fn pressed_page(&self, window: WindowId) -> Result<Option<(feature_workspace::ViewProps, bool)>, HostError> {
+    /// The workspace page a press in `window` was made on. Rows that another window or a listing moved since are not
+    /// the ones pressed. `None` before the page was ever drawn.
+    fn pressed_page(&self, window: WindowId) -> Result<Option<feature_workspace::ViewProps>, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         if !state.links_ready {
             // Without a first frame there is no drawn page: the call itself is about the live one.
-            return Ok(Some((self.workspace_page_props(window, state), true)));
+            return Ok(Some(self.workspace_page_props(window, state)));
         }
         let Some(drawn) = state.pressed(|drawn| drawn.workspace.as_ref()) else { return Ok(None) };
-        let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
         // Typed text is the window's alone, up to the last key.
         let typed = state.parts.workspace().typed.clone();
-        Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
+        Ok(Some(feature_workspace::ViewProps { typed, ..drawn.props.clone() }))
+    }
+
+    /// What somebody else wrote into `path`, which `window` edits, as far as the page says so.
+    pub(super) fn written_outside(&self, window: WindowId, path: &str) -> Option<RevisionToken> {
+        let directory = self.windows.get(&window)?.chat.as_ref()?.directory.clone();
+        let file = DraftKey { directory, path: path.to_owned() };
+        self.workspace.service.with_work(window, |work| work.drafts.get(&file)?.outside())
     }
 
     /// Where the file on `page`, which was pressed, is listed there. The row of a file is known by its name, so the
@@ -2111,7 +2116,7 @@ impl DesktopHost {
     /// for nothing in the one it is in: only its tab is the window's own.
     pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let pressed = self.core.borrow().pressed_page(window)?;
-        let Some((page, stays)) = pressed else { return Ok(()) };
+        let Some(page) = pressed else { return Ok(()) };
         let intent = match intent {
             UiIntent::Choose { listbox: feature_workspace::FILES_KEY, index } => {
                 match self.core.borrow().file_as_pressed(window, &page, index) {
@@ -2122,9 +2127,7 @@ impl DesktopHost {
             intent => intent,
         };
         match feature_workspace::intent_action(&page, intent) {
-            Some(action) if stays || matches!(action, WorkspaceAction::SelectTab(_)) => {
-                self.workspace_action(window, action)
-            }
+            Some(action) if self.accepts(window, action.depends_on()) => self.workspace_action(window, action),
             _ => Ok(()),
         }
     }
@@ -6021,5 +6024,31 @@ mod tests {
             (folder.read("a.txt").as_str(), folder.read("b.txt").as_str(), dirty(&page)),
             ("one mine mine\n", "outside b\n", vec![String::from("b.txt")]),
         );
+    }
+
+    /// Somebody wrote the file once more since the page said what it holds, and the first of two presses finds that
+    /// out: the second one was made on the page of the version before.
+    #[test]
+    fn a_press_writes_over_the_version_of_the_file_that_was_drawn_and_over_no_later_one() {
+        let folder = Folder::new("pressed-version", &[("a.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("printf 'first\\n' >a.txt");
+        page.press("workspace/file-save");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileChangedOutside.key()]);
+        page.outside("printf 'second\\n' >a.txt");
+        let (x, y) = page.rt.find("workspace/file-overwrite").unwrap();
+        page.host
+            .workspace_action(page.window, WorkspaceAction::OverwriteFile { path: String::from("a.txt") })
+            .unwrap();
+        settle(&page.host);
+        page.rt.pointer_down(x, y);
+        page.rt.pointer_up(x, y);
+        page.rt.frame(1.0 / 60.0);
+        draw(&mut page.rt);
+        assert_eq!(folder.read("a.txt"), "second\n", "nobody was shown that it says so by now");
+
+        page.press("workspace/file-overwrite");
+        assert_eq!(folder.read("a.txt"), "one mine\n");
     }
 }

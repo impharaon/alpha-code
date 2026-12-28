@@ -74,7 +74,7 @@ fn a_project_that_could_not_be_read_is_looked_at_again_while_nothing_is_asked() 
     let identity = DirectoryIdentity { canonical: "/here".into(), device: 1, inode: 1 };
     let (id, asks) = (ProjectId::new("here").unwrap(), Asks::ToRun(Vec::new()));
     let of = AskedProject { project: id, folder: here, language: "en" };
-    project.question = Some(of.asked(identity, asks)).into();
+    (project.question, project.is_asked) = (Some(of.asked(identity, asks)).into(), true);
     assert!(!project.is_due(at(20)));
     assert!(project.is_in(Some(&elsewhere)), "what it asked is over");
     assert_eq!(project, ProjectAsked::default());

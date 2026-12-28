@@ -371,6 +371,12 @@ impl ExtensionsView {
     pub fn state_of(&self, id: &PackageId, scope: &InstallScope) -> Option<PackageRuntimeState> {
         self.package(id, scope).map(|row| row.standing.state())
     }
+
+    /// Whether a package that is only for `project` waits until the user trusts that.
+    pub fn awaits_trust(&self, project: &ProjectId) -> bool {
+        let mut own = self.packages.iter().filter(|row| row.package.key.project() == Some(project.as_str()));
+        own.any(|row| row.standing.allowed == Err(Held::Unagreed(Unagreed::Project)))
+    }
 }
 
 // ── services ─────────────────────────────────────────────────────────────────────────────────

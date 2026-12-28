@@ -24,19 +24,21 @@ mod wave2;
 
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{InstallScope, PackageId, SessionId};
 use codepuppy_desktop::application::extensions_host::CustomizationError;
 use codepuppy_desktop::bindings::project_trust::{PROJECT_PLUGINS, PROJECT_TRUST};
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Place, Surface, WindowShell};
+use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{ConsentDialog, Toasts};
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
 use feature_workspace::FeatureAction as WorkspaceAction;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::*;
 
 const ALLOW: &str = "app/project-trust:allow";
@@ -288,6 +290,68 @@ fn a_yes_is_only_about_the_plugins_the_window_showed() {
     world.nothing_left_this_computer();
 }
 
+/// The project got another connector since the window asked about it: the yes is none to that. It asks once more, with
+/// what is there by now.
+#[test]
+fn a_yes_is_only_about_what_the_window_listed_of_the_project() {
+    let world = World::new("trust-listed");
+    let project = &world.folder.path;
+    brings_programs(project);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_t");
+    sent(&world, &mut rt, "what is this");
+    until(&mut rt, "the question", |rt| asked(rt).is_some());
+    assert_eq!(asked(&rt).unwrap(), ASKED);
+    let more =
+        SETTINGS.replace("  \"mcp\": {", "  \"mcp\": { \"mail\": { \"type\": \"local\", \"command\": [\"mail\"] },");
+    write(&project.join(".codepuppy/codepuppy.jsonc"), more.as_bytes());
+
+    press(&mut rt, ALLOW);
+    until(&mut rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+    assert_eq!(decisions(&world), [], "nobody was asked about the other one");
+    until(&mut rt, "the question about both", |rt| asked(rt).is_some_and(|lines| lines[0].contains("mail")));
+    press(&mut rt, ALLOW);
+    until(&mut rt, "the answer", |rt| asked(rt).is_none());
+    assert_eq!(decisions(&world), decided(project, "trusted"));
+}
+
+/// The page of the extensions offers to trust the project before the first chat there. Another folder has taken its
+/// place since that was drawn: the yes is none to that one.
+#[test]
+fn a_yes_on_the_page_of_the_extensions_is_only_for_the_folder_it_was_drawn_for() {
+    const TRUST: &str = "customization/project-trust-allow";
+    let world = World::new("trust-page");
+    let project = &world.folder.path;
+    let host = world.start();
+    let mut rt = window(&host);
+    let window = id_of(&rt);
+    until(&mut rt, "the folder", |rt| host_of(rt).chat(window).is_some());
+    let idle = |rt: &mut Runtime<WindowShell>| {
+        until(rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+    };
+    let servers = json!({ "mcpServers": { "shop": { "type": "http", "url": "https://shop.example.test/mcp" } } });
+    let plugin = convert("/tmp/shop.json", LocalFile::Servers(servers)).unwrap();
+    let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+    let scope = InstallScope::Project { project_id: host.workspaces_snapshot().open[0].project.clone() };
+    host.import_plugin(window, plugin, scope.clone()).unwrap();
+    idle(&mut rt);
+    host.customization_action(window, CustomizationAction::AllowConsent(ItemRef { id, scope })).unwrap();
+    idle(&mut rt);
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "the offer to trust it", |rt| node(rt, TRUST).is_some());
+
+    std::fs::rename(project, world.root.path.join("moved-away")).unwrap();
+    brings_programs(project);
+    press(&mut rt, TRUST);
+    idle(&mut rt);
+    assert_eq!(decisions(&world), [], "nobody was shown this folder");
+    until(&mut rt, "the offer to trust this one", |rt| node(rt, TRUST).is_some());
+    press(&mut rt, TRUST);
+    until(&mut rt, "the answer", |rt| node(rt, TRUST).is_none());
+    assert_eq!(decisions(&world), decided(project, "trusted"));
+}
+
 /// The engine runs no plugin that is a link, so nobody is asked about one. One whose file has gone cannot be
 /// switched on, and the page says why.
 #[test]
@@ -406,8 +470,8 @@ fn a_project_that_cannot_be_read_is_asked_about_when_it_can() {
     assert_eq!(decisions(&world), []);
 }
 
-/// An answer counts whatever can be read of the project after it. Nobody says then that all of it is on: the user hears
-/// that it cannot be read, and is asked about its code as soon as it can. Of one they said no to there is nothing to ask.
+/// Nobody trusts what cannot be read just then: the question stays. A no needs nothing of the project, and neither does
+/// an answer about its code, of which nobody says that it was the last one while more may be there to ask.
 #[test]
 #[cfg(unix)]
 fn what_comes_after_an_answer_is_asked_when_the_project_can_be_read() {
@@ -422,12 +486,19 @@ fn what_comes_after_an_answer_is_asked_when_the_project_can_be_read() {
     locks(project, true);
     press(&mut rt, ALLOW);
     until(&mut rt, "that it cannot be read", is_unread);
-    assert_eq!((asked(&rt), asked_to_run(&rt), toast(&rt)), (None, None, None));
+    assert_eq!((asked(&rt).unwrap(), toast(&rt), decisions(&world)), (ASKED.map(str::to_owned).to_vec(), None, vec![]));
+    locks(project, false);
+    press(&mut rt, ALLOW);
+    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
     assert_eq!(decisions(&world), decided(project, "trusted"));
+    // The code of its plugins is agreed to by name, and nothing of the project is read for that: only after it.
+    locks(project, true);
+    press(&mut rt, NOT_NOW);
+    until(&mut rt, "that nobody knows what comes next", |rt| asked_to_run(rt).is_none());
+    assert_eq!((asked(&rt), toast(&rt)), (None, None));
     locks(project, false);
     looks_later(&world, &mut rt);
-    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
-    answers(&mut rt, NOT_NOW);
+    assert_eq!((asked(&rt), asked_to_run(&rt)), (None, None), "there is nothing more to ask");
 
     // Its file is there, and nobody says that it is gone.
     locks(project, true);

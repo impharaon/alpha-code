@@ -1053,6 +1053,15 @@ mod work {
             self.problem.as_ref().map(SaveProblem::error)
         }
 
+        /// What somebody else made of the file, where a save has to write over it: two are equal when the same file
+        /// holds the same. `None` while nothing is in the way.
+        pub fn outside(&self) -> Option<RevisionToken> {
+            let Some(SaveProblem::Conflict { now, identity }) = &self.problem else { return None };
+            let mut found = format!("{:?} {identity:?} ", now.as_ref().map(Vec::len)).into_bytes();
+            found.extend(now.iter().flatten());
+            Some(RevisionToken::of_bytes(&found))
+        }
+
         /// What the file holds as far as is known; nothing when it is gone.
         fn in_file(&self) -> Option<&[u8]> {
             match &self.problem {

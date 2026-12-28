@@ -2372,6 +2372,10 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     install_connector(&host, window, ("shop", "https://192.168.1.60:8443/mcp"), Some(project.clone()));
     let shop = "192.168.1.60:8443";
     assert!(!reaches(shop), "nobody trusts its project yet");
+    // Only what the page has looked at can be trusted.
+    host.set_surface(window, Surface::Customization);
+    host.poll_background();
+    poll_until(&host, "the look at the project", |host| host.pending_background_jobs() == 0);
     act(CustomizationAction::GrantProjectTrust(project));
     let mut kept = keeps(shop);
     let elsewhere = TempRoot::new("g6-ways-other", BuildChannel::Dev);

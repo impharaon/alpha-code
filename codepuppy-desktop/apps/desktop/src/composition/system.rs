@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::entities::ReleaseChannel;
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStoragePaths, LayoutKey, ResolvedDataLayout};
@@ -140,6 +140,9 @@ pub(crate) fn log_failed_start(layout: &DataRootLayout, why: &str) {
 /// Has every panic of this process written into the log of `diagnostics`, for as long as that is there: where it was,
 /// and what it said without what it quotes, which may be anything.
 pub(crate) fn log_panics(diagnostics: &Arc<RuntimeDiagnostics>) {
+    /// Whoever comes between taking the earlier one and putting the next in its place would be lost.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let (kept, earlier) = (Arc::downgrade(diagnostics), std::panic::take_hook());
     std::panic::set_hook(Box::new(move |panic| {
         if let Some(diagnostics) = kept.upgrade() {
@@ -214,7 +217,58 @@ impl AppUpdatePort for Watched<dyn AppUpdatePort> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::panic::catch_unwind;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use codepuppy_platform::system::log_files::Record;
+
     use super::*;
+
+    /// A log that counts what it is given.
+    #[derive(Default)]
+    struct Told(AtomicUsize);
+
+    impl LogPort for Told {
+        fn write(&self, _: &'static str, _: &str) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn keep(&self, _: &'static str, said: &str) -> Arc<Record> {
+            panic!("nothing is drawn here: {said}")
+        }
+        fn keep_again(&self, _: &Arc<Record>) {}
+        fn begin(&self) {}
+        fn settle(&self, _: Duration) {}
+        fn hold(&self) {}
+        fn hold_within(&self, _: Duration) -> bool {
+            true
+        }
+        fn go_on(&self) {}
+    }
+
+    /// The program has one log, the tests of one process have many: each hears of a panic, also when it began while
+    /// others did.
+    #[test]
+    fn logs_that_begin_at_the_same_moment_all_hear_of_a_panic() {
+        const AT_ONCE: usize = 8;
+        for round in 0..40 {
+            let logs = [(); AT_ONCE].map(|()| (Arc::new(RuntimeDiagnostics::default()), Arc::new(Told::default())));
+            let start = Barrier::new(AT_ONCE);
+            std::thread::scope(|scope| {
+                for (diagnostics, told) in &logs {
+                    diagnostics.write_to(told.clone());
+                    scope.spawn(|| {
+                        start.wait();
+                        log_panics(diagnostics);
+                    });
+                }
+            });
+            assert!(catch_unwind(|| panic!("it has to be heard")).is_err());
+            let told = logs.each_ref().map(|(_, told)| told.0.load(Ordering::Relaxed));
+            assert!(told.iter().all(|times| *times > 0), "round {round}: {told:?}");
+        }
+    }
 
     /// A development build looks for nothing; the others ask the servers of the released client for the
     /// releases of their own channel.

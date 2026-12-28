@@ -2010,10 +2010,9 @@ fn a_step_says_how_far_it_is_with_a_video() {
         let rows = vec![asked("msg_1", "看看这个视频"), row("call_1", TimelineItemView::ToolCard(call))];
         let props = ViewProps { execution: ExecutionView::Running, ..chat(rows) };
         assert_eq!(view(&props).validate(), Ok(()));
-        let mut rt = runtime(&props);
-        let now = label(&rt, "conversation/turn-msg_1:steps");
-        press(&mut rt, "conversation/turn-msg_1:steps");
-        (now, label(&rt, "conversation/item-call_1"))
+        // The steps of a turn that runs are shown already.
+        let rt = runtime(&props);
+        (label(&rt, "conversation/turn-msg_1:steps"), label(&rt, "conversation/item-call_1"))
     };
     let (now, step) =
         shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUploading, "0 B / 3.5 MB"));

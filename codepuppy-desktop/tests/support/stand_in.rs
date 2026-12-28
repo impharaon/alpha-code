@@ -74,7 +74,6 @@ serveStdio(() => {
   server.setRequestHandler("tasks/cancel", { params: anything }, async () => ({}))
   let note = state().note
   setInterval(() => {
-    if (state().ends) process.exit(0)
     if (state().note === note) return
     note = state().note
     server.sendToolListChanged()
@@ -184,11 +183,14 @@ pub fn is_told(run: &Run<'_>, role: &str, words: &str) -> usize {
 }
 
 /// Shows what stands behind the folds of the turns, unless `key`, which is there, shows already.
+#[track_caller]
 pub fn unfolds(rt: &mut Runtime<WindowShell>, key: &str) {
+    let keys = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        rt.elements().into_iter().filter_map(|info| info.key.map(|key| key.to_string())).collect()
+    };
     if element(rt, key).is_none() {
-        let keys = rt.elements().into_iter().filter_map(|info| info.key);
-        let folds: Vec<String> = keys.filter(|key| key.ends_with(":steps")).collect();
+        let folds: Vec<String> = keys(rt).into_iter().filter(|key| key.ends_with(":steps")).collect();
         folds.iter().for_each(|fold| press(rt, fold));
     }
-    assert!(element(rt, key).is_some(), "{key} is not behind a fold\n{}", screen(rt));
+    assert!(element(rt, key).is_some(), "{key} is not behind a fold: {:?} {:?}", keys(rt), drawn(rt));
 }

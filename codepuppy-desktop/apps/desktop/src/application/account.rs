@@ -519,6 +519,7 @@ impl HostCore {
                 previous: previous_account,
                 current: snapshot.account.clone(),
             });
+            self.close_connector_views();
             let changed = codepuppy_preview::Command::FenceChanged {
                 account_epoch: snapshot.epoch,
                 engine_generation: self.server.generation(),

@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
-    EngineGeneration, PartId, PermissionFingerprint, ProjectId, RiskClassification, SessionId, WorkspaceId,
+    EngineGeneration, McpAppViewId, PartId, PermissionFingerprint, ProjectId, RiskClassification, SessionId,
+    WorkspaceId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
@@ -110,6 +111,8 @@ pub struct PendingApproval {
     pub origin: Option<ApprovalOrigin>,
     /// The call that waits for the answer, by its part of the chat; `None` when nothing names one.
     pub call: Option<PartId>,
+    /// The view of a connector that asks: it is part of what its chat shows, and named by its call.
+    pub view: Option<McpAppViewId>,
     /// Whose the tool is that this very call uses.
     pub whose: ToolProvenance,
     /// Where what it installs goes. Allowing it opens these folders for this one command.
@@ -264,6 +267,7 @@ impl ApprovalDesk {
             fence,
             origin: None,
             call: None,
+            view: None,
             whose: ToolProvenance::ThirdParty,
             installs: Vec::new(),
             asker: ApprovalAsker::Engine,
@@ -319,6 +323,7 @@ impl ApprovalDesk {
                     fence: fence.clone(),
                     origin: None,
                     call: None,
+                    view: None,
                     whose: ToolProvenance::ThirdParty,
                     installs: Vec::new(),
                     asker: ApprovalAsker::Egress,

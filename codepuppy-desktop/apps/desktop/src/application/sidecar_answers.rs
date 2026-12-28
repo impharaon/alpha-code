@@ -394,13 +394,14 @@ pub struct SidecarAnswers {
     notes: Arc<AnswerNotes>,
     gate: Arc<AnswerGate>,
     delegated: Arc<dyn DelegatedAnswers>,
-    connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
+    /// It keeps the engine, which keeps this.
+    connector_apps: Option<Weak<dyn ConnectorAppsPort>>,
 }
 
 impl SidecarAnswers {
     /// The engine of `generation` tells what happened at its connectors.
     pub fn connectors_told(&self, generation: EngineGeneration, news: ConnectorNews) {
-        if let Some(apps) = &self.connector_apps {
+        if let Some(apps) = self.connector_apps.as_ref().and_then(Weak::upgrade) {
             apps.told(generation, news);
         }
     }
@@ -780,7 +781,7 @@ impl HostCore {
             notes: Arc::clone(self.cloud.answered()),
             gate: Arc::clone(self.cloud.answering()),
             delegated: Arc::new(domains),
-            connector_apps: self.workspace.connector_apps().cloned(),
+            connector_apps: self.workspace.connector_apps().map(Arc::downgrade),
         }
     }
 

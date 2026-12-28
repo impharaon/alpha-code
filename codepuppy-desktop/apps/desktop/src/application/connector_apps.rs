@@ -4,7 +4,7 @@
 use codepuppy_contracts::entities::{ConnectorCallRef, McpAppViewId, PreviewResourceRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_engine::connector_runtime::{ConnectorNews, ConnectorTask};
-use codepuppy_preview::{ConnectorView, NativeBounds, call_of_view, connector_view_of, view_in};
+use codepuppy_preview::{ConnectorView, NativeBounds, ViewStage, call_of_view, connector_view_of, view_in};
 use codepuppy_session::timeline::{PartContent, Span};
 use codepuppy_session::tool_display::CallFacts;
 use codepuppy_ui::ColorMode;
@@ -43,6 +43,11 @@ pub struct ShownView {
     pub is_dark: bool,
     /// The room there is for it, once it was drawn.
     pub room: Option<NativeBounds>,
+}
+
+/// Whether the window is a dark one.
+fn is_dark(state: &WindowState) -> bool {
+    state.presented.as_ref().is_some_and(|drawn| drawn.theme.mode == ColorMode::Dark)
 }
 
 /// The calls of connectors with a view in `chat`, in order, each with when its step began and ended.
@@ -95,10 +100,27 @@ impl HostCore {
                 self.windows.redraw(window);
                 continue;
             }
-            let is_dark = state.presented.as_ref().is_some_and(|drawn| drawn.theme.mode == ColorMode::Dark);
-            shown.push(ShownView { view, is_dark, room });
+            shown.push(ShownView { view, is_dark: is_dark(state), room });
         }
         apps.show_views(&shown);
+        self.only_open_views_ask(|of| {
+            let is_it = |shown: &&ShownView| call_of_view(&shown.view) == call_of_view(of);
+            let state = shown.iter().find(is_it).and_then(|shown| apps.view(&shown.view));
+            state.is_some_and(|state| state.stage() == ViewStage::Open)
+        });
+    }
+
+    /// Another account is signed in: no window is on the view of a connector any more. The chat keeps what its button
+    /// opens it from again.
+    pub(super) fn close_connector_views(&mut self) {
+        for window in self.windows.ids() {
+            let pane = self.workspace.pane(window);
+            let shown = pane.as_ref().and_then(|pane| pane.current()).map(|entry| &entry.resource);
+            if matches!(shown, Some(PreviewResourceRef::McpAppView { .. })) {
+                self.close_preview(window).ok();
+                self.windows.redraw(window);
+            }
+        }
     }
 
     /// The view that opens by itself in `window` at `now`. None does while the window is on another page or a file is

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{EngineGeneration, McpAppViewId, SessionId};
 use codepuppy_engine::connection::ViewedCall;
@@ -32,6 +32,11 @@ use crate::runtime::lock;
 
 /// How often who waits for an answer looks whether it is still wanted.
 const LOOKS: Duration = Duration::from_millis(500);
+/// How many [`LOOKS`] pass before each time a new engine is asked about a connector: it gets those of the user only after
+/// it began.
+const PATIENCE: [u32; 5] = [0, 1, 2, 4, 8];
+/// For how long an engine is a new one.
+const NEW: Duration = Duration::from_secs(15);
 
 /// See the module documentation.
 pub(super) struct ConnectorApps {
@@ -47,6 +52,8 @@ pub(super) struct ConnectorApps {
 
 #[derive(Default)]
 struct State {
+    /// The engine that runs, and since when it is known to.
+    engine: Option<(EngineGeneration, Instant)>,
     tasks: TaskBook,
     /// The engines that were asked for the tasks of a chat.
     asked: BTreeSet<(EngineGeneration, SessionId)>,
@@ -121,6 +128,32 @@ impl ConnectorApps {
         answer.flatten()
     }
 
+    /// What `asks` brings. An engine that is new is asked again for a while as long as that is nothing and `is_wanted`.
+    fn patiently<T>(
+        &self,
+        generation: EngineGeneration,
+        is_wanted: impl Fn() -> bool,
+        asks: impl Fn() -> Option<T>,
+    ) -> Option<T> {
+        let is_new = || {
+            let engine = lock(&self.state).engine;
+            engine.is_none_or(|(of, since)| of != generation || since.elapsed() < NEW)
+        };
+        for looks in PATIENCE {
+            for _ in 0..looks {
+                thread::sleep(LOOKS);
+                if !is_wanted() {
+                    return None;
+                }
+            }
+            let answer = asks();
+            if answer.is_some() || !is_new() {
+                return answer;
+            }
+        }
+        None
+    }
+
     // ── the views ────────────────────────────────────────────────────────────────────────────
 
     /// Changes the opening `number` of `view`. `None` once that is gone.
@@ -179,7 +212,9 @@ impl ConnectorApps {
         };
         let source = Source { generation, directory: directory.clone(), owner };
         let asks = ConnectorQuestion::View { directory, server_key: named.server_key, uri: named.resource_uri.clone() };
-        let document = self.ask_for(view, number, &source, &asks).ok_or(ViewFailure::Disconnected)?;
+        let is_open = || self.change(view, number, |open| open.is_there()) == Some(true);
+        let document = self.patiently(generation, is_open, || self.ask_for(view, number, &source, &asks));
+        let document = document.ok_or(ViewFailure::Disconnected)?;
         // Nothing: it cannot be reached, or has no view by that name any more.
         let document = document.read_as::<Option<ViewDocument>>().ok_or(ViewFailure::NoView)?;
         let document = document.ok_or(ViewFailure::Disconnected)?;
@@ -416,6 +451,12 @@ impl ConnectorAppsPort for SharedApps {
 
     fn show_views(&self, shown: &[ShownView]) {
         let runs = self.0.engine.running_generation();
+        {
+            let engine = &mut lock(&self.0.state).engine;
+            if engine.map(|(of, _)| of) != runs {
+                *engine = runs.map(|runs| (runs, Instant::now()));
+            }
+        }
         self.0.end_views(ViewFailure::Disconnected, |of| runs != Some(of.generation));
         let (left, new) = {
             let mut state = lock(&self.0.state);

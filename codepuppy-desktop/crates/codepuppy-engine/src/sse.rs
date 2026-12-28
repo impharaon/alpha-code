@@ -191,6 +191,12 @@ impl EngineApproval {
         said.unwrap_or(ToolAuthority::NotAsserted)
     }
 
+    /// The call whose view asks, when it is the view of a connector that does (`callTool` of the runtime in
+    /// `packages/core/src/mcp/index.ts`).
+    pub fn viewed_call(&self) -> Option<&str> {
+        self.metadata.pointer("/codepuppyMcpApp/toolCallID")?.as_str()
+    }
+
     /// The project directory carried by `metadata.policy.directory`, when present.
     pub fn policy_directory(&self) -> Option<&str> {
         self.gate("directory").filter(|value| !value.trim().is_empty())

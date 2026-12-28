@@ -6,7 +6,9 @@
 //! What an approval is about is looked up first ([`super::look_ups`]). Then it goes to the desk on the
 //! decision lane, after the decisions queued before it.
 
-use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolAuthority, ToolOrigin};
+use codepuppy_contracts::entities::{
+    CanonicalToolId, ElicitationRequestId, EnginePurpose, McpAppViewId, ToolAuthority, ToolOrigin,
+};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
 use codepuppy_engine::{
@@ -18,6 +20,7 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, Outbound
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
+use codepuppy_preview::connector_view_of;
 use codepuppy_session::timeline::TimelineEvent;
 use codepuppy_session::{ChatListing, Command as SessionCommand, LiveEngine, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
@@ -657,6 +660,18 @@ impl HostCore {
         self.server.news.approvals.push_back(ApprovalNews::Settled(request, is_allowed));
     }
 
+    /// Nobody waits for what a view of a connector asked that is not open any more. The engine takes its question back and
+    /// does not say so.
+    pub(super) fn only_open_views_ask(&mut self, is_open: impl Fn(&McpAppViewId) -> bool) {
+        let settled = &self.server.news.settled;
+        let asked = self.approvals.view().asked_by_views();
+        let left = asked.filter(|(request, view)| !settled.contains(*request) && !is_open(view));
+        for request in left.map(|(request, _)| request.clone()).collect::<Vec<_>>() {
+            self.approval_over(request, None);
+        }
+        self.tell_desk();
+    }
+
     /// The folders of the chats the windows show.
     pub(super) fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
         self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()))
@@ -1116,6 +1131,7 @@ impl HostCore {
         let account = self.account.signed_in();
         let policy = self.approvals.policy().clone();
         let call = asked.source.as_ref().and_then(ApprovalSource::part);
+        let view = asked.viewed_call().and_then(|call| connector_view_of(&asked.session, call));
         let remember = remember_basis(asked);
         let declared_risk = risk_from_metadata(&asked.metadata);
         let card = card_of(self.conversation.snapshot(), asked);
@@ -1124,7 +1140,7 @@ impl HostCore {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.note(&request, |pending| {
                 (pending.origin, pending.remember) = (origin, Some(remember));
-                (pending.call, pending.whose) = (call, whose);
+                (pending.call, pending.view, pending.whose) = (call, view, whose);
                 (pending.installs, pending.declared_risk) = (installs, declared_risk);
             });
             desk.look_up_rule(&request, account.as_ref(), &policy);

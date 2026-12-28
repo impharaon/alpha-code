@@ -1471,18 +1471,96 @@ fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
 
     // The report says what the turn answered last.
     let said = |engine: &EngineConnectionHandle, message: &str| {
-        let TurnOutcome::Completed { report } = report(message, &format!("{message}:text:1")) else { return None };
+        let TurnOutcome::Completed { report } = report(message, &format!("{message}:text:1")) else {
+            return Ok(None);
+        };
         engine.report_text(&staged(), &report)
     };
     let messages = vec![prompt_message(), answer("msg_3", 2), idle("succeeded", Value::Null)];
     let server = LoopbackServer::start(holding(None, messages, StillRuns::default()));
     let ended = external(&server);
-    assert_eq!((said(&ended, "msg_3").as_deref(), said(&ended, "msg_7")), (Some("1"), None));
+    assert_eq!((said(&ended, "msg_3"), said(&ended, "msg_7")), (Ok(Some(String::from("1"))), Ok(None)));
 
     let server = LoopbackServer::start(|_| Reply::Drop);
     let gone = external(&server);
     assert_eq!(gone.probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
-    assert_eq!(said(&gone, "msg_3"), None);
+    assert_eq!(said(&gone, "msg_3"), Err(AmbiguousCause::Transport));
+}
+
+#[test]
+fn doubt_131_completed_paid_answer_survives_transient_read_failure_and_deep_pagination_without_deleting_chat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codepuppy_automation::{
+        AutomationService, NewTaskDraft, PendingScheduleQuestion, ScheduleSpec, abandoned_questions,
+    };
+    use codepuppy_contracts::ports::{ClockPort, ManualClock};
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    let paid_json =
+        "{\"name\":\"检查\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"15 14 * * 2\"},\"prompt\":\"检查部署\"}";
+    let mut all_msgs = vec![
+        prompt_message(),
+        json!({ "id": "msg_paid", "type": "assistant", "content": [{ "type": "text", "text": paid_json }] }),
+    ];
+    for idx in 0..55 {
+        all_msgs.push(json!({ "id": format!("msg_step_{idx}"), "type": "tool", "content": [] }));
+    }
+    all_msgs.push(json!({ "id": "msg_idle", "type": "idle", "outcome": "succeeded" }));
+
+    let msg_reads = AtomicUsize::new(0);
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+        "/api/experimental/job" => Reply::Json(200, json!({ "data": [] })),
+        "/api/session/ses_1/inbox" => ok(json!([])),
+        "/api/session/ses_1/message/msg_1" => ok(prompt_message()),
+        "/api/session/ses_1/message" => {
+            let call = msg_reads.fetch_add(1, Ordering::SeqCst);
+            // Calls 0 & 1 paginate `probe` (2 pages of 50 -> Completed); call 2 is the first `report_text` read and drops!
+            if call == 2 {
+                return Reply::Drop;
+            }
+            let newest: Vec<_> = all_msgs.iter().rev().cloned().collect();
+            if request.target.contains("before=p2") {
+                Reply::Json(200, json!({ "data": newest[50..], "cursor": { "previous": null, "next": null } }))
+            } else {
+                Reply::Json(200, json!({ "data": &newest[..50], "cursor": { "previous": null, "next": "p2" } }))
+            }
+        }
+        _ => no_content(),
+    });
+
+    let engine = external(&server);
+    let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_798_419_600_000));
+    let item = staged();
+    let open = vec![item.clone()];
+    let mut draft = NewTaskDraft::default();
+    let mut pending = Some(PendingScheduleQuestion::new(item.clone(), clock.monotonic()));
+
+    // Poll 1 at +35s (> 30s silent threshold): `probe` finds Completed across 2 pages, then `report_text` drops once.
+    clock.advance_millis(35_000);
+    let first_answer = AutomationService::question_answer(Some(&*engine), &item);
+    let first_outcome = pending.as_mut().unwrap().on_answer(&mut draft, clock.monotonic(), first_answer);
+    if first_outcome.is_some() {
+        pending = None;
+    }
+    let waited: Vec<_> = pending.iter().map(|q| q.staged.clone()).collect();
+    for left in abandoned_questions(&open, &waited, &[]) {
+        let _ = engine.remove(&left);
+    }
+    let deletes_after_drop = count(&server, "DELETE /api/session/ses_1");
+
+    // Poll 2 at +36s: question is still waiting, re-reads `report_text` across 2 pages, populates schedule, then cleans up.
+    clock.advance_millis(1_000);
+    let second_outcome = pending.as_mut().map(|q| {
+        let ans = AutomationService::question_answer(Some(&*engine), &item);
+        q.on_answer(&mut draft, clock.monotonic(), ans)
+    });
+
+    assert_eq!(
+        (first_outcome, deletes_after_drop, second_outcome, draft.plan.schedule()),
+        (None, 0, Some(Some(Ok(()))), Some(ScheduleSpec::cron("15 14 * * 2").unwrap())),
+    );
 }
 
 #[test]

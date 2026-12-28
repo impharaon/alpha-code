@@ -501,11 +501,12 @@ pub struct PendingScheduleQuestion {
     pub looked: MonotonicInstant,
     pub heard: MonotonicInstant,
     pub is_looked_up: bool,
+    pub completed: bool,
 }
 
 impl PendingScheduleQuestion {
     pub const fn new(staged: StagedPromptRef, now: MonotonicInstant) -> Self {
-        Self { staged, looked: now, heard: now, is_looked_up: false }
+        Self { staged, looked: now, heard: now, is_looked_up: false, completed: false }
     }
 
     pub fn take_due(&mut self, now: MonotonicInstant) -> bool {
@@ -530,8 +531,13 @@ impl PendingScheduleQuestion {
                 self.heard = now;
                 None
             }
+            QuestionAnswer::Unread => {
+                (self.completed, self.heard) = (true, now);
+                None
+            }
             QuestionAnswer::Unheard
-                if u128::from(now.saturating_elapsed_since(self.heard)) < QUESTION_SILENT_FOR.as_nanos() =>
+                if self.completed
+                    || u128::from(now.saturating_elapsed_since(self.heard)) < QUESTION_SILENT_FOR.as_nanos() =>
             {
                 None
             }

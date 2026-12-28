@@ -1254,6 +1254,8 @@ mod tests {
         loss: Mutex<Option<Loss>>,
         /// Lookups still to go unanswered.
         unreachable: AtomicUsize,
+        /// Transient `report_text` read failures after `probe` already saw `Completed`.
+        fail_report_reads: AtomicUsize,
         stages: AtomicUsize,
         steers: AtomicUsize,
         probes: AtomicUsize,
@@ -1480,8 +1482,13 @@ mod tests {
             self.inbox(None).map_or(gone, |inbox| inbox.probe(staged))
         }
 
-        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
-            self.inbox(None).ok()?.answer.lock().unwrap().clone()
+        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Result<Option<String>, AmbiguousCause> {
+            let inbox = self.inbox(None).map_err(|_| AmbiguousCause::Transport)?;
+            if inbox.fail_report_reads.load(Ordering::SeqCst) > 0 {
+                inbox.fail_report_reads.fetch_sub(1, Ordering::SeqCst);
+                return Err(AmbiguousCause::Transport);
+            }
+            Ok(inbox.answer.lock().unwrap().clone())
         }
     }
 
@@ -3435,6 +3442,34 @@ mod tests {
         assert!(!has(&mut rt, ASK) && !reads(&mut rt, &said(Message::AutomationModelUnavailable)));
         assert_eq!(asked(&world).len(), 1, "it is not asked twice");
         nothing_is_left(&world, &host);
+    }
+
+    #[test]
+    fn doubt_131_paid_schedule_question_read_failure_keeps_chat_and_rereads_answer() {
+        let world = World::new("model-read-retry-131");
+        let host = world.start();
+        let (_, mut rt) = unclear(&host);
+        press(&mut rt, ASK);
+        rest(&host);
+
+        world.engines.inbox.say(
+            "{\"name\":\"检查部署\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"30 11 * * *\"},\"prompt\":\"检查部署是否正常\"}",
+        );
+        // Paid turn finished (`Completed`), and reading its answer fails once (`fail_report_reads = 1`).
+        world.engines.inbox.fail_report_reads.store(1, Ordering::SeqCst);
+        answers(&world, &host, done());
+        let failed_on_first_read = reads(&mut rt, &said(Message::AutomationModelUnavailable));
+        let removed_before_read = world.engines.inbox.removed.lock().unwrap().len();
+
+        // Next 1s poll re-reads the completed answer, fills in the schedule, and only then removes the temporary chat.
+        world.clock.advance_millis(1_100);
+        rest(&host);
+        let parsed = reads(&mut rt, "已识别为 每天 11:30");
+        let removed_after_read = world.engines.inbox.removed.lock().unwrap().len();
+
+        assert_eq!((failed_on_first_read, removed_before_read, parsed, removed_after_read), (false, 0, true, 1),);
+        nothing_is_left(&world, &host);
+        host.shutdown(PATIENCE);
     }
 
     /// Nobody waits any more: the model is stopped, and what it says is not used.

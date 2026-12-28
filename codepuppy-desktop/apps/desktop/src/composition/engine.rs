@@ -2507,9 +2507,15 @@ impl AutomationEnginePort for LazyAutomation {
     }
 
     /// Read from the engine that just said how the run ended, and from no other.
-    fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
+    fn report_text(
+        &self,
+        staged: &StagedPromptRef,
+        report: &PreviewResourceRef,
+    ) -> Result<Option<String>, AmbiguousCause> {
         let demand = EngineDemand::automation(ActivationPolicy::OnEvent, ActivationReason::Recovery);
-        self.engine.with_engine_at_work(demand, |engine| engine.automation.report_text(staged, report)).ok()?
+        self.engine
+            .with_engine_at_work(demand, |engine| engine.automation.report_text(staged, report))
+            .unwrap_or(Err(AmbiguousCause::Transport))
     }
 }
 
@@ -2601,8 +2607,8 @@ mod tests {
             StagedProbe::Absent
         }
 
-        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
-            None
+        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Result<Option<String>, AmbiguousCause> {
+            Ok(None)
         }
     }
 

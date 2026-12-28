@@ -2281,7 +2281,11 @@ impl AutomationService {
             StagedProbe::Pending { .. } | StagedProbe::Running { .. } => QuestionAnswer::Pending,
             StagedProbe::Unreachable { .. } => QuestionAnswer::Unheard,
             StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. } => {
-                engine.report_text(staged, &report).map_or(QuestionAnswer::Failed, QuestionAnswer::Said)
+                match engine.report_text(staged, &report) {
+                    Ok(Some(text)) => QuestionAnswer::Said(text),
+                    Ok(None) => QuestionAnswer::Said(String::new()),
+                    Err(_) => QuestionAnswer::Unread,
+                }
             }
             StagedProbe::Finished { outcome: TurnOutcome::BlockedByModeration, .. } => QuestionAnswer::Blocked,
             StagedProbe::Absent | StagedProbe::Finished { .. } => QuestionAnswer::Failed,
@@ -2552,7 +2556,7 @@ impl AutomationService {
         run.updated_at = now;
         let ended = run.phase.is_terminal();
         if let RunPhase::Succeeded { report } = &run.phase {
-            run.summary = ctx.engine.report_text(&run.staged, report).as_deref().and_then(first_line);
+            run.summary = ctx.engine.report_text(&run.staged, report).ok().flatten().as_deref().and_then(first_line);
         }
         if ended {
             let automation = run.automation.clone();

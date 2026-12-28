@@ -203,11 +203,11 @@ impl EngineConnectionHandle {
             }
             cursor = next;
             if cursor.is_none() {
-                break;
+                // It was a message a moment ago: a revert took it back.
+                return Ok(StagedProbe::Absent);
             }
         }
-        // It was a message a moment ago: a revert took it back.
-        Ok(StagedProbe::Absent)
+        Err(EngineReadError::Refused)
     }
 
     /// Whether the engine that ran the last turn of `session` is gone. Unread, the next probe asks again.
@@ -216,11 +216,21 @@ impl EngineConnectionHandle {
         is_quiet && read_info(self, session).is_ok_and(|info| was_cut_off(self, session, &info))
     }
 
-    /// The last text of the answer `message`, which is among the newest messages of a run that just ended.
-    fn read_answer(&self, session: &SessionId, message: &MessageId) -> Option<String> {
-        let (page, _) = read_messages(self, session, PAGE, None).ok()?;
-        let answer = page.iter().find(|entry| text(entry, "id") == Some(message.as_str()))?;
-        texts_of(answer).last().and_then(|part| text(part, "text")).map(str::to_owned)
+    /// The last text of the answer `message`, paginating up to [`MAX_PAGES`] and distinguishing transient
+    /// read errors or truncation (`Err`) from a session read in full without text for `message` (`Ok(None)`).
+    fn read_answer(&self, session: &SessionId, message: &MessageId) -> Result<Option<String>, AmbiguousCause> {
+        let mut cursor = None;
+        for _ in 0..MAX_PAGES {
+            let (page, next) = read_messages(self, session, PAGE, cursor.as_deref()).map_err(read_cause)?;
+            if let Some(answer) = page.iter().find(|entry| text(entry, "id") == Some(message.as_str())) {
+                return Ok(texts_of(answer).last().and_then(|part| text(part, "text")).map(str::to_owned));
+            }
+            cursor = next;
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+        Err(AmbiguousCause::ServerError)
     }
 }
 
@@ -300,8 +310,12 @@ impl AutomationEnginePort for EngineConnectionHandle {
         }
     }
 
-    fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
-        let PreviewResourceRef::RichBlock { message_id, .. } = report else { return None };
+    fn report_text(
+        &self,
+        staged: &StagedPromptRef,
+        report: &PreviewResourceRef,
+    ) -> Result<Option<String>, AmbiguousCause> {
+        let PreviewResourceRef::RichBlock { message_id, .. } = report else { return Ok(None) };
         self.read_answer(&staged.session_id, message_id)
     }
 }

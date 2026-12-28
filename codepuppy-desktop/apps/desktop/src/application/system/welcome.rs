@@ -75,7 +75,9 @@ impl DesktopHost {
                 self.chat_page_action(window, PageAction::ToggleModels)
             }
             Some(GuideAction::Skip) => {
-                self.core.borrow_mut().leave_guide();
+                let mut core = self.core.borrow_mut();
+                core.leave_guide();
+                core.windows.ask_system(window, SystemAsk::Focus(feature_conversation::COMPOSER));
                 Ok(())
             }
             None => Ok(()),

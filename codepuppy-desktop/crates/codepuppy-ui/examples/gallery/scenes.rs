@@ -3,11 +3,11 @@
 
 use codepuppy_ui::components::{
     AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, CommandPalette, ConsentDialog, ConsentItem,
-    ContextMenu, Dialog, Divider, Figure, Glyph, Guide, GuideStep, GuideStepState, IconButton, Ink, InlineEdit, Item,
-    KeyHints, Loader, LogoSize, Mark, Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup, PaletteItem,
-    PaletteSends, Picture, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented, Select, Sheet,
-    ShortcutField, Size, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs, TerminalTabs,
-    Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
+    ContextMenu, Dialog, Divider, Figure, Glyph, Guide, GuideStep, GuideStepState, IconButton, Ink, InlineEdit,
+    InlineNotice, Item, KeyHints, Loader, LogoSize, Mark, Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup,
+    PaletteItem, PaletteSends, Picture, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
+    Select, Sheet, ShortcutField, Size, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch,
+    Tabs, TerminalTabs, Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
 };
 use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
@@ -299,8 +299,11 @@ fn guide(is_first: bool) -> Guide {
         GuideStep::new("打开第一个项目".to_owned(), GuideStepState::Later),
     ];
     let go_on = if is_first { "登录" } else { "继续" };
+    let failed = "没有打开浏览器，再试一次。".to_owned();
+    let failed = is_first.then(|| InlineNotice::new("gallery/guide-failed", Tone::Danger, failed).into());
     Guide::new("gallery/guide", "欢迎来到 Code Puppy".to_owned(), steps)
         .description("三步开始你的第一个项目".to_owned())
+        .children(failed.into_iter().collect())
         .footer(nodes![
             Button::primary("gallery/guide-go", go_on.to_owned()).size(Size::Lg).wide().press("gallery.press"),
             Button::ghost("gallery/guide-skip", "跳过，使用自己的 API 密钥".to_owned()).sm().press("gallery.press"),

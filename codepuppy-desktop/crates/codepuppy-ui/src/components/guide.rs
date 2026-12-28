@@ -76,9 +76,9 @@ impl Guide {
         fn close(intent: impl Into<UiIntent>) => close = Some(intent.into());
     }
     places! {
-        /// What there is to say of the step that is due.
+        /// What there is to say of the step that is due, as wide as the card.
         fn children => 0;
-        /// The buttons, one under another: `Button::primary` as wide as the card, `Button::ghost` to leave.
+        /// The buttons, one under another in the middle: `Button::primary` as wide as the card, `Button::ghost` to leave.
         fn footer => 1;
     }
 }
@@ -185,10 +185,9 @@ impl Part for Guide {
             .border_sides([1.0, 0.0, 0.0, 0.0], palette.divider.color())
             .children(steps);
         let (said, buttons) = (self.places.at(0), self.places.at(1));
-        let said =
-            (!said.is_empty()).then(|| col().w_full().items_center().gap(8.0).mt(16.0).children(draw.in_column(said)));
+        let said = (!said.is_empty()).then(|| col().w_full().gap(8.0).mt(16.0).children(draw.in_column(said)));
         let buttons = (!buttons.is_empty())
-            .then(|| col().w_full().items_center().gap(8.0).mt(22.0).children(draw.in_column(buttons)));
+            .then(|| col().w_full().items_center().gap(8.0).mt(22.0).children(draw.nodes(buttons)));
         let body = col()
             .key(guide_card_key(&self.key))
             .role(Role::Group.aria())

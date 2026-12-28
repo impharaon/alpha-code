@@ -1,13 +1,13 @@
 //! The guide of somebody who opens the application for the first time: sign in, choose a model, open a project. It
 //! shows how far that is, and its button does what comes next.
 
-use codepuppy_ui::components::{Button, Guide, GuideStep, GuideStepState, InlineNotice, Size, Text};
+use codepuppy_ui::components::{Align, Button, Guide, GuideStep, GuideStepState, InlineNotice, Size, Stack, Text};
 use codepuppy_ui::{ChoiceLabel, Command, Message, Node, Tone, UiIntent, nodes};
 
 use crate::{AccountViewState, CANCEL_SIGN_IN_COMMAND, FeatureAction, ViewProps, sign_in_code};
 
 /// Key of the card.
-pub const GUIDE: &str = "guide";
+pub const GUIDE: &str = "guide/welcome";
 /// Keys of its buttons: one of the first three is there, and the last one always.
 pub const SIGN_IN: &str = "guide/sign-in";
 pub const CANCEL: &str = "guide/cancel";
@@ -58,9 +58,10 @@ pub fn view(account: &ViewProps, failed: Option<ChoiceLabel>) -> Option<Node> {
         AccountViewState::SignedOut | AccountViewState::Unread => ([Now, Later], Vec::new(), sign_in()),
         AccountViewState::SigningInPkce { state_hint } => {
             let waits = Text::new("guide/waiting", Message::AccountPkceWaiting).muted().into();
-            let code = sign_in_code("guide", state_hint);
+            let waits = std::iter::once(waits).chain(sign_in_code("guide", state_hint)).collect();
+            let waits = Stack::column("guide/waits").align(Align::Center).children(waits).into();
             let cancel = Button::new(CANCEL, Message::AccountPkceCancel).press(CANCEL_SIGN_IN_COMMAND);
-            ([Now, Later], std::iter::once(waits).chain(code).collect(), cancel)
+            ([Now, Later], vec![waits], cancel)
         }
         AccountViewState::SignedIn(_) => {
             ([Done, Now], Vec::new(), Button::primary(GO_ON, Message::GuideGoOn).press(GO_ON_COMMAND))

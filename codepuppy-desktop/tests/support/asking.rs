@@ -2,13 +2,15 @@
 //! while the model works.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::components::{ApprovalTarget, Text};
-use codepuppy_ui::host::{Env, Runtime, WheelEvent};
-use codepuppy_ui::{ChoiceLabel, list_item_key};
+use codepuppy_ui::components::{ApprovalTarget, SaveStatus, Select, SettingRow, Text};
+use codepuppy_ui::host::{ElementInfo, Env, Runtime, WheelEvent};
+use codepuppy_ui::{ChoiceLabel, Message, Node, list_item_key};
 use feature_conversation::COMPOSER;
 use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
 use serde_json::{Value, json};
@@ -138,7 +140,15 @@ impl<'a> Run<'a> {
         press(&mut self.chat, "conversation/send");
     }
 
-    fn is_idle(rt: &Runtime<WindowShell>) -> bool {
+    /// Asks `question`, and the model answers `reply`.
+    pub fn says(&mut self, question: &str, reply: &str) {
+        self.machine.gateway.says_next(reply);
+        fill(&mut self.chat, COMPOSER, question);
+        press(&mut self.chat, "conversation/send");
+        until_within(&mut self.chat, ENGINE_PATIENCE, reply, |rt| shows(rt, reply) && Self::is_idle(rt));
+    }
+
+    pub fn is_idle(rt: &Runtime<WindowShell>) -> bool {
         let host = host_of(rt);
         let session = host.chat(id_of(rt)).and_then(|chat| chat.session);
         let snapshot = host.session_snapshot();
@@ -228,4 +238,71 @@ impl<'a> Run<'a> {
         let report = self.host.shutdown(PATIENCE);
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
     }
+}
+
+// ── the rules of the tools ──────────────────────────────────────────────────────────────────
+
+pub fn row(rt: &Runtime<WindowShell>, rule: &str) -> Option<SettingRow> {
+    let key = format!("settings/tool-row:{rule}");
+    host_of(rt).page(id_of(rt)).unwrap().component::<SettingRow>(&key).cloned()
+}
+
+/// The control in the row of `rule`, with its key.
+pub fn control(rt: &Runtime<WindowShell>, rule: &str) -> (String, Select) {
+    fn select(node: &Node) -> Option<Select> {
+        node.component::<Select>(node.key()).cloned().or_else(|| node.children().iter().find_map(select))
+    }
+    let row = node(rt, &format!("settings/tool-row:{rule}")).unwrap();
+    let select = select(&row).unwrap();
+    (select.key.as_str().to_owned(), select)
+}
+
+/// What the row of `rule` says that counts, and that it is about to be saved or was not.
+pub fn shown(rt: &Runtime<WindowShell>, rule: &str) -> (Option<ChoiceLabel>, SaveStatus, bool) {
+    let row = row(rt, rule).unwrap();
+    (control(rt, rule).1.display, row.status, row.error.is_some())
+}
+
+/// The row of `rule` is saved and shows `state`.
+pub fn is(state: Message) -> (Option<ChoiceLabel>, SaveStatus, bool) {
+    (Some(state.into()), SaveStatus::Idle, false)
+}
+
+/// Opens the select `key` and presses the option that shows `text`.
+#[track_caller]
+pub fn pick(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+    press(rt, key);
+    let of_it = |info: &ElementInfo| info.key.as_deref().is_some_and(|own| own.starts_with(&format!("{key}#")));
+    let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
+    let option = option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"));
+    press(rt, &option);
+}
+
+/// The documents of the rules, wherever they lie below the folder the extension reads them from.
+pub fn documents(machine: &Machine) -> Vec<PathBuf> {
+    fn files(folder: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if entry.path().is_dir() { files(&entry.path(), found) } else { found.push(entry.path()) }
+        }
+    }
+    let data = machine.world.root.compose().layout.path(LayoutKey::Opencode).join("data/opencode");
+    let mut found = Vec::new();
+    files(&data.join(TOOL_POLICY_FOLDER), &mut found);
+    found.retain(|file| file.extension().is_some_and(|kind| kind == "json"));
+    found.sort();
+    found
+}
+
+/// What the user chose, as the documents say it: the tool and its state.
+pub fn chosen(machine: &Machine) -> Vec<(String, String)> {
+    let read = |file: &PathBuf| serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap();
+    let mut chosen = Vec::new();
+    for document in documents(machine).iter().map(read) {
+        for record in document["records"].as_array().unwrap() {
+            let text = |value: &Value| value.as_str().unwrap().to_owned();
+            chosen.push((text(&record["selector"]["canonical"]), text(&record["state"])));
+        }
+    }
+    chosen.sort();
+    chosen
 }

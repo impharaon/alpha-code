@@ -118,6 +118,8 @@ pub(super) struct EngineNews {
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
     /// The sessions an engine that is gone left open: nobody knows what they are at until another one says so.
     left_open: BTreeSet<SessionId>,
+    /// An engine was asked for those since. What it gave no answer about does not come by itself.
+    has_asked: bool,
     /// The engine that ended by itself and that nothing here followed yet but the messages that wait.
     lost: Option<EngineGeneration>,
     /// The pages say that no engine comes any more by itself.
@@ -167,6 +169,7 @@ pub(super) struct LookedUp {
 impl EngineNews {
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
     fn engine_replaced(&mut self) {
+        self.has_asked = false;
         self.approvals.clear();
         self.looking_up.clear();
         self.settled.clear();
@@ -262,7 +265,8 @@ impl ServerScope {
 
     /// Whether the history of `session` is on its way, or the engine that has it starts.
     pub(super) fn is_history_due(&self, session: &SessionId) -> bool {
-        self.is_asked_for(session) || (self.news.left_open.contains(session) && !self.stays_down())
+        let is_to_come = !self.news.has_asked && !self.stays_down();
+        self.is_asked_for(session) || (self.news.left_open.contains(session) && is_to_come)
     }
 
     fn is_asked_for(&self, session: &SessionId) -> bool {
@@ -499,6 +503,8 @@ impl HostCore {
             let news = &mut self.server.news;
             news.left_open.extend(news.histories.forget_all());
             news.left_open.extend(news.opened.keys().cloned());
+            // The next one comes by itself.
+            news.has_asked = false;
         }
         if is_lost || is_gone {
             self.end_unanswered();
@@ -586,12 +592,14 @@ impl HostCore {
         // Those of a run nobody attends are taken back, whether or not a window shows its project.
         let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
         let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
+        let is_there = self.server.runs(generation);
         let news = &mut self.server.news;
         news.question_folders.want_each(due);
         // So may subagents, and what one waits for is said once.
         news.lines.want(None);
         // Also one of which no timeline is here yet.
         news.histories.want_each(news.left_open.iter().cloned());
+        news.has_asked |= is_there;
     }
 
     fn engine_reported(&mut self, generation: EngineGeneration, report: EngineLiveNotification) {
@@ -1398,7 +1406,7 @@ mod tests {
     use crate::application::receipts::nothing;
     use crate::composition::engine::{
         Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
-        EngineRuntimePorts, EngineSite, EngineStart, LazyRegistration,
+        EngineRuntimePorts, EngineSite, EngineStart, LazyRegistration, tests::come_up_late,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -3390,6 +3398,8 @@ mod tests {
         }
         let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
         sends(&host, window);
+        // The one that is gone says nothing any more.
+        until(&host, "the next one starts", || engine.given.lock().unwrap().len() == 2);
         engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
         let is_on_its_way = || host.core.borrow().kernel.lanes.prompt.pending() == 2;
         until(&host, "it is on its way to the next one", is_on_its_way);
@@ -3399,6 +3409,54 @@ mod tests {
         drop(is_busy);
         settle(&host);
         assert_eq!((told(&engine), host.draft(window)), ((Vec::new(), Vec::new()), String::from("hello")));
+    }
+
+    /// The next engine talks as soon as it is up, which is before anybody can hold it. What its chats hold is read of it
+    /// for that all the same, so the message that waits for that goes out.
+    #[test]
+    fn a_message_goes_to_an_engine_that_talked_before_anybody_could_hold_it() {
+        let (host, engine, window) = chat("talks-early");
+        let of_the_next = HistorySnapshot { generation: EngineGeneration::new(2), ..history(1) };
+        engine.histories.lock().unwrap().push_back(Ok(of_the_next));
+        let (is_up, goes_on) = come_up_late(host.core.borrow().server.engine().unwrap());
+        engine.breaks();
+        {
+            let mut core = host.core.borrow_mut();
+            core.stream_changed(SessionCommand::StreamDisconnected);
+            core.follow_waiting_sends();
+        }
+        sends(&host, window);
+        until(&host, "the next one is up", || is_up.try_recv().is_ok());
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        host.poll_background();
+        until(&host, "what it said is followed", || host.core.borrow().kernel.lanes.engine.pending() == 0);
+        drop(goes_on);
+        until(&host, "it goes to the next one", || told(&engine) == (Vec::new(), vec![2]));
+    }
+
+    /// The next engine runs and does not say what a chat holds, for the read takes too long. The message that waited for
+    /// that goes out without it. As soon as the engine is heard anew it is asked again.
+    #[test]
+    fn a_message_goes_to_an_engine_that_does_not_say_what_the_chat_holds() {
+        let (host, engine, window) = chat("does-not-say");
+        engine.breaks();
+        {
+            let mut core = host.core.borrow_mut();
+            core.stream_changed(SessionCommand::StreamDisconnected);
+            core.follow_waiting_sends();
+        }
+        let too_late = EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout));
+        let of_the_next = HistorySnapshot { generation: EngineGeneration::new(2), ..history(1) };
+        engine.histories.lock().unwrap().extend([Err(too_late), Ok(of_the_next)]);
+        sends(&host, window);
+        until(&host, "the next one starts", || engine.given.lock().unwrap().len() == 2);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        until(&host, "it goes to the next one", || told(&engine) == (Vec::new(), vec![2]));
+        assert_eq!(engine.histories.lock().unwrap().len(), 1, "it was asked once");
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        until(&host, "it is asked again", || engine.histories.lock().unwrap().is_empty());
+        settle(&host);
+        assert_eq!(told(&engine), (Vec::new(), vec![2]));
     }
 
     /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking

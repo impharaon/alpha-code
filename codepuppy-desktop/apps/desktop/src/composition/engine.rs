@@ -2280,9 +2280,17 @@ impl LazyEngine {
         self.is_handed_out(&instances.get(generation)?.key).then(|| facts.clone())
     }
 
-    /// The generation of the interactive engine that runs now.
+    /// The generation of the interactive engine that runs now. One that comes up talks already before anybody can hold
+    /// it, but what is asked of it then reaches nobody: it does not run yet.
     pub fn running_generation(&self) -> Option<EngineGeneration> {
-        self.generations.latest().as_ref().map(|(generation, _)| *generation)
+        let latest = self.generations.latest().as_ref().map(|(generation, _)| *generation)?;
+        let (key, started) = {
+            let instances = self.generations.instances();
+            let instance = instances.get(&latest)?;
+            (instance.key.clone(), instance.generation)
+        };
+        let slot = self.registry.view(&key).filter(|slot| slot.generation == started);
+        (!slot.is_some_and(|slot| slot.state() == RuntimeState::Starting)).then_some(latest)
     }
 
     /// The engine port of automation runs that start for `reason`.
@@ -2619,8 +2627,9 @@ impl AutomationEnginePort for LazyAutomation {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     use codepuppy_contracts::entities::AccountId;
     use codepuppy_contracts::models::{ModelId, ProviderId};
@@ -2771,6 +2780,45 @@ mod tests {
         }
     }
 
+    /// The engines of an application, each of which is up for as long as the test likes before anybody can hold it.
+    struct ComesUpLate {
+        driver: EngineDriver,
+        is_up: Sender<()>,
+        goes_on: Mutex<Receiver<()>>,
+    }
+
+    impl ResourceDriver<EngineRuntimePorts> for ComesUpLate {
+        fn start_instance(&self, context: &StartContext) -> Result<EngineRuntimePorts, StartFailure> {
+            let started = self.driver.start_instance(context);
+            self.is_up.send(()).ok();
+            self.goes_on.lock().unwrap().recv().ok();
+            started
+        }
+
+        fn stop_instance(&self, handle: &EngineRuntimePorts, within_ms: u32) -> StopReport {
+            self.driver.stop_instance(handle, within_ms)
+        }
+
+        fn disconnect_instance(&self, handle: &EngineRuntimePorts) {
+            self.driver.disconnect_instance(handle);
+        }
+    }
+
+    /// The engines of `lazy` come up late from now on: each says that it is up, and nobody can hold it until the other end
+    /// is told or gone.
+    pub(crate) fn come_up_late(lazy: &LazyEngine) -> (Receiver<()>, Sender<()>) {
+        let ((is_up, comes_up), (go_on, goes_on)) = (channel(), channel());
+        let driver = EngineDriver {
+            activator: Arc::clone(&lazy.activator),
+            generations: Arc::clone(&lazy.generations),
+            clock: Arc::clone(&lazy.generations.clock),
+            diagnostics: Arc::clone(lazy.registry.diagnostics()),
+        };
+        let late = ComesUpLate { driver, is_up, goes_on: Mutex::new(goes_on) };
+        lazy.registry.register_driver(ResourceKind::Engine, Arc::new(late));
+        (comes_up, go_on)
+    }
+
     /// The engines `activator` starts, for the account of the epoch 1.
     fn engines(activator: &Arc<StandInActivator>, data_root: &str) -> LazyEngine {
         let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
@@ -2783,6 +2831,24 @@ mod tests {
             generation: EngineGeneration::new(1),
         };
         LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock, ids, diagnostics)
+    }
+
+    /// An engine runs once it can be held. Before that nobody takes it for one: what is asked of it goes nowhere, and
+    /// nobody asks again.
+    #[test]
+    fn an_engine_runs_once_it_can_be_held() {
+        let engine = engines(&Arc::default(), "/test/comes-up-late");
+        let (is_up, goes_on) = come_up_late(&engine);
+        let demand = EngineDemand::user("test");
+        let asked = engine.request(LeaseOwner::Application, demand).unwrap();
+        let EngineAnswer::Starting(starting) = asked else { panic!("nobody can hold it yet") };
+        is_up.recv_timeout(Duration::from_secs(20)).unwrap();
+        let can_be_held = |generation| engine.on_live_of(generation, "test", |_| ()).is_some();
+        let first = EngineGeneration::new(1);
+        assert_eq!((engine.running_generation(), can_be_held(first)), (None, false));
+        goes_on.send(()).unwrap();
+        engine.give_back(engine.wait(&starting).unwrap());
+        assert_eq!((engine.running_generation(), can_be_held(first)), (Some(first), true));
     }
 
     /// An answer and its rule are for the engine that asked: once that is gone nobody hears of them. What is left of an

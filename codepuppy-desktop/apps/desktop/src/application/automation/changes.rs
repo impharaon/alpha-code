@@ -55,19 +55,19 @@ impl Changes {
     }
 }
 
+pub(super) fn change_origin(account: &AccountScope) -> ChangeOrigin {
+    ChangeOrigin { owner: cloud_owner(account), epoch: account.epoch() }
+}
+
+pub(super) fn is_origin_current(account: &AccountScope, origin: &ChangeOrigin) -> bool {
+    account.is_still(origin.epoch) && account.signed_in().as_ref() == origin.account()
+}
+
 impl HostCore {
-    pub(super) fn change_origin(&self) -> ChangeOrigin {
-        ChangeOrigin { owner: cloud_owner(&self.account), epoch: self.account.epoch() }
-    }
-
-    pub(super) fn is_origin_current(&self, origin: &ChangeOrigin) -> bool {
-        self.account.is_still(origin.epoch) && self.account.signed_in().as_ref() == origin.account()
-    }
-
     pub(super) fn in_turn(&mut self, window: WindowId, wish: Wish) -> Result<(), HostError> {
         let key = (window, wish.press());
         let target = wish.of();
-        let origin = self.change_origin();
+        let origin = change_origin(&self.account);
         let Some((origin, wish)) = self.automation.changes.0.start_or_queue(key, target, origin, wish) else {
             return Ok(());
         };

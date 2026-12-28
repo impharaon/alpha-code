@@ -13,7 +13,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
 
-use super::changes::{Making, Wish};
+use super::changes::{Making, Wish, change_origin, is_origin_current};
 use super::*;
 use crate::windows::PageTextField;
 
@@ -525,7 +525,7 @@ impl HostCore {
         let id = task.id.clone();
         let begun = if in_cloud {
             self.make_in_cloud(window, origin, task, project, options)
-        } else if !self.is_origin_current(&origin) {
+        } else if !is_origin_current(&self.account, &origin) {
             Err(CloudError::StaleEpoch.into())
         } else {
             self.automation_job(AutomationJob {
@@ -639,7 +639,7 @@ impl HostCore {
         if change.is_told_to_the_cloud() {
             return self.in_turn(window, Wish::Save { id, change, ticket });
         }
-        self.save(window, self.change_origin(), id, change, ticket)
+        self.save(window, change_origin(&self.account), id, change, ticket)
     }
 
     /// Saves the change `ticket` where the automation is kept now.

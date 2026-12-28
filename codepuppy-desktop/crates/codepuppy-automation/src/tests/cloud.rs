@@ -214,15 +214,15 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     assert_eq!(service.cloud_history(&id).collect::<Vec<_>>(), [&first, &second]);
     assert_eq!(service.cloud_runs_since(&account("acct_a"), now), at(START + 1), "that one goes on");
 
-    // One whose files are not here yet is asked for again, for as long as the cloud may still have them.
+    // One whose files are not here yet is asked for again and never passed over, however much time or history follows.
     let ended = CloudRun { awaits_files: true, ..run("job_2", START + 1, CloudJobState::Completed) };
     service.record_cloud_runs(vec![run("job_4", START + 2, CloudJobState::Failed), ended], &harness.ctx()).unwrap();
     assert_eq!(service.cloud_runs_since(&account("acct_a"), now), at(START + 1));
     let later = at(START + 1 + 7 * 24 * 3_600_000 + 1);
     assert_eq!(
         service.cloud_runs_since(&account("acct_a"), later),
-        at(START + 2),
-        "it does not hold up the later ones for ever"
+        at(START + 1),
+        "cloud_runs_since never passes an unsettled run waiting for its files or folder"
     );
 
     // One that ended stays as it ended.
@@ -1146,4 +1146,48 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
     let mut seq = Vec::with_capacity(5);
     dfs(&init, &mut seq, &mut checked, &apply_act, &verify_end);
     assert_eq!(checked, 7 + 49 + 343 + 2_401 + 16_807);
+}
+
+#[test]
+fn unsettled_paid_runs_survive_history_pruning_and_first_list_failure() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    let acct = account("acct_a");
+
+    // Item 167: 404 before `files_listed` keeps the completed run unsettled (`awaits_files = true, missing = 0`).
+    let waiting = run("job_unsettled_0", START, CloudJobState::Completed)
+        .with_completed_answer(Some(String::from("Paid answer")), None)
+        .with_file_list_failure(true);
+    assert_eq!(
+        (waiting.is_settled(), waiting.awaits_files, waiting.files_listed, waiting.missing),
+        (false, true, false, 0),
+    );
+
+    // Item 86: 105 later settled runs evict oldest settled runs down to 100 while preserving `job_unsettled_0`.
+    let mut batch = vec![waiting];
+    for idx in 1..=105_i64 {
+        batch.push(run(&format!("job_settled_{idx}"), START + idx, CloudJobState::Completed));
+    }
+    service.record_cloud_runs(batch, &harness.ctx()).unwrap();
+    let later = at(START + 14 * 24 * 3_600_000);
+    assert_eq!(
+        (
+            service.cloud_run(&CloudJobId::new("job_unsettled_0").unwrap()).is_some(),
+            service.cloud_run(&CloudJobId::new("job_settled_5").unwrap()).is_none(),
+            service.cloud_run(&CloudJobId::new("job_settled_6").unwrap()).is_some(),
+            service.cloud_history(&id).count(),
+            service.cloud_runs_since(&acct, later),
+        ),
+        (true, true, true, crate::runner::MAX_HISTORY_PER_AUTOMATION + 1, at(START)),
+    );
+
+    // Once listed (`files_listed = true`) with 1 pending file, a later 404 settles the run with `missing = 1`.
+    let listed_then_gone = service
+        .cloud_run(&CloudJobId::new("job_unsettled_0").unwrap())
+        .unwrap()
+        .clone()
+        .with_saved_files(1, Vec::new(), 0, true, true)
+        .with_file_list_failure(true);
+    assert_eq!((listed_then_gone.is_settled(), listed_then_gone.missing), (true, 1));
 }

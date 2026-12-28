@@ -19,7 +19,7 @@ use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_platform::network::cloud::runs::RunFolder;
 
-use super::changes::Wish;
+use super::changes::{Wish, is_origin_current};
 use super::*;
 use crate::application::cloud::runs::{SavedFiles, save_answer, save_listed};
 use crate::bindings::account::account_name;
@@ -435,7 +435,7 @@ impl HostCore {
         wish: CloudWish,
         settled: Answered,
     ) -> Result<(), HostError> {
-        let is_now_current = self.is_origin_current(&origin);
+        let is_now_current = is_origin_current(&self.account, &origin);
         let ChangeOrigin { owner, epoch } = origin;
         let desk = self.free_cloud_desk_of(epoch).map(Arc::new);
         let (pre_desk, has_desk) = (desk.as_ref().ok().cloned(), desk.is_ok());

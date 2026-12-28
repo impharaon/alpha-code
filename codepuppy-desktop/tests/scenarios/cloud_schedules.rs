@@ -1254,7 +1254,7 @@ fn c3_10_orphan_waits_for_accepted_cancel_and_terminal_job_before_deleting_sched
     const DELETE: &str = "DELETE /v1/cloud/schedules/sch_1";
     let world = World::new("c3-10-orphan-order");
     let (host, mut rt) = opened_on(&world);
-    let _guard = ShutdownOnDrop(Some(host));
+    let _guard = ShutdownOnDrop(Some(host.clone()));
     unheard(&world);
     make(&mut rt, DAILY, true);
     assert_eq!(kept(&world).len(), 1);
@@ -1303,7 +1303,7 @@ fn c3_11_orphan_beyond_first_page_of_fired_jobs_is_stopped_before_schedule_is_de
     const CANCEL: &str = "POST /v1/cloud/jobs/job_orphan_106/cancel";
     let world = World::new("c3-11-orphan-pagination");
     let (host, mut rt) = opened_on(&world);
-    let _guard = ShutdownOnDrop(Some(host));
+    let _guard = ShutdownOnDrop(Some(host.clone()));
     make(&mut rt, DAILY, true);
     press(&mut rt, NEW_KEY);
     unheard(&world);
@@ -1340,7 +1340,7 @@ fn c3_11_orphan_beyond_first_page_of_fired_jobs_is_stopped_before_schedule_is_de
 fn c3_12_schedule_and_running_job_created_on_another_machine_are_left_alone() {
     let world = World::new("c3-12-other-machine");
     let (host, mut rt) = opened_on(&world);
-    let _guard = ShutdownOnDrop(Some(host));
+    let _guard = ShutdownOnDrop(Some(host.clone()));
     make(&mut rt, DAILY, true);
     {
         let mut state = world.platform.state();
@@ -1543,7 +1543,7 @@ fn p0_2_unopenable_project_folder_waits_for_files_names_folder_and_fetches_on_re
     let project = std::fs::canonicalize(&world.folder.path).unwrap();
     let project_str = project.to_str().unwrap().to_owned();
     let (host, mut rt) = opened_on(&world);
-    let _guard = ShutdownOnDrop(Some(host));
+    let _guard = ShutdownOnDrop(Some(host.clone()));
     make(&mut rt, DAILY, true);
 
     // 1. Project folder is unopenable when job_1 completes: waits for files, names folder, missing == 0, shows retry.
@@ -1940,7 +1940,7 @@ fn doubt_167_first_file_list_404_keeps_paid_run_unsettled_and_fetches_file_on_re
     let world = World::new("doubt-167-first-list-404");
     let folder = std::fs::canonicalize(&world.folder.path).unwrap();
     let (host, mut rt) = opened_on(&world);
-    let _guard = ShutdownOnDrop(Some(host));
+    let _guard = ShutdownOnDrop(Some(host.clone()));
     make(&mut rt, DAILY, true);
     {
         let mut state = world.platform.state();
@@ -1964,4 +1964,79 @@ fn doubt_167_first_file_list_404_keeps_paid_run_unsettled_and_fetches_file_on_re
         (first_look_says.as_deref(), has_retry_button, recovered_says.as_deref(), saved_bytes_match),
         (Some("The files could not be fetched"), true, Some("report.md"), true),
     );
+}
+
+#[test]
+fn doubt_86_unsettled_paid_run_survives_105_later_runs_and_lookback_window_and_delivers_on_folder_return() {
+    let world = World::new("doubt-86-unsettled-history");
+    let base = std::fs::canonicalize(&world.folder.path).unwrap();
+    let offline_drive = base.join("offline-drive");
+    let online_drive = base.join("online-drive");
+    std::fs::create_dir_all(&offline_drive).unwrap();
+    std::fs::create_dir_all(&online_drive).unwrap();
+
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, "每小时看一次邮件", true);
+    make(&mut rt, "每日备份巡检", true);
+    // Select the first plan ("每小时看一次邮件", `sch_1`) to configure its project folder.
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
+
+    let set_project = |rt: &mut Runtime<WindowShell>, dir: &std::path::Path| {
+        press(rt, "automation/tab#2");
+        press(rt, "automation/project");
+        until(rt, "the dialog", |rt| rt.file_dialog().is_some());
+        rt.resolve_file_dialog(Some(dir.to_path_buf())).unwrap();
+        refresh(rt);
+        settled(rt);
+        press(rt, "automation/tab#0");
+    };
+    set_project(&mut rt, &offline_drive);
+
+    // J0 completes while its project drive is unplugged.
+    std::fs::remove_dir_all(&offline_drive).unwrap();
+    let t0 = NOW + 60_000;
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_0"), t0));
+        state.schedules.files.insert(String::from("job_0"), vec![("art_0", "paid_first.md", REPORT)]);
+        state.jobs.insert(String::from("job_0"), json!("completed"));
+    }
+    pass(&world, &mut rt, 120_000);
+
+    // Switch project to online_drive; 105 subsequent paid runs complete and settle over 8 days (> 7-day lookback).
+    set_project(&mut rt, &online_drive);
+    {
+        let mut state = world.platform.state();
+        for idx in 1..=105_i64 {
+            let jid = format!("job_{idx}");
+            let at = t0 + idx * 6_600_000;
+            state.schedules.fired.push((String::from("sch_1"), jid.clone(), at));
+            state.jobs.insert(jid, json!("completed"));
+        }
+    }
+    for _ in 0..8 {
+        pass(&world, &mut rt, DAY + 61_000);
+    }
+
+    let j0_kept = written(&world)["cloudRuns"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|r| r["job"].as_str() == Some("job_0")));
+
+    // Reconnect offline_drive and expose a job of `sch_2` at `t0` on the wire to prove `fired-jobs?since=` never passed J0.
+    std::fs::create_dir_all(&offline_drive).unwrap();
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_2"), String::from("job_at_t0"), t0));
+        state.jobs.insert(String::from("job_at_t0"), json!("completed"));
+    }
+    pass(&world, &mut rt, 61_000);
+    let since_never_passed_j0 = written(&world)["cloudRuns"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|r| r["job"].as_str() == Some("job_at_t0")));
+    let j0_delivered =
+        std::fs::read(offline_drive.join(".codepuppy/runs/job_0/artifacts/paid_first.md")).ok().as_deref()
+            == Some(REPORT);
+
+    assert_eq!((j0_kept, since_never_passed_j0, j0_delivered), (true, true, true));
 }

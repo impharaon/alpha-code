@@ -1805,13 +1805,12 @@ impl AutomationService {
         changed
     }
 
-    /// From when on the cloud is asked for the runs it made for `account`: the first that is not settled, or behind
-    /// the last. It names only so many at a time, so one that never will be holds up the later ones for some days
-    /// at most.
+    /// From when on the cloud is asked for the runs it made for `account`: never passing any unsettled run
+    /// (`!run.is_settled()`), else from the latest settled run or [`LOOKS_BACK_MILLIS`] back.
     pub fn cloud_runs_since(&self, account: &AccountId, now: UtcTimestamp) -> UtcTimestamp {
         let runs = || self.cloud_runs_of(account);
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
-        let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
+        let open = runs().filter(|run| !run.is_settled()).map(|run| run.at).min();
         let last = runs().map(|run| run.at).max();
         let earliest_attempt = self
             .document
@@ -1937,9 +1936,10 @@ impl AutomationService {
     fn prune_cloud_runs(&mut self) {
         let ids: Vec<_> = self.document.tasks.iter().map(|entry| entry.task.id.clone()).collect();
         for id in ids {
-            let mut excess = self.cloud_history(&id).count().saturating_sub(MAX_HISTORY_PER_AUTOMATION);
+            let settled = self.cloud_history(&id).filter(|run| run.is_settled()).count();
+            let mut excess = settled.saturating_sub(MAX_HISTORY_PER_AUTOMATION);
             self.document.cloud_runs.retain(|run| {
-                let goes = excess > 0 && run.automation == id && run.state.is_terminal();
+                let goes = excess > 0 && run.automation == id && run.is_settled();
                 excess -= usize::from(goes);
                 !goes
             });

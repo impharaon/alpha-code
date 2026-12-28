@@ -706,6 +706,26 @@ fn an_installation_that_does_not_end_is_not_said_to_have() {
     assert_eq!((told, again, engine.has_ended(LONG)), (EndState::StillThere, EndState::StillThere, EndState::Ended));
 }
 
+/// The shell runs, and the system says nothing of it as its engine is closed. It is kept, and told to end again.
+#[test]
+fn a_shell_the_system_says_nothing_of_is_not_said_to_have_ended() {
+    let bench = Bench::new("unsaid", STAYS);
+    let engine = bench.engine();
+    let lease = ask(&engine, bench.command("brew", &["list"])).unwrap();
+    let mut shell = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    assert!(engine.bind(&lease.execution_id, shell.id()));
+    let told = {
+        let _unsaid = crate::process::unsaid::Unsaid::of(shell.id(), crate::process::unsaid::What::All);
+        engine.close(PackageStop::EngineDisconnected);
+        engine.has_ended(LONG)
+    };
+    let again = engine.has_ended(LONG);
+    let has_gone = shell.try_wait().unwrap().is_some();
+    shell.kill().ok();
+    shell.wait().unwrap();
+    assert_eq!((told, again, has_gone), (EndState::Unknown, EndState::Ended, true));
+}
+
 /// What RubyGems has in a folder it installs into (`Gem::REPOSITORY_SUBDIRECTORIES`).
 const IN_GEMS: [&str; 7] = ["build_info", "cache", "doc", "extensions", "gems", "plugins", "specifications"];
 

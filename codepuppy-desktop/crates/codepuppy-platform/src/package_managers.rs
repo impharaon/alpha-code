@@ -351,14 +351,9 @@ impl EnginePackageManagers {
             ledger.is_open = false;
             ledger.awaited.clear();
             let ended = std::mem::take(&mut ledger.executions);
-            let shells: Vec<_> = ended
-                .values()
-                .filter_map(|execution| {
-                    let (id, group) = execution.shell.as_ref()?;
-                    id.running()?;
-                    Some(group.clone())
-                })
-                .collect();
+            // What a shell that has ended left running is the user's.
+            let bound = ended.values().filter_map(|execution| execution.shell.as_ref());
+            let shells: Vec<_> = bound.filter(|(id, _)| !id.has_ended()).map(|(_, group)| group.clone()).collect();
             ledger.running += shells.len();
             (ended, shells, ledger.service.take())
         };

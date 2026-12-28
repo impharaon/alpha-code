@@ -24,6 +24,7 @@ use codepuppy_contracts::primitives::Redacted;
 
 use super::{Claim, Grant, Refusal};
 use crate::fs_identity::canonical_path;
+use crate::process::{ProcessBirth, process_birth};
 
 type Port = u32;
 type CfRef = *const c_void;
@@ -350,9 +351,12 @@ impl ProcessIdentity {
         Some(Self { pid, start: started(pid)? })
     }
 
-    /// Its number, as long as it runs.
-    pub fn running(&self) -> Option<u32> {
-        u32::try_from(self.pid).ok().filter(|_| started(self.pid) == Some(self.start))
+    /// Whether it has ended for certain. One the system says nothing of now may still run.
+    pub fn has_ended(&self) -> bool {
+        started(self.pid).map_or_else(
+            || u32::try_from(self.pid).is_ok_and(|pid| process_birth(pid) == ProcessBirth::Ended),
+            |start| start != self.start,
+        )
     }
 
     /// Whether the process that knocked descends from this one, and is still the program that did.
@@ -372,6 +376,10 @@ impl ProcessIdentity {
 }
 
 fn started(pid: c_int) -> Option<u64> {
+    #[cfg(test)]
+    if u32::try_from(pid).is_ok_and(|pid| crate::process::unsaid::is_unsaid(pid, crate::process::unsaid::What::All)) {
+        return None;
+    }
     let mut usage = [0_u64; USAGE_WORDS];
     // SAFETY: the buffer is as large as the structure this flavour writes.
     let read = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) };

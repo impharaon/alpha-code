@@ -318,7 +318,7 @@ impl WorkspaceScope {
     /// The data root was emptied, and which folder the windows went to last goes with it, as do the projects.
     pub(super) fn forget_last_folder(&self) {
         self.service.take_unstored_folder();
-        self.projects.take_unstored();
+        self.projects.forget();
     }
 
     /// Nothing was removed: `window` finds `page`, which a clear took from it, in the folder it left meanwhile.
@@ -785,40 +785,36 @@ impl HostCore {
         attached
     }
 
-    /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll.
-    fn store_last_folder(&mut self) {
-        let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
-        let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
+    /// [`Self::store_kept`] for the folder opened last, where the next start goes on, and for the projects the user
+    /// opened or closed, which its engines are made from.
+    pub(super) fn store_folders(&mut self) -> bool {
+        let now = self.kernel.clock.monotonic();
+        let WorkspaceScope { service, projects, app_state, kept, .. } = &mut self.workspace;
+        if !kept.folders.is_to_write(now, |()| !service.owes_folder() && !projects.owes()) {
+            return false;
+        }
+        let (service, projects, store) = (Arc::clone(service), projects.clone(), app_state.clone());
         let write = move || -> Settle<WorkspaceScope> {
-            // One that cannot be stored leaves the next start without a folder.
-            let state = store.update(AppStateCommand::SetLastActiveWorkspace(stored));
+            let last = service.take_unstored_folder().map(|folder| {
+                let stored = store.update(AppStateCommand::SetLastActiveWorkspace(folder.clone()));
+                stored.map_err(|_| service.keep_unstored_folder(folder))
+            });
+            let is_stored = projects.store() && !matches!(last, Some(Err(())));
             Box::new(move |own, _, _| {
-                if let Ok(state) = state {
+                if let Some(Ok(state)) = last {
                     own.folders.know(state.recent_workspaces);
                 }
+                own.kept.folders.ended(now, is_stored.then_some(()));
                 None
             })
         };
-        if self.submit(folder_job(write).by_itself()).is_err() {
-            self.workspace.service.keep_unstored_folder(folder);
+        // One the lane has no room for is offered with the next poll.
+        let write = folder_job(write).lost_untold().by_itself();
+        if self.submit(write.if_lost(|own, _, _| own.kept.folders.not_begun())).is_err() {
+            return false;
         }
-    }
-
-    /// The same for the projects the user opened or closed: the engines of the next start are made from them.
-    fn store_projects(&mut self) {
-        let (projects, changes) = (self.workspace.projects.clone(), self.workspace.projects.take_unstored());
-        if changes.is_empty() {
-            return;
-        }
-        let stored = changes.clone();
-        let write = move || -> Settle<WorkspaceScope> {
-            projects.store(&stored);
-            nothing()
-        };
-        if self.submit(folder_job(write).draws_what_it_says().by_itself()).is_err() {
-            self.workspace.projects.keep_unstored(changes);
-        }
+        self.workspace.kept.folders.begins();
+        true
     }
 
     /// Brings every window that shows the chats and is in no folder into the default one, so that nobody has to
@@ -1395,7 +1391,6 @@ impl HostCore {
         // A file that is edited keeps what was typed in it, for when the window is back in its folder.
         self.own::<WorkspaceScope>().type_for_page(window);
         self.workspace.service.last_folder_is(directory.clone());
-        self.store_last_folder();
         self.workspace.show_only(window, workspace.clone());
         let Some(state) = self.windows.get_mut(&window) else { return };
         let directory_entered = directory.clone();
@@ -1560,11 +1555,9 @@ impl HostCore {
         self.workspace.sync_roots();
         if !outcome.closed.is_empty() {
             self.workspace.service.folder_closed(&chat.directory);
-            self.store_last_folder();
         }
         if !self.workspace.service.is_attached(&closed) {
             self.workspace.projects.close(chat.directory);
-            self.store_projects();
         }
         if let Some(state) = self.windows.get_mut(&window) {
             state.chat = None;
@@ -1878,8 +1871,6 @@ impl HostCore {
     /// Has what the terminals wrote since drawn and looks at the folder of every window that shows the
     /// workspace page for the first time.
     pub(super) fn poll_workspaces(&mut self) {
-        self.store_last_folder();
-        self.store_projects();
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
@@ -3238,6 +3229,58 @@ mod tests {
         let sidebar = restarted.app_state().unwrap().state().sidebar;
         assert!(sidebar.is_closed, "the earlier sidebar close is written with the next change: {sidebar:?}");
         assert_eq!(sidebar.zoom, Some(120), "and the next change is written too: {sidebar:?}");
+    }
+
+    /// The disk takes nothing while the user closes a project and opens another one. Both are put on record as soon as
+    /// it does, later in this run or as it ends, and the next run starts from that.
+    #[test]
+    fn a_project_closed_while_the_disk_refuses_is_closed_in_the_next_run_and_the_one_opened_since_is_open() {
+        for is_ended in [false, true] {
+            let data = Arc::new(Folder::new("projects-refused", &[]));
+            let (closed, opened) = (Folder::new("project-closed", &[]), Folder::new("project-opened", &[]));
+            let clock = Arc::new(codepuppy_contracts::ports::ManualClock::default());
+            let host = host_over(&data, None, |environment| environment.clock = clock.clone());
+            let window = host.open_window(Surface::Workspace).window();
+            let act = |action| {
+                host.workspace_action(window, action).unwrap();
+                settle(&host);
+            };
+            let open =
+                |folder: &Folder| act(WorkspaceAction::OpenDirectory { path: folder.directory().as_str().into() });
+            let projects = |host: &DesktopHost| {
+                let projects = host.core.borrow().workspace.projects.clone();
+                [&closed, &opened].map(|folder| projects.holds(&folder.directory()))
+            };
+            let may = |mode: &str| {
+                let script = "chmod \"$1\" root/state root/state/fence";
+                run_tool("/bin/sh", &["-c", script, "sh", mode], &data.0);
+            };
+            open(&closed);
+            may("500");
+            act(WorkspaceAction::CloseWorkspace);
+            open(&opened);
+            // Nothing is asked of the disk again at once, and nobody is told.
+            host.poll_background();
+            let now = (host.pending_background_jobs(), host.job_error(window), projects(&host));
+            may("700");
+            if is_ended {
+                host.shutdown(LONG);
+            } else {
+                clock.advance_millis(5_000);
+                settle(&host);
+            }
+            drop(host);
+
+            let next = host_over(&data, None, |_| {});
+            let window = next.open_window(Surface::Workspace).window();
+            settle(&next);
+            let begins_in = next.chat(window).map(|chat| chat.directory);
+            assert_eq!(
+                (projects(&next), begins_in, now),
+                ([false, true], Some(opened.directory()), (0, None, [false, true])),
+                "is_ended: {is_ended}",
+            );
+        }
     }
 
     #[test]

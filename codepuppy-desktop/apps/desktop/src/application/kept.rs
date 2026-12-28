@@ -93,6 +93,6 @@ impl HostCore {
     /// lane, which takes [none](super::receipts::Job::by_itself) while a clear empties the data root. What cannot be written stays due, and is only not there after a
     /// restart, which nobody is told.
     pub(super) fn store_kept(&mut self) -> bool {
-        self.store_unsent() | self.store_unsaved()
+        self.store_unsent() | self.store_unsaved() | self.store_folders()
     }
 }

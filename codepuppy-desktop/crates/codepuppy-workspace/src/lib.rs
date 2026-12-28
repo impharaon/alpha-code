@@ -365,12 +365,17 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         (first.unstored, first.settled) = (Some(Some(folder)), true);
     }
 
+    /// Whether the last folder is another one than the stored one.
+    pub fn owes_folder(&self) -> bool {
+        self.first().unstored.is_some()
+    }
+
     /// What is to be stored as the last folder, once for each change.
     pub fn take_unstored_folder(&self) -> Option<Option<CanonicalDirectory>> {
         self.first().unstored.take()
     }
 
-    /// `folder` could not be handed over to be stored; a later one is not overwritten.
+    /// `folder` could not be stored; a later one is not overwritten.
     pub fn keep_unstored_folder(&self, folder: Option<CanonicalDirectory>) {
         self.first().unstored.get_or_insert(folder);
     }

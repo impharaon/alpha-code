@@ -9,17 +9,23 @@ use crate::application::kept::Kept;
 pub(super) struct KeptFiles {
     store: UnsavedFilesStore,
     files: Kept<UnsavedFiles>,
+    /// The folder opened last and the projects ([`HostCore::store_folders`]). What is not there yet they say
+    /// themselves.
+    pub(super) folders: Kept<()>,
 }
 
 impl KeptFiles {
     pub(super) fn start(store: UnsavedFilesStore) -> Self {
-        Self { store, files: Kept::default() }
+        let mut folders = Kept::default();
+        folders.known(());
+        Self { store, files: Kept::default(), folders }
     }
 }
 
 impl WorkspaceScope {
     pub(in crate::application) fn unsaved_is_due(&mut self) {
         self.kept.files.is_due();
+        self.kept.folders.is_due();
     }
 
     /// The data root may have been emptied or not: what was typed is written again, if there is anything.

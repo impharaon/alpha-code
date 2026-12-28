@@ -814,7 +814,7 @@ impl World {
                     }
                     sent(next, unknown());
                 });
-                let is_gone = !self.runs(engine) && !job.is_stale;
+                let is_gone = !self.runs(engine);
                 if (is_gone || self.runs(engine) && self.fence_taken_back) && !job.arrived {
                     // It is looked at right before the message leaves.
                     let turned_back = PromptReceipt::held_back(HeldBack::OldFence);

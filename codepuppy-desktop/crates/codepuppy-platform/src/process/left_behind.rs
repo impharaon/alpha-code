@@ -22,6 +22,11 @@ use crate::subprocess::{RunOutput, ToolRun, run};
 /// The most a look at the system may print: the command lines of everything this user runs.
 const PRINTED_CAP: usize = 16 * 1024 * 1024;
 
+/// How often, and after how long, one is asked for again whose command line was not told. Of a process that goes on the
+/// system tells it again after a millisecond or two; one that ends just then never says it.
+#[cfg(any(unix, test))]
+const ASKED_AGAIN: (usize, Duration) = (20, Duration::from_millis(5));
+
 /// The leader of a tree this computer runs, as another process finds it again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,12 +125,14 @@ fn marked_leaders(mark: &str) -> Option<Vec<u32>> {
     }
     #[cfg(unix)]
     {
-        let printed = print(Path::new("/bin/ps"), &["xww", "-o", "pid=,ppid=,pgid=,stat=,command="])?;
-        if !printed.status.success() {
-            return None;
-        }
-        let rows = String::from_utf8_lossy(&printed.stdout);
-        Some(rows.lines().filter_map(|line| marked(line.trim(), mark, own)).collect())
+        let list = |of: &[&str]| {
+            let (all, some) = (["xww", "-o", ROW], ["-ww", "-o", ROW, "-p", &of.join(",")]);
+            let printed = print(Path::new("/bin/ps"), if of.is_empty() { &all[..] } else { &some[..] })?;
+            // It fails where none of those it is asked for is there any more.
+            let is_said = printed.status.success() || !of.is_empty();
+            is_said.then(|| String::from_utf8_lossy(&printed.stdout).into_owned())
+        };
+        leaders(list, mark, own)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -134,15 +141,42 @@ fn marked_leaders(mark: &str) -> Option<Vec<u32>> {
     }
 }
 
-/// A row of `ps -o pid=,ppid=,pgid=,stat=,command=`, if it is of a live leader with `mark` that `own` did not start.
+/// What is asked of every process.
+#[cfg(unix)]
+const ROW: &str = "pid=,ppid=,pgid=,stat=,command=";
+
+/// The live leaders with `mark` that `own` did not start, by the rows `list` prints: of all, or of those it is given.
+/// `None` when it does not say.
 #[cfg(any(unix, test))]
-fn marked(row: &str, mark: &str, own: u32) -> Option<u32> {
-    let mut fields = row.split_whitespace();
-    let (pid_str, parent, group, stat) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
-    if pid_str != group || parent == own.to_string() || stat.starts_with('Z') || !row.contains(mark) {
-        return None;
+fn leaders(list: impl Fn(&[&str]) -> Option<String>, mark: &str, own: u32) -> Option<Vec<u32>> {
+    let (mut found, mut rows) = (Vec::new(), list(&[])?);
+    for _ in 0..ASKED_AGAIN.0 {
+        let of: Vec<_> = rows.lines().filter_map(|row| leader(row, own)).collect();
+        let marked = of.iter().filter(|(_, command)| command.contains(mark));
+        found.extend(marked.filter_map(|(pid, _)| pid.parse::<u32>().ok()));
+        // Where the system does not tell the command line `ps` has the name of the program in its place, in brackets.
+        let untold: Vec<_> = of.iter().filter(|(_, command)| command.starts_with('(')).map(|(pid, _)| *pid).collect();
+        if untold.is_empty() {
+            break;
+        }
+        std::thread::sleep(ASKED_AGAIN.1);
+        rows = list(&untold)?;
     }
-    pid_str.parse().ok()
+    Some(found)
+}
+
+/// The id and the command line of the row of a live leader that `own` did not start.
+#[cfg(any(unix, test))]
+fn leader(row: &str, own: u32) -> Option<(&str, &str)> {
+    let mut rest = row.trim();
+    let mut field = || {
+        let (field, behind) = rest.split_once(char::is_whitespace)?;
+        rest = behind.trim_start();
+        Some(field)
+    };
+    let (pid, parent, group, stat) = (field()?, field()?, field()?, field()?);
+    let is_one = pid == group && parent != own.to_string() && !stat.starts_with('Z');
+    is_one.then_some((pid, rest))
 }
 
 fn print(program: &Path, args: &[&str]) -> Option<RunOutput> {
@@ -202,12 +236,44 @@ mod tests {
         assert_eq!(started_with(&mark), Some(Vec::new()));
         between.wait().unwrap();
 
-        let row = |fields: &str| marked(&format!("{fields} node --eval // {mark}\\012"), &mark, 7);
+        let row = |fields: &str| {
+            let found = leaders(|_| Some(format!("{fields} node --eval // {mark}\\012")), &mark, 7);
+            found.unwrap().first().copied()
+        };
         assert_eq!(row("41 1 41 S"), Some(41));
         assert_eq!(row("42 41 41 S"), None, "the leader ends it");
         assert_eq!(row("43 7 43 S"), None, "this process started it");
         assert_eq!(row("44 1 44 Z"), None, "it has ended");
-        assert_eq!(marked("45 1 45 S node --eval // codepuppy-test:other", &mark, 7), None);
+        let other = |_: &[&str]| Some(String::from("45 1 45 S node --eval // codepuppy-test:other"));
+        assert_eq!(leaders(other, &mark, 7), Some(Vec::new()));
+    }
+
+    /// For a moment macOS does not tell the command line of a process that runs all the while (`EIO` of
+    /// `KERN_PROCARGS2`), and `ps` prints the name of the program instead. The rows are those of an engine and of two
+    /// others on 2026-12-28, 37 ms apart, with the group and the parent an engine has that was left behind. It is found.
+    #[test]
+    fn one_whose_command_line_is_not_told_at_once_is_asked_for_again() {
+        const MARK: &str = "codepuppy-root:cbe608e03d32ef2a7134aa7470ffc479";
+        let told =
+            format!("15447 1 15447 S    /usr/local/bin/bun --eval // {MARK}\\012// Engine end of the private pipe");
+        let first = "15447 1 15447 S    (bun)\n15759 1 15759 S    (sleep)\n15767 14554 15767 R    (ps)\n";
+        let asked = Cell::new(0);
+        let found = leaders(
+            |of| {
+                asked.set(asked.get() + 1);
+                match of {
+                    [] => Some(first.to_owned()),
+                    // The other two have ended.
+                    ["15447", "15759", "15767"] => Some(told.clone()),
+                    _ => panic!("{of:?}"),
+                }
+            },
+            MARK,
+            7,
+        );
+        assert_eq!((found, asked.get()), (Some(vec![15447]), 2));
+        // Whatever goes on not saying it is none of ours, and holds nobody up.
+        assert_eq!(leaders(|_| Some(String::from("46 1 46 ?E   (Other)")), MARK, 7), Some(Vec::new()));
     }
 
     /// Only the process that was noted is ended. One that has its id now and was started even a tick or

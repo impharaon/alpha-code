@@ -346,8 +346,6 @@ pub enum SendState {
     #[default]
     Empty,
     Ready,
-    /// It is being found out whether the last message arrived.
-    Checking,
     /// An answer is being written, and a press stops it.
     Running,
     /// It is being stopped.
@@ -402,9 +400,7 @@ impl Part for SendButton {
             SendState::Empty => (palette.inset_background, sign(&ARROW_UP, palette.text_muted)),
             SendState::Ready => (palette.send, sign(&ARROW_UP, palette.text_on_accent)),
             SendState::Running => (palette.text_primary, sign(&STOP, palette.canvas)),
-            SendState::Checking | SendState::Stopping => {
-                (palette.inset_background, draw.loader(14.0, palette.text_muted))
-            }
+            SendState::Stopping => (palette.inset_background, draw.loader(14.0, palette.text_muted)),
         };
         let button = row()
             .key(&*self.key)
@@ -427,7 +423,7 @@ impl Part for SendButton {
                 button.press_scale(0.94).press_on_return().on_press(press)
             }
             (SendState::Running, Some(press)) => button.press_scale(0.94).press_on_return().on_press(press),
-            (SendState::Checking | SendState::Stopping, _) => button.busy(true).aria_disabled(true),
+            (SendState::Stopping, _) => button.busy(true).aria_disabled(true),
             _ => button.aria_disabled(true),
         }
     }

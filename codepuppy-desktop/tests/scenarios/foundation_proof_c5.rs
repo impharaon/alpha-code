@@ -613,8 +613,8 @@ impl Machine {
 
     /// How many processes of this machine run this engine.
     fn engine_processes(&self) -> usize {
-        let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
-        String::from_utf8_lossy(&listed.stdout).matches(self.entry.to_str().unwrap()).count()
+        let entry = self.entry.to_str().unwrap();
+        support::command_lines().iter().map(|line| line.matches(entry).count()).sum()
     }
 }
 

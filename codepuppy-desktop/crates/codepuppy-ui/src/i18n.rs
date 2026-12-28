@@ -2650,7 +2650,6 @@ messages! {
     ComposerModelFailed = "composer.model.failed" { zh: "模型读取失败", en: "Model read failed" }
     ComposerStop = "composer.stop" { zh: "停止生成", en: "Stop generating" }
     ComposerStopping = "composer.stopping" { zh: "正在停止", en: "Stopping" }
-    ComposerVerifying = "composer.verifying" { zh: "正在核实", en: "Checking" }
     ComposerContextUsage = "composer.context" { zh: "上下文用量 {}%", en: "Context usage {}%" }
     ComposerFolderTitle = "composer.folder.title" { zh: "工作区", en: "Workspace" }
     ComposerFolderChoose = "composer.folder.choose" { zh: "选择工作区", en: "Choose a workspace" }

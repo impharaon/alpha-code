@@ -324,3 +324,7 @@ path = "../../tests/scenarios/packaged_recovery.rs"
 [[test]]
 name = "packaged_services"
 path = "../../tests/scenarios/packaged_services.rs"
+
+[[test]]
+name = "packaged_models"
+path = "../../tests/scenarios/packaged_models.rs"

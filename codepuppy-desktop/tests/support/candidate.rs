@@ -178,6 +178,11 @@ impl HeldAnswer {
         assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": says(text) })), json!(true), "{text}");
     }
 
+    /// The next piece as it is.
+    pub fn give(&self, chunk: &Value) {
+        assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": chunk.to_string() })), json!(true));
+    }
+
     pub fn end(self) {
         self.end_with(ends("stop"));
     }
@@ -485,6 +490,12 @@ impl Gateway {
     pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
         let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
         serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
+    }
+
+    /// The model answers with `chunks` as they are.
+    pub fn answers_next(&self, chunks: &[Value]) {
+        let events: Vec<_> = chunks.iter().map(Value::to_string).chain([String::from("[DONE]")]).collect();
+        self.reach.ask("answer", json!({ "events": events }));
     }
 
     /// The model says `text`, and that what it was asked with came to `tokens`.

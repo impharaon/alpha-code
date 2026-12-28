@@ -6,7 +6,8 @@
 //! `testdata/generate-local-imports.ts`. What the converter hands over is judged as any other
 //! ([`ConvertedPlugin::accept`]) and waits for the user's consent. A credential the file carries is
 //! left out of the package: only its name comes along (ADR-024#inheritance). The converter looks for one among
-//! the variables and headers of a server only; those among its arguments are found here ([`arguments`]).
+//! the variables and headers of a server only; those among its arguments are found here ([`arguments`]). And the id
+//! under which one is asked for is by the server it goes to ([`reached_by`]), where the converter's is by its name.
 
 mod arguments;
 
@@ -234,16 +235,7 @@ fn convert_inner(path: &str, file: LocalFile) -> Result<ConvertedLocal, (LocalFi
     let source = json!({ "kind": "folder", "locator": path, "entryName": name });
     let id = Sha256Digest::hash_bytes(canonical_json(&source).as_bytes()).to_hex();
     let titled = made.entries.iter().any(|entry| entry["kind"] != "skill" && entry.get("display").is_some());
-    let tree: Vec<Value> = made
-        .files
-        .iter()
-        .map(|(path, content)| {
-            let digest = Sha256Digest::hash_bytes(content).to_hex();
-            let mode = if runs.contains(path) { 0o755 } else { 0o644 };
-            json!({ "kind": "file", "path": path, "mode": mode, "bytes": content.len(), "digest": format!("sha256:{digest}") })
-        })
-        .collect();
-    let digest = package_content_digest(&archive_tree(&tree).map_err(|_| (LocalFileRefusal::Unreadable, None))?);
+    let (tree, digest) = listed(&made.files, &runs).ok_or((LocalFileRefusal::Unreadable, None))?;
     let definition = json!({
         "schema": "codepuppy.plugin-package.v2",
         "id": format!("local:{}", id.get(..32).unwrap_or(&id)),
@@ -255,7 +247,7 @@ fn convert_inner(path: &str, file: LocalFile) -> Result<ConvertedLocal, (LocalFi
         "source": source,
         "materialization": "copy",
         "tree": tree,
-        "treeDigest": format!("sha256:{}", digest.digest().to_hex()),
+        "treeDigest": digest,
         "entries": made.entries,
         "secrets": made.needs,
         "options": {},
@@ -263,6 +255,18 @@ fn convert_inner(path: &str, file: LocalFile) -> Result<ConvertedLocal, (LocalFi
         "diagnostics": made.diagnostics,
     });
     Ok(ConvertedLocal { plugin: ConvertedPlugin { definition, files: made.files }, secrets: made.extracted })
+}
+
+/// `files` as the definition of their package lists them, those of `runs` as programs, with the digest of all.
+fn listed(files: &BTreeMap<String, Vec<u8>>, runs: &BTreeSet<String>) -> Option<(Vec<Value>, String)> {
+    let nodes = files.iter().map(|(path, content)| {
+        let digest = Sha256Digest::hash_bytes(content).to_hex();
+        let mode = if runs.contains(path) { 0o755 } else { 0o644 };
+        json!({ "kind": "file", "path": path, "mode": mode, "bytes": content.len(), "digest": format!("sha256:{digest}") })
+    });
+    let tree: Vec<Value> = nodes.collect();
+    let digest = package_content_digest(&archive_tree(&tree).ok()?).digest().to_hex();
+    Some((tree, format!("sha256:{digest}")))
 }
 
 fn strip_md_ext(rel: &str, fallback: &str) -> String {
@@ -425,6 +429,21 @@ fn with_needs(parts: Vec<Value>, needs: &[Value]) -> Vec<Value> {
         pieces.collect()
     });
     parts.collect()
+}
+
+/// What the credentials of `server` go to: its address and that of its sign-in, or the command that starts it and
+/// where. A credential that is written out there says nothing of that.
+fn reached_by(server: &Map<String, Value>) -> String {
+    let without = |text: &str, written: &[Written]| replaced(text, written, |_| String::from("\0"));
+    let command = ["command", "args"].into_iter().filter_map(|field| server.get(field));
+    let command = command.flat_map(|said| said.as_array().map_or(std::slice::from_ref(said), Vec::as_slice));
+    let command: Vec<&str> = command.filter_map(Value::as_str).collect();
+    let started: Vec<String> =
+        command.iter().zip(written_out(&command)).map(|(part, written)| without(part, &written)).collect();
+    let sign_in = server.get("oauth").and_then(|oauth| oauth.get("authorizationServerUrl"));
+    let addresses = [server.get("url"), sign_in].map(|address| address.and_then(Value::as_str));
+    let addresses = addresses.map(|address| address.map(|text| without(text, &written_in_value(text, "url"))));
+    json!([addresses, started, server.get("cwd")]).to_string()
 }
 
 /// Takes the credentials out of what `document` says at `pointer` of a server that cannot run: nobody is asked
@@ -647,6 +666,8 @@ struct Made {
 /// Where a value of an MCP server is, for the credential it may be.
 struct Field<'a> {
     component: &'a str,
+    /// What its server is [reached by](reached_by).
+    server: &'a str,
     file: &'a str,
     pointer: String,
     sensitive: bool,
@@ -883,9 +904,11 @@ impl Made {
         Ok(provider)
     }
 
-    /// The need for the credential `label` of a server, which `field` holds.
+    /// The need for the credential `label` of a server, which `field` holds. What the user enters for it is kept under
+    /// its id and given to whoever has that, so another server under the same name has another one.
     fn need(&mut self, label: &str, field: &Field, raw_value: Option<Redacted<String>>) -> Value {
-        let id = Sha256Digest::hash_bytes(format!("{}\0{label}", field.component).as_bytes()).to_hex();
+        let id = format!("{}\0{}\0{label}", field.component, field.server);
+        let id = Sha256Digest::hash_bytes(id.as_bytes()).to_hex();
         let id = format!("need_{}", id.get(..16).unwrap_or(&id));
         let target = json!({ "file": field.file, "pointer": field.pointer });
         let known = self.needs.iter_mut().find(|need| need["id"] == id.as_str());
@@ -1159,7 +1182,9 @@ impl Made {
                 entry["timeouts"][field] = milliseconds;
             }
         }
-        let field = |pointer: String, sensitive: bool| Field { component: &id, file, pointer, sensitive };
+        let reached = reached_by(value);
+        let field =
+            |pointer: String, sensitive: bool| Field { component: &id, server: &reached, file, pointer, sensitive };
 
         let kind_is = |known: &[&str]| kind.is_none_or(|kind| kind.as_str().is_some_and(|kind| known.contains(&kind)));
         let is_local = string(value, "type") == Some("local");
@@ -1497,6 +1522,29 @@ mod tests {
         notices.into_iter().map(|notice| (notice.path, notice.message)).collect()
     }
 
+    /// `plugin` with the ids the kernel gives to what it asks for: it goes by the name of a server alone.
+    fn with_ids_of_the_kernel(mut plugin: ConvertedPlugin) -> ConvertedPlugin {
+        let needs = plugin.definition["secrets"].as_array().unwrap().clone();
+        let ids: Vec<(String, String)> = needs
+            .iter()
+            .map(|need| {
+                let [id, component, label] = ["id", "componentId", "label"].map(|field| need[field].as_str().unwrap());
+                let of_kernel = Sha256Digest::hash_bytes(format!("{component}\0{label}").as_bytes()).to_hex();
+                (id.to_owned(), format!("need_{}", &of_kernel[..16]))
+            })
+            .collect();
+        let renamed =
+            |text: &str| ids.iter().fold(text.to_owned(), |text, (id, of_kernel)| text.replace(id, of_kernel));
+        if ids.is_empty() {
+            return plugin;
+        }
+        plugin.definition = serde_json::from_str(&renamed(&plugin.definition.to_string())).unwrap();
+        plugin.files.values_mut().for_each(|file| *file = renamed(std::str::from_utf8(file).unwrap()).into_bytes());
+        let (tree, digest) = listed(&plugin.files, &BTreeSet::new()).unwrap();
+        (plugin.definition["tree"], plugin.definition["treeDigest"]) = (tree.into(), digest.into());
+        plugin
+    }
+
     #[test]
     fn a_file_becomes_the_package_the_kernels_own_converter_makes_of_it() {
         let golden = golden();
@@ -1506,7 +1554,7 @@ mod tests {
                 (_, Some(agent)) => LocalFile::Agent(bytes(agent)),
                 _ => LocalFile::Skill { files: files(&sample["skill"]), programs: BTreeSet::new() },
             };
-            let mut plugin = convert(sample["path"].as_str().unwrap(), file).unwrap();
+            let mut plugin = with_ids_of_the_kernel(convert(sample["path"].as_str().unwrap(), file).unwrap());
             // The kernel has no word for what it leaves in a configuration.
             let left = "Only the MCP servers of this file are imported";
             plugin.definition["diagnostics"].as_array_mut().unwrap().retain(|note| note["message"] != left);
@@ -1516,6 +1564,44 @@ mod tests {
             assert_eq!(canonical_json(&plugin.definition), canonical_json(&sample["definition"]), "{name}");
             assert_eq!(plugin.files, files(&sample["files"]), "{name}");
             plugin.accept().unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        }
+    }
+
+    /// What the user enters is kept under the id of what it was asked for as, so that says which server it is for: one at
+    /// another address, with another sign-in, or started by another command or elsewhere is another one. A credential
+    /// that is written out there is not part of it, nor is anything else the file says.
+    #[test]
+    fn what_is_asked_for_is_for_one_server_and_not_for_its_name() {
+        let asked = |server: &Value| -> Vec<String> {
+            let file = LocalFile::Servers(json!({ "mcpServers": { "notes": server } }));
+            let secrets = convert("/p/mcp.json", file).unwrap().definition["secrets"].take();
+            secrets.as_array().unwrap().iter().map(|need| need["id"].as_str().unwrap().to_owned()).collect()
+        };
+        let remote = |url: &str, sign_in: &str, secret: &str| {
+            let oauth = json!({ "clientSecret": secret, "authorizationServerUrl": sign_in });
+            json!({ "url": url, "headers": { "X-Api-Key": secret }, "oauth": oauth, "note": secret })
+        };
+        let local = |args: &[&str], cwd: &str, secret: &str| json!({ "command": "node", "args": args, "cwd": cwd, "env": { "NOTES_TOKEN": secret, "MODE": secret } });
+        let first = remote("https://me:FAKE-1@a.example/mcp", "https://a.example/login", "FAKE-1");
+        assert_eq!(asked(&first).len(), 3);
+        assert_eq!(
+            asked(&first),
+            asked(&remote("https://me:FAKE-2@a.example/mcp", "https://a.example/login", "FAKE-2"))
+        );
+        for other in [
+            remote("https://me:FAKE-1@b.example/mcp", "https://a.example/login", "FAKE-1"),
+            remote("https://me:FAKE-1@a.example/mcp", "https://b.example/login", "FAKE-1"),
+        ] {
+            assert!(asked(&first).iter().zip(asked(&other)).all(|(first, other)| *first != other), "{other}");
+        }
+        let first = local(&["notes.js", "--token", "FAKE-1"], "/a", "FAKE-1");
+        assert_eq!(asked(&first).len(), 2);
+        assert_eq!(asked(&first), asked(&local(&["notes.js", "--token", "FAKE-2"], "/a", "FAKE-2")));
+        for other in [
+            local(&["other.js", "--token", "FAKE-1"], "/a", "FAKE-1"),
+            local(&["notes.js", "--token", "FAKE-1"], "/b", "FAKE-1"),
+        ] {
+            assert!(asked(&first).iter().zip(asked(&other)).all(|(first, other)| *first != other), "{other}");
         }
     }
 

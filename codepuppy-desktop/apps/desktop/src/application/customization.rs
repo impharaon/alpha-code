@@ -6291,6 +6291,59 @@ mod tests {
         assert_eq!(read_raw(&sealed).unwrap(), RawReadOutcome::Missing);
     }
 
+    /// The user entered a key for one server. A file that has another server under its name by now, at another address or
+    /// started by another command, does not get it: the key is asked for again, and the one that was entered is gone.
+    /// Whatever else changes in the file costs no key.
+    #[test]
+    fn a_key_that_was_entered_for_one_server_is_given_to_no_other_of_its_name() {
+        let at = |address: &str, note: &str| json!({ "url": address, "headers": { "X-Api-Key": "FAKE-in-the-file" }, "note": note });
+        let by = |package: &str, note: &str| json!({ "command": "npx", "args": ["-y", package], "env": { "NOTES_TOKEN": "FAKE-in-the-file" }, "note": note });
+        let signs_in = |address: &str, note: &str| {
+            let oauth =
+                json!({ "clientId": "app", "clientSecret": "FAKE-in-the-file", "authorizationServerUrl": address });
+            json!({ "url": "https://notes.example/mcp", "oauth": oauth, "note": note })
+        };
+        let (a, b) = ("https://a.example/mcp", "https://b.example/mcp");
+        for (at_place, [first, noted, second]) in [
+            [at(a, "one"), at(a, "two"), at(b, "two")],
+            [by("@a/notes", "one"), by("@a/notes", "two"), by("@b/notes", "two")],
+            [signs_in(a, "one"), signs_in(a, "two"), signs_in(b, "two")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let desk = Desk::new(&format!("import-other-server-{at_place}"));
+            let mut rt = desk.start();
+            press(&mut rt, "app/customize-connectors");
+            let import = |rt: &mut Runtime<WindowShell>, server: &Value| {
+                let file = json!({ "mcpServers": { "notes": server } }).to_string();
+                import_file(rt, &desk.root.join("other-tool/mcp.json"), file.as_bytes());
+                press(rt, "customization/consent:allow");
+                assert_eq!((error(rt), imported(&desk).len()), (None, 1), "{server}");
+            };
+            let held = |rt: &Runtime<WindowShell>| -> Vec<String> {
+                let held = host(rt).core.borrow().extensions.lock().package_credentials().held();
+                held.into_iter().map(|credential| credential.value.expose_secret().clone()).collect()
+            };
+            let asks = |rt: &mut Runtime<WindowShell>| {
+                open_installed(rt);
+                press(rt, "customization/detail-options");
+                field(rt, option_input(0)).unwrap()
+            };
+
+            import(&mut rt, &first);
+            assert_eq!(asks(&mut rt), "");
+            type_text(&mut rt, option_input(0), "FAKE-typed");
+            press(&mut rt, OPTIONS_SAVE);
+            assert_eq!((error(&rt), held(&rt)), (None, vec![String::from("FAKE-typed")]));
+            import(&mut rt, &noted);
+            assert_eq!(held(&rt), ["FAKE-typed"], "it is the same server");
+            import(&mut rt, &second);
+            assert_eq!(held(&rt), Vec::<String>::new(), "{second}");
+            assert_eq!(asks(&mut rt), "", "there is none for this one yet");
+        }
+    }
+
     /// The recorded skill and agent of `testdata/local-imports.json`.
     #[test]
     fn a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is() {

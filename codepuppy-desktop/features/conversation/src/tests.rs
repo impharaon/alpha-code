@@ -755,6 +755,8 @@ fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
     ]);
     let mut rt = runtime(&props);
     press(&mut rt, "conversation/turn-msg_1:steps");
+    // Calls of one kind stand behind one line.
+    press(&mut rt, "conversation/item-task:group");
     let mut leads = |part: &str| {
         press(&mut rt, &format!("conversation/item-{part}"));
         let open = rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":open"))?;

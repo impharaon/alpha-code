@@ -22,6 +22,7 @@ mod service;
 mod tier;
 mod timeline;
 mod tool_display;
+mod tool_result;
 mod turns;
 mod unsent;
 

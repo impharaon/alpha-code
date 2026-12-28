@@ -2749,6 +2749,10 @@ messages! {
     StepWaited = "step.waited" { zh: "已等 {}", en: "Waiting {}" }
     StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
     StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
+    StepExit = "step.exit" { zh: "退出 {}", en: "Exit {}" }
+    StepWentWrong = "step.went-wrong" { zh: "工具执行失败", en: "Tool run failed" }
+    StepCopyError = "step.error.copy" { zh: "复制错误信息", en: "Copy error details" }
+    StepShowMore = "step.show-more" { zh: "显示更多", en: "Show more" }
     StepNotOpened = "step.not-opened" { zh: "没打开", en: "Couldn't open" }
     StepAllFailed = "step.failed.all" { zh: "都没成功", en: "None succeeded" }
     StepSomeFailed = "step.failed.some" { zh: "{} 次没成功", en: "{} didn't succeed" }

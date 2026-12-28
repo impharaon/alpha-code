@@ -63,6 +63,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         summary: about.map(text),
         purpose: None,
         error: None,
+        result: None,
         work_model: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
@@ -74,7 +75,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
 
 /// `card` once it failed because of `why`.
 fn failed(why: &str, card: ToolCardView) -> ToolCardView {
-    ToolCardView { status: ToolStatusView::Error, error: Some(text(why)), ..card }
+    ToolCardView { status: ToolStatusView::Error, error: Some(why.into()), ..card }
 }
 
 /// So many milliseconds that are over.
@@ -585,6 +586,39 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
     let words: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
     let behind = ["/work/weekly/todo.txt", "File not found: /work/weekly/todo.txt"];
     assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
+}
+
+/// `card` with what it gave.
+fn gave(result: StepResult, card: ToolCardView) -> ToolCardView {
+    ToolCardView { result: Some(result), ..card }
+}
+
+/// The words of what is open on the page.
+fn words(rt: &Runtime<Window>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|info| info.text).collect()
+}
+
+#[test]
+fn a_command_opens_to_what_it_wrote_and_says_the_code_it_ended_with() {
+    let done = |about: &str| card("shell", ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
+    let wrote = |text: &str, exit| StepResult::Wrote { text: text.into(), exit };
+    let call = |part: &str, card| row(part, TimelineItemView::ToolCard(card));
+    let mut rt = runtime(&chat(vec![
+        asked("msg_1", "测一下"),
+        call("ok", gave(wrote("a.txt\nb.txt", Some(0)), done("ls"))),
+        said("aside", "再测一次。"),
+        call("test", gave(wrote("3 pass\n1 fail", Some(1)), done("bun test"))),
+        said("answer", "有一条没过。"),
+    ]));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let line = |line: &str| label(&rt, &format!("conversation/item-{line}"));
+    assert_eq!([line("ok"), line("test")], ["运行 ls", "运行 bun test 退出 1"].map(text));
+    press(&mut rt, "conversation/item-ok");
+    press(&mut rt, "conversation/item-test");
+    let words = words(&rt);
+    for wanted in ["$ ls\na.txt\nb.txt", "$ bun test\n3 pass\n1 fail"] {
+        assert!(words.iter().any(|words| words == wanted), "{wanted} in {words:?}");
+    }
 }
 
 /// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.

@@ -217,8 +217,8 @@ fn steps(is_open: bool) -> Vec<Node> {
     let read = |key, object| step(key, StepIcon::Read, "读取", object).code(true);
     let failed = step("gallery/step-2", StepIcon::Terminal, "运行", "bun test --filter plan-pill").code(true);
     let failed = failed.state(TurnStepState::Failed).end(vec![say("没成功").into()]).detail(vec![
-        StepDetail::Output("$ bun test --filter plan-pill".to_owned()),
-        StepDetail::Error("error: script \"test\" exited with code 1".to_owned()),
+        StepDetail::Command { line: "bun test --filter plan-pill".to_owned(), wrote: "1 pass\n1 fail".into() },
+        StepDetail::Error("error: script \"test\" exited with code 1".into()),
         StepDetail::Origin(say("Code Puppy 内置 · 本机").into()),
     ]);
     nodes![

@@ -3,8 +3,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::StepResult;
 use codepuppy_session::timeline::{
-    HistorySnapshot, MessageRole, PartContent, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
+    HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
 };
 use codepuppy_session::tool_display::{ToolProvenance, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, InboxEvent};
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::client::{ClientTimeouts, EngineEndpoint};
 use crate::connection::DirectoryTranslator;
-use crate::session_shapes::{ToolDisplays, project_history};
+use crate::session_shapes::{ToolDisplays, project_history, project_message};
 use crate::test_support::{LoopbackServer, Reply, error, eventually};
 
 const SOON: Duration = Duration::from_secs(30);
@@ -473,7 +474,8 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
         let timeline = timeline_of(&mut projector(), events);
         let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
         let shown = &call.display;
-        (shown.summary.clone(), shown.facts.purpose.clone(), shown.facts.error.clone())
+        let why = shown.facts.error.as_ref().map(|error| error.all.to_string());
+        (shown.summary.clone(), shown.facts.purpose.clone(), why)
     };
     let some = |text: &str| Some(text.to_owned());
     let list = json!({ "command": "ls", "description": "列出文件夹里的文件" });
@@ -484,6 +486,59 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
     // What another tool calls a description is what the call is about.
     let task = json!({ "description": "查一遍数据", "prompt": "…" });
     assert_eq!(said(&call("c3", "subagent", task, None)), (String::from("查一遍数据"), None, None));
+}
+
+/// What the call `call_1` of `tool` gave with `end` as its end, live and read again from the history. Both say the same.
+fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
+    let data = |mut data: Value| {
+        data["assistantMessageID"] = json!("msg_b");
+        data["id"] = json!("call_1");
+        data
+    };
+    let events = [
+        event("evt_1", "session.tool.input.started", data(json!({ "name": tool }))),
+        event("evt_2", "session.tool.called", data(json!({ "input": input }))),
+        event("evt_3", "session.tool.success", data(end.clone())),
+    ];
+    let result = |timeline: &SessionTimeline| {
+        let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+        call.display.facts.result.clone()
+    };
+    let live = result(&timeline_of(&mut projector(), &events));
+    let mut state = end;
+    (state["status"], state["input"]) = (json!("completed"), input);
+    let part = json!({ "type": "tool", "id": "call_1", "name": tool, "time": { "created": 1, "completed": 2 }, "state": state });
+    let stored =
+        json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [part] });
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    let PartPayload::ToolCall(read) = &history[0].parts[0].payload else { panic!("{history:?}") };
+    assert_eq!(live, read.facts.result, "the same live and from the history");
+    live
+}
+
+/// `metadata` with the provenance of the engine's own `tool`.
+fn of_the_engine(tool: &str, mut metadata: Value) -> Value {
+    metadata["codepuppyDisplay"] = display("builtin", tool)["codepuppyDisplay"].clone();
+    metadata
+}
+
+/// The shapes are those of `toolResult` in `packages/core/src/tool/plugin/shell.ts`.
+#[test]
+fn a_command_gives_what_it_wrote_and_the_code_it_ended_with() {
+    let end = |metadata: Value| {
+        let content =
+            json!([{ "type": "text", "text": "3 pass\n1 fail\n" }, { "type": "text", "text": "Exit code: 1" }]);
+        json!({ "content": content, "metadata": metadata })
+    };
+    let ran = json!({ "status": "completed", "exit": 1, "truncated": false, "shellID": "sh_1" });
+    let input = json!({ "command": "bun test" });
+    let wrote = |text: &str, exit| Some(StepResult::Wrote { text: text.into(), exit });
+    let given = gave("shell", input.clone(), end(of_the_engine("shell", ran.clone())));
+    assert_eq!(given, wrote("3 pass\n1 fail\n\nExit code: 1", Some(1)));
+    // Nobody vouches for this one, whatever it calls itself.
+    let mut foreign = ran;
+    foreign["codepuppyDisplay"] = display("mcp", "shell")["codepuppyDisplay"].clone();
+    assert_eq!(gave("shell", input, end(foreign)), None);
 }
 
 /// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).

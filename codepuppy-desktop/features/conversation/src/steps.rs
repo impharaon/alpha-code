@@ -2,6 +2,7 @@
 //! line, and all of them stand behind one that says how much it was. While the turn runs that one says what it
 //! is at.
 
+use codepuppy_contracts::session::StepResult;
 use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
@@ -240,8 +241,10 @@ fn work_model_words(work: &SubagentModelView, catalog: &I18nCatalog) -> String {
 fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
     let about = card.summary.as_ref().filter(|about| !about.is_empty()).zip(known(card));
     let about = about.map(|(about, (_, does))| match does {
-        // What it wrote does not arrive here.
-        Message::StepCommand => StepDetail::Command { line: about.clone(), wrote: String::new() },
+        Message::StepCommand => {
+            let wrote = card.result.as_ref().map(|StepResult::Wrote { text, .. }| text.clone());
+            StepDetail::Command { line: about.clone(), wrote: wrote.unwrap_or_else(|| "".into()) }
+        }
         _ => StepDetail::Output(about.clone()),
     });
     let why = card.error.clone().filter(|why| !why.is_empty()).map(StepDetail::Error);
@@ -280,10 +283,17 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
         ToolStatusView::Error => (TurnStepState::Failed, Some(Message::StepFailed)),
         left @ (ToolStatusView::Unknown | ToolStatusView::NotRun) => (TurnStepState::Failed, left.left_behind()),
     };
+    let code = card.result.as_ref().and_then(|StepResult::Wrote { exit, .. }| *exit).filter(|code| *code != 0);
+    let code = code.map(|code| ChoiceLabel::from(catalog.filled(Message::StepExit, &code.to_string())));
     let model = card.work_model.as_deref().map(|work| ChoiceLabel::from(work_model_words(work, catalog)));
     let place = card.is_remote.then_some(Message::StepRanInCloud).map(ChoiceLabel::from);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
-    let end = model.into_iter().chain(place).chain(end.map(ChoiceLabel::from)).chain(length(&[(row, card)], catalog));
+    let end = model
+        .into_iter()
+        .chain(place)
+        .chain(end.map(ChoiceLabel::from))
+        .chain(code)
+        .chain(length(&[(row, card)], catalog));
     let step = step.end(end.collect()).detail(behind(card, catalog));
     match card.expanded {
         Some(is_open) => step.open(is_open, (STEPS, mark(&row.part))),

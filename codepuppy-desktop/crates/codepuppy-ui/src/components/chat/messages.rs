@@ -1,7 +1,7 @@
 //! What stands in a chat besides the answers themselves: the questions, the line under an answer, how a turn
 //! ended when it did not end well, what a shortened history keeps, and the files that were made.
 
-use rune::{El, Icon, col, el, row};
+use rune::{El, Icon, TxHandler, col, el, row};
 
 use super::super::code::copy_button;
 use super::super::draw::{Draw, around, dot, outlined, ringed};
@@ -325,16 +325,17 @@ impl TurnNotice {
 
     /// The ways on as words that can be pressed.
     fn links(&self, draw: &Draw<'_>, size: TextSize) -> Vec<El> {
-        let palette = draw.palette();
-        let ways = self.ways.iter().map(|(key, words, press)| {
-            let words = draw.say(words);
-            let link = row().key(&**key).role(Role::Button.aria()).label(words.clone()).focusable(true);
-            let link = link.radius(radius::XS).focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
-            let words = draw.line(words, size, Weight::Medium, palette.accent);
-            link.child(words).press_on_return().on_press(draw.press(*press))
-        });
-        ways.collect()
+        self.ways.iter().map(|(key, words, press)| way(draw, key, draw.say(words), size, draw.press(*press))).collect()
     }
+}
+
+/// Words that can be pressed.
+pub(super) fn way(draw: &Draw<'_>, key: &str, words: String, size: TextSize, press: TxHandler) -> El {
+    let palette = draw.palette();
+    let link = row().key(key).role(Role::Button.aria()).label(words.clone()).focusable(true);
+    let link = link.radius(radius::XS).focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+    let words = draw.line(words, size, Weight::Medium, palette.accent);
+    link.child(words).press_on_return().on_press(press)
 }
 
 impl Part for TurnNotice {

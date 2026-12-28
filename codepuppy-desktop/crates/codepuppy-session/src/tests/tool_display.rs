@@ -137,6 +137,21 @@ fn card_titles_and_summaries_never_show_a_credential() {
         (r#"{"client_secret": "s\"x", "n": 1}"#, r#"{"client_secret": "[REDACTED]", "n": 1}"#),
         ("clone https://ann:pw@github.com/x.git", "clone https://[REDACTED]@github.com/x.git"),
         ("push https://ghp_token123@github.com/x", "push https://[REDACTED]@github.com/x"),
+        // Every kind the released client hides (`cards/tool-redactor.ts`).
+        (r#"{"accessToken": "a.b", "max_tokens": 5}"#, r#"{"accessToken": "[REDACTED]", "max_tokens": 5}"#),
+        ("DB_PASSWORD_PROD=123456\nnext line", "DB_PASSWORD_PROD=[REDACTED]\nnext line"),
+        ("password: \"no end\nnext \"line\"", "password: \"[REDACTED]\"\nnext \"line\""),
+        ("Authorization: Digest a b\nnext", "Authorization: [REDACTED]\nnext"),
+        ("clone with ghp_0123456789abcdefXYZ", "clone with ghp_[REDACTED]"),
+        ("github_pat_11ABCDEFG0123456789abcdef ok", "github_pat_[REDACTED] ok"),
+        ("slack xoxb-123456789012-abc", "slack xoxb-[REDACTED]"),
+        ("aws AKIAIOSFODNN7EXAMPLE", "aws AKIA[REDACTED]"),
+        ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.dGVzdA_x end", "jwt eyJ[REDACTED] end"),
+        (
+            "key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\nAAAA\n-----END RSA PRIVATE KEY-----\nafter",
+            "key:\n[REDACTED]\nafter",
+        ),
+        ("a -----BEGIN PRIVATE KEY-----\nMIIE and no end", "a [REDACTED]"),
     ];
     for (input, expected) in secrets {
         assert_eq!(scrub_secrets(input), expected, "{input}");
@@ -150,6 +165,10 @@ fn card_titles_and_summaries_never_show_a_credential() {
         "sk-short",
         "https://github.com/a/b?x=1",
         "已读取 3 个文件",
+        "tokens: 1200, tokens_used=88",
+        "password: null",
+        "-----BEGIN CERTIFICATE-----\nMIIE\n-----END CERTIFICATE-----",
+        "eyJust.a.word",
     ] {
         assert_eq!(scrub_secrets(ordinary), ordinary);
     }

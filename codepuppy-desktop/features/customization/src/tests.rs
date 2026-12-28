@@ -921,10 +921,12 @@ fn the_options_beyond_the_fields_of_the_form_are_named() {
 
 #[test]
 fn a_file_is_imported_once_its_path_was_typed() {
-    let mut rt = runtime(full());
-    assert_eq!(opened_menu(&mut rt, ADD_KEY), ["导入外部配置"]);
-    let import = press(&mut rt, &menu_item_key(ADD_KEY, 0));
-    assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
+    for channel in [CustomizationChannel::Skills, CustomizationChannel::Agents, CustomizationChannel::Packages] {
+        let mut rt = runtime(on(channel));
+        assert_eq!(opened_menu(&mut rt, ADD_KEY), ["导入外部配置"], "{channel:?}");
+        let import = press(&mut rt, &menu_item_key(ADD_KEY, 0));
+        assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
+    }
 
     let typed = |path: &str| ViewProps { import_path: path.to_owned(), dialog: Some(PageDialog::Import), ..full() };
     let mut rt = runtime(typed("/home/me/.mcp.json"));
@@ -934,8 +936,8 @@ fn a_file_is_imported_once_its_path_was_typed() {
     assert_eq!(intent_action(&typed("  "), UiIntent::Command(IMPORT)), None);
 }
 
-/// Among the connectors the menu begins with one of the user's own, and nowhere else (`extension-hub.tsx` of the released
-/// client). The form asks for what that kind has, and says at a field what is wrong with it.
+/// Among the connectors the menu begins with one of the user's own (`extension-hub.tsx` of the released client). The form
+/// asks for what that kind has, and says at a field what is wrong with it.
 #[test]
 fn a_connector_of_the_users_own_is_typed_in_a_form() {
     use OwnConnectorField::{Address, Command, Name, Secrets, Settings};
@@ -943,9 +945,9 @@ fn a_connector_of_the_users_own_is_typed_in_a_form() {
     assert_eq!(opened_menu(&mut rt, ADD_KEY), ["自定义连接器", "导入外部配置"]);
     let open = press(&mut rt, &menu_item_key(ADD_KEY, 0));
     assert_eq!(open, Some(FeatureAction::Open(PageDialog::OwnConnector)));
-    for channel in [CustomizationChannel::Skills, CustomizationChannel::Agents, CustomizationChannel::Packages] {
-        assert_eq!(opened_menu(&mut runtime(on(channel)), ADD_KEY), ["导入外部配置"], "{channel:?}");
-    }
+    opened_menu(&mut rt, ADD_KEY);
+    let import = press(&mut rt, &menu_item_key(ADD_KEY, 1));
+    assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
 
     let form = OwnConnectorView {
         name: String::from("notes"),

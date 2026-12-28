@@ -28,7 +28,7 @@ use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
-use crate::composition::engine::{EngineDemand, EngineHold};
+use crate::composition::engine::EngineDemand;
 use crate::shell::DropTarget;
 use crate::windows::PageTextField;
 
@@ -39,6 +39,8 @@ mod inspect;
 mod page;
 mod sending;
 mod unsent;
+
+use sending::WayOut;
 
 /// The conversations: drafts, timelines and submissions keyed by window, workspace and session.
 pub(super) struct ConversationScope {
@@ -336,6 +338,7 @@ impl ConversationScope {
             // Hearing back cannot fail.
             self.session.apply(answered).ok();
         }
+        self.session.turn_answered(&control);
         self.controls.push((control, result));
     }
 
@@ -378,6 +381,10 @@ impl ConversationScope {
         };
         if let (EngineControl::Revert { session, .. }, Ok(())) = (&control, result) {
             effects.raise(ConversationEffect::AttachedAgain(session.clone()));
+        }
+        if control.goes_on_in().is_some() {
+            // What was pressed behind it in its chat.
+            effects.look_again(ConversationEffect::PumpOutgoing);
         }
         self.keep_control(control, result);
         let notices = self.session.take_checkpoint_notices();
@@ -867,13 +874,10 @@ impl HostCore {
             return Ok(result?);
         }
         if let Some(engine) = self.server.engine().cloned() {
-            // Nothing reached the engine.
-            return self.submit(control_job(engine, window, control.clone())).map_err(|busy| {
-                self.conversation.keep_control(control, Err(ControlFailure::EngineOffline));
-                self.drain_checkpoint_notices();
-                self.kernel.redraw();
-                busy.into()
-            });
+            if self.conversation.session.turn_asked(window, &control) {
+                return self.follow_turns(window);
+            }
+            return self.hand_over(control_job(engine, window, control.clone(), None), control);
         }
         let result = match self.server.control() {
             Some(engine) => engine.control(&control),
@@ -892,6 +896,32 @@ impl HostCore {
             return Ok(());
         }
         Ok(result?)
+    }
+
+    fn hand_over(&mut self, job: Job<ConversationScope>, control: EngineControl) -> Result<(), HostError> {
+        // Nothing reached the engine.
+        self.submit(job).map_err(|busy| {
+            self.conversation.keep_control(control, Err(ControlFailure::EngineOffline));
+            self.drain_checkpoint_notices();
+            self.kernel.redraw();
+            busy.into()
+        })
+    }
+
+    /// Has the engine asked for whatever begins a turn without a message of its own and is next in its chat. What the
+    /// window `pressed_in` made and no lane takes is its answer; any other window is told.
+    fn follow_turns(&mut self, pressed_in: Option<WindowId>) -> Result<(), HostError> {
+        let Some(engine) = self.server.engine().cloned() else { return Ok(()) };
+        let mut answer = Ok(());
+        while let Some((window, control)) = self.conversation.session.next_turn() {
+            let way = self.way_beside().ok();
+            let job = control_job(Arc::clone(&engine), window, control.clone(), way);
+            match (self.hand_over(job, control), window) {
+                (Err(busy), Some(other)) if window != pressed_in => self.windows.tell(other, busy),
+                (handed, _) => answer = answer.and(handed),
+            }
+        }
+        answer
     }
 
     /// Whether the engine can be told to stop a turn now. The session domain asks once per turn, so it is only told
@@ -1366,7 +1396,12 @@ const fn checkpoint_notice_error(reason: CheckpointDropReason) -> HostError {
 /// `control` for the engine. What a transcript needs may start the engine first, as a prompt may, and is
 /// withdrawn after it. A stop gets through while the lane is full of other requests, and there is one of it
 /// for each turn that runs.
-fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: EngineControl) -> Job<ConversationScope> {
+fn control_job(
+    engine: Arc<LazyEngine>,
+    window: Option<WindowId>,
+    control: EngineControl,
+    way: Option<WayOut>,
+) -> Job<ConversationScope> {
     let (lane, stops) = match control {
         EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => (LaneName::Prompt, false),
         // The next prompt of the chat goes out behind it.
@@ -1379,8 +1414,10 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
         // They may start the engine first, which no stop waits for.
         EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
     };
+    let (lane, turn) = way.unwrap_or((lane, None));
     let unheard = control.clone();
     let ask = move || -> Settle<ConversationScope> {
+        turn.into_iter().for_each(|turn| _ = turn.recv());
         let result = engine.control(&control);
         Box::new(move |own, standing, effects| {
             let result = if standing.is_of_another_account() { Err(ControlFailure::Unconfirmed) } else { result };

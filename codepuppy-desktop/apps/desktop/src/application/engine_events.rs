@@ -1397,6 +1397,8 @@ mod tests {
         answers: Mutex<Vec<(String, bool)>>,
         /// It says nothing to the answers it gets.
         is_silent: AtomicBool,
+        /// It ends by itself with the next message, or with what it is told to do with a chat, and answers neither.
+        is_lost_with_it: AtomicBool,
         /// The prompts it was sent.
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// Which engine generation each prompt was submitted to.
@@ -1535,6 +1537,10 @@ mod tests {
             let generation = self.0.generation.lock().unwrap().unwrap_or(EngineGeneration::new(1));
             self.0.prompts.lock().unwrap().push(submission.clone());
             self.0.submitted_on.lock().unwrap().push((generation, submission.clone()));
+            if self.0.is_lost_with_it.load(Ordering::SeqCst) {
+                self.0.breaks();
+                return PromptAdmission::Rejected { failure: unanswered() };
+            }
             PromptAdmission::Admitted
         }
     }
@@ -1550,6 +1556,10 @@ mod tests {
             self.0.is_told();
             let generation = self.0.generation.lock().unwrap().unwrap().get();
             self.0.controls.lock().unwrap().push((generation, request.clone()));
+            if self.0.is_lost_with_it.load(Ordering::SeqCst) {
+                self.0.breaks();
+                return Err(ControlFailure::Unconfirmed);
+            }
             Ok(())
         }
 
@@ -3095,6 +3105,162 @@ mod tests {
         }
         let waits = WAIT.map(|kind| (kind, Vec::new(), vec![2]));
         assert_eq!(seen, waits.into_iter().chain(DO_NOT.map(|kind| (kind, vec![1], vec![1]))).collect::<Vec<_>>());
+    }
+
+    /// The generations that were told to do something with a chat, and those that got a message.
+    fn told(engine: &Engine) -> (Vec<u64>, Vec<u64>) {
+        let controls = engine.controls.lock().unwrap().iter().map(|(of, _)| *of).collect();
+        let prompts = engine.submitted_on.lock().unwrap().iter().map(|(of, _)| of.get()).collect();
+        (controls, prompts)
+    }
+
+    /// Looks as a window does until `is_so`, or for five seconds: whoever waits for the other one waits for a minute.
+    fn soon(host: &DesktopHost, is_so: impl Fn() -> bool) {
+        let begun = Instant::now();
+        while !is_so() && begun.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+            host.poll_background();
+        }
+    }
+
+    fn sends(host: &DesktopHost, window: WindowId) {
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("hello"))).unwrap();
+        press(host, window, "conversation/send");
+    }
+
+    /// The user has a chat summed up and sends a message, in the same chat or in another one, and saves another key while
+    /// both wait for their turn. Both are done with that key, and neither waits for the other to let go of the engine that
+    /// has the old one. In one chat they are done in the order of the presses.
+    #[test]
+    fn a_summary_and_a_message_that_wait_when_the_key_changes_both_go_to_the_next_engine_in_order() {
+        const WAYS: [(&str, &str, bool); 3] = [
+            ("ses_1", "in one chat, the message last", false),
+            ("ses_1", "in one chat, the message first", true),
+            ("ses_2", "in two chats", false),
+        ];
+        let seen = WAYS.map(|(other, way, is_message_first)| {
+            let (host, engine, window) = chat(&format!("both-wait-{}", way.replace([' ', ','], "-")));
+            let writes = if other == "ses_1" {
+                window
+            } else {
+                let folder = host.chat(window).unwrap().directory;
+                chat_in(&host, &folder, other)
+            };
+            let sent_before = Arc::new(Mutex::new(None));
+            let (heard, by_then) = (Arc::clone(&sent_before), Arc::clone(&engine));
+            *engine.meanwhile.lock().unwrap() = Some(Box::new(move || {
+                *heard.lock().unwrap() = Some(by_then.prompts.lock().unwrap().len());
+            }));
+            let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
+            let compacts = || {
+                let control = control("compact", &host, window);
+                host.core.borrow_mut().send_control(Some(window), control).unwrap();
+            };
+            let waits = || host.core.borrow().kernel.lanes.prompt.pending();
+            if is_message_first {
+                sends(&host, writes);
+                until(&host, "it is on its way", || waits() == 2);
+                compacts();
+            } else {
+                compacts();
+                until(&host, "it is on its way", || waits() == 2);
+                sends(&host, writes);
+            }
+            // Long enough for a message that does not wait for anything.
+            let since = Instant::now();
+            while waits() < 3 && since.elapsed() < Duration::from_millis(500) {
+                host.poll_background();
+            }
+            engine.key_removed_from.store(1, Ordering::SeqCst);
+            drop(is_busy);
+            soon(&host, || told(&engine) == (vec![2], vec![2]));
+            let order = sent_before.lock().unwrap().filter(|_| other == "ses_1");
+            (way, told(&engine), order)
+        });
+        let both = || (vec![2], vec![2]);
+        assert_eq!(seen, [(WAYS[0].1, both(), Some(0)), (WAYS[1].1, both(), Some(1)), (WAYS[2].1, both(), None)]);
+    }
+
+    /// Getting a folder ready takes a while, and another key is saved meanwhile. Whatever calls a model then goes to an
+    /// engine that has it. One that still works for another chat goes on with that, and nothing begins on it.
+    #[test]
+    fn a_key_that_is_saved_while_the_folder_is_made_ready_is_the_one_the_model_is_called_with() {
+        const KINDS: [&str; 3] = ["compact", "send now", "a message"];
+        let ways = || KINDS.into_iter().flat_map(|kind| [false, true].map(|is_at_work| (kind, is_at_work)));
+        let seen = ways().map(|(kind, is_at_work)| {
+            let (host, engine, window) = chat(&format!("key-meanwhile-{}-{is_at_work}", kind.replace(' ', "-")));
+            let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+            let (other, first) = (session("ses_2"), lazy.running_generation().unwrap());
+            if is_at_work {
+                assert!(lazy.turn_started_in(&other, first));
+            }
+            let (saves, is_saved) = (Arc::clone(&engine), AtomicBool::new(false));
+            lazy.prepare_folders_with(move |_| {
+                if !is_saved.swap(true, Ordering::SeqCst) {
+                    saves.key_removed_from.store(1, Ordering::SeqCst);
+                }
+            });
+            if kind == "a message" {
+                sends(&host, window);
+            } else {
+                let control = control(kind, &host, window);
+                host.core.borrow_mut().send_control(Some(window), control).unwrap();
+            }
+            let all = |engine: &Engine| [told(engine).0, told(engine).1].concat();
+            let since = Instant::now();
+            while all(&engine).is_empty() && since.elapsed() < Duration::from_millis(500) {
+                host.poll_background();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let while_at_work = (is_at_work, all(&engine), lazy.running_generation() == Some(first));
+            lazy.turn_ended_in(&other, first);
+            soon(&host, || !all(&engine).is_empty());
+            settle(&host);
+            (kind, while_at_work, all(&engine))
+        });
+        let ought = |(kind, is_at_work): (&'static str, bool)| {
+            let begun = if is_at_work { Vec::new() } else { vec![2] };
+            (kind, (is_at_work, begun, is_at_work), vec![2])
+        };
+        assert_eq!(seen.collect::<Vec<_>>(), ways().map(ought).collect::<Vec<_>>());
+    }
+
+    /// The engine is lost with the request that reached it. Nobody knows what became of that, so it is not made again by
+    /// itself: not on the engine that is brought back, and not by what waits for one that takes nothing new.
+    #[test]
+    fn what_reached_an_engine_that_was_lost_with_it_goes_out_once() {
+        let kinds = ["compact", "send now", "a message"];
+        let seen = kinds.map(|kind| {
+            let (host, engine, window) = chat(&format!("lost-with-it-{}", kind.replace(' ', "-")));
+            engine.is_lost_with_it.store(true, Ordering::SeqCst);
+            if kind == "a message" {
+                sends(&host, window);
+            } else {
+                let control = control(kind, &host, window);
+                host.core.borrow_mut().send_control(Some(window), control).unwrap();
+            }
+            until(&host, "another one runs", || engine.given.lock().unwrap().len() == 2);
+            engine.is_lost_with_it.store(false, Ordering::SeqCst);
+            settle(&host);
+            let (controls, prompts) = told(&engine);
+            (kind, [controls, prompts].concat())
+        });
+        assert_eq!(seen, kinds.map(|kind| (kind, vec![1])));
+    }
+
+    /// The engine is lost while a message still waits for its turn. It never went out, and it does not by itself: the user
+    /// says so in its chat.
+    #[test]
+    fn a_message_that_waits_as_the_engine_is_lost_goes_out_when_the_user_says_so() {
+        let (host, engine, window) = chat("lost-in-the-queue");
+        let is_busy = host.core.borrow_mut().hold_lane(LaneName::Prompt);
+        sends(&host, window);
+        until(&host, "it is on its way", || host.core.borrow().kernel.lanes.prompt.pending() == 2);
+        engine.breaks();
+        until(&host, "another one runs", || engine.given.lock().unwrap().len() == 2);
+        drop(is_busy);
+        settle(&host);
+        assert_eq!(told(&engine), (Vec::new(), Vec::new()));
     }
 
     /// The user signs out. Which chats there are is known by then, so that is no reason to start an engine for whoever is

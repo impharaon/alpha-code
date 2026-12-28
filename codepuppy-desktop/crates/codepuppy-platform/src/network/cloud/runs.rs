@@ -630,17 +630,23 @@ pub fn saved_runs(project: &ProjectFolder) -> Result<Vec<SavedRun>, OutputRefusa
 fn saved_run(project: &ProjectFolder, run: String, folder: &Path) -> SavedRun {
     let record = read_record(project, &run);
     let below = |path: &str| format!("{RUNS}/{run}/{path}");
-    let on_disk = |path: &str| fs::symlink_metadata(folder.join(path)).ok().filter(fs::Metadata::is_file);
+    let on_disk = |path: &str| match fs::symlink_metadata(folder.join(path)) {
+        Ok(found) => Ok(found.is_file().then_some(found.len())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(error),
+    };
     let mut files: Vec<SavedFile> = record
         .iter()
         .flatten()
         .flat_map(|record| &record.artifacts)
         .map(|EntryWire { descriptor, local }| {
-            let (bytes, state) = match on_disk(&local.saved_path).map(|file| file.len()) {
-                None => (descriptor.get("size").and_then(Value::as_u64), FileState::Missing),
-                Some(bytes) if bytes != local.bytes_on_disk => (Some(bytes), FileState::Mismatch),
-                Some(bytes) if local.state == FileState::Missing => (Some(bytes), FileState::Unverified),
-                Some(bytes) => (Some(bytes), local.state),
+            let (bytes, state) = match on_disk(&local.saved_path) {
+                Ok(None) => (descriptor.get("size").and_then(Value::as_u64), FileState::Missing),
+                Ok(Some(bytes)) if bytes != local.bytes_on_disk => (Some(bytes), FileState::Mismatch),
+                Ok(Some(bytes)) if local.state == FileState::Missing => (Some(bytes), FileState::Unverified),
+                Ok(Some(bytes)) => (Some(bytes), local.state),
+                // Nobody could look, so there is only what was written down.
+                Err(_) => (Some(local.bytes_on_disk), FileState::Unverified),
             };
             let last = local.saved_path.rsplit('/').next().unwrap_or(&local.saved_path);
             SavedFile {
@@ -1083,6 +1089,34 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(runs[1].files[3].path, ".codepuppy/runs/job_early/artifacts/z.txt");
+    }
+
+    /// The system does not let anybody look into the folder of the files. That says nothing of what is in it, least of all
+    /// that it is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_nobody_could_look_at_is_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let place = Place::new("unseen");
+        let mut folder = place.run("job_1", EARLY);
+        for (id, name) in [("art_a", "a.md"), ("art_b", "b.md")] {
+            save(&mut folder, id, name, b"first", true);
+        }
+        let files = place.path(".codepuppy/runs/job_1/artifacts");
+        fs::remove_file(files.join("b.md")).unwrap();
+        let states = || {
+            let runs = saved_runs(&place.0).unwrap();
+            runs[0].files.iter().map(|file| (file.bytes, file.state)).collect::<Vec<_>>()
+        };
+        let seen = states();
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o000)).unwrap();
+        let unseen = states();
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o755)).unwrap();
+        let known = |state| (Some(5), Some(state));
+        assert_eq!(seen, [known(FileState::Verified), known(FileState::Missing)]);
+        assert_eq!(unseen, [known(FileState::Unverified); 2]);
+        assert_eq!(states(), seen);
     }
 
     #[test]

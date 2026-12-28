@@ -14,8 +14,8 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    Looked, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
-    plan_outgoing_steps, probe_outgoing,
+    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
+    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive,
 };
 
 use super::*;
@@ -47,7 +47,8 @@ impl HostSend {
 #[derive(Clone, Copy)]
 struct SendCtx(Option<WindowId>, Option<EngineGeneration>);
 
-type SendCall = Box<dyn FnOnce(&PromptSubmissionSnapshot, Option<Looked<'_>>) -> PromptReceipt + Send>;
+/// The lane something goes out on, and what tells it there that what was before it on the prompt lane is out.
+pub(super) type WayOut = (LaneName, Option<Receiver<()>>);
 
 impl Own<'_, ConversationScope> {
     fn prompt_ended(&mut self, ctx: SendCtx, id: &MessageId, r: PromptReceipt, st: Standing, ef: &mut Effects) {
@@ -294,10 +295,10 @@ impl HostCore {
         self.follow_started_chats();
     }
 
-    fn way_out(&mut self, sub: &PromptSubmissionSnapshot) -> Result<(LaneName, Option<Receiver<()>>), HostError> {
-        let Some(lane) = self.kernel.lanes.free_command().filter(|_| may_call(sub)) else {
-            return Ok((LaneName::Prompt, None));
-        };
+    /// The way of what may take long, or wait for the next engine: a lane of its own as long as one is free, behind what
+    /// waits on the prompt lane now.
+    pub(super) fn way_beside(&mut self) -> Result<WayOut, HostError> {
+        let Some(lane) = self.kernel.lanes.free_command() else { return Ok((LaneName::Prompt, None)) };
         let (passed, turn) = mpsc::channel();
         let pass = move || -> Settle<ConversationScope> {
             drop::<Sender<()>>(passed);
@@ -346,12 +347,8 @@ impl HostCore {
         !taken.is_empty()
     }
 
-    fn request_engine_for(
-        &mut self,
-        id: &MessageId,
-        rec: &OutgoingRecord,
-        demand: EngineDemand,
-    ) -> Option<(Arc<LazyEngine>, HeldEngine)> {
+    /// The engine that runs for `id`, which holds none until it is handed over.
+    fn engine_for(&mut self, id: &MessageId, rec: &OutgoingRecord, demand: EngineDemand) -> Option<EngineGeneration> {
         if self.conversation.is_starting() {
             return None;
         }
@@ -361,18 +358,19 @@ impl HostCore {
             _ => LeaseOwner::Window { id: rec.key.window },
         };
         match lazy.request(owner, demand) {
-            Ok(EngineAnswer::Ready(held)) => Some((lazy, held)),
+            Ok(EngineAnswer::Ready(held)) => {
+                let runs = held.ports().generation;
+                self.engine_runs_for(id, &lazy, held);
+                return Some(runs);
+            }
             Ok(EngineAnswer::Starting(s)) => {
                 if let Some(hs) = self.conversation.host_sends.get_mut(id) {
                     hs.starting = Some(s);
                 }
-                None
             }
-            Err(err) => {
-                self.fail_waiting_here(&err);
-                None
-            }
+            Err(err) => self.fail_waiting_here(&err),
         }
+        None
     }
 
     /// The engine `id` asked for runs, and is let go of again: a message holds one only as it is handed over, or what
@@ -402,6 +400,8 @@ impl HostCore {
         if self.may_begin().is_err() {
             return;
         }
+        // A window that made one of them is told; there is none that asks now.
+        self.follow_turns(None).ok();
         let ids: Vec<MessageId> = self.conversation.host_sends.keys().cloned().collect();
         let lazy = self.server.engine().cloned();
         for id in ids {
@@ -427,7 +427,9 @@ impl HostCore {
             self.conversation.session.note_engines(self.server.generation(), cur);
             let steps = {
                 let (snap, starting) = (self.conversation.snapshot(), self.conversation.is_starting());
-                let blocked = |_: &MessageId, r: &OutgoingRecord| starting || self.record_has_to_follow(&r.submission);
+                let blocked = |_: &MessageId, r: &OutgoingRecord| {
+                    starting || snap.follows_a_turn(r) || self.record_has_to_follow(&r.submission)
+                };
                 let w = OutgoingWorld {
                     now_ms,
                     current_engine: cur,
@@ -582,13 +584,14 @@ impl HostCore {
         self.retire_outdated_engine();
         let d = EngineDemand::user(CONVERSATION_SEND);
         let demand = if rec.is_model_decided() { d } else { EngineDemand { subject: d.subject, ..DISCOVERY } };
-        let Some((lazy, held)) = self.request_engine_for(id, &rec, demand) else { return false };
-        self.engine_runs_for(id, &lazy, held);
+        if self.engine_for(id, &rec, demand).is_none() {
+            return false;
+        }
         rec.is_model_decided() || self.verify_outgoing_model(id, &rec, true).is_some()
     }
 
-    /// Hands `id` over to the engine of `target_gen`, which it holds from here on. Returns whether its next step is
-    /// another one by now.
+    /// Hands `id` over to the engine of `target_gen`, which it holds once it is its turn. Returns whether its next step
+    /// is another one by now.
     fn execute_outgoing_send(&mut self, id: &MessageId, target_gen: EngineGeneration, now_ms: u64) -> bool {
         let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
         self.conversation.ensure_host_send(id, &rec, self.account.epoch());
@@ -596,46 +599,47 @@ impl HostCore {
         if self.refuse_unsendable_here(id, &rec) {
             return false;
         }
-        let call: SendCall = if let Some(lazy) = self.server.engine().cloned() {
-            let Some((_, held)) = self.request_engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND)) else {
-                return false;
-            };
-            let hold = EngineHold::new(Arc::clone(&lazy), held);
-            if hold.generation() != Some(target_gen) {
-                drop(hold);
-                self.take_over_engine();
+        let (lazy, prompts) = (self.server.engine().cloned(), self.server.prompts().cloned());
+        if lazy.is_some() {
+            let runs = self.engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND));
+            let Some(runs) = runs else { return false };
+            if runs != target_gen {
                 self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
                 return true;
             }
-            self.take_over_engine();
             match self.verify_outgoing_model(id, &rec, true) {
                 None => return false,
                 // It goes out as another one than the disk has.
                 Some(true) => return true,
                 Some(false) => {}
             }
-            Box::new(move |sub, looked| hold.send(sub, looked))
-        } else {
-            let Some(prompts) = self.server.prompts().cloned() else {
-                self.come_back_outgoing(id, Some(SendNotice::EngineOffline));
-                return false;
-            };
-            Box::new(move |sub, looked| codepuppy_session::send_prepared(prompts.as_ref(), sub, looked))
-        };
+        } else if prompts.is_none() {
+            self.come_back_outgoing(id, Some(SendNotice::EngineOffline));
+            return false;
+        }
         self.conversation.session.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: target_gen });
-        let Ok((lane, turn)) = self.way_out(&rec.submission) else {
+        let way = if may_call(&rec.submission) { self.way_beside() } else { Ok((LaneName::Prompt, None)) };
+        let Ok((lane, turn)) = way else {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);
             return false;
         };
         let Some(mut sent) = self.conversation.snapshot().prepared(id) else { return false };
-        let (prompts, check) = (self.server.prompts().cloned(), self.file_check());
+        let check = self.file_check();
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
             let (files, why) = sent.looks_last(codepuppy_engine::read_as_pressed, || check.holds_back(&rec));
-            let receipt = match (why, &prompts) {
-                (Some(why), _) => PromptReceipt::held_back(why),
-                (None, Some(p)) => codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call),
-                (None, None) => PromptReceipt::unanswered(),
+            // Not before it is its turn: what is before it may wait for this engine to end.
+            let engine = why.is_none().then(|| lazy.map(|lazy| lazy.hold(target_gen))).flatten();
+            let receipt = match (why, engine, &prompts) {
+                (Some(why), ..) => PromptReceipt::held_back(why),
+                (_, Some(None), _) => PromptReceipt::held_back(HeldBack::OldFence),
+                (_, _, None) => PromptReceipt::unanswered(),
+                (_, engine, Some(p)) => {
+                    send_what_did_not_arrive(p.as_ref(), &sent, |sub, looked| match engine.flatten() {
+                        Some(engine) => engine.send(sub, looked),
+                        None => send_prepared(p.as_ref(), sub, looked),
+                    })
+                }
             };
             PromptReceipt { files, ..receipt }
         });

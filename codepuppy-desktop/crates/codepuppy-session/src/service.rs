@@ -995,12 +995,13 @@ impl SessionService {
 
     /// The prompt `message_id` was not handed to the engine this time and will not be: it is no submission, and
     /// what it said is in its draft again. Anything already known of it stays, and so does that nobody knows what
-    /// became of it before.
+    /// became of it before: that an earlier attempt got no answer, or that the queue it was in is an engine's still.
     pub fn prompt_not_sent(&mut self, message_id: &MessageId) {
-        let Some(record) = self.snapshot.submissions.get_mut(message_id).filter(|sent| sent.is_on_its_way()) else {
-            return;
-        };
-        let is_unknown = record.unconfirmed;
+        let Snapshot { submissions, outgoing, .. } = &mut self.snapshot;
+        let Some(record) = submissions.get_mut(message_id).filter(|sent| sent.is_on_its_way()) else { return };
+        let may_be_there = outgoing.get(message_id).is_some_and(|rec| rec.is_unclear);
+        let is_unknown =
+            record.unconfirmed.or_else(|| may_be_there.then_some(AmbiguousSendCause::DurabilityUnconfirmed));
         record.forget_last_attempt();
         // Nothing of it is on its way any more, whatever else is known of it.
         record.state = is_unknown.map_or(SubmissionState::Rejected { error: DefiniteSendError::Conflict }, |cause| {

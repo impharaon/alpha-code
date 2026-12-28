@@ -228,6 +228,7 @@ pub(in crate::bindings) fn package(
         options: Vec::new(),
         update: None,
         is_withdrawn: false,
+        services: Vec::new(),
     }
 }
 

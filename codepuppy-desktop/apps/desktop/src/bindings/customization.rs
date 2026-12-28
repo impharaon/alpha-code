@@ -18,6 +18,7 @@ use codepuppy_extensions::foreign::{
 use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
 };
+use codepuppy_extensions::language_service::LanguageState;
 use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
@@ -293,6 +294,22 @@ fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&
     }
 }
 
+/// How each language service of a package does, in the words of the released client.
+fn services(say: &I18nCatalog, services: &[(String, LanguageState)]) -> Option<String> {
+    let each = services.iter().map(|(name, state)| {
+        let words = match state {
+            LanguageState::On => say.text(Message::CustomizationLanguageOn).to_owned(),
+            LanguageState::NoProgram(program) => say.filled(Message::CustomizationLanguageNoProgram, program),
+            LanguageState::NotStarted(why) => say.filled(Message::CustomizationLanguageNotStarted, why),
+            LanguageState::NotUnderstood(why) => say.filled(Message::CustomizationLanguageNotUnderstood, why),
+            LanguageState::Works => say.text(Message::CustomizationLanguageWorks).to_owned(),
+        };
+        format!("{name} · {words}")
+    });
+    let and = if say.locale() == Locale::ZhCn { "；" } else { "; " };
+    (!services.is_empty()).then(|| each.collect::<Vec<_>>().join(and))
+}
+
 fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow) -> InstalledPackage {
     let package = &row.package;
     let language = language(known.locale);
@@ -307,6 +324,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
         status: status(row.standing.state()),
+        services: services(&I18nCatalog::new(known.locale), &row.services),
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,

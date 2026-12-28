@@ -1956,6 +1956,26 @@ messages! {
     CustomizationFailureSignIn = "customization.failure.sign-in" { zh: "需要重新登录", en: "Sign in again" }
     CustomizationFailureProtocol = "customization.failure.protocol" { zh: "返回的内容无法识别", en: "Unrecognized response" }
     CustomizationFailureBroken = "customization.failure.broken" { zh: "连接中断", en: "Connection dropped" }
+    CustomizationLanguageOn = "customization.language.on" {
+        zh: "语言服务已启用，打开匹配文件时启动",
+        en: "Language server enabled; starts when a matching file is opened"
+    }
+    CustomizationLanguageNoProgram = "customization.language.no-program" {
+        zh: "本机缺少程序 {}",
+        en: "Program {} is not installed on this computer"
+    }
+    CustomizationLanguageNotStarted = "customization.language.not-started" {
+        zh: "语言服务启动失败（{}）",
+        en: "Language server failed to start ({})"
+    }
+    CustomizationLanguageNotUnderstood = "customization.language.not-understood" {
+        zh: "语言服务通信出错（{}）",
+        en: "Language server protocol error ({})"
+    }
+    CustomizationLanguageWorks = "customization.language.works" {
+        zh: "语言服务诊断已就绪",
+        en: "Language server diagnostics are ready"
+    }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",

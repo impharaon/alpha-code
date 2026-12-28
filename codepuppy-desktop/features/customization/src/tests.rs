@@ -67,6 +67,7 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         item: item(id),
         about: about(name, "dev", parts),
         status: RuntimeStatus::Enabled,
+        services: None,
         has_options: false,
         update: None,
         is_from_catalog: true,

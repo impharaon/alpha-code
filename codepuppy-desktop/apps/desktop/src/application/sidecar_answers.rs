@@ -33,6 +33,7 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, ReplyWritten, SidecarInbound};
 use codepuppy_extensions::catalog::CatalogFreshness;
 use codepuppy_extensions::chat_install::AllowedInstalls;
+use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
@@ -698,6 +699,22 @@ impl SidecarAnswers {
                 host.code_refused(engine, code, one.code) || is_news
             })
         })
+    }
+
+    /// `engine` says how language services do: `said` is what nobody took in yet, the oldest first.
+    pub fn language_services(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: EngineGeneration,
+        said: impl Iterator<Item = LanguageReport>,
+    ) {
+        self.take_in(admitted, |host| {
+            let mut is_news = false;
+            for one in said {
+                is_news |= host.language_service(engine, one);
+            }
+            is_news
+        });
     }
 
     /// Has the packages `take` in what an engine says of them. The pages hear of it when it is news. Returns whether

@@ -102,6 +102,7 @@ use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, Sign
 use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::known::{Known, Unread};
+use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
 use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
@@ -302,6 +303,8 @@ pub struct PackageView {
     pub update: Option<String>,
     /// The catalog it came from does not offer it any more. It goes on as it is.
     pub is_withdrawn: bool,
+    /// How its language services that are on do, by what it calls them.
+    pub services: Vec<(String, LanguageState)>,
 }
 
 /// An install a window was asked to agree to. Agreeing covers exactly `definition`.
@@ -1170,6 +1173,8 @@ pub struct ExtensionsHost {
     loads: Loads,
     /// What an engine said last of each part that is more than read, by its package and entry.
     seen: HashMap<(PackageKey, String), Seen>,
+    /// What the engines said of the language services, which they start by themselves.
+    languages: LanguageServices,
     services: CustomizationServices,
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
@@ -1455,6 +1460,7 @@ impl ExtensionsHost {
             last_seen: now,
             loads: Loads::default(),
             seen: HashMap::new(),
+            languages: LanguageServices::default(),
             services: CustomizationServices::default(),
             runtime: None,
             shelf: CatalogShelf::default(),
@@ -1918,6 +1924,10 @@ impl ExtensionsHost {
         let packages = self.committed.packages.iter().map(|package| {
             let runtime = self.committed.runtime(&package.key);
             let standing = self.standing(package);
+            let is_on = |entry: &str| {
+                let mut entries = runtime.into_iter().flat_map(|runtime| &runtime.entries);
+                standing.is_on && entries.any(|own| own.live() && id_of(own) == Some(entry))
+            };
             PackageView {
                 standing,
                 connectors: self.held_connectors(&package.key, standing),
@@ -1928,6 +1938,7 @@ impl ExtensionsHost {
                     .unwrap_or_default(),
                 update: self.shelf.update_of(&package.key.id, &package.facts.version),
                 is_withdrawn: package.is_from_catalog && self.shelf.is_withdrawn(&package.key.id),
+                services: self.languages.of((&package.key.id, &package.manifest_digest), is_on, self.present()),
                 package: package.clone(),
             }
         });
@@ -2153,6 +2164,15 @@ impl ExtensionsHost {
     /// The engine of `generation` goes by the published `list`. Returns whether that is news.
     pub fn list_read(&mut self, generation: EngineGeneration, list: Option<u64>) -> bool {
         self.loads.list_read(generation, list)
+    }
+
+    /// The engine of `generation` says how a language service does. Returns whether that is news.
+    pub fn language_service(&mut self, generation: EngineGeneration, report: LanguageReport) -> bool {
+        let is_news = self.languages.take(generation, report);
+        let packages = &self.committed.packages;
+        self.languages
+            .keep(|id, digest| packages.iter().any(|own| (&own.key.id, &own.manifest_digest) == (id, digest)));
+        is_news
     }
 
     /// What the user changed about the abilities the engine brings itself.

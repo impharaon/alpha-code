@@ -43,6 +43,7 @@
 //! * [`chat_install`]: the installs the assistant asks for, what the user agreed to and what became of them.
 //! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
+//! * [`language_service`]: what the engines say of the language services packages bring along.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -74,6 +75,7 @@ pub mod in_use;
 pub mod kept_catalog;
 pub mod key;
 pub mod known;
+pub mod language_service;
 pub mod local_app;
 pub mod own_connector;
 pub mod package_validator;

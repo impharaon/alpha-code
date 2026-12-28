@@ -314,6 +314,8 @@ pub struct InstalledPackage {
     pub item: ItemRef,
     pub about: AboutPackage,
     pub status: RuntimeStatus,
+    /// How its language services do, which the list says in place of what it is about.
+    pub services: Option<String>,
     /// Whether it lets the user set something.
     pub has_options: bool,
     /// The newer version the catalog has.
